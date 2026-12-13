@@ -182,6 +182,50 @@ fn store_for(account: &str, pat: &StoredPat) -> Result<(), String> {
     }
 }
 
+fn load_for(account: &str) -> Result<Option<StoredPat>, String> {
+    #[cfg(test)]
+    if let Some(platform) = crate::platform::test_global() {
+        return platform.load_pat(account);
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        crate::platform::global()?.load_pat(account)
+    }
+    #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
+    {
+        let stored = host_test_credentials().get(account).cloned();
+        stored
+            .map(|s| serde_json::from_str(&s).map_err(|e| format!("decoding stored PAT: {e}")))
+            .transpose()
+    }
+    #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
+    {
+        let _ = account;
+        Err("mobile PAT storage is unavailable on this platform".into())
+    }
+}
+
+fn clear_for(account: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(platform) = crate::platform::test_global() {
+        return platform.clear_pat(account);
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        crate::platform::global()?.clear_pat(account)
+    }
+    #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
+    {
+        host_test_credentials().remove(account);
+        Ok(())
+    }
+    #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
+    {
+        let _ = account;
+        Err("mobile PAT storage is unavailable on this platform".into())
+    }
+}
+
 /// Best-effort hostname for the PAT label. Fall back to a generic
 /// string so we never fail sign-in for cosmetic reasons.
 pub fn hostname() -> String {
@@ -391,29 +435,7 @@ pub fn load_gateway_pat(identity_origin: &str) -> Result<Option<StoredPat>, Stri
     if let Some(pat) = test_gateway_pats().lock().unwrap().get(identity_origin) {
         return Ok(Some(pat.clone()));
     }
-    let account = gateway_account(identity_origin);
-    #[cfg(test)]
-    if let Some(platform) = crate::platform::test_global() {
-        return platform.load_pat(&account);
-    }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    {
-        crate::platform::global()?.load_pat(&account)
-    }
-    #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
-    {
-        let stored = host_test_credentials().get(&account).cloned();
-        stored
-            .map(|s| {
-                serde_json::from_str(&s).map_err(|e| format!("decoding stored gateway PAT: {e}"))
-            })
-            .transpose()
-    }
-    #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
-    {
-        let _ = account;
-        Err("mobile PAT storage is unavailable on this platform".into())
-    }
+    load_for(&gateway_account(identity_origin))
 }
 
 /// Drop the stored PAT for a gateway. The connect flow calls this when the
@@ -438,24 +460,123 @@ pub fn clear_gateway_pat(identity_origin: &str) -> Result<(), String> {
     {
         return Ok(());
     }
-    let account = gateway_account(identity_origin);
+    clear_for(&gateway_account(identity_origin))
+}
+
+/// The platform store account of a direct devserver row's bearer token,
+/// keyed by the row id so an edit of the row's address keeps the account.
+pub fn direct_account(id: &str) -> String {
+    format!("direct:{id}")
+}
+
+/// The bearer token of the direct devserver row `id`, or `None` when the
+/// platform store holds none for it. May block on the platform store (up to
+/// seconds on Android), so async callers run it off their task.
+pub fn load_direct_token(id: &str) -> Result<Option<String>, String> {
     #[cfg(test)]
-    if let Some(platform) = crate::platform::test_global() {
-        return platform.clear_pat(&account);
+    direct_token_test_op(id, "load")?;
+    Ok(load_for(&direct_account(id))?
+        .map(|pat| pat.secret)
+        .filter(|secret| !secret.is_empty()))
+}
+
+/// Keep `token` as the bearer of the direct devserver row `id` in the
+/// platform store, replacing any earlier one. Errors never carry the token.
+pub fn store_direct_token(id: &str, token: &str) -> Result<(), String> {
+    #[cfg(test)]
+    direct_token_test_op(id, "store")?;
+    if token.is_empty() {
+        return Err(format!(
+            "refusing to store an empty token for devserver {id}"
+        ));
     }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
-    {
-        crate::platform::global()?.clear_pat(&account)
+    let pat = StoredPat {
+        id: id.into(),
+        secret: token.into(),
+        label: String::new(),
+        expires_at: String::new(),
+    };
+    store_for(&direct_account(id), &pat)
+}
+
+/// Drop the bearer token of the direct devserver row `id` from the platform
+/// store; an absent entry is success.
+pub fn clear_direct_token(id: &str) -> Result<(), String> {
+    #[cfg(test)]
+    direct_token_test_op(id, "clear")?;
+    clear_for(&direct_account(id))
+}
+
+/// Direct token calls and injected failures, keyed by row id. Process-wide
+/// rather than per thread: a connect reads the token on a blocking thread.
+#[cfg(test)]
+#[derive(Default)]
+struct DirectTokenSeams {
+    ops: HashMap<String, Vec<&'static str>>,
+    failures: std::collections::HashSet<(String, &'static str)>,
+}
+
+#[cfg(test)]
+fn direct_token_seams() -> std::sync::MutexGuard<'static, DirectTokenSeams> {
+    static SEAMS: OnceLock<Mutex<DirectTokenSeams>> = OnceLock::new();
+    SEAMS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Record one direct token call, then fail it if a test injected a failure.
+#[cfg(test)]
+fn direct_token_test_op(id: &str, op: &'static str) -> Result<(), String> {
+    let mut seams = direct_token_seams();
+    seams.ops.entry(id.to_string()).or_default().push(op);
+    if seams.failures.contains(&(id.to_string(), op)) {
+        return Err(format!("injected direct token {op} failure"));
     }
-    #[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
-    {
-        host_test_credentials().remove(&account);
-        Ok(())
+    Ok(())
+}
+
+/// Every direct token call for row `id` so far, in call order: `"load"`,
+/// `"store"` or `"clear"`, failed calls included.
+#[cfg(test)]
+pub(crate) fn direct_token_ops_for_test(id: &str) -> Vec<&'static str> {
+    direct_token_seams()
+        .ops
+        .get(id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Clears a row-scoped direct token failure when the test scope exits.
+#[cfg(test)]
+#[must_use = "the failure lasts only while the guard lives"]
+pub(crate) struct DirectTokenFailure {
+    id: String,
+    op: &'static str,
+}
+
+#[cfg(test)]
+impl Drop for DirectTokenFailure {
+    fn drop(&mut self) {
+        direct_token_seams()
+            .failures
+            .remove(&(std::mem::take(&mut self.id), self.op));
     }
-    #[cfg(not(any(test, target_os = "ios", target_os = "android")))]
-    {
-        let _ = account;
-        Err("mobile PAT storage is unavailable on this platform".into())
+}
+
+/// Fail the direct token `op` (`"load"`, `"store"` or `"clear"`) of row `id`
+/// without touching the store until the returned guard drops, including on
+/// panic.
+#[cfg(test)]
+pub(crate) fn fail_direct_token_for_test(id: &str, op: &'static str) -> DirectTokenFailure {
+    assert!(
+        matches!(op, "load" | "store" | "clear"),
+        "unknown direct token op {op}"
+    );
+    direct_token_seams().failures.insert((id.to_string(), op));
+    DirectTokenFailure {
+        id: id.to_string(),
+        op,
     }
 }
 

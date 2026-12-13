@@ -2006,6 +2006,31 @@ fn grant_direct_origin<R: tauri::Runtime>(
     Ok(())
 }
 
+/// Drop the token flag of the direct devserver row `id` once the platform
+/// store turns out to hold no token for it, so the launcher stops reporting
+/// one and an edit can paste it again. Only a row still flagged changes.
+fn forget_missing_direct_token(state: &AppState, id: &str) {
+    let mut store = state.store.lock().unwrap();
+    let mut cfg = match store.get() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            tracing::warn!(devserver = %id, %error, "reading the config to drop a missing token's flag failed");
+            return;
+        }
+    };
+    let Some(ds) = cfg
+        .devservers
+        .iter_mut()
+        .find(|d| d.id == id && d.token_stored)
+    else {
+        return;
+    };
+    ds.token_stored = false;
+    if let Err(error) = store.save(&cfg) {
+        tracing::warn!(devserver = %id, %error, "saving a missing token's flag failed");
+    }
+}
+
 /// Connect a devserver saved by address, as the person typed or pasted it:
 /// no connect script runs on a phone, so the devserver must already be
 /// reachable, at an https address on another machine such as the one
@@ -2028,7 +2053,7 @@ async fn connect_direct_devserver_inner<R: tauri::Runtime>(
     if state.devservers.is_connected(id) {
         return Ok(());
     }
-    let (url, token) = {
+    let (url, legacy_token, token_stored) = {
         let cfg = state
             .store
             .lock()
@@ -2040,7 +2065,29 @@ async fn connect_direct_devserver_inner<R: tauri::Runtime>(
             .iter()
             .find(|d| d.id == id)
             .ok_or_else(|| format!("no devserver {id}"))?;
-        (ds.url.clone(), ds.token.trim().to_string())
+        (ds.url.clone(), ds.token.trim().to_string(), ds.token_stored)
+    };
+    // A row the start could not migrate still carries its token in the
+    // config; every other row's token is in the platform store, whose read
+    // may block for seconds, so it runs off this task.
+    let token = if token_stored {
+        let row = id.to_string();
+        let loaded = tokio::task::spawn_blocking(move || auth::load_direct_token(&row))
+            .await
+            .map_err(|e| format!("reading the devserver token failed: {e}"))?;
+        match loaded {
+            Ok(Some(token)) => token.trim().to_string(),
+            Ok(None) => {
+                forget_missing_direct_token(state, id);
+                String::new()
+            }
+            Err(error) => {
+                tracing::warn!(devserver = %id, %error, "reading a devserver token from the platform store failed");
+                return Err("devserver token unavailable".into());
+            }
+        }
+    } else {
+        legacy_token
     };
     let mut conn = devserver::direct_conn(&url, &token)?;
     if let Some(refusal) = devserver::direct_address_refusal(&conn) {
@@ -8441,16 +8488,23 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Save a direct devserver row at `url` as the registry and a start leave
+    /// it: a non-empty `token` in the platform store, the row only flagged.
+    /// The id is fresh, since the host tests share one platform store.
     fn save_direct_devserver(state: &AppState, url: &str, token: &str) -> String {
+        let id = format!("direct-{}", uuid::Uuid::new_v4());
+        if !token.is_empty() {
+            auth::store_direct_token(&id, token).unwrap();
+        }
         let mut store = state.store.lock().unwrap();
         let mut cfg = store.get().unwrap();
-        let id = "direct-1".to_string();
         cfg.devservers.push(config::Devserver {
             id: id.clone(),
             url: url.into(),
             script: String::new(),
             label: String::new(),
-            token: token.into(),
+            token: String::new(),
+            token_stored: !token.is_empty(),
             added_at: 0,
             auto_hide_control: false,
             gateway_owner: None,
@@ -8557,9 +8611,10 @@ mod tests {
         assert!(state.devservers.get(&id).is_none());
 
         {
+            auth::store_direct_token(&id, "tok").unwrap();
             let mut store = state.store.lock().unwrap();
             let mut cfg = store.get().unwrap();
-            cfg.devservers[0].token = "tok".into();
+            cfg.devservers[0].token_stored = true;
             store.save(&cfg).unwrap();
         }
         let err = connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
@@ -8568,6 +8623,115 @@ mod tests {
         assert!(err.contains("management protocol"), "{err}");
         assert!(state.devservers.get(&id).is_none());
         assert!(!state.devserver_connecting.lock().unwrap().contains(&id));
+        server.abort();
+    }
+
+    /// A connect reads a row's token from the platform store; the config
+    /// file only flags it.
+    #[tokio::test]
+    async fn a_direct_devserver_connects_with_the_token_in_the_platform_store() {
+        let (dir, state) = test_state();
+        let accepted = Arc::new(Mutex::new("tok_from_store".to_string()));
+        let (addr, server) = fake_direct_devserver_accepting(
+            chan_server::devserver_api::DEVSERVER_API_PROTOCOL,
+            accepted,
+        )
+        .await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok_from_store");
+        admit_loopback_direct(&state);
+        let app = runtime_capability::tests::mock_mobile_app();
+
+        connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+            .await
+            .expect("a direct devserver connects");
+
+        assert_eq!(auth::direct_token_ops_for_test(&id), ["store", "load"]);
+        assert_eq!(
+            state.devservers.get(&id).expect("connected").token,
+            "tok_from_store"
+        );
+        let config = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
+        assert!(!config.contains("tok_from_store"));
+        teardown_devserver_connection(app.handle(), &state, &id).await;
+        server.abort();
+    }
+
+    /// A row flagged as having its token in the platform store, which holds
+    /// none, is refused as having no token and loses the flag, so the
+    /// launcher stops reporting a token it cannot send.
+    #[tokio::test]
+    async fn a_direct_devserver_whose_stored_token_is_gone_is_refused_and_loses_the_flag() {
+        let (_dir, state) = test_state();
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok");
+        auth::clear_direct_token(&id).unwrap();
+        admit_loopback_direct(&state);
+        let app = runtime_capability::tests::mock_mobile_app();
+
+        let err = connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("has no token"), "{err}");
+        assert!(state.devservers.get(&id).is_none());
+        let cfg = state.store.lock().unwrap().get().unwrap();
+        assert!(!cfg.devservers[0].token_stored, "the flag is dropped");
+        server.abort();
+    }
+
+    /// A platform store that fails to read refuses the connect without
+    /// naming the store's error, and keeps the flag for a later try.
+    #[tokio::test]
+    async fn a_direct_devserver_whose_token_load_fails_is_refused_and_keeps_the_flag() {
+        let (_dir, state) = test_state();
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok");
+        admit_loopback_direct(&state);
+        let app = runtime_capability::tests::mock_mobile_app();
+        let failure = auth::fail_direct_token_for_test(&id, "load");
+
+        let err = connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+            .await
+            .unwrap_err();
+        drop(failure);
+
+        assert_eq!(err, "devserver token unavailable");
+        assert!(state.devservers.get(&id).is_none());
+        let cfg = state.store.lock().unwrap().get().unwrap();
+        assert!(cfg.devservers[0].token_stored, "the flag is kept");
+        assert_eq!(
+            auth::load_direct_token(&id).unwrap().as_deref(),
+            Some("tok")
+        );
+        server.abort();
+    }
+
+    /// A row whose token a start could not move still connects with the
+    /// token in the config, without asking the platform store.
+    #[tokio::test]
+    async fn an_unmigrated_direct_devserver_still_connects_with_its_legacy_token() {
+        let (_dir, state) = test_state();
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "");
+        {
+            let mut store = state.store.lock().unwrap();
+            let mut cfg = store.get().unwrap();
+            cfg.devservers[0].token = "tok".into();
+            store.save(&cfg).unwrap();
+        }
+        admit_loopback_direct(&state);
+        let app = runtime_capability::tests::mock_mobile_app();
+
+        connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+            .await
+            .expect("a direct devserver connects");
+
+        assert!(auth::direct_token_ops_for_test(&id).is_empty());
+        assert_eq!(state.devservers.get(&id).expect("connected").token, "tok");
+        teardown_devserver_connection(app.handle(), &state, &id).await;
         server.abort();
     }
 

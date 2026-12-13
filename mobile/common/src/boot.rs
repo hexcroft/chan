@@ -66,6 +66,10 @@ pub fn run(
                 .platform
                 .set(platform)
                 .map_err(|_| std::io::Error::other("mobile platform initialized more than once"))?;
+            // Direct devserver tokens move out of the config here: the
+            // platform store exists from the line above, and nothing has
+            // read, saved or connected a row yet.
+            crate::config::migrate_direct_tokens(&state_for_setup.store)?;
             let key_dir = state_for_setup.store.lock().unwrap().wireguard_dir();
             crate::wireguard_keys::exclude_from_backup(&key_dir);
             let fabric = tauri::async_runtime::block_on(crate::wireguard::Fabric::bind_for_mobile())
@@ -427,6 +431,27 @@ mod tests {
             .find("crate::wireguard_keys::exclude_from_backup(")
             .expect("boot excludes the key directory from backups");
         assert!(install < exclude);
+    }
+
+    /// Boot moves direct devserver tokens into the platform store once the
+    /// platform is installed and before setup first reads the config or
+    /// starts the server that serves the registry. The mock runtime cannot
+    /// run boot, so the order is pinned on the source.
+    #[test]
+    fn boot_moves_direct_tokens_before_the_first_config_read() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let installed = setup
+            .find(".platform\n                .set(platform)")
+            .expect("boot installs the platform");
+        let migrate = setup
+            .find("crate::config::migrate_direct_tokens(&state_for_setup.store)?;")
+            .expect("boot moves direct devserver tokens");
+        let read = setup.find("store.get()?").expect("boot reads the config");
+        let start = setup
+            .find("EmbeddedServer::start(")
+            .expect("boot starts the server");
+        assert!(installed < migrate && migrate < read && read < start);
     }
 
     /// Tauri builds no webview on a `data:` URL without its
