@@ -605,6 +605,51 @@ nix-hash-contract-check: ## Check the Nix cargoHash checker and pin helper, and 
 nix-hash-pin: ## Pin CARGO_HASH in both Nix derivations and record the Cargo.lock digest it was harvested for.
 	scripts/check-nix-cargo-hash.sh pin "$(CARGO_HASH)"
 
+.PHONY: test-socket-sentinel-contract-check
+# A plain file plays the stray socket: the sentinel's mtime moves the same way
+# for any entry. The wrapper is handed a scratch XDG_RUNTIME_DIR, so a wrapper
+# that stops replacing it leaves the stand-ins' entries there, where the case
+# fails on them, and never in the caller's own runtime directory.
+test-socket-sentinel-contract-check: ## Check the Rust tests' socket sentinel against stand-in commands.
+	@set -eu; \
+		scratch="$$(mktemp -d /tmp/chan-sentinel-contract-XXXXXX)"; \
+		trap 'rm -rf "$$scratch"' EXIT; \
+		trap 'exit 1' HUP INT TERM; \
+		inherited="$$scratch/inherited"; mkdir -m 0700 "$$inherited"; failed=0; \
+		check() { \
+			name=$$1; want=$$2; needle=$$3; shift 3; got=0; problem=; \
+			XDG_RUNTIME_DIR="$$inherited" scripts/test-socket-sentinel.sh "$$@" 2> "$$scratch/stderr" || got=$$?; \
+			if [ "$$got" -ne "$$want" ]; then \
+				problem="wanted exit $$want, got exit $$got"; \
+			elif [ -n "$$needle" ] && ! grep -q "$$needle" "$$scratch/stderr"; then \
+				problem="exit $$got, but no stderr line matches $$needle"; \
+			fi; \
+			if [ -n "$$(find "$$inherited" -mindepth 1)" ]; then \
+				problem="$${problem:+$$problem; }the stand-in wrote to the inherited XDG_RUNTIME_DIR"; \
+				rm -rf "$$inherited"; mkdir -m 0700 "$$inherited"; \
+			fi; \
+			if [ -n "$$problem" ]; then \
+				printf 'FAIL: test-socket-sentinel: %s: %s\n' "$$name" "$$problem" >&2; \
+				sed 's/^/    /' "$$scratch/stderr" >&2; \
+				failed=1; \
+			else \
+				printf 'ok - test-socket-sentinel: %s\n' "$$name"; \
+			fi; \
+		}; \
+		check 'an entry created and removed during the run' 1 '' \
+			sh -c ': > "$$XDG_RUNTIME_DIR/transient.sock" && rm "$$XDG_RUNTIME_DIR/transient.sock"'; \
+		check 'an entry left behind' 1 '/left\.sock$$' \
+			sh -c ': > "$$XDG_RUNTIME_DIR/left.sock"'; \
+		check 'a clean run' 0 '' true; \
+		check 'a failing run' 3 '' sh -c 'exit 3'; \
+		check 'a failing run that leaves an entry' 3 '' \
+			sh -c ': > "$$XDG_RUNTIME_DIR/left.sock"; exit 3'; \
+		if [ "$$failed" -ne 0 ]; then \
+			echo 'test-socket-sentinel contract: FAIL' >&2; \
+			exit 1; \
+		fi; \
+		echo 'test-socket-sentinel contract: PASS'
+
 .PHONY: pre-push
 pre-push: ## Run the local pre-push gate.
 	# The static checks run first: they are seconds-long, they cover the
@@ -634,6 +679,9 @@ endif
 	# were harvested; on every host, since files are all it reads.
 	$(MAKE) nix-hash-contract-check
 	$(MAKE) nix-hash-check
+	# The Rust test step below trusts the socket sentinel's verdict, so the
+	# sentinel proves it sees an entry before any compile, on every host.
+	$(MAKE) test-socket-sentinel-contract-check
 	$(MAKE) web-lock-check
 	$(CARGO) fmt --check
 	RUSTFLAGS="-D warnings" $(CARGO) clippy --all-targets -- -D warnings
@@ -643,7 +691,11 @@ endif
 	# matches the lines around it because cargo keys dependency artifacts on
 	# RUSTFLAGS: without it the step builds a second set of its own.
 	RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings" $(CARGO) doc --locked --no-deps --workspace
-	RUSTFLAGS="-D warnings" $(CARGO) test --all-targets
+	# The tests run with XDG_RUNTIME_DIR naming an empty sentinel directory,
+	# never the developer's own: a test, or a child it spawns, that misses its
+	# private socket directory binds in the sentinel, and the step fails. The
+	# script's header says how it sees a socket its server already removed.
+	RUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test --all-targets
 	$(MAKE) casefold-test-verdict
 	RUSTFLAGS="-D warnings" $(CARGO) build --no-default-features
 ifeq ($(UNAME_S),Linux)
@@ -728,7 +780,7 @@ test-symlink-tmpdir: ## Run build-matrix contracts and Rust tests with a noncano
 		fi; \
 		nested_make='$(SYMLINK_TMPDIR_MAKE)'; contract_status=0; rust_status=0; \
 		TMPDIR="$$link" $$nested_make build-matrix-check || contract_status=$$?; \
-		TMPDIR="$$link" RUSTFLAGS="-D warnings" $(CARGO) test -p chan -p chan-library -p chan-server -p chan-workspace --no-fail-fast || rust_status=$$?; \
+		TMPDIR="$$link" RUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test -p chan -p chan-library -p chan-server -p chan-workspace --no-fail-fast || rust_status=$$?; \
 		if [ "$$contract_status" -ne 0 ]; then exit "$$contract_status"; fi; \
 		exit "$$rust_status"
 
@@ -766,7 +818,7 @@ ci-macos: ## Run the focused macOS CI validation target.
 	$(MAKE) build-matrix-check
 	$(MAKE) e2e-check
 	RUSTFLAGS="-D warnings" $(CARGO) clippy --all-targets -- -D warnings
-	RUSTFLAGS="-D warnings" $(CARGO) test --all-targets
+	RUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test --all-targets
 	$(MAKE) casefold-test-verdict
 	$(MAKE) ci-macos-build
 
