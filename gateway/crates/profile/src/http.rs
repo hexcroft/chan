@@ -493,7 +493,18 @@ async fn revoke_user_token(
     Json(body): Json<RevokeUserToken>,
 ) -> Result<(StatusCode, Json<TokenRevocation>)> {
     let mut tx = state.pool.begin().await?;
-    let (token_hash, scopes, active): (String, Vec<String>, bool) = sqlx::query_as(
+    // Lock `users` before `api_tokens` so single-token revocation shares the
+    // `users -> api_tokens -> control_revocation_jobs` lock order with account
+    // deletion and cannot deadlock against cascading deletes.
+    let user_exists =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if user_exists.is_none() {
+        return Err(Error::NotFound);
+    }
+    let (token_hash, raw_scopes, active): (String, Vec<Option<String>>, bool) = sqlx::query_as(
         "SELECT token_hash, scopes, revoked_at IS NULL FROM api_tokens \
          WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
@@ -502,6 +513,10 @@ async fn revoke_user_token(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;
+    let scopes: Vec<String> = raw_scopes
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
     if active {
         sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
             .bind(token_id)
@@ -1305,14 +1320,34 @@ async fn admin_revoke_token(
     Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<TokenRevocation>)> {
     let mut tx = state.pool.begin().await?;
-    let (user_id, token_hash, scopes, active): (Uuid, String, Vec<String>, bool) = sqlx::query_as(
-        "SELECT user_id, token_hash, scopes, revoked_at IS NULL FROM api_tokens \
-         WHERE id = $1 FOR UPDATE",
+    // Read the owner unlocked first so we acquire `FOR KEY SHARE` on `users`
+    // before `FOR UPDATE` on `api_tokens`, matching the global lock order.
+    let user_id = sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM api_tokens WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let user_exists =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if user_exists.is_none() {
+        return Err(Error::NotFound);
+    }
+    let (token_hash, raw_scopes, active): (String, Vec<Option<String>>, bool) = sqlx::query_as(
+        "SELECT token_hash, scopes, revoked_at IS NULL FROM api_tokens \
+         WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(id)
+    .bind(user_id)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;
+    let scopes: Vec<String> = raw_scopes
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
     if active {
         sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
             .bind(id)

@@ -1637,13 +1637,15 @@ impl ControllerState {
     }
 
     /// Exact admin kill for one immutable `(owner_user_id, devserver_id)` key.
-    /// Any pending admission claim for that key is cancelled before checking
-    /// for a live row so a late `TunnelUp` for the cancelled claim arrives
-    /// without a matching claim and is killed by the unclaimed-row path. The
-    /// command targets the registration UUID read at issue time, never the
-    /// key, so a delayed command cannot kill a successor registration. Returns
-    /// the command id when a row was found so the actor can register a waiter
-    /// before applying the send effect.
+    /// If a live row exists on an unreachable owning proxy, this refuses with
+    /// `AuthorityTemporarilyUnavailable` before mutating state so any handover
+    /// pending claim stays intact. Otherwise, any pending admission claim for
+    /// that key is cancelled before checking for a live row so a late
+    /// `TunnelUp` arrives without a matching claim and is killed by the
+    /// unclaimed-row path. The command targets the registration UUID read at
+    /// issue time, never the key, so a delayed command cannot kill a successor
+    /// registration. Returns the command id when a row was found so the actor
+    /// can register a waiter before applying the send effect.
     pub fn begin_exact_kill(
         &mut self,
         owner_user_id: Uuid,

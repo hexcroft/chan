@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 const MAX_CONCURRENCY: i64 = 8;
 const CLAIM_LEASE_SECONDS: i64 = 15;
+const DEFER_SECONDS: i64 = 5;
 const RETRY_WINDOW_SECONDS: i64 = 5 * 60;
 pub const SETTLEMENT_SECONDS: i64 = gateway_common::devserver_gate::ENTRY_LIFETIME_SECONDS
     + 2 * gateway_common::devserver_gate::ENTRY_CLOCK_SKEW_SECONDS;
@@ -115,6 +116,18 @@ pub async fn reserve_tx(
             owner_user_id,
             devserver_id,
         } => {
+            // Serialize with `account_delete` finalization's `FOR UPDATE` /
+            // `DELETE` on `users` while staying compatible with
+            // `begin_user_delete`'s `FOR NO KEY UPDATE`. If the owner row was
+            // already deleted, its tokens and grants have cascaded away.
+            let owner_exists =
+                sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+                    .bind(*owner_user_id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+            if owner_exists.is_none() {
+                return Ok(());
+            }
             // A devserver cut revokes every session on (owner, devserver),
             // strictly superseding per-grantee exact rows for that target
             // without touching exact rows for other devservers or owners.
@@ -133,25 +146,11 @@ pub async fn reserve_tx(
             devserver_id,
         } => {
             let subject_key = format!("subject:{subject_user_id}");
-            let has_subject = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM control_revocation_jobs WHERE job_key = $1)",
-            )
-            .bind(&subject_key)
-            .fetch_one(&mut **tx)
-            .await?;
-            if has_subject {
-                extend_existing(tx, &subject_key).await?;
+            if extend_existing(tx, &subject_key).await? {
                 return Ok(());
             }
             let devserver_key = format!("devserver:{owner_user_id}:{devserver_id}");
-            let has_devserver = sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM control_revocation_jobs WHERE job_key = $1)",
-            )
-            .bind(&devserver_key)
-            .fetch_one(&mut **tx)
-            .await?;
-            if has_devserver {
-                extend_existing(tx, &devserver_key).await?;
+            if extend_existing(tx, &devserver_key).await? {
                 return Ok(());
             }
         }
@@ -182,8 +181,8 @@ pub async fn reserve_tx(
     Ok(())
 }
 
-async fn extend_existing(tx: &mut Transaction<'_, Postgres>, key: &str) -> sqlx::Result<()> {
-    sqlx::query(
+async fn extend_existing(tx: &mut Transaction<'_, Postgres>, key: &str) -> sqlx::Result<bool> {
+    let result = sqlx::query(
         "UPDATE control_revocation_jobs SET \
            phase = 'pending_first_cut', first_cut_confirmed_at = NULL, \
            settle_not_before = NULL, deadline = NULL, next_attempt_at = now(), \
@@ -193,7 +192,7 @@ async fn extend_existing(tx: &mut Transaction<'_, Postgres>, key: &str) -> sqlx:
     .bind(key)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn reserve(pool: &PgPool, job: &RevocationJob) -> sqlx::Result<()> {
@@ -428,9 +427,34 @@ async fn process_job(
     }
 }
 
+async fn wake_deferred_account_delete(pool: &PgPool, owner_user_id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE control_revocation_jobs \
+         SET next_attempt_at = now(), updated_at = now() \
+         WHERE job_key = $1 AND kind = 'account_delete' \
+           AND phase = 'settling' AND settle_not_before <= now()",
+    )
+    .bind(format!("subject:{owner_user_id}"))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn complete(pool: &PgPool, row: &JobRow) -> sqlx::Result<()> {
     if row.kind == "account_delete" {
         let mut tx = pool.begin().await?;
+        // Lock `users` before `control_revocation_jobs` so finalization
+        // serializes cleanly with `reserve_tx(Devserver)`'s `FOR KEY SHARE` on
+        // `users` without a lock-order cycle.
+        let owner_exists =
+            sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(row.subject_user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if owner_exists.is_none() {
+            tx.rollback().await?;
+            return Ok(());
+        }
         let current = sqlx::query_scalar::<_, String>(
             "SELECT job_key FROM control_revocation_jobs \
              WHERE job_key = $1 AND generation = $2 AND settle_not_before <= now() \
@@ -442,6 +466,35 @@ async fn complete(pool: &PgPool, row: &JobRow) -> sqlx::Result<()> {
         .await?;
         if current.is_none() {
             tx.rollback().await?;
+            return Ok(());
+        }
+        // Defer deleting the user while any per-devserver revocation job is
+        // still pending: `DELETE FROM users` cascades away outbox rows, which
+        // would drop grantee session cuts on already-revoked devservers.
+        let pending_devserver = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS( \
+               SELECT 1 FROM control_revocation_jobs \
+               WHERE subject_user_id = $1 AND owner_user_id = $1 AND kind = 'devserver' \
+             )",
+        )
+        .bind(row.subject_user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if pending_devserver {
+            sqlx::query(
+                "UPDATE control_revocation_jobs \
+                 SET next_attempt_at = now() + make_interval(secs => $3), \
+                     deadline = now() + make_interval(secs => $4), \
+                     attempts = 0, updated_at = now() \
+                 WHERE job_key = $1 AND generation = $2",
+            )
+            .bind(&row.job_key)
+            .bind(row.generation)
+            .bind(DEFER_SECONDS as f64)
+            .bind(RETRY_WINDOW_SECONDS as f64)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
             return Ok(());
         }
         // Ordering only: this account-owned row is removed by the user cascade
@@ -459,11 +512,16 @@ async fn complete(pool: &PgPool, row: &JobRow) -> sqlx::Result<()> {
             .await?;
         tx.commit().await?;
     } else {
-        sqlx::query("DELETE FROM control_revocation_jobs WHERE job_key = $1 AND generation = $2")
-            .bind(&row.job_key)
-            .bind(row.generation)
-            .execute(pool)
-            .await?;
+        let deleted = sqlx::query(
+            "DELETE FROM control_revocation_jobs WHERE job_key = $1 AND generation = $2",
+        )
+        .bind(&row.job_key)
+        .bind(row.generation)
+        .execute(pool)
+        .await?;
+        if row.kind == "devserver" && deleted.rows_affected() > 0 {
+            wake_deferred_account_delete(pool, row.subject_user_id).await?;
+        }
     }
     Ok(())
 }
@@ -512,7 +570,11 @@ async fn exhaust(pool: &PgPool, row: &JobRow, note: &str) -> sqlx::Result<()> {
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await
+    tx.commit().await?;
+    if row.kind == "devserver" {
+        wake_deferred_account_delete(pool, row.subject_user_id).await?;
+    }
+    Ok(())
 }
 
 fn retry_delay(attempt: i32) -> Duration {
