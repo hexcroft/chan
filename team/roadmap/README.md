@@ -142,7 +142,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | --- | --- | --- |
 | [Tauri init runs twice on Android][tauriinit] | not started | read |
 | [desktop follow-ups][desktopfollow] | not started | build |
-| [mobile listener timeouts][mobiletimeouts] | not started | build |
+| [mobile listener timeouts][mobiletimeouts] | landed | closed |
 | [test sockets in the real directory][testsockets] | not started | build |
 | [shell test helper unused on Windows][shellwin] | not started | build |
 | [desktop token on a move][desktoptokenmove] | not started | build |

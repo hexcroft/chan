@@ -16,4 +16,8 @@ The chan-mobile tests that wait for a Tauri event through a Rust listener with a
 
 - Each listed test observes the event through a witness that does not depend on Tauri's emit parking, and passes repeated runs under parallel load.
 
-Next: build.
+## Landed
+
+Landed on `main` at `b0c5e90b6` (change `3680de99a`). An audit of all 24 Tauri listener sites in `mobile/` found that the `mobile_auth.rs` sites named above (`assert_ready_without_refresh` and recovery waits) and the abandon test had already been closed before the v0.138.0 GA (`93d054abd`, `c45a9ac49`, `ff5b40afb`), leaving one bounded listener wait: `rostered_unauthorized_returns_before_its_row_policy_lock_is_released` (`mobile/common/src/lib.rs`). That test now polls `state.gateway_manager.view(gateway_id).is_none()` directly under the same deadline, and the `auth_events` and `notices` test helpers (`mobile/common/src/gateway.rs`) emit a synchronous registration control event so a parked listen cannot let an absence assertion pass vacuously. Under a contending Tauri noise emitter, the old test timed out 13 of 30 runs while the new test passed 30 of 30; deferring the 401 cascade past the deadline fails the new assertion; the converted test passed 100 of 100 runs beside a looping `chan-mobile` suite, and the full `chan-mobile --lib` suite passed (462 passed, 0 failed, 1 ignored).
+
+Next: closed.
