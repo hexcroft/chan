@@ -16,4 +16,8 @@ Editing a desktop devserver row so its address points at another origin (scheme,
 
 - A label or path edit keeps the token; an edit that moves the origin with no token clears it; a pasted token wins. Registry tests pin all three, and the launcher form asks for the token on a move.
 
-Next: build.
+## Landed
+
+Landed on `main` at `0d443b8f7` (changes `274628c7b`, `8c92fb6e7`). `DevserverConfigRegistry::update` in `desktop/src-tauri/src/config.rs` now compares canonical origins (`direct_origin_of`) and clears the stored token on an origin move unless a replacement token is supplied, matching the phone registry while keeping same-origin label, script, auto-hide, and path edits intact. `DevserverForm.svelte` applies the origin-move prompt to desktop edits of tokened rows (accepting a pasted `?t=<token>`, an explicit `?t=` clear, or moves of tokenless rows), and `select_direct_connect_credentials` in `desktop/src-tauri/src/main.rs` gates the local devserver config token and live port fallback on strict loopback hosts (`devserver::is_loopback_host`) so a tokenless non-loopback row never reads or sends the local machine's bearer token. Verified with desktop registry/connect/loopback unit tests (85 passed), mounted launcher form tests (`DevserverForm.test.ts`, `DevserverForm.mobile.test.ts`), `cargo fmt --check`, `cargo clippy -p chan-desktop --all-targets -- -D warnings`, `make web-check`, and `make check-windows-test-target`.
+
+Next: closed.
