@@ -15,6 +15,8 @@
 
 #[cfg(unix)]
 mod control_dir;
+#[cfg(unix)]
+mod runtime_dir;
 mod window_title;
 mod wire;
 #[cfg(unix)]
@@ -22,6 +24,14 @@ pub use control_dir::{
     control_socket_fallback_dir_at, effective_uid, ensure_control_socket_dir,
     validate_control_socket_dir, validate_control_socket_node,
 };
+#[cfg(unix)]
+pub use runtime_dir::{
+    control_socket_dir, control_socket_dir_at, control_socket_search_dirs,
+    control_socket_search_dirs_at, runtime_dir,
+};
+#[cfg(unix)]
+#[doc(hidden)]
+pub use runtime_dir::{isolate_runtime_dir_for_tests, set_runtime_dir_override};
 pub use window_title::captioned_window_title;
 pub use wire::{
     ControlRequest, ControlResponse, Identity, PaneOp, PaneSide, PastePrefer, ServeKind, SplitDir,
