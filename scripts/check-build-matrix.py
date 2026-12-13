@@ -539,6 +539,24 @@ def check_make_contract() -> None:
     # that block would still match as a substring.
     for step in ("$(MAKE) nix-hash-contract-check", "$(MAKE) nix-hash-check"):
         require_unconditional_step(makefile, "pre-push", step)
+    # The gate's Rust test runs (pre-push, ci-macos, test-symlink-tmpdir) go
+    # through the socket sentinel, whose own red is proved on every host
+    # before the tests trust its verdict.
+    for step in (
+        "$(MAKE) test-socket-sentinel-contract-check",
+        'RUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test --all-targets',
+    ):
+        require_unconditional_step(makefile, "pre-push", step)
+    require_target(
+        makefile,
+        "test-socket-sentinel-contract-check",
+        ("scripts/test-socket-sentinel.sh",),
+    )
+    require_target(
+        makefile,
+        "test-symlink-tmpdir",
+        ("scripts/test-socket-sentinel.sh $(CARGO) test -p chan",),
+    )
     # The AUR check() contract is only as good as the shapes its contract
     # test proves it refuses, so the target that runs one runs the other.
     require_target(
@@ -575,7 +593,7 @@ def check_make_contract() -> None:
     require_target(
         makefile,
         "ci-macos",
-        ("$(CARGO) test --all-targets", "$(MAKE) ci-macos-build"),
+        ("scripts/test-socket-sentinel.sh $(CARGO) test --all-targets", "$(MAKE) ci-macos-build"),
     )
     require_target(
         makefile,
