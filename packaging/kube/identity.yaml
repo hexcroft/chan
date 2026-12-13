@@ -43,7 +43,7 @@ spec:
       containers:
         - name: identity
           # set <version> to the release tag you are deploying (see README.md).
-          image: fiorix/chan-gateway-identity:<version>
+          image: hexcroft/chan-gateway-identity:<version>
           # Public and internal binds are baked into the image. NetworkPolicy
           # independently restricts edge -> :7000 and internal consumers -> :7004.
           envFrom:

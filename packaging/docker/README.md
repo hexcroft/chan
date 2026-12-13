@@ -56,17 +56,17 @@ docker build -f packaging/docker/chan.Dockerfile --build-arg EMBED_MODEL=1 -t ch
 
 ### Pull from Docker Hub
 
-Every release publishes the six images to `docker.io/fiorix/`, the namespace the `DOCKERHUB_NAMESPACE` repository variable names; `check-image-namespace.sh` fails the publication when `packaging/compose/compose.yaml` or the `packaging/kube` manifests name another. The immutable version tag (`X.Y.Z`) is published on every release and never moves; `latest` is published only on a GA release (skipped for pre-releases), so it always resolves to the newest stable build.
+Every release publishes the six images to `docker.io/hexcroft/`, the namespace the `DOCKERHUB_NAMESPACE` repository variable names; `check-image-namespace.sh` fails the publication when `packaging/compose/compose.yaml` or the `packaging/kube` manifests name another. The immutable version tag (`X.Y.Z`) is published on every release and never moves; `latest` is published only on a GA release (skipped for pre-releases), so it always resolves to the newest stable build. Releases before 0.139.0 are published only under `docker.io/fiorix/`, which stays at 0.138.0; a rollback past 0.139.0 pulls from there.
 
 ```sh
-docker pull fiorix/chan:X.Y.Z       # immutable, pinned to one release
-docker pull fiorix/chan:latest      # newest GA release
+docker pull hexcroft/chan:X.Y.Z       # immutable, pinned to one release
+docker pull hexcroft/chan:latest      # newest GA release
 ```
 
-The gateway images publish the same way and share the tag policy: `fiorix/chan-gateway-identity`, `fiorix/chan-gateway-profile`, `fiorix/chan-gateway-devserver-proxy`, `fiorix/chan-gateway-devserver-control`, `fiorix/chan-gateway-admin`. Run a published image like the local `chan:dev` examples below, substituting the `fiorix/chan:<tag>` ref:
+The gateway images publish the same way and share the tag policy: `hexcroft/chan-gateway-identity`, `hexcroft/chan-gateway-profile`, `hexcroft/chan-gateway-devserver-proxy`, `hexcroft/chan-gateway-devserver-control`, `hexcroft/chan-gateway-admin`. Run a published image like the local `chan:dev` examples below, substituting the `hexcroft/chan:<tag>` ref:
 
 ```sh
-docker run --rm -p 8787:8787 -v "$PWD:/workspace" fiorix/chan:X.Y.Z
+docker run --rm -p 8787:8787 -v "$PWD:/workspace" hexcroft/chan:X.Y.Z
 ```
 
 ### Release automation

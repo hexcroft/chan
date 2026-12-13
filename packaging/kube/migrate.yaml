@@ -20,7 +20,7 @@ spec:
       containers:
         - name: migrate
           # set <version> to the release tag you are deploying (see README.md).
-          image: fiorix/chan-gateway-identity:<version>
+          image: hexcroft/chan-gateway-identity:<version>
           env:
             - name: DATABASE_URL
               valueFrom: { secretKeyRef: { name: chan-gateway-migrate, key: DATABASE_URL } }

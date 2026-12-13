@@ -108,7 +108,7 @@ services:
       - no-new-privileges:true
 
   db-migrate:
-    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-identity:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    image: ${CHAN_IMAGE_PREFIX-hexcroft/}chan-gateway-identity:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
     restart: "no"
     network_mode: "service:caddy"
     depends_on:
@@ -148,7 +148,7 @@ services:
       - no-new-privileges:true
 
   devserver-control:
-    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-devserver-control:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    image: ${CHAN_IMAGE_PREFIX-hexcroft/}chan-gateway-devserver-control:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
     restart: unless-stopped
     network_mode: "service:caddy"
     depends_on:
@@ -165,7 +165,7 @@ services:
       - no-new-privileges:true
 
   profile:
-    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-profile:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    image: ${CHAN_IMAGE_PREFIX-hexcroft/}chan-gateway-profile:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
     restart: unless-stopped
     network_mode: "service:caddy"
     depends_on:
@@ -184,7 +184,7 @@ services:
       - no-new-privileges:true
 
   identity:
-    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-identity:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    image: ${CHAN_IMAGE_PREFIX-hexcroft/}chan-gateway-identity:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
     restart: unless-stopped
     network_mode: "service:caddy"
     depends_on:
@@ -205,7 +205,7 @@ services:
       - no-new-privileges:true
 
   devserver-proxy:
-    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-devserver-proxy:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    image: ${CHAN_IMAGE_PREFIX-hexcroft/}chan-gateway-devserver-proxy:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
     restart: unless-stopped
     network_mode: "service:caddy"
     depends_on:
@@ -224,7 +224,7 @@ services:
       - no-new-privileges:true
 
   admin:
-    image: ${CHAN_IMAGE_PREFIX-fiorix/}chan-gateway-admin:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
+    image: ${CHAN_IMAGE_PREFIX-hexcroft/}chan-gateway-admin:${CHAN_GATEWAY_VERSION:?set CHAN_GATEWAY_VERSION in .env}
     profiles:
       - tools
     network_mode: "service:caddy"

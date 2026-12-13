@@ -31,7 +31,7 @@ spec:
       containers:
         - name: devserver-proxy
           # set <version> to the release tag you are deploying (see README.md).
-          image: fiorix/chan-gateway-devserver-proxy:<version>
+          image: hexcroft/chan-gateway-devserver-proxy:<version>
           # BIND_ADDR=0.0.0.0:7002 + TUNNEL_BIND_ADDR=0.0.0.0:7100 baked in;
           # URLs/tokens from ConfigMap/Secret.
           envFrom:
