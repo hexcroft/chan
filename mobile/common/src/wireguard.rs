@@ -1552,7 +1552,8 @@ pub(crate) fn invalidate_native<R: tauri::Runtime>(
     gateway: &str,
 ) {
     for id in state.invalidate_gateway_native(gateway) {
-        state.remove_devserver(&id);
+        let retired = state.remove_devserver(&id);
+        crate::navigation::leave_retired_connection(app, state, &id, retired.as_ref());
         stop_selected(app, state, &id);
     }
     crate::refresh_launcher(app, state);

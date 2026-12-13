@@ -20,6 +20,7 @@ pub mod ios_proxy_floor;
 pub(crate) mod last_window;
 pub(crate) mod mobile_auth;
 pub(crate) mod native_transfer;
+mod navigation;
 mod platform;
 pub(crate) mod revtunnel;
 pub mod runtime_capability;
@@ -1249,7 +1250,14 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
             .and_then(|window| window.url().ok());
         let _ = observe.send(url);
     }
-    let removed_wireguard = state.remove_devserver(id).is_some_and(|conn| {
+    let retired = state.remove_devserver(id);
+    // A full teardown takes "main" off the retired origin. A reconnect
+    // leaves it there: the page recovers in place once the connection is
+    // committed again, and a navigation home would supersede the reconnect.
+    if stop_wireguard_page {
+        navigation::leave_retired_connection(app, state, id, retired.as_ref());
+    }
+    let removed_wireguard = retired.is_some_and(|conn| {
         conn.gateway
             .as_ref()
             .is_some_and(|gateway| gateway.access.is_some())
@@ -2284,7 +2292,8 @@ pub(crate) async fn close_devserver_control_terminal<R: tauri::Runtime>(
 ) {
     let was_connected = state.devservers.is_connected(id);
     if was_connected {
-        state.remove_devserver(id);
+        let retired = state.remove_devserver(id);
+        navigation::leave_retired_connection(app, state, id, retired.as_ref());
     }
     // Closing a dead control terminal (the user read the death
     // reason) clears the reconnect block: the devserver is now ready
@@ -2297,7 +2306,6 @@ pub(crate) async fn close_devserver_control_terminal<R: tauri::Runtime>(
         embedded.reap_control_window(&label).await;
         embedded.signal_library_change();
     }
-    let _ = app;
 }
 
 pub(crate) async fn discard_devserver_window_in_state(

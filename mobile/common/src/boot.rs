@@ -232,6 +232,24 @@ pub fn run(
             let builder =
                 WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(build_url))
                     .title("Chan");
+            // Only native code chooses where "main" goes: a page's own
+            // navigation off the launcher and the connected devservers is
+            // cancelled, and a web, mail or phone link goes to the system
+            // opener. The WebView asks the same filter about native loads,
+            // the build URL included, so every native target is on its list.
+            let builder = {
+                let app_for_navigation = app.handle().clone();
+                let state_for_navigation = Arc::clone(&state_for_setup);
+                let gate = crate::navigation::ExternalOpenGate::default();
+                builder.on_navigation(move |url| {
+                    crate::navigation::filter_main(
+                        &app_for_navigation,
+                        &state_for_navigation,
+                        &gate,
+                        url,
+                    )
+                })
+            };
             #[cfg(feature = "diagnostic-log")]
             let builder = builder.initialization_script(LAUNCHER_FIRST_PAINT_SCRIPT);
             // iOS stacks a previous/next/Done bar on the software keyboard.
@@ -529,6 +547,42 @@ mod tests {
             .expect("boot installs the download hook on iOS");
         let build = setup.find("let main = builder.build()?;").unwrap();
         assert!(main < hook && hook < build);
+    }
+
+    /// Boot builds main with the navigation filter, unconditionally and
+    /// before it builds, so the build URL and every later load pass it. The
+    /// mock runtime never calls a navigation handler, so the filter is
+    /// pinned on the source.
+    #[test]
+    fn boot_filters_every_navigation_of_main() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let main = setup.find("WebviewWindowBuilder::new(").unwrap();
+        let filter = setup
+            .find(concat!(
+                "the build URL included, so every native target is on its list.\n",
+                "            let builder = {\n",
+                "                let app_for_navigation = app.handle().clone();\n",
+                "                let state_for_navigation = Arc::clone(&state_for_setup);\n",
+                "                let gate = crate::navigation::ExternalOpenGate::default();\n",
+                "                builder.on_navigation(move |url| {\n",
+                "                    crate::navigation::filter_main(\n",
+                "                        &app_for_navigation,\n",
+                "                        &state_for_navigation,\n",
+                "                        &gate,\n",
+                "                        url,\n",
+                "                    )\n",
+                "                })\n",
+                "            };\n",
+            ))
+            .expect("boot filters main's navigations");
+        let build = setup.find("let main = builder.build()?;").unwrap();
+        assert!(main < filter && filter < build);
+        assert_eq!(
+            setup.matches(".on_navigation(").count(),
+            1,
+            "main has one navigation filter"
+        );
     }
 
     #[tokio::test]

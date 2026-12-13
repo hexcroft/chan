@@ -2,9 +2,15 @@
 
 use tauri_plugin_opener::OpenerExt;
 
+/// Whether the system opener may take `url`: a web page, a mail address or a
+/// phone number. Any other scheme can reach another app or a local file.
+pub(crate) fn is_external_scheme(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https" | "mailto" | "tel")
+}
+
 fn validated_url(target: &str) -> Result<url::Url, String> {
     let url = url::Url::parse(target).map_err(|_| "invalid external URL".to_string())?;
-    if !matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
+    if !is_external_scheme(&url) {
         return Err("external links must use http, https, mailto or tel".into());
     }
     Ok(url)

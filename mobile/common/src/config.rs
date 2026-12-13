@@ -1247,6 +1247,12 @@ impl DevserverRegistry for DevserverConfigRegistry {
         }
         let entry = entry_from_devserver(ds, &self.conns, &self.connecting, &self.feed);
         store.save(&cfg).map_err(|e| e.to_string())?;
+        // A moved origin retires the old devserver's connection as a remove
+        // does, with the store released first.
+        drop(store);
+        if let Some(hook) = self.on_remove.get().filter(|_| origin_moved) {
+            std::mem::drop(hook(id));
+        }
         Ok(Some(entry))
     }
 
@@ -2392,6 +2398,52 @@ mod tests {
         assert!(fired.lock().unwrap().is_empty());
         // Real id: row dropped -> hook fires once with that id.
         assert!(reg.remove(&id).expect("remove ok"));
+        assert_eq!(fired.lock().unwrap().as_slice(), &[id]);
+    }
+
+    /// `update` fires the teardown hook once, with the row id, when the edit
+    /// moves the row's origin, and never for a same-origin edit.
+    #[test]
+    fn registry_update_fires_hook_only_when_the_origin_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let fired: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_cell: Arc<OnceLock<DevserverRemoveHook>> = Arc::new(OnceLock::new());
+        let fired_for_hook = Arc::clone(&fired);
+        hook_cell
+            .set(Arc::new(move |id: &str| {
+                fired_for_hook.lock().unwrap().push(id.to_string());
+                tauri::async_runtime::spawn(async {})
+            }))
+            .ok();
+        let reg = DevserverConfigRegistry::new(
+            Arc::clone(&store),
+            Arc::clone(&hook_cell),
+            Arc::new(crate::devserver::DevserverConns::default()),
+            empty_connecting(),
+            Arc::new(crate::DevserverFeed::default()),
+            Arc::new(crate::gateway::GatewayManager::default()),
+        );
+        let input = |port: u16, label: &str| DevserverInput {
+            host: "127.0.0.1".into(),
+            port,
+            label: Some(label.into()),
+            ..Default::default()
+        };
+        let id = reg.add(input(8787, "one")).expect("add").id;
+        // Same origin, other label: the connection stays.
+        assert!(reg
+            .update(&id, input(8787, "two"))
+            .expect("update")
+            .is_some());
+        assert!(fired.lock().unwrap().is_empty());
+        // Another port is another origin: the old connection is retired once.
+        assert!(reg
+            .update(&id, input(8788, "two"))
+            .expect("update")
+            .is_some());
         assert_eq!(fired.lock().unwrap().as_slice(), &[id]);
     }
 
