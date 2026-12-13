@@ -6198,8 +6198,8 @@ mod interruption {
         /// claim is written, the outcome is not.
         ClaimedCut,
         /// The worker is inside the account-delete settlement transaction,
-        /// its audit row inserted and its `DELETE FROM users` waiting on a
-        /// row lock the test holds.
+        /// its leading `SELECT id FROM users WHERE id = $1 FOR UPDATE` waiting
+        /// on a row lock the test holds.
         SettlementWrite,
         /// The sweeper's mark `UPDATE` has committed and its `DELETE` is
         /// waiting on a row lock the test holds on a stale row: the gap
@@ -6531,9 +6531,17 @@ mod interruption {
                 .await;
             }
             Point::SettlementWrite => {
-                eventually("a settlement DELETE waiting on the lock", reached, || {
-                    waiting_on_lock(&pool, &application_name, "DELETE FROM users")
-                })
+                eventually(
+                    "a settlement transaction waiting on the user row lock",
+                    reached,
+                    || {
+                        waiting_on_lock(
+                            &pool,
+                            &application_name,
+                            "SELECT id FROM users WHERE id = $1 FOR UPDATE",
+                        )
+                    },
+                )
                 .await;
             }
             Point::Sweep => {
