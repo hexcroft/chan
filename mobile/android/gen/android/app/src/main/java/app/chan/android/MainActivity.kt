@@ -51,6 +51,16 @@ class MainActivity : TauriActivity() {
 
     override fun onWebViewCreate(webView: WebView) {
         super.onWebViewCreate(webView)
+        // wry 0.57.0 registers the init scripts as document-start scripts,
+        // then evaluates them again in onPageStarted on every page its own
+        // handler did not serve, such as the loopback launcher, where Tauri's
+        // scripts throw redefining their properties. The registration keeps
+        // its own copies, so blanking the array removes only that second run.
+        // Without document-start support onPageStarted is the only run, so
+        // the array stays. wry 0.57.1 skips the second run itself.
+        if (webView is RustWebView && webView.isDocumentStartScriptEnabled) {
+            webView.initScripts.fill("")
+        }
         ChanAndroidBridge.attachWebView(webView)
         WebDownloads.attach(this, webView)
         this.webView = webView
