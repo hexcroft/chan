@@ -4,6 +4,16 @@
 
 set -euo pipefail
 
+# Git hooks export repository-local variables to their child processes. Clear
+# them before creating the isolated fixture repository.
+git_local_env_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r git_local_env_var; do
+    if [ -n "$git_local_env_var" ]; then
+        unset "$git_local_env_var"
+    fi
+done <<< "$git_local_env_vars"
+unset git_local_env_var git_local_env_vars
+
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT

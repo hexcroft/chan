@@ -28,6 +28,19 @@
 
 set -uo pipefail
 
+# Git hooks export repository-local variables to their child processes. Clear
+# them before creating the isolated fixture repository.
+if ! git_local_env_vars=$(git rev-parse --local-env-vars); then
+    echo "error: failed to list git local env vars" >&2
+    exit 1
+fi
+while IFS= read -r git_local_env_var; do
+    if [ -n "$git_local_env_var" ]; then
+        unset "$git_local_env_var"
+    fi
+done <<< "$git_local_env_vars"
+unset git_local_env_var git_local_env_vars
+
 # Each run supplies its own operator choices; keep the defaults independent of
 # the environment that invoked this contract.
 unset PKG COPR_RELEASE KEEP_CONTAINER REUSE_SRPM COPR_EL9_ROOTFS COPR_EL10_ROOTFS
