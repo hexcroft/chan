@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 /// pid. Either way every socket routes the `Close { path }` verb to the
 /// server, which acts by path -- so the first match is sufficient and we
 /// must NOT broadcast (once the first tenant unmounts, the rest 404). On
-/// Unix control sockets live in a validated `$XDG_RUNTIME_DIR` or the private
-/// `/tmp/chan-control-<uid>` fallback; on Windows they are named pipes.
+/// Unix the search covers the one directory a server started with this
+/// environment binds in ([`chan_shell::control_socket_search_dirs`]): a
+/// validated `$XDG_RUNTIME_DIR`, or else the private `/tmp/chan-control-<uid>`
+/// fallback. On Windows control sockets are named pipes.
 #[cfg(unix)]
 pub(super) async fn control_socket_for_pid(pid: u32) -> Option<PathBuf> {
     control_socket_for_pid_in_dirs(unix_control_socket_dirs(), pid, true).await
@@ -35,34 +37,16 @@ pub(super) async fn control_socket_for_workspace(
 
 #[cfg(unix)]
 fn unix_control_socket_dirs() -> Vec<PathBuf> {
-    let xdg_dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from);
-    unix_control_socket_dirs_at(Path::new("/tmp"), xdg_dir.as_deref(), |err| {
-        eprintln!("{err}")
-    })
+    chan_shell::control_socket_search_dirs(|err| eprintln!("{err}"))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn unix_control_socket_dirs_at(
     fallback_parent: &Path,
     xdg_dir: Option<&Path>,
-    mut report: impl FnMut(&std::io::Error),
+    report: impl FnMut(&std::io::Error),
 ) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(dir) = xdg_dir {
-        match chan_shell::validate_control_socket_dir(dir) {
-            Ok(()) => push_unique_path(&mut dirs, dir.to_path_buf()),
-            Err(err) => report(&err),
-        }
-    }
-    let fallback = chan_shell::control_socket_fallback_dir_at(fallback_parent);
-    match chan_shell::validate_control_socket_dir(&fallback) {
-        Ok(()) => push_unique_path(&mut dirs, fallback),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => report(&err),
-    }
-    dirs
+    chan_shell::control_socket_search_dirs_at(xdg_dir, fallback_parent, report)
 }
 
 #[cfg(windows)]
@@ -345,6 +329,62 @@ mod tests {
         assert!(!dirs.contains(&fallback));
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains(&fallback.display().to_string()));
+    }
+
+    /// A runtime directory and the per-user fallback beside it, both private,
+    /// under a short `/tmp` parent so a socket path in either fits `sun_path`.
+    #[cfg(unix)]
+    fn runtime_and_fallback_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::Builder::new()
+            .prefix("chan-cs-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let xdg = parent.path().join("run");
+        let fallback = chan_shell::control_socket_fallback_dir_at(parent.path());
+        for dir in [&xdg, &fallback] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        (parent, xdg, fallback)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_socket_discovery_searches_a_valid_runtime_dir_alone() {
+        // A server binds in a valid runtime directory and never in the
+        // fallback beside it, so a CLI given its own runtime directory must
+        // not reach a server another environment left in the fallback.
+        let (parent, xdg, fallback) = runtime_and_fallback_dirs();
+        let held = fallback.join("chan-control-4242-ef01.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&held).unwrap();
+        let mut errors = Vec::new();
+        let dirs = unix_control_socket_dirs_at(parent.path(), Some(&xdg), |err| {
+            errors.push(err.to_string());
+        });
+        assert_eq!(dirs, vec![xdg.clone()]);
+        assert!(errors.is_empty(), "a valid runtime dir emitted {errors:?}");
+        let found = dirs
+            .iter()
+            .find_map(|dir| control_socket_for_pid_in(dir, 4242, true));
+        assert_eq!(found, None, "the search reached {}", held.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_socket_discovery_reports_an_unsafe_runtime_dir_and_searches_the_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (parent, xdg, fallback) = runtime_and_fallback_dirs();
+        std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let mut errors = Vec::new();
+        let dirs = unix_control_socket_dirs_at(parent.path(), Some(&xdg), |err| {
+            errors.push(err.to_string());
+        });
+        assert_eq!(dirs, vec![fallback]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains(&xdg.display().to_string()), "{errors:?}");
     }
 
     /// A stub control server on a unix socket that answers every `Identify`
