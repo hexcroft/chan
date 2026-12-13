@@ -2355,6 +2355,14 @@ pub(crate) mod tests {
             app.listen(name, move |_| {
                 let _ = tx.send(name.into());
             });
+            // Tauri queues a listen that meets another thread's emit, and a
+            // test asserting no event on an unregistered listener would pass.
+            app.emit(name, "listener control").unwrap();
+            assert_eq!(
+                rx.try_recv(),
+                Ok(name.to_string()),
+                "{name} listener is live"
+            );
         }
         rx
     }
@@ -3349,6 +3357,14 @@ pub(crate) mod tests {
         app.listen(LAUNCHER_NOTICE, move |event| {
             let _ = tx.send(event.payload().into());
         });
+        // Tauri queues a listen that meets another thread's emit, and a test
+        // asserting no notice on an unregistered listener would pass.
+        app.emit(LAUNCHER_NOTICE, "listener control").unwrap();
+        assert_eq!(
+            rx.try_recv(),
+            Ok("\"listener control\"".to_string()),
+            "notice listener is live"
+        );
         rx
     }
 

@@ -3024,10 +3024,6 @@ mod tests {
             },
         );
         let app = tauri::test::mock_app();
-        let (signal, mut signals) = tokio::sync::mpsc::unbounded_channel();
-        app.listen(serve::SERVES_CHANGED, move |_| {
-            let _ = signal.send(());
-        });
         let lock = state.native_policy_lock(&id);
         let guard = lock.lock().await;
         let result = tokio::time::timeout(
@@ -3050,11 +3046,18 @@ mod tests {
         }
         let message = result.unwrap().expect_err("401 refuses the row connect");
         assert!(message.contains("sign-in is no longer valid"), "{message}");
-        tokio::time::timeout(std::time::Duration::from_secs(5), signals.recv())
-            .await
-            .expect("401 must start the gateway cascade before the row lock is released")
-            .expect("the gateway change listener remains live");
-        assert!(state.gateway_manager.view(gateway_id).is_none());
+        // The cascade removes the gateway runtime before it signals the rows,
+        // so the removal is the witness. A Rust listener is not one: Tauri
+        // queues an emit that meets another thread's emit until a later emit
+        // finds a Rust handler, and nothing else here would deliver it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.gateway_manager.view(gateway_id).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "401 must start the gateway cascade before the row lock is released"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         drop(guard);
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
