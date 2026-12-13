@@ -19,9 +19,19 @@ Every test process binds and looks for control and MCP sockets only in a private
 - The mechanism every test process shares, for example a test-support call that sets a private 0700 runtime directory before any server is built, which the desktop and mobile tests make too.
 - Whether a CLI child given its own runtime directory still searches the real fallback.
 
+## Decided
+
+On 2026-12-13 the owner left the shared mechanism to a proposal that works well on his Linux machine ("you can propose one that will work well on this machine"). This is that proposal, which the owner accepted the same day ("yes i accept the proposal").
+
+Read on that machine the same day: his running Chan has `XDG_RUNTIME_DIR=/run/user/1000`, while agent sandboxes there run with it unset, so their test servers fall back to `/tmp/chan-control-1000`. That directory held 170 entries, all but one dated 2026-12-05 to 2026-12-07, the v0.138.0 round's days: 26 per-pid window sockets and 72 stable devserver sockets with their locks. Every `chan` CLI on the machine searches that directory.
+
+- One resolver and one override. chan-shell, which already owns the control socket directory checks, resolves the process's runtime directory once: a process override if one is set, else the validated `XDG_RUNTIME_DIR`, else the fallback. The four sites that read `XDG_RUNTIME_DIR` themselves go through it: control and MCP sockets (`mcp_bridge`), the desktop handoff socket (`handoff.rs`), devserver discovery (`devserver_handoff.rs`) and the CLI's search (`control.rs`). A hidden test-support call sets the override to a private 0700 directory, `/tmp/chan-test-<pid>-<rand>` (short for `sun_path`), once per process, and removes earlier ones whose pid is dead. chan-server's own tests take it automatically through its `cfg(test)` resolution, replacing today's `TEST_SOCKET_DIR`; the desktop and mobile helpers that build a server make the call, since chan-server's `cfg(test)` does not reach them.
+- The gate pins it. The gate's Rust test step runs with `XDG_RUNTIME_DIR` set to a fresh, empty 0700 sentinel and fails if any entry appears there. The override wins over both the XDG directory and the fallback, so a server that misses it binds in the sentinel whatever the developer's session holds, and so does a spawned child that inherited the environment instead of being given its own directory. The check is broken once on purpose to capture its red. The real runtime directory is never handed to a test even when one is missed.
+- The CLI searches the fallback only when it has no valid XDG directory, which is where its own servers would bind. A `chan` child given a runtime directory then searches only that, with no test-only switch. The change seen outside tests: a CLI that has an XDG directory no longer finds a server started without one. On this machine that is a server started from a sandboxed agent session, which is the case this row removes.
+
 ## Acceptance
 
 - Whatever `XDG_RUNTIME_DIR` the test process inherits, unset or the session's own, a full test run binds no socket in `/tmp/chan-control-<uid>` or the real runtime directory, and a test pins that.
 - A `chan` child in a test searches only the directories its test gave it.
 
-Next: decide the shared mechanism.
+Next: build.
