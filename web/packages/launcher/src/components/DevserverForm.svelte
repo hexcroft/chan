@@ -17,8 +17,10 @@
   // `tailscale serve` fronts it), and the token comes with the pasted address:
   // the script and auto-hide controls stay greyed out, an address that is the
   // phone itself or plain http is refused with that hint, and so is a
-  // devserver without a token. An edit that moves the address to another
-  // origin needs the new devserver's token: the stored one is cleared.
+  // devserver without a token. On both desktop and phone, an edit that moves a
+  // tokened row's address to another origin needs the new devserver's token
+  // (or an explicit `?t=` clear on desktop): the stored token is cleared on a
+  // move.
   import { SquareTerminal } from "@lucide/svelte";
   import { isMobileAppShell } from "../state/capabilities";
   import { saveDevserver } from "../state/library.svelte";
@@ -71,20 +73,28 @@
         : "Enter an address like 127.0.0.1:8787 or https://host:port?t=…";
       return;
     }
+    const stored = target
+      ? parseAddress(target.url || `http://${target.host}:${target.port}`)?.url ?? ""
+      : "";
+    const nextOrigin = addressOrigin(parsed.url);
+    const prevOrigin = addressOrigin(stored);
+    const moved = target != null && (!nextOrigin || !prevOrigin || nextOrigin !== prevOrigin);
     if (isMobileAppShell) {
       const refusal = phoneAddressRefusal(parsed);
       if (refusal) {
         error = refusal;
         return;
       }
-      const stored = target ? target.url || `http://${target.host}:${target.port}` : "";
-      const moved = target != null && addressOrigin(parsed.url) !== addressOrigin(stored);
       if (!parsed.token && (moved || !target?.has_token)) {
         error = moved
           ? "A new address needs its token: paste it with …/?t=<token>, the token “chan devserver status --url” prints."
           : "Paste the address with its token (…/?t=<token>), the token “chan devserver status --url” prints.";
         return;
       }
+    } else if (moved && target?.has_token && parsed.token === undefined) {
+      error =
+        "A new address needs its token: paste it with ?t=<token>, or add ?t= to save without a token.";
+      return;
     }
     submitting = true;
     try {
@@ -95,9 +105,10 @@
           port: parsed.port,
           label: name.trim() || undefined,
           script: script.trim() || undefined,
-          // Write-only: an edit that leaves the Address as host:port carries no
-          // token, so the stored one is kept; a full URL with ?t replaces it,
-          // and an empty ?t= clears it.
+          // Write-only: a same-origin edit that leaves the Address bare carries
+          // no token so the stored one is kept; moving to another origin clears
+          // it unless a replacement `?t=` token is pasted, and an empty `?t=`
+          // clears it explicitly.
           token: parsed.token || undefined,
           clear_token: parsed.token === "" || undefined,
           auto_hide_control: autoHideControl,
