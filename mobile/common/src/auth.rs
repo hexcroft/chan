@@ -126,7 +126,7 @@ const REDEEM_TIMEOUT_SECS: u64 = 15;
 /// callback path also treats an over-age slot as absent.
 const SLOT_TTL: Duration = crate::gateway::GATEWAY_SIGNIN_TIMEOUT;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct StoredPat {
     pub id: String,
     pub secret: String,
@@ -134,6 +134,24 @@ pub struct StoredPat {
     /// RFC3339 timestamp, or empty when the token never expires.
     #[serde(default)]
     pub expires_at: String,
+}
+
+/// The secret, a gateway PAT or a direct devserver's bearer token, stays out
+/// of debug output and so out of any log line or assertion message.
+impl std::fmt::Debug for StoredPat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secret = if self.secret.is_empty() {
+            ""
+        } else {
+            "<redacted>"
+        };
+        f.debug_struct("StoredPat")
+            .field("id", &self.id)
+            .field("secret", &secret)
+            .field("label", &self.label)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Public view of the sign-in state. `secret` is intentionally never
@@ -475,9 +493,12 @@ pub fn direct_account(id: &str) -> String {
 pub fn load_direct_token(id: &str) -> Result<Option<String>, String> {
     #[cfg(test)]
     direct_token_test_op(id, "load")?;
-    Ok(load_for(&direct_account(id))?
+    let token = load_for(&direct_account(id))?
         .map(|pat| pat.secret)
-        .filter(|secret| !secret.is_empty()))
+        .filter(|secret| !secret.is_empty());
+    #[cfg(test)]
+    after_direct_token_load(id);
+    Ok(token)
 }
 
 /// Keep `token` as the bearer of the direct devserver row `id` in the
@@ -514,6 +535,7 @@ pub fn clear_direct_token(id: &str) -> Result<(), String> {
 struct DirectTokenSeams {
     ops: HashMap<String, Vec<&'static str>>,
     failures: std::collections::HashSet<(String, &'static str)>,
+    after_load: HashMap<String, Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(test)]
@@ -534,6 +556,42 @@ fn direct_token_test_op(id: &str, op: &'static str) -> Result<(), String> {
         return Err(format!("injected direct token {op} failure"));
     }
     Ok(())
+}
+
+/// Run the hook a test set on row `id`'s loads, outside the seams' lock so
+/// the hook may call the store itself.
+#[cfg(test)]
+fn after_direct_token_load(id: &str) {
+    let hook = direct_token_seams().after_load.get(id).cloned();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Run `hook` after each direct token load of row `id` has read its answer
+/// and before it returns it, on the loading thread, until the returned guard
+/// drops. A test uses it to act between a load and what its caller does next.
+#[cfg(test)]
+pub(crate) fn after_direct_token_load_for_test(
+    id: &str,
+    hook: impl Fn() + Send + Sync + 'static,
+) -> AfterDirectTokenLoad {
+    direct_token_seams()
+        .after_load
+        .insert(id.to_string(), Arc::new(hook));
+    AfterDirectTokenLoad(id.to_string())
+}
+
+/// Removes a row's load hook when the test scope exits.
+#[cfg(test)]
+#[must_use = "the hook lasts only while the guard lives"]
+pub(crate) struct AfterDirectTokenLoad(String);
+
+#[cfg(test)]
+impl Drop for AfterDirectTokenLoad {
+    fn drop(&mut self) {
+        direct_token_seams().after_load.remove(&self.0);
+    }
 }
 
 /// Every direct token call for row `id` so far, in call order: `"load"`,
@@ -1972,6 +2030,24 @@ pub(crate) mod tests {
             signin_error_message("quota_exceeded"),
             "sign-in failed in the browser: quota_exceeded"
         );
+    }
+
+    /// A stored PAT's debug output, as a log line or an assertion message
+    /// would show it, never holds its secret.
+    #[test]
+    fn stored_pat_debug_redacts_the_secret() {
+        let pat = StoredPat {
+            id: "pat-fr-debug".into(),
+            secret: "pat_fr_debug_secret".into(),
+            label: "phone".into(),
+            expires_at: String::new(),
+        };
+        let shown = format!("{pat:?}");
+        assert!(
+            !shown.contains("pat_fr_debug_secret"),
+            "the debug output holds the secret"
+        );
+        assert!(shown.contains("pat-fr-debug"), "the id is shown");
     }
 
     #[test]

@@ -2009,13 +2009,26 @@ fn grant_direct_origin<R: tauri::Runtime>(
 /// Drop the token flag of the direct devserver row `id` once the platform
 /// store turns out to hold no token for it, so the launcher stops reporting
 /// one and an edit can paste it again. Only a row still flagged changes.
-fn forget_missing_direct_token(state: &AppState, id: &str) {
+///
+/// The read that found no token ran without the registry's write lock
+/// ([`config::ConfigStore::direct_token_writes`]), which an edit holds from
+/// its store write to its save, so an edit may have stored a token since.
+/// The store is read again under that lock: a token found then is returned
+/// and the flag kept, and a failed read keeps the flag and is returned. Can
+/// block on the platform store and on an edit in flight, so a connect runs
+/// it off its task.
+fn forget_missing_direct_token(state: &AppState, id: &str) -> Result<Option<String>, String> {
+    let writes = state.store.lock().unwrap().direct_token_writes();
+    let _writes = writes.lock().unwrap();
+    if let Some(token) = auth::load_direct_token(id)? {
+        return Ok(Some(token));
+    }
     let mut store = state.store.lock().unwrap();
     let mut cfg = match store.get() {
         Ok(cfg) => cfg,
         Err(error) => {
             tracing::warn!(devserver = %id, %error, "reading the config to drop a missing token's flag failed");
-            return;
+            return Ok(None);
         }
     };
     let Some(ds) = cfg
@@ -2023,12 +2036,13 @@ fn forget_missing_direct_token(state: &AppState, id: &str) {
         .iter_mut()
         .find(|d| d.id == id && d.token_stored)
     else {
-        return;
+        return Ok(None);
     };
     ds.token_stored = false;
     if let Err(error) = store.save(&cfg) {
         tracing::warn!(devserver = %id, %error, "saving a missing token's flag failed");
     }
+    Ok(None)
 }
 
 /// Connect a devserver saved by address, as the person typed or pasted it:
@@ -2069,18 +2083,19 @@ async fn connect_direct_devserver_inner<R: tauri::Runtime>(
     };
     // A row the start could not migrate still carries its token in the
     // config; every other row's token is in the platform store, whose read
-    // may block for seconds, so it runs off this task.
+    // may block for seconds, so it runs off this task, as does the second
+    // read under the registry's write lock when the first finds none.
     let token = if token_stored {
         let row = id.to_string();
-        let loaded = tokio::task::spawn_blocking(move || auth::load_direct_token(&row))
-            .await
-            .map_err(|e| format!("reading the devserver token failed: {e}"))?;
+        let shared = Arc::clone(state);
+        let loaded = tokio::task::spawn_blocking(move || match auth::load_direct_token(&row) {
+            Ok(None) => forget_missing_direct_token(&shared, &row),
+            loaded => loaded,
+        })
+        .await
+        .map_err(|e| format!("reading the devserver token failed: {e}"))?;
         match loaded {
-            Ok(Some(token)) => token.trim().to_string(),
-            Ok(None) => {
-                forget_missing_direct_token(state, id);
-                String::new()
-            }
+            Ok(token) => token.unwrap_or_default().trim().to_string(),
             Err(error) => {
                 tracing::warn!(devserver = %id, %error, "reading a devserver token from the platform store failed");
                 return Err("devserver token unavailable".into());
@@ -8705,6 +8720,165 @@ mod tests {
             auth::load_direct_token(&id).unwrap().as_deref(),
             Some("tok")
         );
+        server.abort();
+    }
+
+    /// An edit that stores a token after a connect's read found none keeps
+    /// the row's flag: the flag goes only while the store still holds none.
+    #[test]
+    fn a_token_an_edit_stores_after_a_connect_found_none_keeps_the_flag() {
+        use chan_server::DevserverRegistry as _;
+        let (_dir, state) = test_state();
+        let id = save_direct_devserver(&state, "https://box.example.com:8787", "tok_fr_gone");
+        // The connect's read finds no token here, then an edit pastes one.
+        auth::clear_direct_token(&id).unwrap();
+        let reg = config::DevserverConfigRegistry::new(
+            Arc::clone(&state.store),
+            Arc::clone(&state.devserver_remove_hook),
+            Arc::clone(&state.devservers),
+            Arc::clone(&state.devserver_connecting),
+            Arc::clone(&state.devserver_feed),
+            Arc::clone(&state.gateway_manager),
+        );
+        reg.update(
+            &id,
+            chan_server::DevserverInput {
+                url: Some("https://box.example.com:8787".into()),
+                token: Some("tok_fr_fresh".into()),
+                ..Default::default()
+            },
+        )
+        .expect("update")
+        .expect("found");
+        let _ = forget_missing_direct_token(&state, &id);
+        let cfg = state.store.lock().unwrap().get().unwrap();
+        assert!(cfg.devservers[0].token_stored, "the flag is kept");
+        assert_eq!(
+            auth::load_direct_token(&id).unwrap().as_deref(),
+            Some("tok_fr_fresh")
+        );
+    }
+
+    /// A second read that fails keeps the flag for a later try.
+    #[test]
+    fn a_failed_second_read_keeps_the_flag() {
+        let (_dir, state) = test_state();
+        let id = save_direct_devserver(&state, "https://box.example.com:8787", "tok_fr_lost");
+        auth::clear_direct_token(&id).unwrap();
+        let failure = auth::fail_direct_token_for_test(&id, "load");
+        let _ = forget_missing_direct_token(&state, &id);
+        drop(failure);
+        let cfg = state.store.lock().unwrap().get().unwrap();
+        assert!(cfg.devservers[0].token_stored, "the flag is kept");
+    }
+
+    /// A connect whose read finds a flagged row's token missing waits for an
+    /// edit holding the registry's write lock, reads again, and connects with
+    /// the token the edit stored, keeping the flag.
+    #[tokio::test]
+    async fn a_connect_waits_for_an_edit_in_flight_and_uses_its_token() {
+        let (_dir, state) = test_state();
+        let accepted = Arc::new(Mutex::new("tok_fr_edit".to_string()));
+        let (addr, server) = fake_direct_devserver_accepting(
+            chan_server::devserver_api::DEVSERVER_API_PROTOCOL,
+            accepted,
+        )
+        .await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok_fr_missing");
+        auth::clear_direct_token(&id).unwrap();
+        admit_loopback_direct(&state);
+        let app = runtime_capability::tests::mock_mobile_app();
+        let (first_read, first_read_done) = std::sync::mpsc::channel();
+        let loads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let _hook = auth::after_direct_token_load_for_test(&id, {
+            let loads = Arc::clone(&loads);
+            move || {
+                if loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    first_read.send(()).unwrap();
+                }
+            }
+        });
+        // The edit holds the write lock from before the connect's first read
+        // until it has stored a token and flagged the row.
+        let writes = state.store.lock().unwrap().direct_token_writes();
+        let (held, edit_holds) = std::sync::mpsc::channel();
+        let edit = std::thread::spawn({
+            let state = Arc::clone(&state);
+            let id = id.clone();
+            move || {
+                let _edit_holds_writes = writes.lock().unwrap();
+                held.send(()).unwrap();
+                first_read_done.recv().unwrap();
+                auth::store_direct_token(&id, "tok_fr_edit").unwrap();
+                let mut store = state.store.lock().unwrap();
+                let mut cfg = store.get().unwrap();
+                cfg.devservers[0].token_stored = true;
+                store.save(&cfg).unwrap();
+            }
+        });
+        edit_holds.recv().unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone()),
+        )
+        .await
+        .expect("the connect settled")
+        .expect("the connect sends the edit's token");
+        edit.join().unwrap();
+
+        assert_eq!(
+            auth::direct_token_ops_for_test(&id),
+            ["store", "clear", "load", "store", "load"],
+            "the second read follows the edit's store write"
+        );
+        assert_eq!(
+            state.devservers.get(&id).expect("connected").token,
+            "tok_fr_edit"
+        );
+        let cfg = state.store.lock().unwrap().get().unwrap();
+        assert!(cfg.devservers[0].token_stored, "the flag is kept");
+        teardown_devserver_connection(app.handle(), &state, &id).await;
+        server.abort();
+    }
+
+    /// The second read runs under the registry's write lock, so no edit
+    /// lands between it and the flag's drop, and without the config lock, so
+    /// no config reader waits on the platform store.
+    #[tokio::test]
+    async fn the_second_read_holds_the_write_lock_and_not_the_config_lock() {
+        let (_dir, state) = test_state();
+        let (addr, server) =
+            fake_direct_devserver(chan_server::devserver_api::DEVSERVER_API_PROTOCOL).await;
+        let id = save_direct_devserver(&state, &format!("http://{addr}"), "tok_fr_absent");
+        auth::clear_direct_token(&id).unwrap();
+        admit_loopback_direct(&state);
+        let app = runtime_capability::tests::mock_mobile_app();
+        let writes = state.store.lock().unwrap().direct_token_writes();
+        let locks: Arc<Mutex<Vec<(bool, bool)>>> = Arc::default();
+        let _hook = auth::after_direct_token_load_for_test(&id, {
+            let store = Arc::clone(&state.store);
+            let locks = Arc::clone(&locks);
+            move || {
+                let writes_held =
+                    matches!(writes.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+                let store_free = store.try_lock().is_ok();
+                locks.lock().unwrap().push((writes_held, store_free));
+            }
+        });
+
+        let err = connect_devserver(app.handle().clone(), Arc::clone(&state), id.clone())
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("has no token"), "{err}");
+        assert_eq!(
+            *locks.lock().unwrap(),
+            [(false, true), (true, true)],
+            "(write lock held, config lock free) at each read"
+        );
+        let cfg = state.store.lock().unwrap().get().unwrap();
+        assert!(!cfg.devservers[0].token_stored, "the flag is dropped");
         server.abort();
     }
 

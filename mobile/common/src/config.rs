@@ -92,18 +92,19 @@ pub struct Devserver {
     pub gateway_devserver_id: Option<String>,
 }
 
-/// A legacy bearer token stays out of debug output and so out of any log
-/// line or assertion message that formats a row.
+/// A legacy bearer token, in its field or as a `t` in the address, stays out
+/// of debug output and so out of any log line or assertion message that
+/// formats a row.
 impl std::fmt::Debug for Devserver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let token = if self.token.is_empty() {
+        let token = if self.token.trim().is_empty() {
             ""
         } else {
             "<redacted>"
         };
         f.debug_struct("Devserver")
             .field("id", &self.id)
-            .field("url", &self.url)
+            .field("url", &display_devserver_url(&self.url))
             .field("script", &self.script)
             .field("label", &self.label)
             .field("token", &token)
@@ -538,6 +539,8 @@ impl Config {
 
 pub struct ConfigStore {
     path: PathBuf,
+    /// See [`ConfigStore::direct_token_writes`].
+    direct_token_writes: Arc<Mutex<()>>,
     #[cfg(test)]
     save_failure: Option<SaveFailure>,
     #[cfg(test)]
@@ -556,6 +559,7 @@ impl ConfigStore {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
             path: config_path()?,
+            direct_token_writes: Arc::default(),
             #[cfg(test)]
             save_failure: None,
             #[cfg(test)]
@@ -569,6 +573,7 @@ impl ConfigStore {
     pub(crate) fn at_path(path: PathBuf) -> Self {
         Self {
             path,
+            direct_token_writes: Arc::default(),
             save_failure: None,
             #[cfg(test)]
             read_failure: false,
@@ -625,6 +630,15 @@ impl ConfigStore {
             }
         }
         Ok(())
+    }
+
+    /// The lock that serializes changes to direct devserver tokens. A change
+    /// holds it from its platform store call to its config save, the store
+    /// call made without the store lock, so a reader that finds a flagged
+    /// row's token missing reads again under it before it drops the flag.
+    /// Lock it before the store lock and never while holding that one.
+    pub(crate) fn direct_token_writes(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.direct_token_writes)
     }
 
     /// The directory of the gateways' WireGuard key and client files:
@@ -795,8 +809,11 @@ pub struct DevserverConfigRegistry {
     /// Serializes `add`, `update` and `remove`, each held for the whole
     /// operation. They release the store lock around platform store calls,
     /// which can block for seconds, so `list` and connects never wait on
-    /// them; this lock keeps two edits from interleaving in that gap.
-    writes: Mutex<()>,
+    /// them; this lock keeps two edits from interleaving in that gap. It is
+    /// the store's [`ConfigStore::direct_token_writes`], so a connect that
+    /// finds a token missing waits for an edit in flight before it drops the
+    /// row's flag.
+    writes: Arc<Mutex<()>>,
     /// Filled (once the `AppHandle` exists) with the live-connection teardown;
     /// `remove` fires it after dropping a row so the HTTP `DELETE` reaps the
     /// same connection/windows the Tauri command does. Empty until then (and on
@@ -830,9 +847,10 @@ impl DevserverConfigRegistry {
         feed: Arc<crate::DevserverFeed>,
         gateway_manager: Arc<crate::gateway::GatewayManager>,
     ) -> Self {
+        let writes = store.lock().unwrap().direct_token_writes();
         Self {
             store,
-            writes: Mutex::new(()),
+            writes,
             on_remove,
             conns,
             connecting,
@@ -843,7 +861,7 @@ impl DevserverConfigRegistry {
 
     /// `add` for an endpoint not registered yet, with `writes` held: a pasted
     /// token goes into the platform store under the new id before the row is
-    /// saved, and comes out again if the save fails.
+    /// saved, and comes out again if the row is not saved.
     fn add_row(
         &self,
         url: String,
@@ -866,18 +884,31 @@ impl DevserverConfigRegistry {
             gateway_owner: None,
             gateway_devserver_id: None,
         };
-        let saved = {
+        // A failure carries whether the row is known to be absent from the
+        // file, the only case in which its token belongs to no row.
+        let unsaved = {
             let mut store = self.store.lock().unwrap();
             match store.get() {
                 Ok(mut cfg) => {
                     cfg.devservers.push(entry.clone());
-                    store.save(&cfg)
+                    match store.save(&cfg) {
+                        Ok(()) => None,
+                        Err(error) => {
+                            // A save can fail after its rename published the
+                            // row (a directory sync or permission error), and
+                            // an unreadable file cannot show that it did not.
+                            let absent = store
+                                .get()
+                                .is_ok_and(|cfg| !cfg.devservers.iter().any(|d| d.id == id));
+                            Some((error, absent))
+                        }
+                    }
                 }
-                Err(error) => Err(error),
+                Err(error) => Some((error, true)),
             }
         };
-        if let Err(error) = saved {
-            if token.is_some() {
+        if let Some((error, absent)) = unsaved {
+            if token.is_some() && absent {
                 clear_unsaved_token(&id);
             }
             return Err(error.to_string());
@@ -1056,8 +1087,14 @@ pub(crate) fn devserver_name(d: &Devserver) -> String {
     if !d.label.trim().is_empty() {
         return d.label.clone();
     }
-    let (host, port) = parse_devserver_url(&d.url).unwrap_or_else(|_| (d.url.clone(), 0));
+    let (host, port) = stored_host_port(&d.url);
     format!("{host}:{port}")
+}
+
+/// [`parse_devserver_url`] of a stored address, or, for one that does not
+/// parse, the address without its `t` bearer and port 0.
+fn stored_host_port(url: &str) -> (String, u16) {
+    parse_devserver_url(url).unwrap_or_else(|_| (display_devserver_url(url), 0))
 }
 
 /// Split a stored devserver URL into (host, port): the port defaults
@@ -1065,18 +1102,23 @@ pub(crate) fn devserver_name(d: &Devserver) -> String {
 /// `https://p1.proxy.chan.app` resolves without an explicit port. Bare
 /// `host:port` (no scheme) is rejected -- the launcher requires a
 /// `scheme://host` URL. The registry projects stored rows through this;
-/// the dial path's own parser lives in the devserver module.
+/// the dial path's own parser lives in the devserver module. Its errors name
+/// the URL without a `t` bearer.
 fn parse_devserver_url(url: &str) -> Result<(String, u16), String> {
-    let parsed =
-        url::Url::parse(url.trim()).map_err(|e| format!("invalid devserver URL {url:?}: {e}"))?;
+    let shown = || display_devserver_url(url);
+    let parsed = url::Url::parse(url.trim())
+        .map_err(|e| format!("invalid devserver URL {:?}: {e}", shown()))?;
     let host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| format!("devserver URL {url:?} has no host"))?
+        .ok_or_else(|| format!("devserver URL {:?} has no host", shown()))?
         .to_string();
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| format!("devserver URL {url:?} has no port and an unknown scheme"))?;
+    let port = parsed.port_or_known_default().ok_or_else(|| {
+        format!(
+            "devserver URL {:?} has no port and an unknown scheme",
+            shown()
+        )
+    })?;
     Ok((host, port))
 }
 
@@ -1116,8 +1158,8 @@ fn entry_from_devserver(
 ) -> DevserverEntry {
     // The desktop stores the dial URL (formed from the user's host+port); the wire
     // entry exposes host+port. A stored URL is always valid (add/update validate
-    // it), so the parse should not fail; fall back defensively to (raw, 0).
-    let (host, port) = parse_devserver_url(&d.url).unwrap_or_else(|_| (d.url.clone(), 0));
+    // it), so the parse should not fail; fall back defensively.
+    let (host, port) = stored_host_port(&d.url);
     // The self-reported OS, cached in the feed at connect (empty before the first
     // connect or from a devserver too old to report it).
     let (os, pretty_name) = feed.os_of(&d.id).unwrap_or_default();
@@ -1131,7 +1173,7 @@ fn entry_from_devserver(
         port,
         label: d.label.clone(),
         script: d.script.clone(),
-        has_token: d.token_stored || !d.token.is_empty(),
+        has_token: d.token_stored || !d.token.trim().is_empty(),
         status: if conns.is_connected(&d.id) {
             // The connection record exists, but if this devserver's window/color
             // feed sockets have gone down (the post-sleep half-open zombie, N
@@ -1181,20 +1223,22 @@ fn entry_from_devserver(
 /// CLI-facing listing: the bearer lives in the platform store, reported on
 /// the wire only as `has_token`, and a URL the CLI registered as
 /// `http://host:port/?t=...` must not echo that token back through `chan
-/// devserver ls` or a refusal that lists candidates. Other query parameters
-/// and the path are kept.
+/// devserver ls` or a refusal that lists candidates. Other query parameters,
+/// the path and the fragment are kept. A parameter is `t` as
+/// [`url::Url::query_pairs`] reads it ([`is_token_pair`]), and a `?` inside
+/// the fragment starts no query.
 pub(crate) fn display_devserver_url(url: &str) -> String {
     let trimmed = url.trim();
-    let Some((base, query)) = trimmed.split_once('?') else {
-        return trimmed.to_string();
+    let (rest, fragment) = match trimmed.split_once('#') {
+        Some((rest, f)) => (rest, Some(f)),
+        None => (trimmed, None),
     };
-    let (query, fragment) = match query.split_once('#') {
-        Some((q, f)) => (q, Some(f)),
-        None => (query, None),
+    let Some((base, query)) = rest.split_once('?') else {
+        return trimmed.to_string();
     };
     let kept: Vec<&str> = query
         .split('&')
-        .filter(|pair| !pair.is_empty() && !pair.starts_with("t=") && *pair != "t")
+        .filter(|pair| !pair.is_empty() && !is_token_pair(pair))
         .collect();
     let mut out = base.to_string();
     if !kept.is_empty() {
@@ -1218,26 +1262,37 @@ pub(crate) fn endpoint_key(url: &str) -> Option<(String, String, u16)> {
     Some((scheme, host, port))
 }
 
+/// Whether one `&`-separated query pair is the `t` parameter: its key
+/// decoded as [`url::Url::query_pairs`] decodes it, so `%74=` is `t` too and
+/// the parameter [`url_token`] adopts is the one the address drops.
+fn is_token_pair(pair: &str) -> bool {
+    url::form_urlencoded::parse(pair.as_bytes())
+        .next()
+        .is_some_and(|(key, _)| key == "t")
+}
+
 /// Whether `url` carries a `t` query parameter, as [`display_devserver_url`]
 /// recognizes and drops it.
 fn url_carries_token(url: &str) -> bool {
-    let Some((_, query)) = url.trim().split_once('?') else {
+    let trimmed = url.trim();
+    let rest = trimmed.split_once('#').map_or(trimmed, |(rest, _)| rest);
+    let Some((_, query)) = rest.split_once('?') else {
         return false;
     };
-    let query = query.split_once('#').map_or(query, |(query, _)| query);
-    query
-        .split('&')
-        .any(|pair| pair.starts_with("t=") || pair == "t")
+    query.split('&').any(is_token_pair)
 }
 
-/// The value of the first `t` query parameter of `url`, trimmed, when it is
-/// not blank.
+/// The trimmed value of the first `t` query parameter of `url` that is not
+/// blank, so a blank `t` ahead of the real one does not hide it.
 fn url_token(url: &str) -> Option<String> {
     url::Url::parse(url.trim())
         .ok()?
         .query_pairs()
-        .find_map(|(key, value)| (key == "t").then(|| value.trim().to_string()))
-        .filter(|token| !token.is_empty())
+        .find_map(|(key, value)| {
+            (key == "t")
+                .then(|| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
 }
 
 /// Split a normalized devserver address into the URL to store, without any
@@ -1313,7 +1368,9 @@ struct LegacyToken {
     id: String,
     token: String,
     url: String,
-    /// The secret to move: the legacy `token`, else the address's `t`.
+    /// The secret to move: the legacy `token`, else the address's `t`. None
+    /// for a row already flagged, whose platform store entry is newer than
+    /// anything the file still holds, and for a row whose leftovers are blank.
     secret: Option<String>,
 }
 
@@ -1323,7 +1380,9 @@ struct LegacyToken {
 /// exists and before anything reads or saves the config. A row whose store
 /// write fails keeps its token in the file, so a connect still finds it, and
 /// the next start tries again; a store write that a crash kept from its save
-/// is written again with the same value. Returns the rows moved.
+/// is written again with the same value. A flagged row's leftovers, and blank
+/// ones, are dropped from the file without a store call. Returns the rows
+/// moved.
 pub(crate) fn migrate_direct_tokens(store: &Mutex<ConfigStore>) -> io::Result<usize> {
     let found: Vec<LegacyToken> = {
         let store = store.lock().unwrap();
@@ -1333,12 +1392,14 @@ pub(crate) fn migrate_direct_tokens(store: &Mutex<ConfigStore>) -> io::Result<us
             .into_iter()
             .filter_map(|d| {
                 let legacy = d.token.trim();
-                let secret = if legacy.is_empty() {
+                let secret = if d.token_stored {
+                    None
+                } else if legacy.is_empty() {
                     url_token(&d.url)
                 } else {
                     Some(legacy.to_string())
                 };
-                if secret.is_none() && !url_carries_token(&d.url) {
+                if secret.is_none() && d.token.is_empty() && !url_carries_token(&d.url) {
                     return None;
                 }
                 Some(LegacyToken {
@@ -1384,10 +1445,10 @@ pub(crate) fn migrate_direct_tokens(store: &Mutex<ConfigStore>) -> io::Result<us
             d.url = split_url_token(&d.url).0;
             migrated += 1;
             changed = true;
-        } else if url_carries_token(&d.url) && (d.token_stored || url_token(&d.url).is_none()) {
-            // The address's `t` is not the only copy of a secret: the
-            // platform store already holds this row's token, or the `t` is
-            // blank.
+        } else if row.secret.is_none() {
+            // Nothing here is the only copy of a secret: the platform store
+            // already holds this row's token, or what is left is blank.
+            d.token.clear();
             d.url = split_url_token(&d.url).0;
             changed = true;
         }
@@ -1476,6 +1537,16 @@ impl DevserverRegistry for DevserverConfigRegistry {
         if let Some(script) = input.script {
             row.script = script;
         }
+        // The stored address keeps a `t` only while it is the only copy of
+        // the row's token: an unmigrated row merged without a new one. Any
+        // other `t` is a stale secret left in the file in clear.
+        if token.is_some()
+            || row.token_stored
+            || !row.token.trim().is_empty()
+            || url_token(&row.url).is_none()
+        {
+            row.url = split_url_token(&row.url).0;
+        }
         if token.is_some() {
             row.token.clear();
             row.token_stored = true;
@@ -1545,7 +1616,7 @@ impl DevserverRegistry for DevserverConfigRegistry {
     }
 
     fn remove(&self, id: &str) -> Result<bool, String> {
-        {
+        let removed = {
             let _writes = self.writes.lock().unwrap();
             let exists = {
                 let store = self.store.lock().unwrap();
@@ -1565,16 +1636,31 @@ impl DevserverRegistry for DevserverConfigRegistry {
             if cfg.devservers.len() == before {
                 return Ok(false);
             }
-            store.save(&cfg).map_err(|e| e.to_string())?;
-        }
+            match store.save(&cfg) {
+                Ok(()) => Ok(true),
+                // A save can fail after its rename dropped the row from the
+                // file (a directory sync or permission error). A row a
+                // readback shows gone still gets its teardown below, so no
+                // live connection outlasts it; an unreadable file shows
+                // nothing and gets none.
+                Err(error)
+                    if store
+                        .get()
+                        .is_ok_and(|cfg| !cfg.devservers.iter().any(|d| d.id == id)) =>
+                {
+                    Err(error.to_string())
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        };
         // Row dropped: reap any live connection/windows so the HTTP DELETE
-        // matches the Tauri command's teardown. The store lock is released
-        // above first -- the teardown locks the other AppState maps, never the
-        // store. A no-op when the devserver wasn't connected.
+        // matches the Tauri command's teardown. The store lock and `writes`
+        // are released above first -- the teardown locks the other AppState
+        // maps, never the store. A no-op when the devserver wasn't connected.
         if let Some(hook) = self.on_remove.get() {
             std::mem::drop(hook(id));
         }
-        Ok(true)
+        removed
     }
 }
 
@@ -3485,6 +3571,513 @@ mod tests {
         assert!(
             !text.contains("\"token\""),
             "the config file has a token field"
+        );
+    }
+
+    /// The registry's edits hold the store's direct token lock, the one a
+    /// connect that finds a token missing reads again under.
+    #[test]
+    fn registry_edits_take_the_stores_direct_token_lock() {
+        let (_dir, _path, store, reg) = token_registry();
+        let shared = store.lock().unwrap().direct_token_writes();
+        assert!(Arc::ptr_eq(&reg.writes, &shared));
+    }
+
+    // --- direct tokens: address parsing, merges, migration, failed saves ---
+
+    /// The address helpers read `t` as `url::Url::query_pairs` does: a
+    /// percent-encoded key is `t`, a blank `t` does not hide a later one, and
+    /// a `?` inside the fragment starts no query.
+    #[test]
+    fn url_helpers_read_the_t_parameter_as_url_parsing_does() {
+        let cases: [(&str, &str, Option<&str>); 5] = [
+            (
+                "https://p1.example.com:8787/?%74=tok_fr_pct_q",
+                "https://p1.example.com:8787/",
+                Some("tok_fr_pct_q"),
+            ),
+            (
+                "https://p2.example.com:8787/?x=1&%74=tok_fr_pct_amp",
+                "https://p2.example.com:8787/?x=1",
+                Some("tok_fr_pct_amp"),
+            ),
+            (
+                "https://e1.example.com:8787/?t=&t=tok_fr_second",
+                "https://e1.example.com:8787/",
+                Some("tok_fr_second"),
+            ),
+            (
+                "https://e2.example.com:8787/?t=%20&t=tok_fr_second_blank",
+                "https://e2.example.com:8787/",
+                Some("tok_fr_second_blank"),
+            ),
+            (
+                "https://f.example.com:8787/#frag?t=foo",
+                "https://f.example.com:8787/#frag?t=foo",
+                None,
+            ),
+        ];
+        for (case, (url, shown, token)) in cases.into_iter().enumerate() {
+            assert_eq!(display_devserver_url(url), shown, "case {case}");
+            assert_eq!(url_carries_token(url), token.is_some(), "case {case}");
+            assert_eq!(url_token(url).as_deref(), token, "case {case}");
+            assert_eq!(
+                split_url_token(url),
+                (shown.to_string(), token.map(str::to_string)),
+                "case {case}"
+            );
+        }
+    }
+
+    /// An add or an edit takes the token of an address whose `t` is
+    /// percent-encoded or follows a blank one and keeps none of it in the
+    /// file; a `t` inside the fragment is no token and stays.
+    #[test]
+    fn add_and_update_take_the_t_parameter_as_url_parsing_does() {
+        let cases: [(&str, &str, &str, Option<&str>); 5] = [
+            ("p1", "/?%74=tok_fr_rw_pct_q", "/", Some("tok_fr_rw_pct_q")),
+            (
+                "p2",
+                "/?x=1&%74=tok_fr_rw_pct_amp",
+                "/?x=1",
+                Some("tok_fr_rw_pct_amp"),
+            ),
+            (
+                "e1",
+                "/?t=&t=tok_fr_rw_second",
+                "/",
+                Some("tok_fr_rw_second"),
+            ),
+            (
+                "e2",
+                "/?t=%20&t=tok_fr_rw_second_blank",
+                "/",
+                Some("tok_fr_rw_second_blank"),
+            ),
+            ("f", "/#frag?t=foo", "/#frag?t=foo", None),
+        ];
+        for (case, (host, tail, kept, token)) in cases.into_iter().enumerate() {
+            let origin = format!("https://{host}.example.com:8787");
+            let (_dir, path, store, reg) = token_registry();
+            let added = reg
+                .add(DevserverInput {
+                    url: Some(format!("{origin}{tail}")),
+                    ..Default::default()
+                })
+                .expect("add");
+            let edited = reg
+                .add(DevserverInput {
+                    url: Some(format!("https://edit-{host}.example.com:8787/")),
+                    ..Default::default()
+                })
+                .expect("add")
+                .id;
+            let updated = reg
+                .update(
+                    &edited,
+                    DevserverInput {
+                        url: Some(format!("https://edit-{host}.example.com:8787{tail}")),
+                        ..Default::default()
+                    },
+                )
+                .expect("update")
+                .expect("found");
+            for (entry, origin) in [
+                (added, origin),
+                (updated, format!("https://edit-{host}.example.com:8787")),
+            ] {
+                assert_eq!(entry.has_token, token.is_some(), "case {case}");
+                assert_eq!(stored_token(&entry.id).as_deref(), token, "case {case}");
+                let row = stored_row(&store, &entry.id);
+                assert_eq!(row.url, format!("{origin}{kept}"), "case {case}");
+                assert_eq!(row.token_stored, token.is_some(), "case {case}");
+            }
+            if let Some(token) = token {
+                assert_no_token_at_rest(&path, token);
+            }
+        }
+    }
+
+    /// A start moves a token whose `t` is percent-encoded or follows a blank
+    /// one and keeps none of it in the file, so the next start finds nothing
+    /// to move; a `t` inside the fragment is no token and stays.
+    #[test]
+    fn migration_takes_the_t_parameter_as_url_parsing_does() {
+        let (_dir, path, store, _reg) = token_registry();
+        let moved: [(&str, &str, &str, &str); 4] = [
+            (
+                "ds-fr-mig-pct-q",
+                "https://p1.example.com:8787/?%74=tok_fr_mig_pct_q",
+                "https://p1.example.com:8787/",
+                "tok_fr_mig_pct_q",
+            ),
+            (
+                "ds-fr-mig-pct-amp",
+                "https://p2.example.com:8787/?x=1&%74=tok_fr_mig_pct_amp",
+                "https://p2.example.com:8787/?x=1",
+                "tok_fr_mig_pct_amp",
+            ),
+            (
+                "ds-fr-mig-second",
+                "https://e1.example.com:8787/?t=&t=tok_fr_mig_second",
+                "https://e1.example.com:8787/",
+                "tok_fr_mig_second",
+            ),
+            (
+                "ds-fr-mig-second-blank",
+                "https://e2.example.com:8787/?t=%20&t=tok_fr_mig_second_blank",
+                "https://e2.example.com:8787/",
+                "tok_fr_mig_second_blank",
+            ),
+        ];
+        let fragment = plain_row(
+            "ds-fr-mig-fragment",
+            "https://f.example.com:8787/#frag?t=foo",
+        );
+        let mut rows: Vec<Devserver> = moved
+            .iter()
+            .map(|(id, url, _, _)| plain_row(id, url))
+            .collect();
+        rows.push(fragment.clone());
+        seed_rows(&store, rows);
+        assert_eq!(migrate_direct_tokens(&store).unwrap(), moved.len());
+        assert!(token_ops(&fragment.id).is_empty());
+        assert_eq!(stored_row(&store, &fragment.id), fragment);
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (case, (id, _, url, token)) in moved.iter().enumerate() {
+            assert_eq!(token_ops(id), ["store"], "case {case}");
+            let row = stored_row(&store, id);
+            assert_eq!(row.url, *url, "case {case}");
+            assert!(row.token_stored, "case {case}");
+            assert!(
+                !text.contains(token),
+                "case {case}: the file holds the token"
+            );
+        }
+        // A second start finds nothing left to move or save.
+        store.lock().unwrap().fail_save_for_test(false, 0);
+        assert_eq!(migrate_direct_tokens(&store).unwrap(), 0);
+        for (case, (id, _, _, token)) in moved.iter().enumerate() {
+            assert_eq!(token_ops(id), ["store"], "case {case}");
+            assert_eq!(stored_token(id).as_deref(), Some(*token), "case {case}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    /// A same-endpoint add with a token onto a row whose address still holds
+    /// an older `t` drops that `t`, so a later start has nothing to move over
+    /// the new token.
+    #[test]
+    fn merge_with_a_token_onto_an_address_token_row_survives_migration() {
+        let (_dir, path, store, reg) = token_registry();
+        let id = "ds-fr-merge-url";
+        seed_rows(
+            &store,
+            vec![plain_row(
+                id,
+                "https://box.example.com:8787/?t=tok_fr_merge_old",
+            )],
+        );
+        let merged = reg
+            .add(DevserverInput {
+                url: Some("https://box.example.com:8787".into()),
+                token: Some("tok_fr_merge_new".into()),
+                ..Default::default()
+            })
+            .expect("add");
+        assert_eq!(merged.id, id, "the endpoint keeps its row");
+        assert_no_token_at_rest(&path, "tok_fr_merge_old");
+        migrate_direct_tokens(&store).unwrap();
+        assert_eq!(token_ops(id), ["store"]);
+        assert_eq!(stored_token(id).as_deref(), Some("tok_fr_merge_new"));
+        let row = stored_row(&store, id);
+        assert!(row.token_stored);
+        assert_eq!(row.url, "https://box.example.com:8787/");
+        assert_no_token_at_rest(&path, "tok_fr_merge_new");
+    }
+
+    /// A same-endpoint add without a token keeps an address's `t` only while
+    /// it is the row's only copy of its token, and drops it beside a stored
+    /// token, beside a legacy token field, and when it is blank.
+    #[test]
+    fn merge_without_a_token_keeps_an_address_t_only_as_the_only_copy() {
+        let (_dir, _path, store, reg) = token_registry();
+        let only_copy = plain_row(
+            "ds-fr-only-copy",
+            "https://a.example.com:8787/?t=tok_fr_only_copy",
+        );
+        let flagged = Devserver {
+            token_stored: true,
+            ..plain_row(
+                "ds-fr-flagged",
+                "https://b.example.com:8787/?t=tok_fr_flagged_stale",
+            )
+        };
+        let in_field = legacy_row(
+            "ds-fr-in-field",
+            "https://c.example.com:8787/?t=tok_fr_field_url",
+            "tok_fr_field",
+        );
+        let blank = plain_row("ds-fr-blank-t", "https://d.example.com:8787/?t=");
+        seed_rows(
+            &store,
+            vec![
+                only_copy.clone(),
+                flagged.clone(),
+                in_field.clone(),
+                blank.clone(),
+            ],
+        );
+        for host in ["a", "b", "c", "d"] {
+            reg.add(DevserverInput {
+                url: Some(format!("https://{host}.example.com:8787")),
+                label: Some("renamed".into()),
+                ..Default::default()
+            })
+            .expect("add");
+        }
+        let kept = stored_row(&store, &only_copy.id);
+        assert_eq!(kept.url, only_copy.url, "the only copy of a token stays");
+        assert_eq!(kept.label, "renamed");
+        for (row, url) in [
+            (&flagged, "https://b.example.com:8787/"),
+            (&in_field, "https://c.example.com:8787/"),
+            (&blank, "https://d.example.com:8787/"),
+        ] {
+            let merged = stored_row(&store, &row.id);
+            assert_eq!(merged.url, url, "{}", row.id);
+            assert_eq!(merged.token, row.token, "{}", row.id);
+            assert_eq!(merged.token_stored, row.token_stored, "{}", row.id);
+        }
+        for row in [&only_copy, &flagged, &in_field, &blank] {
+            assert!(token_ops(&row.id).is_empty(), "{}", row.id);
+        }
+    }
+
+    /// A start never moves what the file still holds over a flagged row's
+    /// stored token: the platform store's copy is the newer one. The
+    /// leftovers go from the file without a store call.
+    #[test]
+    fn migration_never_overwrites_a_flagged_rows_stored_token() {
+        let (_dir, path, store, _reg) = token_registry();
+        let in_field = "ds-fr-flagged-field";
+        let in_url = "ds-fr-flagged-url";
+        crate::auth::store_direct_token(in_field, "tok_fr_current_field").unwrap();
+        crate::auth::store_direct_token(in_url, "tok_fr_current_url").unwrap();
+        seed_rows(
+            &store,
+            vec![
+                Devserver {
+                    token: "tok_fr_stale_field".into(),
+                    token_stored: true,
+                    ..plain_row(in_field, "https://a.example.com:8787/")
+                },
+                Devserver {
+                    token_stored: true,
+                    ..plain_row(in_url, "https://b.example.com:8787/?t=tok_fr_stale_url")
+                },
+            ],
+        );
+        assert_eq!(migrate_direct_tokens(&store).unwrap(), 0);
+        assert_eq!(token_ops(in_field), ["store"]);
+        assert_eq!(token_ops(in_url), ["store"]);
+        assert_eq!(
+            stored_token(in_field).as_deref(),
+            Some("tok_fr_current_field")
+        );
+        assert_eq!(stored_token(in_url).as_deref(), Some("tok_fr_current_url"));
+        for (id, url) in [
+            (in_field, "https://a.example.com:8787/"),
+            (in_url, "https://b.example.com:8787/"),
+        ] {
+            let row = stored_row(&store, id);
+            assert!(row.token_stored, "{id}");
+            assert_eq!(row.token, "", "{id}");
+            assert_eq!(row.url, url, "{id}");
+        }
+        assert_no_token_at_rest(&path, "tok_fr_stale_field");
+        assert_no_token_at_rest(&path, "tok_fr_stale_url");
+    }
+
+    /// A row's debug output names its address without the `t` bearer, and a
+    /// blank legacy field reads as no token.
+    #[test]
+    fn devserver_debug_redacts_an_address_token() {
+        let row = Devserver {
+            token: "   ".into(),
+            ..plain_row(
+                "ds-fr-debug",
+                "https://box.example.com:8787/?t=tok_fr_debug_url&x=1",
+            )
+        };
+        let shown = format!("{row:?}");
+        assert!(
+            !shown.contains("tok_fr_debug_url"),
+            "the debug output holds the address token"
+        );
+        assert!(
+            shown.contains("url: \"https://box.example.com:8787/?x=1\""),
+            "the debug output drops more than the token"
+        );
+        assert!(
+            shown.contains("token: \"\""),
+            "a blank field reads as a token"
+        );
+    }
+
+    /// A whitespace-only legacy token is no token: the row reports none, and
+    /// a start drops the field without a store call.
+    #[test]
+    fn a_blank_legacy_token_reports_none_and_migrates_without_store_calls() {
+        let (_dir, path, store, reg) = token_registry();
+        let id = "ds-fr-blank-field";
+        seed_rows(
+            &store,
+            vec![legacy_row(id, "https://box.example.com:8787/", "   ")],
+        );
+        assert!(!reg.list()[0].has_token, "a blank legacy token is no token");
+        assert_eq!(migrate_direct_tokens(&store).unwrap(), 0);
+        assert!(token_ops(id).is_empty());
+        let row = stored_row(&store, id);
+        assert_eq!(row.token, "");
+        assert!(!row.token_stored);
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"token\""));
+        assert!(!reg.list()[0].has_token);
+    }
+
+    /// A stored address that does not parse is named without its `t` bearer
+    /// in the parse error, the launcher's name for the row and its entry.
+    #[test]
+    fn invalid_address_errors_and_fallbacks_hold_no_token() {
+        let cases = [
+            // An address that does not parse.
+            "https://?t=tok_fr_bad",
+            // One without a host.
+            "mailto:box?t=tok_fr_bad",
+            // One without a port or a scheme that implies one.
+            "foo://box.example.com/?t=tok_fr_bad",
+        ];
+        for (case, url) in cases.into_iter().enumerate() {
+            let err = parse_devserver_url(url).unwrap_err();
+            assert!(!err.contains("tok_fr_bad"), "case {case}: the error");
+            let name = devserver_name(&plain_row("ds-fr-bad-name", url));
+            assert!(!name.contains("tok_fr_bad"), "case {case}: the name");
+        }
+        let (_dir, _path, store, reg) = token_registry();
+        seed_rows(
+            &store,
+            vec![plain_row("ds-fr-bad-url", "https://?t=tok_fr_bad")],
+        );
+        let entry = &reg.list()[0];
+        assert!(!entry.host.contains("tok_fr_bad"), "the entry's host");
+        assert!(!entry.url.contains("tok_fr_bad"), "the entry's address");
+    }
+
+    /// A save that fails after its rename published the new row leaves the
+    /// row on disk, so its token stays in the platform store.
+    #[test]
+    fn add_whose_save_fails_after_publication_keeps_the_stored_token() {
+        let (_dir, _path, store, reg) = token_registry();
+        let id = "ds-fr-add-published";
+        name_next_devserver_id_for_test(id);
+        store.lock().unwrap().fail_save_for_test(true, 0);
+        let err = reg
+            .add(DevserverInput {
+                host: "box.example.com".into(),
+                port: 8787,
+                token: Some("tok_fr_add_published".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("injected config save failure"), "{err}");
+        assert_eq!(token_ops(id), ["store"]);
+        assert_eq!(stored_token(id).as_deref(), Some("tok_fr_add_published"));
+        assert!(stored_row(&store, id).token_stored);
+    }
+
+    /// A save that fails with a file that then cannot be read leaves it
+    /// unknown whether the row was published, so its token stays.
+    #[test]
+    fn add_whose_save_and_readback_fail_keeps_the_stored_token() {
+        let (_dir, path, store, reg) = token_registry();
+        let id = "ds-fr-add-unreadable";
+        name_next_devserver_id_for_test(id);
+        store.lock().unwrap().fail_save_and_readback_for_test();
+        let err = reg
+            .add(DevserverInput {
+                host: "box.example.com".into(),
+                port: 8787,
+                token: Some("tok_fr_add_unreadable".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err.contains("injected config save failure"), "{err}");
+        assert_eq!(token_ops(id), ["store"]);
+        assert_eq!(stored_token(id).as_deref(), Some("tok_fr_add_unreadable"));
+        let saved: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved
+            .devservers
+            .iter()
+            .any(|d| d.id == id && d.token_stored));
+    }
+
+    /// A failed save in `remove` tears the row's connection down only when a
+    /// readback shows the row gone from the file.
+    #[test]
+    fn remove_whose_save_fails_tears_down_only_a_row_gone_from_the_file() {
+        let hooked = || {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.json");
+            let store = Arc::new(Mutex::new(ConfigStore::at_path(path.clone())));
+            let fired: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let hook_cell: Arc<OnceLock<DevserverRemoveHook>> = Arc::new(OnceLock::new());
+            let fired_for_hook = Arc::clone(&fired);
+            hook_cell
+                .set(Arc::new(move |id: &str| {
+                    fired_for_hook.lock().unwrap().push(id.to_string());
+                    tauri::async_runtime::spawn(async {})
+                }))
+                .ok();
+            let reg = DevserverConfigRegistry::new(
+                Arc::clone(&store),
+                hook_cell,
+                Arc::new(crate::devserver::DevserverConns::default()),
+                Arc::new(Mutex::new(HashSet::new())),
+                Arc::new(crate::DevserverFeed::default()),
+                Arc::new(crate::gateway::GatewayManager::default()),
+            );
+            (dir, path, store, reg, fired)
+        };
+
+        // Before publication: the row stays, so its connection does too.
+        let (_dir, _path, store, reg, fired) = hooked();
+        let id = add_with_token(&reg, "box.example.com", "tok_fr_remove");
+        store.lock().unwrap().fail_save_for_test(false, 0);
+        let err = reg.remove(&id).unwrap_err();
+        assert!(err.contains("injected config save failure"), "{err}");
+        assert!(fired.lock().unwrap().is_empty());
+        assert!(stored_row(&store, &id).token_stored, "the row is kept");
+
+        // After publication: the row is gone, so its connection goes too.
+        store.lock().unwrap().fail_save_for_test(true, 0);
+        let err = reg.remove(&id).unwrap_err();
+        assert!(err.contains("injected config save failure"), "{err}");
+        assert_eq!(fired.lock().unwrap().as_slice(), &[id]);
+        assert!(store.lock().unwrap().get().unwrap().devservers.is_empty());
+
+        // An unreadable file shows nothing, so nothing is torn down.
+        let (_dir, path, store, reg, fired) = hooked();
+        let id = add_with_token(&reg, "box.example.com", "tok_fr_remove_unreadable");
+        store.lock().unwrap().fail_save_and_readback_for_test();
+        let err = reg.remove(&id).unwrap_err();
+        assert!(err.contains("injected config save failure"), "{err}");
+        assert!(fired.lock().unwrap().is_empty());
+        let saved: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            saved.devservers.is_empty(),
+            "the save published the removal"
         );
     }
 
