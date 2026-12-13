@@ -338,6 +338,9 @@ impl EmbeddedServer {
     /// drive; anything that needs the HTTP surface is out of its reach.
     #[cfg(test)]
     pub async fn for_tests(library: chan_workspace::Library) -> Self {
+        // Every tenant a test mounts binds its sockets in this process's
+        // private runtime directory, never beside the developer's chan.
+        chan_server::isolate_test_runtime_dir();
         let host = Arc::new(chan_server::WorkspaceHost::new(
             library,
             chan_server::route_builder(),
