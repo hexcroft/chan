@@ -710,18 +710,33 @@ fn origin_of(raw: &str) -> Result<String, String> {
     Ok(parsed.origin().ascii_serialization())
 }
 
-fn is_loopback_gateway_host(host: &str) -> bool {
-    let h = host
-        .trim_matches(|c| c == '[' || c == ']')
-        .to_ascii_lowercase();
-    if h == "localhost" || h == "localtest.me" || h.ends_with(".localtest.me") {
+/// True when `host` names the local loopback interface (`localhost`, a
+/// `127.0.0.0/8` IPv4 address, or IPv6 `::1`). Accepts bracketed IPv6
+/// literals as returned by `url::Url::host_str()`. Public DNS names such as
+/// `localtest.me` return `false` so credential gates fail closed on hosts
+/// that are not provably local.
+pub fn is_loopback_host(host: &str) -> bool {
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
-    // An IP counts only when the whole host PARSES as one and it is
-    // loopback: a prefix test like starts_with("127.") also accepts
-    // public DNS names such as `127.example.com` over cleartext.
-    h.parse::<std::net::IpAddr>()
+    host.parse::<std::net::IpAddr>()
         .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_loopback_gateway_host(host: &str) -> bool {
+    if is_loopback_host(host) {
+        return true;
+    }
+    // Gateway dev setups also use localtest.me wildcard subdomains over
+    // cleartext http; keep that waiver separate from `is_loopback_host`
+    // so public DNS names never pass strict loopback credential checks.
+    let h = host.to_ascii_lowercase();
+    h == "localtest.me" || h.ends_with(".localtest.me")
 }
 
 fn require_https_unless_loopback(raw: &str) -> Result<(), String> {
@@ -7009,5 +7024,71 @@ mod tests {
         assert!(age < Duration::from_secs(60), "fresh registration: {age:?}");
         assert!(conns.remove("ds1").is_some());
         assert_eq!(conns.registered_elapsed("ds1"), None);
+    }
+
+    #[test]
+    fn is_loopback_host_accepts_strict_loopback_and_rejects_other_hosts() {
+        for host in [
+            "127.0.0.1",
+            "127.0.1.1",
+            "127.255.255.254",
+            "localhost",
+            "LOCALHOST",
+            "::1",
+            "[::1]",
+            "[0:0:0:0:0:0:0:1]",
+        ] {
+            assert!(is_loopback_host(host), "expected loopback host: {host:?}");
+        }
+        for host in [
+            "10.0.0.2",
+            "dev.example.com",
+            "127.0.0.1.evil.example",
+            "127.example.com",
+            "localhost.evil.example",
+            "localhost.",
+            "foo.localhost",
+            "localtest.me",
+            "gw.localtest.me",
+            "0.0.0.0",
+            "::",
+            "[::]",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.1]",
+            "[127.0.0.1]",
+            "[localhost]",
+            "[[::1]]",
+            "[::1",
+            "::1]",
+            "",
+            " localhost ",
+        ] {
+            assert!(
+                !is_loopback_host(host),
+                "expected non-loopback host: {host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_loopback_gateway_host_allows_localtest_me_on_top_of_loopback() {
+        for host in [
+            "localtest.me",
+            "gw.localtest.me",
+            "127.0.0.1",
+            "[::1]",
+            "localhost",
+        ] {
+            assert!(
+                is_loopback_gateway_host(host),
+                "expected loopback gateway host: {host:?}"
+            );
+        }
+        for host in ["127.0.0.1.evil.example", "evil.localtest.me.example"] {
+            assert!(
+                !is_loopback_gateway_host(host),
+                "expected non-loopback gateway host: {host:?}"
+            );
+        }
     }
 }

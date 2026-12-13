@@ -940,6 +940,33 @@ pub(crate) fn display_devserver_url(url: &str) -> String {
     out
 }
 
+/// The canonical configured origin (`scheme://host[:port]`, omitting default
+/// ports) of a saved devserver URL, or `None` when it does not parse as an
+/// `http` or `https` URL. Direct dials still use `devserver::base_origin` over
+/// `http://`, while edit comparison keeps the configured scheme so moving
+/// between `http://` and `https://` clears any stored token.
+fn direct_origin_of(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let parsed = if trimmed.contains("://") {
+        url::Url::parse(trimmed).ok()?
+    } else {
+        let normalized = crate::devserver::normalize_devserver_url(trimmed).ok()?;
+        url::Url::parse(&normalized).ok()?
+    };
+    let default_port = match parsed.scheme() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let host = parsed.host_str().filter(|h| !h.is_empty())?;
+    let port = parsed.port_or_known_default()?;
+    if port == default_port {
+        Some(format!("{}://{host}", parsed.scheme()))
+    } else {
+        Some(format!("{}://{host}:{port}", parsed.scheme()))
+    }
+}
+
 /// The identity devserver `add` dedupes on: scheme + dial host + port.
 /// Query and path are excluded on purpose: a stored URL may carry a `?t=`
 /// bearer that a later register of the same endpoint omits, and the two
@@ -1044,6 +1071,10 @@ impl DevserverRegistry for DevserverConfigRegistry {
         let Some(ds) = cfg.devservers.iter_mut().find(|d| d.id == id) else {
             return Ok(None);
         };
+        let origin_moved = match (direct_origin_of(&ds.url), direct_origin_of(&url)) {
+            (Some(old), Some(new)) => old != new,
+            _ => true,
+        };
         ds.url = url;
         // label/script are full-replace (None/empty clears, which the display
         // path reads as "derive the label from the URL host" / "no script").
@@ -1051,9 +1082,12 @@ impl DevserverRegistry for DevserverConfigRegistry {
         ds.script = input.script.unwrap_or_default();
         // The auto-hide flag is full-replace like label/script (the edit form resubmits it).
         ds.auto_hide_control = input.auto_hide_control;
-        // Token is write-only: the edit form can't echo the stored secret, so
-        // blank/absent still means keep. `clear_token` is the explicit removal
-        // path; a pasted replacement token wins over the checkbox.
+        // Token is write-only: the edit form cannot echo the stored secret, so
+        // blank/absent means keep while the address keeps its origin. An edit
+        // that moves the origin clears it instead, since the token belongs to
+        // the old devserver and must not be sent to whatever answers the new
+        // address. `clear_token` is the explicit removal path; a pasted
+        // replacement token wins over both.
         let replacement_token = input
             .token
             .as_deref()
@@ -1061,7 +1095,7 @@ impl DevserverRegistry for DevserverConfigRegistry {
             .filter(|t| !t.is_empty());
         if let Some(tok) = replacement_token {
             ds.token = tok.to_string();
-        } else if input.clear_token {
+        } else if input.clear_token || origin_moved {
             ds.token.clear();
         }
         let entry = entry_from_devserver(ds, &self.conns, &self.connecting, &self.feed);
@@ -2493,8 +2527,32 @@ mod tests {
             })
             .expect("add")
             .id;
-        // Blank token + new url/label: token survives, the rest replace.
+        // Blank token + new label at the same address: token survives, the rest
+        // replace.
         let updated = reg
+            .update(
+                &id,
+                DevserverInput {
+                    host: "127.0.0.1".into(),
+                    port: 8787,
+                    label: Some("renamed".into()),
+                    token: None,
+                    ..Default::default()
+                },
+            )
+            .expect("update")
+            .expect("found");
+        assert_eq!(updated.host, "127.0.0.1");
+        assert_eq!(updated.port, 8787);
+        assert_eq!(updated.label, "renamed");
+        assert!(updated.has_token);
+        assert_eq!(
+            store.lock().unwrap().get().unwrap().devservers[0].token,
+            "tok_one"
+        );
+        // Blank token + an address that moves its origin: the token belongs to
+        // the old devserver, so it is cleared.
+        let moved = reg
             .update(
                 &id,
                 DevserverInput {
@@ -2507,20 +2565,31 @@ mod tests {
             )
             .expect("update")
             .expect("found");
-        assert_eq!(updated.host, "127.0.0.1");
-        assert_eq!(updated.port, 9000);
-        assert_eq!(updated.label, "renamed");
-        assert!(updated.has_token);
+        assert_eq!(moved.port, 9000);
+        assert!(!moved.has_token);
+        assert_eq!(store.lock().unwrap().get().unwrap().devservers[0].token, "");
+        // A token pasted with a moved address is kept.
+        reg.update(
+            &id,
+            DevserverInput {
+                host: "127.0.0.1".into(),
+                port: 9001,
+                token: Some("tok_moved".into()),
+                ..Default::default()
+            },
+        )
+        .expect("update")
+        .expect("found");
         assert_eq!(
             store.lock().unwrap().get().unwrap().devservers[0].token,
-            "tok_one"
+            "tok_moved"
         );
         // A non-blank token replaces it.
         reg.update(
             &id,
             DevserverInput {
                 host: "127.0.0.1".into(),
-                port: 9000,
+                port: 9001,
                 token: Some("tok_two".into()),
                 ..Default::default()
             },
@@ -2537,7 +2606,7 @@ mod tests {
                 &id,
                 DevserverInput {
                     host: "127.0.0.1".into(),
-                    port: 9000,
+                    port: 9001,
                     clear_token: true,
                     ..Default::default()
                 },
@@ -2546,6 +2615,167 @@ mod tests {
             .expect("found");
         assert!(!cleared.has_token);
         assert_eq!(store.lock().unwrap().get().unwrap().devservers[0].token, "");
+    }
+
+    #[test]
+    fn registry_update_clears_token_only_when_origin_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(ConfigStore {
+            path: dir.path().join("config.json"),
+        }));
+        let reg = DevserverConfigRegistry::new(
+            Arc::clone(&store),
+            Arc::new(OnceLock::new()),
+            Arc::new(crate::devserver::DevserverConns::default()),
+            empty_connecting(),
+            Arc::new(crate::DevserverFeed::default()),
+            Arc::new(crate::gateway::GatewayManager::default()),
+        );
+        let id = reg
+            .add(DevserverInput {
+                url: Some("https://box.example.com".into()),
+                token: Some("tok_initial".into()),
+                ..Default::default()
+            })
+            .expect("add")
+            .id;
+
+        // Same-origin label, script, and auto-hide edit keeps the stored token.
+        let same_label = reg
+            .update(
+                &id,
+                DevserverInput {
+                    url: Some("https://box.example.com".into()),
+                    label: Some("prod".into()),
+                    script: Some("ssh -N box".into()),
+                    auto_hide_control: true,
+                    ..Default::default()
+                },
+            )
+            .expect("update")
+            .expect("found");
+        assert!(same_label.has_token);
+        assert_eq!(
+            store.lock().unwrap().get().unwrap().devservers[0].token,
+            "tok_initial"
+        );
+
+        // Same-origin path, query, uppercase host, and explicit default port :443
+        // do not count as an origin move, so the token survives.
+        let same_path = reg
+            .update(
+                &id,
+                DevserverInput {
+                    url: Some("https://BOX.EXAMPLE.COM:443/sub/path?view=1".into()),
+                    label: Some("prod".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("update")
+            .expect("found");
+        assert!(same_path.has_token);
+        assert_eq!(
+            store.lock().unwrap().get().unwrap().devservers[0].token,
+            "tok_initial"
+        );
+
+        // Scheme move (https -> http) with no token pasted clears the token.
+        let scheme_move = reg
+            .update(
+                &id,
+                DevserverInput {
+                    url: Some("http://box.example.com:443".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("update")
+            .expect("found");
+        assert!(!scheme_move.has_token);
+        assert_eq!(store.lock().unwrap().get().unwrap().devservers[0].token, "");
+
+        // Re-seed token, then host move with no token pasted clears it.
+        reg.update(
+            &id,
+            DevserverInput {
+                url: Some("http://box.example.com:8787".into()),
+                token: Some("tok_host".into()),
+                ..Default::default()
+            },
+        )
+        .expect("update")
+        .expect("found");
+        let host_move = reg
+            .update(
+                &id,
+                DevserverInput {
+                    url: Some("http://other.example.com:8787".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("update")
+            .expect("found");
+        assert!(!host_move.has_token);
+        assert_eq!(store.lock().unwrap().get().unwrap().devservers[0].token, "");
+
+        // Re-seed token, then port move with no token pasted clears it.
+        reg.update(
+            &id,
+            DevserverInput {
+                url: Some("http://[::1]:8787".into()),
+                token: Some("tok_v6".into()),
+                ..Default::default()
+            },
+        )
+        .expect("update")
+        .expect("found");
+        // Equivalent IPv6 literal keeps the token.
+        let same_v6 = reg
+            .update(
+                &id,
+                DevserverInput {
+                    url: Some("http://[0:0:0:0:0:0:0:1]:8787/ws".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("update")
+            .expect("found");
+        assert!(same_v6.has_token);
+        assert_eq!(
+            store.lock().unwrap().get().unwrap().devservers[0].token,
+            "tok_v6"
+        );
+        // Port move on IPv6 clears the token.
+        let port_move = reg
+            .update(
+                &id,
+                DevserverInput {
+                    url: Some("http://[::1]:9000".into()),
+                    ..Default::default()
+                },
+            )
+            .expect("update")
+            .expect("found");
+        assert!(!port_move.has_token);
+        assert_eq!(store.lock().unwrap().get().unwrap().devservers[0].token, "");
+
+        // A pasted replacement token wins over both origin move and clear_token.
+        let replaced_on_move = reg
+            .update(
+                &id,
+                DevserverInput {
+                    url: Some("http://127.0.0.1:9001".into()),
+                    token: Some("tok_replacement".into()),
+                    clear_token: true,
+                    ..Default::default()
+                },
+            )
+            .expect("update")
+            .expect("found");
+        assert!(replaced_on_move.has_token);
+        assert_eq!(
+            store.lock().unwrap().get().unwrap().devservers[0].token,
+            "tok_replacement"
+        );
     }
 
     #[test]
