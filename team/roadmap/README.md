@@ -140,7 +140,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 
 | Item | State | Next |
 | --- | --- | --- |
-| [Tauri init runs twice on Android][tauriinit] | not started | read |
+| [Tauri init runs twice on Android][tauriinit] | landed | closed |
 | [desktop follow-ups][desktopfollow] | not started | build |
 | [mobile listener timeouts][mobiletimeouts] | landed | closed |
 | [test sockets in the real directory][testsockets] | not started | build |
