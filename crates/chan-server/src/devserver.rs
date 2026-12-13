@@ -5182,8 +5182,11 @@ mod tests {
             for dir in ["home", "chan", "run", "tmp"] {
                 std::fs::create_dir(root.path().join(dir)).unwrap();
             }
-            // A runtime dir that is not 0700 is rejected, and the child would
-            // bind in the shared per-user fallback instead.
+            // The child binds its sockets in a private directory of its own,
+            // not in the runtime dir it is given. That one is private as well
+            // (0700, as a runtime dir must be to validate), so a socket that
+            // missed the child's own directory would land in it rather than
+            // in the shared per-user fallback.
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(
@@ -12234,6 +12237,7 @@ mod tests {
             }
             return;
         }
+        crate::control_socket_diagnostics_tests::bind_in_the_given_runtime_dir();
         let home = PathBuf::from(std::env::var_os("CHAN_HOME").unwrap());
         let state = test_state(&home, "127.0.0.1:0".parse().unwrap());
         state

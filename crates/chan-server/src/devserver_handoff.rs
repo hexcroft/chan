@@ -198,8 +198,9 @@ pub enum Outcome {
 
 /// Resolve one stable per-instance discovery endpoint.
 ///
-/// Unix endpoints live at `$XDG_RUNTIME_DIR/chan-devserver/<16hex>.sock`, or
-/// `<tmp>/chan-devserver-<uid>/<16hex>.sock` without an XDG runtime dir. The
+/// Unix endpoints live at `<runtime>/chan-devserver/<16hex>.sock` in
+/// chan-shell's runtime directory (a test override, else `$XDG_RUNTIME_DIR`
+/// as given), or `<tmp>/chan-devserver-<uid>/<16hex>.sock` without one. The
 /// directory is created owner-only and rejected if another uid owns it.
 /// Windows uses a per-user named-pipe prefix plus the same stable hash.
 pub fn devserver_socket_path(library_id: &str, port: u16) -> Option<PathBuf> {
@@ -243,9 +244,7 @@ fn effective_uid() -> u32 {
 
 #[cfg(unix)]
 fn unix_discovery_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
+    crate::mcp_bridge::runtime_dir()
         .map(|dir| dir.join("chan-devserver"))
         .unwrap_or_else(|| std::env::temp_dir().join(format!("chan-devserver-{}", current_uid())))
 }

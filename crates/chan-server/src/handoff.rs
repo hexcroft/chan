@@ -502,23 +502,21 @@ pub struct DevserverSummary {
 }
 
 /// Resolve the well-known per-user socket path. Prefers
-/// `$XDG_RUNTIME_DIR/chan-desktop.sock` (a per-user dir the OS
-/// already 0700s on Linux); falls back to
-/// `<tmp>/chan-desktop-<uid>/chan-desktop.sock` on macOS, which has no
-/// XDG_RUNTIME_DIR -- an owner-only DIRECTORY in the sticky world-writable
-/// tmp, mirroring the devserver discovery dir, so a bare squattable node
-/// never sits in shared /tmp. Pure path resolution: the desktop bind side
-/// creates/validates the directory via [`ensure_well_known_socket_path`],
-/// the client side validates it without creating it. The name is kept short
-/// for the macOS `sun_path` 104-byte limit. Returns None on non-unix/windows.
+/// `<runtime>/chan-desktop.sock` in chan-shell's runtime directory (a test
+/// override, else `$XDG_RUNTIME_DIR` as given, a per-user dir the OS already
+/// 0700s on Linux); falls back to `<tmp>/chan-desktop-<uid>/chan-desktop.sock`
+/// without one, as on macOS -- an owner-only DIRECTORY in the sticky
+/// world-writable tmp, mirroring the devserver discovery dir, so a bare
+/// squattable node never sits in shared /tmp. Pure path resolution: the
+/// desktop bind side creates/validates the directory via
+/// [`ensure_well_known_socket_path`], the client side validates it without
+/// creating it. The name is kept short for the macOS `sun_path` 104-byte
+/// limit. Returns None on non-unix/windows.
 pub fn well_known_socket_path() -> Option<PathBuf> {
     #[cfg(unix)]
     {
-        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let dir = PathBuf::from(dir);
-            if !dir.as_os_str().is_empty() {
-                return Some(dir.join("chan-desktop.sock"));
-            }
+        if let Some(dir) = crate::mcp_bridge::runtime_dir() {
+            return Some(dir.join("chan-desktop.sock"));
         }
         Some(unix_no_xdg_desktop_dir().join("chan-desktop.sock"))
     }
@@ -564,10 +562,10 @@ fn unix_no_xdg_desktop_dir() -> PathBuf {
 }
 
 /// Whether the well-known path lives in the no-XDG fallback dir this module
-/// owns (as opposed to the OS-provisioned `$XDG_RUNTIME_DIR`).
+/// owns (as opposed to the runtime directory chan-shell resolves).
 #[cfg(unix)]
 fn uses_no_xdg_desktop_dir() -> bool {
-    std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|dir| dir.is_empty())
+    crate::mcp_bridge::runtime_dir().is_none()
 }
 
 /// Bind-side resolution of the well-known endpoint: on the unix no-XDG arm
