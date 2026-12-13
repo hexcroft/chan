@@ -794,7 +794,8 @@ pub fn emit_notice<R: tauri::Runtime>(
         Ok(()) => format!("ntc-{:02x}{:02x}", buf[0], buf[1]),
         Err(_) => format!("ntc-{:04x}", config::now_millis() as u16),
     };
-    let _ = app.emit(
+    let _ = crate::launcher_panel::emit_event(
+        app,
         LAUNCHER_NOTICE,
         &Notice {
             id,
@@ -1748,7 +1749,7 @@ pub(super) async fn resume_gateway_signin<R: tauri::Runtime>(
         label: Some(pat.label.clone()),
         expires_at: (!pat.expires_at.is_empty()).then(|| pat.expires_at.clone()),
     };
-    let _ = app.emit(auth::AUTH_CHANGED, &status);
+    let _ = crate::launcher_panel::emit_event(&app, auth::AUTH_CHANGED, &status);
     if let Err(error) =
         connect_with_pat(&app, &state, &gateway_id, &attempt, &discovery, pat, true).await
     {
@@ -1776,7 +1777,7 @@ pub(super) fn fail_gateway_signin<R: tauri::Runtime>(
         rt.last_error = Some(message.into());
     }
     drop(live);
-    let _ = app.emit(auth::AUTH_ERROR, message);
+    let _ = crate::launcher_panel::emit_event(app, auth::AUTH_ERROR, message);
     signal_rows_changed(app, state);
 }
 

@@ -1261,7 +1261,8 @@ fn spawn_devserver_workspace_poll(
             match devserver::fetch_workspaces(&conn).await {
                 Ok(rows) => {
                     if unreachable && state.devservers.is_connected(&id) {
-                        let _ = app.emit(DEVSERVER_CONTROL_RESTORED_EVENT, id.clone());
+                        let _ =
+                            launcher_panel::emit_event(&app, DEVSERVER_CONTROL_RESTORED_EVENT, &id);
                     }
                     unreachable = false;
                     // Recovery: the transport answers again, so the rows the
@@ -1284,7 +1285,11 @@ fn spawn_devserver_workspace_poll(
                 Err(e) => {
                     tracing::debug!(devserver = %id, error = %e, "polling devserver workspaces failed");
                     if !unreachable && state.devservers.is_connected(&id) {
-                        let _ = app.emit(DEVSERVER_CONTROL_ATTENTION_EVENT, id.clone());
+                        let _ = launcher_panel::emit_event(
+                            &app,
+                            DEVSERVER_CONTROL_ATTENTION_EVENT,
+                            &id,
+                        );
                     }
                     // The transport stopped answering: hide this devserver's
                     // workspace + window rows from the launcher immediately so
@@ -1708,7 +1713,7 @@ fn mark_devserver_control_exited(app: &tauri::AppHandle, state: &AppState, id: &
     // Flash the launcher's control row. The label ("connection closed" vs "not
     // responding") is the launcher's call, keyed on the devserver's now-`false`
     // connected status; this event only drives the flash.
-    let _ = app.emit(DEVSERVER_CONTROL_ATTENTION_EVENT, id.to_string());
+    let _ = launcher_panel::emit_event(app, DEVSERVER_CONTROL_ATTENTION_EVENT, id);
     refresh_launcher(app, state);
 }
 
@@ -3983,8 +3988,8 @@ fn spawn_launch_update_check(_app: tauri::AppHandle) {
 /// Linux AppImage: dismissing the dialog simply applies it on the next launch)
 /// or staged for the installer that runs on restart (Windows). The event is
 /// broadcast once the launcher is shown, so a launcher the show had to build
-/// has loaded and subscribed; `launcher_panel::install` forwards it to every
-/// launcher.
+/// has loaded and subscribed; `launcher_panel::emit_event` delivers it directly
+/// to every launcher.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn notify_desktop_update_ready(app: &tauri::AppHandle, version: &str, installed: bool) {
     let app = app.clone();
@@ -3994,7 +3999,7 @@ fn notify_desktop_update_ready(app: &tauri::AppHandle, version: &str, installed:
     };
     tauri::async_runtime::spawn(async move {
         launcher_panel::show_for_attention(&app).await;
-        let _ = app.emit(DESKTOP_UPDATE_READY_EVENT, payload);
+        let _ = launcher_panel::emit_event(&app, DESKTOP_UPDATE_READY_EVENT, &payload);
     });
 }
 
@@ -5214,13 +5219,11 @@ async fn show_computers_for_window(
 
 /// Abandon the devserver backing a workspace window (the disconnect overlay's
 /// Abandon button). A devserver window's label is `<library_id>::<window_id>`;
-/// resolve it through the same cached label lookup Reconnect uses, then reveal
-/// the launcher (it hides, not destroys) and tear the devserver down directly
-/// in Rust. Kill-then-act: the teardown's control-terminal reap kills a
-/// still-running connect script synchronously before the connection state and
-/// workspace windows drop with it. The `devserver-abandon` event still fires so
-/// the launcher refreshes its row. Inert on a local window, or when no
-/// devserver matches the library.
+/// resolve it through the same cached label lookup Reconnect uses, then call
+/// `teardown_devserver_connection`. Kill-then-act: the teardown reaps the
+/// control terminal (killing a still-running connect script), drops the
+/// connection state and workspace windows, and signals the launcher feed to
+/// refresh. Inert on a local window, or when no devserver matches the library.
 #[tauri::command]
 async fn abandon_devserver_for_window(
     app: tauri::AppHandle,
@@ -5229,12 +5232,11 @@ async fn abandon_devserver_for_window(
 ) -> Result<(), String> {
     let devserver_id = devserver_id_for_window_label(&state.devserver_feed, window.label());
     if let Some(id) = devserver_id {
-        // Tear down directly in Rust so Abandon works even when the launcher is
-        // not listening for the event. The teardown covers every control-run
-        // state: reaping the control terminal kills a still-running connect
-        // script, and is a no-op on an exited or absent one.
+        // Teardown covers every control-run state: reaping the control
+        // terminal kills a still-running connect script and is a no-op on an
+        // exited or absent one, then drops connection state and workspace
+        // windows and signals the launcher feed to refresh.
         teardown_devserver_connection(&app, &state, &id).await;
-        let _ = app.emit("devserver-abandon", id);
     }
     Ok(())
 }
@@ -6223,9 +6225,6 @@ fn main() {
         })
         .setup(move |app| {
             install_app_menu(app.handle())?;
-            // The launcher webviews live outside Tauri; this forwards the
-            // events the launcher listens to into each of them.
-            launcher_panel::install(app.handle());
             // Every window repaints after a display wake (wake_repaint.rs).
             #[cfg(target_os = "macos")]
             wake_repaint::install(app.handle());

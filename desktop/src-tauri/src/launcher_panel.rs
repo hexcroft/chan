@@ -16,8 +16,9 @@
 //! stops a window holding two webviews from resolving as a `WebviewWindow`.
 //! Outside Tauri the launcher webview has no Tauri IPC, so launcher_ipc.js
 //! gives the page the calls its desktop module makes, and this module
-//! answers exactly the commands in `LauncherCommand`, forwards exactly the
-//! events in `FORWARDED_EVENTS` and sends one host's launcher alone the card
+//! answers exactly the commands in `LauncherCommand`, delivers the events in
+//! `FORWARDED_EVENTS` directly into every launcher (alongside the Tauri event
+//! bus) through `emit_event`, and sends one host's launcher alone the card
 //! event, `SHOW_CARD_EVENT`.
 //!
 //! Off macOS a window wears the launcher menubar while its launcher shows,
@@ -53,7 +54,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
-use tauri::{AppHandle, Listener, Manager, WebviewWindow, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
 
 use crate::{serve, window_ops, AppState, ZoomAction};
 
@@ -82,8 +83,8 @@ pub(crate) const MENU_CHORD_ITEMS: [&str; 3] =
 #[cfg(any(windows, test))]
 const MENU_CHORDS_GLOBAL: &str = "window.__chanLauncherMenuChords";
 
-/// The events the launcher subscribes to (web-launcher App.svelte), forwarded
-/// from the app's event bus into every launcher.
+/// The events the launcher subscribes to (web-launcher App.svelte), delivered
+/// directly into every launcher by [`emit_event`] alongside the Tauri event bus.
 pub(crate) const FORWARDED_EVENTS: [&str; 7] = [
     "devserver-control-attention",
     "devserver-control-restored",
@@ -191,31 +192,57 @@ pub(crate) fn toggle_target(focused: Option<&str>) -> ToggleTarget {
     }
 }
 
-/// Wire the app's event bus to the launchers: each forwarded event reaches
-/// every launcher as it would a Tauri listener. Called once at setup.
-pub(crate) fn install(app: &AppHandle) {
-    for event in FORWARDED_EVENTS {
-        let app_for_event = app.clone();
-        app.listen_any(event, move |emitted| {
-            let payload = match emitted.payload().trim() {
-                "" => "null".to_string(),
-                payload => payload.to_string(),
-            };
-            let js = format!(
-                "window.__chanLauncherHost&&window.__chanLauncherHost.emit({},{payload});",
-                serde_json::json!(event)
-            );
-            let _ = app_for_event.run_on_main_thread(move || {
-                LAUNCHERS.with(|launchers| {
-                    if let Ok(launchers) = launchers.try_borrow() {
-                        for webview in launchers.values() {
-                            let _ = webview.evaluate_script(&js);
-                        }
-                    }
-                });
-            });
+#[cfg(test)]
+struct TestLauncherSink(Arc<dyn Fn(&str) + Send + Sync>);
+
+fn forwarded_event_js(event: &str, payload_json: &str) -> String {
+    let payload = match payload_json.trim() {
+        "" => "null",
+        trimmed => trimmed,
+    };
+    format!(
+        "window.__chanLauncherHost&&window.__chanLauncherHost.emit({},{payload});",
+        serde_json::json!(event)
+    )
+}
+
+fn deliver_js<R: tauri::Runtime>(app: &AppHandle<R>, js: String) {
+    #[cfg(test)]
+    let app_for_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(test)]
+        if let Some(sink) = app_for_main.try_state::<TestLauncherSink>() {
+            (sink.0)(&js);
+        }
+        LAUNCHERS.with(|launchers| {
+            if let Ok(launchers) = launchers.try_borrow() {
+                for webview in launchers.values() {
+                    let _ = webview.evaluate_script(&js);
+                }
+            }
         });
-    }
+    });
+}
+
+/// Deliver a launcher-subscribed event directly into every live launcher
+/// webview and emit it on the Tauri event bus.
+///
+/// Direct delivery avoids subscribing to Tauri's event bus with a listener
+/// callback, so launcher updates cannot park behind another thread holding
+/// Tauri's listener mutex.
+pub(crate) fn emit_event<R: tauri::Runtime, S: serde::Serialize + ?Sized>(
+    app: &AppHandle<R>,
+    event: &str,
+    payload: &S,
+) -> tauri::Result<()> {
+    debug_assert!(
+        FORWARDED_EVENTS.contains(&event),
+        "{event} is not in FORWARDED_EVENTS"
+    );
+    let payload_json = serde_json::to_string(payload)?;
+    let js = forwarded_event_js(event, &payload_json);
+    deliver_js(app, js);
+    app.emit_str(event, payload_json)
 }
 
 /// Route the menu's Computers item: for the window a title bar menu was
@@ -2061,5 +2088,256 @@ mod tests {
         assert_eq!(down.next(crate::ZOOM_MIN), crate::ZOOM_MIN);
         assert_eq!(reset.next(crate::ZOOM_MIN), 1.0);
         assert_eq!(reset.next(crate::ZOOM_MAX), 1.0);
+    }
+
+    #[test]
+    fn forwarded_events_reach_the_launcher_while_another_thread_holds_tauri_emit() {
+        use tauri::Listener;
+
+        assert_eq!(
+            forwarded_event_js("auth-error", "  "),
+            r#"window.__chanLauncherHost&&window.__chanLauncherHost.emit("auth-error",null);"#
+        );
+
+        let app = tauri::test::mock_app();
+        let (panel_tx, panel_rx) = std::sync::mpsc::channel::<String>();
+        let panel_tx = Mutex::new(panel_tx);
+        app.manage(TestLauncherSink(Arc::new(move |js| {
+            let _ = panel_tx.lock().unwrap().send(js.to_string());
+        })));
+
+        let (bus_tx, bus_rx) = std::sync::mpsc::channel::<String>();
+        let bus_tx = Mutex::new(bus_tx);
+        app.listen_any(crate::auth::AUTH_ERROR, move |event| {
+            let _ = bus_tx.lock().unwrap().send(event.payload().to_string());
+        });
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(Some(release_rx));
+        app.listen_any("contention-blocker", move |_| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+        });
+
+        let blocker_app = app.handle().clone();
+        let blocker = std::thread::spawn(move || {
+            blocker_app.emit("contention-blocker", ()).unwrap();
+        });
+        entered_rx.recv().unwrap();
+
+        let payload_for = |event: &str| match event {
+            "devserver-control-attention" => serde_json::json!("ds-1"),
+            "devserver-control-restored" => serde_json::json!("ds-1"),
+            e if e == crate::DESKTOP_UPDATE_READY_EVENT => {
+                serde_json::json!({ "installed": true, "version": "1.2.3" })
+            }
+            e if e == crate::privacy::EVENT => {
+                serde_json::json!({
+                    "enabled": true,
+                    "mask_terminal_secrets": false,
+                    "revision": 1,
+                })
+            }
+            "auth-error" => serde_json::json!("boom"),
+            "auth-changed" => {
+                serde_json::json!({
+                    "expires_at": null,
+                    "is_signed_in": true,
+                    "label": "desk",
+                })
+            }
+            e if e == crate::gateway::LAUNCHER_NOTICE => {
+                serde_json::json!({
+                    "id": "ntc-0001",
+                    "kind": "info",
+                    "message": "Body",
+                    "title": "Notice",
+                })
+            }
+            other => panic!("unhandled forwarded event in test: {other}"),
+        };
+
+        for event in FORWARDED_EVENTS {
+            let payload = payload_for(event);
+            emit_event(app.handle(), event, &payload).unwrap();
+        }
+        crate::gateway::emit_notice(
+            app.handle(),
+            "info",
+            "gateway",
+            "gw-1",
+            "Home",
+            "Title",
+            "Body",
+        );
+
+        let mut delivered = Vec::new();
+        while let Ok(js) = panel_rx.try_recv() {
+            delivered.push(js);
+        }
+        assert_eq!(delivered.len(), FORWARDED_EVENTS.len() + 1);
+        for (event, js) in FORWARDED_EVENTS.iter().zip(delivered.iter()) {
+            let expected =
+                forwarded_event_js(event, &serde_json::to_string(&payload_for(event)).unwrap());
+            assert_eq!(js, &expected, "panel delivery mismatch for {event}");
+        }
+        assert!(
+            delivered.iter().any(|js| {
+                js == r#"window.__chanLauncherHost&&window.__chanLauncherHost.emit("auth-error","boom");"#
+            }),
+            "expected exact auth-error JS delivery"
+        );
+        assert!(
+            delivered.iter().any(|js| {
+                js == r#"window.__chanLauncherHost&&window.__chanLauncherHost.emit("launcher-notice",{"id":"ntc-0001","kind":"info","message":"Body","title":"Notice"});"#
+            }),
+            "expected exact launcher-notice JS delivery"
+        );
+        let notice_js = &delivered[FORWARDED_EVENTS.len()];
+        let notice_json = notice_js
+            .strip_prefix(
+                r#"window.__chanLauncherHost&&window.__chanLauncherHost.emit("launcher-notice","#,
+            )
+            .and_then(|rest| rest.strip_suffix(");"))
+            .expect("emit_notice delivers launcher-notice JS");
+        let notice: serde_json::Value = serde_json::from_str(notice_json).unwrap();
+        assert!(
+            notice["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("ntc-")),
+            "expected ntc- notice id: {notice}"
+        );
+        assert_eq!(notice["kind"], "info");
+        assert_eq!(
+            notice["source"],
+            serde_json::json!({ "id": "gw-1", "label": "Home", "type": "gateway" })
+        );
+        assert_eq!(notice["title"], "Title");
+        assert_eq!(notice["message"], "Body");
+        assert!(notice["at"].as_u64().is_some());
+
+        assert!(
+            bus_rx.try_recv().is_err(),
+            "listen_any control listener must stay parked while the blocker holds Tauri's lock"
+        );
+
+        release_tx.send(()).unwrap();
+        blocker.join().unwrap();
+
+        assert_eq!(bus_rx.try_recv(), Ok("\"boom\"".to_string()));
+        assert!(
+            panel_rx.try_recv().is_err(),
+            "releasing Tauri's listener mutex must not re-deliver to launchers"
+        );
+    }
+
+    #[test]
+    fn forwarded_events_deliver_directly_without_listen_any() {
+        const LAUNCHER_PANEL_RS: &str = include_str!("launcher_panel.rs");
+        const MAIN_RS: &str = include_str!("main.rs");
+        const GATEWAY_RS: &str = include_str!("gateway.rs");
+        const PRIVACY_RS: &str = include_str!("privacy.rs");
+        const WINDOW_WATCHER_WIRING_RS: &str = include_str!("window_watcher_wiring.rs");
+
+        fn split<'a>(name: &str, src: &'a str, delim: &str) -> &'a str {
+            src.split_once(delim)
+                .unwrap_or_else(|| panic!("{name} must contain test delimiter {delim:?}"))
+                .0
+        }
+
+        let launcher_prod = split(
+            "launcher_panel.rs",
+            LAUNCHER_PANEL_RS,
+            "\n#[cfg(test)]\nmod tests {",
+        );
+        let main_prod = split("main.rs", MAIN_RS, "\n#[cfg(test)]\nmod tests {");
+        let gateway_prod = split(
+            "gateway.rs",
+            GATEWAY_RS,
+            "\n#[cfg(test)]\npub(crate) mod tests {",
+        );
+        let privacy_prod = split("privacy.rs", PRIVACY_RS, "\n#[cfg(test)]\nmod tests {");
+        let wiring_prod = split(
+            "window_watcher_wiring.rs",
+            WINDOW_WATCHER_WIRING_RS,
+            "\n#[cfg(test)]\nmod tests {",
+        );
+
+        for (name, prod) in [
+            ("launcher_panel.rs", launcher_prod),
+            ("main.rs", main_prod),
+            ("gateway.rs", gateway_prod),
+            ("privacy.rs", privacy_prod),
+            ("window_watcher_wiring.rs", wiring_prod),
+        ] {
+            assert!(
+                !prod.contains(".listen_any("),
+                "{name} production code must not register listen_any callbacks"
+            );
+        }
+        assert!(
+            !launcher_prod.contains(".listen("),
+            "launcher_panel.rs production code must not register listen callbacks"
+        );
+
+        for (name, prod) in [
+            ("privacy.rs", privacy_prod),
+            ("window_watcher_wiring.rs", wiring_prod),
+        ] {
+            for method in [".emit(", ".emit_str(", ".emit_to(", ".emit_filter("] {
+                assert!(
+                    !prod.contains(method),
+                    "{name} production code must route emits through launcher_panel::emit_event, found {method}"
+                );
+            }
+        }
+
+        const ALLOWED_NON_LAUNCHER_EMITS: &[&str] = &[
+            "serve::SERVES_CHANGED",
+            "crate::serve::SERVES_CHANGED",
+            "SYSTEM_NOTICE",
+        ];
+        for (name, prod) in [("main.rs", main_prod), ("gateway.rs", gateway_prod)] {
+            for method in [".emit_str(", ".emit_to(", ".emit_filter("] {
+                assert!(
+                    !prod.contains(method),
+                    "{name} production code must not bypass emit audit with {method}"
+                );
+            }
+            let mut emit_count = 0usize;
+            for (at, _) in prod.match_indices(".emit(") {
+                emit_count += 1;
+                let rest = &prod[at + ".emit(".len()..];
+                let first_arg = rest
+                    .split_once(',')
+                    .unwrap_or_else(|| panic!("{name} .emit( call missing comma"))
+                    .0
+                    .trim();
+                assert!(
+                    ALLOWED_NON_LAUNCHER_EMITS.contains(&first_arg),
+                    "{name} has unexpected direct .emit({first_arg}, ...); launcher events must use launcher_panel::emit_event"
+                );
+                let unquoted = first_arg.trim_matches('"');
+                assert!(
+                    !FORWARDED_EVENTS.contains(&unquoted),
+                    "{name} directly emitted forwarded event {first_arg}"
+                );
+            }
+            assert!(
+                emit_count > 0,
+                "{name} expected at least one non-launcher .emit( call"
+            );
+        }
+
+        assert!(
+            !main_prod.contains("devserver-abandon"),
+            "main.rs production code must not retain dead devserver-abandon event"
+        );
     }
 }

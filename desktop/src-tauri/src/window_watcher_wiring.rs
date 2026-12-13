@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chan_server::WindowRecord;
-use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewWindow};
+use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
 use tokio::sync::{watch, Notify};
 
 use crate::connection_health::{Clock, ConnectionReading, ProbePace, SystemClock};
@@ -1546,7 +1546,7 @@ async fn run_devserver_window_feed(
                     |unreachable| state.devserver_feed.set_unreachable(&id, unreachable),
                 );
                 if let Some(event) = flipped {
-                    let _ = app.emit(event, id.clone());
+                    let _ = crate::launcher_panel::emit_event(&app, event, &id);
                     if let Some(embedded) = state.embedded() {
                         embedded.signal_library_change();
                     }
@@ -2005,7 +2005,11 @@ async fn stream_window_feed(
             if !saw_frame.swap(true, Ordering::Relaxed)
                 && state.devserver_feed.set_unreachable(id, false)
             {
-                let _ = app.emit(crate::DEVSERVER_CONTROL_RESTORED_EVENT, id.to_string());
+                let _ = crate::launcher_panel::emit_event(
+                    app,
+                    crate::DEVSERVER_CONTROL_RESTORED_EVENT,
+                    id,
+                );
                 if let Some(embedded) = state.embedded() {
                     embedded.signal_library_change();
                 }

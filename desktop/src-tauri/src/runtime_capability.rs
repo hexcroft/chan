@@ -37,12 +37,14 @@ use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
 use tauri::utils::acl::capability::CapabilityFile;
+use tauri::utils::acl::RemoteUrlPattern;
 use tauri::Manager;
 
 /// Canonicalize and validate the one exact origin a runtime capability may
-/// carry. The entry validator already enforces the gateway namespace; this
-/// guard keeps accidental wildcard/path/query inputs away from `add_capability`.
-pub fn exact_origin_remote_urls(exact_origin: &str) -> Result<Vec<String>, String> {
+/// carry: scheme, host and port only, and a host of letters, digits, `.`,
+/// `-` and `_`, or an IP literal, so it holds no URL pattern syntax but an
+/// IPv6 literal's colons, which [`exact_origin_remote_urls`] escapes.
+fn canonical_exact_origin(exact_origin: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(exact_origin).map_err(|e| format!("invalid exact origin: {e}"))?;
     let scheme = parsed.scheme();
     if !matches!(scheme, "http" | "https") {
@@ -62,7 +64,43 @@ pub fn exact_origin_remote_urls(exact_origin: &str) -> Result<Vec<String>, Strin
             "exact origin {exact_origin:?} must contain only scheme, host, and port"
         ));
     }
-    Ok(vec![parsed.origin().ascii_serialization()])
+    let plain_host = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => true,
+        None => false,
+    };
+    if !plain_host {
+        return Err(format!(
+            "exact origin {exact_origin:?} has a host with characters other than letters, digits, '.', '-' and '_'"
+        ));
+    }
+    url::Url::parse(&parsed.origin().ascii_serialization())
+        .map_err(|e| format!("invalid exact origin: {e}"))
+}
+
+/// The remote URL Tauri matches pages against for one exact origin. An IPv6
+/// literal's colons are escaped: a bare colon starts a named group in Tauri's
+/// URL pattern syntax, which fails to parse or matches more than the origin.
+pub fn exact_origin_remote_urls(exact_origin: &str) -> Result<Vec<String>, String> {
+    let origin = canonical_exact_origin(exact_origin)?;
+    let host = origin.host_str().expect("canonical origin has a host");
+    let host = match origin.host() {
+        Some(url::Host::Ipv6(_)) => host.replace(':', "\\:"),
+        _ => host.to_owned(),
+    };
+    let port = origin.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let remote_url = format!("{}://{host}{port}", origin.scheme());
+    let pattern: RemoteUrlPattern = remote_url
+        .parse()
+        .map_err(|e| format!("exact origin {remote_url:?} is not a URL pattern: {e:?}"))?;
+    if !pattern.test(&origin) {
+        return Err(format!(
+            "URL pattern {remote_url:?} does not match its own origin"
+        ));
+    }
+    Ok(vec![remote_url])
 }
 
 /// Every app command the minted gateway grant carries, in the module that
@@ -193,21 +231,23 @@ pub fn mint_exact_origin_grant<R: tauri::Runtime>(
     manager: &impl Manager<R>,
     exact_origin: &str,
 ) -> Result<bool, String> {
-    let urls = exact_origin_remote_urls(exact_origin)?;
+    let origin = canonical_exact_origin(exact_origin)?
+        .origin()
+        .ascii_serialization();
     // Poison-tolerant: an unwind inside add_capability (its panic paths
     // are pinned unreachable for our JSON, but pins are not proofs) must
     // not wedge every later mint into a panic on this lock; recovering a
     // possibly-stale set risks at most one duplicate re-mint, which
     // resolution tolerates.
     let mut minted = minted_origins().lock().unwrap_or_else(|e| e.into_inner());
-    if minted.contains(&urls[0]) {
+    if minted.contains(&origin) {
         tracing::debug!(
-            exact_origin = %urls[0],
+            exact_origin = %origin,
             "gateway-window capability already minted for this origin"
         );
         return Ok(false);
     }
-    let json = exact_origin_capability_json(&urls[0])?;
+    let json = exact_origin_capability_json(&origin)?;
     // Parse first: the string form of add_capability ABORTS on malformed
     // JSON, so guard with the fallible parse before handing the string
     // over (the unresolvable-permission abort stays covered by the pins).
@@ -216,7 +256,6 @@ pub fn mint_exact_origin_grant<R: tauri::Runtime>(
     manager
         .add_capability(json)
         .map_err(|e| format!("adding gateway capability: {e}"))?;
-    let origin = urls.into_iter().next().expect("urls is non-empty");
     // The ACL refuses gateway_csrf_token before any handler runs, so no
     // desktop-side code sees a refusal and nothing else records which origin
     // actually carries the grant. Pair this line with the SPA's refusal log
@@ -763,6 +802,140 @@ mod tests {
         assert!(
             catch_unwind(AssertUnwindSafe(|| app.add_capability(unresolvable))).is_err(),
             "unknown permission panics"
+        );
+    }
+
+    /// Hosts carrying URL pattern metacharacters or other non-hostname
+    /// punctuation are refused before reaching Tauri's remote URL pattern
+    /// parser, so a crafted origin cannot widen a grant or panic
+    /// `add_capability`.
+    #[test]
+    fn hosts_carrying_url_pattern_syntax_are_refused() {
+        let app = mock_desktop_app();
+        let mut refused: Vec<String> = [
+            '(', ')', '{', '}', '+', '?', '*', '!', '$', ',', ';', '=', '~',
+        ]
+        .into_iter()
+        .map(|ch| format!("https://pattern{ch}host--0a1b2c3d4e5f.p1.proxy.chan.app"))
+        .collect();
+        refused.extend([
+            "https://pattern(a)--0a1b2c3d4e5f.p1.proxy.chan.app".to_string(),
+            "https://pattern{a}--0a1b2c3d4e5f.p1.proxy.chan.app".to_string(),
+        ]);
+
+        for origin in &refused {
+            let parsed = url::Url::parse(origin)
+                .unwrap_or_else(|e| panic!("{origin} must reach the origin guard: {e}"));
+            assert!(
+                exact_origin_remote_urls(origin).is_err(),
+                "{origin} must be refused by exact_origin_remote_urls"
+            );
+            let minted = catch_unwind(AssertUnwindSafe(|| mint_exact_origin_grant(&app, origin)))
+                .unwrap_or_else(|_| panic!("{origin} must return Err instead of panicking"));
+            assert!(
+                minted.is_err(),
+                "{origin} must be refused by mint_exact_origin_grant"
+            );
+            assert!(!is_minted(origin), "{origin} must not enter the minted set");
+            let parsed_origin = parsed.origin().ascii_serialization();
+            assert!(
+                !is_minted(&parsed_origin),
+                "{parsed_origin} must not enter the minted set"
+            );
+        }
+
+        // Valid host shapes still pass canonicalization and pattern checks.
+        assert_eq!(
+            exact_origin_remote_urls(EXACT_ORIGIN).unwrap(),
+            vec![EXACT_ORIGIN.to_string()]
+        );
+        assert_eq!(
+            exact_origin_remote_urls("http://dev_box.local:8787").unwrap(),
+            vec!["http://dev_box.local:8787".to_string()]
+        );
+        assert_eq!(
+            exact_origin_remote_urls("HTTPS://Alice--0A1B2C3D4E5F.P1.Proxy.Chan.APP:443").unwrap(),
+            vec![EXACT_ORIGIN.to_string()]
+        );
+        assert_eq!(
+            exact_origin_remote_urls("http://127.0.0.1:8787").unwrap(),
+            vec!["http://127.0.0.1:8787".to_string()]
+        );
+        assert_eq!(
+            exact_origin_remote_urls("http://[::1]:8787").unwrap(),
+            vec![r"http://[\:\:1]:8787".to_string()]
+        );
+    }
+
+    /// Escaped IPv6 literal origins parse as Tauri remote URL patterns that
+    /// match only that scheme, address and port.
+    #[test]
+    fn an_ipv6_literal_origin_is_a_pattern_for_that_origin_only() {
+        let urls = exact_origin_remote_urls("http://[::1]:7011").unwrap();
+        assert_eq!(urls, vec![r"http://[\:\:1]:7011".to_string()]);
+        assert_eq!(
+            exact_origin_remote_urls("http://[0:0::1]:7011").unwrap(),
+            vec![r"http://[\:\:1]:7011".to_string()]
+        );
+        assert_eq!(
+            exact_origin_remote_urls("https://[::1]").unwrap(),
+            vec![r"https://[\:\:1]".to_string()]
+        );
+
+        let pattern: RemoteUrlPattern = urls[0]
+            .parse()
+            .expect("escaped IPv6 origin parses as a RemoteUrlPattern");
+        assert!(pattern.test(&url::Url::parse("http://[::1]:7011/w/notes").unwrap()));
+        assert!(!pattern.test(&url::Url::parse("http://[::1]:7012/").unwrap()));
+        assert!(!pattern.test(&url::Url::parse("https://[::1]:7011/").unwrap()));
+        assert!(!pattern.test(&url::Url::parse("http://[::2]:7011/").unwrap()));
+    }
+
+    /// Minting an IPv6 literal origin deduplicates on the unescaped canonical
+    /// origin and grants IPC only to `lib-*` windows on that exact origin.
+    #[test]
+    fn ipv6_origin_mint_deduplicates_on_canonical_origin_and_grants_ipc() {
+        let app = mock_desktop_app();
+        let granted_page = "http://[::1]:7019/w/notes";
+        let other_port_page = "http://[::1]:7020/w/notes";
+        let lib = lib_window(&app, "lib-ipv6", granted_page);
+        assert!(
+            invoke_from(&lib, granted_page, "platform_os").is_err(),
+            "IPv6 origin must be denied before the mint"
+        );
+
+        assert_eq!(
+            mint_exact_origin_grant(&app, "http://[::1]:7019"),
+            Ok(true),
+            "first mint for the IPv6 origin installs the capability"
+        );
+        assert_eq!(
+            mint_exact_origin_grant(&app, "http://[0:0::1]:7019"),
+            Ok(false),
+            "a non-canonical spelling of the same IPv6 origin deduplicates"
+        );
+        assert!(
+            is_minted("http://[::1]:7019"),
+            "the minted set records the unescaped canonical origin"
+        );
+
+        assert_eq!(
+            invoke_from(&lib, granted_page, "platform_os"),
+            Ok("stub-os".into()),
+            "a lib-* window on the minted IPv6 origin reaches its granted commands"
+        );
+        assert_eq!(
+            invoke_from(&lib, granted_page, "gateway_csrf_token"),
+            Ok("stub-csrf".into()),
+            "a lib-* window on the minted IPv6 origin reaches gateway_csrf_token"
+        );
+        assert!(
+            invoke_from(&lib, other_port_page, "platform_os").is_err(),
+            "another port on the same IPv6 host stays denied by ACL"
+        );
+        assert!(
+            invoke_from(&lib, other_port_page, "gateway_csrf_token").is_err(),
+            "another port on the same IPv6 host cannot read gateway_csrf_token"
         );
     }
 }
