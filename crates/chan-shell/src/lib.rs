@@ -238,6 +238,12 @@ mod arg0_tests {
 
     /// The name [`super::invoked_arg0`] resolves off Windows for a process
     /// with this `ARGV0`, this `APPDIR`, this executable and this `argv[0]`.
+    ///
+    /// Only the AppImage cases call it, and they are gated off Windows with
+    /// it: they pin the `APPDIR` mount check, an arm [`super::shim_argv0`]
+    /// takes only off Windows, where an AppImage runs. Windows' own rule is
+    /// pinned on every host through [`resolved_on`].
+    #[cfg(not(windows))]
     fn resolved(argv0: &str, appdir: Option<&Path>, exe: &Path, fallback: &str) -> OsString {
         resolved_on(false, argv0, appdir, exe, fallback)
     }
@@ -324,6 +330,7 @@ mod arg0_tests {
     /// names the mount the executable runs from, as the runtime names one
     /// under a `TMPDIR` that is a link; an executable spelled inside the mount
     /// through a link or a `..` that leaves it runs from outside.
+    // Unix only: the links are made with `std::os::unix::fs::symlink`.
     #[cfg(unix)]
     #[test]
     fn appdir_and_the_executable_compare_canonical() {

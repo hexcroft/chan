@@ -703,6 +703,13 @@ mod transport {
 mod tests {
     use super::*;
 
+    // The cases gated `cfg(unix)` stay off Windows for one of two reasons:
+    // they pin the socket directory's owner and mode rule or the moved-server
+    // search, which exist only on Unix (a named pipe has no directory), or
+    // their fake server is a `UnixListener` in a private `/tmp` directory, and
+    // no named-pipe fake server exists here to drive the shared reply
+    // handling on Windows.
+
     #[test]
     fn stable_control_socket_name_excludes_pid_shaped_names() {
         // A devserver's stable socket (`chan-control-s<16 hex>`, no pid) is a
