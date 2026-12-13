@@ -5220,10 +5220,12 @@ async fn show_computers_for_window(
 /// Abandon the devserver backing a workspace window (the disconnect overlay's
 /// Abandon button). A devserver window's label is `<library_id>::<window_id>`;
 /// resolve it through the same cached label lookup Reconnect uses, then call
-/// `teardown_devserver_connection`. Kill-then-act: the teardown reaps the
-/// control terminal (killing a still-running connect script), drops the
-/// connection state and workspace windows, and signals the launcher feed to
-/// refresh. Inert on a local window, or when no devserver matches the library.
+/// `teardown_devserver_connection`, which drops the connection state and
+/// clears any reconnect block, reaps any control terminal (killing a
+/// still-running connect script or closing a retained exited terminal window,
+/// and no-oping when none exists), and removes the devserver's workspace
+/// windows while signaling the launcher feed to refresh. Inert on a local
+/// window, or when no devserver matches the library.
 #[tauri::command]
 async fn abandon_devserver_for_window(
     app: tauri::AppHandle,
@@ -5232,10 +5234,6 @@ async fn abandon_devserver_for_window(
 ) -> Result<(), String> {
     let devserver_id = devserver_id_for_window_label(&state.devserver_feed, window.label());
     if let Some(id) = devserver_id {
-        // Teardown covers every control-run state: reaping the control
-        // terminal kills a still-running connect script and is a no-op on an
-        // exited or absent one, then drops connection state and workspace
-        // windows and signals the launcher feed to refresh.
         teardown_devserver_connection(&app, &state, &id).await;
     }
     Ok(())
