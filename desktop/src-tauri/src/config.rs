@@ -940,9 +940,11 @@ pub(crate) fn display_devserver_url(url: &str) -> String {
     out
 }
 
-/// The canonical origin (`scheme://host[:port]`, omitting default ports) a
-/// saved direct address is dialed at, or `None` when it does not parse as an
-/// `http` or `https` URL.
+/// The canonical configured origin (`scheme://host[:port]`, omitting default
+/// ports) of a saved devserver URL, or `None` when it does not parse as an
+/// `http` or `https` URL. Direct dials still use `devserver::base_origin` over
+/// `http://`, while edit comparison keeps the configured scheme so moving
+/// between `http://` and `https://` clears any stored token.
 fn direct_origin_of(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let parsed = if trimmed.contains("://") {

@@ -103,12 +103,14 @@ describe("the devserver form on desktop", () => {
       "https://127.0.0.1:8787",
       "http://10.0.0.2:8787",
       "http://127.0.0.1:9000",
+      "127.0.0.1:9000",
     ]) {
       const { onsaved } = mountForm(makeEntry({ has_token: true }));
       type(addressInput(), nextAddress);
       await submit();
       const error = document.querySelector(".devserver-form .error")?.textContent ?? "";
-      expect(error).toContain("token");
+      expect(error).toContain("http://host:port?t=<token>");
+      expect(error).toContain("http://host:port?t=");
       expect(saved.calls).toHaveLength(0);
       expect(onsaved).not.toHaveBeenCalled();
       if (app) unmount(app);
@@ -118,33 +120,51 @@ describe("the devserver form on desktop", () => {
   });
 
   it("submits a moved address when a replacement token is pasted", async () => {
-    const { onsaved } = mountForm(makeEntry({ has_token: true }));
-    type(addressInput(), "http://127.0.0.1:9000/?t=newtok");
-    await submit();
-    expect(document.querySelector(".devserver-form .error")).toBeNull();
-    expect(saved.calls).toHaveLength(1);
-    expect(saved.calls[0][0]).toMatchObject({
-      host: "127.0.0.1",
-      port: 9000,
-      token: "newtok",
-      clear_token: undefined,
-    });
-    expect(onsaved).toHaveBeenCalledWith("ds-1");
+    for (const nextAddress of [
+      "http://127.0.0.1:9000/?t=newtok",
+      "http://127.0.0.1:9000?t=newtok",
+    ]) {
+      const { onsaved } = mountForm(makeEntry({ has_token: true }));
+      type(addressInput(), nextAddress);
+      await submit();
+      expect(document.querySelector(".devserver-form .error")).toBeNull();
+      expect(saved.calls).toHaveLength(1);
+      expect(saved.calls[0][0]).toMatchObject({
+        host: "127.0.0.1",
+        port: 9000,
+        token: "newtok",
+        clear_token: undefined,
+      });
+      expect(onsaved).toHaveBeenCalledWith("ds-1");
+      if (app) unmount(app);
+      app = null;
+      document.body.innerHTML = "";
+      saved.calls = [];
+    }
   });
 
   it("submits a moved address with clear_token when an explicit empty ?t= is provided", async () => {
-    const { onsaved } = mountForm(makeEntry({ has_token: true }));
-    type(addressInput(), "http://127.0.0.1:9000/?t=");
-    await submit();
-    expect(document.querySelector(".devserver-form .error")).toBeNull();
-    expect(saved.calls).toHaveLength(1);
-    expect(saved.calls[0][0]).toMatchObject({
-      host: "127.0.0.1",
-      port: 9000,
-      token: undefined,
-      clear_token: true,
-    });
-    expect(onsaved).toHaveBeenCalledWith("ds-1");
+    for (const nextAddress of [
+      "http://127.0.0.1:9000/?t=",
+      "http://127.0.0.1:9000?t=",
+    ]) {
+      const { onsaved } = mountForm(makeEntry({ has_token: true }));
+      type(addressInput(), nextAddress);
+      await submit();
+      expect(document.querySelector(".devserver-form .error")).toBeNull();
+      expect(saved.calls).toHaveLength(1);
+      expect(saved.calls[0][0]).toMatchObject({
+        host: "127.0.0.1",
+        port: 9000,
+        token: undefined,
+        clear_token: true,
+      });
+      expect(onsaved).toHaveBeenCalledWith("ds-1");
+      if (app) unmount(app);
+      app = null;
+      document.body.innerHTML = "";
+      saved.calls = [];
+    }
   });
 
   it("moves a tokenless desktop row to another origin without requiring a token", async () => {

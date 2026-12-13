@@ -93,7 +93,7 @@
       }
     } else if (moved && target?.has_token && parsed.token === undefined) {
       error =
-        "A new address needs its token: paste it with ?t=<token>, or add ?t= to save without a token.";
+        "A new address needs its token: paste a full URL like http://host:port?t=<token>, or http://host:port?t= to save without a token.";
       return;
     }
     submitting = true;

@@ -2711,36 +2711,29 @@ async fn connect_devserver_impl_inner(
         }
         Some((ct, generation))
     };
-    let (token, port) = if !stored_token.is_empty() {
-        // The script, when present, is transport setup and must already be
-        // running before this token is used.
-        if let Some((ct, generation)) = &control {
+    let (token, port) = match (&control, stored_token.is_empty()) {
+        (Some((ct, generation)), true) => {
+            let token = scrape_control_terminal_token(
+                &app,
+                &state,
+                &serve::control_terminal_label(&id),
+                &id,
+                *generation,
+                &ct.prefix,
+            )
+            .await?;
             ensure_control_run_live(&state, &id, *generation, &ct.prefix)?;
+            (token, port)
         }
-        (stored_token, port)
-    } else {
-        match &control {
-            Some((ct, generation)) => {
-                let token = scrape_control_terminal_token(
-                    &app,
-                    &state,
-                    &serve::control_terminal_label(&id),
-                    &id,
-                    *generation,
-                    &ct.prefix,
-                )
-                .await?;
+        (control_opt, _) => {
+            // The script, when present, is transport setup and must already be
+            // running before a stored token is used.
+            if let Some((ct, generation)) = control_opt {
                 ensure_control_run_live(&state, &id, *generation, &ct.prefix)?;
-                (token, port)
             }
-            // Local devserver (no control script, no stored token): read the
-            // CURRENT token AND port from its persisted config. The stored URL's
-            // port goes stale when a `--port 0` local devserver restarts on a
-            // different OS-assigned port; the config carries the live port.
-            None => (
-                devserver::read_local_token()?,
-                devserver::read_local_port().unwrap_or(port),
-            ),
+            select_direct_connect_credentials(&host, port, &stored_token, || {
+                Ok((devserver::read_local_token()?, devserver::read_local_port()))
+            })?
         }
     };
     // The wait aborts within one backoff of the control script dying (or the
@@ -2890,6 +2883,34 @@ async fn connect_devserver_impl_inner(
     // this signal makes the launcher pick it up without waiting for a later window.
     refresh_launcher(&app, &state);
     Ok(())
+}
+
+/// Choose the bearer token and port for a direct (non-scraped) devserver dial.
+///
+/// An explicit stored token always wins without touching local devserver
+/// config. When no token is stored, only loopback hosts fall back to the
+/// local devserver's persisted token and live port (a `--port 0` local
+/// devserver can restart on a new OS-assigned port); remote hosts fail
+/// closed so the desktop never sends the local devserver's bearer to another
+/// host.
+fn select_direct_connect_credentials(
+    host: &str,
+    configured_port: u16,
+    stored_token: &str,
+    read_local: impl FnOnce() -> Result<(String, Option<u16>), String>,
+) -> Result<(String, u16), ConnectDevserverError> {
+    let trimmed = stored_token.trim();
+    if !trimmed.is_empty() {
+        return Ok((trimmed.to_string(), configured_port));
+    }
+    if !devserver::is_loopback_host(host) {
+        return Err(format!(
+            "devserver {host}:{configured_port} has no stored token; edit it with a full URL carrying ?t=<token> or add a connect script"
+        )
+        .into());
+    }
+    let (token, local_port) = read_local()?;
+    Ok((token, local_port.unwrap_or(configured_port)))
 }
 
 /// Open a devserver workspace window by MINTING it on the devserver's library
@@ -16939,6 +16960,151 @@ mod tests {
             runtime
                 .block_on(state.embedded().expect("embedded").shutdown_all())
                 .expect("shut the tenants down");
+        }
+    }
+
+    mod direct_connect_credentials {
+        use super::*;
+        use std::cell::Cell;
+
+        #[test]
+        fn direct_connect_refuses_tokenless_remote_row_without_reading_local_config() {
+            use chan_server::DevserverRegistry;
+
+            for host in [
+                "10.0.0.2",
+                "dev.example.com",
+                "127.0.0.1.evil.example",
+                "127.example.com",
+                "localhost.evil.example",
+                "localtest.me",
+                "gw.localtest.me",
+                "localhost.",
+                "0.0.0.0",
+                "::",
+                "[::ffff:127.0.0.1]",
+            ] {
+                for stored_token in ["", "   \t"] {
+                    let calls = Cell::new(0usize);
+                    let err = select_direct_connect_credentials(host, 8787, stored_token, || {
+                        calls.set(calls.get() + 1);
+                        Ok(("local-secret".into(), Some(9123)))
+                    })
+                    .unwrap_err();
+                    let msg = err.message();
+                    assert!(
+                        msg.contains("token"),
+                        "expected token guidance for {host:?}, got: {msg}"
+                    );
+                    assert_eq!(
+                        calls.get(),
+                        0,
+                        "must not read local config for non-loopback host {host:?}"
+                    );
+                }
+            }
+
+            // Moving a tokened remote row to a different origin clears its
+            // stored token; a direct connect on the moved row must then refuse
+            // rather than reading the local devserver config.
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Mutex::new(config::ConfigStore::at_path(
+                dir.path().join("config.json"),
+            )));
+            let reg = config::DevserverConfigRegistry::new(
+                Arc::clone(&store),
+                Arc::new(OnceLock::new()),
+                Arc::new(devserver::DevserverConns::default()),
+                Arc::new(Mutex::new(std::collections::HashSet::new())),
+                Arc::new(DevserverFeed::default()),
+                Arc::new(gateway::GatewayManager::default()),
+            );
+            let added = reg
+                .add(chan_server::DevserverInput {
+                    url: Some("http://10.0.0.1:8787".into()),
+                    token: Some("old-secret".into()),
+                    ..Default::default()
+                })
+                .expect("add remote row");
+            let updated_entry = reg
+                .update(
+                    &added.id,
+                    chan_server::DevserverInput {
+                        url: Some("http://10.0.0.2:9000".into()),
+                        ..Default::default()
+                    },
+                )
+                .expect("update remote row")
+                .expect("row exists");
+            assert!(!updated_entry.has_token);
+
+            let cfg = store.lock().unwrap().get().expect("read config");
+            let updated = cfg
+                .devservers
+                .iter()
+                .find(|d| d.id == added.id)
+                .expect("persisted row");
+            assert!(updated.token.is_empty());
+
+            let (host, port) =
+                devserver::parse_devserver_url(&updated.url).expect("parse moved url");
+            let calls = Cell::new(0usize);
+            let err = select_direct_connect_credentials(&host, port, &updated.token, || {
+                calls.set(calls.get() + 1);
+                Ok(("local-secret".into(), Some(9123)))
+            })
+            .unwrap_err();
+            assert!(err.message().contains("token"));
+            assert_eq!(calls.get(), 0);
+        }
+
+        #[test]
+        fn direct_connect_reads_local_token_and_port_for_loopback_hosts() {
+            for host in ["127.0.0.1", "localhost", "LOCALHOST", "::1", "[::1]"] {
+                let calls = Cell::new(0usize);
+                let result = select_direct_connect_credentials(host, 8787, "", || {
+                    calls.set(calls.get() + 1);
+                    Ok(("local-token".into(), Some(9123)))
+                })
+                .unwrap_or_else(|e| panic!("loopback host {host:?} failed: {e:?}"));
+                assert_eq!(result, ("local-token".to_string(), 9123));
+                assert_eq!(calls.get(), 1, "expected one local read for {host:?}");
+            }
+
+            let calls = Cell::new(0usize);
+            let fallback_port = select_direct_connect_credentials("127.0.0.1", 8787, "", || {
+                calls.set(calls.get() + 1);
+                Ok(("local-token".into(), None))
+            })
+            .expect("loopback host with no local port");
+            assert_eq!(fallback_port, ("local-token".to_string(), 8787));
+            assert_eq!(calls.get(), 1);
+
+            let calls = Cell::new(0usize);
+            let err = select_direct_connect_credentials("127.0.0.1", 8787, "", || {
+                calls.set(calls.get() + 1);
+                Err("local config absent".into())
+            })
+            .unwrap_err();
+            assert_eq!(err.message(), "local config absent");
+            assert_eq!(calls.get(), 1);
+        }
+
+        #[test]
+        fn direct_connect_keeps_explicit_stored_token_without_reading_local_config() {
+            for (host, port, token) in [
+                ("10.0.0.2", 9000, "remote-token"),
+                ("127.0.0.1", 9000, "tunnel-token"),
+            ] {
+                let calls = Cell::new(0usize);
+                let result = select_direct_connect_credentials(host, port, token, || {
+                    calls.set(calls.get() + 1);
+                    Ok(("local-secret".into(), Some(9123)))
+                })
+                .unwrap_or_else(|e| panic!("stored token for {host:?} failed: {e:?}"));
+                assert_eq!(result, (token.to_string(), port));
+                assert_eq!(calls.get(), 0, "must not read local config for {host:?}");
+            }
         }
     }
 }
