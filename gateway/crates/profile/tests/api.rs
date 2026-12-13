@@ -1947,6 +1947,35 @@ async fn insert_api_token(pool: &PgPool, user_id: Uuid, label: &str) -> Uuid {
     id
 }
 
+/// Insert an api_token row with a canonical 32-byte SHA-256 digest and
+/// explicit scopes, returning `(token_id, expected_devserver_id)`.
+async fn insert_api_token_with_digest(
+    pool: &PgPool,
+    user_id: Uuid,
+    label: &str,
+    digest_bytes: [u8; 32],
+    scopes: &[&str],
+) -> (Uuid, String) {
+    use base64::Engine as _;
+
+    let token_hash = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest_bytes);
+    let devserver_id = gateway_common::token_revocation::devserver_id_from_token_hash(&token_hash)
+        .expect("canonical 32-byte digest decodes to devserver_id");
+    let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_string()).collect();
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO api_tokens (user_id, label, token_hash, scopes) \
+         VALUES ($1, $2, $3, $4) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(label)
+    .bind(token_hash)
+    .bind(scopes)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    (id, devserver_id)
+}
+
 #[tokio::test]
 async fn admin_token_gating() {
     let app = TestApp::new().await;
@@ -2394,6 +2423,288 @@ async fn identity_pat_revoke_atomically_denies_audits_and_reserves() {
             .await
             .unwrap();
     assert_eq!(audits, 1);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn tunnel_pat_revoke_via_user_and_admin_reserves_devserver_cut() {
+    #[derive(sqlx::FromRow)]
+    struct JobSnapshot {
+        kind: String,
+        subject_user_id: Uuid,
+        owner_user_id: Option<Uuid>,
+        devserver_id: Option<String>,
+        phase: String,
+        generation: i64,
+    }
+
+    let app = TestApp::new().await;
+    let alice: Uuid = mk_user(&app, "tunnel-revoke@x.com").await.parse().unwrap();
+    let (t1, d1) =
+        insert_api_token_with_digest(&app.pool, alice, "box-1", [0x11; 32], &["tunnel"]).await;
+    let (t2, d2) =
+        insert_api_token_with_digest(&app.pool, alice, "box-2", [0x22; 32], &["tunnel"]).await;
+
+    let (status, body) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{alice}/tokens/{t1}/revoke"),
+            Some(json!({"ip": "192.0.2.10", "user_agent": "chan-test/1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        body,
+        json!({
+            "owner_user_id": alice,
+            "cut": { "scope": "devserver", "devserver_id": d1 }
+        })
+    );
+
+    let key1 = format!("devserver:{alice}:{d1}");
+    let row1: JobSnapshot = sqlx::query_as(
+        "SELECT kind, subject_user_id, owner_user_id, devserver_id, phase, generation \
+         FROM control_revocation_jobs WHERE job_key = $1",
+    )
+    .bind(&key1)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(row1.kind, "devserver");
+    assert_eq!(row1.subject_user_id, alice);
+    assert_eq!(row1.owner_user_id, Some(alice));
+    assert_eq!(row1.devserver_id.as_deref(), Some(d1.as_str()));
+    assert_eq!(row1.phase, "pending_first_cut");
+
+    let audits1: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM api_token_audit WHERE token_id = $1 ORDER BY id")
+            .bind(t1)
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(audits1, vec!["revoked".to_string()]);
+
+    // Idempotent user retry increments generation without duplicating the audit row.
+    let (status, body) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{alice}/tokens/{t1}/revoke"),
+            Some(json!({"ip": "192.0.2.10", "user_agent": "chan-test/1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        body,
+        json!({
+            "owner_user_id": alice,
+            "cut": { "scope": "devserver", "devserver_id": d1 }
+        })
+    );
+    let gen1_retry: i64 =
+        sqlx::query_scalar("SELECT generation FROM control_revocation_jobs WHERE job_key = $1")
+            .bind(&key1)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(gen1_retry, row1.generation + 1);
+    let audit_count1: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM api_token_audit WHERE token_id = $1")
+            .bind(t1)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_count1, 1);
+
+    let (status, body) = app
+        .admin(Method::POST, &format!("/v1/admin/tokens/{t2}/revoke"), None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        body,
+        json!({
+            "owner_user_id": alice,
+            "cut": { "scope": "devserver", "devserver_id": d2 }
+        })
+    );
+
+    let key2 = format!("devserver:{alice}:{d2}");
+    let row2: JobSnapshot = sqlx::query_as(
+        "SELECT kind, subject_user_id, owner_user_id, devserver_id, phase, generation \
+         FROM control_revocation_jobs WHERE job_key = $1",
+    )
+    .bind(&key2)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(row2.kind, "devserver");
+    assert_eq!(row2.subject_user_id, alice);
+    assert_eq!(row2.owner_user_id, Some(alice));
+    assert_eq!(row2.devserver_id.as_deref(), Some(d2.as_str()));
+    assert_eq!(row2.phase, "pending_first_cut");
+
+    let audits2: Vec<String> =
+        sqlx::query_scalar("SELECT action FROM api_token_audit WHERE token_id = $1 ORDER BY id")
+            .bind(t2)
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(audits2, vec!["revoked_via_admin".to_string()]);
+
+    // Idempotent admin retry increments generation without duplicating the audit row.
+    let (status, body) = app
+        .admin(Method::POST, &format!("/v1/admin/tokens/{t2}/revoke"), None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        body,
+        json!({
+            "owner_user_id": alice,
+            "cut": { "scope": "devserver", "devserver_id": d2 }
+        })
+    );
+    let gen2_retry: i64 =
+        sqlx::query_scalar("SELECT generation FROM control_revocation_jobs WHERE job_key = $1")
+            .bind(&key2)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(gen2_retry, row2.generation + 1);
+    let audit_count2: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM api_token_audit WHERE token_id = $1")
+            .bind(t2)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_count2, 1);
+
+    let subject_jobs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM control_revocation_jobs WHERE job_key = $1")
+            .bind(format!("subject:{alice}"))
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(subject_jobs, 0);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn sign_in_and_mixed_scope_pat_revoke_reserves_expected_jobs() {
+    let app = TestApp::new().await;
+
+    for (email, scope, byte) in [
+        ("desktop-pat@x.com", "desktop.account", 0x31u8),
+        ("mobile-pat@x.com", "mobile.account", 0x32u8),
+    ] {
+        let user: Uuid = mk_user(&app, email).await.parse().unwrap();
+        let (token_id, _) =
+            insert_api_token_with_digest(&app.pool, user, scope, [byte; 32], &[scope]).await;
+        let (status, body) = app
+            .req(
+                Method::POST,
+                &format!("/v1/users/{user}/tokens/{token_id}/revoke"),
+                Some(json!({"ip": null, "user_agent": null})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            body,
+            json!({
+                "owner_user_id": user,
+                "cut": { "scope": "subject" }
+            })
+        );
+        let jobs: Vec<(String, String)> = sqlx::query_as(
+            "SELECT job_key, kind FROM control_revocation_jobs \
+             WHERE subject_user_id = $1 ORDER BY job_key",
+        )
+        .bind(user)
+        .fetch_all(&app.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            jobs,
+            vec![(format!("subject:{user}"), "subject".to_string())]
+        );
+    }
+
+    let alice: Uuid = mk_user(&app, "mixed-pat@x.com").await.parse().unwrap();
+    let (mixed_token, mixed_devserver) = insert_api_token_with_digest(
+        &app.pool,
+        alice,
+        "mixed",
+        [0x44; 32],
+        &["tunnel", "desktop.connect"],
+    )
+    .await;
+    let (status, body) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{alice}/tokens/{mixed_token}/revoke"),
+            Some(json!({"ip": null, "user_agent": null})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        body,
+        json!({
+            "owner_user_id": alice,
+            "cut": {
+                "scope": "subject_and_devserver",
+                "devserver_id": mixed_devserver
+            }
+        })
+    );
+    let mixed_jobs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT job_key, kind FROM control_revocation_jobs \
+         WHERE subject_user_id = $1 ORDER BY job_key",
+    )
+    .bind(alice)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        mixed_jobs,
+        vec![
+            (
+                format!("devserver:{alice}:{mixed_devserver}"),
+                "devserver".to_string(),
+            ),
+            (format!("subject:{alice}"), "subject".to_string()),
+        ]
+    );
+
+    // Synthetic/malformed hash on a tunnel token fails closed to a subject cut.
+    let malformed_user: Uuid = mk_user(&app, "malformed-pat@x.com").await.parse().unwrap();
+    let synthetic_token = insert_api_token(&app.pool, malformed_user, "synthetic-tunnel").await;
+    let (status, body) = app
+        .admin(
+            Method::POST,
+            &format!("/v1/admin/tokens/{synthetic_token}/revoke"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        body,
+        json!({
+            "owner_user_id": malformed_user,
+            "cut": { "scope": "subject" }
+        })
+    );
+    let fallback_jobs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT job_key, kind FROM control_revocation_jobs \
+         WHERE subject_user_id = $1 ORDER BY job_key",
+    )
+    .bind(malformed_user)
+    .fetch_all(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        fallback_jobs,
+        vec![(format!("subject:{malformed_user}"), "subject".to_string())]
+    );
 
     app.cleanup().await;
 }
@@ -4689,6 +5000,366 @@ async fn coalesced_reservation_resets_a_due_generation_to_first_cut_phase() {
     assert!(settle.is_none());
     assert!(deadline.is_none());
     assert!(generation > old_generation);
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn devserver_outbox_coalescing_preserves_unrelated_exact_and_grantee_cuts() {
+    use profile::revocation::{reserve, RevocationJob};
+
+    let app = TestApp::new().await;
+    let alice: Uuid = mk_user(&app, "coalesce-alice@x.com").await.parse().unwrap();
+    let bob: Uuid = mk_user(&app, "coalesce-bob@x.com").await.parse().unwrap();
+    let carol: Uuid = mk_user(&app, "coalesce-carol@x.com").await.parse().unwrap();
+    let d1 = ds("1");
+    let d2 = ds("2");
+    let bob_d = ds("b");
+
+    reserve(
+        &app.pool,
+        &RevocationJob::Exact {
+            subject_user_id: alice,
+            owner_user_id: bob,
+            devserver_id: bob_d.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    reserve(
+        &app.pool,
+        &RevocationJob::Exact {
+            subject_user_id: bob,
+            owner_user_id: alice,
+            devserver_id: d1.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    reserve(
+        &app.pool,
+        &RevocationJob::Exact {
+            subject_user_id: bob,
+            owner_user_id: alice,
+            devserver_id: d2.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Reserving Devserver(alice, d1) removes bob's exact job on (alice, d1)
+    // while preserving alice's exact job on bob's devserver and bob's exact
+    // job on alice's sibling devserver d2.
+    reserve(
+        &app.pool,
+        &RevocationJob::Devserver {
+            owner_user_id: alice,
+            devserver_id: d1.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let devserver_key = format!("devserver:{alice}:{d1}");
+    let alice_on_bob = format!("exact:{alice}:{bob}:{bob_d}");
+    let bob_on_d1 = format!("exact:{bob}:{alice}:{d1}");
+    let bob_on_d2 = format!("exact:{bob}:{alice}:{d2}");
+    let keys: Vec<String> =
+        sqlx::query_scalar("SELECT job_key FROM control_revocation_jobs ORDER BY job_key")
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+    assert!(keys.contains(&devserver_key));
+    assert!(keys.contains(&alice_on_bob));
+    assert!(keys.contains(&bob_on_d2));
+    assert!(!keys.contains(&bob_on_d1));
+
+    let devserver_gen: i64 =
+        sqlx::query_scalar("SELECT generation FROM control_revocation_jobs WHERE job_key = $1")
+            .bind(&devserver_key)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+
+    // Reserving Subject(alice) preserves Devserver(alice, d1) so grantees on
+    // alice's revoked devserver remain scheduled for eviction.
+    reserve(&app.pool, &RevocationJob::Subject(alice))
+        .await
+        .unwrap();
+    let subject_key = format!("subject:{alice}");
+    let keys_after_subject: Vec<String> =
+        sqlx::query_scalar("SELECT job_key FROM control_revocation_jobs ORDER BY job_key")
+            .fetch_all(&app.pool)
+            .await
+            .unwrap();
+    assert!(keys_after_subject.contains(&subject_key));
+    assert!(keys_after_subject.contains(&devserver_key));
+    assert!(keys_after_subject.contains(&bob_on_d2));
+    assert!(!keys_after_subject.contains(&alice_on_bob));
+
+    // Move Devserver(alice, d1) to settling so extending it via an exact job
+    // proves both generation increment and phase reset.
+    sqlx::query(
+        "UPDATE control_revocation_jobs SET \
+           phase = 'settling', \
+           first_cut_confirmed_at = now(), \
+           settle_not_before = now() + interval '40 seconds' \
+         WHERE job_key = $1",
+    )
+    .bind(&devserver_key)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    // Reserving Exact(carol, alice, d1) coalesces into Devserver(alice, d1):
+    // generation increments and no exact row is inserted.
+    reserve(
+        &app.pool,
+        &RevocationJob::Exact {
+            subject_user_id: carol,
+            owner_user_id: alice,
+            devserver_id: d1.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let carol_exact_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM control_revocation_jobs WHERE job_key = $1)",
+    )
+    .bind(format!("exact:{carol}:{alice}:{d1}"))
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(!carol_exact_exists);
+
+    let (phase, updated_gen): (String, i64) =
+        sqlx::query_as("SELECT phase, generation FROM control_revocation_jobs WHERE job_key = $1")
+            .bind(&devserver_key)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(phase, "pending_first_cut");
+    assert_eq!(updated_gen, devserver_gen + 1);
+
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn durable_devserver_revocation_worker_cuts_only_target_and_settles_on_404() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::State;
+    use axum::http::Uri;
+    use axum::response::IntoResponse;
+
+    #[derive(Clone)]
+    struct RecordedCall {
+        path: String,
+        body: Option<Value>,
+    }
+
+    #[derive(Clone)]
+    struct ControlStub {
+        tunnel_alive: Arc<AtomicBool>,
+        calls: Arc<Mutex<Vec<RecordedCall>>>,
+    }
+
+    let stub = ControlStub {
+        tunnel_alive: Arc::new(AtomicBool::new(true)),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    };
+    let control =
+        Router::new()
+            .route(
+                "/admin/v1/tunnels/{owner_id}/{devserver_id}/kill",
+                axum::routing::post(|State(stub): State<ControlStub>, uri: Uri| async move {
+                    stub.calls.lock().unwrap().push(RecordedCall {
+                        path: uri.path().to_owned(),
+                        body: None,
+                    });
+                    if stub.tunnel_alive.load(Ordering::SeqCst) {
+                        (StatusCode::NO_CONTENT, "").into_response()
+                    } else {
+                        (StatusCode::NOT_FOUND, "not found").into_response()
+                    }
+                }),
+            )
+            .route(
+                "/admin/v1/sessions/revoke",
+                axum::routing::post(
+                    |State(stub): State<ControlStub>,
+                     uri: Uri,
+                     axum::Json(body): axum::Json<Value>| async move {
+                        stub.calls.lock().unwrap().push(RecordedCall {
+                            path: uri.path().to_owned(),
+                            body: Some(body),
+                        });
+                        axum::Json(json!({
+                            "revoked": 1,
+                            "tenant_sessions_revoked": 1,
+                            "proxies_confirmed": 1,
+                            "proxies_expected": 1,
+                        }))
+                    },
+                ),
+            )
+            .fallback(|State(stub): State<ControlStub>, uri: Uri| async move {
+                stub.calls.lock().unwrap().push(RecordedCall {
+                    path: uri.path().to_owned(),
+                    body: None,
+                });
+                (StatusCode::INTERNAL_SERVER_ERROR, "unexpected control path")
+            })
+            .with_state(stub.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, control).await.unwrap() });
+
+    let app = TestApp::new().await;
+    let alice: Uuid = mk_user(&app, "worker-devserver@x.com")
+        .await
+        .parse()
+        .unwrap();
+    let (t1, d1) =
+        insert_api_token_with_digest(&app.pool, alice, "box-1", [0x51; 32], &["tunnel"]).await;
+    let (t2, d2) =
+        insert_api_token_with_digest(&app.pool, alice, "box-2", [0x52; 32], &["tunnel"]).await;
+
+    let (status, body) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{alice}/tokens/{t1}/revoke"),
+            Some(json!({"ip": null, "user_agent": null})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(
+        body,
+        json!({
+            "owner_user_id": alice,
+            "cut": { "scope": "devserver", "devserver_id": d1 }
+        })
+    );
+
+    let client = gateway_common::devserver_control_client::DevserverControlClient::new(
+        control_url.parse().unwrap(),
+        "test-profile-admin-token".into(),
+    )
+    .unwrap();
+    let job_key = format!("devserver:{alice}:{d1}");
+
+    // First cut receives 204 on tunnel kill and 200 on devserver session revoke.
+    assert_eq!(
+        profile::revocation::process_once(&app.pool, &client)
+            .await
+            .unwrap(),
+        1
+    );
+    let (phase, settle_not_before): (String, OptionalTimestamp) = sqlx::query_as(
+        "SELECT phase, settle_not_before FROM control_revocation_jobs WHERE job_key = $1",
+    )
+    .bind(&job_key)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(phase, "settling");
+    assert!(settle_not_before.is_some());
+
+    let sibling_active: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NULL FROM api_tokens WHERE id = $1")
+            .bind(t2)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(sibling_active);
+
+    // Second cut runs after the tunnel is already gone (404) and settles cleanly.
+    stub.tunnel_alive.store(false, Ordering::SeqCst);
+    sqlx::query(
+        "UPDATE control_revocation_jobs SET \
+           settle_not_before = now() - interval '1 second', \
+           next_attempt_at = now() - interval '1 second' \
+         WHERE job_key = $1",
+    )
+    .bind(&job_key)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        profile::revocation::process_once(&app.pool, &client)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let remaining_jobs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM control_revocation_jobs WHERE job_key = $1")
+            .bind(&job_key)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining_jobs, 0);
+    let failed_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM auth_audit WHERE user_id = $1 AND action = 'session_revoke_failed'",
+    )
+    .bind(alice)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(failed_audits, 0);
+
+    let calls = stub.calls.lock().unwrap().clone();
+    let expected_kill_path = format!("/admin/v1/tunnels/{alice}/{d1}/kill");
+    let owner_kill_path = format!("/admin/v1/owners/{alice}/tunnels/kill");
+    let expected_revoke_body = json!({
+        "scope": "devserver",
+        "owner_user_id": alice,
+        "devserver_id": d1,
+    });
+
+    assert_eq!(calls.len(), 4);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.path == expected_kill_path)
+            .count(),
+        2
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| {
+                c.path == "/admin/v1/sessions/revoke"
+                    && c.body.as_ref() == Some(&expected_revoke_body)
+            })
+            .count(),
+        2
+    );
+    assert_eq!(
+        calls.iter().filter(|c| c.path == owner_kill_path).count(),
+        0
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.body.as_ref().and_then(|b| b.get("scope")) == Some(&json!("subject")))
+            .count(),
+        0
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| {
+                c.path.contains(&d2) || c.body.as_ref().is_some_and(|b| b.to_string().contains(&d2))
+            })
+            .count(),
+        0
+    );
+
+    server.abort();
+    let _ = server.await;
     app.cleanup().await;
 }
 

@@ -3354,6 +3354,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoke_token_accepts_revocation_json_bare_202_and_maps_404() {
+        let token_id = Uuid::new_v4();
+        let owner_user_id = Uuid::new_v4();
+        let devserver_id = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let expected_request_line = format!("POST /v1/admin/tokens/{token_id}/revoke HTTP/1.1\r\n");
+
+        let json_body = serde_json::json!({
+            "owner_user_id": owner_user_id,
+            "cut": {
+                "scope": "devserver",
+                "devserver_id": devserver_id,
+            }
+        })
+        .to_string();
+        for body in [json_body.as_str(), ""] {
+            let (url, server) = capture_stub(StatusCode::ACCEPTED, body).await;
+            let client = AdminClient::new(url, "profile-token".into()).unwrap();
+            client.revoke_token(token_id).await.unwrap();
+            let request = server.await.unwrap();
+            assert!(request.starts_with(&expected_request_line), "{request}");
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer profile-token\r\n"),
+                "{request}"
+            );
+        }
+
+        let (url, server) = capture_stub(StatusCode::NOT_FOUND, r#"{"error":"not found"}"#).await;
+        let client = AdminClient::new(url, "profile-token".into()).unwrap();
+        let error = client.revoke_token(token_id).await.unwrap_err();
+        let request = server.await.unwrap();
+        assert!(request.starts_with(&expected_request_line), "{request}");
+        assert_eq!(exit_code_for(&error), EXIT_NOT_FOUND, "{error:#}");
+    }
+
+    #[tokio::test]
     async fn identity_report_rejects_non_json_success() {
         let (url, server) = report_stub(StatusCode::OK, "text/html", "<html>account</html>").await;
         let client = IdentityClient::new(url, "test-token".into()).unwrap();

@@ -26,6 +26,10 @@ pub const SETTLEMENT_SECONDS: i64 = gateway_common::devserver_gate::ENTRY_LIFETI
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevocationJob {
     Subject(Uuid),
+    Devserver {
+        owner_user_id: Uuid,
+        devserver_id: String,
+    },
     Exact {
         subject_user_id: Uuid,
         owner_user_id: Uuid,
@@ -38,6 +42,7 @@ impl RevocationJob {
     fn subject_user_id(&self) -> Uuid {
         match self {
             Self::Subject(id) | Self::AccountDelete(id) => *id,
+            Self::Devserver { owner_user_id, .. } => *owner_user_id,
             Self::Exact {
                 subject_user_id, ..
             } => *subject_user_id,
@@ -47,6 +52,10 @@ impl RevocationJob {
     fn key(&self) -> String {
         match self {
             Self::Subject(id) | Self::AccountDelete(id) => format!("subject:{id}"),
+            Self::Devserver {
+                owner_user_id,
+                devserver_id,
+            } => format!("devserver:{owner_user_id}:{devserver_id}"),
             Self::Exact {
                 subject_user_id,
                 owner_user_id,
@@ -58,6 +67,7 @@ impl RevocationJob {
     fn kind(&self) -> &'static str {
         match self {
             Self::Subject(_) => "subject",
+            Self::Devserver { .. } => "devserver",
             Self::Exact { .. } => "exact",
             Self::AccountDelete(_) => "account_delete",
         }
@@ -65,12 +75,16 @@ impl RevocationJob {
 
     fn owner_and_devserver(&self) -> (Option<Uuid>, Option<&str>) {
         match self {
-            Self::Exact {
+            Self::Devserver {
+                owner_user_id,
+                devserver_id,
+            }
+            | Self::Exact {
                 owner_user_id,
                 devserver_id,
                 ..
             } => (Some(*owner_user_id), Some(devserver_id)),
-            _ => (None, None),
+            Self::Subject(_) | Self::AccountDelete(_) => (None, None),
         }
     }
 }
@@ -84,25 +98,62 @@ pub async fn reserve_tx(
     job: &RevocationJob,
 ) -> sqlx::Result<()> {
     let subject = job.subject_user_id();
-    if !matches!(job, RevocationJob::Exact { .. }) {
-        sqlx::query(
-            "DELETE FROM control_revocation_jobs \
-             WHERE subject_user_id = $1 AND kind = 'exact'",
-        )
-        .bind(subject)
-        .execute(&mut **tx)
-        .await?;
-    } else {
-        let subject_key = format!("subject:{subject}");
-        let broader = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM control_revocation_jobs WHERE job_key = $1)",
-        )
-        .bind(&subject_key)
-        .fetch_one(&mut **tx)
-        .await?;
-        if broader {
-            extend_existing(tx, &subject_key).await?;
-            return Ok(());
+    match job {
+        RevocationJob::Subject(_) | RevocationJob::AccountDelete(_) => {
+            // Leave `devserver` rows intact: a subject cut only revokes the
+            // owner's own sessions and does not evict grantees on a revoked
+            // devserver.
+            sqlx::query(
+                "DELETE FROM control_revocation_jobs \
+                 WHERE subject_user_id = $1 AND kind = 'exact'",
+            )
+            .bind(subject)
+            .execute(&mut **tx)
+            .await?;
+        }
+        RevocationJob::Devserver {
+            owner_user_id,
+            devserver_id,
+        } => {
+            // A devserver cut revokes every session on (owner, devserver),
+            // strictly superseding per-grantee exact rows for that target
+            // without touching exact rows for other devservers or owners.
+            sqlx::query(
+                "DELETE FROM control_revocation_jobs \
+                 WHERE owner_user_id = $1 AND devserver_id = $2 AND kind = 'exact'",
+            )
+            .bind(*owner_user_id)
+            .bind(devserver_id.as_str())
+            .execute(&mut **tx)
+            .await?;
+        }
+        RevocationJob::Exact {
+            subject_user_id,
+            owner_user_id,
+            devserver_id,
+        } => {
+            let subject_key = format!("subject:{subject_user_id}");
+            let has_subject = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM control_revocation_jobs WHERE job_key = $1)",
+            )
+            .bind(&subject_key)
+            .fetch_one(&mut **tx)
+            .await?;
+            if has_subject {
+                extend_existing(tx, &subject_key).await?;
+                return Ok(());
+            }
+            let devserver_key = format!("devserver:{owner_user_id}:{devserver_id}");
+            let has_devserver = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM control_revocation_jobs WHERE job_key = $1)",
+            )
+            .bind(&devserver_key)
+            .fetch_one(&mut **tx)
+            .await?;
+            if has_devserver {
+                extend_existing(tx, &devserver_key).await?;
+                return Ok(());
+            }
         }
     }
 
@@ -170,6 +221,24 @@ impl JobRow {
         match self.kind.as_str() {
             "subject" => Ok(RevocationJob::Subject(self.subject_user_id)),
             "account_delete" => Ok(RevocationJob::AccountDelete(self.subject_user_id)),
+            "devserver" => {
+                let owner_user_id = self
+                    .owner_user_id
+                    .ok_or_else(|| anyhow::anyhow!("devserver job missing owner"))?;
+                let devserver_id = self
+                    .devserver_id
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("devserver job missing devserver"))?;
+                anyhow::ensure!(
+                    owner_user_id == self.subject_user_id,
+                    "devserver job owner_user_id {owner_user_id} does not match subject_user_id {}",
+                    self.subject_user_id,
+                );
+                Ok(RevocationJob::Devserver {
+                    owner_user_id,
+                    devserver_id,
+                })
+            }
             "exact" => Ok(RevocationJob::Exact {
                 subject_user_id: self.subject_user_id,
                 owner_user_id: self
@@ -252,6 +321,17 @@ async fn attempt(client: &DevserverControlClient, job: &RevocationJob) -> anyhow
             let (kill, revoke) = tokio::join!(
                 client.kill_owner_tunnels(*id),
                 client.revoke_subject_sessions(*id),
+            );
+            kill?;
+            revoke?
+        }
+        RevocationJob::Devserver {
+            owner_user_id,
+            devserver_id,
+        } => {
+            let (kill, revoke) = tokio::join!(
+                client.kill_tunnel(*owner_user_id, devserver_id),
+                client.revoke_devserver_sessions(*owner_user_id, devserver_id),
             );
             kill?;
             revoke?
@@ -447,5 +527,68 @@ mod tests {
     #[test]
     fn quiet_window_covers_lifetime_and_symmetric_skew() {
         assert_eq!(SETTLEMENT_SECONDS, 40);
+    }
+
+    #[test]
+    fn devserver_job_metadata_and_key() {
+        let owner = Uuid::new_v4();
+        let devserver_id = "a".repeat(64);
+        let job = RevocationJob::Devserver {
+            owner_user_id: owner,
+            devserver_id: devserver_id.clone(),
+        };
+        assert_eq!(job.subject_user_id(), owner);
+        assert_eq!(job.key(), format!("devserver:{owner}:{devserver_id}"));
+        assert_eq!(job.kind(), "devserver");
+        assert_eq!(
+            job.owner_and_devserver(),
+            (Some(owner), Some(devserver_id.as_str()))
+        );
+    }
+
+    fn devserver_job_row(
+        subject_user_id: Uuid,
+        owner_user_id: Option<Uuid>,
+        devserver_id: Option<String>,
+    ) -> JobRow {
+        let key_owner = owner_user_id.unwrap_or(subject_user_id);
+        let key_devserver = devserver_id.as_deref().unwrap_or("");
+        JobRow {
+            job_key: format!("devserver:{key_owner}:{key_devserver}"),
+            kind: "devserver".to_string(),
+            subject_user_id,
+            owner_user_id,
+            devserver_id,
+            phase: "pending_first_cut".to_string(),
+            attempts: 0,
+            generation: 0,
+            settlement_due: false,
+            deadline_elapsed: false,
+        }
+    }
+
+    #[test]
+    fn job_row_decodes_devserver_and_rejects_malformed_rows() {
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let devserver_id = "b".repeat(64);
+
+        let valid = devserver_job_row(owner, Some(owner), Some(devserver_id.clone()));
+        assert_eq!(
+            valid.job().expect("valid devserver row decodes"),
+            RevocationJob::Devserver {
+                owner_user_id: owner,
+                devserver_id: devserver_id.clone(),
+            }
+        );
+
+        let missing_owner = devserver_job_row(owner, None, Some(devserver_id.clone()));
+        assert!(missing_owner.job().is_err());
+
+        let missing_devserver = devserver_job_row(owner, Some(owner), None);
+        assert!(missing_devserver.job().is_err());
+
+        let mismatched_owner = devserver_job_row(owner, Some(other), Some(devserver_id));
+        assert!(mismatched_owner.job().is_err());
     }
 }

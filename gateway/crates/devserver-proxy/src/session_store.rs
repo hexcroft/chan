@@ -416,6 +416,10 @@ pub enum Revocation {
         owner_user_id: Uuid,
         devserver_id: String,
     },
+    Devserver {
+        owner_user_id: Uuid,
+        devserver_id: String,
+    },
     Subject {
         subject_user_id: Uuid,
     },
@@ -942,6 +946,12 @@ impl Revocation {
                     && principal.owner_user_id == *owner_user_id
                     && principal.devserver_id == *devserver_id
             }
+            Self::Devserver {
+                owner_user_id,
+                devserver_id,
+            } => {
+                principal.owner_user_id == *owner_user_id && principal.devserver_id == *devserver_id
+            }
             Self::Subject { subject_user_id } => principal.subject_user_id == *subject_user_id,
             Self::SessionId { .. } => false,
             Self::Owner { owner_user_id } => principal.owner_user_id == *owner_user_id,
@@ -1373,6 +1383,109 @@ mod tests {
         assert!(store.lookup(target.id()).is_none());
         assert!(store.lookup(other_owner.id()).is_some());
         assert!(store.lookup(other_devserver.id()).is_some());
+    }
+
+    #[tokio::test]
+    async fn devserver_revoke_cuts_owner_and_grantees_on_target_devserver_only() {
+        let store = SessionStore::new(10, Duration::from_secs(60));
+        let owner_browser = store
+            .issue(principal(10, 10, "dev-1"), ClientType::Browser)
+            .expect("issue");
+        let owner_desktop = store
+            .issue(principal(10, 10, "dev-1"), ClientType::Desktop)
+            .expect("issue");
+        let grantee_browser = store
+            .issue(principal(20, 10, "dev-1"), ClientType::Browser)
+            .expect("issue");
+        let owner_other_devserver = store
+            .issue(principal(10, 10, "dev-2"), ClientType::Browser)
+            .expect("issue");
+        let owner_as_grantee = store
+            .issue(principal(10, 30, "dev-3"), ClientType::Browser)
+            .expect("issue");
+        let other_owner_same_devserver = store
+            .issue(principal(30, 30, "dev-1"), ClientType::Browser)
+            .expect("issue");
+
+        let owner_browser_binding = store
+            .bind_extension(
+                &principal(10, 10, "dev-1"),
+                ClientType::Browser,
+                target('a'),
+            )
+            .expect("bind");
+        let owner_desktop_binding = store
+            .bind_extension(
+                &principal(10, 10, "dev-1"),
+                ClientType::Desktop,
+                target('b'),
+            )
+            .expect("bind");
+        let grantee_binding = store
+            .bind_extension(
+                &principal(20, 10, "dev-1"),
+                ClientType::Browser,
+                target('c'),
+            )
+            .expect("bind");
+        let owner_other_binding = store
+            .bind_extension(
+                &principal(10, 10, "dev-2"),
+                ClientType::Browser,
+                target('d'),
+            )
+            .expect("bind");
+        let owner_as_grantee_binding = store
+            .bind_extension(
+                &principal(10, 30, "dev-3"),
+                ClientType::Browser,
+                target('e'),
+            )
+            .expect("bind");
+        let other_owner_binding = store
+            .bind_extension(
+                &principal(30, 30, "dev-1"),
+                ClientType::Browser,
+                target('f'),
+            )
+            .expect("bind");
+
+        let revoked = store
+            .revoke(&Revocation::Devserver {
+                owner_user_id: Uuid::from_u128(10),
+                devserver_id: "dev-1".to_string(),
+            })
+            .await;
+
+        assert_eq!(revoked, Ok(3));
+        for session in [&owner_browser, &owner_desktop, &grantee_browser] {
+            assert!(session.record.cancellation.is_cancelled());
+            assert!(store.lookup(session.id()).is_none());
+        }
+        for token in [
+            &owner_browser_binding,
+            &owner_desktop_binding,
+            &grantee_binding,
+        ] {
+            assert!(store.resolve_extension_binding(token).is_none());
+        }
+        for session in [
+            &owner_other_devserver,
+            &owner_as_grantee,
+            &other_owner_same_devserver,
+        ] {
+            assert!(!session.record.cancellation.is_cancelled());
+            assert!(store.lookup(session.id()).is_some());
+        }
+        for token in [
+            &owner_other_binding,
+            &owner_as_grantee_binding,
+            &other_owner_binding,
+        ] {
+            assert!(store.resolve_extension_binding(token).is_some());
+        }
+        assert_eq!(store.len(), 3);
+        assert_eq!(store.binding_count(), 3);
     }
 
     #[tokio::test]
@@ -1893,6 +2006,10 @@ mod tests {
                     owner_user_id: Uuid::from_u128(10),
                     devserver_id: "dev-a".to_string(),
                 },
+                Revocation::Devserver {
+                    owner_user_id: Uuid::from_u128(10),
+                    devserver_id: "dev-a".to_string(),
+                },
                 Revocation::Subject {
                     subject_user_id: Uuid::from_u128(1),
                 },
@@ -1905,7 +2022,7 @@ mod tests {
                 },
             ]
         };
-        for index in 0..5 {
+        for index in 0..6 {
             let store = SessionStore::new(8, Duration::from_secs(60));
             let first = store
                 .issue(principal(1, 10, "dev-a"), ClientType::Browser)
@@ -1963,6 +2080,14 @@ mod tests {
                 subject_user_id: Uuid::from_u128(1),
                 owner_user_id: Uuid::from_u128(10),
                 devserver_id: "dev-b".to_string(),
+            },
+            Revocation::Devserver {
+                owner_user_id: Uuid::from_u128(10),
+                devserver_id: "dev-b".to_string(),
+            },
+            Revocation::Devserver {
+                owner_user_id: Uuid::from_u128(20),
+                devserver_id: "dev-a".to_string(),
             },
             Revocation::Subject {
                 subject_user_id: Uuid::from_u128(2),
@@ -2206,9 +2331,9 @@ mod tests {
     /// The client is an attribute of a session, not part of its principal. A
     /// user's desktop session and browser session on one devserver share the
     /// principal's quota, and every revocation form reaches the principal's
-    /// binding whichever of the two sessions minted it: exact, subject, owner
-    /// and all revoke both sessions, and an admin-session revocation of either
-    /// one ends the binding the other keeps alive.
+    /// binding whichever of the two sessions minted it: exact, devserver,
+    /// subject, owner and all revoke both sessions, and an admin-session
+    /// revocation of either one ends the binding the other keeps alive.
     #[tokio::test]
     async fn a_users_desktop_and_browser_sessions_are_one_principal() {
         let store = SessionStore::with_quotas(8, Duration::from_secs(60), 8, 2);
@@ -2238,6 +2363,10 @@ mod tests {
                     owner_user_id: Uuid::from_u128(10),
                     devserver_id: "dev-a".to_string(),
                 },
+                Revocation::Devserver {
+                    owner_user_id: Uuid::from_u128(10),
+                    devserver_id: "dev-a".to_string(),
+                },
                 Revocation::Subject {
                     subject_user_id: Uuid::from_u128(1),
                 },
@@ -2250,7 +2379,7 @@ mod tests {
                 },
             ]
         };
-        for index in 0..5 {
+        for index in 0..6 {
             for (named_client, other_client) in [
                 (ClientType::Desktop, ClientType::Browser),
                 (ClientType::Browser, ClientType::Desktop),

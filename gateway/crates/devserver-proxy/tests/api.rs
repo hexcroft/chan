@@ -4077,3 +4077,677 @@ async fn tls_ask_admits_only_live_exact_disc_hosts_while_ready() {
 
     app.cleanup().await;
 }
+
+// ---------------------------------------------------------------
+// Live controller + proxy devserver token revocation
+// ---------------------------------------------------------------
+
+static CONTROL_ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(key, value) in vars {
+            saved.push((key, std::env::var_os(key)));
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, previous) in self.saved.drain(..).rev() {
+            match previous {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+fn load_control_config_for_test(
+    operator_token: &str,
+    identity_token: &str,
+    profile_token: &str,
+    proxy_token: &str,
+    verifying_key_b64: &str,
+) -> devserver_control::Config {
+    let _lock = CONTROL_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let proxy_credentials = format!("p1={proxy_token}");
+    let _env = EnvGuard::set(&[
+        ("BIND_ADDR", Some("127.0.0.1:7003")),
+        ("PROXY_BIND_ADDR", Some("127.0.0.1:7101")),
+        ("CHAN_GATEWAY_INTERNAL_TRANSPORT", None),
+        ("DEVSERVER_OPERATOR_ADMIN_TOKENS", Some(operator_token)),
+        ("DEVSERVER_IDENTITY_ADMIN_TOKENS", Some(identity_token)),
+        ("DEVSERVER_PROFILE_ADMIN_TOKENS", Some(profile_token)),
+        ("DEVSERVER_PROXY_CREDENTIALS", Some(&proxy_credentials)),
+        (
+            "DEVSERVER_ADMISSION_VERIFYING_KEYS",
+            Some(verifying_key_b64),
+        ),
+        (
+            "DEVSERVER_PROXY_BASE_URL_TEMPLATE",
+            Some("https://{proxy_id}.proxy.chan.app"),
+        ),
+        ("MAX_DEVSERVERS_PER_USER", Some("100")),
+    ]);
+    devserver_control::Config::from_env().expect("build test devserver-control config")
+}
+
+type LeaseStubRow = (Uuid, String, String);
+
+/// Validator that signs registration-bound admission leases for live
+/// controller admission alongside per-tunnel assertion keys for proxying.
+#[derive(Clone)]
+struct LeaseStubValidator {
+    by_token: Arc<StdMutex<HashMap<String, LeaseStubRow>>>,
+    signer: AdmissionLeaseSigner,
+    proxy_id: ProxyId,
+}
+
+impl LeaseStubValidator {
+    fn new(signer: AdmissionLeaseSigner, proxy_id: ProxyId) -> Self {
+        Self {
+            by_token: Arc::new(StdMutex::new(HashMap::new())),
+            signer,
+            proxy_id,
+        }
+    }
+
+    fn add(
+        &self,
+        token: impl Into<String>,
+        user_id: Uuid,
+        username: impl Into<String>,
+        devserver_id: impl Into<String>,
+    ) {
+        let row = (user_id, username.into(), devserver_id.into());
+        self.by_token.lock().unwrap().insert(token.into(), row);
+    }
+}
+
+#[async_trait]
+impl Validator for LeaseStubValidator {
+    async fn validate(&self, token: &str) -> Result<Validated, ServerError> {
+        self.validate_registration(token, Uuid::new_v4()).await
+    }
+
+    async fn validate_registration(
+        &self,
+        token: &str,
+        registration_id: Uuid,
+    ) -> Result<Validated, ServerError> {
+        let row = self.by_token.lock().unwrap().get(token).cloned();
+        let Some((owner_user_id, username, devserver_id)) = row else {
+            return Err(ServerError::InvalidToken);
+        };
+        let now = chrono::Utc::now();
+        let ttl_seconds = 120;
+        let binding = devserver_control_proto::AdmissionLeaseBinding {
+            owner_user_id,
+            user: username.clone(),
+            devserver_id: devserver_id.clone(),
+            registration_id,
+            proxy_id: self.proxy_id.clone(),
+        };
+        let lease = self
+            .signer
+            .sign(binding, 100, now, ttl_seconds)
+            .expect("sign test admission lease");
+        let expires_at = chrono::DateTime::from_timestamp(now.timestamp() + ttl_seconds, 0)
+            .expect("valid lease expiry timestamp");
+        Ok(Validated {
+            user_id: owner_user_id,
+            username,
+            devserver_id,
+            scopes: vec!["tunnel".to_string()],
+            gateway_assertion_key: Some(
+                chan_tunnel_proto::gateway_assertion::derive_assertion_key(token),
+            ),
+            admission_lease: Some(lease.as_str().to_string()),
+            admission_lease_expires_at: Some(expires_at),
+        })
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ControlBrowserSession {
+    subject_user_id: Uuid,
+    owner_user_id: Uuid,
+    devserver_id: String,
+    proxy_id: String,
+}
+
+fn sorted_session_keys(rows: Vec<ControlBrowserSession>) -> Vec<(Uuid, Uuid, String)> {
+    let mut keys: Vec<(Uuid, Uuid, String)> = rows
+        .into_iter()
+        .map(|s| (s.subject_user_id, s.owner_user_id, s.devserver_id))
+        .collect();
+    keys.sort();
+    keys
+}
+
+async fn dial_admitted_tunnel(
+    tunnel_addr: SocketAddr,
+    token: &str,
+    router: Router,
+) -> tokio::task::JoinHandle<()> {
+    let cfg = chan_tunnel_client::ClientConfig {
+        tunnel_url: format!("http://{tunnel_addr}{TUNNEL_PATH}")
+            .parse()
+            .unwrap(),
+        token: token.to_string(),
+        workspace: "devserver".to_string(),
+        ..Default::default()
+    };
+    let (_registration, yconn) = chan_tunnel_client::dial(&cfg)
+        .await
+        .expect("admitted tunnel dial");
+    tokio::spawn(async move {
+        let _ = chan_tunnel_client::serve_substreams(yconn, router).await;
+    })
+}
+
+async fn wait_owner_tunnels(
+    client: &gateway_common::devserver_control_client::DevserverControlClient,
+    owner_user_id: Uuid,
+    expected: usize,
+) -> Vec<gateway_common::devserver_control_client::TunnelView> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let rows = client.list_owner_tunnels(owner_user_id).await.unwrap();
+            if rows.len() == expected {
+                return rows;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("controller tunnel view did not reach expected count")
+}
+
+async fn list_controller_browser_sessions(
+    http: &reqwest::Client,
+    admin_url: &url::Url,
+    operator_token: &str,
+) -> Vec<ControlBrowserSession> {
+    let mut url = admin_url.clone();
+    url.set_path("/admin/v1/browser-sessions");
+    let res = http
+        .get(url)
+        .bearer_auth(operator_token)
+        .send()
+        .await
+        .expect("GET /admin/v1/browser-sessions");
+    assert_eq!(res.status(), StatusCode::OK);
+    res.json::<Vec<ControlBrowserSession>>()
+        .await
+        .expect("decode controller browser sessions")
+}
+
+async fn wait_browser_sessions(
+    http: &reqwest::Client,
+    admin_url: &url::Url,
+    operator_token: &str,
+    expected: usize,
+) -> Vec<ControlBrowserSession> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let rows = list_controller_browser_sessions(http, admin_url, operator_token).await;
+            if rows.len() == expected {
+                return rows;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("controller browser session inventory did not reach expected count")
+}
+
+async fn exchange_cookie(
+    proxy_router: &Router,
+    sub: Uuid,
+    owner_user_id: Uuid,
+    devserver_id: &str,
+    host: &str,
+) -> String {
+    let credential = mint_for_owner(sub, owner_user_id, devserver_id, host, "/blog/");
+    let (status, headers, _) = exchange_entry(proxy_router, host, &credential).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "entry exchange for {host}");
+    gate_cookie(&headers)
+}
+
+async fn proxy_get(
+    http: &reqwest::Client,
+    proxy_addr: SocketAddr,
+    host: &str,
+    cookie: &str,
+) -> (StatusCode, String) {
+    let res = http
+        .get(format!("http://{proxy_addr}/blog/"))
+        .header(header::HOST, host)
+        .header(header::COOKIE, cookie)
+        .send()
+        .await
+        .expect("proxy HTTP request");
+    let status = res.status();
+    let body = res.text().await.expect("proxy response body");
+    (status, body)
+}
+
+async fn assert_proxy_ok(
+    http: &reqwest::Client,
+    proxy_addr: SocketAddr,
+    host: &str,
+    cookie: &str,
+    expected_body: &str,
+) {
+    let (status, body) = proxy_get(http, proxy_addr, host, cookie).await;
+    assert_eq!(status, StatusCode::OK, "host {host}: {body}");
+    assert_eq!(body, expected_body, "host {host}");
+}
+
+/// Revoking one devserver token through `devserver-control` evicts only that
+/// tunnel and revokes only the browser sessions scoped to `(owner, devserver)`.
+/// Sibling devservers of the same owner and sessions the owner holds as a
+/// grantee on another owner's devserver stay live without redial, and both the
+/// identity-scoped first cut and the idempotent profile-scoped durable cut
+/// succeed against the live controller and proxy.
+#[tokio::test]
+async fn devserver_token_revoke_cuts_only_target_tunnel_and_its_sessions() {
+    use std::time::Duration;
+
+    use chan_tunnel_proto::gateway_assertion::devserver_id_from_token;
+    use devserver_control::{
+        admin_router, serve_control_listener, spawn_controller_owned, ProxyStatus,
+    };
+    use devserver_proxy::control::{spawn_control_supervisor, ControlRuntime};
+    use gateway_common::devserver_control_client::DevserverControlClient;
+
+    const OPERATOR_TOKEN: &str = "operator-admin-token-0123456789ab";
+    const IDENTITY_TOKEN: &str = "identity-admin-token-0123456789ab";
+    const PROFILE_TOKEN: &str = "profile-admin-token-0123456789abc";
+    const PROXY_TOKEN: &str = "proxy-control-token-0123456789abc";
+    const TOKEN_1: &str = "chan_pat_alice_devserver_one_00000001";
+    const TOKEN_2: &str = "chan_pat_alice_devserver_two_00000002";
+    const TOKEN_3: &str = "chan_pat_carol_devserver_three_000003";
+
+    let admission_signer =
+        AdmissionLeaseSigner::from_base64("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
+    let control_cfg = load_control_config_for_test(
+        OPERATOR_TOKEN,
+        IDENTITY_TOKEN,
+        PROFILE_TOKEN,
+        PROXY_TOKEN,
+        &admission_signer.verifying_key_base64(),
+    );
+
+    let (controller, actor_task) = spawn_controller_owned(control_cfg.max_devservers_per_user);
+    let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_addr = control_listener.local_addr().unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let (control_shutdown, control_shutdown_rx) = watch::channel(false);
+
+    let admin_app = admin_router(controller.clone(), control_cfg.admin_credentials);
+    let mut admin_shutdown = control_shutdown_rx.clone();
+    let admin_task = tokio::spawn(async move {
+        axum::serve(admin_listener, admin_app)
+            .with_graceful_shutdown(async move {
+                while !*admin_shutdown.borrow() {
+                    if admin_shutdown.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+    });
+
+    let proxy_admission_verifier = control_cfg.admission_lease_verifier.clone();
+    let control_listener_task = tokio::spawn(serve_control_listener(
+        control_listener,
+        controller.clone(),
+        control_cfg.proxy_credentials,
+        control_cfg.admission_lease_verifier,
+        control_cfg.proxy_base_url_template,
+        control_shutdown_rx,
+    ));
+
+    let proxy_id = ProxyId::parse("p1").unwrap();
+    let proxy_cfg = Arc::new(Config {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        tunnel_bind_addr: "127.0.0.1:0".parse().unwrap(),
+        tls_ask_bind_addr: None,
+        apex_host: APEX_HOST.into(),
+        wildcard_suffix: WILDCARD_SUFFIX.into(),
+        identity_url: "http://127.0.0.1:7000/".parse().unwrap(),
+        identity_auth_token: "unused-in-tests".into(),
+        dashboard_url: TEST_DASHBOARD_URL.into(),
+        identity_origin: CanonicalOrigin::parse(TEST_IDENTITY_ORIGIN).unwrap(),
+        entry_verifiers: test_entry_verifiers(),
+        admission_lease_verifier: proxy_admission_verifier,
+        control_url: format!("http://{control_addr}/").parse().unwrap(),
+        proxy_token: PROXY_TOKEN.into(),
+        proxy_id: proxy_id.clone(),
+        proxy_base_url: CanonicalOrigin::parse("https://p1.proxy.chan.app").unwrap(),
+        max_response_bytes: None,
+        max_request_bytes: None,
+        request_timeout: None,
+        ws_idle_timeout: DEFAULT_WS_IDLE_TIMEOUT,
+        session_max_active: 10_000,
+        session_lifetime: TEST_SESSION_LIFETIME,
+        entry_replay_max_active: 10_000,
+        forwarded_proto: "https".into(),
+    });
+
+    let registry = Registry::new();
+    let sessions = SessionStore::new(proxy_cfg.session_max_active, proxy_cfg.session_lifetime);
+    let (proxy_shutdown, proxy_shutdown_rx) = watch::channel(false);
+    let ControlRuntime {
+        admission,
+        readiness,
+        task: supervisor_task,
+    } = spawn_control_supervisor(
+        proxy_cfg.clone(),
+        registry.clone(),
+        sessions.clone(),
+        proxy_shutdown_rx,
+    );
+
+    let proxy_router = dp_http::router(
+        proxy_cfg,
+        registry.clone(),
+        readiness.clone(),
+        sessions.clone(),
+    );
+    let (proxy_addr, proxy_http_task) = serve_proxy(proxy_router.clone()).await;
+
+    let lease_stub = LeaseStubValidator::new(admission_signer, proxy_id);
+    let capturing = CapturingValidator::new(lease_stub.clone(), registry.clone());
+    let validator: Arc<dyn Validator> = Arc::new(capturing);
+    let tunnel_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tunnel_addr = tunnel_listener.local_addr().unwrap();
+    let tunnel_task = {
+        let tunnels = registry.tunnels();
+        tokio::spawn(async move {
+            let _ = serve_tunnel_listener_with_admission(
+                tunnel_listener,
+                validator,
+                admission,
+                tunnels,
+                0,
+            )
+            .await;
+        })
+    };
+
+    // Wait for the live h2 control session to publish its empty snapshot, then
+    // fast-forward the controller's initial convergence window under paused
+    // Tokio time before resuming real time for tunnel and HTTP traffic.
+    let mut proxies = controller.watch_proxies();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if proxies
+                .borrow()
+                .first()
+                .is_some_and(|proxy| proxy.status == ProxyStatus::Active)
+            {
+                return;
+            }
+            proxies.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("controller never accepted the proxy snapshot");
+
+    tokio::time::pause();
+    for _ in 0..45 {
+        if *readiness.borrow() && controller.is_ready().await.unwrap() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+    tokio::time::resume();
+    assert!(
+        controller.is_ready().await.unwrap(),
+        "controller did not reach ready after convergence window"
+    );
+    assert!(
+        *readiness.borrow(),
+        "proxy did not receive FleetReady after convergence window"
+    );
+
+    let admin_url: url::Url = format!("http://{admin_addr}/").parse().unwrap();
+    let identity_client =
+        DevserverControlClient::new(admin_url.clone(), IDENTITY_TOKEN.to_string()).unwrap();
+    let profile_client =
+        DevserverControlClient::new(admin_url.clone(), PROFILE_TOKEN.to_string()).unwrap();
+    let http_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let alice = Uuid::new_v4();
+    let bob = Uuid::new_v4();
+    let carol = Uuid::new_v4();
+    let d1 = devserver_id_from_token(TOKEN_1);
+    let d2 = devserver_id_from_token(TOKEN_2);
+    let d3 = devserver_id_from_token(TOKEN_3);
+    assert_ne!(&d1[..12], &d2[..12]);
+
+    lease_stub.add(TOKEN_1, alice, "alice", &d1);
+    lease_stub.add(TOKEN_2, alice, "alice", &d2);
+    lease_stub.add(TOKEN_3, carol, "carol", &d3);
+
+    let up_d1 = Router::new().fallback(|| async { "from-d1" });
+    let up_d2 = Router::new().fallback(|| async { "from-d2" });
+    let up_d3 = Router::new().fallback(|| async { "from-d3" });
+    let d1_task = dial_admitted_tunnel(tunnel_addr, TOKEN_1, up_d1).await;
+    let d2_task = dial_admitted_tunnel(tunnel_addr, TOKEN_2, up_d2).await;
+    let d3_task = dial_admitted_tunnel(tunnel_addr, TOKEN_3, up_d3).await;
+
+    let alice_tunnels_before = wait_owner_tunnels(&identity_client, alice, 2).await;
+    let carol_tunnels_before = wait_owner_tunnels(&identity_client, carol, 1).await;
+    assert!(
+        alice_tunnels_before.iter().any(|t| t.devserver_id == d1),
+        "alice's d1 tunnel must be live before revoke: {alice_tunnels_before:?}"
+    );
+    let d2_registration_id = alice_tunnels_before
+        .iter()
+        .find(|t| t.devserver_id == d2)
+        .expect("alice's d2 tunnel must be live before revoke")
+        .registration_id;
+    let d3_registration_id = carol_tunnels_before
+        .iter()
+        .find(|t| t.devserver_id == d3)
+        .expect("carol's d3 tunnel must be live before revoke")
+        .registration_id;
+
+    let host_d1 = disc_host_for("alice", &d1);
+    let host_d2 = disc_host_for("alice", &d2);
+    let host_d3 = disc_host_for("carol", &d3);
+
+    let cookie_alice_d1 = exchange_cookie(&proxy_router, alice, alice, &d1, &host_d1).await;
+    let cookie_bob_d1 = exchange_cookie(&proxy_router, bob, alice, &d1, &host_d1).await;
+    let cookie_alice_d2 = exchange_cookie(&proxy_router, alice, alice, &d2, &host_d2).await;
+    let cookie_alice_d3 = exchange_cookie(&proxy_router, alice, carol, &d3, &host_d3).await;
+
+    assert_proxy_ok(
+        &http_client,
+        proxy_addr,
+        &host_d1,
+        &cookie_alice_d1,
+        "from-d1",
+    )
+    .await;
+    assert_proxy_ok(
+        &http_client,
+        proxy_addr,
+        &host_d1,
+        &cookie_bob_d1,
+        "from-d1",
+    )
+    .await;
+    assert_proxy_ok(
+        &http_client,
+        proxy_addr,
+        &host_d2,
+        &cookie_alice_d2,
+        "from-d2",
+    )
+    .await;
+    assert_proxy_ok(
+        &http_client,
+        proxy_addr,
+        &host_d3,
+        &cookie_alice_d3,
+        "from-d3",
+    )
+    .await;
+
+    let before_sessions = wait_browser_sessions(&http_client, &admin_url, OPERATOR_TOKEN, 4).await;
+    assert!(before_sessions.iter().all(|s| s.proxy_id == "p1"));
+    let mut expected_before = vec![
+        (alice, alice, d1.clone()),
+        (bob, alice, d1.clone()),
+        (alice, alice, d2.clone()),
+        (alice, carol, d3.clone()),
+    ];
+    expected_before.sort();
+    assert_eq!(sorted_session_keys(before_sessions), expected_before);
+
+    // First cut using the identity-scoped admin token.
+    assert!(identity_client.kill_tunnel(alice, &d1).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), d1_task)
+        .await
+        .expect("evicted d1 tunnel client should exit")
+        .unwrap();
+
+    let first_revoke = identity_client
+        .revoke_devserver_sessions(alice, &d1)
+        .await
+        .unwrap();
+    assert_eq!(first_revoke.tenant_sessions_revoked, 2);
+    assert_eq!(first_revoke.proxies_expected, 1);
+    assert_eq!(
+        first_revoke.proxies_confirmed,
+        first_revoke.proxies_expected
+    );
+
+    // Only d2 remains for alice with the exact same registration id (no redial),
+    // and carol's d3 registration stays untouched.
+    let alice_tunnels_after = identity_client.list_owner_tunnels(alice).await.unwrap();
+    assert_eq!(alice_tunnels_after.len(), 1, "{alice_tunnels_after:?}");
+    assert_eq!(alice_tunnels_after[0].devserver_id, d2);
+    assert_eq!(alice_tunnels_after[0].registration_id, d2_registration_id);
+    let carol_tunnels_after = identity_client.list_owner_tunnels(carol).await.unwrap();
+    assert_eq!(carol_tunnels_after.len(), 1, "{carol_tunnels_after:?}");
+    assert_eq!(carol_tunnels_after[0].devserver_id, d3);
+    assert_eq!(carol_tunnels_after[0].registration_id, d3_registration_id);
+    assert!(!d2_task.is_finished());
+    assert!(!d3_task.is_finished());
+
+    // Both d1 sessions are rejected on the proxy and absent from local and
+    // controller session inventories.
+    let (status_alice_d1, _) =
+        proxy_get(&http_client, proxy_addr, &host_d1, &cookie_alice_d1).await;
+    assert_eq!(status_alice_d1, StatusCode::NOT_FOUND);
+    let (status_bob_d1, _) = proxy_get(&http_client, proxy_addr, &host_d1, &cookie_bob_d1).await;
+    assert_eq!(status_bob_d1, StatusCode::NOT_FOUND);
+    fn raw_cookie(c: &str) -> &str {
+        c.strip_prefix("__Host-devserver_gate=").unwrap()
+    }
+    assert!(sessions.lookup(raw_cookie(&cookie_alice_d1)).is_none());
+    assert!(sessions.lookup(raw_cookie(&cookie_bob_d1)).is_none());
+
+    let mut expected_surviving = vec![(alice, alice, d2.clone()), (alice, carol, d3.clone())];
+    expected_surviving.sort();
+    let after_sessions = wait_browser_sessions(&http_client, &admin_url, OPERATOR_TOKEN, 2).await;
+    assert_eq!(sorted_session_keys(after_sessions), expected_surviving);
+
+    assert_proxy_ok(
+        &http_client,
+        proxy_addr,
+        &host_d2,
+        &cookie_alice_d2,
+        "from-d2",
+    )
+    .await;
+    assert_proxy_ok(
+        &http_client,
+        proxy_addr,
+        &host_d3,
+        &cookie_alice_d3,
+        "from-d3",
+    )
+    .await;
+
+    // Durable second cut using the profile-scoped admin token when d1 is
+    // already gone: 404 is treated idempotently and zero sessions remain to cut.
+    assert!(!profile_client.kill_tunnel(alice, &d1).await.unwrap());
+    let second_revoke = profile_client
+        .revoke_devserver_sessions(alice, &d1)
+        .await
+        .unwrap();
+    assert_eq!(second_revoke.tenant_sessions_revoked, 0);
+    assert_eq!(second_revoke.proxies_expected, 1);
+    assert_eq!(
+        second_revoke.proxies_confirmed,
+        second_revoke.proxies_expected
+    );
+
+    let alice_tunnels_final = profile_client.list_owner_tunnels(alice).await.unwrap();
+    assert_eq!(alice_tunnels_final.len(), 1, "{alice_tunnels_final:?}");
+    assert_eq!(alice_tunnels_final[0].devserver_id, d2);
+    assert_eq!(alice_tunnels_final[0].registration_id, d2_registration_id);
+    assert!(!d2_task.is_finished());
+    assert!(!d3_task.is_finished());
+    assert_proxy_ok(
+        &http_client,
+        proxy_addr,
+        &host_d2,
+        &cookie_alice_d2,
+        "from-d2",
+    )
+    .await;
+    assert_proxy_ok(
+        &http_client,
+        proxy_addr,
+        &host_d3,
+        &cookie_alice_d3,
+        "from-d3",
+    )
+    .await;
+    let final_sessions =
+        list_controller_browser_sessions(&http_client, &admin_url, OPERATOR_TOKEN).await;
+    assert_eq!(sorted_session_keys(final_sessions), expected_surviving);
+
+    drop(identity_client);
+    drop(profile_client);
+    drop(http_client);
+    d2_task.abort();
+    d3_task.abort();
+    proxy_http_task.abort();
+    let _ = proxy_http_task.await;
+    let _ = proxy_shutdown.send(true);
+    let _ = control_shutdown.send(true);
+    supervisor_task.await.unwrap().unwrap();
+    control_listener_task.await.unwrap().unwrap();
+    admin_task.await.unwrap().unwrap();
+    tunnel_task.abort();
+    let _ = tunnel_task.await;
+    drop(controller);
+    actor_task.await.unwrap();
+}

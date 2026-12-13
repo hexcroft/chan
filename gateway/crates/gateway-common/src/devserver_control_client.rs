@@ -132,6 +132,10 @@ enum SessionRevocationRequest<'a> {
     Subject {
         subject_user_id: Uuid,
     },
+    Devserver {
+        owner_user_id: Uuid,
+        devserver_id: &'a str,
+    },
     Owner {
         owner_user_id: Uuid,
     },
@@ -161,6 +165,41 @@ impl DevserverControlClient {
             .connect_timeout(std::time::Duration::from_secs(2))
             .build()?;
         Ok(Self { base, http, token })
+    }
+
+    /// Force-evict one live tunnel across the fleet. Returns `Ok(true)` when
+    /// devserver-control confirmed eviction (`204 No Content`) and `Ok(false)`
+    /// when no tunnel for `(owner_user_id, devserver_id)` was connected
+    /// (`404 Not Found`).
+    pub async fn kill_tunnel(
+        &self,
+        owner_user_id: Uuid,
+        devserver_id: &str,
+    ) -> DevserverControlResult<bool> {
+        if devserver_id.is_empty() || devserver_id == "." || devserver_id == ".." {
+            return Err(DevserverControlError::Upstream(
+                "kill_tunnel: invalid devserver_id".into(),
+            ));
+        }
+        let mut url = self.base.clone();
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| {
+                DevserverControlError::Upstream("kill_tunnel: base URL cannot be a base".into())
+            })?;
+            segments.clear();
+            segments.push("admin");
+            segments.push("v1");
+            segments.push("tunnels");
+            segments.push(&owner_user_id.to_string());
+            segments.push(devserver_id);
+            segments.push("kill");
+        }
+        let res = self.http.post(url).bearer_auth(&self.token).send().await?;
+        match res.status() {
+            StatusCode::NO_CONTENT => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            _ => Err(upstream_error(res).await),
+        }
     }
 
     /// Force-evict every tunnel an immutable owner has live across the fleet.
@@ -243,6 +282,18 @@ impl DevserverControlClient {
     ) -> DevserverControlResult<SessionRevocationResult> {
         self.revoke_sessions(SessionRevocationRequest::Subject { subject_user_id })
             .await
+    }
+
+    pub async fn revoke_devserver_sessions(
+        &self,
+        owner_user_id: Uuid,
+        devserver_id: &str,
+    ) -> DevserverControlResult<SessionRevocationResult> {
+        self.revoke_sessions(SessionRevocationRequest::Devserver {
+            owner_user_id,
+            devserver_id,
+        })
+        .await
     }
 
     pub async fn revoke_owner_sessions(
@@ -469,5 +520,236 @@ mod tests {
         )
         .unwrap();
         assert!(normalize_session_revocation(inconsistent).is_err());
+    }
+
+    #[tokio::test]
+    async fn kill_tunnel_maps_statuses_rejects_empty_and_percent_encodes_segment() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        use axum::extract::{Path, State};
+        use axum::http::{header, HeaderMap, StatusCode, Uri};
+        use axum::routing::post;
+        use axum::Router;
+
+        #[derive(Clone)]
+        struct CapturedKill {
+            path: String,
+            auth: String,
+            owner: String,
+            devserver: String,
+        }
+
+        #[derive(Clone)]
+        struct KillServerState {
+            hits: Arc<AtomicUsize>,
+            last_request: Arc<Mutex<Option<CapturedKill>>>,
+        }
+
+        let state = KillServerState {
+            hits: Arc::new(AtomicUsize::new(0)),
+            last_request: Arc::new(Mutex::new(None)),
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route(
+                "/admin/v1/tunnels/{owner_user_id}/{devserver_id}/kill",
+                post(
+                    |State(state): State<KillServerState>,
+                     uri: Uri,
+                     headers: HeaderMap,
+                     Path((owner, devserver)): Path<(String, String)>| async move {
+                        state.hits.fetch_add(1, Ordering::SeqCst);
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        *state.last_request.lock().unwrap() = Some(CapturedKill {
+                            path: uri.path().to_owned(),
+                            auth,
+                            owner,
+                            devserver: devserver.clone(),
+                        });
+                        match devserver.as_str() {
+                            "hit" | "a/b" => (StatusCode::NO_CONTENT, ""),
+                            "miss" => (StatusCode::NOT_FOUND, "not found"),
+                            "partial" => (StatusCode::BAD_GATEWAY, "partial kill"),
+                            "warming" => (StatusCode::SERVICE_UNAVAILABLE, "warming"),
+                            _ => (StatusCode::INTERNAL_SERVER_ERROR, "unexpected"),
+                        }
+                    },
+                ),
+            )
+            .with_state(state.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = DevserverControlClient::new(
+            format!("http://{address}").parse().unwrap(),
+            "test-token".into(),
+        )
+        .unwrap();
+        let owner_user_id = Uuid::new_v4();
+
+        for invalid in ["", ".", ".."] {
+            let err = client
+                .kill_tunnel(owner_user_id, invalid)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DevserverControlError::Upstream(ref msg) if msg.contains("invalid devserver_id")
+                ),
+                "{invalid:?}: {err}"
+            );
+        }
+        assert_eq!(state.hits.load(Ordering::SeqCst), 0);
+
+        assert!(client.kill_tunnel(owner_user_id, "hit").await.unwrap());
+        let hit = state.last_request.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            hit.path,
+            format!("/admin/v1/tunnels/{owner_user_id}/hit/kill")
+        );
+        assert_eq!(hit.auth, "Bearer test-token");
+        assert_eq!(hit.owner, owner_user_id.to_string());
+        assert_eq!(hit.devserver, "hit");
+
+        assert!(!client.kill_tunnel(owner_user_id, "miss").await.unwrap());
+
+        let err_502 = client
+            .kill_tunnel(owner_user_id, "partial")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_502, DevserverControlError::Upstream(ref msg) if msg.contains("502")),
+            "{err_502}"
+        );
+
+        let err_503 = client
+            .kill_tunnel(owner_user_id, "warming")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_503, DevserverControlError::Upstream(ref msg) if msg.contains("503")),
+            "{err_503}"
+        );
+
+        assert!(client.kill_tunnel(owner_user_id, "a/b").await.unwrap());
+        let encoded = state.last_request.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            encoded.path,
+            format!("/admin/v1/tunnels/{owner_user_id}/a%2Fb/kill")
+        );
+        assert_eq!(encoded.owner, owner_user_id.to_string());
+        assert_eq!(encoded.devserver, "a/b");
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn revoke_devserver_sessions_sends_devserver_scope_and_surfaces_422() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::extract::State;
+        use axum::http::{header, HeaderMap, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        #[derive(Clone)]
+        struct CapturedRevoke {
+            auth: String,
+            body: serde_json::Value,
+        }
+
+        let captured: Arc<Mutex<Option<CapturedRevoke>>> = Arc::new(Mutex::new(None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route(
+                "/admin/v1/sessions/revoke",
+                post(
+                    |State(captured): State<Arc<Mutex<Option<CapturedRevoke>>>>,
+                     headers: HeaderMap,
+                     Json(body): Json<serde_json::Value>| async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        *captured.lock().unwrap() = Some(CapturedRevoke {
+                            auth,
+                            body: body.clone(),
+                        });
+                        if body["devserver_id"] == "reject-422" {
+                            (StatusCode::UNPROCESSABLE_ENTITY, "unknown revocation scope")
+                                .into_response()
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "revoked": 3,
+                                    "tenant_sessions_revoked": 3,
+                                    "proxies_confirmed": 2,
+                                    "proxies_expected": 2,
+                                })),
+                            )
+                                .into_response()
+                        }
+                    },
+                ),
+            )
+            .with_state(captured.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let client = DevserverControlClient::new(
+            format!("http://{address}").parse().unwrap(),
+            "test-token".into(),
+        )
+        .unwrap();
+        let owner_user_id = Uuid::new_v4();
+        let devserver_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let result = client
+            .revoke_devserver_sessions(owner_user_id, devserver_id)
+            .await
+            .unwrap();
+        assert_eq!(result.tenant_sessions_revoked, 3);
+        assert_eq!(result.proxies_confirmed, 2);
+        assert_eq!(result.proxies_expected, 2);
+
+        let recorded = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(recorded.auth, "Bearer test-token");
+        assert_eq!(
+            recorded.body,
+            serde_json::json!({
+                "scope": "devserver",
+                "owner_user_id": owner_user_id,
+                "devserver_id": devserver_id,
+            })
+        );
+
+        let err_422 = client
+            .revoke_devserver_sessions(owner_user_id, "reject-422")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_422, DevserverControlError::Upstream(ref msg) if msg.contains("422")),
+            "{err_422}"
+        );
+
+        server.abort();
+        let _ = server.await;
     }
 }

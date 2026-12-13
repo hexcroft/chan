@@ -365,7 +365,9 @@ fn scope_authorizes_revocation(scope: AdminScope, revocation: &SessionRevocation
         AdminScope::Operator | AdminScope::Identity => true,
         AdminScope::Profile => matches!(
             revocation,
-            SessionRevocation::Exact { .. } | SessionRevocation::Subject { .. }
+            SessionRevocation::Exact { .. }
+                | SessionRevocation::Devserver { .. }
+                | SessionRevocation::Subject { .. }
         ),
     }
 }
@@ -915,6 +917,62 @@ mod tests {
             .status(),
             StatusCode::BAD_GATEWAY,
         );
+    }
+
+    #[tokio::test]
+    async fn profile_scope_authorizes_devserver_session_revocation() {
+        let credentials = crate::config::AdminCredentials::for_test(
+            "operator-token",
+            "identity-token",
+            "profile-token",
+        );
+        let app = router(crate::spawn_controller(100), credentials);
+        let owner = Uuid::new_v4();
+
+        for token in ["profile-token", "identity-token", "operator-token"] {
+            assert_eq!(
+                post_json(
+                    app.clone(),
+                    "/admin/v1/sessions/revoke",
+                    Some(token),
+                    serde_json::json!({
+                        "scope": "devserver",
+                        "owner_user_id": owner,
+                        "devserver_id": "devserver-one",
+                    }),
+                )
+                .await
+                .status(),
+                StatusCode::BAD_GATEWAY,
+                "token {token} should authorize devserver session revocation",
+            );
+        }
+
+        // Invalid devserver revocation targets still fail validation as 404.
+        for body in [
+            serde_json::json!({
+                "scope": "devserver",
+                "owner_user_id": Uuid::nil(),
+                "devserver_id": "devserver-one",
+            }),
+            serde_json::json!({
+                "scope": "devserver",
+                "owner_user_id": owner,
+                "devserver_id": "",
+            }),
+        ] {
+            assert_eq!(
+                post_json(
+                    app.clone(),
+                    "/admin/v1/sessions/revoke",
+                    Some("profile-token"),
+                    body,
+                )
+                .await
+                .status(),
+                StatusCode::NOT_FOUND,
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

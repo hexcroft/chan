@@ -5,6 +5,9 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use gateway_common::devserver_control_client::DevserverControlClient;
+use gateway_common::token_revocation::{
+    classify_token_revocation, TokenRevocation, TokenRevocationCut,
+};
 use gateway_common::validators::{valid_username, MAX_USERNAME_EDITS};
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -425,6 +428,62 @@ struct RevokeUserToken {
     user_agent: Option<String>,
 }
 
+/// Classify one revoked API token into its narrowest live data-plane cut and
+/// reserve the matching durable outbox job(s) inside the denial transaction.
+/// A non-canonical token hash fails closed to a subject cut so a corrupt row
+/// cannot under-revoke.
+async fn reserve_token_cut(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    token_id: Uuid,
+    user_id: Uuid,
+    token_hash: &str,
+    scopes: &[String],
+) -> sqlx::Result<TokenRevocation> {
+    let cut = match classify_token_revocation(scopes, token_hash) {
+        Ok(cut) => cut,
+        Err(_) => {
+            tracing::warn!(
+                %token_id,
+                %user_id,
+                "api token hash is not a canonical digest; falling back to subject revocation"
+            );
+            TokenRevocationCut::Subject
+        }
+    };
+    match &cut {
+        TokenRevocationCut::Devserver { devserver_id } => {
+            crate::revocation::reserve_tx(
+                tx,
+                &crate::revocation::RevocationJob::Devserver {
+                    owner_user_id: user_id,
+                    devserver_id: devserver_id.clone(),
+                },
+            )
+            .await?;
+        }
+        TokenRevocationCut::Subject => {
+            crate::revocation::reserve_tx(tx, &crate::revocation::RevocationJob::Subject(user_id))
+                .await?;
+        }
+        TokenRevocationCut::SubjectAndDevserver { devserver_id } => {
+            crate::revocation::reserve_tx(tx, &crate::revocation::RevocationJob::Subject(user_id))
+                .await?;
+            crate::revocation::reserve_tx(
+                tx,
+                &crate::revocation::RevocationJob::Devserver {
+                    owner_user_id: user_id,
+                    devserver_id: devserver_id.clone(),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(TokenRevocation {
+        owner_user_id: Some(user_id),
+        cut,
+    })
+}
+
 /// Identity-service PAT revocation boundary. Profile owns both the token row
 /// and revocation outbox, so ownership verification, local denial, audit, and
 /// durable first-cut reservation commit atomically.
@@ -432,10 +491,10 @@ async fn revoke_user_token(
     State(state): State<AppState>,
     Path((id, token_id)): Path<(Uuid, Uuid)>,
     Json(body): Json<RevokeUserToken>,
-) -> Result<StatusCode> {
+) -> Result<(StatusCode, Json<TokenRevocation>)> {
     let mut tx = state.pool.begin().await?;
-    let active = sqlx::query_scalar::<_, bool>(
-        "SELECT revoked_at IS NULL FROM api_tokens \
+    let (token_hash, scopes, active): (String, Vec<String>, bool) = sqlx::query_as(
+        "SELECT token_hash, scopes, revoked_at IS NULL FROM api_tokens \
          WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(token_id)
@@ -458,9 +517,9 @@ async fn revoke_user_token(
         .execute(&mut *tx)
         .await?;
     }
-    crate::revocation::reserve_tx(&mut tx, &crate::revocation::RevocationJob::Subject(id)).await?;
+    let revocation = reserve_token_cut(&mut tx, token_id, id, &token_hash, &scopes).await?;
     tx.commit().await?;
-    Ok(StatusCode::ACCEPTED)
+    Ok((StatusCode::ACCEPTED, Json(revocation)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1235,45 +1294,41 @@ async fn admin_user_tokens(
 
 /// Soft-revoke any non-revoked token, from the operator surface. The
 /// audit row says `revoked_via_admin` so the owner's token audit does
-/// not attribute an operator's action to them. Answers 202: the local
-/// denial is committed but the subject-revocation outbox still settles
-/// the data plane. An already-revoked token re-reserves that settlement
-/// without a duplicate audit row, so a CLI retry doesn't error out; an
-/// unknown token id 404s so the CLI flags the typo.
+/// not attribute an operator's action to them. Answers 202 with the
+/// classified cut: the local denial is committed while the durable
+/// revocation outbox settles the matching data-plane scope. An
+/// already-revoked token re-reserves that settlement without a
+/// duplicate audit row, so a CLI retry does not error out; an unknown
+/// token id 404s so the CLI flags the typo.
 async fn admin_revoke_token(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode> {
+) -> Result<(StatusCode, Json<TokenRevocation>)> {
     let mut tx = state.pool.begin().await?;
-    let revoked_user = sqlx::query_scalar::<_, Uuid>(
-        "UPDATE api_tokens SET revoked_at = now() \
-         WHERE id = $1 AND revoked_at IS NULL \
-         RETURNING user_id",
+    let (user_id, token_hash, scopes, active): (Uuid, String, Vec<String>, bool) = sqlx::query_as(
+        "SELECT user_id, token_hash, scopes, revoked_at IS NULL FROM api_tokens \
+         WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *tx)
-    .await?;
-    let user_id = match revoked_user {
-        Some(user_id) => {
-            sqlx::query(
-                "INSERT INTO api_token_audit (token_id, action) \
-                 VALUES ($1, 'revoked_via_admin')",
-            )
+    .await?
+    .ok_or(Error::NotFound)?;
+    if active {
+        sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-            user_id
-        }
-        None => sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM api_tokens WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::NotFound)?,
-    };
-    crate::revocation::reserve_tx(&mut tx, &crate::revocation::RevocationJob::Subject(user_id))
+        sqlx::query(
+            "INSERT INTO api_token_audit (token_id, action) \
+             VALUES ($1, 'revoked_via_admin')",
+        )
+        .bind(id)
+        .execute(&mut *tx)
         .await?;
+    }
+    let revocation = reserve_token_cut(&mut tx, id, user_id, &token_hash, &scopes).await?;
     tx.commit().await?;
-    Ok(StatusCode::ACCEPTED)
+    Ok((StatusCode::ACCEPTED, Json(revocation)))
 }
 
 /// Idempotent devserver create. Re-issuing for the same

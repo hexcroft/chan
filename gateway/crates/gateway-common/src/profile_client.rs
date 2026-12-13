@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
+use crate::token_revocation::TokenRevocation;
 use crate::wireguard::{EnrolledPeer, PeerListResponse};
 
 #[derive(Debug, thiserror::Error)]
@@ -603,14 +604,16 @@ impl ProfileClient {
     }
 
     /// Atomically verify PAT ownership, deny the token, audit the request, and
-    /// reserve durable subject revocation in profile's transaction.
+    /// reserve durable revocation work in profile's transaction. Returns the
+    /// revocation cut metadata so the caller can issue the matching live
+    /// data-plane cut.
     pub async fn revoke_user_api_token(
         &self,
         user_id: Uuid,
         token_id: Uuid,
         ip: Option<&str>,
         user_agent: Option<&str>,
-    ) -> ProfileResult<()> {
+    ) -> ProfileResult<TokenRevocation> {
         let res = self
             .req(
                 reqwest::Method::POST,
@@ -622,18 +625,14 @@ impl ProfileClient {
             }))
             .send()
             .await?;
-        match res.status() {
-            StatusCode::ACCEPTED => Ok(()),
-            StatusCode::NOT_FOUND => Err(ProfileError::NotFound),
-            s => Err(upstream(s, res).await),
-        }
+        parse_token_revocation(res).await
     }
 
     /// Operator-tier revoke by token id, no owner required: profile
     /// soft-revokes, writes the `revoked_via_admin` audit row, and
-    /// reserves durable subject revocation. Retry-safe on an
+    /// reserves durable revocation work. Retry-safe on an
     /// already-revoked token; an unknown id is `NotFound`.
-    pub async fn admin_revoke_api_token(&self, token_id: Uuid) -> ProfileResult<()> {
+    pub async fn admin_revoke_api_token(&self, token_id: Uuid) -> ProfileResult<TokenRevocation> {
         let res = self
             .req(
                 reqwest::Method::POST,
@@ -641,11 +640,7 @@ impl ProfileClient {
             )
             .send()
             .await?;
-        match res.status() {
-            StatusCode::ACCEPTED => Ok(()),
-            StatusCode::NOT_FOUND => Err(ProfileError::NotFound),
-            s => Err(upstream(s, res).await),
-        }
+        parse_token_revocation(res).await
     }
 
     /// Resolved flag map for one user. Identity reads this on every
@@ -1056,6 +1051,23 @@ impl ProfileClient {
     }
 }
 
+async fn parse_token_revocation(res: reqwest::Response) -> ProfileResult<TokenRevocation> {
+    match res.status() {
+        StatusCode::ACCEPTED => {
+            let bytes = res.bytes().await?;
+            if bytes.is_empty() {
+                Ok(TokenRevocation::legacy_subject())
+            } else {
+                serde_json::from_slice::<TokenRevocation>(&bytes).map_err(|e| {
+                    ProfileError::Upstream(format!("invalid token revocation body: {e}"))
+                })
+            }
+        }
+        StatusCode::NOT_FOUND => Err(ProfileError::NotFound),
+        s => Err(upstream(s, res).await),
+    }
+}
+
 async fn upstream(status: StatusCode, res: reqwest::Response) -> ProfileError {
     drop(res);
     tracing::warn!(%status, "profile-service upstream error");
@@ -1188,5 +1200,152 @@ mod tests {
                 "{method} {path} was not issued with the service bearer"
             );
         }
+    }
+
+    async fn spawn_revoke_server(
+        status: axum::http::StatusCode,
+        body: impl Into<String>,
+    ) -> (ProfileClient, tokio::task::JoinHandle<()>) {
+        use axum::extract::State;
+        use axum::http::StatusCode as AxumStatusCode;
+        use axum::routing::post;
+        use axum::Router;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route(
+                "/v1/users/{user_id}/tokens/{token_id}/revoke",
+                post(
+                    |State((status, body)): State<(AxumStatusCode, String)>| async move {
+                        (status, body)
+                    },
+                ),
+            )
+            .route(
+                "/v1/admin/tokens/{token_id}/revoke",
+                post(
+                    |State((status, body)): State<(AxumStatusCode, String)>| async move {
+                        (status, body)
+                    },
+                ),
+            )
+            .with_state((status, body.into()));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = ProfileClient::new(
+            format!("http://{address}").parse().unwrap(),
+            SERVICE_TOKEN.to_string(),
+        )
+        .unwrap()
+        .with_admin_token(ADMIN_TOKEN.to_string())
+        .unwrap();
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn revoke_token_endpoints_parse_all_revocation_cuts() {
+        use crate::token_revocation::TokenRevocationCut;
+
+        let owner_user_id = Uuid::new_v4();
+        let token_id = Uuid::new_v4();
+        let devserver_id =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string();
+
+        let cases = [
+            TokenRevocation {
+                owner_user_id: Some(owner_user_id),
+                cut: TokenRevocationCut::Devserver {
+                    devserver_id: devserver_id.clone(),
+                },
+            },
+            TokenRevocation {
+                owner_user_id: Some(owner_user_id),
+                cut: TokenRevocationCut::Subject,
+            },
+            TokenRevocation {
+                owner_user_id: Some(owner_user_id),
+                cut: TokenRevocationCut::SubjectAndDevserver { devserver_id },
+            },
+        ];
+
+        for expected in cases {
+            let body = serde_json::to_string(&expected).unwrap();
+            let (client, server) =
+                spawn_revoke_server(axum::http::StatusCode::ACCEPTED, body).await;
+
+            let user_revocation = client
+                .revoke_user_api_token(owner_user_id, token_id, Some("127.0.0.1"), Some("agent"))
+                .await
+                .unwrap();
+            assert_eq!(user_revocation, expected);
+
+            let admin_revocation = client.admin_revoke_api_token(token_id).await.unwrap();
+            assert_eq!(admin_revocation, expected);
+
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn revoke_token_endpoints_fall_back_to_legacy_subject_on_empty_202() {
+        let user_id = Uuid::new_v4();
+        let token_id = Uuid::new_v4();
+        let (client, server) = spawn_revoke_server(axum::http::StatusCode::ACCEPTED, "").await;
+
+        assert_eq!(
+            client
+                .revoke_user_api_token(user_id, token_id, None, None)
+                .await
+                .unwrap(),
+            TokenRevocation::legacy_subject()
+        );
+        assert_eq!(
+            client.admin_revoke_api_token(token_id).await.unwrap(),
+            TokenRevocation::legacy_subject()
+        );
+
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn revoke_token_endpoints_reject_malformed_202_and_map_404() {
+        let user_id = Uuid::new_v4();
+        let token_id = Uuid::new_v4();
+
+        let (client, server) =
+            spawn_revoke_server(axum::http::StatusCode::ACCEPTED, "{not-json").await;
+        let user_err = client
+            .revoke_user_api_token(user_id, token_id, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(user_err, ProfileError::Upstream(ref msg) if msg.contains("invalid token revocation body")),
+            "{user_err}"
+        );
+        let admin_err = client.admin_revoke_api_token(token_id).await.unwrap_err();
+        assert!(
+            matches!(admin_err, ProfileError::Upstream(ref msg) if msg.contains("invalid token revocation body")),
+            "{admin_err}"
+        );
+        server.abort();
+        let _ = server.await;
+
+        let (client, server) = spawn_revoke_server(axum::http::StatusCode::NOT_FOUND, "").await;
+        assert!(matches!(
+            client
+                .revoke_user_api_token(user_id, token_id, None, None)
+                .await,
+            Err(ProfileError::NotFound)
+        ));
+        assert!(matches!(
+            client.admin_revoke_api_token(token_id).await,
+            Err(ProfileError::NotFound)
+        ));
+        server.abort();
+        let _ = server.await;
     }
 }

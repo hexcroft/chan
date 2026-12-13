@@ -635,6 +635,10 @@ pub enum SessionRevocation {
     SessionId {
         admin_session_id: Uuid,
     },
+    Devserver {
+        owner_user_id: Uuid,
+        devserver_id: String,
+    },
     Owner {
         owner_user_id: Uuid,
     },
@@ -669,6 +673,19 @@ impl SessionRevocation {
                     return Err(ValidationError::Uuid);
                 }
                 Ok(())
+            }
+            Self::Devserver {
+                owner_user_id,
+                devserver_id,
+            } => {
+                if owner_user_id.is_nil() {
+                    return Err(ValidationError::Uuid);
+                }
+                validate_text(
+                    devserver_id,
+                    MAX_DEVSERVER_ID_BYTES,
+                    ValidationError::DevserverId,
+                )
             }
             Self::Owner { owner_user_id } => {
                 if owner_user_id.is_nil() {
@@ -1166,6 +1183,13 @@ mod tests {
                     admin_session_id: browser_session.admin_session_id,
                 },
             },
+            ServerFrame::RevokeSessions {
+                command_id,
+                revocation: SessionRevocation::Devserver {
+                    owner_user_id,
+                    devserver_id: "devserver".into(),
+                },
+            },
             ServerFrame::ResyncRequired {
                 expected_generation: 8,
             },
@@ -1247,5 +1271,68 @@ mod tests {
             frame.validate(),
             Err(FrameError::SnapshotChunkTooLarge(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn devserver_session_revocation_round_trips_and_validates() {
+        let owner_user_id = Uuid::new_v4();
+        let devserver_id =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string();
+        let revocation = SessionRevocation::Devserver {
+            owner_user_id,
+            devserver_id: devserver_id.clone(),
+        };
+        assert!(revocation.validate().is_ok());
+
+        let wire = serde_json::to_value(&revocation).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "scope": "devserver",
+                "owner_user_id": owner_user_id,
+                "devserver_id": devserver_id,
+            })
+        );
+        let decoded: SessionRevocation = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded, revocation);
+
+        let frame = ServerFrame::RevokeSessions {
+            command_id: Uuid::new_v4(),
+            revocation: revocation.clone(),
+        };
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        write_frame(&mut client, &frame).await.unwrap();
+        let decoded_frame: ServerFrame = read_frame(&mut server).await.unwrap();
+        assert_eq!(decoded_frame, frame);
+
+        let max_len = SessionRevocation::Devserver {
+            owner_user_id,
+            devserver_id: "d".repeat(MAX_DEVSERVER_ID_BYTES),
+        };
+        assert!(max_len.validate().is_ok());
+
+        let nil_owner = SessionRevocation::Devserver {
+            owner_user_id: Uuid::nil(),
+            devserver_id: "devserver".into(),
+        };
+        assert_eq!(nil_owner.validate(), Err(ValidationError::Uuid));
+
+        for bad_id in [
+            String::new(),
+            "d".repeat(MAX_DEVSERVER_ID_BYTES + 1),
+            "bad\nid".into(),
+            "bad\0id".into(),
+            "bad\tid".into(),
+        ] {
+            let invalid = SessionRevocation::Devserver {
+                owner_user_id,
+                devserver_id: bad_id.clone(),
+            };
+            assert_eq!(
+                invalid.validate(),
+                Err(ValidationError::DevserverId),
+                "accepted invalid devserver_id {bad_id:?}"
+            );
+        }
     }
 }
