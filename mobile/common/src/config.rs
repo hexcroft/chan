@@ -634,9 +634,10 @@ impl ConfigStore {
 
     /// The lock that serializes changes to direct devserver tokens. A change
     /// holds it from its platform store call to its config save, the store
-    /// call made without the store lock, so a reader that finds a flagged
-    /// row's token missing reads again under it before it drops the flag.
-    /// Lock it before the store lock and never while holding that one.
+    /// call made without the store lock, and a connect reads a row's address
+    /// and token under it, so it never pairs the address in the file with a
+    /// token stored for the address an edit is moving the row to. Lock it
+    /// before the store lock and never while holding that one.
     pub(crate) fn direct_token_writes(&self) -> Arc<Mutex<()>> {
         Arc::clone(&self.direct_token_writes)
     }
@@ -810,9 +811,8 @@ pub struct DevserverConfigRegistry {
     /// operation. They release the store lock around platform store calls,
     /// which can block for seconds, so `list` and connects never wait on
     /// them; this lock keeps two edits from interleaving in that gap. It is
-    /// the store's [`ConfigStore::direct_token_writes`], so a connect that
-    /// finds a token missing waits for an edit in flight before it drops the
-    /// row's flag.
+    /// the store's [`ConfigStore::direct_token_writes`], so a connect reads a
+    /// row's address and token before or after an edit, never inside one.
     writes: Arc<Mutex<()>>,
     /// Filled (once the `AppHandle` exists) with the live-connection teardown;
     /// `remove` fires it after dropping a row so the HTTP `DELETE` reaps the
@@ -1264,8 +1264,14 @@ pub(crate) fn endpoint_key(url: &str) -> Option<(String, String, u16)> {
 
 /// Whether one `&`-separated query pair is the `t` parameter: its key
 /// decoded as [`url::Url::query_pairs`] decodes it, so `%74=` is `t` too and
-/// the parameter [`url_token`] adopts is the one the address drops.
+/// the parameter [`url_token`] adopts is the one the address drops. URL
+/// parsing drops every ASCII tab and newline before it reads the query, so
+/// `\tt=` is `t` too.
 fn is_token_pair(pair: &str) -> bool {
+    let pair: String = pair
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
     url::form_urlencoded::parse(pair.as_bytes())
         .next()
         .is_some_and(|(key, _)| key == "t")
@@ -1562,6 +1568,7 @@ impl DevserverRegistry for DevserverConfigRegistry {
         // route layer answers 404. Same for remove.
         let (url, address_token) = split_url_token(&devserver_url(&input)?);
         let token = pasted_token(&input, address_token);
+        let origin = direct_origin_of(&url);
         let _writes = self.writes.lock().unwrap();
         let origin_moved = {
             let store = self.store.lock().unwrap();
@@ -1569,7 +1576,7 @@ impl DevserverRegistry for DevserverConfigRegistry {
             let Some(ds) = cfg.devservers.iter().find(|d| d.id == id) else {
                 return Ok(None);
             };
-            direct_origin_of(&ds.url) != direct_origin_of(&url)
+            direct_origin_of(&ds.url) != origin
         };
         // Token is write-only: the edit form can't echo the stored secret, so
         // blank/absent means keep while the address keeps its origin. An edit
@@ -1588,8 +1595,21 @@ impl DevserverRegistry for DevserverConfigRegistry {
         } else {
             None
         };
+        // A token stored for another origin must not stay where a connect to
+        // the row's old address finds it: it goes unless the file shows the
+        // row at its new origin.
+        let moved_token = origin_moved && stored == Some(true);
         let mut store = self.store.lock().unwrap();
-        let mut cfg = store.get().map_err(|e| e.to_string())?;
+        let mut cfg = match store.get() {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                drop(store);
+                if moved_token {
+                    clear_unsaved_token(id);
+                }
+                return Err(error.to_string());
+            }
+        };
         let Some(ds) = cfg.devservers.iter_mut().find(|d| d.id == id) else {
             // The row went while its token was stored: that token belongs to
             // no row now.
@@ -1611,7 +1631,23 @@ impl DevserverRegistry for DevserverConfigRegistry {
             ds.token_stored = stored;
         }
         let entry = entry_from_devserver(ds, &self.conns, &self.connecting, &self.feed);
-        store.save(&cfg).map_err(|e| e.to_string())?;
+        if let Err(error) = store.save(&cfg) {
+            if moved_token {
+                // A save can fail after its rename published the row (a
+                // directory sync or permission error), and an unreadable
+                // file cannot show that it did.
+                let published = store.get().is_ok_and(|cfg| {
+                    cfg.devservers
+                        .iter()
+                        .any(|d| d.id == id && direct_origin_of(&d.url) == origin)
+                });
+                drop(store);
+                if !published {
+                    clear_unsaved_token(id);
+                }
+            }
+            return Err(error.to_string());
+        }
         Ok(Some(entry))
     }
 
@@ -3193,6 +3229,176 @@ mod tests {
         assert_no_token_at_rest(&path, "tok_update_new_origin");
     }
 
+    /// An edit moving a row to another origin with a new token, whose save
+    /// fails before it replaces the file, takes that token out of the
+    /// platform store: the row is still at its old address, where a connect
+    /// would send it.
+    #[test]
+    fn an_origin_moving_edit_whose_save_fails_unpublished_clears_the_new_token() {
+        let (_dir, _path, store, reg) = token_registry();
+        let id = add_with_token(&reg, "box.example.com", "tok_move_unsaved_old");
+        store.lock().unwrap().fail_save_for_test(false, 0);
+        let err = reg
+            .update(
+                &id,
+                DevserverInput {
+                    host: "other.example.com".into(),
+                    port: 8787,
+                    token: Some("tok_move_unsaved_new".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("injected config save failure"), "{err}");
+        assert_eq!(token_ops(&id), ["store", "store", "clear"]);
+        assert_eq!(stored_token(&id), None);
+        let row = stored_row(&store, &id);
+        assert_eq!(row.url, "http://box.example.com:8787/");
+        assert!(row.token_stored);
+    }
+
+    /// An edit moving a row to another origin with a new token, whose save
+    /// fails after its rename published the row at the new origin, keeps
+    /// that token: the file names the address it belongs to.
+    #[test]
+    fn an_origin_moving_edit_whose_save_fails_after_publication_keeps_the_new_token() {
+        let (_dir, _path, store, reg) = token_registry();
+        let id = add_with_token(&reg, "box.example.com", "tok_move_published_old");
+        store.lock().unwrap().fail_save_for_test(true, 0);
+        let err = reg
+            .update(
+                &id,
+                DevserverInput {
+                    host: "other.example.com".into(),
+                    port: 8787,
+                    token: Some("tok_move_published_new".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("injected config save failure"), "{err}");
+        assert_eq!(token_ops(&id), ["store", "store"]);
+        assert_eq!(stored_token(&id).as_deref(), Some("tok_move_published_new"));
+        let row = stored_row(&store, &id);
+        assert_eq!(row.url, "http://other.example.com:8787/");
+        assert!(row.token_stored);
+    }
+
+    /// An edit moving a row to another origin with a new token, whose save
+    /// fails with a file that then cannot be read, takes that token out of
+    /// the platform store: nothing shows the row left its old address. The
+    /// row that did reach the file is then flagged without a token, which a
+    /// connect refuses and drops the flag of.
+    #[test]
+    fn an_origin_moving_edit_whose_save_and_readback_fail_clears_the_new_token() {
+        let (_dir, path, store, reg) = token_registry();
+        let id = add_with_token(&reg, "box.example.com", "tok_move_unreadable_old");
+        store.lock().unwrap().fail_save_and_readback_for_test();
+        let err = reg
+            .update(
+                &id,
+                DevserverInput {
+                    host: "other.example.com".into(),
+                    port: 8787,
+                    token: Some("tok_move_unreadable_new".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("injected config save failure"), "{err}");
+        assert_eq!(token_ops(&id), ["store", "store", "clear"]);
+        assert_eq!(stored_token(&id), None);
+        let saved: Config = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved
+            .devservers
+            .iter()
+            .any(|d| d.id == id && d.url == "http://other.example.com:8787/"));
+    }
+
+    /// An edit moving a row to another origin with a new token, whose read
+    /// of the config after the platform store write fails, saved nothing, so
+    /// it takes that token out of the platform store again.
+    #[test]
+    fn an_origin_moving_edit_whose_config_read_fails_after_the_store_write_clears_the_new_token() {
+        /// A platform store that fails the config's reads from its first
+        /// store write on, and logs its calls.
+        struct FailReadsOnStore {
+            store: Arc<Mutex<ConfigStore>>,
+            calls: Mutex<Vec<String>>,
+        }
+        impl crate::platform::MobilePlatform for FailReadsOnStore {
+            fn client_label_prefix(&self) -> &'static str {
+                "fail-reads"
+            }
+            fn build_id(&self) -> &'static str {
+                "fail-reads"
+            }
+            fn install_webview_proxy(&self, _: std::net::SocketAddr) -> Result<(), String> {
+                unreachable!("the edit only changes a token")
+            }
+            fn install_cookies(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: Option<crate::wireguard::AccessGuard>,
+            ) -> Result<(), String> {
+                unreachable!("the edit only changes a token")
+            }
+            fn stop_webview_loading(&self, _: &str) -> Result<(), String> {
+                unreachable!("the edit only changes a token")
+            }
+            fn start_signin(
+                &self,
+                _: &str,
+                _: &str,
+                _: Arc<crate::gateway::GatewayAttempt>,
+                _: tokio::sync::watch::Receiver<bool>,
+            ) -> Result<(), String> {
+                unreachable!("the edit only changes a token")
+            }
+            fn load_pat(&self, _: &str) -> Result<Option<crate::auth::StoredPat>, String> {
+                unreachable!("the edit only changes a token")
+            }
+            fn store_pat(&self, account: &str, _: &crate::auth::StoredPat) -> Result<(), String> {
+                self.calls.lock().unwrap().push(format!("store:{account}"));
+                self.store.lock().unwrap().fail_reads_for_test();
+                Ok(())
+            }
+            fn clear_pat(&self, account: &str) -> Result<(), String> {
+                self.calls.lock().unwrap().push(format!("clear:{account}"));
+                Ok(())
+            }
+        }
+
+        let (_dir, path, store, reg) = token_registry();
+        let id = add_with_token(&reg, "box.example.com", "tok_move_unread_old");
+        let before = std::fs::read(&path).unwrap();
+        let platform = Arc::new(FailReadsOnStore {
+            store: Arc::clone(&store),
+            calls: Mutex::default(),
+        });
+        let err = crate::platform::with_test_platform(platform.clone(), || {
+            reg.update(
+                &id,
+                DevserverInput {
+                    host: "other.example.com".into(),
+                    port: 8787,
+                    token: Some("tok_move_unread_new".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap_err();
+        assert!(err.contains("injected config read failure"), "{err}");
+        let account = crate::auth::direct_account(&id);
+        assert_eq!(
+            *platform.calls.lock().unwrap(),
+            [format!("store:{account}"), format!("clear:{account}")]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the config changed");
+    }
+
     #[test]
     fn registry_update_clear_failure_leaves_the_config_unchanged() {
         let (_dir, path, _store, reg) = token_registry();
@@ -3626,6 +3832,106 @@ mod tests {
                 (shown.to_string(), token.map(str::to_string)),
                 "case {case}"
             );
+        }
+    }
+
+    /// An address that does not parse is refused without its `t` bearer in
+    /// the error, by an add, an edit, the connect's parse, and the
+    /// normalizer.
+    #[test]
+    fn a_malformed_address_is_refused_without_its_bearer() {
+        let (_dir, _path, _store, reg) = token_registry();
+        let id = reg
+            .add(DevserverInput {
+                host: "box.example.com".into(),
+                port: 8787,
+                ..Default::default()
+            })
+            .expect("add")
+            .id;
+        for (case, url) in [
+            "https://bad host:8787/?t=tok_malformed_secret",
+            "https://box.example.com:99999/?x=1&t=tok_malformed_secret",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = || DevserverInput {
+                url: Some(url.into()),
+                ..Default::default()
+            };
+            for (from, err) in [
+                ("add", reg.add(input()).unwrap_err()),
+                ("update", reg.update(&id, input()).unwrap_err()),
+                (
+                    "connect",
+                    crate::devserver::direct_conn(url, "").unwrap_err(),
+                ),
+                (
+                    "normalize",
+                    crate::devserver::normalize_devserver_url(url).unwrap_err(),
+                ),
+            ] {
+                assert!(
+                    !err.contains("tok_malformed_secret"),
+                    "case {case}: the {from} error names the bearer"
+                );
+                assert!(
+                    err.starts_with("invalid devserver URL"),
+                    "case {case}: {from}: {err}"
+                );
+            }
+        }
+    }
+
+    /// A `t` whose key carries an ASCII tab or newline, which URL parsing
+    /// drops, is the `t` parameter to every address helper too, so a start
+    /// moves its token into the platform store and keeps none of it in the
+    /// file, and a row's debug output never shows it.
+    #[test]
+    fn a_t_split_by_a_tab_or_newline_is_the_token_too() {
+        let (_dir, path, store, _reg) = token_registry();
+        let cases: [(&str, &str, &str, &str); 3] = [
+            (
+                "ds-ws-tab",
+                "https://w1.example.com:8787/?\tt=tok_ws_tab",
+                "https://w1.example.com:8787/",
+                "tok_ws_tab",
+            ),
+            (
+                "ds-ws-cr",
+                "https://w2.example.com:8787/?x=1&t\r=tok_ws_cr#f",
+                "https://w2.example.com:8787/?x=1#f",
+                "tok_ws_cr",
+            ),
+            (
+                "ds-ws-lf",
+                "https://w3.example.com:8787/?%7\n4=tok_ws_lf",
+                "https://w3.example.com:8787/",
+                "tok_ws_lf",
+            ),
+        ];
+        for (case, (id, url, shown, token)) in cases.iter().enumerate() {
+            assert_eq!(display_devserver_url(url), *shown, "case {case}");
+            assert!(url_carries_token(url), "case {case}");
+            assert_eq!(url_token(url).as_deref(), Some(*token), "case {case}");
+            let debug = format!("{:?}", plain_row(id, url));
+            assert!(!debug.contains(token), "case {case}: the debug output");
+        }
+        seed_rows(
+            &store,
+            cases
+                .iter()
+                .map(|(id, url, _, _)| plain_row(id, url))
+                .collect(),
+        );
+        assert_eq!(migrate_direct_tokens(&store).unwrap(), cases.len());
+        for (case, (id, _, shown, token)) in cases.iter().enumerate() {
+            assert_eq!(stored_token(id).as_deref(), Some(*token), "case {case}");
+            let row = stored_row(&store, id);
+            assert_eq!(row.url, *shown, "case {case}");
+            assert!(row.token_stored, "case {case}");
+            assert_no_token_at_rest(&path, token);
         }
     }
 
