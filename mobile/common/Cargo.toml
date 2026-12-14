@@ -78,8 +78,6 @@ tempfile = { workspace = true }
 tauri = { workspace = true, features = ["test"] }
 # test-util gives `start_paused` for the paused-clock tests.
 tokio = { workspace = true, features = ["test-util"] }
-# Threaded control terminal's HTTP leg test runtime, same as desktop.
-chan-server = { workspace = true, default-features = true }
 # The paused-clock tests stall one root's filesystem calls with
 # `chan_workspace::paths::root_stall`, a seam behind this feature.
 # Features enter no lockfile, so the test build gains the seam only.
