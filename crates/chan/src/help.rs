@@ -246,7 +246,7 @@ reloads into open windows without a restart.
 ";
 
 /// `chan config` examples, side effects, and caveats.
-pub(crate) const CHAN_CONFIG_AFTER: &str = r"EXAMPLES:
+pub(crate) const CHAN_CONFIG_AFTER: &str = r#"EXAMPLES:
 Print everything, then one value:
   chan config get
   chan config get editor.theme
@@ -262,6 +262,24 @@ Read a value for a script:
 
 Disable terminal secret masking explicitly:
   chan config set server.terminal.secret_masking false
+
+Add a shell to the terminal's profile list: edit the [[terminal.profiles]]
+tables of ~/.chan/server.toml, since `set` refuses the collection and
+Settings has no profile editor. An entry with a program adds a shell,
+and default_profile picks one by id:
+  [terminal]
+  default_profile = "nushell"
+
+  [[terminal.profiles]]
+  id = "nushell"
+  name = "Nushell"
+  program = "/usr/bin/nu"
+
+On Windows, which discovers its installed shells (cmd, pwsh, git-bash,
+wsl:<distro>), an entry with a discovered id renames or hides it:
+  [[terminal.profiles]]
+  id = "cmd"
+  hidden = true
 
 KEYS:
 The leaf paths printed by `chan config get` are the current serialized
@@ -289,8 +307,8 @@ windows. `get` writes nothing.
 CAVEATS:
 `editor.shortcuts` and `server.terminal.profiles` are collections. Get
 prints them, but set refuses each with its edit route: Settings or PATCH
-/api/config for shortcuts, server.toml or Settings > Terminal for
-profiles.
+/api/config for shortcuts, the [[terminal.profiles]] tables of
+~/.chan/server.toml for profiles.
 An empty value is refused rather than stored, so a typo cannot silently
 wipe a preference.
 editor.date_format is stored verbatim without validation; an id the
@@ -300,7 +318,7 @@ SEE ALSO:
 `chan serve --search-aggression` to override the indexer profile for one
 run, `chan serve --no-settings` to make a standalone serve refuse
 settings writes.
-";
+"#;
 
 /// `chan devserver` long help (manpage head).
 pub(crate) const CHAN_DEVSERVER: &str = r"Serve many workspaces from one process on one address, headless.
@@ -358,6 +376,16 @@ this machine. A connected devserver's WORKSPACES are managed by the
 workspace lifecycle verbs with --on TARGET (`chan workspace serve`,
 `chan close`, `chan workspace forget`), where TARGET is the URL or
 label `ls` shows.
+
+Tunnel mode publishes the devserver through a gateway. It needs a
+tunnel token (CHAN_TUNNEL_TOKEN) and an endpoint from one of three
+places: --tunnel-url names it; --gateway URL discovers it from the
+gateway and enrolls a WireGuard key on first use; or the enrollment
+an earlier `chan devserver enroll --gateway URL` saved is reused when
+it belongs to the same token. `run` reuses a matching enrollment
+whenever neither --tunnel-url nor --tunnel-wireguard is given; of the
+management verbs only the systemd backend does, and only while its
+unit records no endpoint of its own.
 
 The devserver speaks plain HTTP with a bearer token and no TLS, so
 keep the bind on loopback and reach a remote one over `ssh -L`. The
