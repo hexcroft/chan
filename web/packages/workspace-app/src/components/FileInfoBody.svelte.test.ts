@@ -812,14 +812,16 @@ describe("the report behind the inspector", () => {
     vi.mocked(api.reportPrefix).mockResolvedValueOnce(prefix);
     const target = await render({ path: "src" });
 
-    expect(api.reportDir).toHaveBeenCalledWith("src");
+    expect(api.reportDir).toHaveBeenCalledWith("src", expect.any(AbortSignal));
     expect(api.reportPrefix).toHaveBeenCalledWith("src");
     expect(target.querySelector("button.lang-name")?.textContent).toBe("Rust");
   });
 
   test("falls back on report_not_found through the real transport", async () => {
     const real = await vi.importActual<typeof import("../api/client")>("../api/client");
-    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ enabled: true, state: "ready" }))
+      .mockResolvedValue(new Response(
       JSON.stringify({ error: "The cached directory report is unavailable.", code: "report_not_found" }),
       { status: 404, headers: { "content-type": "application/json" } },
     ));
@@ -966,10 +968,10 @@ describe("the shared graph load", () => {
 
     h.entries = [dir("notes/b.md")];
     await settle();
-    expect(api.reportDir).toHaveBeenLastCalledWith("notes/b.md");
+    expect(api.reportDir).toHaveBeenLastCalledWith("notes/b.md", expect.any(AbortSignal));
     props.path = "";
     await settle();
-    expect(api.reportDir).toHaveBeenLastCalledWith("");
+    expect(api.reportDir).toHaveBeenLastCalledWith("", expect.any(AbortSignal));
   });
 
   test("a graph stream that keeps failing is started once while the file is shown", async () => {

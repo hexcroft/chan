@@ -19,6 +19,7 @@
   // laid-out node of every id that stays visible and re-warms the
   // simulation around the change.
 
+  import { codeReport, reportProgress } from "../state/codeReport.svelte";
   import { api, type GraphTreeCoverage } from "../api/client";
   import { ApiError, isWorkspaceRootMissingError } from "../api/errors";
   import { isDraftClientPath } from "../api/fileIdentity";
@@ -732,7 +733,7 @@
   let languageRevision = $state(0);
   $effect(() => {
     void languageRevision;
-    return languageView.load(languageName, visible);
+    return languageView.load(languageName, visible, codeReport.settings);
   });
   $effect(() => languageView.loadFiles(visible));
   const languageOnly = $derived(!!languageName && !!(languageView.pending || languageView.detail || languageView.error));
@@ -949,6 +950,7 @@
   /// the tab's spine, and the window's shared graph, which every surface
   /// that draws it takes once it has arrived whole.
   function reloadGraph(): void {
+    if (codeReport.phase === "failed") reportRetry++;
     closeTabMenu();
     lastLoadedKey = loadKey;
     graphDirty = false;
@@ -1400,10 +1402,11 @@
   }
 
   const loadingMessage = $derived(
-    languageLoading ? "Loading language"
+    languageLoading ? (codeReport.phase === "building" ? reportProgress() : "Loading language")
       : (spineLoading && firstSpine) || openingFolders || depthRaise ? "Reading directories"
       : (!languageOnly && graphData.loading && graphData.partial) || reloads ? "Loading graph"
       : layoutBusy ? "Laying out graph"
+      : !languageOnly && codeReport.phase === "building" ? reportProgress()
       : null,
   );
   let findInput: HTMLInputElement;
@@ -2305,6 +2308,19 @@
   // request is the window's, whoever asks: a second tab, or an inspector's
   // references, starts no second one. The load's own writes are untracked,
   // so a stream that keeps failing is not restarted from here.
+  let reportRetry = $state(0);
+  // References can finish first. Only a graph tab needs the language
+  // layer when no inspector or language query is requesting a report.
+  $effect(() => {
+    if (!visible || languageOnly) return;
+    void codeReport.settings;
+    void reportRetry;
+    const controller = new AbortController();
+    untrack(() => void api.prepareReport?.(controller.signal).catch(() => {
+      // The report has its own status. The reference graph stays usable.
+    }));
+    return () => controller.abort();
+  });
   const graphDropped = $derived(graphData.view === null);
   $effect(() => {
     if (canvasEverShown && !languageOnly) return retainGraph();
@@ -2897,6 +2913,9 @@
         {/if}
         <button type="button" onclick={cancelLoad}>Cancel</button>
       </div>
+    {/if}
+    {#if !languageOnly && codeReport.phase === "failed"}
+      <div class="spine-warning" role="status">Code report unavailable. Reload the graph to retry.</div>
     {/if}
     {#if spineWarnings.length > 0}
       <div class="spine-warning" role="status">

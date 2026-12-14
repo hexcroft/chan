@@ -8,7 +8,7 @@
 // errors are returned to the caller.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -109,21 +109,47 @@ pub(crate) fn count_file_impl(
 fn count_file_after_stat(
     abs: PathBuf,
     rel: &str,
+    meta: fs::Metadata,
+) -> Result<Option<FileStats>, ChanReportError> {
+    count_with(&abs, rel, meta, None)
+}
+
+/// Count a file already opened through the workspace's rooted handle.
+/// Only the name and the supplied handle participate in detection.
+pub fn count_open_file(
+    rel: &str,
+    mut file: fs::File,
+) -> Result<Option<FileStats>, ChanReportError> {
+    count_with(Path::new(rel), rel, file.metadata()?, Some(&mut file))
+}
+
+fn count_with(
+    abs: &Path,
+    rel: &str,
     mut meta: fs::Metadata,
+    mut opened: Option<&mut fs::File>,
 ) -> Result<Option<FileStats>, ChanReportError> {
     if !meta.is_file() {
         // Symlinks, sockets, devices: not interesting.
         return Ok(None);
     }
     let cfg = Config::default();
-    let path_language = language_from_path(&abs);
+    let path_language = language_from_path(abs);
     let language = match path_language {
         Some(language) => language,
         None => {
             if meta.len() > READ_CAP || abs.extension().is_some() {
                 return Ok(None);
             }
-            match shebang_language(&abs) {
+            let probe = if let Some(file) = opened.as_deref_mut() {
+                let mut buf = Vec::new();
+                (&mut *file).take(256).read_to_end(&mut buf)?;
+                file.rewind()?;
+                Ok(shebang_probe_language(&buf))
+            } else {
+                shebang_language(abs)
+            };
+            match probe {
                 Ok(Some(language)) => language,
                 Ok(None) => return Ok(None),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -135,7 +161,7 @@ fn count_file_after_stat(
     let content = if meta.len() > READ_CAP {
         None
     } else {
-        match read_text(&abs) {
+        match opened.map_or_else(|| read_text(abs), |file| read_handle(file)) {
             Ok((content, observed)) => {
                 meta = observed;
                 Some(content)
@@ -259,10 +285,13 @@ fn shebang_probe_language(probe: &[u8]) -> Option<LanguageType> {
 fn read_text(abs: &Path) -> std::io::Result<(TextRead, fs::Metadata)> {
     #[cfg(test)]
     record_content_read();
-    let file = fs::File::open(abs)?;
+    read_handle(&fs::File::open(abs)?)
+}
+
+fn read_handle(mut file: &fs::File) -> std::io::Result<(TextRead, fs::Metadata)> {
     let capacity = file.metadata()?.len().saturating_add(1).min(READ_CAP + 1) as usize;
     let mut buf = Vec::with_capacity(capacity);
-    (&file).take(READ_CAP + 1).read_to_end(&mut buf)?;
+    (&mut file).take(READ_CAP + 1).read_to_end(&mut buf)?;
     let meta = file.metadata()?;
     if buf.len() as u64 > READ_CAP || meta.len() > READ_CAP {
         return Ok((TextRead::Oversize, meta));

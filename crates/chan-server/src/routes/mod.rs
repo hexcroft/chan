@@ -571,7 +571,11 @@ mod tests {
     #[tokio::test]
     async fn reports_state_join_error_body() {
         let (_cfg, _root, state) = served_state();
-        let response = with_blocking_tasks_cancelled(api_reports_state(State(state))).await;
+        let response = with_blocking_tasks_cancelled(api_reports_state(
+            State(state),
+            crate::extract::Query(Default::default()),
+        ))
+        .await;
         assert_blocking_task_failed(response, "reports state").await;
     }
 

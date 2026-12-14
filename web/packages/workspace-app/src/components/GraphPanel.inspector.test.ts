@@ -392,6 +392,7 @@ describe("a folder node's inspector", () => {
     const urls: string[] = [];
     setFetchImpl(async (input) => {
       urls.push(String(input));
+      if (String(input).includes("/api/index/reports/state")) return Response.json({ enabled: true, state: "ready" });
       return new Response("null", { status: 200, headers: { "content-type": "application/json" } });
     });
     await actual.api.reportDir("notes/a b");

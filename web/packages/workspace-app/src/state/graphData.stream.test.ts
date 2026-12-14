@@ -5,7 +5,8 @@ import { afterEach, expect, test, vi } from "vitest";
 import { api } from "../api/client";
 import type { GraphView } from "../api/types";
 import captured from "./fixtures/graph-stream/response.ndjson?raw";
-import { GRAPH_STALL_MS, ensureGraphLoaded, graphData, invalidateGraph, refreshGraph, retainGraph } from "./graphData.svelte";
+import { reportEvent } from "./codeReport.svelte";
+import { GRAPH_QUIET_MS, GRAPH_STALL_MS, ensureGraphLoaded, graphData, invalidateGraph, refreshGraph, retainGraph } from "./graphData.svelte";
 
 afterEach(() => {
   invalidateGraph();
@@ -27,6 +28,29 @@ const completed: GraphView = {
   nodes: [replacementNodes.nodes[1]!, replacementNodes.nodes[2]!, replacementNodes.nodes[3]!, replacementNodes.nodes[0]!, replacementNodes.nodes[4]!],
   edges: [...initialEdges.edges, ...filesystemEdges.edges],
 };
+
+test("a completed report enriches a retained graph without starting one for the language view", async () => {
+  vi.useFakeTimers();
+  const stream = vi.spyOn(api, "graphStream").mockResolvedValue(completed);
+  reportEvent("ready");
+  await vi.advanceTimersByTimeAsync(GRAPH_QUIET_MS);
+  expect(stream).not.toHaveBeenCalled();
+  const release = retainGraph();
+  try {
+    graphData.view = firstView;
+    reportEvent("ready");
+    expect(graphData.view).toEqual(firstView);
+    await vi.advanceTimersByTimeAsync(GRAPH_QUIET_MS);
+    expect(stream).toHaveBeenCalledTimes(1);
+    expect(graphData.view).toEqual(completed);
+  } finally {
+    release();
+  }
+  reportEvent("disabled");
+  await vi.advanceTimersByTimeAsync(GRAPH_QUIET_MS);
+  expect(graphData.view).toBeNull();
+  expect(stream).toHaveBeenCalledTimes(1);
+});
 
 function stream() {
   let controller!: ReadableStreamDefaultController<Uint8Array>;

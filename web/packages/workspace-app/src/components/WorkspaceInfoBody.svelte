@@ -16,6 +16,7 @@
   // a private field; the heading's hover title drops it rather than follow
   // that field's reveal.
 
+  import { codeReport, reportProgress } from "../state/codeReport.svelte";
   import { untrack } from "svelte";
   import PrivateField from "@chan/web-shared/PrivateField.svelte";
   import { privacy } from "@chan/web-shared/privacy";
@@ -216,6 +217,7 @@
   let reportReq = 0;
 
   $effect(() => {
+    void codeReport.settings;
     prefixReport = null;
     reportError = null;
     // Workspace-only route; see the inspector effect above.
@@ -223,10 +225,11 @@
       reportLoading = false;
       return;
     }
+    const controller = new AbortController();
     const req = ++reportReq;
     reportLoading = true;
     void api
-      .reportDir("")
+      .reportDir("", controller.signal)
       .catch((e) => {
         if (e instanceof ApiError && e.status === 404 && apiErrorCode(e) === "report_not_found") {
           return api.reportPrefix("");
@@ -234,15 +237,16 @@
         throw e;
       })
       .then((res) => {
-        if (req !== reportReq) return;
+        if (controller.signal.aborted || req !== reportReq) return;
         prefixReport = (res as ReportPrefix | null) ?? null;
         reportLoading = false;
       })
       .catch((err: unknown) => {
-        if (req !== reportReq) return;
-        reportError = (err as Error).message;
+        if (controller.signal.aborted || req !== reportReq) return;
+        reportError = err instanceof ApiError && err.status === 409 ? null : (err as Error).message;
         reportLoading = false;
       });
+    return () => controller.abort();
   });
 
   /// Contacts section at the workspace root.
@@ -365,7 +369,7 @@
   {#if prefixReport && prefixReport.totals.files > 0}
     <CodeReportSection report={prefixReport} {onLanguageClick} />
   {:else if reportLoading}
-    <div class="refs-loading">loading report...</div>
+    <div class="refs-loading">{codeReport.phase === "building" ? reportProgress() : "loading report..."}</div>
   {:else if reportError}
     <div class="refs-error">report unavailable: {reportError}</div>
   {/if}

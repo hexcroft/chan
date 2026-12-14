@@ -326,7 +326,7 @@ export function createDemoFetch(
       ]);
     }
     if (path === "/api/graph/languages" && method === "GET") {
-      return json(reports.language(qs.get("language") ?? "", qs.get("files_under"), Number(qs.get("offset"))));
+      return json(reports.language(qs.get("language") ?? "", qs.get("files_under"), Number(qs.get("offset")), qs.has("stats")));
     }
     if (path === "/api/links" && method === "GET") {
       return json([]);
@@ -460,7 +460,7 @@ export function createDemoFetch(
     if (path === "/api/index/excluded-dirs" && method === "GET") {
       return json({ defaults: [], workspace: [], effective: [] });
     }
-    if (path === "/api/index/reports/state" && method === "GET") return json({ enabled: true });
+    if (path === "/api/index/reports/state" && method === "GET") return json(qs.has("prepare") ? { enabled: true, state: "ready" } : { enabled: true });
     if (path === "/api/index/semantic/state" && method === "GET") {
       return json({
         mode: "bm25",

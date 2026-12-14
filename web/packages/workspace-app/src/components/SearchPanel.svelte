@@ -8,6 +8,7 @@
   //
   // Search-only: the panel has no second tab.
 
+  import { codeReport, reportProgress } from "../state/codeReport.svelte";
   import { onDestroy, tick } from "svelte";
   import { untrack } from "svelte";
   import {
@@ -23,12 +24,11 @@
     setOverlayMaximized,
   } from "../state/pageWidth.svelte";
   import {
-    ApiError,
     api,
     fileUrl,
     workspaceIsRecovering,
   } from "../api/client";
-  import type { ContentHit, ReportFileStats } from "../api/types";
+  import type { ContentHit } from "../api/types";
   import { collapseContentHitsByFile } from "../search/results";
   import { isEditableText, isImage } from "../state/fileTypes";
   import { basename } from "../state/format";
@@ -40,7 +40,6 @@
   import { openInActivePane } from "../state/tabs.svelte";
   import {
     indexStatus,
-    loadTreeDir,
     openFsGraphForFile,
     openGraphForMention,
     openGraphForTag,
@@ -133,7 +132,7 @@
   let queryToken = 0;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let hitsResizeObs: ResizeObserver | null = null;
-  const reportCache = new Map<string, ReportFileStats | null>();
+  let languageRequest: AbortController | undefined;
 
   // Reset transient state when the panel reopens so a stale set
   // of hits from the previous session doesn't flash before the
@@ -183,7 +182,13 @@
       });
       if (restored || seed) scheduleSearch();
     });
-    return retainGraph();
+    const release = retainGraph();
+    return () => {
+      queryToken++;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      languageRequest?.abort();
+      release();
+    };
   });
 
   /// Caps for the selection-prefill gate. ≤8 words because BM25
@@ -216,6 +221,7 @@
   }
 
   function scheduleSearch(): void {
+    languageRequest?.abort();
     if (debounceTimer) clearTimeout(debounceTimer);
     const q = searchPanel.query.trim();
     queryToken += 1;
@@ -239,9 +245,12 @@
         const language = parseLanguageQuery(q);
         if (language) {
           chunkHits = [];
-          const hits = await searchLanguage(language);
+          languageRequest = new AbortController();
+          const { rows: hits } = await api.searchLanguage(language, 0, languageRequest.signal);
           if (myToken !== queryToken) return; // stale
-          languageHits = hits;
+          languageHits = hits.map(({ path, language, code }) => ({
+            kind: "language_file", path, language, code, key: "language:" + language + ":" + path,
+          }));
           active = 0;
           error = null;
           searchRecovering = false;
@@ -266,7 +275,6 @@
     }, 200);
   }
 
-  const LANGUAGE_LIMIT = 25;
   const PATH_LIMIT = 25;
 
   /// Treat the query as a path when it carries a "/" or a leading "./" - the
@@ -313,72 +321,15 @@
     return value ? value.toLowerCase() : null;
   }
 
-  async function reportForPath(path: string): Promise<ReportFileStats | null> {
-    if (reportCache.has(path)) return reportCache.get(path) ?? null;
-    try {
-      const stats = await api.reportFile(path);
-      reportCache.set(path, stats);
-      return stats;
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 404) {
-        reportCache.set(path, null);
-        return null;
-      }
-      throw e;
-    }
-  }
-
-  async function searchLanguage(language: string): Promise<SearchRow[]> {
-    await loadSearchTree();
-    const files = tree.entries.filter((e) => !e.is_dir);
-    const out: SearchRow[] = [];
-    let next = 0;
-    const workers = Array.from({ length: Math.min(8, files.length) }, async () => {
-      while (next < files.length && out.length < LANGUAGE_LIMIT) {
-        const entry = files[next++];
-        if (!entry) continue;
-        const stats = await reportForPath(entry.path);
-        if (!stats || stats.language.toLowerCase() !== language) continue;
-        out.push({
-          kind: "language_file",
-          path: entry.path,
-          language: stats.language,
-          code: stats.code,
-          key: `language:${stats.language}:${entry.path}`,
-        });
+  $effect(() => {
+    void codeReport.settings;
+    untrack(() => {
+      if (searchPanel.open && parseLanguageQuery(searchPanel.query)) {
+        languageHits = [];
+        scheduleSearch();
       }
     });
-    await Promise.all(workers);
-    out.sort((a, b) => {
-      if (a.kind !== "language_file" || b.kind !== "language_file") return 0;
-      return a.path.localeCompare(b.path);
-    });
-    return out.slice(0, LANGUAGE_LIMIT);
-  }
-
-  async function loadSearchTree(): Promise<void> {
-    // The file tree is normally loaded on demand as directories open.
-    // `language:<name>` is a workspace-wide query, so hydrate directory
-    // listings before scanning per-file report rows.
-    for (let i = 0; i < 1000; i += 1) {
-      // A directory whose listing failed is neither loaded nor loading, so
-      // without its recorded error it would stay pending and this loop would
-      // ask for it again on every one of its 1000 turns. A failure is a
-      // state: it ends the walk for that directory until something clears it.
-      const pending = tree.entries
-        .filter(
-          (e) =>
-            e.is_dir &&
-            !tree.loadedDirs[e.path] &&
-            !tree.loadingDirs[e.path] &&
-            !(e.path in tree.dirErrors),
-        )
-        .map((e) => e.path);
-      if (pending.length === 0) return;
-      await Promise.allSettled(pending.map((path) => loadTreeDir(path)));
-    }
-  }
-
+  });
 
   /// Per-kind caps so a query like "n" doesn't drown the chunk
   /// hits under hundreds of directory / image / file / contact rows.
@@ -944,7 +895,7 @@
            directions with no way to tell which. -->
       <div class="status-line">
         {#if loading}
-          <span>searching...</span>
+          <span>{parseLanguageQuery(searchPanel.query) && codeReport.phase === "building" ? reportProgress() : "searching..."}</span>
         {:else if error}
           <span class="err">{error}</span>
         {:else if searchNotReady}

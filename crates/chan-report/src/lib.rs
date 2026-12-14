@@ -18,6 +18,7 @@ mod summary;
 mod walk;
 
 pub use cocomo::{CocomoModel, CocomoParams, CocomoSummary};
+pub use count::count_open_file;
 pub use error::ChanReportError;
 pub use summary::{
     FileBucket, FileStats, LanguageStats, Report, ReportMeta, Totals, SCHEMA_VERSION,
@@ -189,17 +190,38 @@ impl Index {
         Self::scan_with(opts, cancel, count::count_file_impl)
     }
 
+    /// Count with a progress checkpoint after walking and before each file.
+    /// Returning false stops the scan without exposing an incomplete index.
+    pub fn scan_with_progress(
+        opts: &ReportOptions,
+        cancel: Option<&AtomicBool>,
+        progress: impl FnMut(usize, usize) -> bool,
+    ) -> Result<Self, ChanReportError> {
+        Self::scan_counted(opts, cancel, count::count_file_impl, progress)
+    }
+
     fn scan_with(
         opts: &ReportOptions,
         cancel: Option<&AtomicBool>,
+        count: impl FnMut(&Path, &str) -> Result<Option<FileStats>, ChanReportError>,
+    ) -> Result<Self, ChanReportError> {
+        Self::scan_counted(opts, cancel, count, |_, _| true)
+    }
+
+    fn scan_counted(
+        opts: &ReportOptions,
+        cancel: Option<&AtomicBool>,
         mut count: impl FnMut(&Path, &str) -> Result<Option<FileStats>, ChanReportError>,
+        mut progress: impl FnMut(usize, usize) -> bool,
     ) -> Result<Self, ChanReportError> {
         let mut rels = walk::walk_root(opts, cancel)?;
         let mut files = HashMap::with_capacity(rels.paths.len());
-        for rel in rels.paths {
+        let total = rels.paths.len();
+        for (done, rel) in rels.paths.into_iter().enumerate() {
             // Read here, not in `count`: a count cut short by a cancel is
             // not a file the scan failed to read.
-            if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) || !progress(done, total)
+            {
                 return Err(ChanReportError::Cancelled);
             }
             match count(&opts.root, &rel) {
@@ -209,6 +231,9 @@ impl Index {
                 Ok(None) => {}
                 Err(_) => rels.skipped += 1,
             }
+        }
+        if !progress(total, total) {
+            return Err(ChanReportError::Cancelled);
         }
         let mut idx = Self {
             root: opts.root.clone(),
@@ -316,6 +341,29 @@ impl Index {
     /// Borrow the row for a specific file, if tracked.
     pub fn file(&self, rel: &str) -> Option<&FileStats> {
         self.files.get(rel)
+    }
+
+    /// Return one path-ordered page of a language under a directory.
+    /// Sorting borrowed matches avoids cloning and aggregating the workspace.
+    pub fn language_page(
+        &self,
+        language: &str,
+        directory: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Vec<FileStats> {
+        let dir = normalize_dir(directory);
+        let prefix = format!("{dir}/");
+        let mut rows: Vec<_> = self
+            .files
+            .values()
+            .filter(|row| {
+                row.language.eq_ignore_ascii_case(language)
+                    && (dir.is_empty() || row.path.starts_with(&prefix))
+            })
+            .collect();
+        rows.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        rows.into_iter().skip(offset).take(limit).cloned().collect()
     }
 
     /// Number of tracked files.

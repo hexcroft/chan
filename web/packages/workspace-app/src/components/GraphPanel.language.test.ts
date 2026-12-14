@@ -20,6 +20,7 @@ import {
   canvas, fsg, g, graphServer, graphTab, installGraphDom, mountGraphPanel,
   resetGraphServer, settle, unmountGraphPanels, visibleIds,
 } from "../__tests__/graphPanel";
+import { reportEvent } from "../state/codeReport.svelte";
 import { invalidateGraph } from "../state/graphData.svelte";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { layout } from "../state/tabs.svelte";
@@ -150,6 +151,20 @@ test("a valid empty report retains the language without walking the graph", asyn
   expect(graphServer.graphStreamCalls).toBe(0);
   expect(target.querySelector('[aria-label="Language view"]')?.textContent).toContain("0 files");
   expect(visibleIds()).toEqual([""]);
+});
+
+test("a report toggle drops the language snapshot and restores it from a fresh request", async () => {
+  const { target } = await open();
+  expect(visibleIds()).toContain("directory:client/src");
+  vi.mocked(api.languageGraph).mockRejectedValueOnce(new ApiError(409, "Code reports are disabled"));
+  reportEvent("disabled");
+  await settle();
+  expect(visibleIds()).not.toContain("directory:client/src");
+  expect(target.querySelector('[aria-label="Language view"]')?.textContent).toContain("Code reports are disabled.");
+  reportEvent("idle");
+  await settle();
+  expect(visibleIds()).toContain("directory:client/src");
+  expect(graphServer.graphStreamCalls).toBe(0);
 });
 
 test("a disabled report explains why the view is unavailable and lets the user leave", async () => {

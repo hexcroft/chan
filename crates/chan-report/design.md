@@ -37,6 +37,8 @@ flowchart TD
 
 A `Scope` is the whole tree, a relative prefix, or an explicit set of files, and all three produce the same `Report` shape (meta, totals, per-language roll-up, file rows, COCOMO) so consumers render one model. `Index::dir_report` is the O(1) read side of the directory cache: every file's stats contribute to each ancestor directory, and the cache is rebuilt from the file rows on load rather than persisted. `None` for a directory means no tracked file lives under it, which lets a caller tell "untracked" from "tracked and zero".
 
+`count_open_file` applies the same detection, size cap and counting rules to a rooted file handle supplied by the caller. `Index::scan_with_progress` checks cancellation while walking and reports progress between files. The caller can stop the count before publication. `Index::language_page` orders matching rows under a directory by path and clones only the requested page.
+
 Each file row carries a `bucket`, a source-code-shaped axis with two values: `Markdown` for notes and `SourceCode { language }` for everything else tokei recognizes. It exists for the graph's colouring and is orthogonal to chan-workspace's `FileClass`, the I/O-contract axis; the graph composes the two, using the bucket for files the report tracks and the class for everything else.
 
 Incremental outcomes distinguish `Inserted`, `Updated`, `Unchanged`, `Removed` and `Skipped`. `Unchanged` is the signal chan-workspace uses to skip rewriting the JSONL after a burst of events. `rename` is a remove plus an update in one call, and it reports a change whenever the source row existed so the consumer's debouncer still flushes.

@@ -18,6 +18,8 @@ use crate::state::AppState;
 pub struct InspectorParams {
     #[serde(default)]
     path: String,
+    #[serde(default)]
+    metadata_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -78,7 +80,7 @@ pub async fn api_inspector(
         Err(error) => return err_state(&error),
     };
     match run_blocking("inspector", move || {
-        build_inspector_payload(&workspace, &params.path)
+        inspect(&workspace, &params.path, !params.metadata_only)
     })
     .await
     {
@@ -88,11 +90,21 @@ pub async fn api_inspector(
     }
 }
 
+#[cfg(test)]
 pub fn build_inspector_payload(
     workspace: &chan_workspace::Workspace,
     requested_path: &str,
 ) -> chan_workspace::Result<InspectorPayload> {
+    inspect(workspace, requested_path, true)
+}
+
+fn inspect(
+    workspace: &chan_workspace::Workspace,
+    requested_path: &str,
+    include_report: bool,
+) -> chan_workspace::Result<InspectorPayload> {
     let path = normalize_path(requested_path)?;
+    let include_report = include_report && workspace.reports_enabled()?;
     let path_class = chan_workspace::classify_path(workspace.root(), &path)?;
     let stat = if path.is_empty() {
         None
@@ -102,21 +114,18 @@ pub fn build_inspector_payload(
     let is_dir = matches!(path_class.kind, chan_workspace::PathKind::Directory);
     let kind = inspector_kind(&path, &path_class);
     let frontmatter_kind = frontmatter_kind(workspace, &path, &kind)?;
-    let report_file = if matches!(kind, InspectorKind::Markdown | InspectorKind::Text) {
-        workspace
-            .report_for_files(std::slice::from_ref(&path))?
-            .files
-            .into_iter()
-            .find(|f| f.path == path)
-    } else {
-        None
-    };
+    let report_file =
+        if include_report && matches!(kind, InspectorKind::Markdown | InspectorKind::Text) {
+            workspace.file_report(&path)?
+        } else {
+            None
+        };
     let scope_data = if path.is_empty() || is_dir {
-        Some(inspector_scope_data(workspace, &path)?)
+        Some(inspector_scope_data(workspace, &path, include_report)?)
     } else {
         None
     };
-    let report_summary = if let Some(scope_data) = scope_data.as_ref() {
+    let report_summary = if let Some(scope_data) = scope_data.as_ref().filter(|_| include_report) {
         let report = workspace.report_for_files(&scope_data.report_paths)?;
         Some(InspectorReportSummary {
             totals: report.totals,
@@ -186,6 +195,7 @@ fn frontmatter_kind(
 fn inspector_scope_data(
     workspace: &chan_workspace::Workspace,
     path: &str,
+    include_report: bool,
 ) -> chan_workspace::Result<InspectorScopeData> {
     let entries = if path.is_empty() {
         workspace.list_tree()?
@@ -222,7 +232,9 @@ fn inspector_scope_data(
             .as_ref()
             .map(std::fs::Metadata::len)
             .unwrap_or(entry.size);
-        data.report_paths.push(entry.path.clone());
+        if include_report {
+            data.report_paths.push(entry.path.clone());
+        }
         let kind = file_kind_label(&entry.path, contact_paths.contains(&entry.path));
         *data.subtree.file_kinds.entry(kind).or_default() += 1;
     }
@@ -298,6 +310,10 @@ mod tests {
         workspace.index_file("contacts/alex.md").unwrap();
         put(root.path(), "blob.bin", &[0, 1, 2, 3]);
 
+        let metadata = inspect(&workspace, "", false).unwrap();
+        assert_eq!(metadata.subtree.unwrap().files, 4);
+        assert!(metadata.report_summary.is_none());
+        assert!(!workspace.report_ready());
         let workspace_payload = build_inspector_payload(&workspace, "").unwrap();
         assert_eq!(workspace_payload.kind, InspectorKind::Workspace);
         let subtree = workspace_payload.subtree.expect("workspace subtree");

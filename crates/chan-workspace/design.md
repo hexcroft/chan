@@ -148,7 +148,7 @@ sequenceDiagram
 
 *An open returns a usable handle at once; derived state catches up on its own worker and `readiness()` says when it has.*
 
-The index and graph sidecars open during construction so readiness can be classified without visiting the tree. The plan is metadata-only: a stale rebuild marker, or a populated graph beside an empty index, schedules a full rebuild; a pending journal schedules replay; a warm populated pair schedules reconcile; an empty cold pair skips the tree. The report stays lazy until `boot()`.
+The index and graph sidecars open during construction so readiness can be classified without visiting the tree. The plan is metadata-only: a stale rebuild marker, or a populated graph beside an empty index, schedules a full rebuild; a pending journal schedules replay; a warm populated pair schedules reconcile; an empty cold pair skips the tree. A cold code report waits for an aggregate reader or an explicit `boot()`.
 
 ## Root availability
 
@@ -333,7 +333,11 @@ Retention is 30 days and collection is lazy: workspace open and every trash call
 
 ## The report
 
-The code report wraps `chan-report`'s incremental index. chan-workspace owns the persisted JSONL and the load-else-rescan open (any load failure falls back to a full scan that replaces the file), a writer thread that debounces flushes and writes the JSONL atomically, and the watcher fan-in that keeps the index current per file. The walk applies the index's scope policy, so a source tree does not roll up its dependency directories. The subsystem is opt-in per workspace and activated by `boot()`. A persisted report owes a rescan on the next recovery pass after an open or a watcher loss, because the incremental index cannot tell which rows the lost events touched.
+The workspace owns one incremental `chan-report` index. A single-file request counts the opened file under the current scope policy. It can answer while the shared report is cold. An aggregate reader claims initialization or waits for its owner. The owner loads the JSONL when compatible or scans the workspace, reporting how many files it has examined. A cancelled or failed owner releases the claim. Other readers can take it up.
+
+During the first build the watcher records changed paths, including both ends of a rename. The builder reads their current contents again before publishing. A directory change, watcher loss, policy change or overflow of the bounded path set restarts the scan. Publication and watcher handoff use the same lock. Subsequent changes update the index incrementally. A replacement scan keeps the previous index until the swap. The graph can take a ready snapshot only for the current policy generation.
+
+The writer debounces flushes and replaces the JSONL atomically. Disabling reports stops initialization, retires the writer and removes the file. Enabling leaves the report cold. A persisted report owes a rescan on the next recovery pass after an open or a watcher loss, because the incremental index cannot tell which rows the lost events touched.
 
 ## Smaller components
 

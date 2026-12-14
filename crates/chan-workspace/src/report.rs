@@ -8,9 +8,9 @@
 
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -31,10 +31,190 @@ use crate::workspace::{owe_persisted_report_refresh, PersistedReportRefresh};
 /// without causing thrash on a five-second branch switch.
 const FLUSH_DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// Per-workspace report state. Owned by `Workspace` through a `OnceLock`
-/// so we pay the initial scan only when the report is actually
-/// used (call `Workspace::report()` or `Workspace::watch()` to warm).
-///
+/// Readers share a single scan. The same lock protects the handoff from
+/// recording watcher changes to maintaining the published index.
+#[derive(Default)]
+pub(crate) struct ReportSlot {
+    inner: Mutex<Slot>,
+    pub(crate) toggles: Mutex<()>,
+    #[cfg(test)]
+    before_publish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    changed: Condvar,
+    stop: AtomicBool,
+}
+
+#[derive(Default)]
+struct Slot {
+    ready: Option<Arc<ReportState>>,
+    pending: Option<Changes>,
+    disabled: bool,
+    progress: (usize, usize),
+}
+
+#[derive(Default)]
+struct Changes {
+    paths: std::collections::HashSet<String>,
+    restart: bool,
+}
+
+/// Release waiting readers on failure, cancellation or unwind.
+struct Claim<'a>(&'a ReportSlot);
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.0.inner.lock().unwrap();
+        slot.pending = None;
+        if slot.ready.is_none() {
+            slot.progress = (0, 0);
+        }
+        self.0.changed.notify_all();
+    }
+}
+
+impl ReportSlot {
+    pub(crate) fn get(&self) -> Option<Arc<ReportState>> {
+        self.inner.lock().unwrap().ready.clone()
+    }
+
+    pub(crate) fn progress(&self) -> (usize, usize) {
+        self.inner.lock().unwrap().progress
+    }
+
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        let mut slot = self.inner.lock().unwrap();
+        slot.disabled = !enabled;
+        if !enabled {
+            self.stop.store(true, Ordering::Relaxed);
+            slot.progress = (0, 0);
+            let retired = slot.ready.take();
+            self.changed.notify_all();
+            drop(slot);
+            // Joining the writer can take a debounce interval. Keep watchers
+            // and other readers off that wait.
+            if let Some(state) = retired {
+                *state.retired.lock().unwrap() = true;
+            }
+        }
+    }
+
+    fn observe(&self, ev: &WatchEvent) -> Option<Arc<ReportState>> {
+        let mut slot = self.inner.lock().unwrap();
+        if let Some(state) = &slot.ready {
+            return Some(state.clone());
+        }
+        let dirty = slot.pending.as_mut()?;
+        if ev.kind == WatchKind::ProviderError || ev.is_dir || dirty.paths.len() >= 4096 {
+            dirty.restart = true;
+        } else if !dirty.restart {
+            dirty.paths.extend(ev.path.iter().chain(&ev.to).cloned());
+        }
+        None
+    }
+
+    pub(crate) fn initialize(
+        &self,
+        root: &Path,
+        path: &Path,
+        policy: impl Fn() -> Arc<IndexScopePolicy>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Arc<ReportState>> {
+        let mut slot = self.inner.lock().unwrap();
+        loop {
+            if slot.disabled || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(ChanError::Cancelled);
+            }
+            if let Some(state) = &slot.ready {
+                return Ok(state.clone());
+            }
+            if slot.pending.is_none() {
+                break;
+            }
+            slot = self
+                .changed
+                .wait_timeout(slot, Duration::from_millis(40))
+                .unwrap()
+                .0;
+        }
+        self.stop.store(false, Ordering::Relaxed);
+        slot.pending = Some(Changes::default());
+        drop(slot);
+        let _owner = Claim(self);
+        let stopped = || {
+            self.stop.load(Ordering::Relaxed) || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        };
+        let mut use_cache = true;
+        'scan: loop {
+            self.inner.lock().unwrap().progress = (0, 0);
+            let opts = report_options(root, policy());
+            let mut index = load_index(
+                &opts,
+                path,
+                use_cache,
+                cancel.or(Some(&self.stop)),
+                |done, total| {
+                    let mut slot = self.inner.lock().unwrap();
+                    if stopped() {
+                        return false;
+                    }
+                    slot.progress = (done, total);
+                    true
+                },
+            )?;
+            #[cfg(test)]
+            if let Some(hook) = self.before_publish.lock().unwrap().take() {
+                hook();
+            }
+            use_cache = false;
+            loop {
+                let mut slot = self.inner.lock().unwrap();
+                if stopped() {
+                    return Err(ChanError::Cancelled);
+                }
+                let changes = std::mem::take(slot.pending.as_mut().expect("scan owner"));
+                if changes.restart
+                    || index.path_policy_generation() != Some(policy().generation().get())
+                {
+                    continue 'scan;
+                }
+                if changes.paths.is_empty() {
+                    let state = ReportState::publish(index, path, opts.cocomo)?;
+                    slot.ready = Some(state.clone());
+                    return Ok(state);
+                }
+                drop(slot);
+                // Re-read the latest contents of both sides of a rename.
+                // Another change during replay lands in the next batch.
+                for rel in changes.paths {
+                    if stopped() {
+                        return Err(ChanError::Cancelled);
+                    }
+                    index.update(&rel).map_err(scan_error)?;
+                }
+            }
+        }
+    }
+}
+
+fn load_index(
+    opts: &ReportOptions,
+    path: &Path,
+    use_cache: bool,
+    cancel: Option<&AtomicBool>,
+    progress: impl FnMut(usize, usize) -> bool,
+) -> Result<Index> {
+    if use_cache {
+        if let Some(index) = std::fs::File::open(path)
+            .ok()
+            .and_then(|f| Index::load_jsonl(BufReader::new(f), opts).ok())
+        {
+            return Ok(index);
+        }
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::workspace::listing_limit_test_hooks::record_walk_built(&opts.root);
+    Index::scan_with_progress(opts, cancel, progress).map_err(scan_error)
+}
+
+/// Per-workspace report state.
 /// Three pieces:
 ///   - `index`: the live chan-report Index behind an RwLock so
 ///     watcher writes and reader snapshots can interleave.
@@ -48,59 +228,43 @@ pub(crate) struct ReportState {
     cocomo: CocomoParams,
     flush_tx: Option<Sender<()>>,
     writer: Option<JoinHandle<()>>,
+    retired: Arc<Mutex<bool>>,
 }
 
 impl ReportState {
-    /// Initialize state: try to load the persisted JSONL, fall
-    /// back to a full scan on missing-or-corrupt. Spawns the
-    /// writer thread. Caller wraps the returned value in an
-    /// `Arc` for shared ownership with the watcher fanout. A scan
-    /// stopped by `cancel` returns its error before any state exists.
-    pub(crate) fn open(
-        workspace_root: &Path,
-        jsonl_path: &Path,
+    #[cfg(test)]
+    fn open(
+        root: &Path,
+        path: &Path,
         policy: Arc<IndexScopePolicy>,
         cancel: Option<&AtomicBool>,
     ) -> Result<Arc<Self>> {
-        let opts = report_options(workspace_root, policy);
+        let opts = report_options(root, policy);
+        let index = load_index(&opts, path, true, cancel, |_, _| true)?;
+        Self::publish(index, path, opts.cocomo)
+    }
 
-        // Try the persisted form first. Any error (missing file,
-        // schema mismatch, parse error, partial write) falls
-        // through to a full scan, which replaces the bad file on the
-        // next flush. A cache whose scan skipped entries loads like
-        // any other and reports the stored count.
-        let loaded = match std::fs::File::open(jsonl_path) {
-            Ok(f) => Index::load_jsonl(BufReader::new(f), &opts).ok(),
-            Err(_) => None,
-        };
-        let index = match loaded {
-            Some(idx) => idx,
-            None => {
-                #[cfg(any(test, feature = "test-hooks"))]
-                crate::workspace::listing_limit_test_hooks::record_walk_built(&opts.root);
-                Index::scan_cancelable(&opts, cancel).map_err(scan_error)?
-            }
-        };
-
+    fn publish(index: Index, jsonl_path: &Path, cocomo: CocomoParams) -> Result<Arc<Self>> {
         if index.skipped_entries() != 0 {
             tracing::warn!(
-                root = %workspace_root.display(),
+                path = %jsonl_path.display(),
                 skipped = index.skipped_entries(),
                 "report scan skipped entries"
             );
         }
         let index = Arc::new(RwLock::new(index));
-        let cocomo = opts.cocomo.clone();
+        let retired = Arc::new(Mutex::new(false));
         let jsonl_path = jsonl_path.to_path_buf();
 
         let (flush_tx, flush_rx) = mpsc::channel::<()>();
         let writer = {
+            let retired = retired.clone();
             let index = index.clone();
             let path = jsonl_path.clone();
             let cocomo = cocomo.clone();
             thread::Builder::new()
                 .name("chan-report-writer".into())
-                .spawn(move || writer_loop(flush_rx, index, path, cocomo))
+                .spawn(move || writer_loop(flush_rx, index, path, cocomo, retired))
                 .map_err(|e| ChanError::Report(format!("spawn writer thread: {e}")))?
         };
 
@@ -115,6 +279,7 @@ impl ReportState {
             cocomo,
             flush_tx: Some(flush_tx),
             writer: Some(writer),
+            retired,
         }))
     }
 
@@ -190,6 +355,19 @@ impl ReportState {
                 let _ = tx.send(());
             }
         }
+    }
+
+    pub(crate) fn language_page(
+        &self,
+        language: &str,
+        dir: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Vec<crate::ReportFileStats> {
+        self.index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .language_page(language, dir, offset, limit)
     }
 
     pub(crate) fn snapshot(&self, scope: &Scope) -> Report {
@@ -305,22 +483,11 @@ impl Drop for ReportState {
 /// index reflects the change by the time the user's handler runs
 /// (and might call Workspace::report()).
 ///
-/// The report slot is the workspace's shared lazy `OnceLock`, not a scanned
-/// `ReportState`: `Workspace::watch()` attaches this fan-out without paying the
-/// report's content scan (the biggest cold-boot cost), so watcher registration
-/// stays fast. The scan runs separately (`Workspace::report()` / `boot()`) and
-/// fills the cell; until then report events are dropped, since the scan itself
-/// captures the current filesystem state. The user callback always sees every
-/// event. Warm report mutations take the workspace's shared derived-state
-/// serialization boundary; the user callback runs after that guard is dropped.
-///
-/// A watcher loss on a scanned report owes the workspace's persisted-report
-/// refresh before the user callback runs, so the recovery pass that callback
-/// requests rescans the report. An unscanned report owes nothing for the same
-/// reason it drops events.
+/// During a cold scan the slot records changes for replay. A warm
+/// report serializes its mutations with other derived state.
 pub(crate) struct ReportFanOut {
     user_cb: Arc<dyn WatchCallback>,
-    report: Arc<OnceLock<Arc<ReportState>>>,
+    report: Arc<ReportSlot>,
     write_serial: Arc<Mutex<()>>,
     refresh: Arc<Mutex<PersistedReportRefresh>>,
 }
@@ -328,7 +495,7 @@ pub(crate) struct ReportFanOut {
 impl ReportFanOut {
     pub(crate) fn new(
         user_cb: Arc<dyn WatchCallback>,
-        report: Arc<OnceLock<Arc<ReportState>>>,
+        report: Arc<ReportSlot>,
         write_serial: Arc<Mutex<()>>,
         refresh: Arc<Mutex<PersistedReportRefresh>>,
     ) -> Arc<Self> {
@@ -343,10 +510,7 @@ impl ReportFanOut {
 
 impl WatchCallback for ReportFanOut {
     fn on_event(&self, event: WatchEvent) {
-        // Forward into the report only once it has been scanned; before that
-        // the slot is empty and the event is a no-op for the report (the
-        // pending scan reflects this file's on-disk state anyway).
-        if let Some(report) = self.report.get() {
+        if let Some(report) = self.report.observe(&event) {
             let _serial = self.write_serial.lock().unwrap();
             if event.kind == WatchKind::ProviderError {
                 owe_persisted_report_refresh(&self.refresh);
@@ -362,6 +526,7 @@ fn writer_loop(
     index: Arc<RwLock<Index>>,
     jsonl_path: PathBuf,
     cocomo: CocomoParams,
+    retired: Arc<Mutex<bool>>,
 ) {
     while rx.recv().is_ok() {
         // Debounce. The first signal kicks the wait; further
@@ -370,6 +535,10 @@ fn writer_loop(
         thread::sleep(FLUSH_DEBOUNCE);
         while rx.try_recv().is_ok() {}
 
+        let retired = retired.lock().unwrap();
+        if *retired {
+            break;
+        }
         let idx = match index.read() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -450,7 +619,15 @@ mod tests {
         let writer = thread::spawn({
             let index = index.clone();
             let jsonl = jsonl.to_path_buf();
-            move || writer_loop(rx, index, jsonl, CocomoParams::default())
+            move || {
+                writer_loop(
+                    rx,
+                    index,
+                    jsonl,
+                    CocomoParams::default(),
+                    Arc::new(Mutex::new(false)),
+                )
+            }
         });
         tx.send(()).unwrap();
         drop(tx);
@@ -538,6 +715,78 @@ mod tests {
             .into_iter()
             .find(|f| f.path == rel)
             .map(|f| f.language)
+    }
+
+    #[test]
+    fn cancelling_a_cold_owner_drops_progress_and_allows_a_new_scan() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let jsonl = root.join(".chan/report.jsonl");
+        fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        let policy = Arc::new(
+            IndexScopePolicy::new(
+                root.to_path_buf(),
+                crate::WorkspaceGeneration::INITIAL,
+                crate::WalkFilter::default(),
+            )
+            .unwrap(),
+        );
+        let slot = ReportSlot::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        *slot.before_publish.lock().unwrap() =
+            Some(Box::new(move || flag.store(true, Ordering::Relaxed)));
+        let result = slot.initialize(root, &jsonl, || policy.clone(), Some(&cancel));
+        assert!(matches!(result, Err(ChanError::Cancelled)));
+        assert!(slot.get().is_none());
+        assert_eq!(slot.progress(), (0, 0));
+        slot.initialize(root, &jsonl, || policy.clone(), None)
+            .unwrap();
+        assert_eq!(slot.progress(), (1, 1));
+        slot.set_enabled(false);
+        assert_eq!(slot.progress(), (0, 0));
+    }
+
+    #[test]
+    fn cold_scan_replays_edits_and_renames_before_publication() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        fs::write(root.join("b.rs"), "fn b() {}\n").unwrap();
+        let generation = crate::WorkspaceGeneration::INITIAL;
+        let policy = Arc::new(
+            IndexScopePolicy::new(root.clone(), generation, crate::WalkFilter::default()).unwrap(),
+        );
+        let slot = Arc::new(ReportSlot::default());
+        let weak = Arc::downgrade(&slot);
+        *slot.before_publish.lock().unwrap() = Some(Box::new(move || {
+            let slot = weak.upgrade().unwrap();
+            assert!(slot.get().is_none());
+            fs::write(root.join("a.rs"), "fn a() {}\nfn c() {}\n").unwrap();
+            assert!(slot
+                .observe(&WatchEvent::file(WatchKind::Modified, "a.rs", generation))
+                .is_none());
+            fs::rename(root.join("b.rs"), root.join("b.py")).unwrap();
+            slot.observe(&WatchEvent::rename(
+                Some("b.rs".into()),
+                Some("b.py".into()),
+                false,
+                None,
+                generation,
+            ));
+        }));
+        let state = slot
+            .initialize(
+                tmp.path(),
+                &tmp.path().join(".chan/report.jsonl"),
+                || policy.clone(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(state.language_page("Rust", "", 0, 5)[0].code, 2);
+        assert_eq!(lang_of(&state, "b.rs"), None);
+        assert_eq!(lang_of(&state, "b.py").as_deref(), Some("Python"));
+        assert!(Arc::ptr_eq(&slot.get().unwrap(), &state));
     }
 
     // macOS FSEvents delivers a rename as UNPAIRED Name events (one path

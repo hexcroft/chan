@@ -196,7 +196,11 @@ Each tenant holds its own copy of `server.toml` and `preferences.toml` and pushe
 
 The Dashboard's `meta` gives the activity, optional current file and update mode. On `replace` the client upserts directory rows by path, starting with the root and its children, then fills in counts for each subtree. The scoped walk limits directories to 500,000 independently of file count. The server keeps the last complete directory snapshot for the workspace. A watcher change, scope change or workspace recovery invalidates it. A new committed index reader can reuse the directory rows and update counts. A matching `since` revision allows `patch` for changed counts or `unchanged` for activity alone. Only `done` supplies the next revision. The event socket's `indexing_activity` sends brief file changes between polls. The ordinary JSON indexing endpoint still supports level requests.
 
-`/api/graph/languages` supplies the directory report. With `language`, `files_under` and `offset` it returns up to 128 matching paths under the requested directory and a `more` flag. An empty directory means the workspace. Both forms respect the workspace's code report setting.
+The workspace app requests `/api/graph?stream=1&available=true` to include language edges and file classifications only from an already prepared report. The ordinary graph request still prepares the report when enabled. `/api/inspector?metadata_only=true` omits report fields. `/api/report/file` counts one path directly.
+
+A plain `GET /api/index/reports/state` reads the setting. With `prepare=true` the response also gives `state`, `processed` and `total`. The states are `building`, `ready`, `disabled` and `failed`. A new reader sets `retry=true` to restart a failed job. Each workspace indexer tracks one job, which waits out an active search rebuild. At most two of these jobs count files at once per server process. Polling renews interest for ten seconds. Expiry, shutdown and disabling request cancellation. A `report_state` event signals completion or failure, and a settings change sends `idle` on enable or `disabled` on disable.
+
+`/api/graph/languages` supplies the directory report. With `language`, `files_under` and `offset` it returns up to 128 matching paths in path order and a `more` flag. An empty directory means the workspace. With `stats=true` the page holds up to 25 paths and includes rows with the path, language and code count for Search. All forms respect the workspace's code report setting.
 
 ## Transfers
 

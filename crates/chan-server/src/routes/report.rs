@@ -5,8 +5,8 @@
 //! by the standard middleware:
 //!
 //!   - `GET /api/report/file?path=<rel>` returns the single
-//!     `FileStats` row for one file, or 404 if the path is not in the
-//!     index (binary, gitignored, language unknown to tokei).
+//!     `FileStats` row for one file. An excluded, unrecognized, missing
+//!     or disabled file report yields a 404 without preparing a scan.
 //!     `GET /api/report/file?path=<rel>&stream=1` returns NDJSON:
 //!     `meta`, then `report` or `missing`, then `done`. Late failures
 //!     are `error` events.
@@ -28,8 +28,7 @@
 //!     This is the endpoint the directory inspector consumes per-click
 //!     without re-walking the file map.
 //!
-//! All endpoints lazily trigger chan-workspace's initial report scan on
-//! first call; subsequent calls hit the warm in-memory index.
+//! File reads count one path. Aggregates require a complete report.
 
 use std::sync::Arc;
 
@@ -129,8 +128,7 @@ where
         return Ok(());
     }
 
-    let report = workspace.report_for_files(&[path.to_string()])?;
-    let stats = report.files.into_iter().find(|f| f.path == path);
+    let stats = workspace.file_report(path)?;
     match stats {
         Some(stats) => {
             if !emit_report_file_event(&mut emit, ReportFileStreamEvent::Report { stats })? {
@@ -148,7 +146,7 @@ where
     Ok(())
 }
 
-/// Per-file report row. 404 when the file is not indexed; an empty
+/// Per-file report row. 404 when the file has no report. An empty
 /// `path` is rejected with 400 since the file endpoint is path-keyed
 /// (use `/api/report/prefix` with an empty path for the whole-workspace
 /// roll-up).
@@ -171,11 +169,11 @@ pub async fn api_report_file(
             .await;
     }
     blocking_response("report file", move || {
-        let report = match workspace.report_for_files(std::slice::from_ref(&p.path)) {
+        let report = match workspace.file_report(&p.path) {
             Ok(r) => r,
             Err(e) => return err_from(&e),
         };
-        match report.files.into_iter().find(|f| f.path == p.path) {
+        match report {
             Some(stats) => Json(stats).into_response(),
             None => err_code(
                 StatusCode::NOT_FOUND,
@@ -232,6 +230,9 @@ pub async fn api_report_prefix(
         Err(error) => return err_state(&error),
     };
     blocking_response("report prefix", move || {
+        if matches!(workspace.reports_enabled(), Ok(false)) {
+            return err(StatusCode::CONFLICT, "Code reports are disabled".into());
+        }
         let report = match if p.path.is_empty() {
             workspace.report()
         } else {
@@ -263,6 +264,9 @@ pub async fn api_report_dir(
         Err(error) => return err_state(&error),
     };
     blocking_response("report dir", move || {
+        if matches!(workspace.reports_enabled(), Ok(false)) {
+            return err(StatusCode::CONFLICT, "Code reports are disabled".into());
+        }
         let report = match workspace.report_for_dir(&p.path) {
             Ok(Some(r)) => r,
             Ok(None) => {

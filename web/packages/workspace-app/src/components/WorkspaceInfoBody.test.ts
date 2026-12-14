@@ -282,7 +282,7 @@ describe("the languages report", () => {
   test("prefers the directory cache and falls back to the walk on report_not_found", async () => {
     h.report = prefix;
     await render();
-    expect(api.reportDir).toHaveBeenCalledWith("");
+    expect(api.reportDir).toHaveBeenCalledWith("", expect.any(AbortSignal));
     expect(api.reportPrefix).not.toHaveBeenCalled();
     unmount(mounted.pop()!);
 
@@ -294,7 +294,9 @@ describe("the languages report", () => {
 
   test("falls back on report_not_found through the real transport", async () => {
     const real = await vi.importActual<typeof import("../api/client")>("../api/client");
-    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(Response.json({ enabled: true, state: "ready" }))
+      .mockResolvedValue(new Response(
       JSON.stringify({ error: "The cached directory report is unavailable.", code: "report_not_found" }),
       { status: 404, headers: { "content-type": "application/json" } },
     ));
