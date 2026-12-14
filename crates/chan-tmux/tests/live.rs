@@ -1,6 +1,7 @@
-//! Drives a real tmux over `tmux -C`. Runs only when `CHAN_TMUX_BIN` names a
-//! tmux (3.2 or later) to run; each test's server lives on a private socket
-//! of its own and is killed at the end.
+//! Drives a real tmux over `tmux -C`. The tests are ignored by default; run
+//! them with `CHAN_TMUX_BIN` naming a tmux (3.2 or later) and `-- --ignored`,
+//! where a missing or unrunnable tmux fails them. Each test's server lives
+//! on a private socket of its own and is killed at the end.
 
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command as Process, Stdio};
@@ -217,12 +218,24 @@ impl Drop for Live {
     }
 }
 
+/// The tmux a live run drives, from `CHAN_TMUX_BIN`. A run that asked for
+/// the ignored live tests and has no tmux that answers `-V` fails here
+/// instead of passing without having driven one.
+fn live_tmux() -> String {
+    let bin = std::env::var("CHAN_TMUX_BIN")
+        .expect("CHAN_TMUX_BIN names the tmux the live tests drive (run them with -- --ignored)");
+    let answers = Process::new(&bin)
+        .arg("-V")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    assert!(answers, "CHAN_TMUX_BIN={bin} does not run as a tmux (`-V`)");
+    bin
+}
+
 #[test]
+#[ignore = "drives a real tmux: set CHAN_TMUX_BIN and run with --ignored"]
 fn against_a_real_tmux() {
-    let Ok(bin) = std::env::var("CHAN_TMUX_BIN") else {
-        eprintln!("CHAN_TMUX_BIN unset: skipping the live tmux test");
-        return;
-    };
+    let bin = live_tmux();
     let mut t = Live::start(&bin, "protocol");
     let pane = PaneId(0);
 
@@ -408,11 +421,9 @@ fn against_a_real_tmux() {
 /// when it is new, when a shell or a program titles it, when a program runs
 /// and is gone, and what a window's rename and a hostile command name do.
 #[test]
+#[ignore = "drives a real tmux: set CHAN_TMUX_BIN and run with --ignored"]
 fn pane_names_against_a_real_tmux() {
-    let Ok(bin) = std::env::var("CHAN_TMUX_BIN") else {
-        eprintln!("CHAN_TMUX_BIN unset: skipping the live tmux test");
-        return;
-    };
+    let bin = live_tmux();
     let mut t = Live::start(&bin, "names");
     // A split runs the default shell, and a user's shell may title its pane
     // at every prompt; `sh` with no profile leaves the title alone.
