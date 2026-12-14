@@ -257,6 +257,8 @@ Source: `crates/chan-workspace/src/dashboard.rs`. These are feature and presenta
 | `screensaver_theme` | `ScreensaverTheme` | `plain` | `PATCH /api/screensaver/state`, Settings → This workspace | the overlay scene: `plain` or `matrix` |
 | `screensaver_pin_hash` | `Option<Vec<u8>>` | unset | `POST`/`DELETE /api/screensaver/pin`, Settings → This workspace | the overlay PIN gate, hashed client-side; the wire reports only whether a PIN is set |
 
+With `reports_enabled` on, you can inspect one file while chan prepares totals for the project. Directory totals, language searches and the graph's language layer share that work. Search indexing runs separately, so you can search and follow links before the language breakdown is ready. Reading the setting, or turning it on in Settings, starts no scan: the first view that needs totals asks for them. A workspace with a saved report rescans it in the recovery pass that follows each open. `chan workspace reports enable` and `chan workspace add` with `--reports` or `--semantic-search` open the workspace themselves, so they need it not to be served by another process, and they build the report before they return when reports are on. Turning reports off deletes the saved report.
+
 ### `<team dir>/config.toml`: `TeamConfig`
 
 Source: `crates/chan-workspace/src/teams.rs`; validation in `crates/chan-server/src/routes/team_config.rs`.
@@ -395,7 +397,7 @@ Under `workspaces/<metadata_key>/`:
 - `locks/`: the per-workspace index-writer lockfile.
 - `tokens/`: the chan-server bearer token (mode 0600).
 - `trash/`: soft-deleted files, garbage-collected lazily.
-- `report/report.jsonl`: chan-report state, created on reports opt-in.
+- `report/report.jsonl`: chan-report state, written once the first complete report is published and removed when reports are turned off.
 - `dashboard.toml`: `DashboardConfig` above.
 
 `crates/chan-workspace/src/paths.rs` (`WorkspacePaths`) is the canonical computation.

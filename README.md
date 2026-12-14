@@ -80,9 +80,10 @@ Core, the root Cargo workspace from the bottom up:
 - [crates/chan-winpipe](crates/chan-winpipe/design.md) - the Win32 boundary of chan's named pipes: the account SID, owner-only pipes, the owner of a connected pipe.
 - [crates/fetch-models](crates/fetch-models/design.md) - build-only helper that produces the embedded-model tarball.
 
-Desktop and web, the surfaces a user sees:
+Desktop, mobile and web, the surfaces a user sees:
 
 - [desktop](desktop/design.md) - the Tauri shell: windows, exact-origin trust, native IPC.
+- [mobile](mobile/design.md) - the iOS and Android apps: one WebView, the local launcher, remote sessions, sleep and reconnect, what the platform decides.
 - [web/packages/workspace-app/src](web/packages/workspace-app/src/design.md) - the web frontend: the SPAs and how each is served, the color system.
 - [web/packages/workspace-app/src/editor](web/packages/workspace-app/src/editor/design.md) - the CM6 editor surface.
 - [web/packages/launcher](web/packages/launcher/design.md) - the launcher SPA and its three-surface serving.
