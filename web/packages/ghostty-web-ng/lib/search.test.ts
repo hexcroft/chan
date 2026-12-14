@@ -2910,25 +2910,10 @@ describe('the cost model', () => {
     // check is assumed at about 11 ms and a completing unit's at about 16
     // once 4,700 rows more are held. Those rows read in 3.8 ms: the feed
     // predicts 14.7 ms, over the budget but under the completion, and is
-    // fed. 10,000 rows read in 8 ms: the feed predicts 20 ms, dearer than
-    // the completion's 18, and restarts.
-    for (const [rows, restarts] of [[4_700, false], [10_000, true]] as const) {
-      const { term } = await settled(matching(50_000), 80_000);
-      expect(frameAfter(term, rows), `${rows} rows`).toBe(restarts);
-    }
-  });
-
-  test('a running scan restarts for a read of a scan step or more whose completion would not fit, and feeds smaller ones', async () => {
-    const { term, search } = await settled(matching(50_000), 80_000);
-    expect(frameAfter(term, 10_000), 'the complete scan restarts').toBe(true);
-    // 6,000 rows read in 4.8 ms at the assumed cost, a scan step's budget or
-    // more, with the completion over the frame's budget.
-    for (let i = 0; i < 2; i++) expect(frameAfter(term, 6_000), `big write ${i}`).toBe(true);
-    // 100 rows read in 0.08 ms: a restart would throw the scan away to save
-    // next to nothing.
-    for (let i = 0; i < 3; i++) expect(frameAfter(term, 100), `small write ${i}`).toBe(false);
-    settle(search);
-    expect(search.state).toEqual({ index: 1, total: 50_000, partial: false });
+    // fed. The feed dearer than the completion, which restarts, is the
+    // first step of the case below.
+    const { term } = await settled(matching(50_000), 80_000);
+    expect(frameAfter(term, 4_700), '4,700 rows').toBe(false);
   });
 
   test("the scan's step leaves room in the frame for the check of the unit that completes it", async () => {
@@ -2955,11 +2940,24 @@ describe('the cost model', () => {
     expect(budget).toBe(1);
   });
 
-  test('with the completion predicted over the budget the scan step runs its whole budget', async () => {
-    // 50,000 matches and 10,000 rows that restart the scan: the completing
-    // unit's check is assumed at about 18 ms.
+  test("a complete scan's feed dearer than the completion restarts it, its step then runs its whole budget, and the running scan restarts only for a read of a scan step or more", async () => {
+    // 50,000 matches in a 50,000-line history at 200 columns, and 10,000
+    // rows that read in 8 ms: the feed predicts 20 ms, dearer than the
+    // completion's 18 (`stepBudgetAfterRestart` requires the restart). With
+    // the completion predicted over the budget, the scan step runs its whole
+    // budget.
     const { term, search } = await settled(matching(50_000), 80_000);
     expect(stepBudgetAfterRestart(term, search, 10_000)).toBe(SCAN_MS);
+    // The rescan is running. 6,000 rows read in 4.8 ms at the assumed cost, a
+    // scan step's budget or more, with the completion over the frame's
+    // budget.
+    expect(search.state.partial, 'the rescan is running').toBe(true);
+    for (let i = 0; i < 2; i++) expect(frameAfter(term, 6_000), `big write ${i}`).toBe(true);
+    // 100 rows read in 0.08 ms: a restart would throw the scan away to save
+    // next to nothing.
+    for (let i = 0; i < 3; i++) expect(frameAfter(term, 100), `small write ${i}`).toBe(false);
+    settle(search);
+    expect(search.state).toEqual({ index: 1, total: 50_000, partial: false });
   });
 
   test('a frame that starts with found results unplaced places them and scans no further', async () => {
