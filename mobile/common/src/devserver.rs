@@ -809,27 +809,30 @@ fn direct_origin(conn: &DevserverConn) -> String {
 
 /// A direct connection to the devserver at `url`, the address the person
 /// saved: `http` or `https`, the port defaulting from the scheme. Its name is
-/// the host until the connect learns a better one.
+/// the host until the connect learns a better one. Its errors name the URL
+/// without a `t` bearer.
 pub fn direct_conn(url: &str, token: &str) -> Result<DevserverConn, String> {
+    let shown = || crate::config::display_devserver_url(url);
     let normalized = normalize_devserver_url(url)?;
-    let parsed =
-        url::Url::parse(&normalized).map_err(|e| format!("invalid devserver URL {url:?}: {e}"))?;
+    let parsed = url::Url::parse(&normalized)
+        .map_err(|e| format!("invalid devserver URL {:?}: {e}", shown()))?;
     let https = match parsed.scheme() {
         "https" => true,
         "http" => false,
         other => {
             return Err(format!(
-                "devserver URL {url:?} must use http or https, not {other}"
+                "devserver URL {:?} must use http or https, not {other}",
+                shown()
             ))
         }
     };
     let host = parsed
         .host_str()
-        .ok_or_else(|| format!("devserver URL {url:?} has no host"))?
+        .ok_or_else(|| format!("devserver URL {:?} has no host", shown()))?
         .to_string();
     let port = parsed
         .port_or_known_default()
-        .ok_or_else(|| format!("devserver URL {url:?} has no port"))?;
+        .ok_or_else(|| format!("devserver URL {:?} has no port", shown()))?;
     Ok(DevserverConn {
         name: host.clone(),
         host,
@@ -949,30 +952,37 @@ pub async fn fetch_devserver_info(
     })
 }
 
+/// `url` with `http://` added when it names no `http` or `https` scheme,
+/// parsed and written back in its canonical form. Its errors name the URL
+/// without a `t` bearer.
 pub fn normalize_devserver_url(url: &str) -> Result<String, String> {
+    let shown = || crate::config::display_devserver_url(url);
     let s = url.trim();
     let normalized = if s.starts_with("http://") || s.starts_with("https://") {
         s.to_string()
     } else {
         format!("http://{s}")
     };
-    let parsed =
-        url::Url::parse(&normalized).map_err(|e| format!("invalid devserver URL {url:?}: {e}"))?;
+    let parsed = url::Url::parse(&normalized)
+        .map_err(|e| format!("invalid devserver URL {:?}: {e}", shown()))?;
     let host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| format!("devserver URL {url:?} has no host"))?
+        .ok_or_else(|| format!("devserver URL {:?} has no host", shown()))?
         .to_string();
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| format!("devserver URL {url:?} has no port and an unknown scheme"))?;
+    let port = parsed.port_or_known_default().ok_or_else(|| {
+        format!(
+            "devserver URL {:?} has no port and an unknown scheme",
+            shown()
+        )
+    })?;
     let mut out = parsed;
     out.set_host(Some(&host))
         .map_err(|_| format!("invalid devserver host {host:?}"))?;
     if out.port_or_known_default() == Some(port) {
         Ok(out.to_string())
     } else {
-        Err(format!("invalid devserver URL {url:?}"))
+        Err(format!("invalid devserver URL {:?}", shown()))
     }
 }
 
