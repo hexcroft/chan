@@ -99,6 +99,20 @@ pub async fn reserve_tx(
     job: &RevocationJob,
 ) -> sqlx::Result<()> {
     let subject = job.subject_user_id();
+    // Lock `users` before `control_revocation_jobs` for every job variant so
+    // `INSERT`/`UPDATE` on the outbox (whose `subject_user_id` FK acquires
+    // `FOR KEY SHARE` on `users`) serializes with `complete`'s `FOR UPDATE` /
+    // `DELETE` on `users` while staying compatible with `begin_user_delete`'s
+    // `FOR NO KEY UPDATE`. If the subject row is already gone, `account_delete`
+    // has already settled their cuts and cascaded their tokens and grants.
+    let subject_exists =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(subject)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if subject_exists.is_none() {
+        return Ok(());
+    }
     match job {
         RevocationJob::Subject(_) | RevocationJob::AccountDelete(_) => {
             // Leave `devserver` rows intact: a subject cut only revokes the
@@ -116,18 +130,6 @@ pub async fn reserve_tx(
             owner_user_id,
             devserver_id,
         } => {
-            // Serialize with `account_delete` finalization's `FOR UPDATE` /
-            // `DELETE` on `users` while staying compatible with
-            // `begin_user_delete`'s `FOR NO KEY UPDATE`. If the owner row was
-            // already deleted, its tokens and grants have cascaded away.
-            let owner_exists =
-                sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
-                    .bind(*owner_user_id)
-                    .fetch_optional(&mut **tx)
-                    .await?;
-            if owner_exists.is_none() {
-                return Ok(());
-            }
             // A devserver cut revokes every session on (owner, devserver),
             // strictly superseding per-grantee exact rows for that target
             // without touching exact rows for other devservers or owners.
@@ -528,6 +530,19 @@ async fn complete(pool: &PgPool, row: &JobRow) -> sqlx::Result<()> {
 
 async fn exhaust(pool: &PgPool, row: &JobRow, note: &str) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
+    // Lock `users` before `control_revocation_jobs` so `INSERT INTO auth_audit`
+    // (whose `user_id` FK acquires `FOR KEY SHARE` on `users`) cannot deadlock
+    // against `complete(account_delete)`, `admin_block_user`, or
+    // `admin_revoke_user_access`.
+    let subject_exists =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(row.subject_user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if subject_exists.is_none() {
+        tx.rollback().await?;
+        return Ok(());
+    }
     let current = sqlx::query_scalar::<_, String>(
         "SELECT job_key FROM control_revocation_jobs \
          WHERE job_key = $1 AND generation = $2 FOR UPDATE",

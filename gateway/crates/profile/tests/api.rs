@@ -6175,6 +6175,457 @@ async fn a_test_router_starts_no_revocation_worker() {
     assert!(!claimed, "building a router claimed a revocation job");
 }
 
+#[tokio::test]
+async fn exhaust_serializes_with_user_lock_and_concurrent_account_delete() {
+    let control = Router::new()
+        .route(
+            "/admin/v1/owners/{owner_id}/tunnels/kill",
+            axum::routing::post(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        )
+        .route(
+            "/admin/v1/tunnels/{owner_id}/{devserver_id}/kill",
+            axum::routing::post(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        )
+        .route(
+            "/admin/v1/sessions/revoke",
+            axum::routing::post(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, control).await.unwrap() });
+    let client = gateway_common::devserver_control_client::DevserverControlClient::new(
+        control_url.parse().unwrap(),
+        "test-profile-admin-token".into(),
+    )
+    .unwrap();
+
+    let app = TestApp::new().await;
+    let mut connections = Vec::new();
+    for _ in 0..app.pool.options().get_max_connections() {
+        connections.push(app.pool.acquire().await.unwrap());
+    }
+    let mut pids = Vec::new();
+    for connection in &mut connections {
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+        pids.push(pid);
+    }
+    drop(connections);
+
+    // Case 1: a concurrent transaction holding `users FOR UPDATE` (such as
+    // `admin_block_user` or `complete(account_delete)`) followed by
+    // `reserve_tx(Subject)` serializes cleanly with `exhaust()` without 40P01.
+    let alice: Uuid = mk_user(&app, "exhaust-order-alice@x.com")
+        .await
+        .parse()
+        .unwrap();
+    let alice_key = format!("subject:{alice}");
+    profile::revocation::reserve(
+        &app.pool,
+        &profile::revocation::RevocationJob::Subject(alice),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE control_revocation_jobs \
+         SET deadline = now() - interval '1 second', \
+             next_attempt_at = now() - interval '1 second' \
+         WHERE job_key = $1",
+    )
+    .bind(&alice_key)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let mut tx1 = app.pool.begin().await.unwrap();
+    let holder1: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx1)
+        .await
+        .unwrap();
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(alice)
+        .fetch_one(&mut *tx1)
+        .await
+        .unwrap();
+
+    let pool1 = app.pool.clone();
+    let client1 = client.clone();
+    let exhaust1 = tokio::spawn(async move {
+        profile::revocation::process_once(&pool1, &client1)
+            .await
+            .unwrap()
+    });
+    lock_waiters(&app.pool, &pids, holder1, 1).await;
+
+    // `exhaust()` must wait on `users` before taking any lock on the outbox.
+    let locked_alice_key: String = sqlx::query_scalar(
+        "SELECT job_key FROM control_revocation_jobs WHERE job_key = $1 FOR UPDATE NOWAIT",
+    )
+    .bind(&alice_key)
+    .fetch_one(&mut *tx1)
+    .await
+    .expect("exhaust must not hold control_revocation_jobs while waiting on users");
+    assert_eq!(locked_alice_key, alice_key);
+
+    profile::revocation::reserve_tx(
+        &mut tx1,
+        &profile::revocation::RevocationJob::Subject(alice),
+    )
+    .await
+    .unwrap();
+    tx1.commit().await.unwrap();
+    assert_eq!(exhaust1.await.unwrap(), 1);
+
+    let alice_gen: i64 =
+        sqlx::query_scalar("SELECT generation FROM control_revocation_jobs WHERE job_key = $1")
+            .bind(&alice_key)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        alice_gen, 1,
+        "stale exhaust must not delete or overwrite the bumped generation"
+    );
+    let failed_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_audit WHERE user_id = $1 AND action = 'session_revoke_failed'",
+    )
+    .bind(alice)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(failed_audits, 0);
+
+    // Clear alice's due job so Case 2's `process_once` claims only bob's job.
+    sqlx::query("DELETE FROM control_revocation_jobs WHERE job_key = $1")
+        .bind(&alice_key)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    // Case 2: a concurrent settled `account_delete` deletes the user while
+    // `exhaust()` waits on `users FOR KEY SHARE`; deletion commits without
+    // deadlock and `exhaust()` observes the missing user and returns cleanly.
+    let bob: Uuid = mk_user(&app, "exhaust-delete-bob@x.com")
+        .await
+        .parse()
+        .unwrap();
+    let bob_key = format!("subject:{bob}");
+    profile::revocation::reserve(&app.pool, &profile::revocation::RevocationJob::Subject(bob))
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE control_revocation_jobs \
+         SET deadline = now() - interval '1 second', \
+             next_attempt_at = now() - interval '1 second' \
+         WHERE job_key = $1",
+    )
+    .bind(&bob_key)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let mut tx2 = app.pool.begin().await.unwrap();
+    let holder2: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx2)
+        .await
+        .unwrap();
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(bob)
+        .fetch_one(&mut *tx2)
+        .await
+        .unwrap();
+
+    let pool2 = app.pool.clone();
+    let client2 = client.clone();
+    let exhaust2 = tokio::spawn(async move {
+        profile::revocation::process_once(&pool2, &client2)
+            .await
+            .unwrap()
+    });
+    lock_waiters(&app.pool, &pids, holder2, 1).await;
+
+    sqlx::query_scalar::<_, String>(
+        "SELECT job_key FROM control_revocation_jobs WHERE job_key = $1 FOR UPDATE NOWAIT",
+    )
+    .bind(&bob_key)
+    .fetch_one(&mut *tx2)
+    .await
+    .expect("exhaust must not hold control_revocation_jobs while waiting on users");
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(bob)
+        .execute(&mut *tx2)
+        .await
+        .unwrap();
+    tx2.commit().await.unwrap();
+    assert_eq!(exhaust2.await.unwrap(), 1);
+
+    let bob_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
+        .bind(bob)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(!bob_exists);
+    let bob_job_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM control_revocation_jobs WHERE job_key = $1)",
+    )
+    .bind(&bob_key)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(!bob_job_exists);
+
+    server.abort();
+    app.cleanup().await;
+}
+
+#[tokio::test]
+async fn delete_devserver_grant_serializes_with_grantee_account_delete() {
+    let app = TestApp::new().await;
+    let mut connections = Vec::new();
+    for _ in 0..app.pool.options().get_max_connections() {
+        connections.push(app.pool.acquire().await.unwrap());
+    }
+    let mut pids = Vec::new();
+    for connection in &mut connections {
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut **connection)
+            .await
+            .unwrap();
+        pids.push(pid);
+    }
+    drop(connections);
+
+    // Case 1: grantee `account_delete` finalization holds `users(grantee) FOR
+    // UPDATE` and deletes the grantee while `DELETE /v1/users/{owner}/grants/{id}`
+    // is in flight. Grant deletion blocks on `users` before touching
+    // `devserver_grants` or `control_revocation_jobs`, avoiding 40P01/23503
+    // and answering 404 Not Found once the cascade commits.
+    let owner1: Uuid = mk_user(&app, "grant-del-owner1@x.com")
+        .await
+        .parse()
+        .unwrap();
+    let grantee1: Uuid = mk_user(&app, "grant-del-grantee1@x.com")
+        .await
+        .parse()
+        .unwrap();
+    let d1 = ds("1");
+    let (status, created1) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{owner1}/devservers/{d1}/grants"),
+            Some(json!({"grantee_email": "grant-del-grantee1@x.com"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let grant1: Uuid = created1["id"].as_str().unwrap().parse().unwrap();
+
+    let mut tx1 = app.pool.begin().await.unwrap();
+    let holder1: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx1)
+        .await
+        .unwrap();
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(grantee1)
+        .fetch_one(&mut *tx1)
+        .await
+        .unwrap();
+
+    let router1 = app.router.clone();
+    let del1 = tokio::spawn(async move {
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/v1/users/{owner1}/grants/{grant1}"))
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        router1.oneshot(req).await.unwrap().status()
+    });
+    lock_waiters(&app.pool, &pids, holder1, 1).await;
+
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM devserver_grants WHERE id = $1 FOR UPDATE NOWAIT",
+    )
+    .bind(grant1)
+    .fetch_one(&mut *tx1)
+    .await
+    .expect("delete_devserver_grant must not lock devserver_grants before users");
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(grantee1)
+        .execute(&mut *tx1)
+        .await
+        .unwrap();
+    tx1.commit().await.unwrap();
+
+    assert_eq!(del1.await.unwrap(), StatusCode::NOT_FOUND);
+    let grantee1_jobs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM control_revocation_jobs WHERE subject_user_id = $1",
+    )
+    .bind(grantee1)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(grantee1_jobs, 0);
+
+    // Case 2: grantee `users FOR UPDATE` reserves `Subject(grantee)` and
+    // commits without deleting the user; grant deletion completes with 202
+    // Accepted and coalesces its `Exact` job into the covering `Subject` row.
+    let owner2: Uuid = mk_user(&app, "grant-del-owner2@x.com")
+        .await
+        .parse()
+        .unwrap();
+    let grantee2: Uuid = mk_user(&app, "grant-del-grantee2@x.com")
+        .await
+        .parse()
+        .unwrap();
+    let d2 = ds("2");
+    let (status, created2) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{owner2}/devservers/{d2}/grants"),
+            Some(json!({"grantee_email": "grant-del-grantee2@x.com"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let grant2: Uuid = created2["id"].as_str().unwrap().parse().unwrap();
+
+    let mut tx2 = app.pool.begin().await.unwrap();
+    let holder2: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx2)
+        .await
+        .unwrap();
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(grantee2)
+        .fetch_one(&mut *tx2)
+        .await
+        .unwrap();
+
+    let router2 = app.router.clone();
+    let del2 = tokio::spawn(async move {
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/v1/users/{owner2}/grants/{grant2}"))
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        router2.oneshot(req).await.unwrap().status()
+    });
+    lock_waiters(&app.pool, &pids, holder2, 1).await;
+
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM devserver_grants WHERE id = $1 FOR UPDATE NOWAIT",
+    )
+    .bind(grant2)
+    .fetch_one(&mut *tx2)
+    .await
+    .expect("delete_devserver_grant must not lock devserver_grants before users");
+    profile::revocation::reserve_tx(
+        &mut tx2,
+        &profile::revocation::RevocationJob::Subject(grantee2),
+    )
+    .await
+    .unwrap();
+    tx2.commit().await.unwrap();
+
+    assert_eq!(del2.await.unwrap(), StatusCode::ACCEPTED);
+    let grant2_left: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devserver_grants WHERE id = $1)")
+            .bind(grant2)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(!grant2_left);
+    let subject2_gen: i64 =
+        sqlx::query_scalar("SELECT generation FROM control_revocation_jobs WHERE job_key = $1")
+            .bind(format!("subject:{grantee2}"))
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(subject2_gen, 1);
+    let exact2_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM control_revocation_jobs WHERE job_key = $1)",
+    )
+    .bind(format!("exact:{grantee2}:{owner2}:{d2}"))
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(!exact2_exists);
+
+    // Case 3: an unclaimed grant is claimed concurrently between the unlocked
+    // peek and `FOR UPDATE`; `delete_devserver_grant` rolls back, re-locks
+    // both `users` rows in canonical order, reserves `Exact`, deletes the
+    // grant, and returns 202 Accepted.
+    let owner3: Uuid = mk_user(&app, "grant-del-owner3@x.com")
+        .await
+        .parse()
+        .unwrap();
+    let d3 = ds("3");
+    let (status, created3) = app
+        .req(
+            Method::POST,
+            &format!("/v1/users/{owner3}/devservers/{d3}/grants"),
+            Some(json!({"grantee_email": "grant-del-late@x.com"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(created3["grantee_user_id"].is_null());
+    let grant3: Uuid = created3["id"].as_str().unwrap().parse().unwrap();
+    let late_grantee: Uuid = mk_user(&app, "grant-del-late@x.com").await.parse().unwrap();
+
+    let mut tx3 = app.pool.begin().await.unwrap();
+    let holder3: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *tx3)
+        .await
+        .unwrap();
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+        .bind(owner3)
+        .fetch_one(&mut *tx3)
+        .await
+        .unwrap();
+
+    let router3 = app.router.clone();
+    let del3 = tokio::spawn(async move {
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/v1/users/{owner3}/grants/{grant3}"))
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        router3.oneshot(req).await.unwrap().status()
+    });
+    lock_waiters(&app.pool, &pids, holder3, 1).await;
+
+    sqlx::query(
+        "UPDATE devserver_grants SET grantee_user_id = $1, accepted_at = now() WHERE id = $2",
+    )
+    .bind(late_grantee)
+    .bind(grant3)
+    .execute(&mut *tx3)
+    .await
+    .unwrap();
+    tx3.commit().await.unwrap();
+
+    assert_eq!(del3.await.unwrap(), StatusCode::ACCEPTED);
+    let grant3_left: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devserver_grants WHERE id = $1)")
+            .bind(grant3)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(!grant3_left);
+    let exact3_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM control_revocation_jobs WHERE job_key = $1 AND kind = 'exact')",
+    )
+    .bind(format!("exact:{late_grantee}:{owner3}:{d3}"))
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!(exact3_exists);
+
+    app.cleanup().await;
+}
+
 /// The service lifecycle under interruption: the real `profile-service`
 /// binary is stopped by SIGINT or SIGKILL at a named point of its
 /// background work, then started again against the same schema. Each case
