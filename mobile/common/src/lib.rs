@@ -20,6 +20,7 @@ pub mod ios_proxy_floor;
 pub(crate) mod last_window;
 pub(crate) mod mobile_auth;
 pub(crate) mod native_transfer;
+mod navigation;
 mod platform;
 pub(crate) mod revtunnel;
 pub mod runtime_capability;
@@ -235,6 +236,37 @@ pub fn back_to_computers<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
+/// Whether the main WebView may load `url`: an exact native page, a page on
+/// an origin the navigation list holds, or an embed frame. A platform guard
+/// asks this about loads the navigation filter is not asked about, and
+/// blocks the load on `false`, which is also the answer while the app's state
+/// does not exist yet. Safe on any thread, Chromium's request thread and the
+/// UI thread included: it takes short state locks and never asks the WebView
+/// anything.
+pub fn main_url_allowed(url: &str) -> bool {
+    let Some(app) = mobile_auth::mobile_app_handle() else {
+        return false;
+    };
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return false;
+    };
+    navigation::main_url_allowed(&state, url)
+}
+
+/// Whether `url` is a home page of the main WebView: the launcher on its
+/// proved origin, or the native Computers page. A platform clears the
+/// WebView's history there, so no retired page stays a Back step away.
+/// `false` while the app's state does not exist yet; safe on any thread.
+pub fn main_is_home(url: &str) -> bool {
+    let Some(app) = mobile_auth::mobile_app_handle() else {
+        return false;
+    };
+    let Some(state) = app.try_state::<Arc<AppState>>() else {
+        return false;
+    };
+    url::Url::parse(url).is_ok_and(|url| navigation::main_is_home(&state, &url))
+}
+
 /// Whether the recorded main URL names this process's local launcher.
 /// Missing state, window, or recorded URL is an error so a platform Back
 /// handler never mistakes a failed lookup for a reason to background the app.
@@ -403,7 +435,9 @@ fn launcher_delivery_script(generation: u64) -> String {
 /// platform the WebView is ready, records its URL and, on the launcher,
 /// schedules the delivery that proves its listener and hands it what waited.
 /// A load that finishes after a native navigation's dispatch and before the
-/// next load starts is the outgoing page's, and gets no delivery.
+/// next load starts is the outgoing page's, and gets no delivery. A page off
+/// the navigation list that finished loading all the same, by a load no
+/// filter was asked about, is not recorded and sends `"main"` home.
 pub(crate) fn on_main_page_load<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
     event: tauri::webview::PageLoadEvent,
@@ -429,6 +463,18 @@ pub(crate) fn on_main_page_load<R: tauri::Runtime>(
     let _timing = crate::timing::Span::new("webview.page_load.callback");
     if let Ok(platform) = state.platform() {
         platform.on_main_webview_ready();
+    }
+    if !navigation::main_may_show(&state, url) {
+        let origin = navigation::http_origin(url);
+        tracing::warn!(
+            scheme = url.scheme(),
+            origin = origin.as_deref(),
+            "main finished loading a page off its list"
+        );
+        if let Some(window) = webview.app_handle().get_webview_window("main") {
+            navigation::send_main_home(webview.app_handle(), &window, &state);
+        }
+        return;
     }
     *state.main_url.lock().unwrap() = Some(url.clone());
     let Ok(home) = mobile_auth::mobile_launcher_url(&state) else {
@@ -1211,14 +1257,41 @@ pub(crate) fn refresh_launcher<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sta
 
 /// Disconnect a devserver at the person's request, or because its row was
 /// removed, moved or lost trust, or a direct devserver rejected the phone's
-/// token: stop any connect still in flight, then tear the connection down.
-pub(crate) async fn disconnect_devserver<R: tauri::Runtime>(
+/// token. Any connect still in flight is stopped and the connection retired
+/// at the call, before its caller answers anyone, so a removed or moved row
+/// already reads disconnected. The returned future reaps the control
+/// terminal, unless a connect started after the call owns the row by then.
+pub(crate) fn disconnect_devserver<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    state: &AppState,
+    state: &Arc<AppState>,
     id: &str,
-) {
+) -> impl std::future::Future<Output = ()> + Send + 'static {
     state.invalidate_devserver_connect(id);
-    teardown_devserver_connection(app, state, id).await;
+    retire_devserver_connection(app, state, id, true);
+    let retired = state.native_policy_generation(id);
+    let (app, state, id) = (app.clone(), Arc::clone(state), id.to_string());
+    async move {
+        if state.devserver_moved_on(&id, retired) {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(probe) = DISCONNECT_CLEANUP_PROBE.with(|probe| probe.borrow_mut().take()) {
+            probe();
+        }
+        // A connect can still commit once the check lets go of the commit
+        // lock. The connection was retired at the call, so what is left
+        // touches no connection, and one committed from here on stays.
+        reap_devserver_control_terminal(&state, &id).await;
+        refresh_launcher(&app, &state);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in a disconnect's deferred cleanup right after its check that no
+    /// connect owns the row, for a test to land a connect the check missed.
+    static DISCONNECT_CLEANUP_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Fully tear down a devserver connection: drop the connection, forget
@@ -1242,6 +1315,21 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
     id: &str,
     stop_wireguard_page: bool,
 ) -> bool {
+    let bumped = retire_devserver_connection(app, state, id, stop_wireguard_page);
+    close_devserver_control_terminal(app, state, id).await;
+    refresh_launcher(app, state);
+    bumped
+}
+
+/// The part of a teardown that waits on nothing: drop the connection and its
+/// feed, take `"main"` off its page unless a reconnect keeps it, and stop a
+/// WireGuard selection. Returns whether the policy generation moved.
+fn retire_devserver_connection<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    id: &str,
+    stop_wireguard_page: bool,
+) -> bool {
     #[cfg(test)]
     if let Some(observe) = state.teardown_observed_urls.lock().unwrap().as_ref() {
         let url = app
@@ -1249,7 +1337,14 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
             .and_then(|window| window.url().ok());
         let _ = observe.send(url);
     }
-    let removed_wireguard = state.remove_devserver(id).is_some_and(|conn| {
+    let retired = state.remove_devserver(id);
+    // A full teardown takes "main" off the retired origin. A reconnect
+    // leaves it there: the page recovers in place once the connection is
+    // committed again, and a navigation home would supersede the reconnect.
+    if stop_wireguard_page {
+        navigation::leave_retired_connection(app, state, id, retired.as_ref());
+    }
+    let removed_wireguard = retired.is_some_and(|conn| {
         conn.gateway
             .as_ref()
             .is_some_and(|gateway| gateway.access.is_some())
@@ -1275,8 +1370,6 @@ async fn teardown_devserver_connection_with_page_stop<R: tauri::Runtime>(
     // "process exited" terminal exists for the user to close.
     state.control_terminal_dead.lock().unwrap().remove(id);
     state.devserver_feed.set_down(id, false);
-    close_devserver_control_terminal(app, state, id).await;
-    refresh_launcher(app, state);
     bumped
 }
 
@@ -1964,7 +2057,7 @@ async fn connect_rostered_devserver_inner<R: tauri::Runtime>(
 /// gets no notice: the removal already tore it down.
 pub(crate) async fn reject_direct_devserver_token<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    state: &AppState,
+    state: &Arc<AppState>,
     id: &str,
     message: &str,
 ) {
@@ -2284,8 +2377,15 @@ pub(crate) async fn close_devserver_control_terminal<R: tauri::Runtime>(
 ) {
     let was_connected = state.devservers.is_connected(id);
     if was_connected {
-        state.remove_devserver(id);
+        let retired = state.remove_devserver(id);
+        navigation::leave_retired_connection(app, state, id, retired.as_ref());
     }
+    reap_devserver_control_terminal(state, id).await;
+}
+
+/// Reap `id`'s control terminal and lift its reconnect block, leaving any
+/// connection alone.
+async fn reap_devserver_control_terminal(state: &AppState, id: &str) {
     // Closing a dead control terminal (the user read the death
     // reason) clears the reconnect block: the devserver is now ready
     // to connect again.
@@ -2297,7 +2397,6 @@ pub(crate) async fn close_devserver_control_terminal<R: tauri::Runtime>(
         embedded.reap_control_window(&label).await;
         embedded.signal_library_change();
     }
-    let _ = app;
 }
 
 pub(crate) async fn discard_devserver_window_in_state(
@@ -2563,6 +2662,84 @@ mod tests {
         state.cancel_listener_recovery();
     }
 
+    /// A WireGuard page stopped without listener proof leaves `"main"` on the
+    /// native Computers page recorded as shown, and forgets the remote origin
+    /// it left, as every other return home does.
+    #[tokio::test]
+    async fn a_forced_wireguard_return_without_listener_proof_records_the_computers_page() {
+        let (_dir, state) = test_state();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let origin = "https://proxy-unproved.example.test";
+        let page = format!("{origin}/notes");
+        let main = runtime_capability::tests::window_at(&app, "main", &page);
+        *state.main_url.lock().unwrap() = Some(page.parse().unwrap());
+        mobile_auth::record_last_remote_origin(&state, origin, "gw:unproved-home");
+        wireguard::select_for_test(&state, "gw:unproved-home", origin);
+        state.bump_native_policy_generation("gw:unproved-home");
+
+        wireguard::stop_selected(app.handle(), &state, "gw:unproved-home");
+
+        let computers = computers_unavailable_url();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.main_url.lock().unwrap().as_ref() != Some(&computers) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the Computers page is recorded as shown");
+        assert_eq!(main.url().unwrap(), computers);
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        state.cancel_listener_recovery();
+    }
+
+    /// A connect that commits after a disconnect's deferred cleanup found the
+    /// row idle keeps its connection: the cleanup retires no connection.
+    #[tokio::test]
+    async fn a_connect_committed_during_a_disconnects_cleanup_keeps_its_connection() {
+        let (_dir, state) = test_state();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let address = "https://cleanup.tail1234.ts.net";
+        state.devservers.set(
+            "tail".into(),
+            devserver::direct_conn(address, "old").unwrap(),
+        );
+
+        let cleanup = disconnect_devserver(app.handle(), &state, "tail");
+        assert!(!state.devservers.is_connected("tail"));
+        let connect = Arc::clone(&state);
+        DISCONNECT_CLEANUP_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(move || {
+                let generation = connect.native_policy_generation("tail");
+                let attempt = connect
+                    .begin_devserver_connect("tail", generation)
+                    .unwrap()
+                    .expect("a connect begins after the disconnect");
+                assert!(connect
+                    .at_native_policy_generation("tail", generation, || {
+                        connect.devservers.set(
+                            "tail".into(),
+                            devserver::direct_conn(address, "new").unwrap(),
+                        )
+                    })
+                    .is_some());
+                connect.finish_devserver_connect("tail", &attempt);
+            }));
+        });
+        cleanup.await;
+
+        assert!(
+            DISCONNECT_CLEANUP_PROBE.with(|probe| probe.borrow().is_none()),
+            "the cleanup got past its check"
+        );
+        assert_eq!(
+            state.devservers.get("tail").map(|conn| conn.token),
+            Some("new".to_string()),
+            "the deferred cleanup retired the connection committed after its check"
+        );
+    }
+
     /// The page generation `"main"` shows now: what the delivery script of
     /// the page showing now carries.
     fn current_page(state: &AppState) -> u64 {
@@ -2611,12 +2788,31 @@ mod tests {
             .contains("state"));
     }
 
+    /// The platform's URL checks answer no until boot hands out the app
+    /// handle they reach the app's state through.
+    #[test]
+    fn the_platform_url_checks_say_no_before_the_app_exists() {
+        assert!(mobile_auth::mobile_app_handle().is_none());
+        assert!(!main_url_allowed("about:blank"));
+        assert!(!main_is_home(computers_unavailable_url().as_str()));
+    }
+
     #[tokio::test]
     async fn finished_main_page_load_records_its_url() {
         let (_dir, state) = test_state();
-        let (_library, _notify) = install_test_embedded(&state).await;
+        let library_home = tempfile::tempdir().unwrap();
+        let embedded = embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(library_home.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        let _ = state.embedded.set(embedded);
+        state.listeners_proved.store(true, Ordering::Release);
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         let remote: url::Url = "https://example.com/notes".parse().unwrap();
+        state.devservers.set(
+            "remote".into(),
+            devserver::direct_conn("https://example.com", "tok").unwrap(),
+        );
         let app = runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
@@ -2763,6 +2959,7 @@ mod tests {
             wireguard::NavigationFence {
                 operation_epoch: None,
                 reconnect: Some((generation, navigation_epoch)),
+                opened: None,
             },
         )
         .await
@@ -2781,6 +2978,7 @@ mod tests {
             wireguard::NavigationFence {
                 operation_epoch: None,
                 reconnect: Some((generation, navigation_epoch)),
+                opened: None,
             },
         )
         .await
@@ -8807,7 +9005,12 @@ mod tests {
     #[tokio::test]
     async fn a_notice_raised_while_the_launcher_loads_waits_for_its_listener() {
         let (_dir, state) = test_state();
-        let (_library, _notify) = install_test_embedded(&state).await;
+        let library_home = tempfile::tempdir().unwrap();
+        let embedded = embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(library_home.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        let _ = state.embedded.set(embedded);
         state.listeners_proved.store(true, Ordering::Release);
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         let app = runtime_capability::tests::mock_mobile_app();
@@ -8874,7 +9077,12 @@ mod tests {
     #[tokio::test]
     async fn an_outgoing_launchers_late_finish_takes_no_delivery() {
         let (_dir, state) = test_state();
-        let (_library, _notify) = install_test_embedded(&state).await;
+        let library_home = tempfile::tempdir().unwrap();
+        let embedded = embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(library_home.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        let _ = state.embedded.set(embedded);
         state.listeners_proved.store(true, Ordering::Release);
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         let app = runtime_capability::tests::mock_mobile_app();

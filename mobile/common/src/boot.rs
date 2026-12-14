@@ -137,18 +137,22 @@ pub fn run(
                 embedded.install_devserver_feed(feed);
             }
             // Fill the registry's remove hook now that the AppHandle
-            // exists: the launcher's HTTP DELETE then reaps a live
-            // devserver's connection. The closure holds only the AppHandle
-            // (no Arc cycle) and resolves the AppState from it at call time.
+            // exists: the launcher's HTTP DELETE, and an edit that moves a
+            // row's address, then reap a live devserver's connection. The
+            // disconnect retires the connection before the hook returns, so
+            // the HTTP answer already reads disconnected and a Connect after
+            // it is not the retired one's; the task finishes the rest. The
+            // closure holds only the AppHandle (no Arc cycle) and resolves
+            // the AppState from it at call time.
             let app_for_teardown = app.handle().clone();
             let _ = state_for_setup.devserver_remove_hook.set(Arc::new(
                 move |id: &str| {
-                    let app = app_for_teardown.clone();
-                    let id = id.to_string();
-                    tauri::async_runtime::spawn(async move {
-                        let state = Arc::clone(&app.state::<Arc<AppState>>());
-                        crate::disconnect_devserver(&app, &state, &id).await;
-                    })
+                    let state = Arc::clone(&app_for_teardown.state::<Arc<AppState>>());
+                    tauri::async_runtime::spawn(crate::disconnect_devserver(
+                        &app_for_teardown,
+                        &state,
+                        id,
+                    ))
                 },
             ));
             // The roster poll's node-move handling fires this after tearing
@@ -229,9 +233,33 @@ pub fn run(
                 boot_page_url(&state_for_setup).map_err(std::io::Error::other)?
             };
             let (build_url, native_page) = main_build_target(&url);
+            record_saved_direct_origins(&state_for_setup);
+            // Hand out the app handle before main exists: the platform's
+            // guard asks the navigation list about main's first load
+            // through it, and the auth leg's bridge opens navigate through
+            // it.
+            crate::mobile_auth::stash_mobile_app_handle(app.handle());
             let builder =
                 WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(build_url))
                     .title("Chan");
+            // Only native code chooses where "main" goes: a page's own
+            // navigation off the launcher and the connected devservers is
+            // cancelled, and a web, mail or phone link goes to the system
+            // opener. The WebView asks the same filter about native loads,
+            // the build URL included, so every native target is on its list.
+            let builder = {
+                let app_for_navigation = app.handle().clone();
+                let state_for_navigation = Arc::clone(&state_for_setup);
+                let gate = crate::navigation::ExternalOpenGate::default();
+                builder.on_navigation(move |url| {
+                    crate::navigation::filter_main(
+                        &app_for_navigation,
+                        &state_for_navigation,
+                        &gate,
+                        url,
+                    )
+                })
+            };
             #[cfg(feature = "diagnostic-log")]
             let builder = builder.initialization_script(LAUNCHER_FIRST_PAINT_SCRIPT);
             // iOS stacks a previous/next/Done bar on the software keyboard.
@@ -268,10 +296,8 @@ pub fn run(
                 app.handle(),
                 &state_for_setup,
             );
-            // Hand the auth leg the app handle its bridge opens navigate
-            // through, and start the lifecycle observer that suspends
-            // and resyncs the roster across background/foreground.
-            crate::mobile_auth::stash_mobile_app_handle(app.handle());
+            // Start the lifecycle observer that suspends and resyncs the
+            // roster across background/foreground.
             state_for_setup
                 .platform()
                 .map_err(std::io::Error::other)?
@@ -342,6 +368,31 @@ pub(crate) fn open_main_after_clear<R: tauri::Runtime>(
         _ => {
             crate::show_computers_unavailable(main, state);
             crate::mobile_auth::schedule_listener_recovery(app);
+        }
+    }
+}
+
+/// Record each saved direct devserver's origin as one of chan's own, so a
+/// link carrying its bearer in `t` never reaches the system opener, whether
+/// or not this process connects it. Read once before `"main"` exists: the
+/// navigation filter runs on the UI thread and reads memory only.
+fn record_saved_direct_origins(state: &AppState) {
+    let config = state.store.lock().unwrap().get();
+    let saved = match config {
+        Ok(config) => config.devservers,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "saved devservers unreadable; their origins count as chan's once connected"
+            );
+            return;
+        }
+    };
+    for row in saved {
+        if let Ok(conn) = crate::devserver::direct_conn(&row.url, "") {
+            state
+                .devservers
+                .record_known_origin(crate::devserver::conn_base_origin(&conn));
         }
     }
 }
@@ -529,6 +580,159 @@ mod tests {
             .expect("boot installs the download hook on iOS");
         let build = setup.find("let main = builder.build()?;").unwrap();
         assert!(main < hook && hook < build);
+    }
+
+    /// Boot builds main with the navigation filter, unconditionally and
+    /// before it builds, so the build URL and every later load pass it. The
+    /// mock runtime never calls a navigation handler, so the filter is
+    /// pinned on the source.
+    #[test]
+    fn boot_filters_every_navigation_of_main() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let main = setup.find("WebviewWindowBuilder::new(").unwrap();
+        let filter = setup
+            .find(concat!(
+                "the build URL included, so every native target is on its list.\n",
+                "            let builder = {\n",
+                "                let app_for_navigation = app.handle().clone();\n",
+                "                let state_for_navigation = Arc::clone(&state_for_setup);\n",
+                "                let gate = crate::navigation::ExternalOpenGate::default();\n",
+                "                builder.on_navigation(move |url| {\n",
+                "                    crate::navigation::filter_main(\n",
+                "                        &app_for_navigation,\n",
+                "                        &state_for_navigation,\n",
+                "                        &gate,\n",
+                "                        url,\n",
+                "                    )\n",
+                "                })\n",
+                "            };\n",
+            ))
+            .expect("boot filters main's navigations");
+        let build = setup.find("let main = builder.build()?;").unwrap();
+        assert!(main < filter && filter < build);
+        assert_eq!(
+            setup.matches(".on_navigation(").count(),
+            1,
+            "main has one navigation filter"
+        );
+    }
+
+    /// The remove hook disconnects at the call, so the connection is
+    /// retired before the registry answers, and spawns only the rest. The
+    /// mock runtime cannot run boot, so the hook is pinned on the source.
+    #[test]
+    fn boot_retires_a_removed_devserver_before_the_hook_returns() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        assert!(
+            setup.contains(concat!(
+                "            let _ = state_for_setup.devserver_remove_hook.set(Arc::new(\n",
+                "                move |id: &str| {\n",
+                "                    let state = Arc::clone(&app_for_teardown.state::<Arc<AppState>>());\n",
+                "                    tauri::async_runtime::spawn(crate::disconnect_devserver(\n",
+                "                        &app_for_teardown,\n",
+                "                        &state,\n",
+                "                        id,\n",
+                "                    ))\n",
+                "                },\n",
+                "            ));\n",
+            )),
+            "the remove hook disconnects before it spawns"
+        );
+    }
+
+    /// Boot hands out the app handle before it builds main, so the
+    /// platform's guard can ask the navigation list about main's first
+    /// load. The mock runtime cannot run boot, so the order is pinned on the
+    /// source.
+    #[test]
+    fn boot_hands_out_the_app_handle_before_main_exists() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let stash = setup
+            .find("crate::mobile_auth::stash_mobile_app_handle(app.handle());")
+            .expect("boot hands out the app handle");
+        let main = setup.find("WebviewWindowBuilder::new(").unwrap();
+        assert!(stash < main);
+        assert_eq!(setup.matches("stash_mobile_app_handle(").count(), 1);
+    }
+
+    /// Boot records the saved direct devservers' origins before it builds
+    /// main, whose filter reads memory only. The mock runtime cannot run
+    /// boot, so the order is pinned on the source.
+    #[test]
+    fn boot_records_saved_direct_origins_before_main_exists() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let record = setup
+            .find("            record_saved_direct_origins(&state_for_setup);\n")
+            .expect("boot records the saved direct origins");
+        let main = setup.find("WebviewWindowBuilder::new(").unwrap();
+        assert!(record < main);
+    }
+
+    /// A saved direct devserver's origin is chan's own from boot, connected
+    /// or not: a link carrying its bearer never reaches the system opener,
+    /// while a link to any other site, or one there without `t`, does.
+    #[test]
+    fn a_saved_direct_devservers_bearer_link_is_refused_from_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"devservers":[
+                {"id":"lan","url":"http://192.168.1.40:8080"},
+                {"id":"tail","url":"https://Saved.Tail1234.ts.net:443"}
+            ]}"#,
+        )
+        .unwrap();
+        let state = AppState::with_store(Arc::new(Mutex::new(ConfigStore::at_path(path))));
+        record_saved_direct_origins(&state);
+        assert!(state
+            .devservers
+            .has_known_origin("http://192.168.1.40:8080"));
+        assert!(state
+            .devservers
+            .has_known_origin("https://saved.tail1234.ts.net"));
+        assert!(!state.devservers.is_connected("lan"));
+
+        let gate = crate::navigation::ExternalOpenGate::default();
+        let now = std::time::Instant::now();
+        let mut opened = Vec::new();
+        for text in [
+            "http://192.168.1.40:8080/api/notes-1/index.html?t=s3cr3t",
+            "https://saved.tail1234.ts.net/?w=w-1&t=s3cr3t",
+        ] {
+            assert!(!crate::navigation::filter_main_with(
+                &state,
+                &text.parse().unwrap(),
+                now,
+                &gate,
+                |target| opened.push(target)
+            ));
+        }
+        assert!(opened.is_empty(), "{opened:?}");
+        for (n, text) in (0u32..).zip([
+            "http://192.168.1.40:8080/api/notes-1/index.html",
+            "https://elsewhere.example/watch?t=42s",
+        ]) {
+            let at = now + crate::navigation::EXTERNAL_OPEN_INTERVAL * n;
+            assert!(!crate::navigation::filter_main_with(
+                &state,
+                &text.parse().unwrap(),
+                at,
+                &gate,
+                |target| opened.push(target)
+            ));
+        }
+        assert_eq!(
+            opened,
+            [
+                "http://192.168.1.40:8080/api/notes-1/index.html",
+                "https://elsewhere.example/watch?t=42s"
+            ]
+        );
     }
 
     #[tokio::test]
