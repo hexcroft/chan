@@ -877,11 +877,13 @@ impl Fabric {
 /// routes held by [`Fabric`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RouteChange {
-    /// Configured routes match and every active tunnel is open.
+    /// Configured routes match and every active tunnel is open, or the gateway
+    /// holds no active routes and the reconciled config produces none.
     None,
     /// Configured routes match, but at least one tunnel stopped and will restart.
     RestartOnly,
-    /// The gateway's enabled state, route count, ingress ids, or fingerprints changed.
+    /// The gateway id is unknown, or its enabled state, config validity with
+    /// live routes, route count, ingress ids, or fingerprints changed.
     PolicyChanged,
 }
 
@@ -914,11 +916,6 @@ impl Fabric {
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn changes_routes(&self, id: &str, prepared: &Prepared, enabled: bool) -> bool {
-        self.route_change(id, prepared, enabled) != RouteChange::None
     }
 
     pub(crate) fn is_configured(&self, id: &str) -> bool {
@@ -2497,7 +2494,10 @@ pub(crate) mod tests {
         let (status, ingresses, _) = fabric.view(&gw.id);
         assert_eq!(status.as_deref(), Some(STOPPED));
         assert_eq!(ingresses[0].status, STOPPED);
-        assert!(fabric.changes_routes(&gw.id, &prepare(&gw), true));
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::RestartOnly
+        );
         assert!(fabric
             .require_destination(&gw.id, "https://tenant.private.example.test")
             .unwrap_err()
@@ -2506,7 +2506,10 @@ pub(crate) mod tests {
         fabric.reconcile(&gw, prepare(&gw)).unwrap();
         fabric.settled().await.unwrap();
         assert_ne!(fabric.ingress_instances(&gw.id), before);
-        assert!(!fabric.changes_routes(&gw.id, &prepare(&gw), true));
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::None
+        );
         assert!(fabric
             .require_destination(&gw.id, "https://tenant.private.example.test")
             .is_ok());
@@ -2515,6 +2518,113 @@ pub(crate) mod tests {
             "ok"
         );
         assert_eq!(fabric.view(&gw.id).0.as_deref(), Some("connected"));
+    }
+
+    #[tokio::test]
+    async fn route_change_distinguishes_restart_only_from_policy_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let client_key = crate::wireguard_keys::generate(dir.path(), "gw-rc").unwrap();
+        let peer = start_loopback_peer(&client_key.public_key, "ok").await;
+        let gw = enrolled_gateway_with_peers("gw-rc", &client_key, &[("p1", &peer)]);
+
+        let fabric = fabric().await;
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+
+        // Identical config with all tunnels open -> None.
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::None
+        );
+
+        // Mark tunnel closed: identical config -> RestartOnly.
+        fabric.mark_closed_for_test(&gw.id, "gw-rc/p1");
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::RestartOnly
+        );
+
+        // Closed tunnel + peer key changed -> PolicyChanged.
+        let mut peer_key_changed = gw.clone();
+        let (_, other_pub) = generate_secret();
+        peer_key_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses[0]
+            .public_key = base64::engine::general_purpose::STANDARD.encode(other_pub.as_bytes());
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&peer_key_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Closed tunnel + endpoint changed -> PolicyChanged.
+        let mut endpoint_changed = gw.clone();
+        endpoint_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses[0]
+            .endpoint = "127.0.0.1:9".into();
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&endpoint_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Closed tunnel + host changed -> PolicyChanged.
+        let mut host_changed = gw.clone();
+        host_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses[0]
+            .hosts[0]
+            .name = "*.other.example.test".into();
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&host_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Closed tunnel + ingress id changed -> PolicyChanged.
+        let mut id_changed = gw.clone();
+        id_changed.wireguard_enrollment.as_mut().unwrap().ingresses[0].id = "p2".into();
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&id_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Closed tunnel + ingress count changed -> PolicyChanged.
+        let mut count_changed = gw.clone();
+        let mut second = count_changed
+            .wireguard_enrollment
+            .as_ref()
+            .unwrap()
+            .ingresses[0]
+            .clone();
+        second.id = "p2".into();
+        second.hosts[0].name = "*.p2.example.test".into();
+        count_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses
+            .push(second);
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&count_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Gateway disabled while it still has routes -> PolicyChanged.
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), false),
+            RouteChange::PolicyChanged
+        );
+
+        // Unknown gateway id -> PolicyChanged.
+        assert_eq!(
+            fabric.route_change("gw-unknown", &prepare(&gw), true),
+            RouteChange::PolicyChanged
+        );
     }
 
     /// A gateway whose one ingress is the silent peer at 127.0.0.1:9.
@@ -2889,7 +2999,10 @@ pub(crate) mod tests {
         assert_eq!(ingresses[0].status, "connecting");
         assert_eq!(ingresses[1].status, STOPPED);
         assert_eq!(summary.as_deref(), Some(STOPPED));
-        assert!(fabric.changes_routes(&gw.id, &prepare(&gw), true));
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::RestartOnly
+        );
 
         fabric.reconcile(&gw, prepare(&gw)).unwrap();
         fabric.settled().await.unwrap();
@@ -3022,7 +3135,10 @@ pub(crate) mod tests {
             .require_destination(&gw.id, "https://tenant.p1.example.test")
             .unwrap_err()
             .contains(STOPPED));
-        assert!(fabric.changes_routes(&gw.id, &prepare(&gw), true));
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::RestartOnly
+        );
 
         // Execute the exact mobile_auth::resume_wireguard foreground call sequence.
         fabric.suspend();
@@ -3111,7 +3227,10 @@ pub(crate) mod tests {
             .shut_down_ingress_for_test(&gw.id, "gw-no-ds/p1")
             .await;
         assert_eq!(fabric.view(&gw.id).0.as_deref(), Some(STOPPED));
-        assert!(fabric.changes_routes(&gw.id, &prepare(&gw), true));
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::RestartOnly
+        );
 
         while signal_rx.try_recv().is_ok() {}
         let notified = notify.notified();
@@ -3967,7 +4086,10 @@ pub(crate) mod tests {
             }
             assert_eq!(ingresses[0].status, STOPPED);
             assert_eq!(ingresses[1].status, "connected");
-            assert!(fabric.changes_routes(&gw_id, &prepare(&gw_cfg), true));
+            assert_eq!(
+                fabric.route_change(&gw_id, &prepare(&gw_cfg), true),
+                RouteChange::RestartOnly
+            );
             assert!(fabric
                 .require_destination(&gw_id, &p1_origin)
                 .unwrap_err()

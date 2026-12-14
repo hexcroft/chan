@@ -5766,8 +5766,46 @@ mod tests {
             assert_eq!(q.get("pane").map(String::as_str), Some("#223344"));
             assert!(peer.hits.load(Ordering::Relaxed) > hits_before);
 
-            // A real policy change (disabling the gateway) must still retire
-            // the connection and return `"main"` home.
+            // A restart-only reconcile while the connection is still live must
+            // retire the connection, keep `"main"` parked with off-list links
+            // refused, and let a subsequent policy change still return `"main"`
+            // home even with no reconnect in between.
+            let gen_before_restart = state.native_policy_generation(&synth_id);
+            fabric
+                .shut_down_ingress_for_test(gateway_id, &format!("{gateway_id}/p1"))
+                .await;
+            wireguard::reconcile_saved(&state, gateway_id).unwrap();
+            fabric.settled_gateway(gateway_id).await.unwrap();
+            assert!(!state.devservers.is_connected(&synth_id));
+            assert!(state.native_policy_generation(&synth_id) > gen_before_restart);
+            assert_eq!(main.url().unwrap(), reopened);
+            assert!(state.selected_wireguard.lock().unwrap().is_some());
+            assert!(state.last_remote_origin.lock().unwrap().is_some());
+            assert_eq!(
+                navigation::decide_main(&state, &format!("{proxy_origin}/notes").parse().unwrap()),
+                navigation::Decision::Refuse,
+                "parked origin must leave the live allow-list after restart-only retire"
+            );
+            assert_eq!(
+                navigation::decide_main(&state, &format!("{proxy_origin}/?t=secret").parse().unwrap()),
+                navigation::Decision::Refuse,
+                "parked origin bearer link must be refused"
+            );
+            assert_eq!(
+                navigation::decide_main(&state, &"http://127.0.0.1:9999/".parse().unwrap()),
+                navigation::Decision::Refuse,
+                "off-list loopback link must be refused while parked"
+            );
+            assert_eq!(
+                navigation::decide_main(&state, &"https://example.com/".parse().unwrap()),
+                navigation::Decision::OpenExternally,
+                "off-list external link must never navigate the parked WebView"
+            );
+
+            // A real policy change (disabling the gateway) with no reconnect in
+            // between must still bump generation, clear WireGuard tracking, and
+            // return `"main"` home.
+            let gen_before_disable = state.native_policy_generation(&synth_id);
             {
                 let mut guard = store.lock().unwrap();
                 let mut cfg = guard.get().unwrap();
@@ -5781,6 +5819,7 @@ mod tests {
             wireguard::reconcile_saved(&state, gateway_id).unwrap();
             fabric.settled_gateway(gateway_id).await.unwrap();
             assert!(!state.devservers.is_connected(&synth_id));
+            assert!(state.native_policy_generation(&synth_id) > gen_before_disable);
             assert!(
                 state.selected_wireguard.lock().unwrap().is_none(),
                 "policy change reconcile must clear selected_wireguard"

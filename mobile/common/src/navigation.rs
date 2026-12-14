@@ -235,7 +235,7 @@ fn carries_own_bearer(state: &AppState, url: &Url) -> bool {
 /// [`decide`] for `"main"` as it stands: a link the system opener would take
 /// stays refused when it is on the parked page's origin or carries a bearer
 /// to one of chan's own origins.
-fn decide_main(state: &AppState, url: &Url) -> Decision {
+pub(crate) fn decide_main(state: &AppState, url: &Url) -> Decision {
     match decide(url, |origin| main_origin_allowed(state, origin)) {
         Decision::OpenExternally if is_parked_origin(state, url) => Decision::Refuse,
         Decision::OpenExternally if carries_own_bearer(state, url) => Decision::Refuse,
