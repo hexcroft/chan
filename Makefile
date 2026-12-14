@@ -609,7 +609,8 @@ nix-hash-pin: ## Pin CARGO_HASH in both Nix derivations and record the Cargo.loc
 # A plain file plays the stray socket: the sentinel's mtime moves the same way
 # for any entry. The wrapper is handed a scratch XDG_RUNTIME_DIR, so a wrapper
 # that stops replacing it leaves the stand-ins' entries there, where the case
-# fails on them, and never in the caller's own runtime directory.
+# fails on them, and never in the caller's own runtime directory. A listing
+# of it that fails fails the case: its empty output would read as clean.
 test-socket-sentinel-contract-check: ## Check the Rust tests' socket sentinel against stand-in commands.
 	@set -eu; \
 		scratch="$$(mktemp -d /tmp/chan-sentinel-contract-XXXXXX)"; \
@@ -624,7 +625,9 @@ test-socket-sentinel-contract-check: ## Check the Rust tests' socket sentinel ag
 			elif [ -n "$$needle" ] && ! grep -q "$$needle" "$$scratch/stderr"; then \
 				problem="exit $$got, but no stderr line matches $$needle"; \
 			fi; \
-			if [ -n "$$(find "$$inherited" -mindepth 1)" ]; then \
+			if ! entries="$$(find "$$inherited" -mindepth 1)"; then \
+				problem="$${problem:+$$problem; }cannot list the inherited XDG_RUNTIME_DIR"; \
+			elif [ -n "$$entries" ]; then \
 				problem="$${problem:+$$problem; }the stand-in wrote to the inherited XDG_RUNTIME_DIR"; \
 				rm -rf "$$inherited"; mkdir -m 0700 "$$inherited"; \
 			fi; \
