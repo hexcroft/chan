@@ -147,7 +147,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [shell test helper unused on Windows][shellwin] | landed | closed |
 | [desktop token on a move][desktoptokenmove] | landed | closed |
 | [a token revoke cuts the owner][tokenrevoke] | landed | closed |
-| [phone navigation filter][phonenavfilter] | not started | build |
+| [phone navigation filter][phonenavfilter] | landed | closed |
 | [direct token storage][directtoken] | not started | design |
 
 ### v0.140.0
