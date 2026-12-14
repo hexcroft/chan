@@ -84,7 +84,7 @@ sudo systemctl enable --now chan-gateway-wireguard-agent</b></code>
     </li>
     <li>
       <h3>Check it</h3>
-      <p>The discovery document, <code>https://gw.example.com/.well-known/chan-gateway</code>, has a <code>wireguard</code> entry: that is how desktops and devservers learn they can enroll. Once a desktop enrolls, as in <a href="/manual/gateway/#wireguard">Connect to a gateway</a>, <code>sudo wg show wg0</code> lists it as a peer within seconds.</p>
+      <p>The discovery document, <code>https://gw.example.com/.well-known/chan-gateway</code>, has a <code>wireguard</code> entry: that is how desktops learn they can enroll. A devserver enrolls only where the entry also offers devserver enrollment; where it does not, <code>chan devserver start --gateway</code> refuses and asks for a tunnel URL and a WireGuard file. Once a desktop enrolls, as in <a href="/manual/gateway/#wireguard">Connect to a gateway</a>, <code>sudo wg show wg0</code> lists it as a peer within seconds.</p>
     </li>
   </ol>
   <details class="doc-details">
