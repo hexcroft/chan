@@ -2552,7 +2552,11 @@ pub(crate) mod tests {
             .as_mut()
             .unwrap()
             .ingresses[0]
-            .public_key = base64::engine::general_purpose::STANDARD.encode(other_pub.as_bytes());
+            .public_key = other_pub;
+        assert!(
+            prepare(&peer_key_changed).configs.is_ok(),
+            "peer_key_changed must reach the route compare"
+        );
         assert_eq!(
             fabric.route_change(&gw.id, &prepare(&peer_key_changed), true),
             RouteChange::PolicyChanged
@@ -2566,6 +2570,10 @@ pub(crate) mod tests {
             .unwrap()
             .ingresses[0]
             .endpoint = "127.0.0.1:9".into();
+        assert!(
+            prepare(&endpoint_changed).configs.is_ok(),
+            "endpoint_changed must reach the route compare"
+        );
         assert_eq!(
             fabric.route_change(&gw.id, &prepare(&endpoint_changed), true),
             RouteChange::PolicyChanged
@@ -2580,6 +2588,10 @@ pub(crate) mod tests {
             .ingresses[0]
             .hosts[0]
             .name = "*.other.example.test".into();
+        assert!(
+            prepare(&host_changed).configs.is_ok(),
+            "host_changed must reach the route compare"
+        );
         assert_eq!(
             fabric.route_change(&gw.id, &prepare(&host_changed), true),
             RouteChange::PolicyChanged
@@ -2588,6 +2600,10 @@ pub(crate) mod tests {
         // Closed tunnel + ingress id changed -> PolicyChanged.
         let mut id_changed = gw.clone();
         id_changed.wireguard_enrollment.as_mut().unwrap().ingresses[0].id = "p2".into();
+        assert!(
+            prepare(&id_changed).configs.is_ok(),
+            "id_changed must reach the route compare"
+        );
         assert_eq!(
             fabric.route_change(&gw.id, &prepare(&id_changed), true),
             RouteChange::PolicyChanged
@@ -2609,6 +2625,10 @@ pub(crate) mod tests {
             .unwrap()
             .ingresses
             .push(second);
+        assert!(
+            prepare(&count_changed).configs.is_ok(),
+            "count_changed must reach the route compare"
+        );
         assert_eq!(
             fabric.route_change(&gw.id, &prepare(&count_changed), true),
             RouteChange::PolicyChanged
