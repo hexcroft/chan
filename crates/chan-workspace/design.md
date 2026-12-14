@@ -142,13 +142,13 @@ sequenceDiagram
   WS-->>Lib: handle plus RecoveryPlan (markers, journal, readiness)
   Lib->>Rec: start the plan: replay, reconcile or full rebuild
   Lib-->>App: Arc of Workspace (readiness: Recovering or Ready)
-  App->>WS: boot, from the CLI only: build the report when reports are on
+  App->>WS: boot, from the CLI only: try to initialize the report when reports are on
   Rec-->>WS: finish_recovery: readiness becomes Ready
 ```
 
 *An open returns a usable handle at once; derived state catches up on its own worker and `readiness()` says when it has.*
 
-The index and graph sidecars open during construction so readiness can be classified without visiting the tree. The plan is metadata-only: a stale rebuild marker, or a populated graph beside an empty index, schedules a full rebuild; a pending journal schedules replay; a warm populated pair schedules reconcile; an empty cold pair skips the tree. A saved report schedules a reconcile at least, and that pass rescans the report (see The report). A workspace with no saved report keeps it cold until an aggregate reader asks. chan-server never calls `boot()`; only the CLI does, after `chan workspace reports enable` and after `chan workspace add` with `--reports` or `--semantic-search`, and it builds the report there before the command returns when reports are on.
+The index and graph sidecars open during construction so readiness can be classified without visiting the tree. The plan is metadata-only: a stale rebuild marker, or a populated graph beside an empty index, schedules a full rebuild; a pending journal schedules replay; a warm populated pair schedules reconcile; an empty cold pair skips the tree. A saved report schedules a reconcile at least, and that pass rescans the report (see The report). A workspace with no saved report keeps it cold until an aggregate reader asks. chan-server never calls `boot()`; only the CLI does, after `chan workspace reports enable` and after `chan workspace add` with `--reports` or `--semantic-search`, and when reports are on it tries to initialize the report there before the command returns, loading a saved report or scanning when there is none; a failure is logged as a warning and the command still succeeds.
 
 ## Root availability
 

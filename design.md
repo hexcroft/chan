@@ -15,7 +15,7 @@ It stays above the level of routes, flags and timeouts; those live in the code a
 
 A terminal window shows a session running on a host. On your computer, Chan Desktop can be that host. For work on another machine, run a devserver there and connect to it from Desktop, a browser or a phone. A self-hosted gateway adds sign-in and sharing.
 
-Closing a view and ending a session have different effects. A session keeps running while its host stays alive, and a view that comes back reattaches to it. Quitting the host can end its sessions. Files stay on the machine that owns the workspace.
+Closing a view and ending a session have different effects. While its host stays alive, a session of a window with a saved layout keeps running until that window is discarded, and a view that comes back reattaches to it; a session of a window that never saved a layout is reaped after a grace, and a headless session is reaped when it goes idle. Quitting the host can end its sessions. Files stay on the machine that owns the workspace.
 
 To understand a reconnect, start with the host in [Runtime shapes](#runtime-shapes). For unsaved work, start with [Editing text](#editing-text). For a change to the product, start with the component that owns the state, in [State and ownership](#state-and-ownership).
 

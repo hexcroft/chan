@@ -14,7 +14,7 @@ The app runs an embedded chan server on the phone's loopback, and the launcher i
 
 ## Why terminal sessions are remote
 
-A chan session lives in the process that hosts it, not in the view. The app suspends its connections when it leaves the foreground, and the platform can end a suspended app, so a phone cannot be that host. Terminals and workspaces run on a devserver and the phone is one more viewer: a terminal keeps running while the phone sleeps, loses its network or closes the app, and its view replays what it missed when it attaches again. A `cs tunnel` listener runs on the phone instead, so it lives only in the foreground ([On a phone](../crates/chan-revtunnel/design.md#on-a-phone)).
+A chan session lives in the process that hosts it, not in the view. The app suspends its connections when it leaves the foreground, and the platform can end a suspended app, so a phone cannot be that host. Terminals and workspaces run on a devserver and the phone is one more viewer: a terminal keeps running while the phone sleeps, loses its network or closes the app, and when its view attaches again it replays what the host's scrollback ring still holds, with a count of anything older that fell out of the ring. A `cs tunnel` listener runs on the phone instead, so it lives only in the foreground ([On a phone](../crates/chan-revtunnel/design.md#on-a-phone)).
 
 ## Sleep and reconnect
 
