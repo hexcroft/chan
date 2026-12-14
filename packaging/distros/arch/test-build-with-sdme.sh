@@ -2,6 +2,16 @@
 # Host-side contract for the AUR sdme driver; no package or guest runs.
 set -euo pipefail
 
+# Git hooks export repository-local variables to their child processes. Clear
+# them before creating the isolated fixture repository.
+git_local_env_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r git_local_env_var; do
+    if [ -n "$git_local_env_var" ]; then
+        unset "$git_local_env_var"
+    fi
+done <<< "$git_local_env_vars"
+unset git_local_env_var git_local_env_vars
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source_root="$(cd "$here/../../.." && pwd)"
 work="$(mktemp -d "${TMPDIR:-/var/tmp}/chan-aur-sdme-contract.XXXXXX")"

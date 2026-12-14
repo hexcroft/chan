@@ -4,6 +4,16 @@
 # guest is started and no PostgreSQL runs.
 set -euo pipefail
 
+# Git hooks export repository-local variables to their child processes. Clear
+# them before creating the isolated fixture repository.
+git_local_env_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r git_local_env_var; do
+    if [ -n "$git_local_env_var" ]; then
+        unset "$git_local_env_var"
+    fi
+done <<< "$git_local_env_vars"
+unset git_local_env_var git_local_env_vars
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source_root="$(cd "$HERE/../../../../.." && pwd)"
 relative=packaging/gateway/scripts/dev/sdme/database-roles-test.sh

@@ -7,5 +7,16 @@ set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 
+# Git exports repository-local variables (such as GIT_DIR in linked worktrees)
+# to hooks. Clear them after resolving toplevel so fixture repositories inside
+# the gate cannot target the caller's checkout.
+git_local_env_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r git_local_env_var; do
+    if [ -n "$git_local_env_var" ]; then
+        unset "$git_local_env_var"
+    fi
+done <<< "$git_local_env_vars"
+unset git_local_env_var git_local_env_vars
+
 mkdir -p target
 make pre-push 2>&1 | tee target/pre-push.log

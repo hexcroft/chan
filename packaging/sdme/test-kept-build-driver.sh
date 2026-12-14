@@ -2,6 +2,16 @@
 # Contract test for the three build drivers that keep an sdme container.
 set -euo pipefail
 
+# Git hooks export repository-local variables to their child processes. Clear
+# them before creating the isolated fixture repository.
+git_local_env_vars=$(git rev-parse --local-env-vars)
+while IFS= read -r git_local_env_var; do
+    if [ -n "$git_local_env_var" ]; then
+        unset "$git_local_env_var"
+    fi
+done <<< "$git_local_env_vars"
+unset git_local_env_var git_local_env_vars
+
 kind="${1:?usage: test-kept-build-driver.sh desktop|gateway|e2e}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 case "$kind" in
