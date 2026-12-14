@@ -144,7 +144,7 @@ In v0.133.0, which opened on 2026-11-18, these rows came in as follows: the owne
 | [desktop follow-ups][desktopfollow] | landed | closed |
 | [mobile listener timeouts][mobiletimeouts] | landed | closed |
 | [test sockets in the real directory][testsockets] | landed | closed |
-| [shell test helper unused on Windows][shellwin] | not started | build |
+| [shell test helper unused on Windows][shellwin] | landed | closed |
 | [desktop token on a move][desktoptokenmove] | landed | closed |
 | [a token revoke cuts the owner][tokenrevoke] | landed | closed |
 | [phone navigation filter][phonenavfilter] | not started | build |

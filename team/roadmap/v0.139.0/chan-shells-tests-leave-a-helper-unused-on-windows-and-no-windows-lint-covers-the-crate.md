@@ -20,4 +20,8 @@ Read on `main` at `e56144933`; nothing was run on this tree.
 1. `cargo clippy -p chan-shell --tests --target x86_64-pc-windows-gnu --no-deps -- -D warnings` fails before the change and passes after it.
 2. A CI run on the change shows chan-shell in the Windows lint and in the Windows test arm, green.
 
-Next: build.
+## Landed
+
+Landed on `main` at `d8ad6e61c` (changes `a509178ce`, `63d443be6`, `053eef135`, `c0e8b3856`). `crates/chan-shell/src/lib.rs` gates the `resolved` AppImage test helper with `#[cfg(not(windows))]` to match its callers, `crates/chan-shell/src/control.rs` probes a process-unique absent Windows named pipe in `send_control_request_reports_a_stale_socket_in_plain_words` without touching shared `temp_dir()`, `Makefile` adds `chan-shell` to `CHAN_WINDOWS_TEST_CRATES` (covering both `make check-windows-test-target` and `make ci-windows`), and `.agents/skills/gate/SKILL.md` and `docs/contributing/linux-and-macos.md` stay in lockstep. Verified locally with `cargo fmt --check`, `cargo clippy -p chan-shell --all-targets -- -D warnings`, `scripts/test-socket-sentinel.sh env RUSTFLAGS="-D warnings" cargo test -p chan-shell`, `make check-windows-test-target`, and `make build-matrix-check` (all `RC=0`); the native Windows CI arm will verify execution on the release candidate.
+
+Next: closed.
