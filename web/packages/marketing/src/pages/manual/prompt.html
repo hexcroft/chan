@@ -52,7 +52,7 @@
   <p><strong>Rich Prompt style toolbar</strong>, in the terminal's right-click menu and the command launcher, shows the formatting toolbar over the text while the bubble is open.</p>
   <p>Submit sends the key the terminal's agent expects. A terminal started with <code>agy</code>, <code>claude</code>, <code>codex</code>, <code>gemini</code>, <code>kimi</code>, <code>muse</code> or <code>opencode</code> picks it by itself. For a launcher chan does not recognise, set <code>CHAN_AGENT</code> to one of those names; <code>cs terminal write --submit=AGENT</code> does the same from a script.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How does the Rich Prompt keep, queue and send text?</summary>
     <ul>
       <li>An image goes to the terminal as its absolute path on disk, which an agent can open. The bubble keeps showing the picture.</li>
       <li>The bubble edits a draft of its own, so its text survives hiding the bubble and reloading the window.</li>
@@ -100,7 +100,7 @@
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>Where are drafts kept, and are they in my repository?</summary>
     <ul>
       <li>A workspace keeps its drafts in chan's data for that workspace, outside the project directory. The <code>Drafts/...</code> path shown is not a path in your repository.</li>
       <li>You can open drafts from Files or the workspace graph. They stay outside your project and its search index until you save them into the workspace.</li>

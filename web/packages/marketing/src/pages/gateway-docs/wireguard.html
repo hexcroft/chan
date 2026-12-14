@@ -88,7 +88,7 @@ sudo systemctl enable --now chan-gateway-wireguard-agent</b></code>
     </li>
   </ol>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What can stop WireGuard enrollment from working?</summary>
     <ul>
       <li><code>p1.proxy.example.com</code> needs a DNS record of its own, since the wildcard record does not cover the name itself.</li>
       <li>The agent logs to its journal: <code>journalctl -u chan-gateway-wireguard-agent -f</code>.</li>
@@ -120,7 +120,7 @@ sudo systemctl enable --now chan-gateway-wireguard-agent</b></code>
   </div>
   <p>The script takes the pool's first address, <code>10.7.0.1</code>, as the tunnel address, and writes the four lines above and the agent's file.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What does a rerun keep, and what stays a hand edit?</summary>
     <ul>
       <li>Run over a gateway that enrolls, the script first shows the list the old files hold, as a line to paste at <strong>WireGuard ingresses</strong>. An empty answer there turns enrollment off.</li>
       <li><strong>WireGuard address pool</strong> offers the pool the old files hold; Enter keeps it. With another pool, enrolled desktops keep their old addresses, and every node's interface needs the new one.</li>
@@ -134,7 +134,7 @@ sudo systemctl enable --now chan-gateway-wireguard-agent</b></code>
   <h2><a class="heading-anchor" href="#keys">When a key leaves</a></h2>
   <p>On your self-hosted gateway, an enrolled key lives as long as the sign-in token that enrolled it. When the token is revoked or expires, or the account is blocked, the key leaves every node at its agent's next check, every five seconds by default, and the desktop's tunnels stop carrying traffic.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What can linger on a node after a key leaves?</summary>
     <ul>
       <li>identity refuses an agent whose <code>WIREGUARD_AGENT_HOST_ID</code> is not an id in its list. That agent keeps the keys it has, revoked ones included, until the id is in the list or the interface is taken down.</li>
       <li>Both sides log a warning about it: the agent in its own journal, and identity, naming the id, in <code>journalctl -u chan-gateway-identity</code>.</li>
@@ -161,18 +161,11 @@ sudo systemctl enable --now chan-gateway-wireguard-agent</b></code>
   </div>
   <p>Add each node's entry to <code>WIREGUARD_INGRESSES</code> and restart identity; profile does not change. A desktop follows the list at its next connect, with no new sign-in. To retire a node, remove its entry, stop its agent, and take its interface down.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How do keys and WireGuard files work across nodes?</summary>
     <ul>
       <li>Every node accepts every enrolled key.</li>
       <li>A WireGuard file written by hand, as in the <a href="/gateway/#wireguard">gateway guide</a>, remains the way for a gateway that does not enroll. A devserver takes either: <code>chan devserver enroll --gateway</code>, or a file with <code>--tunnel-wireguard</code>.</li>
       <li>An enrolled desktop keeps its key in one file of its own and writes no WireGuard file; its tunnels come from the gateway's list.</li>
     </ul>
   </details>
-</section>
-
-<section class="manual-block" id="next">
-  <h2><a class="heading-anchor" href="#next">Next</a></h2>
-  <div class="next-cards">
-    <a class="next-card" href="/gateway/operate/"><strong>Operate</strong><span>The admin CLI, more nodes, upgrades, health and logs.</span></a>
-  </div>
 </section>

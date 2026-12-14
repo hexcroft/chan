@@ -41,7 +41,7 @@
   </div>
   <p>A devserver's machine needs no inbound port, DNS name or certificate: it dials out to the gateway with an access token. The <a href="/gateway/#access">gateway guide</a> draws the traffic.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>Is there a hosted gateway or a Kubernetes setup?</summary>
     <ul>
       <li><code>gw.chan.app</code> is the maintainer's own deployment of this code: experimental, with OAuth2 sign-in off by default. It is not a hosted product and takes no sign-ups.</li>
       <li>To run the services on Kubernetes instead of one server, follow <a href="{{githubRepoUrl}}/tree/main/packaging/kube#apply-to-a-real-cluster">packaging/kube</a>. The WireGuard agent has no manifest, since it changes the host's own network interface.</li>
@@ -88,7 +88,7 @@ sudo certbot certonly --dns-cloudflare \
   </div>
   <p>The certificate lands in <code>/etc/letsencrypt/live/gw.example.com/</code>, where the edge configuration reads it, and certbot renews it on its own.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What about more DNS names, or a CA of my own?</summary>
     <ul>
       <li>With WireGuard, <code>p1.proxy.example.com</code> needs a record of its own: desktops dial it, and the wildcard record does not cover the name itself.</li>
       <li>Each further proxy node adds a wildcard of its own, such as <code>*.p2.proxy.example.com</code>. See <a href="/gateway/operate/#nodes">More proxy nodes</a>.</li>
@@ -124,11 +124,4 @@ sudo certbot certonly --dns-cloudflare \
     </table>
   </div>
   <p>One issuer per gateway, alone or beside the others. You vouch for every email that issuer marks verified: a person who signs in with one reaches the account that already holds it. If the issuer's certificate comes from a private CA, the gateway server must trust that CA; <a href="/gateway/configure/#private-ca">Configure</a> shows how.</p>
-</section>
-
-<section class="manual-block" id="next">
-  <h2><a class="heading-anchor" href="#next">Next</a></h2>
-  <div class="next-cards">
-    <a class="next-card" href="/gateway/install/"><strong>Install</strong><span>Create the database and install the service packages.</span></a>
-  </div>
 </section>

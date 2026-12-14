@@ -31,7 +31,7 @@
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What can a standalone terminal not do?</summary>
     <ul>
       <li>On Windows a standalone terminal has terminals only, with no file browser or editor.</li>
       <li>The file browser never deletes or moves <code>/</code> or your home directory, deletes only files and empty directories, and lists symlinks without opening, copying, moving or deleting them.</li>
@@ -70,7 +70,7 @@
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>When do chan-files and chan-edit fail to open a path?</summary>
     <ul>
       <li>A path that cannot be opened is reported, the rest still open, and the exit status is 1.</li>
       <li>The running Chan Desktop has five seconds to answer each path. A path it leaves unanswered is reported, and the paths after it are not sent.</li>
@@ -119,7 +119,7 @@
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What limits chan-term as the default terminal?</summary>
     <ul>
       <li>The entry stays out of the application menu.</li>
       <li>The AppImage carries the entry only inside the image, where xdg-terminal-exec does not look, so the AppImage cannot be chosen.</li>
@@ -150,7 +150,7 @@
   </ol>
   <p>To go back, run <code>xdg-mime default</code> with the entry you used before.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How does Linux pick the app that opens a file?</summary>
     <ul>
       <li>The entries stay out of the application menu.</li>
       <li>A desktop that already names an application for the exact type keeps it until you choose another.</li>
@@ -181,7 +181,7 @@
   </div>
   <p>The file opens in the editor of a standalone terminal window, one already open or a new one, and Chan Desktop brings it forward. In a chan terminal, <code>cs open notes.md</code> leaves your focus in place; add <code>--focus</code> to select the editor.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>Which window does a file opened from Finder use?</summary>
     <ul>
       <li>A file opened while Chan Desktop is not running starts it, and opens once the windows of the last session are back, in a window of its own beside them.</li>
       <li>Several files opened at once open in one window.</li>

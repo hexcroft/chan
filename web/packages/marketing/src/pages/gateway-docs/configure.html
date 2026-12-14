@@ -25,7 +25,7 @@ sudo chan/packaging/gateway/scripts/configure.sh</b></code>
   </div>
   <p>An origin is <code>http://</code> or <code>https://</code>, a host and an optional port, with no path and no trailing slash. An answer the script refuses stops it before it changes anything; run it again.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What does the setup script ask, print and replace?</summary>
     <ul>
       <li>The gateway public origin and the proxy namespace origin have no default.</li>
       <li>With the WireGuard agent's package installed, the script also asks <strong>Kernel WireGuard interface for the agent</strong>, <code>wg0</code> by default.</li>
@@ -103,11 +103,4 @@ sudo systemctl enable --now chan-gateway-profile chan-gateway-identity \
       <li>After a failed read with no usable copy, <code>/auth/oidc</code> answers <code>503</code> at once for 10 seconds. One callback's whole exchange with the issuer is bounded at 12 seconds.</li>
     </ul>
   </details>
-</section>
-
-<section class="manual-block" id="next">
-  <h2><a class="heading-anchor" href="#next">Next</a></h2>
-  <div class="next-cards">
-    <a class="next-card" href="/gateway/edge/"><strong>The edge proxy</strong><span>Put nginx in front, with TLS for the three names.</span></a>
-  </div>
 </section>

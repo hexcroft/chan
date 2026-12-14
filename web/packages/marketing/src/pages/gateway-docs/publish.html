@@ -26,7 +26,7 @@ chan devserver start --port 8787 \
     </li>
   </ol>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How does the devserver keep its token and tunnel?</summary>
     <ul>
       <li>The systemd service keeps the token and the URL, so a later <code>start</code>, <code>restart</code> or <code>join</code> reuses them.</li>
       <li>Pass the token in the environment, not as <code>--tunnel-token</code>: a flag is visible to every user in the process list.</li>
@@ -75,7 +75,7 @@ chan devserver start --gateway https://gw.example.com</b></code>
   <h2><a class="heading-anchor" href="#desktop">Connect Chan Desktop</a></h2>
   <p>Chan Desktop adds your self-hosted gateway by its URL and signs in through the browser; <a href="/manual/gateway/#add">Connect to a gateway</a> has the steps. The gateway carries the connection, with no connect script or control terminal, and <code>cs tunnel</code> works through it.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What happens to a sign-in token Chan Desktop gives back?</summary>
     <ul>
       <li>A desktop gives back a sign-in token it does not keep, as after a cancelled sign-in. The token's audit reads <code>revoked_via_desktop</code>.</li>
       <li>A token given back after it was used also disconnects that account's tunnels and gateway sessions.</li>
@@ -121,7 +121,7 @@ chan-gateway-admin flag grant oauth_login friend@example.com</b></code>
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How do shared links, sessions and revokes behave?</summary>
     <ul>
       <li><strong>Copy link</strong> on your own row shows only while the devserver is online.</li>
       <li>A row under <strong>Shared with me</strong> does not say whether the devserver is online; while it is offline, its link answers not found.</li>
@@ -130,11 +130,4 @@ chan-gateway-admin flag grant oauth_login friend@example.com</b></code>
       <li>Ending someone's sessions leaves their shares in place; they can open the devserver again.</li>
     </ul>
   </details>
-</section>
-
-<section class="manual-block" id="next">
-  <h2><a class="heading-anchor" href="#next">Next</a></h2>
-  <div class="next-cards">
-    <a class="next-card" href="/gateway/wireguard/"><strong>WireGuard</strong><span>Optionally, let desktops reach the proxy nodes through WireGuard.</span></a>
-  </div>
 </section>

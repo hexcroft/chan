@@ -122,20 +122,20 @@
       </thead>
       <tbody>
         <tr><td>Bars alone</td><td>Replies come back in time. They show faded before the first reply.</td></tr>
-        <tr><td>A time, such as <code>850 ms</code> or <code>2.4 s</code></td><td>Slow: a reply has waited 1 s, the last one took 1 s or more, or the last two took 400 ms or more. It shows the longer of the last reply and a wait of 1 s or more. Two replies in a row under 300 ms make it healthy again; while they recover it shows the bars alone, still in the warning colour.</td></tr>
-        <tr><td><code>stalled 8 s</code></td><td>Stalled: a reply has waited 4 s or more with nothing arriving from the devserver in the last 4 s.</td></tr>
-        <tr><td><code>reconnecting 20 s</code></td><td>The connection dropped, or stayed silent until Chan Desktop dropped it, 60 to 90 s into the silence. It counts from the drop, in minutes from 2 minutes on, until a new one answers.</td></tr>
+        <tr><td>A time, such as <code>850 ms</code> or <code>2.4 s</code></td><td>Slow: replies take about a second or longer. A few quick replies in a row make it healthy again; while they recover it shows the bars alone, still in the warning colour.</td></tr>
+        <tr><td><code>stalled 8 s</code></td><td>Stalled: nothing has arrived from the devserver for several seconds.</td></tr>
+        <tr><td><code>reconnecting 20 s</code></td><td>The connection dropped, or stayed silent until Chan Desktop dropped it. It counts from the drop until a new one answers.</td></tr>
       </tbody>
     </table>
   </div>
-  <p>The card in front adds the detail under the devserver's address: a chart across the card of the last 60 checks with a red mark for each missed one, and under it, on one line, the latest, median and worst reply times and, as <strong>Missed</strong>, how many of those checks got no reply; its tooltip gives the count against the checks in the chart and the time of the last contact. On a narrow card the line wraps, Missed first. The mark beside the name says how the connection is doing, with its count where it has one.</p>
+  <p>The card in front adds the detail under the devserver's address: a chart across the card of the recent checks with a red mark for each missed one, and under it, on one line, the latest, median and worst reply times and, as <strong>Missed</strong>, how many of those checks got no reply; its tooltip gives the count against the checks in the chart and the time of the last contact. On a narrow card the line wraps, Missed first. The mark beside the name says how the connection is doing, with its count where it has one. What to do when it stalls or reconnects is in <a href="/manual/troubleshooting/#devserver">Troubleshooting</a>.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What does the connection mark measure, and where?</summary>
     <ul>
       <li>While a connected devserver does not answer, its card lists none of its windows and workspaces and reads <strong>Windows and workspaces show again when the connection recovers.</strong> They come back once it answers. A window that loses its connection meanwhile offers <strong>Show in Computers</strong> on its cover, which brings this card to the front (see <a href="/manual/navigation/#connection">a window's connection health</a>).</li>
-      <li>Chan Desktop checks each devserver once, however many of its windows are open: every 3 s while a Chan Desktop window has the focus, every 20 s otherwise, and once more when Chan Desktop gains the focus and when the Computers screen shows.</li>
+      <li>Chan Desktop checks each devserver once, however many of its windows are open: often while a Chan Desktop window has the focus, less often otherwise, and once more when Chan Desktop gains the focus and when the Computers screen shows.</li>
       <li>The check crosses everything between the two machines, such as an ssh tunnel or a gateway and its tunnel, so a devserver reached through a gateway shows the same marks.</li>
-      <li>A sleep of the local machine does not read as slow or stalled: a check in flight across a sleep is not timed, and neither is a reply that took longer than 45 s. On Windows, a sleep under 45 s across a connection's very first check can show once as a slow reply, which the next two replies clear.</li>
+      <li>A sleep of the local machine does not read as slow or stalled: a check in flight across a sleep is not timed.</li>
       <li>No mark shows on This machine's card, on a devserver that is connecting or disconnected, or in a browser. A devserver that runs a chan too old to answer the check shows none either, except the reconnecting count while its connection is down.</li>
       <li>The mark and a window's cover watch different connections. A window can be covered while its devserver reads healthy, as when the window's own connection or its workspace is gone, and a devserver can read stalled while a window still gets data.</li>
       <li>Privacy mode leaves the mark, its words and the detail shown: they say how the connection is doing and name no machine.</li>
@@ -153,7 +153,7 @@
     <a class="next-card" href="/manual/gateway/"><strong>Connect to a gateway</strong><span>Add a self-hosted gateway, sign in, and open the devservers it publishes.</span></a>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What do the keys, icons and buttons on Computers do?</summary>
     <ul>
       <li>On macOS, <kbd>Cmd+P</kbd> with no Chan Desktop window focused opens a standalone terminal instead.</li>
       <li>On Windows and Linux the window's menu bar shows only while the screen is open.</li>
@@ -173,6 +173,5 @@
   <div class="next-cards">
     <a class="next-card" href="/manual/command-launcher/"><strong>Command launcher</strong><span>Reach any window and run any command from one list.</span></a>
     <a class="next-card" href="/manual/connect/"><strong>Connect from Chan Desktop</strong><span>Add a devserver and open its terminals and workspaces.</span></a>
-    <a class="next-card" href="/manual/standalone/"><strong>Standalone terminal</strong><span>A window with no workspace, with the machine's files and an editor.</span></a>
   </div>
 </section>

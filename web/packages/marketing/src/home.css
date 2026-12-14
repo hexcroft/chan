@@ -105,7 +105,8 @@
 .connection-section .text-link { margin-top: 24px; min-height: 44px; font-size: 14px; }
 .connection-detail { align-self: center; }
 .connection-detail .card-kicker { margin: 0 0 10px; font-size: 11px; }
-.connection-detail .command-copy + .card-kicker { margin-top: 24px; }
+.connection-detail .command-copy + .card-kicker,
+.connection-detail .connection-note + .card-kicker { margin-top: 24px; }
 .connection-detail .command-copy code { align-items: baseline; white-space: normal; font-size: 13px; line-height: 1.7; padding-block: 18px; }
 .connection-detail .command-copy code b { overflow-wrap: anywhere; }
 .connection-detail .command-copy button { width: 40px; height: 40px; }

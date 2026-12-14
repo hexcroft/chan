@@ -32,12 +32,12 @@
           <tbody>
             <tr><td>Name (optional)</td><td>The card's title, also the name <code>chan devserver</code> commands accept.</td></tr>
             <tr><td>Address</td><td>Where Chan Desktop dials: <code>localhost:9901</code>, <code>127.0.0.1:8787</code>, or a full URL with its token, <code>http://host:8787/?t=TOKEN</code>.</td></tr>
-            <tr><td>Connect script (optional)</td><td>A command that brings the devserver up and holds the tunnel open. It runs in a <a href="#control-terminal">control terminal</a>. See <a href="#recipes">Recipes</a>.</td></tr>
+            <tr><td>Connect script (optional)</td><td>A command that brings the devserver up and holds the tunnel open. It runs in a <a href="#control-terminal">control terminal</a>. Copy one for <a href="/devserver/#ssh">ssh</a> or <a href="/devserver/#et">Eternal Terminal</a>, or see <a href="#recipes">Recipes</a> for Lima, WSL and a direct address.</td></tr>
             <tr><td>Auto-hide control terminal on success</td><td>Tick it to hide the control terminal once connected.</td></tr>
           </tbody>
         </table>
       </div>
-      <p id="address-token"><strong>Which token does the Address need?</strong> With an ssh or Eternal Terminal <a href="#recipes">recipe</a>, none: the connect script supplies it. Connecting directly to another machine, paste its full address with the token, <code>http://host:8787/?t=TOKEN</code>. With no script and no token, only a loopback address such as <code>127.0.0.1:8787</code> connects, to the devserver on the local machine. When you edit a devserver that has a saved token and change the scheme, host or port, paste the new address's token, or end the address with an empty <code>?t=</code> to clear the saved one: the form refuses a bare new address. A new name, or a bare address with the same scheme, host and port, keeps the saved token.</p>
+      <p id="address-token"><strong>Which token does the Address need?</strong> With an <a href="/devserver/#connect">ssh or Eternal Terminal</a> connect script, none: the script supplies it. Connecting directly to another machine, paste its full address with the token, <code>http://host:8787/?t=TOKEN</code>. With no script and no token, only a loopback address such as <code>127.0.0.1:8787</code> connects, to the devserver on the local machine. When you edit a devserver that has a saved token and change the scheme, host or port, paste the new address's token, or end the address with an empty <code>?t=</code> to clear the saved one: the form refuses a bare new address. A new name, or a bare address with the same scheme, host and port, keeps the saved token.</p>
     </li>
     <li>
       <h3>Add and connect</h3>
@@ -52,15 +52,13 @@
 
 <section class="manual-block" id="recipes">
   <h2><a class="heading-anchor" href="#recipes">Recipes</a></h2>
-  <p>Copy the Address and Connect script for your route. Replace <code>user@host</code> with your ssh destination.</p>
+  <p>For ssh and Eternal Terminal, copy the Address and Connect script from the <a href="/devserver/#ssh">ssh</a> and <a href="/devserver/#et">Eternal Terminal</a> examples. For the other routes:</p>
   <div class="manual-table-wrap">
     <table class="manual-table">
       <thead>
         <tr><th>Route</th><th>Address</th><th>Connect script</th></tr>
       </thead>
       <tbody>
-        <tr><td>ssh</td><td><code>localhost:9901</code></td><td><code>ssh -L localhost:9901:127.0.0.1:8787 user@host '~/.local/bin/chan devserver join --port 8787'</code></td></tr>
-        <tr><td>Eternal Terminal</td><td><code>localhost:9901</code></td><td><code>et --tunnel 9901:8787 --command '~/.local/bin/chan devserver join --port 8787' user@host</code></td></tr>
         <tr><td>Lima, from macOS</td><td><code>localhost:8787</code></td><td><code>limactl shell default ~/.local/bin/chan devserver join</code></td></tr>
         <tr><td>WSL, from Windows</td><td><code>localhost:8787</code></td><td><code>wsl ~/.local/bin/chan devserver join</code></td></tr>
         <tr><td>Direct: LAN, a VM or container port</td><td><code>http://host:8787/?t=TOKEN</code></td><td>None</td></tr>
@@ -68,8 +66,6 @@
     </table>
   </div>
   <ul>
-    <li><code>9901</code> is the tunnel's local end and must match the Address; <code>8787</code> is the devserver's port. For a second devserver, pick another free local port and use it in both.</li>
-    <li>Eternal Terminal must be installed on both machines: see its <a href="https://eternalterminal.dev/usermanual/">setup guide</a>.</li>
     <li>For a direct address, bind the devserver where the local machine reaches it, or publish its port, and copy the URL from <code>chan devserver status</code> there.</li>
   </ul>
 </section>
@@ -158,7 +154,7 @@
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What can go wrong when connecting a devserver?</summary>
     <ul>
       <li>Keep connect scripts in the foreground, as the form's tip says (<code>ssh -N</code>). A script that exits cleanly right after connecting, such as one that starts a background tunnel, leaves the connection up; one that exits cleanly later disconnects.</li>
       <li>A token in the Address is stored and wins over the one the script prints, so a script can be only the tunnel, such as <code>ssh -N -L ...</code>, to a devserver already running as a service. After <code>rotate-token</code>, edit the devserver and paste the new URL.</li>

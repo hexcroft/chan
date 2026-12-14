@@ -67,9 +67,9 @@
     <li><strong>Chan is still shutting down</strong>: wait for that copy to exit, or end its process, then start again.</li>
   </ul>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What happens when I start Chan Desktop twice?</summary>
     <ul>
-      <li>While the running copy is still starting, a second start opens nothing more: its windows are on their way. On Windows, a newer build started while an older copy is still starting, or while all of the older copy's handoff connections stay busy for five seconds, can run as a second copy beside it.</li>
+      <li>While the running copy is still starting, a second start opens nothing more: its windows are on their way. On Windows, a newer build started while an older copy is still starting, or while all of the older copy's handoff connections stay busy, can run as a second copy beside it.</li>
       <li>Each Windows account runs a copy of its own.</li>
       <li>On Windows a start waits up to 30 seconds for a copy that is still starting.</li>
       <li>Started from a terminal, a start that fails prints the reason there instead of showing a dialog, and exits with status 1.</li>
@@ -93,12 +93,12 @@
     <li><strong>Reconnecting</strong>: wait, press <strong>Show in Computers</strong> to see how the devserver's connection is doing, or, once the drop has lasted 8 s, press <strong>Restart connection</strong> to run the script again, or <strong>Abandon</strong> (see <a href="/manual/navigation/#connection">connection health</a>).</li>
     <li><strong>Process exited</strong>: read why in the control terminal, close it with <kbd>Ctrl+D</kbd>, and connect again.</li>
     <li><strong>Connection lost</strong>: press <kbd>o</kbd> on the card to disconnect, then again to connect.</li>
-    <li><strong>Did not come up in time</strong>: check that the Address matches the local end of the script's tunnel, as in the <a href="/manual/connect/#recipes">recipes</a>.</li>
+    <li><strong>Did not come up in time</strong>: check that the Address matches the local end of the script's tunnel, as in the <a href="/devserver/#connect">ssh and Eternal Terminal examples</a>.</li>
     <li><strong>Protocol or token</strong>: update the older side. After <code>rotate-token</code>, open the URL <code>chan devserver status</code> prints, or paste it into the devserver's Address.</li>
     <li><strong>A new address needs its token</strong> or <strong>has no stored token</strong>: give the Address its token, as <a href="/manual/connect/#address-token">Which token does the Address need?</a> explains.</li>
   </ul>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What else fixes a devserver connection?</summary>
     <ul>
       <li>An ssh tunnel dies when the laptop sleeps or the network changes; Eternal Terminal reconnects across both.</li>
       <li>To update a devserver, run <code>chan upgrade</code>, then <code>chan devserver restart</code>, on its machine.</li>
@@ -128,7 +128,7 @@
     <li><strong>Live terminals</strong>: close them first. <strong><code>--no-settings</code></strong>: add <code>--standalone</code>. <strong>Several devservers</strong>: add <code>--devserver=PORT</code>.</li>
   </ul>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>Why is a workspace locked, refused or still running?</summary>
     <ul>
       <li>A foreground <code>chan devserver run</code> shares <code>~/.chan</code> with Chan Desktop, so a workspace Chan Desktop serves shows there as Locked. Give it its own <code>CHAN_HOME</code>.</li>
       <li>The repository refusal exits with status 70 and prints both commands to run.</li>
@@ -156,7 +156,7 @@
     <li>The <code>chan</code> package's <code>chan-term</code>, <code>chan-files</code> and <code>chan-edit</code> need Chan Desktop running and a display.</li>
   </ul>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>Why might the defaults still not open Chan Desktop?</summary>
     <ul>
       <li>xdg-utils 1.1 reads only <code>~/.config/mimeapps.list</code>.</li>
       <li>With <code>CHAN_NO_DESKTOP_HANDOFF</code> set, these commands open nothing and say so; unset it.</li>
@@ -173,7 +173,7 @@
     <li><strong>Close</strong> closes the tab.</li>
   </ul>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>Do I have to press Retry in every terminal?</summary>
     <ul>
       <li>When another terminal in the window loads its view, every terminal with a Retry tries again, so a fetch that failed for all of them takes one Retry.</li>
     </ul>

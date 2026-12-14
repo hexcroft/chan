@@ -6,7 +6,7 @@
 <section class="manual-block" id="can-do">
   <h2><a class="heading-anchor" href="#can-do">What you can do</a></h2>
   <ul class="can-do">
-    <li>See a workspace as one tree, its root at the bottom, with the links, tags, mentions and languages of its files drawn over it. The root sits halfway across, 56 px above the tab's bottom edge, rising when files wrap below it so every node stays on screen.</li>
+    <li>See a workspace as one tree, its root at the bottom, with the links, tags, mentions and languages of its files drawn over it. The root sits near the bottom, halfway across, and rises when files wrap below it so every node stays on screen.</li>
     <li>Select a file, tag, mention, contact or language to see what refers to it and what it refers to.</li>
     <li>Open and close directories in place, as in a file browser.</li>
     <li>Raise the depth to open more levels below a directory or follow more hops of references.</li>
@@ -109,9 +109,9 @@
     <div class="shot-placeholder-frame" data-shot="graph-depth" data-shot-kind="clip">clip to capture<small>the workspace root selected, right-click, drag Depth from 1 to 3 and release, and the tree opens three levels, then back to 1; select a top-level Markdown file whose links lead on to files in closed directories, and raise its Depth from 1 to 2: those files appear, dimmed, with their directories</small></div>
   </figure>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What does the graph draw, and when does it refresh?</summary>
     <ul>
-      <li>In the workspace graph, automatic fit and scroll zoom go no further out than a zoom of 0.15, so a tree too large for that runs past an edge.</li>
+      <li>In the workspace graph, automatic fit and scroll zoom stop at a smallest zoom, so a tree too large for it runs past an edge.</li>
       <li>Each filter (tag, contact, language, media, folder, markdown, source) hides or shows one kind of node; all are on in a graph tab you open. The command launcher's <strong>Filters</strong> lists the same.</li>
       <li>While a graph tab is focused the command launcher also has <strong>Select workspace</strong>, <strong>Copy graph link</strong> and <strong>Reload graph</strong>.</li>
       <li>The status bar counts the nodes and edges shown out of those loaded, and reads <strong>indexing…</strong> while the index is not ready.</li>
@@ -122,7 +122,7 @@
       <li>Changes reported by the workspace refresh the affected directories. If another directory takes an opened directory's name, its files appear without <strong>Reload graph</strong>.</li>
       <li>A directory git ignores that the graph still draws, such as an ignored <code>out/</code>, is drawn as the tab last read it, until <strong>Reload graph</strong> or until the tab reads the whole tree again, as after a branch switch.</li>
       <li>Directories the workspace excludes, by default <code>node_modules</code>, <code>build</code>, <code>dist</code> and <code>target</code> among others, are not drawn, nor are <code>.git</code> and <code>.chan</code>.</li>
-      <li>When a read reports that an opened directory below the workspace root is removed or replaced by a file, the tab clears the contents it drew below that directory. When a directory's read fails in another way, the other directories stay visible, and the tab retries that directory once, when the tab is shown and the workspace graph has finished loading. Recovered directories appear as the retries progress, without waiting for every retry to finish. If it still cannot read the directory and the workspace graph does not include it, a message names it without dimming the graph. A failure to read the workspace root shows an error over a dimmed graph; a missing root clears the graph.</li>
+      <li>When a read reports that an opened directory below the workspace root is removed or replaced by a file, the tab clears the contents it drew below that directory. When a directory's read fails in another way, the other directories stay visible and the tab tries that directory again; if it still cannot read it, a message names it without dimming the graph. A failure to read the workspace root shows an error over a dimmed graph; a missing root clears the graph.</li>
       <li><a href="/manual/search/#terminal-search"><code>cs search --from</code></a> walks what the graph shows for a node, but follows neither symlinks nor hardlinks.</li>
     </ul>
   </details>
