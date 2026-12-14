@@ -20,4 +20,8 @@ Three desktop follow-ups from the phone lane's reviews, each small:
 
 - A test with a tenant host carrying each refused character is rejected before `add_capability`. A forwarded event emitted while another thread emits reaches the panel without a later emit. The comment matches the code.
 
-Next: build.
+## Landed
+
+Landed on `main` at `5bfdc67ff` (changes `e6c603c8f`, `1c6b6b4fd`). `desktop/src-tauri/src/runtime_capability.rs` now validates domain hosts against ASCII alphanumerics plus `.`, `-`, and `_`, escapes IPv6 literal colons as `\:` inside `RemoteUrlPattern` with self-match verification, and deduplicates `mint_exact_origin_grant` on the canonical unescaped origin. `desktop/src-tauri/src/launcher_panel.rs` removes `launcher_panel::install` and its `listen_any` forwarding loop in favor of runtime-generic `launcher_panel::emit_event`, delivering serialized payloads directly to mounted launcher panels on the main thread while also publishing them via `app.emit_str`, with all ten production emit sites of `FORWARDED_EVENTS` across `main.rs`, `gateway.rs`, `privacy.rs`, and `window_watcher_wiring.rs` routed through it. `abandon_devserver_for_window` in `desktop/src-tauri/src/main.rs` drops the unused `devserver-abandon` emit and aligns its doc comment with `teardown_devserver_connection`. Verified with capability metacharacter and IPv6 tests, a deterministic Tauri emit-contention test proving immediate launcher delivery before a held listener lock releases, 171 targeted `chan-desktop` tests, `cargo fmt --check`, `cargo clippy -p chan-desktop --all-targets -- -D warnings`, and `make check-windows-test-target`.
+
+Next: closed.
