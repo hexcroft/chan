@@ -1189,11 +1189,6 @@ export function setTerminalMetadataDraft(
   tab.terminalMetadataError = undefined;
 }
 
-export function resetTerminalMetadataDraft(tab: TerminalTab): void {
-  tab.terminalMetadataDraft = undefined;
-  tab.terminalMetadataError = undefined;
-}
-
 /// Apply an authoritative broadcast group to the tab mirror. A blank value
 /// normalizes to `default` so every local broadcast decision has a group.
 export function setTerminalGroup(t: TerminalTab, group: string): void {
@@ -2645,12 +2640,6 @@ export function setTerminalBroadcastEnabled(tab: TerminalTab, enabled: boolean):
   applyTerminalBroadcastMembers(members);
 }
 
-export function toggleActiveTerminalBroadcast(): void {
-  const tab = activeTerminalTab();
-  if (!tab) return;
-  setTerminalBroadcastEnabled(tab, !tab.broadcastEnabled);
-}
-
 export function setTerminalBroadcastTarget(
   tab: TerminalTab,
   targetId: string,
@@ -3117,14 +3106,6 @@ export function clearTerminalSession(tab: TerminalTab, retainProgramStatus = fal
 
 export function allTerminalTabs(): TerminalTab[] {
   return terminalTabsIn(layout);
-}
-
-/// Find a TerminalTab by its chan-server session id. Used by the team
-/// orchestrator to locate the tab and populate its team-work buffer.
-/// Returns null when no matching tab is open; the orchestrator silently
-/// skips the lead-prompt step in that case.
-export function findTerminalBySession(sessionId: string): TerminalTab | null {
-  return terminalTabsBySession(sessionId)[0] ?? null;
 }
 
 function terminalTabsBySession(sessionId: string): TerminalTab[] {
@@ -5997,11 +5978,6 @@ function killStagedTerminalSessions(): void {
       }
     }
   }
-}
-
-export function clearPaneModeSpawnIntent(): void {
-  if (paneMode.stale) return;
-  paneMode.spawnIntent = null;
 }
 
 type Direction = "left" | "right" | "up" | "down";

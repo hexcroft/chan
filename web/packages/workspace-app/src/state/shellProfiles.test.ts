@@ -51,23 +51,6 @@ describe("shell profile store", () => {
     expect(store.shellProfilesLoaded()).toBe(true);
   });
 
-  test("a stale profile id still labels, falling back to the id", async () => {
-    terminalShells.mockResolvedValue({
-      profiles: [
-        { id: "git-bash", name: "Git Bash", program: "C:/Git/bin/bash.exe", kind: "posix", source: "discovered" },
-      ],
-      default_profile: null,
-    });
-    const store = await freshStore();
-    await store.ensureShellProfiles();
-
-    expect(store.shellProfileLabel("git-bash")).toBe("Git Bash");
-    // A tab restored from a hash can name a profile this machine no longer
-    // has; showing the raw id beats showing nothing.
-    expect(store.shellProfileLabel("wsl:Removed")).toBe("wsl:Removed");
-    expect(store.shellProfileLabel(undefined)).toBeNull();
-  });
-
   test("reload drops the cache and refetches", async () => {
     terminalShells.mockResolvedValue({ profiles: [], default_profile: null });
     const store = await freshStore();

@@ -1,3 +1,5 @@
+// @vitest-environment node
+
 import { describe, expect, it } from "vitest";
 import { shallowestFileDepth } from "./depth";
 import type { GraphViewNode } from "../api/types";

@@ -1,3 +1,5 @@
+// @vitest-environment node
+
 import { expect, test } from "vitest";
 import { limitCanvas } from "./drawBudget";
 import type { CanvasEdge } from "./canvasNodes";

@@ -73,12 +73,3 @@ export function reloadShellProfiles(): Promise<void> {
   inflight = null;
   return ensureShellProfiles();
 }
-
-/// Display name for a profile id, for a tab tooltip or indicator. Falls back to
-/// the raw id when the profile is unknown -- a tab restored from a hash can
-/// name a profile this machine no longer has, and showing the id beats showing
-/// nothing.
-export function shellProfileLabel(id: string | undefined): string | null {
-  if (!id) return null;
-  return profiles.find((p) => p.id === id)?.name ?? id;
-}
