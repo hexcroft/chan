@@ -63,6 +63,7 @@ beforeEach(async () => {
   // frame would run those measures inside an update.
   globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) =>
     setTimeout(() => cb(0), 0) as unknown as number) as typeof requestAnimationFrame;
+  globalThis.cancelAnimationFrame = ((id: number) => clearTimeout(id)) as typeof cancelAnimationFrame;
   installDemoWorkspace({
     metadata: { workspaceRoot: "demo", label: "demo", generatedAt: 1, fileCount: 3, textCount: 3 },
     files: [

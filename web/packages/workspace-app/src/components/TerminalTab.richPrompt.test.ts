@@ -91,6 +91,7 @@ beforeEach(() => {
   // synchronous frame would run those measures inside an update.
   globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) =>
     setTimeout(() => cb(0), 0) as unknown as number) as typeof requestAnimationFrame;
+  globalThis.cancelAnimationFrame = ((id: number) => clearTimeout(id)) as typeof cancelAnimationFrame;
 });
 
 afterEach(() => {
