@@ -106,6 +106,34 @@ describe("the native dialog matcher", () => {
     }
   });
 
+  test("reads a call past a regex literal holding comment markers", () => {
+    const check = `const invalidName = /[/*?]/;\nif (invalidName.test("a/b")) window.alert("Invalid name");\n`;
+    expect(nativeDialogCalls("./x.ts", check)).toEqual(["./x.ts:2"]);
+    const thenComment = `${check}/* a real block comment: the confirm (prose) */\nconst done = true;\n`;
+    expect(nativeDialogCalls("./x.ts", thenComment)).toEqual(["./x.ts:2"]);
+    for (const source of [
+      "const tick = /[`]/;\n// the confirm (prose)\n",
+      `function f() { return /"\\/\\//.test(x); } // the alert (prose)`,
+    ]) {
+      expect(nativeDialogCalls("./x.ts", source), source).toEqual([]);
+    }
+  });
+
+  test("still reads division as division", () => {
+    for (const source of [
+      `const half = total / 2; // the confirm (prose)`,
+      `const r = a / b / c; /* the alert (prose) */`,
+    ]) {
+      expect(nativeDialogCalls("./x.ts", source), source).toEqual([]);
+    }
+  });
+
+  test("blanks nothing after a comment opener with no closer", () => {
+    for (const source of [`const a = 1; /* never closed\nalert("x");\n`, `<!-- never closed\nalert("x");\n`]) {
+      expect(nativeDialogCalls("./x.ts", source), source).toEqual(["./x.ts:2"]);
+    }
+  });
+
   test("reports each call's line through strings, templates and comments", () => {
     const source = [
       `const url = "https://chan.app"; // confirm (prose)`,

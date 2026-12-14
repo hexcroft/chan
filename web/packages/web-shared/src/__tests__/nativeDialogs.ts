@@ -4,9 +4,10 @@
 // no_native_dialogs test scans its shipped sources with this matcher.
 //
 // It reads text, not a syntax tree. Shapes it is known to misread: a regex
-// literal holding an unescaped `/*` or `//` (`/[/*]/`) starts a comment, and
-// one holding a quote or a backtick starts a string, as an unmatched quote in
-// a component's markup does; a string ends at its line.
+// literal after `)`, `]`, `}`, `<`, `>` or a name other than a keyword is
+// read as division, so a `/*`, `//`, quote or backtick in it is taken for
+// what it would be in code; a quote in a component's markup opens a string
+// that ends at its line. A comment opener with no closer blanks nothing.
 
 /// Bare, or qualified by the global object (`window.`, `globalThis.`,
 /// `self.`). A leading dot or word character means it is somebody else's
@@ -60,10 +61,15 @@ function withoutComments(text: string): string {
       // Only a regex literal escapes in code: `\/` is not a comment.
       i += 2;
     } else if (c === "/" && text[i + 1] === "*") {
+      // An opener with no closer is not a comment: blanking to the end of
+      // the file would hide every call after it.
       const close = text.indexOf("*/", i + 2);
-      const stop = close < 0 ? end : close + 2;
-      blank(i, stop);
-      i = stop;
+      if (close < 0) {
+        i += 2;
+      } else {
+        blank(i, close + 2);
+        i = close + 2;
+      }
     } else if (c === "/" && text[i + 1] === "/" && text[i - 1] !== ":") {
       const newline = text.indexOf("\n", i);
       const stop = newline < 0 ? end : newline;
@@ -71,9 +77,15 @@ function withoutComments(text: string): string {
       i = stop;
     } else if (c === "<" && text.startsWith("<!--", i)) {
       const close = text.indexOf("-->", i + 4);
-      const stop = close < 0 ? end : close + 3;
-      blank(i, stop);
-      i = stop;
+      if (close < 0) {
+        i += 4;
+      } else {
+        blank(i, close + 3);
+        i = close + 3;
+      }
+    } else if (c === "/" && regexMayStart(out, i)) {
+      // A regex literal is passed over whole: `/[/*?]/` holds no comment.
+      i = regexEnd(text, i) ?? i + 1;
     } else if (c === '"' || c === "'") {
       i = quotedEnd(text, i);
     } else if (c === "`") {
@@ -95,6 +107,49 @@ function withoutComments(text: string): string {
     }
   }
   return out.join("");
+}
+
+/// The keywords after which a `/` opens a regex literal, not a division.
+const REGEX_AFTER_WORD = new Set([
+  "return", "typeof", "case", "in", "of", "delete", "void", "throw", "new",
+  "instanceof", "yield", "await", "else", "do",
+]);
+
+/// Whether the `/` at `at` can open a regex literal, judged by the code
+/// before it (`out`, with the comments so far already blank): the start of
+/// the text, an operator, an opening bracket, a comma or a keyword. After a
+/// name, a number, `)` or `]` it divides; `<`, `>` and `}` are left out so a
+/// component's markup (`</p>`, `{a}/{b}`) is not read as one.
+function regexMayStart(out: string[], at: number): boolean {
+  let k = at - 1;
+  while (k >= 0 && /\s/.test(out[k])) k--;
+  if (k < 0) return true;
+  if ("(,=:[!&|?{;+-*%~^".includes(out[k])) return true;
+  if (!/[\w$]/.test(out[k])) return false;
+  let start = k;
+  while (start > 0 && /[\w$]/.test(out[start - 1])) start--;
+  return REGEX_AFTER_WORD.has(out.slice(start, k + 1).join(""));
+}
+
+/// Past the regex literal opening at `start`, or null when no closing `/`
+/// comes before the end of the line. A `/` inside a character class does
+/// not close it.
+function regexEnd(text: string, start: number): number | null {
+  let inClass = false;
+  let k = start + 1;
+  while (k < text.length) {
+    const c = text[k];
+    if (c === "\\") {
+      k += 2;
+      continue;
+    }
+    if (c === "\n") return null;
+    if (c === "/" && !inClass) return k + 1;
+    if (c === "[") inClass = true;
+    else if (c === "]") inClass = false;
+    k++;
+  }
+  return null;
 }
 
 /// Where the quoted string opening at `start` ends: past its closing quote,
