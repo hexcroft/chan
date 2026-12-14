@@ -20,6 +20,8 @@
 
   import { api } from "../api/client";
   import type { LanguageGraphDetail } from "../api/types";
+  import { directoryLabels } from "../graph/languageTree";
+  import type { LanguageInspectorReport } from "../graph/languageView.svelte";
   import { fmtCost, fmtDevs, fmtMonths } from "../state/format";
 
   /// Directory rows shown initially and added per "Load more" click.
@@ -30,6 +32,7 @@
     label,
     files,
     code,
+    report,
     onSetAsScope,
     onOpenDirectory,
   }: {
@@ -37,6 +40,8 @@
     label: string;
     files?: number;
     code?: number;
+    /// GraphPanel owns the request while the language is on the canvas.
+    report?: LanguageInspectorReport;
     /// "Graph from here" handler. When unset (e.g. a host that has
     /// no graph to re-scope) the button is suppressed.
     onSetAsScope?: () => void;
@@ -45,8 +50,10 @@
     onOpenDirectory?: (path: string) => void;
   } = $props();
 
-  let detail = $state<LanguageGraphDetail | null>(null);
-  let detailError = $state(false);
+  let fetched = $state.raw<LanguageGraphDetail | null>(null);
+  let failed = $state(false);
+  const detail = $derived(report ? report.detail : fetched);
+  const detailError = $derived(report ? !!report.error : failed);
   let dirShown = $state(DIR_PAGE);
 
   $effect(() => {
@@ -54,24 +61,26 @@
     // the race where a fast language switch resolves the older
     // request after the newer one.
     const lang = language;
-    detail = null;
-    detailError = false;
     dirShown = DIR_PAGE;
+    if (report) return;
+    fetched = null;
+    failed = false;
     let stale = false;
     api
       .languageGraph({ language: lang })
       .then((res) => {
-        if (!stale) detail = res.detail ?? null;
+        if (!stale) fetched = res.detail ?? null;
       })
       .catch(() => {
-        if (!stale) detailError = true;
+        if (!stale) failed = true;
       });
     return () => {
       stale = true;
     };
   });
 
-  const visibleDirectories = $derived((detail?.directories ?? []).slice(0, dirShown));
+  const visibleDirectories = $derived((report?.ranked ?? detail?.directories ?? []).slice(0, dirShown));
+  const labels = $derived(directoryLabels(visibleDirectories.map((d) => d.path)));
   const hiddenDirectoryCount = $derived((detail?.directories.length ?? 0) - dirShown);
 </script>
 
@@ -126,9 +135,9 @@
                 title={dir.path || "/"}
                 aria-label={dir.path || "/"}
                 onclick={() => onOpenDirectory(dir.path)}
-              >{dir.label}</button>
+              >{labels.get(dir.path)}</button>
             {:else}
-              <span class="dir-name-static" title={dir.path || "/"}>{dir.label}</span>
+              <span class="dir-name-static" title={dir.path || "/"}>{labels.get(dir.path)}</span>
             {/if}
             <span class="dir-files">{dir.files} file{dir.files === 1 ? "" : "s"}</span>
             <span class="dir-sloc">{dir.code.toLocaleString()} SLOC</span>

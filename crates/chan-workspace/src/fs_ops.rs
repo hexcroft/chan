@@ -842,8 +842,26 @@ pub fn walk_workspace_scoped<'a>(
 ) -> impl Iterator<Item = DirEntry> + 'a {
     #[cfg(any(test, feature = "test-hooks"))]
     crate::workspace::listing_limit_test_hooks::record_walk_built(root);
+    walk_scoped(root, policy, usize::MAX)
+}
+
+/// The scoped walk's first level alone, with no metadata collection. This
+/// lets a reader draw the root before descending into its first subtree.
+pub fn walk_workspace_level_scoped<'a>(
+    root: &'a Path,
+    policy: &'a IndexScopePolicy,
+) -> impl Iterator<Item = DirEntry> + 'a {
+    walk_scoped(root, policy, 1)
+}
+
+fn walk_scoped<'a>(
+    root: &'a Path,
+    policy: &'a IndexScopePolicy,
+    depth: usize,
+) -> impl Iterator<Item = DirEntry> + 'a {
     WalkDir::new(root)
         .min_depth(1)
+        .max_depth(depth)
         .follow_links(false)
         .same_file_system(true)
         .into_iter()

@@ -325,6 +325,9 @@ export function createDemoFetch(
         { type: "done" },
       ]);
     }
+    if (path === "/api/graph/languages" && method === "GET") {
+      return json(reports.language(qs.get("language") ?? "", qs.get("files_under"), Number(qs.get("offset"))));
+    }
     if (path === "/api/links" && method === "GET") {
       return json([]);
     }
@@ -417,7 +420,10 @@ export function createDemoFetch(
       });
     }
     if (path === "/api/indexing/state" && method === "GET") {
-      return json({ root: "", nodes: [] });
+      return ndjson([
+        { type: "meta", root: "", activity: "idle", mode: "replace", file: null },
+        { type: "done", revision: "demo" },
+      ]);
     }
     if (path === "/api/health" && method === "GET") {
       return json({

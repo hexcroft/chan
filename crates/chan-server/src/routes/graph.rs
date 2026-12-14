@@ -29,6 +29,7 @@
 //! otherwise, up to one cap of them indexed, so about two caps' worth of
 //! nodes and edges, where under the cap files and folders share one.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
@@ -515,6 +516,18 @@ pub struct LanguageGraphParams {
     depth: u32,
     #[serde(default)]
     language: Option<String>,
+    /// A page of matching files in this subtree, including the workspace
+    /// root when supplied as the empty string.
+    #[serde(default)]
+    files_under: Option<String>,
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Serialize)]
+struct LanguageFiles {
+    paths: Vec<String>,
+    more: bool,
 }
 
 #[derive(Serialize)]
@@ -653,10 +666,10 @@ impl TreeWalk {
     /// Walk the workspace's tree once. Over the listing cap the listing's
     /// partial result is gone before the directories are walked, so the
     /// load holds at most one cap's worth of walked paths at a time.
-    fn of(workspace: &chan_workspace::Workspace) -> Self {
+    fn of(workspace: &chan_workspace::Workspace, cancel: Option<&AtomicBool>) -> Self {
         #[cfg(test)]
         tree_walks::record(workspace.root(), tree_walks::Walk::Listing);
-        match workspace.list_tree_filtered_unified() {
+        match workspace.list_tree_filtered_unified_cancelable(cancel) {
             Ok(entries) => {
                 let mut files = std::collections::BTreeSet::new();
                 let mut dirs = std::collections::BTreeSet::new();
@@ -670,7 +683,7 @@ impl TreeWalk {
                 TreeWalk::Listed { files, dirs }
             }
             Err(chan_workspace::ChanError::ListingTooLarge { .. }) => TreeWalk::OverCap {
-                dirs: walk_directories(workspace, directory_walk_limit(workspace.root())),
+                dirs: walk_directories(workspace, directory_walk_limit(workspace.root()), cancel),
             },
             Err(_) => TreeWalk::Failed,
         }
@@ -717,6 +730,7 @@ fn directory_walk_limit(root: &std::path::Path) -> usize {
 fn walk_directories(
     workspace: &chan_workspace::Workspace,
     limit: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Option<std::collections::BTreeSet<String>> {
     #[cfg(test)]
     tree_walks::record(workspace.root(), tree_walks::Walk::Directories);
@@ -724,6 +738,9 @@ fn walk_directories(
     let policy = workspace.scope_policy();
     let mut dirs = std::collections::BTreeSet::new();
     for entry in chan_workspace::fs_ops::walk_workspace_scoped(root, &policy) {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return None;
+        }
         if !entry.file_type().is_dir() {
             continue;
         }
@@ -1200,6 +1217,7 @@ fn language_detail_scoped(
     workspace: &chan_workspace::Workspace,
     files: &[ReportFileStats],
     language: &str,
+    cancel: Option<&AtomicBool>,
 ) -> chan_workspace::Result<LanguageDetailResponse> {
     let filter = language.to_lowercase();
     let paths: Vec<String> = files
@@ -1207,7 +1225,7 @@ fn language_detail_scoped(
         .filter(|f| !f.language.trim().is_empty() && language_matches(&f.language, &filter))
         .map(|f| f.path.clone())
         .collect();
-    let scoped = workspace.report_for_files(&paths)?;
+    let scoped = workspace.report_for_files_cancelable(&paths, cancel)?;
     Ok(build_language_detail(
         &scoped.files,
         language,
@@ -1660,8 +1678,8 @@ fn merge_filesystem_layer(
     nodes: &mut std::collections::BTreeMap<String, GraphNodeView>,
     edges: &mut Vec<GraphEdgeView>,
 ) -> Result<(), super::fs_graph::FsGraphError> {
-    let report_buckets = report_buckets_for_graph(workspace);
-    let walk = TreeWalk::of(workspace);
+    let report_buckets = report_buckets_for_graph(workspace, None);
+    let walk = TreeWalk::of(workspace, None);
     merge_filesystem_layer_with_buckets(workspace, p, &walk, nodes, edges, &report_buckets)
 }
 
@@ -1754,9 +1772,13 @@ fn merge_filesystem_layer_with_buckets(
 
 fn report_buckets_for_graph(
     workspace: &chan_workspace::Workspace,
+    cancel: Option<&AtomicBool>,
 ) -> std::collections::HashMap<String, ReportFileBucket> {
+    if !workspace.reports_enabled().unwrap_or(false) {
+        return std::collections::HashMap::new();
+    }
     workspace
-        .report()
+        .report_cancelable(cancel)
         .map(|r| {
             r.files
                 .into_iter()
@@ -1800,7 +1822,7 @@ fn stamp_contact_kinds(
 
 fn merge_language_layer(
     workspace: &chan_workspace::Workspace,
-    _p: &GraphParams,
+    cancel: Option<&AtomicBool>,
     nodes: &mut std::collections::BTreeMap<String, GraphNodeView>,
     edges: &mut Vec<GraphEdgeView>,
 ) -> chan_workspace::Result<()> {
@@ -1849,7 +1871,10 @@ fn merge_language_layer(
     // Language-node `files`/`code` counts aggregate only over the
     // file nodes actually rendered.
 
-    let report = workspace.report()?;
+    if !workspace.reports_enabled()? {
+        return Ok(());
+    }
+    let report = workspace.report_cancelable(cancel)?;
     let language_by_path: std::collections::HashMap<&str, &str> = report
         .files
         .iter()
@@ -1915,6 +1940,15 @@ fn merge_language_layer(
     Ok(())
 }
 
+/// Owned by the response, so dropping the body also stops work between sends.
+struct CancelScan(Arc<AtomicBool>);
+
+impl Drop for CancelScan {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 pub async fn api_language_graph(
     State(state): State<Arc<AppState>>,
     Query(p): Query<LanguageGraphParams>,
@@ -1923,14 +1957,49 @@ pub async fn api_language_graph(
         Ok(workspace) => workspace,
         Err(error) => return err_state(&error),
     };
+    // A closed tab can leave the initial report scan running on the
+    // blocking pool. Let the workspace stop the walk on disconnect.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _guard = CancelScan(Arc::clone(&cancel));
     blocking_response("language graph", move || {
-        let report = match workspace.report() {
+        match workspace.reports_enabled() {
+            Ok(true) => {}
+            Ok(false) => return err(StatusCode::CONFLICT, "Code reports are disabled".into()),
+            Err(e) => return err_from(&e),
+        }
+        if let Some(dir) = p.files_under {
+            let Some(language) = p.language.filter(|s| !s.is_empty()) else {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "files_under requires a language".into(),
+                );
+            };
+            let report = match workspace.report_for_prefix_cancelable(&dir, Some(&cancel)) {
+                Ok(r) => r,
+                Err(e) => return err_from(&e),
+            };
+            // The scoped report is already sorted by path, including over
+            // the workspace graph's listing cap.
+            let filter = language.to_lowercase();
+            let mut matches = report
+                .files
+                .into_iter()
+                .filter(|f| language_matches(&f.language, &filter))
+                .skip(p.offset);
+            let paths = matches.by_ref().take(128).map(|f| f.path).collect();
+            return Json(LanguageFiles {
+                paths,
+                more: matches.next().is_some(),
+            })
+            .into_response();
+        }
+        let report = match workspace.report_cancelable(Some(&cancel)) {
             Ok(r) => r,
             Err(e) => return err_from(&e),
         };
         let mut graph = build_language_graph(&report.files, p.depth, p.language.as_deref());
         if let Some(language) = p.language.as_deref() {
-            match language_detail_scoped(&workspace, &report.files, language) {
+            match language_detail_scoped(&workspace, &report.files, language, Some(&cancel)) {
                 Ok(detail) => graph.detail = Some(detail),
                 Err(e) => return err_from(&e),
             }
@@ -1985,7 +2054,7 @@ pub async fn api_graph(
 
 /// Whether a request's `Accept-Encoding` takes a gzip answer: its `gzip`
 /// coding, or else its `*`, with a quality above zero.
-fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
+pub(super) fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
     let mut gzip = None;
     let mut any = None;
     for value in headers.get_all(header::ACCEPT_ENCODING) {
@@ -2158,6 +2227,7 @@ fn api_graph_sync(workspace: Arc<chan_workspace::Workspace>, p: GraphParams) -> 
 fn stream_graph_sync<F>(
     workspace: Arc<chan_workspace::Workspace>,
     p: GraphParams,
+    cancel: &AtomicBool,
     mut emit: F,
 ) -> Result<(), GraphBuildError>
 where
@@ -2187,7 +2257,7 @@ where
     {
         let mut event_emit = |event| send_event(event);
         let mut event_emit = Some(&mut event_emit as &mut dyn FnMut(GraphStreamEvent) -> bool);
-        build_graph_view(workspace, p, &mut event_emit)?;
+        build_graph_view_until(workspace, p, &mut event_emit, Some(cancel))?;
     }
 
     if !send_event(GraphStreamEvent::Done) {
@@ -2202,8 +2272,10 @@ async fn stream_graph_response(
     p: GraphParams,
     gzip: bool,
 ) -> Response {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = CancelScan(Arc::clone(&cancel));
     let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
-        let result = stream_graph_sync(workspace, p, |bytes| {
+        let result = stream_graph_sync(workspace, p, &cancel, |bytes| {
             frames.send(GraphStreamMessage::Data(bytes))
         });
         match result {
@@ -2224,11 +2296,23 @@ async fn stream_graph_response(
             )
         }
     };
-    let render = |message: GraphStreamMessage| match message {
-        GraphStreamMessage::Data(bytes) => bytes,
-        GraphStreamMessage::Error(e) => graph_ndjson_error_bytes(e.to_string()),
+    let render = move |message: GraphStreamMessage| {
+        let _keep_alive = &guard;
+        match message {
+            GraphStreamMessage::Data(bytes) => bytes,
+            GraphStreamMessage::Error(e) => graph_ndjson_error_bytes(e.to_string()),
+        }
     };
-    let frames = keep_alive(bridge.into_stream(first, render), graph_stream_keepalive());
+    node_stream_response(bridge.into_stream(first, render), gzip)
+}
+
+/// Both the graph and the indexing spine accept empty node batches while
+/// walking and need a compressed frame to reach the client promptly.
+pub(super) fn node_stream_response(
+    frames: impl futures::Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+    gzip: bool,
+) -> Response {
+    let frames = keep_alive(frames, graph_stream_keepalive());
     if gzip {
         // Encoded here rather than by the route's compression layer, which
         // passes an answer that carries its own encoding through as it is.
@@ -2291,6 +2375,23 @@ fn build_graph_view(
     p: GraphParams,
     emit: &mut Option<&mut dyn FnMut(GraphStreamEvent) -> bool>,
 ) -> Result<GraphViewResponse, GraphBuildError> {
+    build_graph_view_until(workspace, p, emit, None)
+}
+
+fn build_graph_view_until(
+    workspace: Arc<chan_workspace::Workspace>,
+    p: GraphParams,
+    emit: &mut Option<&mut dyn FnMut(GraphStreamEvent) -> bool>,
+    cancel: Option<&AtomicBool>,
+) -> Result<GraphViewResponse, GraphBuildError> {
+    let check = || {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            Err(GraphBuildError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
     // The graph DB intentionally outlives source files, so it can still return
     // indexed nodes after the workspace root itself has vanished. Root loss is
     // not an ordinary broken-link view: fail with the shared typed condition
@@ -2300,8 +2401,11 @@ fn build_graph_view(
     let files = graph.files()?;
     let tags = graph.tags()?;
     let mut all_edges = Vec::new();
-    for f in &files {
-        all_edges.extend(graph.neighbors(f)?);
+    // files() is ordered by path. The batched query preserves that order
+    // and leaves a cancellation point between reads of the edge table.
+    for chunk in files.chunks(768) {
+        check()?;
+        all_edges.extend(graph.edges_from(chunk, &[])?);
     }
 
     // Image files (and other non-markdown regular files: LICENSE,
@@ -2325,7 +2429,8 @@ fn build_graph_view(
     // a target, and `link_targets_on_disk` states the cost.
     let graph_file_set: std::collections::BTreeSet<&str> =
         files.iter().map(String::as_str).collect();
-    let walk = TreeWalk::of(&workspace);
+    let walk = TreeWalk::of(&workspace, cancel);
+    check()?;
     let tree = match p.scope {
         GraphScope::Workspace => walk.coverage(),
         GraphScope::Directory | GraphScope::File => None,
@@ -2356,11 +2461,13 @@ fn build_graph_view(
         }
     };
     let image_files = image_subset(disk_files);
-    let present_files: std::collections::BTreeSet<&str> = files
-        .iter()
-        .filter(|path| indexed_file_exists(&workspace, path))
-        .map(String::as_str)
-        .collect();
+    let mut present_files = std::collections::BTreeSet::new();
+    for path in &files {
+        check()?;
+        if indexed_file_exists(&workspace, path) {
+            present_files.insert(path.as_str());
+        }
+    }
 
     // Contact-kind file set, used to stamp `node_kind: "contact"` on
     // file nodes so the visualizer can render `chan.kind: contact`
@@ -2628,7 +2735,9 @@ fn build_graph_view(
     let emitted_edge_len = edges.len();
     emit_graph_edges(emit, edges.clone())?;
 
-    let report_buckets = report_buckets_for_graph(&workspace);
+    check()?;
+    let report_buckets = report_buckets_for_graph(&workspace, cancel);
+    check()?;
     apply_report_buckets(&mut nodes, &report_buckets);
     merge_filesystem_layer_with_buckets(
         &workspace,
@@ -2638,7 +2747,8 @@ fn build_graph_view(
         &mut edges,
         &report_buckets,
     )?;
-    merge_language_layer(&workspace, &p, &mut nodes, &mut edges)?;
+    check()?;
+    merge_language_layer(&workspace, cancel, &mut nodes, &mut edges)?;
     // The filesystem tree layer adds contact files as plain File nodes;
     // re-stamp the contact discriminator so cross-linked (not
     // @@mentioned) contacts keep the contact glyph in the final batch.
@@ -3368,7 +3478,7 @@ mod tests {
         std::collections::BTreeSet<String>,
         std::collections::BTreeSet<String>,
     ) {
-        match TreeWalk::of(workspace) {
+        match TreeWalk::of(workspace, None) {
             TreeWalk::Listed { files, dirs } => (files, dirs),
             TreeWalk::OverCap { .. } => panic!("fixture: the walk is over the cap"),
             TreeWalk::Failed => panic!("fixture: the walk failed"),
@@ -3432,7 +3542,7 @@ mod tests {
             depth: 2,
         };
         let mut lines = Vec::new();
-        stream_graph_sync(workspace, params, |bytes| {
+        stream_graph_sync(workspace, params, &AtomicBool::new(false), |bytes| {
             lines.push(bytes);
             true
         })
@@ -3443,6 +3553,25 @@ mod tests {
         assert!(types.iter().any(|t| t == "nodes"), "got {types:?}");
         assert!(types.iter().any(|t| t == "edges"), "got {types:?}");
         assert_eq!(types.last().map(String::as_str), Some("done"));
+    }
+
+    #[test]
+    fn dropping_the_graph_after_metadata_cancels_before_the_tree_walk() {
+        let (_cfg, _root, workspace) = open_workspace();
+        let cancel = AtomicBool::new(false);
+        let mut emitted = 0;
+        let params = GraphParams {
+            scope: GraphScope::Workspace,
+            path: String::new(),
+            depth: 1,
+        };
+        let result = stream_graph_sync(workspace, params, &cancel, |_| {
+            emitted += 1;
+            cancel.store(true, Ordering::Relaxed);
+            true
+        });
+        assert!(matches!(result, Err(GraphBuildError::Cancelled)));
+        assert_eq!(emitted, 1);
     }
 
     #[test]
@@ -3485,7 +3614,7 @@ mod tests {
             depth: 2,
         };
         let mut frames = 0;
-        stream_graph_sync(workspace.clone(), params(), |_| {
+        stream_graph_sync(workspace.clone(), params(), &AtomicBool::new(false), |_| {
             frames += 1;
             true
         })
@@ -3821,7 +3950,7 @@ mod tests {
         let over = graph_route_body(&app, "/api/graph?depth=1").await;
         let directories = super::tree_walks::lower_directory_walk(workspace.root(), 1);
         assert_eq!(
-            walk_directories(&workspace, 1),
+            walk_directories(&workspace, 1, None),
             None,
             "fixture: the directories are not over the lowered bound"
         );
@@ -4501,7 +4630,7 @@ mod tests {
         let over = backlinks_answers(&app).await;
         let directories = super::tree_walks::lower_directory_walk(workspace.root(), 1);
         assert_eq!(
-            walk_directories(&workspace, 1),
+            walk_directories(&workspace, 1, None),
             None,
             "fixture: the directories are not over the lowered bound"
         );
@@ -4960,12 +5089,12 @@ mod tests {
             "fixture: the listing's directories, {listed_dirs:?}"
         );
         assert_eq!(
-            walk_directories(&workspace, listed_dirs.len()),
+            walk_directories(&workspace, listed_dirs.len(), None),
             Some(listed_dirs.clone()),
             "at its bound, the walk's directories"
         );
         assert_eq!(
-            walk_directories(&workspace, listed_dirs.len() - 1),
+            walk_directories(&workspace, listed_dirs.len() - 1, None),
             None,
             "one below its bound, the walk answers"
         );
@@ -4986,8 +5115,9 @@ mod tests {
         let indexed: std::collections::BTreeSet<&str> =
             indexed.iter().map(String::as_str).collect();
         let edges = graph.neighbors("notes/evidence.md").unwrap();
-        let mut walked = walk_directories(&workspace, chan_workspace::fs_ops::LIST_TREE_LIMIT)
-            .expect("fixture: the directories are over the cap");
+        let mut walked =
+            walk_directories(&workspace, chan_workspace::fs_ops::LIST_TREE_LIMIT, None)
+                .expect("fixture: the directories are over the cap");
 
         assert_eq!(
             link_targets_on_disk(&workspace, &edges, &indexed, Some(&walked)),
@@ -5457,7 +5587,7 @@ mod tests {
         let limit = over_the_listing_cap(&workspace);
         let directories = super::tree_walks::lower_directory_walk(workspace.root(), 1);
         assert_eq!(
-            walk_directories(&workspace, 1),
+            walk_directories(&workspace, 1, None),
             None,
             "fixture: the directories are not over the lowered bound"
         );
@@ -6286,7 +6416,7 @@ mod tests {
         let mut nodes = std::collections::BTreeMap::new();
         let mut edges = Vec::new();
         merge_filesystem_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
-        merge_language_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
+        merge_language_layer(&workspace, None, &mut nodes, &mut edges).unwrap();
 
         assert!(has_node_kind(&nodes, "directory"));
         assert!(has_node_kind(&nodes, "file"));
@@ -6328,7 +6458,7 @@ mod tests {
         let mut nodes = std::collections::BTreeMap::new();
         let mut edges = Vec::new();
         merge_filesystem_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
-        merge_language_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
+        merge_language_layer(&workspace, None, &mut nodes, &mut edges).unwrap();
 
         let markdown_id = language_node_id("Markdown");
         let markdown_targets: std::collections::BTreeSet<&str> = edges
@@ -6688,6 +6818,87 @@ mod tests {
         assert!(!indexed_file_exists(&workspace, "alias.md"));
     }
 
+    #[tokio::test]
+    async fn language_graph_files_page_only_matching_paths_below_the_directory() {
+        let app = graph_route_app();
+        let root = app._root.path();
+        for path in [
+            "src/a.rs",
+            "src/b.py",
+            "src/nested/lib.rs",
+            "src2/a.rs",
+            "zzz.rs",
+        ] {
+            put(root, path, b"fn func() {}\n");
+        }
+        for (dir, offset, expected) in [
+            ("src", 0, vec!["src/a.rs", "src/nested/lib.rs"]),
+            ("src", 1, vec!["src/nested/lib.rs"]),
+            ("src", 2, vec![]),
+            ("", 2, vec!["src2/a.rs", "zzz.rs"]),
+        ] {
+            let body = graph_route_body(
+                &app,
+                &format!("/api/graph/languages?language=rust&files_under={dir}&offset={offset}"),
+            )
+            .await;
+            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(page["paths"], serde_json::json!(expected));
+            assert_eq!(page["more"], false);
+            assert!(page.get("detail").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn language_graph_files_remain_paged_over_the_listing_cap() {
+        let app = graph_route_app();
+        let workspace = app.state.try_workspace().unwrap();
+        for i in 0..129 {
+            put(
+                app._root.path(),
+                &format!("mod{i:03}.rs"),
+                b"fn func() {}\n",
+            );
+        }
+        let _limit = over_the_listing_cap(&workspace);
+        for (offset, count, more) in [(0, 128, true), (128, 1, false)] {
+            let body = graph_route_body(
+                &app,
+                &format!("/api/graph/languages?language=Rust&files_under=&offset={offset}"),
+            )
+            .await;
+            let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(page["paths"].as_array().unwrap().len(), count);
+            assert_eq!(page["paths"][0], format!("mod{offset:03}.rs"));
+            assert_eq!(page["more"], more);
+        }
+    }
+
+    #[tokio::test]
+    async fn language_graph_does_not_scan_when_reports_are_disabled() {
+        use tower::ServiceExt;
+
+        let app = graph_route_app();
+        let workspace = app.state.try_workspace().unwrap();
+        workspace.set_reports_enabled(false).unwrap();
+        for uri in [
+            "/api/graph/languages?language=Rust",
+            "/api/graph/languages?language=Rust&files_under=",
+        ] {
+            let request = axum::http::Request::builder()
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer secret")
+                .body(Body::empty())
+                .unwrap();
+            let response = crate::router(Arc::clone(&app.state))
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+        assert!(workspace.report_if_available().unwrap().is_none());
+    }
+
     #[test]
     fn language_graph_ranks_directories_per_language() {
         let graph = build_language_graph(
@@ -6987,7 +7198,7 @@ mod tests {
         put(root.path(), "notes/doc.md", b"# doc\n\nprose\n");
         let report = workspace.report().unwrap();
 
-        let detail = language_detail_scoped(&workspace, &report.files, "rust").unwrap();
+        let detail = language_detail_scoped(&workspace, &report.files, "rust", None).unwrap();
 
         assert_eq!(detail.language, "Rust");
         assert_eq!(detail.files, 2);
@@ -7004,7 +7215,7 @@ mod tests {
 
         // A language with no tracked files yields an empty detail, not
         // an error.
-        let empty = language_detail_scoped(&workspace, &report.files, "Cobol").unwrap();
+        let empty = language_detail_scoped(&workspace, &report.files, "Cobol", None).unwrap();
         assert_eq!(empty.language, "Cobol");
         assert!(empty.directories.is_empty());
         assert_eq!(empty.cocomo.effort_person_months, 0.0);

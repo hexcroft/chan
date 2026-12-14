@@ -31,6 +31,8 @@ use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+pub(crate) mod spine;
+
 const VCS_BURST_REBUILD_THRESHOLD: usize = 64;
 
 /// Background embedding progress carried on `IndexStatus::Idle`. File-
@@ -144,6 +146,7 @@ struct IndexerShared {
 /// Handle to the background indexer. Drop it (or call `shutdown`)
 /// to stop both the watcher loop and the in-flight initial build.
 pub struct Indexer {
+    pub(crate) spine: Arc<spine::Spine>,
     status: Arc<Mutex<IndexStatus>>,
     telemetry: Arc<Mutex<IndexerTelemetry>>,
     rebuild_requester: RebuildRequester,
@@ -290,6 +293,7 @@ impl Indexer {
         // pick them up like any other path. No dedicated drafts boot
         // walk is needed.
 
+        let spine = Arc::new(spine::Spine::default());
         let watcher_task = spawn_watcher_loop(
             workspace_weak,
             shared,
@@ -297,9 +301,11 @@ impl Indexer {
             rebuild_requester.clone(),
             watch_context,
             events_tx,
+            spine.clone(),
         );
 
         Self {
+            spine,
             status,
             telemetry,
             rebuild_requester,
@@ -1213,6 +1219,7 @@ fn spawn_watcher_loop(
     rebuild_requester: RebuildRequester,
     watch_context: WatchContext,
     events_tx: broadcast::Sender<String>,
+    spine: Arc<spine::Spine>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let pending: Arc<Mutex<HashMap<String, PendingChange>>> =
@@ -1220,6 +1227,7 @@ fn spawn_watcher_loop(
         let pending_w = pending.clone();
         let workspace_w = workspace.clone();
         let shared_w = shared.clone();
+        let activity = spine.clone();
 
         // Worker: every 200 ms, drain paths whose last event is at
         // least the configured debounce in the past and apply them.
@@ -1250,6 +1258,10 @@ fn spawn_watcher_loop(
                     let Some(workspace2) = workspace_w.upgrade() else {
                         return;
                     };
+                    let announce = !change.deleted && !change.is_dir && activity.observed();
+                    if announce {
+                        crate::bus::send_indexing_activity(&events_tx, Some(&change.path));
+                    }
                     #[cfg(test)]
                     let test_path = workspace2.root().join(&change.path);
                     let pending_change = change.clone();
@@ -1309,6 +1321,9 @@ fn spawn_watcher_loop(
                             };
                         }
                     }
+                    if announce {
+                        crate::bus::send_indexing_activity(&events_tx, None);
+                    }
                     #[cfg(test)]
                     let test_status = shared_w.status.lock().unwrap().clone();
                     #[cfg(test)]
@@ -1326,6 +1341,7 @@ fn spawn_watcher_loop(
         loop {
             match rx.recv().await {
                 Ok(event) => {
+                    spine.note_watch(&event);
                     record_watcher_event(&shared.telemetry);
                     match classify_watch_event(&event, watch_context) {
                         WatchAction::Changes(changes) => {
@@ -1375,6 +1391,7 @@ fn spawn_watcher_loop(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
+                    spine.invalidate();
                     // Dropped events; we've missed `n` of them. The
                     // safest catch-up is a full rebuild request,
                     // which the coordinator coalesces with anything

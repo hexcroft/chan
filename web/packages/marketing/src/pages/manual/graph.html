@@ -33,7 +33,11 @@
     </table>
   </div>
   <div class="command-copy" data-copy-block><code><span>$</span><b data-copy-value>cs graph src</b></code>{{copyButton}}</div>
-  <p>A tag, mention, contact or language is a selection in the graph, not a graph of its own. Selecting one lights what refers to it and what it refers to, each on its directories, and dims the rest.</p>
+  <p>The first directories appear while chan reads the rest of the graph. To stop loading, choose <strong>Cancel</strong>, then <strong>Close tab</strong>. Choose <strong>Keep loading</strong> to continue.</p>
+  <p>Type a name or part of a path into <strong>Find in graph</strong>. Choose a node type beside the search box to narrow the matches. The graph keeps the matching nodes bright and dims the rest. It searches the nodes currently drawn. Press <kbd>Esc</kbd> in the box to clear both filters and return to your selection.</p>
+  <p>Selecting a tag, mention or contact lights its connections and the directories that lead to them.</p>
+  <p>Open a language graph from Details to see which directories hold the most files in that language. Switch from <strong>Files per directory</strong> to <strong>Code lines per directory</strong> to size each directory by its code. Counts include files directly in that directory. Hover over a node to read its label.</p>
+  <p>Double-click a directory for matching files in it and its subdirectories. Choose <strong>Files</strong> with no directory selected to see all matching files. The arrows step through pages of up to 128 results. Choose <strong>Directories</strong> to return to the overview.</p>
 </section>
 
 <section class="manual-block" id="directory-navigation">
@@ -96,18 +100,18 @@
         <tr><td>A directory</td><td>How many levels are open below it, up to 10. Lower it to close them, down to 0 to close the directory itself. The rest of the tree stays as you left it.</td></tr>
         <tr><td>The workspace root</td><td>Levels open below the root, from 1 to 10. Raise it for a view of the whole repository.</td></tr>
         <tr><td>A file, tag, mention or contact</td><td>Hops of references followed from it, in both directions, from 1 to 6. Nodes past the first hop are drawn dimmed, with their directories. It starts again at 1 for each node you select.</td></tr>
-        <tr><td>A language</td><td>Fixed at 1: a language always shows its files.</td></tr>
+        <tr><td>A language</td><td>Use the Directories and Files controls to explore a language.</td></tr>
       </tbody>
     </table>
   </div>
-  <p>The control reads <code>[max]</code> when there is nothing further to reveal, and <code>[limit]</code> when opening the next level would draw more than 3,000 files and folders inside open directories (the files and directories at the workspace root always show and are not counted): a raised depth stops at the deepest level that fits. The limit holds whatever changes what the graph draws: when new files appear in the open tree past it, the open directories they appeared in, or below them, close again, deepest first. A double-click leaves closed a directory that would draw past the limit (one not read yet opens, is read and closes again), and the status line under the graph says that opening it would draw more than 3,000 files and folders. Only the selection, its direct neighbours and its path to the root are lit. A node a hop reveals that the open tree already shows does not change, and what hops reveal leaves again when the selection moves, unless its directory is open.</p>
+  <p>The control reads <code>[max]</code> when there is nothing further to reveal, and <code>[limit]</code> when opening the next level would draw more than 3,000 files and folders inside open directories (the opening limit excludes the root level): a raised depth stops at the deepest level that fits. The limit holds whatever changes what the graph draws: when new files appear in the open tree past it, the open directories they appeared in, or below them, close again, deepest first. A double-click leaves closed a directory that would draw past the limit (one not read yet opens, is read and closes again), and the status line under the graph says that opening it would draw more than 3,000 files and folders. The drawing itself holds up to 3,000 nodes including the root level and neighbours. The selection and its path to the root have priority. A node a hop reveals that the open tree already shows does not change, and what hops reveal leaves again when the selection moves, unless its directory is open.</p>
   <figure class="inline-shot">
     <div class="shot-placeholder-frame" data-shot="graph-depth" data-shot-kind="clip">clip to capture<small>the workspace root selected, right-click, drag Depth from 1 to 3 and release, and the tree opens three levels, then back to 1; select a top-level Markdown file whose links lead on to files in closed directories, and raise its Depth from 1 to 2: those files appear, dimmed, with their directories</small></div>
   </figure>
   <details class="doc-details">
     <summary>Details and limits</summary>
     <ul>
-      <li>The automatic fit and the scroll zoom go no further out than a zoom of 0.15, so a tree too large for that runs past an edge.</li>
+      <li>In the workspace graph, automatic fit and scroll zoom go no further out than a zoom of 0.15, so a tree too large for that runs past an edge.</li>
       <li>Each filter (tag, contact, language, media, folder, markdown, source) hides or shows one kind of node; all are on in a graph tab you open. The command launcher's <strong>Filters</strong> lists the same.</li>
       <li>While a graph tab is focused the command launcher also has <strong>Select workspace</strong>, <strong>Copy graph link</strong> and <strong>Reload graph</strong>.</li>
       <li>The status bar counts the nodes and edges shown out of those loaded, and reads <strong>indexing…</strong> while the index is not ready.</li>

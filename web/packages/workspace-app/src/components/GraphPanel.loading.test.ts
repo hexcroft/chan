@@ -216,6 +216,48 @@ describe("what reloads the graph", () => {
 });
 
 describe("the filesystem spine under the semantic graph", () => {
+  test("the first page draws while a wide root's later page and the shared graph are pending", async () => {
+    graphServer.fsPageSize = 2;
+    let release!: () => void;
+    graphServer.streamGate = new Promise<void>((resolve) => (release = resolve));
+    graphServer.onFsGraph = ({ cursor }) => {
+      if (cursor) graphServer.fsGate = graphServer.streamGate;
+    };
+    try {
+      const { target } = await mountGraphPanel(GraphPanel, layout, graphTab());
+      expect(graphServer.fsGraphCalls.map((c) => c.cursor)).toEqual([undefined, "2"]);
+      expect(visibleIds()).toEqual(["", NOTES]);
+      expect(target.querySelector(".stream-status button")?.textContent).toBe("Cancel");
+    } finally {
+      release();
+      await settle();
+    }
+    expect(visibleIds()).toContain("directory:docs");
+  });
+
+  test("a foreground layout or directory expansion can be cancelled after the first load", async () => {
+    const { target } = await mountGraphPanel(GraphPanel, layout, graphTab());
+    const loading = () => target.querySelector(".stream-status")?.textContent;
+    canvas.props!.onLayoutBusy(true);
+    await settle(2);
+    expect(loading()).toContain("Laying out graph");
+    canvas.props!.onLayoutBusy(false);
+    await settle(2);
+    expect(loading()).toBeUndefined();
+    let release!: () => void;
+    graphServer.fsGate = new Promise<void>((resolve) => (release = resolve));
+    try {
+      canvas.props!.onSelect("directory:src");
+      canvas.props!.onSetAsScope();
+      await settle();
+      expect(loading()).toContain("Reading directories");
+    } finally {
+      release();
+      await settle();
+    }
+    expect(loading()).toBeUndefined();
+  });
+
   test("is fetched before the semantic stream and paged to the end", async () => {
     graphServer.fsPageSize = 2;
     await mountGraphPanel(GraphPanel, layout, graphTab());
@@ -305,6 +347,67 @@ describe("the filesystem spine under the semantic graph", () => {
     expect(ids).not.toContain("src");
     expect(ids.filter((id) => id === ""), "one root").toHaveLength(1);
     expect(visibleIds()).toEqual(expect.arrayContaining(["directory:src", "directory:docs"]));
+  });
+});
+
+describe("Find in graph", () => {
+  test("query and node type compose over the drawing without changing its layout or Details", async () => {
+    const { target, tab } = await mountGraphPanel(GraphPanel, layout,
+      graphTab({ expanded: openedForPath("notes"), pendingSelectId: NOTES }));
+    const field = target.querySelector<HTMLInputElement>('input[aria-label="Find in graph"]')!;
+    const type = target.querySelector<HTMLSelectElement>('select[aria-label="Node type"]')!;
+    const before = loads();
+    const props = canvas.props!;
+    const { visibleNodeIds, visibleEdges, nodes, edges } = props;
+    expect(props.matchIds).toBeNull();
+    field.value = "NoTeS";
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    await settle(2);
+    expect(props.matchIds).toEqual(new Set([NOTES, A, GONE]));
+    type.value = "file";
+    type.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle(2);
+    expect(props.matchIds).toEqual(new Set([A, GONE]));
+    expect(target.querySelector(".match-count")?.textContent).toContain("2 matches");
+    expect(props.nodes).toBe(nodes);
+    expect(props.edges).toBe(edges);
+    expect(props.visibleNodeIds).toBe(visibleNodeIds);
+    expect(props.visibleEdges).toBe(visibleEdges);
+    expect(props.selectedId).toBe(NOTES);
+    expect(tab.inspectorOpen).toBe(true);
+    expect(loads()).toBe(before);
+
+    props.onLimitChange(1, new Set([...visibleNodeIds].filter((id) => id !== A)));
+    await settle(2);
+    expect(props.matchIds).toEqual(new Set([GONE]));
+    expect(target.querySelector(".depth-note")?.textContent).toContain("1 node");
+    props.onLimitChange(0, null);
+    tab.filters.markdown = false;
+    await settle(2);
+    expect(props.matchIds).toEqual(new Set());
+    expect(target.querySelector(".match-count")?.textContent).toContain("0 matches");
+    field.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await settle(2);
+    expect(props.matchIds).toBeNull();
+    expect(field.value).toBe("");
+    expect(type.value).toBe("all");
+    expect(props.selectedId).toBe(NOTES);
+    expect(tab.filters.markdown).toBe(false);
+  });
+
+  test("type-only matches follow expansion without revealing hidden files", async () => {
+    const { target, tab } = await mountGraphPanel(GraphPanel, layout, graphTab());
+    const type = target.querySelector<HTMLSelectElement>('select[aria-label="Node type"]')!;
+    type.value = "tag";
+    type.dispatchEvent(new Event("change", { bubbles: true }));
+    await settle(2);
+    expect(canvas.props!.matchIds).toEqual(new Set());
+    tab.expanded = openedForPath("notes");
+    await settle(2);
+    expect(canvas.props!.matchIds).toEqual(new Set(["#t"]));
+    target.querySelector<HTMLButtonElement>('[aria-label="Clear graph search"]')!.click();
+    await settle(2);
+    expect(canvas.props!.matchIds).toBeNull();
   });
 });
 

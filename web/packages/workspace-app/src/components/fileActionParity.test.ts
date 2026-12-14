@@ -127,6 +127,7 @@ vi.mock("../state/tabs.svelte", async (importOriginal) => ({
 
 vi.mock("../state/graphData.svelte", () => ({
   ensureGraphLoaded: vi.fn(async () => {}),
+  retainGraph: () => () => {},
   graphData: { view: null, loading: false, error: null },
   selectionEdgesFor: () => [],
 }));

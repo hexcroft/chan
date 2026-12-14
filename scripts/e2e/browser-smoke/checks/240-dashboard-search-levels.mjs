@@ -1,33 +1,10 @@
-// The Dashboard's Search slide draws the workspace's directories by level,
-// and a double-click on a directory opens or closes it in place.
+// A small directory tree loads in full, including nested paths. Double-clicks
+// collapse and expand branches locally. Each tab remembers its collapsed
+// branches in its session. The last leg double-clicks a node under Details
+// to exercise the short window in which the second click passes through.
 //
-// In a window of its own, with a fixture tree three directories deep in the
-// workspace, a Dashboard shows its Search slide. With nothing opened the
-// slide draws the workspace's node and one disc for each directory in the
-// root, and none for the directories below them: the count of what the route
-// answers a request that opens nothing, which lists no deeper directory. A
-// double-click on the fixture's disc opens it: the slide asks the route for
-// that directory's level and draws the two directories it holds, and a
-// double-click on one of those draws the level under it. No request the
-// slide sends names anything but the directories the check opened. The
-// window's saved session then holds the opened directories, and the window
-// opened again from its session alone draws the same spine. A double-click
-// on the fixture's disc there closes it, and the canvas is back to the
-// root's level.
-//
-// A double-click here is a user's: Details is closed, the first click
-// selects the directory, which opens Details, and the second follows a
-// tenth of a second later. Details opens over the right side of the
-// canvas, so the last leg pans the spine until the fixture's disc lies
-// there and double-clicks it: the second click has to reach the disc under
-// the panel, not the panel, and open the directory.
-//
-// A disc is found by what the slide says of it: a click selects the
-// directory under it, and the slide's Details panel is titled with that
-// directory's name. The discs are tried from the one painted in the
-// directory's place in the route's answer, which is the order the slide
-// draws them in. Details takes its room from the canvas a moment after it
-// opens, so each click reads the discs again once they hold still.
+// Disc positions come from the canvas. A click verifies the directory by
+// its Details title, even if the stream order differs from the draw order.
 
 import assert from "node:assert/strict";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -42,7 +19,7 @@ const DIR = `search-levels-${RUN}`;
 const LEAVES = ["alpha/one/two", "alpha/three", "beta"];
 const DEEPEST = `${DIR}/${LEAVES[0]}`;
 const HOST = ".slide-indexing .indexing-graph-host";
-const HINT = "double-click a directory to open it";
+const HINT = "double-click a directory to collapse or expand it";
 /// Longer than the session save's debounce and its write, on a loaded host.
 const SAVED_WITHIN_MS = 10_000;
 /// The room Details takes at the canvas's right side: its default width and
@@ -57,12 +34,15 @@ function windowUrl(ctx, windowId, layout) {
   return url.href;
 }
 
-/// The route's answer to a request that names `open` as opened.
-async function indexingState(ctx, open = []) {
-  const query = open.map((dir) => `open=${encodeURIComponent(dir)}`).join("&");
-  const reply = await request(ctx, `/api/indexing/state${query ? `?${query}` : ""}`);
+/// The stream sends a row during discovery and again with its final counts.
+async function indexingState(ctx) {
+  const reply = await request(ctx, "/api/indexing/state?stream=1");
   assert.equal(reply.status, 200, `GET /api/indexing/state: ${reply.status} ${reply.text?.slice(0, 200)}`);
-  return reply.json.nodes.map((node) => node.path);
+  const events = reply.text.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(events[0].mode, "replace");
+  assert.equal(events.at(-1).type, "done");
+  const paths = new Set(events.flatMap((event) => (event.nodes ?? []).map((node) => node.path)));
+  return [...paths].sort((a, b) => a.split("/").length - b.split("/").length);
 }
 
 /// The Dashboard tab of the window's saved session, or null.
@@ -217,18 +197,19 @@ export async function pressTwice(page, at, underDetails = false) {
 }
 
 /// The disc of the directory at `path`, with Details closed and the layout
-/// at rest: its place among the discs, and where it is. `open` is the
-/// directories the slide draws opened.
-async function discOf(ctx, page, path, open) {
-  const likely = (await indexingState(ctx, open)).indexOf(path);
+/// at rest. The likely order is a hint until the inspector confirms the name.
+async function discOf(page, path, paths) {
+  const likely = paths.indexOf(path);
   const index = await select(page, path.split("/").at(-1), likely);
   await closeDetails(page);
   await steadyGraphDiscs(page, HOST);
   return { index, at: (await graphDiscPoints(page, HOST))[index] };
 }
 
-async function doubleClick(ctx, page, path, open) {
-  await pressTwice(page, (await discOf(ctx, page, path, open)).at);
+async function doubleClick(page, path, paths) {
+  await pressTwice(page, (await discOf(page, path, paths)).at);
+  assert.equal(await selectedName(page), path.split("/").at(-1));
+  await closeDetails(page);
 }
 
 /// Pan the spine to the right until the disc at `at` lies where Details
@@ -274,7 +255,6 @@ export default {
     const windowId = `smoke-240-${RUN}`;
     const pages = [];
     const errors = [];
-    /// What each indexing-state request of a page named as opened, in order.
     const asked = [];
     const open = async (href) => {
       const page = await ctx.browser.newPage();
@@ -282,7 +262,9 @@ export default {
       page.on("pageerror", (error) => errors.push(error.message));
       page.on("request", (sent) => {
         const url = new URL(sent.url());
-        if (url.pathname.endsWith("/api/indexing/state")) asked.push(url.searchParams.getAll("open"));
+        if (url.pathname.endsWith("/api/indexing/state")) {
+          asked.push({ stream: url.searchParams.get("stream"), since: url.searchParams.get("since"), open: url.searchParams.has("open") });
+        }
       });
       await page.setViewport({ width: 1280, height: 800 });
       await page.goto(href, { waitUntil: "domcontentloaded", timeout: 60_000 });
@@ -295,55 +277,42 @@ export default {
       return page;
     };
     try {
-      // The slide draws what the server's walk of the tree holds.
       const start = Date.now();
+      let paths;
       for (;;) {
-        const listed = await indexingState(ctx, [DIR, `${DIR}/alpha`, `${DIR}/alpha/one`]);
-        if (listed.includes(DEEPEST)) break;
+        paths = await indexingState(ctx);
+        if (paths.includes(DEEPEST)) break;
         if (Date.now() - start > 30_000) throw new Error(`the indexing state never listed ${DEEPEST}`);
         await delay(250);
       }
-      const rootLevel = await indexingState(ctx);
-      const failures = [];
-      const below = rootLevel.filter((path) => path.includes("/"));
-      if (below.length > 0) {
-        failures.push(`a request that opens nothing is answered with ${below.length} directories below the root's level, ${below[0]} among them`);
-      }
-      // The root and the directories in it, whatever an earlier check left.
-      const level = rootLevel.length - below.length;
-      assert.ok(rootLevel.includes(DIR), `the root's level lists the fixture: ${JSON.stringify(rootLevel)}`);
-
-      // The tab opens on Metrics with its rotation off, so the slide shown
-      // is the one the check asks for.
+      const folded = paths.filter((path) => !path.startsWith(`${DIR}/`));
+      assert.equal(paths.length - folded.length, 5, "all five fixture descendants are in the stream");
+      assert.ok(paths.length <= 512, "the small workspace fits the initial draw budget");
       const first = await open(windowUrl(ctx, windowId, { k: "l", f: 1, t: [{ k: "d", cs: 3, ar: false, a: 1 }] }));
-      const closed = await steadyGraphDiscs(first, HOST);
-      if (closed.count !== level) {
-        failures.push(`with nothing opened the slide draws ${closed.count} discs, not the ${level} of the root's level`);
-      }
-      await ctx.shot("240-root-level", first);
-      assert.deepEqual(failures, []);
+      const full = await discs(first, paths.length, "the full directory tree");
+      await ctx.shot("240-full-tree", first);
       assert.equal(
         await first.evaluate(() => document.querySelector(".slide-indexing .indexing-hint")?.textContent?.trim() ?? null),
         HINT,
-        "the slide names the gesture while a directory it lists holds directories",
+        "the slide names the gesture while a directory holds directories",
       );
-      assert.deepEqual([...new Set(asked.map((open) => JSON.stringify(open)))], ["[]"], "with nothing opened the slide asks for the root's level alone");
+      await doubleClick(first, DIR, paths);
+      const collapsed = await discs(first, folded.length, `${DIR} collapsed`);
+      await ctx.shot("240-collapsed", first);
+      await doubleClick(first, DIR, folded);
+      const expanded = await discs(first, paths.length, `${DIR} expanded`);
+      await ctx.shot("240-expanded", first);
 
-      await doubleClick(ctx, first, DIR, []);
-      await discs(first, level + 2, `${DIR} opened`);
-      assert.deepEqual(asked.at(-1), [DIR], "the slide asks for the level of the directory it opened");
-      await doubleClick(ctx, first, `${DIR}/alpha`, [DIR]);
-      const opened = await discs(first, level + 4, `${DIR}/alpha opened`);
-      assert.deepEqual(asked.at(-1), [DIR, `${DIR}/alpha`], "the slide asks for the levels of both opened directories");
-      await ctx.shot("240-two-opened", first);
-
+      // Persist a collapsed branch and reload the window from its session.
+      await doubleClick(first, DIR, paths);
+      await discs(first, folded.length, `${DIR} collapsed again`);
       const start2 = Date.now();
       let saved = null;
       for (;;) {
         saved = await savedDashboard(ctx, windowId);
-        if ([DIR, `${DIR}/alpha`].every((dir) => (saved?.de ?? []).includes(dir))) break;
+        if (saved?.dc?.includes(DIR) && !saved?.de?.includes(DIR)) break;
         if (Date.now() - start2 > SAVED_WITHIN_MS) {
-          throw new Error(`the saved session did not hold the opened directories within ${SAVED_WITHIN_MS} ms: ${JSON.stringify(saved)}`);
+          throw new Error(`the saved session did not hold the collapsed directory: ${JSON.stringify(saved)}`);
         }
         await delay(200);
       }
@@ -351,40 +320,33 @@ export default {
       await first.close();
 
       const again = await open(windowUrl(ctx, windowId));
-      const restored = await discs(again, level + 4, "the window opened again from its session");
+      const restored = await discs(again, folded.length, "the window opened again from its session");
       await ctx.shot("240-reopened", again);
 
-      await doubleClick(ctx, again, DIR, [DIR, `${DIR}/alpha`]);
-      const shut = await discs(again, level, `${DIR} closed`);
-      assert.deepEqual(asked.at(-1), [], "with the fixture closed the slide asks for the root's level alone");
-
-      // The fixture's disc where Details opens over it. Opening the fixture
-      // draws alpha's level too, which stayed opened under it.
-      const under = await panUnderDetails(again, (await discOf(ctx, again, DIR, [])).at);
+      const under = await panUnderDetails(again, (await discOf(again, DIR, folded)).at);
       await ctx.shot("240-under-details", again);
       const detailsPress = await pressTwice(again, under, true);
+      assert.equal(await selectedName(again), DIR, "Details is open for the directory");
+      await ctx.shot("240-opened-under-details", again);
       const start3 = Date.now();
-      while (!asked.at(-1).includes(DIR)) {
-        if (Date.now() - start3 > 10_000) {
-          throw new Error(`a double-click on a directory under the place Details opens did not open it: the slide last asked for ${JSON.stringify(asked.at(-1))}`);
+      for (;;) {
+        const reopened = await savedDashboard(ctx, windowId);
+        if (reopened?.de?.includes(DIR) && !reopened?.dc?.includes(DIR)) break;
+        if (Date.now() - start3 > SAVED_WITHIN_MS) {
+          throw new Error(`a double-click through Details did not expand the directory: ${JSON.stringify(reopened)}`);
         }
         await delay(200);
       }
-      assert.equal(await selectedName(again), DIR, "Details is open for the directory");
-      await ctx.shot("240-opened-under-details", again);
-
-      const allowed = [[], [DIR], [DIR, `${DIR}/alpha`]].map((open) => JSON.stringify(open));
-      const strays = [...new Set(asked.map((open) => JSON.stringify(open)))].filter((open) => !allowed.includes(open));
-      assert.deepEqual(strays, [], "no request names anything but the directories the check opened");
+      assert.ok(asked.length > 0 && asked.every((ask) => ask.stream === "1" && !ask.open), "the slide streams the tree without per-directory queries");
+      assert.ok(asked.some((ask) => ask.since), "a refresh requests only changes since the last revision");
       await untraceGraphDiscs(again);
       assert.deepEqual(errors, []);
       return {
-        level,
-        closed: closed.count,
-        opened: opened.count,
-        saved: saved.de,
+        full: full.count,
+        collapsed: collapsed.count,
+        expanded: expanded.count,
+        saved: saved.dc,
         restored: restored.count,
-        shut: shut.count,
         underDetails: under,
         detailsPress,
         requests: asked.length,

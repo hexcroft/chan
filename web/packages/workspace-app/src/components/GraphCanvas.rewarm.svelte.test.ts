@@ -71,7 +71,7 @@ afterEach(() => {
 });
 
 describe("a graph published again", () => {
-  test("with a node hidden, the same nodes re-warm the layout as a content refresh", () => {
+  test("with a node hidden, a content refresh leaves the layout alone", () => {
     const g = graph();
     const visibleEdges = g.edges.filter((e) => e.kind !== "tag");
     const p = $state({
@@ -96,7 +96,7 @@ describe("a graph published again", () => {
     p.nodes = [...g.nodes];
     flushSync();
 
-    expect(alphas.at(-1)).toBe(0.05);
+    expect(alphas).toEqual([]);
   });
 });
 

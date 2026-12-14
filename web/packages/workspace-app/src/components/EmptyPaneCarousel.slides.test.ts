@@ -13,17 +13,13 @@ vi.mock("./GraphCanvas.svelte", async () =>
   (await import("../__tests__/graphPanel")).canvasProbeModule(),
 );
 
-const poll = vi.hoisted(() => ({
-  next: null as Promise<unknown> | null,
-}));
-
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
   return {
     ...actual,
     api: {
       ...actual.api,
-      indexingState: vi.fn(() => poll.next ?? new Promise(() => {})),
+      indexingState: vi.fn(),
       inspector: vi.fn(async () => null),
       reportDir: vi.fn(async () => null),
       graphStream: vi.fn(async () => ({ nodes: [], edges: [] })),
@@ -33,7 +29,8 @@ vi.mock("../api/client", async (importOriginal) => {
 
 import EmptyPaneCarousel from "./EmptyPaneCarousel.svelte";
 import { canvas, installGraphDom, resetGraphServer } from "../__tests__/graphPanel";
-import type { IndexingStateResponse } from "../api/types";
+import { api } from "../api/client";
+import { IndexSpine } from "../graph/indexingSpine";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { graphData } from "../state/graphData.svelte";
 import { indexingCache } from "../state/indexingStatus.svelte";
@@ -48,14 +45,14 @@ beforeEach(() => {
   resetGraphServer();
   graphData.view = { nodes: [], edges: [] };
   graphData.partial = false;
-  indexingCache.last = null;
-  poll.next = null;
+  vi.mocked(api.indexingState).mockReset().mockImplementation(() => new Promise(() => {}));
 });
 
 afterEach(() => {
   for (const app of mounted.splice(0)) unmount(app);
   document.body.innerHTML = "";
-  indexingCache.last = null;
+  indexingCache.revision = undefined;
+  indexingCache.tree = null;
   timers.release();
 });
 
@@ -70,17 +67,21 @@ async function render(slide: number): Promise<HTMLElement> {
   return target;
 }
 
-const cached: IndexingStateResponse = {
-  root: "/ws",
-  nodes: [
-    { path: "", state: "indexed", children_count: 1 },
-    { path: "notes", state: "indexing", children_count: 0 },
-  ],
-};
+const rows = [
+  { path: "", state: "indexed" as const, children_count: 1, indexable_files: 1, indexed_files: 1 },
+  { path: "notes", state: "indexed" as const, children_count: 0, indexable_files: 1, indexed_files: 1 },
+];
+
+function seed(): void {
+  const tree = new IndexSpine();
+  for (const row of rows) tree.put(row);
+  indexingCache.tree = tree;
+  indexingCache.revision = "1";
+}
 
 describe("the Search slide", () => {
   test("draws the cached indexing graph at once, before its first poll answers", async () => {
-    indexingCache.last = cached;
+    seed();
     const target = await render(1);
 
     expect(target.querySelector(".slide-indexing .indexing-stub"), "no loading stub").toBeNull();
@@ -88,22 +89,24 @@ describe("the Search slide", () => {
   });
 
   test("frames the spine's box in the canvas, with the root as its focal", async () => {
-    indexingCache.last = cached;
+    seed();
     await render(1);
 
     expect(canvas.props?.focalAnchor).toBe("bounds");
     expect(canvas.props?.focalIds).toEqual([""]);
   });
 
-  test("keeps each poll's answer for the next mount", async () => {
-    const fresh: IndexingStateResponse = {
-      root: "/ws",
-      nodes: [{ path: "", state: "indexed", children_count: 0 }],
-    };
-    poll.next = Promise.resolve(fresh);
+  test("a second mount shows the last complete tree while a refresh is outstanding", async () => {
+    vi.mocked(api.indexingState).mockImplementationOnce(async ({ onEvent }) => {
+      onEvent({ type: "meta", root: "", mode: "replace", activity: "idle", file: null });
+      onEvent({ type: "nodes", nodes: rows });
+      onEvent({ type: "done", revision: "42" });
+    });
     await render(1);
-
-    expect(indexingCache.last).toEqual(fresh);
+    await unmount(mounted.pop()!);
+    await render(1);
+    expect(vi.mocked(api.indexingState).mock.calls.map(([request]) => request.since)).toEqual([undefined, "42"]);
+    expect(canvas.props?.nodes.map((n) => n.id)).toEqual(["", "directory:notes"]);
   });
 });
 

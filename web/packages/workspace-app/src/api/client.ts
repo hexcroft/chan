@@ -4,6 +4,7 @@
 // reach the same in-process server over loopback HTTP+WS, so there
 // is one transport implementation rather than platform-specific clients.
 
+import { GRAPH_PREVIEW_LIMIT, graphEdgeKey } from "../graph/sharedGraph";
 import type { MetricsView } from "./metrics";
 import type { TmuxRequest } from "../state/tmux";
 import { holderTagOf } from "@chan/web-shared/window-holder";
@@ -31,7 +32,7 @@ import type {
   InspectorPayload,
   IndexStatus,
   IndexerStatus,
-  IndexingStateResponse,
+  IndexingEvent,
   LanguageGraphResponse,
   LinkTarget,
   MetadataExportDownload,
@@ -715,6 +716,8 @@ type GraphStreamOptions = {
   onMeta?: (meta: Extract<GraphStreamEvent, { type: "meta" }>) => void;
   /// Every wire event, including metadata and completion; allocates no view.
   onProgress?: () => void;
+  /// Distinct records received, independent of published snapshots.
+  onSize?: (nodes: number, edges: number) => void;
   /// Immutable partial snapshots, at most once per animation frame.
   /// Omit when only the completed return value is needed.
   onView?: (view: GraphView) => void;
@@ -731,6 +734,7 @@ async function readNdjsonStream<TEvent>(
   opts: {
     signal?: AbortSignal;
     onEvent: (event: TEvent) => void;
+    yieldBetweenChunks?: boolean;
   },
 ): Promise<void> {
   const res = await chanFetch(apiPath(path), {
@@ -754,16 +758,29 @@ async function readNdjsonStream<TEvent>(
     opts.onEvent(recordValue(JSON.parse(trimmed)) as TEvent);
   };
 
+  let spent = 0;
   for (;;) {
     const { done: streamDone, value } = await reader.read();
     if (streamDone) break;
+    let started = performance.now();
     buffered += decoder.decode(value, { stream: true });
     for (;;) {
       const nl = buffered.indexOf("\n");
       if (nl < 0) break;
       processLine(buffered.slice(0, nl));
       buffered = buffered.slice(nl + 1);
+      // A local response can deliver many already-buffered batches in a
+      // single task. Give input and cancellation a turn between batches.
+      // A hidden page still has to drain the stream without painted frames.
+      if (opts.yieldBetweenChunks && spent + performance.now() - started >= 8 &&
+          typeof document !== "undefined" && !document.hidden) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        opts.signal?.throwIfAborted();
+        started = performance.now();
+        spent = 0;
+      }
     }
+    spent += performance.now() - started;
   }
   buffered += decoder.decode();
   if (buffered.trim()) processLine(buffered);
@@ -1468,11 +1485,18 @@ const calls = {
     }>("GET", `/api/resolve-link?target=${encodeURIComponent(target)}`),
   indexStatus: async () =>
     readIndexStatus(await req<IndexStatusWire>("GET", "/api/index/status")),
-  /// `open` names the directories whose level the answer lists beside the
-  /// root's; the Search slide passes the ones it draws opened.
-  indexingState: (open: readonly string[] = []) => {
-    const query = open.map((dir) => `open=${encodeURIComponent(dir)}`).join("&");
-    return req<IndexingStateResponse>("GET", `/api/indexing/state${query ? `?${query}` : ""}`);
+  indexingState: (opts: {
+    since?: string;
+    signal: AbortSignal;
+    onEvent: (event: IndexingEvent) => void;
+  }) => {
+    const query = new URLSearchParams({ stream: "1" });
+    if (opts.since) query.set("since", opts.since);
+    return readNdjsonStream<IndexingEvent>(`/api/indexing/state?${query}`, {
+      signal: opts.signal,
+      yieldBetweenChunks: true,
+      onEvent: opts.onEvent,
+    });
   },
   health: () => req<HealthResponse>("GET", "/api/health"),
   inspector: (path: string) =>
@@ -1551,17 +1575,30 @@ const calls = {
       nodes: [...nodesById.values()],
       edges: [...edgesByKey.values()],
     });
-    const edgeKey = (e: GraphViewEdge): string =>
-      `${e.source}\u0000${e.target}\u0000${e.kind}\u0000${e.rank ?? ""}`;
     let frame: number | null = null;
     const cancelView = () => {
       if (frame !== null) cancelAnimationFrame(frame);
       frame = null;
     };
+    let nextSizeAt = 0;
+    let nextSnapshot = 0;
     const scheduleView = () => {
+      const now = performance.now();
+      if (now >= nextSizeAt) {
+        streamOpts.onSize?.(nodesById.size, edgesByKey.size);
+        nextSizeAt = now + 100;
+      }
       if (!streamOpts.onView || frame !== null || done) return;
+      const total = nodesById.size + edgesByKey.size;
+      if (total < nextSnapshot || total > GRAPH_PREVIEW_LIMIT) return;
       frame = requestAnimationFrame(() => {
         frame = null;
+        // A snapshot copies both maps and makes each shown tab walk them.
+        // Above a small preview, geometric growth bounds the total copied
+        // over the stream. Completion always publishes the final upserts.
+        const size = nodesById.size + edgesByKey.size;
+        if (size > GRAPH_PREVIEW_LIMIT) return;
+        if (size >= 4096) nextSnapshot = 2 * size;
         streamOpts.onView?.(view());
       });
     };
@@ -1571,6 +1608,7 @@ const calls = {
         `/api/graph?${params.toString()}`,
         {
           signal: streamOpts.signal,
+          yieldBetweenChunks: true,
           onEvent(event) {
             streamOpts.signal?.throwIfAborted();
             streamOpts.onProgress?.();
@@ -1579,12 +1617,14 @@ const calls = {
               return;
             }
             if (event.type === "nodes") {
+              if (event.nodes.length === 0) return;
               for (const node of event.nodes) nodesById.set(node.id, node);
               scheduleView();
               return;
             }
             if (event.type === "edges") {
-              for (const edge of event.edges) edgesByKey.set(edgeKey(edge), edge);
+              if (event.edges.length === 0) return;
+              for (const edge of event.edges) edgesByKey.set(graphEdgeKey(edge), edge);
               scheduleView();
               return;
             }
@@ -1610,12 +1650,16 @@ const calls = {
     }
   },
   /// Language graph payload: language nodes connected to directory nodes.
-  languageGraph: (opts: { depth?: number; language?: string } = {}) => {
+  languageGraph: (opts: { depth?: number; language?: string } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (opts.depth !== undefined) params.set("depth", String(opts.depth));
     if (opts.language) params.set("language", opts.language);
     const suffix = params.size > 0 ? `?${params.toString()}` : "";
-    return req<LanguageGraphResponse>("GET", `/api/graph/languages${suffix}`);
+    return req<LanguageGraphResponse>("GET", `/api/graph/languages${suffix}`, undefined, signal);
+  },
+  languageFiles: (language: string, dir: string, offset: number, signal: AbortSignal) => {
+    const params = new URLSearchParams({ language, files_under: dir, offset: String(offset) });
+    return req<{ paths: string[]; more: boolean }>("GET", `/api/graph/languages?${params}`, undefined, signal);
   },
   /// Filesystem graph payload: directories, files, symlinks, hardlinks,
   /// and ghost nodes. Distinct from the semantic markdown graph.
@@ -1629,12 +1673,15 @@ const calls = {
     depth?: number;
     limit?: number;
     cursor?: string;
+    signal?: AbortSignal;
   }) =>
     req<FsGraphResponse>(
       "GET",
       `/api/fs-graph?scope=${encodeURIComponent(opts.scope)}&path=${encodeURIComponent(opts.path)}&depth=${encodeURIComponent(String(opts.depth ?? 1))}` +
         (opts.limit !== undefined ? `&limit=${encodeURIComponent(String(opts.limit))}` : "") +
         (opts.cursor !== undefined ? `&cursor=${encodeURIComponent(opts.cursor)}` : ""),
+      undefined,
+      opts.signal,
     ),
   // New-workspace pre-flight: poll the readiness snapshot and submit the
   // user's decision for a blocking step (e.g. download the embedding model

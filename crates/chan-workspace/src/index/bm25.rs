@@ -288,12 +288,35 @@ impl Bm25Index {
     /// files that no longer exist.
     pub fn known_paths(&self) -> Result<Vec<String>, Bm25Error> {
         use std::collections::BTreeSet;
-        let searcher = self.reader.searcher();
         let mut paths: BTreeSet<String> = BTreeSet::new();
+        self.visit_paths(
+            || false,
+            |path| {
+                paths.insert(path.to_string());
+            },
+        )?;
+        Ok(paths.into_iter().collect())
+    }
+
+    pub(crate) fn reader_generation(&self) -> u64 {
+        self.reader.searcher().generation().generation_id()
+    }
+
+    /// A path can have documents in multiple segments. Callers choose how
+    /// to deduplicate and discard their partial result on cancellation.
+    pub(crate) fn visit_paths(
+        &self,
+        cancelled: impl Fn() -> bool,
+        mut visit: impl FnMut(&str),
+    ) -> Result<bool, Bm25Error> {
+        let searcher = self.reader.searcher();
         for segment in searcher.segment_readers() {
             let inv = segment.inverted_index(self.fields.path)?;
             let mut stream = inv.terms().stream()?;
             while let Some((term_bytes, term_info)) = stream.next() {
+                if cancelled() {
+                    return Ok(false);
+                }
                 let has_live_posting = match segment.alive_bitset() {
                     None => true,
                     Some(alive) => {
@@ -310,11 +333,11 @@ impl Bm25Index {
                     continue;
                 }
                 if let Ok(path) = std::str::from_utf8(term_bytes) {
-                    paths.insert(path.to_string());
+                    visit(path);
                 }
             }
         }
-        Ok(paths.into_iter().collect())
+        Ok(true)
     }
 
     /// If `q` is one or more bare whitespace-separated tokens (no

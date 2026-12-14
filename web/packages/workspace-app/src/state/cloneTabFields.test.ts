@@ -202,6 +202,7 @@ function loadedDashboardTab(): DashboardTab {
     autoRotate: false,
     indexingSelectedId: "directory:notes",
     indexingExpanded: ["notes"],
+    indexingCollapsed: ["docs"],
     inspectorWidth: 320,
   } satisfies Required<DashboardTab>;
 }

@@ -40,6 +40,12 @@ pub(crate) fn send_graph_applied(tx: &broadcast::Sender<String>, mut paths: Vec<
     }
 }
 
+/// A debounced watcher apply can start and finish between status polls.
+/// Its activity never implies that the new graph is available to readers.
+pub(crate) fn send_indexing_activity(tx: &broadcast::Sender<String>, file: Option<&str>) {
+    let _ = tx.send(serde_json::json!({"type": "indexing_activity", "file": file}).to_string());
+}
+
 /// Construct a watcher bridge. Extracted so /api/storage/reset can
 /// rebuild one cheaply when re-attaching the watcher to a fresh
 /// Workspace instance.

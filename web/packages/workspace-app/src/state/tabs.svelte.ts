@@ -840,10 +840,9 @@ export type BrowserTab = {
 export type DashboardTab = {
   /// The selected indexing directory opens Details; null means closed.
   indexingSelectedId?: string | null;
-  /// The directories opened on the Search slide, which draws the root's
-  /// level and each opened directory's. Workspace-relative; the root is
-  /// always open and never listed. Absent when nothing below it is open.
+  /// Explicit expansion priorities and collapses in the Search overview.
   indexingExpanded?: string[];
+  indexingCollapsed?: string[];
   inspectorWidth?: number;
   kind: "dashboard";
   id: string;
@@ -5592,6 +5591,7 @@ const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
   inspectorWidth: "carry",
   indexingSelectedId: "carry",
   indexingExpanded: "carry",
+  indexingCollapsed: "carry",
   keyboardProtocol: "carry",
   keyboardProtocolGeneration: "carry",
   kind: "carry",
@@ -5740,6 +5740,7 @@ function cloneTab(src: Tab): Tab {
   }
   if (clone.kind === "dashboard") {
     if (clone.disabledSlots) clone.disabledSlots = [...clone.disabledSlots];
+    if (clone.indexingCollapsed) clone.indexingCollapsed = [...clone.indexingCollapsed];
     if (clone.indexingExpanded) clone.indexingExpanded = [...clone.indexingExpanded];
     return clone;
   }
@@ -8969,6 +8970,7 @@ export type SerTab = {
   /// Directories opened on the Search slide. The root is always open and
   /// omitted. Absent when nothing below it is open.
   de?: string[];
+  dc?: string[];
   /// DashboardTab disabled slot indices. Omitted when empty (all slots
   /// enabled, the default).
   ds?: number[];
@@ -9048,7 +9050,7 @@ export const paneModeConflictFieldSets = {
       included: ["k", "a"],
       excluded: ["bi", "bs", "bd", "be", "bsc", "iw", "bp", "bo", "br", "bsel"],
     },
-    d: { included: ["k", "a"], excluded: ["cs", "ds", "ar", "dsi", "de", "iw"] },
+    d: { included: ["k", "a"], excluded: ["cs", "ds", "ar", "dsi", "de", "dc", "iw"] },
     x: { included: ["k", "a", "xi"], excluded: ["n"] },
   },
 } as const;
@@ -9506,6 +9508,7 @@ function serializeTab(
     return {
       k: "d",
       ...(typeof t.indexingSelectedId === "string" ? { dsi: t.indexingSelectedId } : {}),
+      ...(t.indexingCollapsed?.length ? { dc: [...t.indexingCollapsed] } : {}),
       ...(t.indexingExpanded && t.indexingExpanded.length > 0
         ? { de: [...t.indexingExpanded] }
         : {}),
@@ -9793,8 +9796,7 @@ function restoreDashboardTabFromSer(sertab: SerTab): DashboardTab {
   // name a nested selection with nothing opened above it, as a session
   // from a release whose slide drew the whole tree does: the directories
   // above the selection open with it, so Details has its node.
-  // Each drawn-open path goes in the poll's query. Bound its encoded size
-  // as well as the count, so a shared link fits the server's request head.
+  // Keep saved path lists bounded even when restoring a shared link.
   const indexingExpanded: string[] = [];
   const seen = new Set<string>();
   const encoder = new TextEncoder();
@@ -9817,10 +9819,15 @@ function restoreDashboardTabFromSer(sertab: SerTab): DashboardTab {
     queryBytes += bytes;
     if (indexingExpanded.length === DASHBOARD_MAX_RESTORED_DIRECTORIES) break;
   }
+  const indexingCollapsed = Array.isArray(sertab.dc)
+    ? [...new Set(sertab.dc.slice(0, DASHBOARD_MAX_RESTORED_DIRECTORIES)
+      .filter((dir) => validDirectory(dir) && !seen.has(dir) && encoder.encode(dir).byteLength <= DASHBOARD_RESTORED_DIRECTORY_BYTES))]
+    : [];
   const tab: DashboardTab = {
     kind: "dashboard",
     id: id("dashboard"),
     title: "Dashboard",
+    ...(indexingCollapsed.length > 0 ? { indexingCollapsed } : {}),
     ...(selected !== null ? { indexingSelectedId: selected } : {}),
     ...(indexingExpanded.length > 0 ? { indexingExpanded } : {}),
     ...(typeof sertab.iw === "number" && sertab.iw > 0

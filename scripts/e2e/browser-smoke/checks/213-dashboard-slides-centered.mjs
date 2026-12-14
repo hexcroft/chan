@@ -16,7 +16,7 @@
 // canvas, with as much room left of it as right and above as below, and the
 // workspace root is the disc at its bottom, the spine growing up from it.
 // While there is no spine to draw, the slide's note takes the graph's place
-// in the middle of the room under the title. A tab that changes size with
+// in the middle of the room under the status. A tab that changes size with
 // the slide showing frames the spine again in its new canvas.
 //
 // Measured, not pinned: at check 212's four viewport sizes, and a shorter one
@@ -33,12 +33,9 @@
 // workspace node its own glyph, a hard drive, and every directory a folder,
 // so the check records the discs and glyphs the canvas draws and takes the
 // root as the one disc drawn with the hard drive. A colour cannot do this: a
-// pending directory's grey disc, under a folder glyph stroked in the page's
-// colour, blends through the root's fill colour at the glyph's edges. The
-// seed has no directories, so the check makes a few in the workspace's root,
-// the level the slide draws with nothing opened, and removes them after;
-// directories an earlier check left there, pending or being indexed, join
-// them. The note is shown by answering the slide's
+// directory's disc can blend through the root's fill colour at the glyph's
+// edges. The check adds a small tree to the workspace and removes it after
+// the measurements. The note is shown by answering the slide's
 // indexing-state poll with no directories, through the browser's request
 // interception, which leaves every other request alone; the resize is read
 // with that poll held unanswered, so the layout is at rest and only the new
@@ -69,9 +66,8 @@ const SETTLE_MS = 15_000;
 const REST_MS = 4_000;
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
 
-/// The directories the Search slide's spine draws: three in the workspace's
-/// root, the level the slide draws with nothing opened.
-const SPINE_DIRS = ["dashboard-spine-213-alpha", "dashboard-spine-213-beta", "dashboard-spine-213-gamma"];
+const SPINE_ROOT = `dashboard-spine-213-${Date.now().toString(36)}`;
+const SPINE_DIRS = ["alpha", "beta", "gamma"].map((name) => `${SPINE_ROOT}/${name}`);
 const EMPTY_NOTE = "No directories to graph yet.";
 const GRAPH = ".slide-indexing .indexing-graph-host canvas";
 /// The start of the hard drive's outline in the workspace glyph's SVG, which
@@ -497,8 +493,7 @@ async function readGraph(page) {
 /// over a second or so after it mounts or its directories change. The
 /// spine's and the root's boxes are what hold, to a pixel: the directories
 /// being indexed pulse, which fades the outer pixels of their discs in and
-/// out of the painted set, and each poll of the indexing state warms the
-/// layout a little.
+/// out of the painted set.
 async function measureGraph(page, spec, label) {
   const edges = (b) => [b.left, b.top, b.right, b.bottom];
   return steady(
@@ -511,9 +506,9 @@ async function measureGraph(page, spec, label) {
   );
 }
 
-/// The Search slide's note against the room under the title, in CSS px.
+/// The Search slide's note against the room under its status, in CSS px.
 /// `note` is the union of the note's lines; the room above it starts below
-/// the title and the gap the slide keeps under it.
+/// the status and the gap the slide keeps under it.
 async function readNote(page) {
   return page.evaluate(async () => {
     const frame = () => new Promise((done) => requestAnimationFrame(() => done()));
@@ -522,11 +517,11 @@ async function readNote(page) {
     const tab = document.querySelector(".dashboard.active");
     const stage = tab?.querySelector(".slide-stage");
     const slide = tab?.querySelector(".slide-indexing");
-    const title = slide?.querySelector(":scope > .slide-title");
+    const status = slide?.querySelector(":scope > .indexing-status");
     const note = slide?.querySelector(":scope > .indexing-stub");
     const controls = tab?.querySelector(".carousel-controls");
-    if (!tab || !stage || !slide || !title || !note || !controls) {
-      return { missing: "the Search slide's title and note" };
+    if (!tab || !stage || !slide || !status || !note || !controls) {
+      return { missing: "the Search slide's status and note" };
     }
     const lines = [...note.querySelectorAll("p")].map((p) => p.getBoundingClientRect());
     if (lines.length === 0) return { missing: "the note's lines" };
@@ -544,7 +539,7 @@ async function readNote(page) {
       bottom: Math.max(...lines.map((r) => r.bottom)),
     };
     const s = slide.getBoundingClientRect();
-    const roomTop = title.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(slide).rowGap) || 0);
+    const roomTop = status.getBoundingClientRect().bottom + (parseFloat(getComputedStyle(slide).rowGap) || 0);
     return {
       text: note.textContent.replace(/\s+/g, " ").trim(),
       stage: box(stage.getBoundingClientRect()),
@@ -652,7 +647,7 @@ function judgeGraph(spec, size, m) {
 }
 
 /// The Search slide's note: the empty spine's line, across the slide in its
-/// middle and in the middle of the room under the title.
+/// middle and in the middle of the room under the status.
 function judgeNote(spec, size, m) {
   const wrong = [];
   if (!m.text.startsWith(EMPTY_NOTE)) {
@@ -667,23 +662,26 @@ function judgeNote(spec, size, m) {
     wrong.push(`the room left of the note (${m.left}) and right of it (${m.right}) differ`);
   }
   if (differ(m.above, m.below)) {
-    wrong.push(`the room above the note, under the title (${m.above}), and below it (${m.below}) differ`);
+    wrong.push(`the room above the note, under the status (${m.above}), and below it (${m.below}) differ`);
   }
   return wrong;
 }
 
-/// How many directories an indexing state lists in each state.
-function countStates(json) {
-  const states = {};
-  for (const node of json?.nodes ?? []) states[node.state] = (states[node.state] ?? 0) + 1;
-  return states;
+/// Discovery and coverage can each send a row for the same directory.
+async function indexingRows(ctx) {
+  const reply = await request(ctx, "/api/indexing/state?stream=1");
+  if (reply.status !== 200) throw new Error(`indexing state: ${reply.status} ${reply.text.slice(0, 200)}`);
+  const events = reply.text.trim().split("\n").map((line) => JSON.parse(line));
+  if (events.at(-1).type !== "done") throw new Error("incomplete directory stream");
+  const rows = new Map();
+  for (const event of events) for (const row of event.nodes ?? []) rows.set(row.path, row.state);
+  return rows;
 }
 
-/// The workspace's indexing state now, as `countStates` answers it, or the
-/// status of a request that failed.
-async function indexingStates(ctx) {
-  const reply = await request(ctx, "/api/indexing/state");
-  return reply.status === 200 ? countStates(reply.json) : { status: reply.status };
+function countStates(rows) {
+  const states = {};
+  for (const state of rows.values()) states[state] = (states[state] ?? 0) + 1;
+  return states;
 }
 
 /// Make the spine's directories, each with a note in it, and wait until the
@@ -696,14 +694,12 @@ async function makeSpine(ctx) {
     writeFileSync(join(dir, "note.md"), `# ${name}\n`);
   }
   const deadline = Date.now() + 30_000;
-  let last = null;
   while (Date.now() < deadline) {
-    last = await request(ctx, "/api/indexing/state");
-    const listed = new Set(last.status === 200 ? last.json?.nodes?.map((n) => n.path) : []);
-    if (SPINE_DIRS.every((name) => listed.has(name))) return countStates(last.json);
+    const listed = await indexingRows(ctx);
+    if (SPINE_DIRS.every((name) => listed.has(name))) return countStates(listed);
     await delay(250);
   }
-  throw new Error(`the indexing state never listed ${SPINE_DIRS.join(", ")}: ${last?.status} ${last?.text?.slice(0, 200)}`);
+  throw new Error(`the indexing state never listed ${SPINE_DIRS.join(", ")}`);
 }
 
 export default {
@@ -724,12 +720,15 @@ export default {
         return;
       }
       answered += 1;
-      const body = JSON.stringify({ root: ctx.workspaceDir, nodes: [] });
+      const body = [
+        { type: "meta", root: "", mode: "replace", activity: "idle", file: null },
+        { type: "done", revision: "empty" },
+      ].map((event) => JSON.stringify(event) + "\n").join("");
       cdp
         .send("Fetch.fulfillRequest", {
           requestId: event.requestId,
           responseCode: 200,
-          responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+          responseHeaders: [{ name: "Content-Type", value: "application/x-ndjson" }],
           body: Buffer.from(body).toString("base64"),
         })
         .catch(() => {});
@@ -793,9 +792,8 @@ export default {
             await showSlide(page, spec.dot, spec.selector);
             const m = await spec.measure(page, spec, label);
             if (!m) throw new Error(`${label}: the slide did not render its boxes`);
-            // The spine's states as the graph was read, which say whether a
-            // pending or indexing directory was among the discs.
-            if (spec.measure === measureGraph) m.states = await indexingStates(ctx);
+            // Save the committed coverage alongside the measured frame.
+            if (spec.measure === measureGraph) m.states = countStates(await indexingRows(ctx));
             entry.slides[spec.key] = m;
             await ctx.shot(`${spec.key.toLowerCase().replace(/ /g, "-")}-${sizeLabel}`);
             for (const line of spec.judge(spec, size, m)) failures.push(`${label}: ${line}`);
@@ -813,11 +811,8 @@ export default {
 
       // The tab changes size with the Search slide showing: from the last
       // size, with the spine fitted there, to the wide, tall one, with no
-      // other slide shown in between. A poll whose answer differs from the
-      // last warms the layout, as one does while a directory is indexed, and
-      // the graph follows a moving layout anyway, so the polls are held and
-      // the layout left to rest first: the new size alone has to frame the
-      // spine again.
+      // other slide shown in between. Hold the next refresh so only the
+      // resize can cause a refit.
       const from = SIZES[SIZES.length - 1];
       const to = SIZES[3];
       const resized = `Search resized from ${from.width}x${from.height} to ${to.width}x${to.height}`;
@@ -825,12 +820,11 @@ export default {
       await showSlide(page, "Search", GRAPH);
       await measureGraph(page, null, `${resized}, before`);
       await intercept("hold");
-      // A poll answered just before the hold warms the layout for under 3 s.
       await delay(REST_MS);
       details.resizedFrom = await measureGraph(page, null, `${resized}, at rest`);
       await resize(page, to);
       const m = await measureGraph(page, null, resized);
-      m.states = await indexingStates(ctx);
+      m.states = countStates(await indexingRows(ctx));
       details.heldPolls = held.length;
       await intercept(null);
       details.resized = m;
@@ -857,7 +851,7 @@ export default {
       await untraceGraphDraws(page).catch(() => {});
       await page.setViewport({ width: 1600, height: 1000 }).catch(() => {});
       if (stopped) await setCycling(page, true).catch(() => {});
-      for (const name of SPINE_DIRS) rmSync(join(ctx.workspaceDir, name), { recursive: true, force: true });
+      rmSync(join(ctx.workspaceDir, SPINE_ROOT), { recursive: true, force: true });
     }
   },
 };

@@ -367,6 +367,23 @@ impl Index {
         Ok(self.bm25.known_paths()?)
     }
 
+    pub(crate) fn reader_generation(&self) -> u64 {
+        self.bm25.reader_generation()
+    }
+
+    pub(crate) fn indexed_path_set(
+        &self,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<std::collections::HashSet<String>, IndexError> {
+        let mut paths = std::collections::HashSet::new();
+        if !self.bm25.visit_paths(cancelled, |path| {
+            paths.insert(path.to_owned());
+        })? {
+            return Err(IndexError::Cancelled);
+        }
+        Ok(paths)
+    }
+
     /// Replace the per-workspace directory blocklist additions. Idempotent on
     /// no-change. Persists the new set to `config.toml`; the effective walk
     /// filter is re-derived on the next reindex (union with the global

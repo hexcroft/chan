@@ -7,7 +7,7 @@
   import { isTauriDesktop } from "../api/desktop";
   import { withTokenQuery } from "../api/transport";
   import { openExternalUrl } from "../editor/external_links";
-  import type { BuildInfo, IndexingStateResponse } from "../api/types";
+  import type { BuildInfo } from "../api/types";
   import {
     workspace,
     currentPreferences,
@@ -30,14 +30,9 @@
     openTerminalInPane,
     prevEnabledSlot,
   } from "../state/tabs.svelte";
-  import { parentDir } from "../state/format";
-  import { directoryNodeId, type CanvasEdge, type CanvasNode } from "../graph/canvasNodes";
-  import {
-    drawnIndexingNodes,
-    drawnOpenedDirs,
-    sameIndexingState,
-    withoutVanishedDirs,
-  } from "../graph/indexingSpine";
+  import { basename, parentDir } from "../state/format";
+  import { directoryNodeId } from "../graph/canvasNodes";
+  import { activityDirs, projectSpine, IndexSpine } from "../graph/indexingSpine";
   import { terminalFromHereTarget } from "../terminal/fromHere";
   import { indexingCache } from "../state/indexingStatus.svelte";
   import GraphCanvas from "./GraphCanvas.svelte";
@@ -119,163 +114,52 @@
 
   // ---- Search slide (index 1) - indexing graph (read-only spine) ---------
 
-  /// Indexing state response cache. Re-fetched whenever the Search
-  /// slide becomes active, again every 3 s while it stays active so
-  /// orange (in-flight) nodes can flip to green as the indexer
-  /// makes progress, and at once when a directory is opened or closed.
-  /// Polling stops the moment the slide hides; the effect cleanup clears
-  /// the timer.
-  // Seed from the shared cache so a carousel mounted later in the page
-  // (another Dashboard tab, or this one mounted again) renders the graph
-  // immediately instead of flashing empty (the poll below still refreshes
-  // it). A one-shot read of the cache value is exactly the desired
-  // semantic; a live `$derived` link is not wanted here.
-  // svelte-ignore state_referenced_locally
-  let indexing = $state<IndexingStateResponse | null>(indexingCache.last);
-  let indexingError = $state<string | null>(null);
-  let indexingLoading = $state(false);
-
-  /// Answers are taken in the order of their requests. Requests overlap:
-  /// one can take longer than the 3 s between polls, and opening or closing
-  /// a directory asks again at once. An answer that lands after a later
-  /// request's is dropped: it is older news, and one asked before a
-  /// directory was opened would hide the level just drawn until the next
-  /// poll. A failure is shown only when no later request has answered.
-  let asks = 0;
-  let landed = 0;
-
-  async function refreshIndexing(open: readonly string[]): Promise<void> {
-    const ask = ++asks;
-    indexingLoading = true;
-    try {
-      const answer = await api.indexingState(open);
-      if (ask < landed) return;
-      landed = ask;
-      // An equal answer keeps the one held. A new object would hand the
-      // canvas new arrays, and it warms its layout again for those.
-      if (!sameIndexingState(indexing, answer)) indexing = answer;
-      // Persist for the next mount so it has data on hand.
-      indexingCache.last = indexing;
-      indexingError = null;
-      if (answer) {
-        const held = expandedIndexDirs;
-        const kept = withoutVanishedDirs(held, open, answer.nodes);
-        if (kept.length !== held.length) expandedIndexDirs = [...kept];
-      }
-      fitOpenedDirectory(open);
-    } catch (e) {
-      if (ask > landed) indexingError = (e as Error).message;
-    } finally {
-      if (ask === asks) indexingLoading = false;
+  const empty = new IndexSpine();
+  const viewport = {};
+  let zoomFocus = $state<string | null>(null);
+  let budget = $state(512);
+  const indexingGraph = $derived.by(() => {
+    void indexingCache.topology;
+    return projectSpine(indexingCache.tree ?? empty, workspace.info?.label ?? "workspace",
+      expandedIndexDirs, collapsedIndexDirs, zoomFocus, budget);
+  });
+  const directoryStates = $derived.by(() => {
+    void indexingCache.coverage;
+    const states = new Map<string, "pending" | "indexed" | "empty" | "unknown">();
+    for (const node of indexingGraph.nodes) {
+      if (node.kind !== "folder" || !node.path) continue;
+      const row = indexingCache.tree?.rows.get(node.path);
+      states.set(node.id, !indexingCache.revision || !row ? "unknown"
+        : row.indexable_files === 0 ? "empty" : row.state);
     }
+    return states;
+  });
+  const activeDirs = $derived(activityDirs(indexingCache.file, indexingGraph.ids));
+  const selectedCoverage = $derived.by(() => {
+    void indexingCache.coverage;
+    if (!indexingCache.revision || selectedIndexPath === null) return null;
+    return indexingCache.tree?.rows.get(selectedIndexPath);
+  });
+  const activity = $derived(indexingCache.activity === "idle" ? indexLabel
+    : indexingCache.activity === "error" ? "index error" : indexingCache.activity);
+  const hasOpenableNodes = $derived(indexingGraph.edges.some((e) => e.source !== "")
+    || [...indexingGraph.folded].some((path) => path !== ""));
+  const foldedCount = $derived.by(() => {
+    void indexingCache.topology;
+    return (indexingCache.tree?.rows.size ?? 0) - indexingGraph.nodes.length;
+  });
+  // Zoom spends more of the draw budget near the pointer. Explicit
+  // collapses remain closed until the user opens them again.
+  function zoomIndex(scale: number, id: string | null): void {
+    if (!indexingCache.tree || indexingCache.tree.rows.size <= 512) return;
+    const next = scale < 0.45 ? 512 : scale < 0.9 ? 1024 : scale < 1.8 ? 1800 : 3000;
+    if (next === budget) return;
+    const path = id?.startsWith("directory:") ? id.slice(10) : null;
+    if (next > budget && path) zoomFocus = path;
+    if (next === 512) zoomFocus = null;
+    budget = next;
   }
 
-  /// The opened directories the slide draws the level of, which a request
-  /// asks for, and their key, which changes only when they do.
-  const openDirs = $derived.by(() => drawnOpenedDirs(expandedIndexDirs));
-  const openKey = $derived(JSON.stringify(openDirs));
-
-  /// Which directory states are actually present right now. The Search
-  /// front legend always shows "indexed" (the steady state) but only
-  /// surfaces "indexing" / "pending" while at least one directory is in
-  /// that state, so a fully-indexed workspace reads as one clean legend
-  /// entry instead of two dead ones.
-  const hasIndexingNodes = $derived(
-    indexing?.nodes.some((n) => n.state === "indexing") ?? false,
-  );
-  const hasPendingNodes = $derived(
-    indexing?.nodes.some((n) => n.state === "pending") ?? false,
-  );
-  /// Whether a double-click has a directory to open: the hint under the
-  /// graph names the gesture only while one of the listed directories
-  /// holds directories of its own.
-  const hasOpenableNodes = $derived(
-    indexing?.nodes.some((n) => n.path !== "" && n.children_count > 0) ?? false,
-  );
-
-  function basename(path: string): string {
-    if (path === "") return "/";
-    const slash = path.lastIndexOf("/");
-    return slash < 0 ? path : path.slice(slash + 1);
-  }
-
-  /// Synthesize the read-only directory spine for GraphCanvas. We
-  /// emit one `folder` node per drawn directory (the workspace root
-  /// sentinel, its directories and those of each opened directory) and
-  /// one `contains` edge per parent-child relationship. A closed
-  /// directory's state covers its subtree, so the spine reports the whole
-  /// workspace at any depth it is opened to. The `indexState` field on each
-  /// folder node drives the green/grey/pulsing-orange palette
-  /// inside GraphCanvas; the main Graph-tab view leaves
-  /// `indexState` unset and falls back to the standard folder
-  /// fill, so this surface owns the colour override.
-  const indexingGraph = $derived.by<{
-    nodes: CanvasNode[];
-    edges: CanvasEdge[];
-  }>(() => {
-    const data = indexing;
-    if (!data) return { nodes: [], edges: [] };
-    const drawn = drawnIndexingNodes(data.nodes, expandedIndexDirs);
-    const nodes: CanvasNode[] = [];
-    const known = new Set<string>();
-    for (const n of drawn) known.add(n.path);
-    for (const n of drawn) {
-      // Omit `indexState` for the workspace-root node so
-      // GraphCanvas's `indexFill` override does NOT replace the
-      // workspace's standard `bgCard` disc fill. The hard-drive icon
-      // is stroked in text-secondary to read against `bgCard`;
-      // against an indexFill (accent / doc / textSec) the same
-      // stroke colour disappears into the fill and the workspace
-      // looks like a plain undrawn node, unlike the main Graph tab.
-      // Children directories keep their indexState (that's what
-      // drives the indexing legend on this slide).
-      //
-      // Label the workspace root with the workspace name (or
-      // "workspace" as the steady-state fallback) the same way the
-      // main Graph tab and the file browser title bar do, instead of
-      // the literal "/" basename.
-      const isWorkspaceRoot = n.path === "";
-      const label = isWorkspaceRoot
-        ? (workspace.info?.label ?? "workspace")
-        : basename(n.path);
-      nodes.push({
-        kind: "folder",
-        id: directoryNodeId(n.path),
-        label,
-        path: n.path,
-        files: 0,
-        code: 0,
-        ...(isWorkspaceRoot ? {} : { indexState: n.state }),
-      });
-    }
-    const edges: CanvasEdge[] = [];
-    for (const n of drawn) {
-      if (n.path === "") continue;
-      const parent = parentDir(n.path);
-      if (!known.has(parent)) continue;
-      edges.push({
-        source: directoryNodeId(parent),
-        target: directoryNodeId(n.path),
-        kind: "contains",
-      });
-    }
-    return { nodes, edges };
-  });
-
-  /// `visibleNodeIds` mirrors the full synthesized set: the opened
-  /// directories already chose what is drawn, and there's no filter chip
-  /// to thin it. Same for `visibleEdges`.
-  const indexingNodeIds = $derived.by<Set<string>>(() => {
-    const out = new Set<string>();
-    for (const n of indexingGraph.nodes) out.add(n.id);
-    return out;
-  });
-
-  /// Workspace root is the focal, pinned at the layout's origin, so the
-  /// spine grows upward from it (GraphCanvas's hierarchy `y` + `parentX`
-  /// forces lay the depth tiers vertically above it). The view is framed
-  /// on the spine's box rather than on the root (`focalAnchor="bounds"`),
-  /// so the spine sits in the middle of the canvas.
   const indexingFocal = ["" as string];
 
   /// Clicks toggle the selected node so GraphCanvas surfaces the
@@ -314,41 +198,27 @@
 
   onDestroy(() => window.clearTimeout(detailsSettled));
 
-  /// A double-click on a directory opens or closes it in place, as the
-  /// graph tab's does. The taps before it selected the directory, so this
-  /// reads the selection. The root stays open, and a directory that holds
-  /// no directory has no level to draw, so both are left as they are.
+  let indexingFit = $state<{ nonce: number; ids: string[] } | null>(null);
   function toggleIndexingDirectory(): void {
     const path = selectedIndexPath;
-    if (path === null || path === "") return;
-    if (expandedIndexDirs.includes(path)) {
-      expandedIndexDirs = expandedIndexDirs.filter((dir) => dir !== path);
-      if (openedDirectory === path) openedDirectory = null;
-      return;
+    if (!path) return;
+    const children = indexingCache.tree?.children.get(path);
+    if (!children?.length) return;
+    if (indexingGraph.folded.has(path)) {
+      collapsedIndexDirs = collapsedIndexDirs.filter((p) => p !== path);
+      expandedIndexDirs = [path, ...expandedIndexDirs.filter((p) => p !== path)];
+      zoomFocus = path;
+      indexingFit = {
+        nonce: (indexingFit?.nonce ?? 0) + 1,
+        ids: [path, parentDir(path), ...children.slice(0, budget)].map(directoryNodeId),
+      };
+    } else {
+      expandedIndexDirs = expandedIndexDirs.filter((p) => p !== path);
+      collapsedIndexDirs = [...collapsedIndexDirs, path];
+      zoomFocus = null;
     }
-    const node = indexing?.nodes.find((n) => n.path === path);
-    if (!node || node.children_count === 0) return;
-    expandedIndexDirs = [...expandedIndexDirs, path];
-    openedDirectory = path;
   }
 
-  /// The directory a double-click opened, until an answer lists its level.
-  /// The canvas is then asked to bring the directory, its parent and what
-  /// it holds into view. The press that opened it took the view from the
-  /// canvas's own fit, so nothing else would.
-  let openedDirectory: string | null = null;
-  let indexingFit = $state<{ nonce: number; ids: string[] } | null>(null);
-
-  function fitOpenedDirectory(open: readonly string[]): void {
-    const dir = openedDirectory;
-    if (dir === null || !open.includes(dir)) return;
-    openedDirectory = null;
-    const below = (indexing?.nodes ?? []).filter((n) => n.path !== "" && parentDir(n.path) === dir);
-    indexingFit = {
-      nonce: (indexingFit?.nonce ?? 0) + 1,
-      ids: [dir, parentDir(dir), ...below.map((n) => n.path)].map(directoryNodeId),
-    };
-  }
   /// Resolve the selected node id back to a workspace-relative
   /// path. `directoryNodeId(path)` is the canonical mapping that
   /// generates the ids fed to GraphCanvas; this is its inverse.
@@ -385,6 +255,7 @@
     /// paths, without the root, which is always open. The host keeps them
     /// (a Dashboard tab saves them with its layout).
     expandedIndexDirs?: string[];
+    collapsedIndexDirs?: string[];
     inspectorWidth?: number;
     slide?: number;
     onSlideChange?: (slide: number) => void;
@@ -401,6 +272,7 @@
   let {
     selectedIndexId = $bindable(null),
     expandedIndexDirs = $bindable([]),
+    collapsedIndexDirs = $bindable([]),
     inspectorWidth = $bindable(320),
     slide = DASHBOARD_METRICS_SLIDE,
     onSlideChange,
@@ -495,21 +367,20 @@
     }
   }
 
-  /// Re-fetch indexing state when the Search slide (index 1) becomes
-  /// active, and poll every 3 s while it stays visible so orange (in-flight)
-  /// nodes can flip to green as the indexer makes progress. A directory
-  /// opened or closed changes the key, which asks again at once for the
-  /// levels now drawn. The cleanup clears the timer on slide change /
-  /// unmount so we never hammer the server in the background.
   $effect(() => {
     if (slideIndex !== 1 || !active) return;
-    void openKey;
-    const open = untrack(() => openDirs);
-    void refreshIndexing(open);
-    const handle = window.setInterval(() => {
-      void refreshIndexing(open);
-    }, 3000);
-    return () => window.clearInterval(handle);
+    return untrack(() => indexingCache.observe());
+  });
+
+  // Missing rows only mean deletion after the replacement has completed.
+  $effect(() => {
+    const tree = indexingCache.tree;
+    if (!tree || !indexingCache.revision || slideIndex !== 1) return;
+    const opened = expandedIndexDirs.filter((path) => tree.rows.has(path));
+    const closed = collapsedIndexDirs.filter((path) => tree.rows.has(path));
+    if (opened.length !== expandedIndexDirs.length) expandedIndexDirs = opened;
+    if (closed.length !== collapsedIndexDirs.length) collapsedIndexDirs = closed;
+    if (selectedIndexPath && !tree.rows.has(selectedIndexPath)) selectedIndexId = null;
   });
 
 </script>
@@ -635,29 +506,31 @@
         </div>
       </div>
     {:else}
-      <!-- Search slot (index 1 / middle): the read-only, spine-only
-           indexing graph. We synthesize a directory-only `folder`-node spine from
-           `/api/indexing/state` and feed it to the same
-           `GraphCanvas` the main Graph tab uses; the per-directory
-           `indexState` drives the green / grey / pulsing-orange
-           palette inside the canvas. The spine is drawn by level, the
-           root's and each opened directory's, and a double-click opens
-           or closes a directory. No other chrome (depth slider / filter
-           chips): the slide is a status read-out. -->
       <div class="slide slide-indexing" aria-label="Indexing graph">
         <!-- The slot is labelled "Search": the graph itself is the indexing
              spine, so its aria-label stays "Indexing graph". -->
         <div class="slide-title">Search</div>
-        {#if indexingError}
+        <div class="indexing-status" role="status">
+          {#if indexingCache.error && indexingCache.tree}
+            {indexingCache.error}
+          {:else if !indexingCache.revision && indexingCache.loading}
+            Reading directories...
+          {:else if activity}
+            {activity}
+          {:else if foldedCount > 0}
+            {foldedCount.toLocaleString()} directories grouped
+          {/if}
+        </div>
+        {#if indexingCache.error && !indexingCache.tree}
           <div class="indexing-stub">
             <p>Couldn't load indexing state.</p>
-            <p class="indexing-state">{indexingError}</p>
+            <p class="indexing-state">{indexingCache.error}</p>
           </div>
-        {:else if !indexing && indexingLoading}
+        {:else if !indexingCache.tree && indexingCache.loading}
           <div class="indexing-stub">
             <p>Loading indexing state...</p>
           </div>
-        {:else if !indexing}
+        {:else if !indexingCache.tree}
           <div class="indexing-stub">
             <p>Indexing state unavailable.</p>
           </div>
@@ -676,7 +549,12 @@
                 paused={!active}
                 nodes={indexingGraph.nodes}
                 edges={indexingGraph.edges}
-                visibleNodeIds={indexingNodeIds}
+                visibleNodeIds={indexingGraph.ids}
+                treeLayout
+                {activeDirs}
+                {directoryStates}
+                {viewport}
+                onZoom={zoomIndex}
                 visibleEdges={indexingGraph.edges}
                 focalIds={indexingFocal}
                 focalAnchor="bounds"
@@ -701,6 +579,15 @@
                 onClose={() => onIndexingSelect(null)}
               >
                 <div class="indexing-inspector-body">
+                  {#if selectedCoverage}
+                    <div class="index-coverage">
+                      {#if selectedCoverage.indexable_files}
+                        {selectedCoverage.indexed_files.toLocaleString()}/{selectedCoverage.indexable_files.toLocaleString()} indexed
+                      {:else}
+                        No indexable files
+                      {/if}
+                    </div>
+                  {/if}
                   <!-- This index-graph inspector is directory-only and
                        read-only. Suppress Upload (allowUpload=false) and bind
                        the same dir helpers the File Browser tree menu uses, so
@@ -743,21 +630,27 @@
               <span class="dot" style="background: var(--accent);"></span>
               indexed
             </span>
-            {#if hasIndexingNodes}
+            {#if activeDirs.size}
               <span class="legend-pair">
                 <span class="dot pulse" style="background: var(--g-doc);"></span>
                 indexing
               </span>
             {/if}
-            {#if hasPendingNodes}
+            {#if new Set(directoryStates.values()).has("empty")}
               <span class="legend-pair">
                 <span class="dot" style="background: var(--text-secondary);"></span>
+                no indexable files
+              </span>
+            {/if}
+            {#if new Set(directoryStates.values()).has("pending")}
+              <span class="legend-pair">
+                <span class="dot" style="background: var(--g-language); opacity: 0.65;"></span>
                 pending
               </span>
             {/if}
           </div>
           {#if hasOpenableNodes}
-            <div class="indexing-hint">double-click a directory to open it</div>
+            <div class="indexing-hint">double-click a directory to collapse or expand it</div>
           {/if}
         {/if}
       </div>
@@ -1096,8 +989,20 @@
     overflow: auto;
     padding: 0.5rem 0.75rem;
   }
+  .indexing-status, .index-coverage {
+    min-height: 1.3em;
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .index-coverage {
+    text-align: left;
+    padding-bottom: 8px;
+  }
   .indexing-legend {
     display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
     gap: 14px;
     font-size: 11px;
     color: var(--text-secondary);

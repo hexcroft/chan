@@ -11,6 +11,10 @@
 import type { GraphView, GraphViewEdge, GraphViewNode } from "../api/types";
 import type { CanvasEdge, CanvasNode } from "./canvasNodes";
 
+/// Above this many records, the window builds its canvas index in slices
+/// before publishing. Keep provisional snapshots below that cost.
+export const GRAPH_PREVIEW_LIMIT = 16_384;
+
 export type DrawnGraph = { nodes: CanvasNode[]; edges: CanvasEdge[] };
 
 /// The graph with nothing in it. One object, so a reader can tell "nothing
@@ -49,13 +53,29 @@ function canvasNode(n: GraphViewNode): CanvasNode | null {
 type Drawn = {
   graph: DrawnGraph;
   /// Built when a spine is first laid under this view.
-  nodeIds?: Set<string>;
   edgeKeys?: Set<string>;
 };
 
 // Keyed on the view object: the store replaces its view whole, so a new
 // view is a new key and a dropped one takes its drawn graph with it.
 const drawnByView = new WeakMap<GraphView, Drawn>();
+
+type NodeLookup = Pick<ReadonlyMap<string, CanvasNode>, "has" | "get">;
+const byNodes = new WeakMap<CanvasNode[], NodeLookup>();
+
+/// Share the id lookup with every tab reading the same immutable nodes.
+export function drawnNodeIndex(nodes: CanvasNode[]): NodeLookup {
+  const existing = byNodes.get(nodes);
+  if (existing) return existing;
+  const index = new Map<string, CanvasNode>();
+  for (const n of nodes) index.set(n.id, n);
+  byNodes.set(nodes, index);
+  return index;
+}
+
+function drawableEdge(e: GraphViewEdge): e is CanvasEdge {
+  return e.kind !== "date";
+}
 
 function drawn(view: GraphView): Drawn {
   let d = drawnByView.get(view);
@@ -66,11 +86,45 @@ function drawn(view: GraphView): Drawn {
       if (node) nodes.push(node);
     }
     // Every edge kind but `date` is one the canvas draws.
-    const edges = view.edges.filter((e): e is CanvasEdge => e.kind !== "date");
+    const edges = view.edges.filter(drawableEdge);
     d = { graph: { nodes, edges } };
     drawnByView.set(view, d);
   }
   return d;
+}
+
+/// Prepare a large answer before publishing it to the graph tabs. Conversion
+/// and the two membership indexes otherwise land together in the frame
+/// that first draws the answer. A cancelled answer leaves no partial index.
+export async function prepareDrawnGraph(view: GraphView, signal: AbortSignal): Promise<void> {
+  const nodes: CanvasNode[] = [];
+  const edges: CanvasEdge[] = [];
+  const index = new Map<string, CanvasNode>();
+  const edgeKeys = new Set<string>();
+  let start = performance.now();
+  const yieldToInput = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    signal.throwIfAborted();
+    start = performance.now();
+  };
+  signal.throwIfAborted();
+  for (const n of view.nodes) {
+    const node = canvasNode(n);
+    if (!node) continue;
+    nodes.push(node);
+    index.set(node.id, node);
+    if (nodes.length % 1024 === 0 && performance.now() - start >= 6) await yieldToInput();
+  }
+  for (const e of view.edges) {
+    if (!drawableEdge(e)) continue;
+    edges.push(e);
+    edgeKeys.add(graphEdgeKey(e));
+    if (edges.length % 1024 === 0 && performance.now() - start >= 6) await yieldToInput();
+  }
+  // Leave a fresh task for the first render and the inspector updates.
+  await yieldToInput();
+  byNodes.set(nodes, index);
+  drawnByView.set(view, { graph: { nodes, edges }, edgeKeys });
 }
 
 /// The canvas's nodes and edges for a view of the shared graph. Asking
@@ -87,13 +141,22 @@ export function withSpine(spine: DrawnGraph, view: GraphView | null): DrawnGraph
   if (view === null) return spine;
   const shared = drawn(view);
   if (spine.nodes.length === 0 && spine.edges.length === 0) return shared.graph;
-  const nodeIds = (shared.nodeIds ??= new Set(shared.graph.nodes.map((n) => n.id)));
+  const nodeIds = drawnNodeIndex(shared.graph.nodes);
   const edgeKeys = (shared.edgeKeys ??= new Set(shared.graph.edges.map(graphEdgeKey)));
   const nodes = spine.nodes.filter((n) => !nodeIds.has(n.id));
   const edges = spine.edges.filter((e) => !edgeKeys.has(graphEdgeKey(e)));
   if (nodes.length === 0 && edges.length === 0) return shared.graph;
+  const merged = nodes.length === 0 ? shared.graph.nodes : [...shared.graph.nodes, ...nodes];
+  if (nodes.length) {
+    // Looking up a few extra spine nodes should never copy a workspace index.
+    const extra = drawnNodeIndex(nodes);
+    byNodes.set(merged, {
+      get: (id) => nodeIds.get(id) ?? extra.get(id),
+      has: (id) => nodeIds.has(id) || extra.has(id),
+    });
+  }
   return {
-    nodes: nodes.length === 0 ? shared.graph.nodes : [...shared.graph.nodes, ...nodes],
+    nodes: merged,
     edges: edges.length === 0 ? shared.graph.edges : [...shared.graph.edges, ...edges],
   };
 }

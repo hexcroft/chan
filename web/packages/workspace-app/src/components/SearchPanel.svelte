@@ -34,6 +34,7 @@
   import { basename } from "../state/format";
   import {
     ensureGraphLoaded,
+    retainGraph,
     graphData,
   } from "../state/graphData.svelte";
   import { openInActivePane } from "../state/tabs.svelte";
@@ -182,6 +183,7 @@
       });
       if (restored || seed) scheduleSearch();
     });
+    return retainGraph();
   });
 
   /// Caps for the selection-prefill gate. ≤8 words because BM25

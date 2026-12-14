@@ -706,11 +706,6 @@ export type GraphViewNode =
       path_class?: PathClass | null;
       files: number;
       code: number;
-      /// Per-directory indexing status used by the Dashboard
-      /// indexing slide to colour the spine read-only. Undefined
-      /// for the normal graph view; the main graph leaves folder
-      /// fills on the standard `--g-folder` palette.
-      indexState?: "pending" | "indexed" | "indexing";
     }
   | {
       kind: "directory";
@@ -1140,22 +1135,21 @@ export type IndexStatus =
       embedding?: null;
     };
 
-export type IndexingDirectoryState = "indexed" | "indexing" | "pending";
-
 export type IndexingStateNode = {
   path: string;
-  state: IndexingDirectoryState;
+  state: "indexed" | "pending";
   children_count: number;
+  indexable_files: number;
+  indexed_files: number;
 };
 
-/// The levels a request asked for, not the tree: the root, its directories,
-/// and the directories of each directory the request named as open. A
-/// directory's `state` covers everything below it and `children_count` is
-/// the directories it holds, listed or not.
-export type IndexingStateResponse = {
-  root: string;
-  nodes: IndexingStateNode[];
-};
+export type IndexActivity = "idle" | "scanning" | "indexing" | "embedding" | "error";
+
+export type IndexingEvent =
+  | { type: "meta"; root: string; mode: "replace" | "patch" | "unchanged"; activity: IndexActivity; file: string | null }
+  | { type: "nodes"; nodes: IndexingStateNode[] }
+  | { type: "done"; revision: string }
+  | { type: "error"; error: string };
 
 export type HealthIndexerStatus = "idle" | "settling" | "rebuilding" | "error";
 

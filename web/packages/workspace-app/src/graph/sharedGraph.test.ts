@@ -7,7 +7,7 @@ import { describe, expect, test } from "vitest";
 import type { GraphView, GraphViewEdge, GraphViewNode } from "../api/types";
 import type { CanvasEdge, CanvasNode } from "./canvasNodes";
 import { graphNodeIds, type Opened } from "./selectionView";
-import { NO_GRAPH, drawnGraph, drawnPart, withSpine, type DrawnGraph } from "./sharedGraph";
+import { NO_GRAPH, drawnGraph, drawnNodeIndex, drawnPart, prepareDrawnGraph, withSpine, type DrawnGraph } from "./sharedGraph";
 
 const file = (path: string): GraphViewNode => ({ kind: "file", id: path, label: path, path });
 const dir = (path: string): GraphViewNode => ({
@@ -216,4 +216,22 @@ describe("the part of the graph a tab draws from", () => {
     const from = drawn(lonely, { "": true }, "#lonely", 1);
     expect(drawnPart(lonely, from.included, "#lonely").nodes.map((n) => n.id)).toContain("#lonely");
   });
+});
+
+test("preparing a large graph shares its lookup and keeps spine-only entries local to each tab", async () => {
+  const v = view();
+  const expected = drawnGraph(view());
+  const controller = new AbortController();
+  await prepareDrawnGraph(v, controller.signal);
+  const shared = drawnGraph(v);
+  expect(shared).toEqual(expected);
+  const more = folder("other");
+  const merged = withSpine({ nodes: [more, folder("notes")], edges: [] }, v);
+  const index = drawnNodeIndex(merged.nodes);
+  expect(index.get("directory:notes")).toBe(shared.nodes[1]);
+  expect(index.get(more.id)).toBe(more);
+  expect(drawnNodeIndex(shared.nodes).has(more.id)).toBe(false);
+  expect(drawnNodeIndex(merged.nodes)).toBe(index);
+  controller.abort();
+  await expect(prepareDrawnGraph(view(), controller.signal)).rejects.toMatchObject({ name: "AbortError" });
 });

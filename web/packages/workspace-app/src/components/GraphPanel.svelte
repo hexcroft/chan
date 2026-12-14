@@ -61,7 +61,8 @@
     tree,
   } from "../state/store.svelte";
   import { drafts, refreshDrafts } from "../state/drafts.svelte";
-  import { ensureGraphLoaded, graphData, refreshGraph, GRAPH_QUIET_MS } from "../state/graphData.svelte";
+  import { ensureGraphLoaded, graphData, refreshGraph, retainGraph, GRAPH_QUIET_MS } from "../state/graphData.svelte";
+  import { uiConfirm } from "../state/confirm.svelte";
   import { graphPaletteStyleFor } from "../state/graphPalette.svelte";
   import { windowCaps } from "../state/windowCaps";
   import { onDestroy, tick, untrack } from "svelte";
@@ -75,12 +76,14 @@
   import { menuEscape } from "./menuEscape";
   import { portal } from "./portal";
   import { tabMenu, openTabMenu, closeTabMenu } from "../state/tabMenu.svelte";
-  import { Command as CommandIcon, HardDrive, Settings2, X } from "@lucide/svelte";
+  import { Command as CommandIcon, HardDrive, Search, Settings2, X } from "@lucide/svelte";
   import DraftInfoBody from "./DraftInfoBody.svelte";
   import WorkspaceInfoBody from "./WorkspaceInfoBody.svelte";
   import Inspector from "./Inspector.svelte";
   import InspectorBody, { type InspectorSelection } from "./InspectorBody.svelte";
   import GraphCanvas from "./GraphCanvas.svelte";
+  import LanguageToolbar from "./LanguageToolbar.svelte";
+  import { LanguageView } from "../graph/languageView.svelte";
   import KindChip from "./KindChip.svelte";
   import {
     classifyFile as classifyFileKind,
@@ -113,9 +116,11 @@
   } from "../graph/draftNodes";
   import { ancestorClosure } from "../graph/containmentSpine";
   import { ancestorsExpanded } from "../graph/pathVisibility";
+  import { matchingNodes, SEARCH_KINDS, type SearchKind } from "../graph/nodeSearch";
   import {
     NO_GRAPH,
     drawnPart,
+    drawnNodeIndex,
     graphEdgeKey,
     withSpine,
     type DrawnGraph,
@@ -186,6 +191,10 @@
   /// A breadcrumb step: select that directory's node, when the loaded graph
   /// has it.
   function selectFromCrumb(id: string): void {
+    if (languageOverview && languageOverview.ids.has(id)) {
+      selectOnCanvas(id);
+      return;
+    }
     const n = nodeById.get(id);
     if (n) selectFromList(n);
   }
@@ -316,7 +325,8 @@
     for (const dir of reading) spineAsked.add(dir);
     if (spineRead !== null && spineError === null) {
       for (const dir of reading) spineAskPending.add(dir);
-      void patchSpine(reading, { opened: true });
+      openingFolders++;
+      void patchSpine(reading, { opened: true }).finally(() => openingFolders--);
     } else spineReload += 1;
   }
 
@@ -403,7 +413,7 @@
   /// would open. A newer depth change, a selection or the tab's end
   /// supersedes it.
   type DepthRaise = { dir: string; depth: number; failed: Set<string> };
-  let depthRaise: DepthRaise | null = null;
+  let depthRaise = $state.raw<DepthRaise | null>(null);
 
   /// Raises the directory `dir`'s depth toward `depth` a level at a time. A
   /// level opens once the spine has read the children of every folder
@@ -623,6 +633,15 @@
     onClose?.();
   }
 
+  async function cancelLoad(): Promise<void> {
+    const confirmed = await uiConfirm({
+      title: "Close the tab?",
+      confirmLabel: "Close tab",
+      cancelLabel: "Keep loading",
+    });
+    if (confirmed) close();
+  }
+
   // ---- types -------------------------------------------------------------
 
   // The graph view renders files (media arrive as file nodes too),
@@ -666,8 +685,24 @@
   /// The tab's own filesystem spine (`loadSpine`), under the canvas's types.
   let spine = $state.raw<DrawnGraph>(NO_GRAPH);
   let spineLoading = $state(true);
+  let firstSpine = $state(true);
   let spineError = $state<string | null>(null);
   let spineSeq = 0;
+  let spineAbort: AbortController | null = null;
+  let openingFolders = $state(0);
+  let layoutBusy = $state(false);
+  let reloads = $state(0);
+  let hiddenCount = $state(0);
+  let drawnIds = $state.raw<Set<string> | null>(null);
+
+  function onLimitChange(hidden: number, ids: Set<string> | null): void {
+    hiddenCount = hidden;
+    drawnIds = ids;
+  }
+
+  function onLayoutBusy(busy: boolean): void {
+    layoutBusy = busy;
+  }
   type SpineFailure = { status: "pending" | "running" | "failed"; message: string };
   let spineFailures = $state.raw(new Map<string, SpineFailure>());
   let spineRetryQueued = $state(false);
@@ -683,8 +718,29 @@
   );
   const nodes = $derived(graph.nodes);
   const edges = $derived(graph.edges);
-  const loading = $derived(spineLoading || graphData.loading);
-  const error = $derived(spineError ?? graphData.error);
+
+  // A report can cover a language the shared graph's partial tree omits.
+  // Start the lookup straight from the opener, also when Details is closed.
+  const languageView = new LanguageView();
+  const languageName = $derived.by(() => {
+    const id = graphState.pendingSelectId ?? selectedId;
+    if (rootGone || !id?.startsWith("language:")) return null;
+    const node = nodeById.get(id);
+    if (node && node.kind !== "language") return null;
+    return node?.language ?? (id.slice("language:".length) || null);
+  });
+  let languageRevision = $state(0);
+  $effect(() => {
+    void languageRevision;
+    return languageView.load(languageName, visible);
+  });
+  $effect(() => languageView.loadFiles(visible));
+  const languageOnly = $derived(!!languageName && !!(languageView.pending || languageView.detail || languageView.error));
+  const languageLoading = $derived(languageView.loading);
+  const languageOverview = $derived(languageView.projection);
+
+  const loading = $derived(spineLoading || (!languageOnly && graphData.loading));
+  const error = $derived(spineError ?? (languageOnly ? null : graphData.error));
   /// The tab draws a whole graph: its spine is in, and the shared graph it
   /// took is complete and is the one the window holds now. An answer marked
   /// gated is the empty graph of an index being rebuilt, which says nothing
@@ -896,8 +952,12 @@
     closeTabMenu();
     lastLoadedKey = loadKey;
     graphDirty = false;
-    void loadSpine();
-    void refreshGraph();
+    if (languageOnly) {
+      languageRevision++;
+      return;
+    }
+    reloads++;
+    void Promise.all([loadSpine(), refreshGraph()]).finally(() => reloads--);
   }
 
   // The launcher's `Reload graph`, `Select workspace` and depth steps reach
@@ -986,6 +1046,10 @@
   /// children should show; the scope root ("") is always expanded.
   const expandedDirs = $derived(graphState.expanded ?? { "": true });
 
+  // Read the reactive folder flags once per change, outside the two
+  // passes that test every path against the opened tree.
+  const openedPaths = $derived({ ...expandedDirs });
+
   // The drawn-node budget, held in one place before anything is drawn:
   // whatever changed the drawn nodes or the opened set (a raise, a
   // double-click's read, a patch, a whole fetch, a shared graph taken, a
@@ -997,7 +1061,7 @@
   // status line says why: the tap before a double-click selects its
   // folder, and a tab opened on a directory selects it.
   $effect.pre(() => {
-    const opened = expandedDirs;
+    const opened = openedPaths;
     const drawn = drawnTreePaths(nodes, opened);
     if (fitsBudget(drawn, GRAPH_DRAWN_NODE_BUDGET)) {
       budgetDrawn = drawn;
@@ -1026,8 +1090,8 @@
     graphNodeIds({
       nodes,
       edges,
-      opened: expandedDirs,
-      selectedId,
+      opened: openedPaths,
+      selectedId: languageOverview ? null : selectedId,
       depth: Math.max(1, graphState.depth),
     }),
   );
@@ -1170,9 +1234,11 @@
     return show[kind];
   }
 
-  const visibleEdges = $derived(
-    edges.filter(
+  const visibleEdges = $derived.by(() => {
+    const scope = scopedNodeIds;
+    return edges.filter(
       (e) =>
+        scope.has(e.source) && scope.has(e.target) &&
         edgeVisibleByChip(e.kind) &&
         !hiddenImageIds.has(e.source) &&
         !hiddenImageIds.has(e.target) &&
@@ -1189,15 +1255,14 @@
         !hiddenSourceIds.has(e.target) &&
         // Drop edges to dead-end nodes pulled back while indexing.
         !hiddenMissingIds.has(e.source) &&
-        !hiddenMissingIds.has(e.target) &&
-        (scopedNodeIds === null ||
-          (scopedNodeIds.has(e.source) && scopedNodeIds.has(e.target))),
-    ),
-  );
+        !hiddenMissingIds.has(e.target),
+    );
+  });
   const visibleNodeIds = $derived.by(() => {
     const ids = new Set<string>();
+    const scope = scopedNodeIds;
     for (const n of nodes) {
-      if (scopedNodeIds !== null && !scopedNodeIds.has(n.id)) continue;
+      if (!scope.has(n.id)) continue;
       if (hiddenFolderIds.has(n.id)) continue;
       // Skip file nodes that the markdown / source
       // chips have hidden. The img + contact gates still apply.
@@ -1282,7 +1347,7 @@
 
   // ---- side-panel derived state ------------------------------------------
 
-  const nodeById = $derived(new Map(nodes.map((n) => [n.id, n])));
+  const nodeById = $derived(drawnNodeIndex(nodes));
 
   // ---- the drafts, drawn beside the graph ---------------------------------
   //
@@ -1317,6 +1382,79 @@
     for (const n of draftNodes.nodes) ids.add(n.id);
     return ids;
   });
+
+  const displayNodes = $derived(languageOverview?.nodes ?? canvasNodes);
+  const displayEdges = $derived(languageOverview?.edges ?? canvasEdges);
+  const displayVisibleNodeIds = $derived(languageOverview?.ids ?? canvasVisibleNodeIds);
+  const displayVisibleEdges = $derived(languageOverview?.edges ?? canvasVisibleEdges);
+
+  function selectOnCanvas(id: string | null): void {
+    // A background tap clears the focused item within the current page.
+    // The language itself remains selected until the user leaves its view.
+    if (languageOverview && (id === null || languageOverview.ids.has(id))) {
+      languageView.focus = id;
+      if (id !== null) graphState.inspectorOpen = true;
+      return;
+    }
+    setSelected(id);
+  }
+
+  const loadingMessage = $derived(
+    languageLoading ? "Loading language"
+      : (spineLoading && firstSpine) || openingFolders || depthRaise ? "Reading directories"
+      : (!languageOnly && graphData.loading && graphData.partial) || reloads ? "Loading graph"
+      : layoutBusy ? "Laying out graph"
+      : null,
+  );
+  let findInput: HTMLInputElement;
+  let query = $state("");
+  let searchKind = $state<SearchKind>("all");
+
+  // Kept separate from the query so each keystroke visits only nodes in
+  // the drawing, even when the window holds the entire workspace.
+  const searchableNodes = $derived.by(() => {
+    const ids = drawnIds ?? displayVisibleNodeIds;
+    if (languageOverview) return displayNodes.filter((n) => ids.has(n.id));
+    const candidates: DrawnNode[] = [];
+    for (const id of ids) {
+      const node = nodeById.get(id);
+      if (node) candidates.push(node);
+    }
+    for (const node of draftNodes.nodes) if (ids.has(node.id)) candidates.push(node);
+    return candidates;
+  });
+  // Preserve the workspace totals, which exclude the external drafts layer.
+  const drawnNodeCount = $derived.by(() => {
+    if (!drawnIds) return languageOverview ? displayVisibleNodeIds.size : visibleNodeIds.size;
+    let count = drawnIds.size;
+    if (!languageOverview) for (const node of draftNodes.nodes) if (drawnIds.has(node.id)) count--;
+    return count;
+  });
+  const drawnEdgeCount = $derived.by(() => {
+    const candidates = languageOverview ? displayVisibleEdges : visibleEdges;
+    if (!drawnIds) return candidates.length;
+    let count = 0;
+    for (const edge of candidates) {
+      if (drawnIds.has(edge.source) && drawnIds.has(edge.target)) count++;
+    }
+    return count;
+  });
+  const matchIds = $derived(
+    query.trim() || searchKind !== "all" ? matchingNodes(searchableNodes, query, searchKind) : null,
+  );
+
+  function clearFind(): void {
+    query = "";
+    searchKind = "all";
+    findInput.focus();
+  }
+
+  function onFindKeydown(e: KeyboardEvent): void {
+    if (e.key !== "Escape" || e.isComposing || matchIds === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearFind();
+  }
 
   // The drafts list is asked for when a graph that draws it is first shown;
   // every draft event refetches it after that. A request that fails leaves
@@ -1364,7 +1502,8 @@
     // `selectedId !== null` (not a truthy test): the workspace-root
     // node carries id="" in the workspace-scope merged view, and a
     // truthy test would silently null it out.
-    selectedId !== null ? (nodeById.get(selectedId) ?? null) : null,
+    languageView.focused ?? languageView.languageNode ??
+      (selectedId !== null ? (nodeById.get(selectedId) ?? null) : null),
   );
 
   /// True when the graph claims the node is a real file but the
@@ -1486,6 +1625,7 @@
   /// references. The "Open" button (onOpen) is still
   /// the path to the editor.
   function selectByPath(path: string): void {
+    if (languageOverview?.ids.has(path)) return selectOnCanvas(path);
     const n = nodeById.get(path);
     if (n) selectFromList(n);
   }
@@ -1531,6 +1671,7 @@
                   label: selectedNode.label,
                   files: selectedNode.files,
                   code: selectedNode.code,
+                  report: languageView,
                 }
               : null,
   );
@@ -1597,10 +1738,10 @@
   /// then fall back to a file/folder node whose `.path` equals the pend.
   function resolveSelectId(
     pending: string,
-    byId: Map<string, RenderedNode>,
+    byId: Pick<ReadonlyMap<string, RenderedNode>, "has">,
   ): string | null {
     if (byId.has(pending)) return pending;
-    for (const n of byId.values()) {
+    for (const n of nodes) {
       if ((n.kind === "file" || n.kind === "folder") && n.path === pending) {
         return n.id;
       }
@@ -1624,6 +1765,8 @@
   async function loadSpine(): Promise<void> {
     clearSpineRetryPublication();
     const seq = ++spineSeq;
+    spineAbort?.abort();
+    spineAbort = new AbortController();
     spineLoading = true;
     spineError = null;
     spineFailures = new Map();
@@ -1634,7 +1777,7 @@
     // The first spine is drawn as its levels land, at most every
     // SPINE_DRAW_MS after the root's. A later one replaces the drawn spine
     // once it is whole, so a reload shows no shrunken tree on the way.
-    const first = spine === NO_GRAPH;
+    const first = spineRead === null;
     const read: SpineRead = { nodes: new Map(), edges: [], held: new Set() };
     const dirs = openedSpineDirs();
     const listed: ReadonlySet<string> = new Set(dirs);
@@ -1644,7 +1787,8 @@
     let asked = 0;
     const askAhead = (): void => {
       while (asked < dirs.length && reads.length < SPINE_READS_AHEAD) {
-        const level = fetchSpineLevel(dirs[asked++], seq);
+        const dir = dirs[asked++];
+        const level = fetchSpineLevel(dir, seq, first && dir === "");
         // Awaited in its turn; a root failure or a superseding load can
         // leave later requests unconsumed.
         level.catch(() => {});
@@ -1679,6 +1823,7 @@
       }
       if (undrawn) publishSpine(read);
       spineRead = read;
+      firstSpine = false;
       // An ask answered against the spine this replaces stands only for a
       // directory this fetch read: it holds that one's level, found it gone
       // or failed it. Any other was not drawn when the list was taken; it is
@@ -1689,6 +1834,7 @@
       landed = true;
     } catch (e) {
       if (seq !== spineSeq) return;
+      spineAbort.abort();
       spineFailed(e);
     } finally {
       if (seq === spineSeq) spineLoading = false;
@@ -1818,19 +1964,28 @@
   async function fetchSpineLevel(
     dir: string,
     seq: number,
+    preview = false,
   ): Promise<{ nodes: FsGraphNode[]; edges: FsGraphEdge[] } | null | "superseded"> {
     const nodes: FsGraphNode[] = [];
     const edges: FsGraphEdge[] = [];
     let cursor: string | undefined;
     let fs: FsGraphResponse;
+    let previewAt = 1;
+    const signal = spineAbort?.signal;
     try {
       do {
-        fs = await api.fsGraph({ scope: "directory", path: dir, depth: 1, limit: GRAPH_BATCH_NODES, cursor });
+        fs = await api.fsGraph({ scope: "directory", path: dir, depth: 1, limit: GRAPH_BATCH_NODES, cursor, signal });
         if (seq !== spineSeq) return "superseded";
         nodes.push(...fs.nodes);
         edges.push(...fs.edges);
         cursor = fs.cursor ?? undefined;
         if (!fs.done && cursor) {
+          // Draw a broad root from its first page. An incomplete level is
+          // never authoritative: applySpineLevel would prune unseen children.
+          if (preview && nodes.length >= previewAt) {
+            spine = drawnSpine(nodes, edges);
+            previewAt = nodes.length * 2;
+          }
           await yieldToFrame();
           if (seq !== spineSeq) return "superseded";
         }
@@ -2106,7 +2261,7 @@
       return;
     }
     for (const n of level.nodes) read.nodes.set(n.id, n);
-    read.edges.push(...level.edges);
+    for (const edge of level.edges) read.edges.push(edge);
     read.held.add(dir);
   }
 
@@ -2152,7 +2307,10 @@
   // so a stream that keeps failing is not restarted from here.
   const graphDropped = $derived(graphData.view === null);
   $effect(() => {
-    if (!visible) return;
+    if (canvasEverShown && !languageOnly) return retainGraph();
+  });
+  $effect(() => {
+    if (!visible || languageOnly) return;
     void graphDropped;
     untrack(() => void ensureGraphLoaded());
   });
@@ -2164,7 +2322,7 @@
   // the drawn graph on screen until its successor is complete, and a
   // dropped view (null) is never taken.
   $effect(() => {
-    if (!visible) return;
+    if (!visible || languageOnly) return;
     const view = graphData.view;
     const partial = graphData.partial;
     untrack(() => {
@@ -2263,11 +2421,13 @@
   // one a reload or a moved tab restores) lands as soon as the drawn graph
   // holds its node, and is dropped when the whole graph does not hold it,
   // over the listing cap only once the levels of the folders down to it are
-  // read (`awaitFolderChain`). A tag, mention or language is known only to
-  // the index, so it waits out a gated answer for the graph the window
-  // fetches once the index is ready.
+  // read (`awaitFolderChain`). A tag or mention waits out a gated answer.
+  // The language report can resolve a language on its own, including one
+  // missing from the shared graph over the listing cap.
   $effect(() => {
     const byId = nodeById;
+    const reportedLanguage = languageView.languageNode;
+    const awaitingLanguage = languageName && languageView.pending;
     const whole = graphWhole;
     // A selection waiting on its folders decides again when the read asked
     // for them settles, when one's read fails or is retried, and when the
@@ -2278,14 +2438,15 @@
     untrack(() => {
       const pending = graphState.pendingSelectId;
       if (pending !== null) {
-        const resolved = resolveSelectId(pending, byId);
+        const resolved = resolveSelectId(pending, byId) ??
+          (reportedLanguage && languageName ? pending : null);
         if (resolved !== null) {
           selectedId = resolved;
           // A new selection opens Details; restoring the selected node keeps
           // the tab's saved visibility.
           if (graphState.selectedNodeId !== selectedId) graphState.inspectorOpen = true;
           graphState.pendingSelectId = null;
-        } else if (whole && !awaitFolderChain(pending)) {
+        } else if (whole && !awaitingLanguage && !awaitFolderChain(pending)) {
           graphState.pendingSelectId = null;
         }
       }
@@ -2464,8 +2625,10 @@
     if (watchReloadTimer) clearTimeout(watchReloadTimer);
     watchReloadTimer = setTimeout(() => {
       watchReloadTimer = null;
-      if (visible) takeSpineChanges();
-      else graphDirty = true;
+      if (visible) {
+        if (languageOnly) languageRevision++;
+        takeSpineChanges();
+      } else graphDirty = true;
     }, GRAPH_QUIET_MS);
   });
 
@@ -2500,6 +2663,7 @@
     clearSpineRetryPublication();
     // A spine request still in flight publishes nothing.
     spineSeq += 1;
+    spineAbort?.abort();
   });
 
   /// Selection callback handed to GraphCanvas. Tapping a node
@@ -2523,6 +2687,7 @@
 
   function graphSelectionLabel(id: string): string | null {
     const node = nodeById.get(id);
+    if (id.startsWith("language:") && languageView.languageNode) return languageView.languageNode.label;
     if (node) return node.label ?? null;
     return null;
   }
@@ -2538,6 +2703,12 @@
      with a `tab`): `graphState` is the tab and `visible` follows the
      `active` prop. -->
 {@render graphContent()}
+
+{#snippet languageToolbar()}
+  {#if languageView.detail || languageView.error}
+    <LanguageToolbar view={languageView} onClose={() => setSelected(null)} />
+  {/if}
+{/snippet}
 
 {#snippet graphContent()}
   <div
@@ -2681,19 +2852,51 @@
     </div>
   {/if}
 
+  <div class="graph-find" role="search" aria-label="Graph">
+    <div class="find-field">
+      <Search size={14} aria-hidden="true" />
+      <input
+        bind:this={findInput}
+        bind:value={query}
+        placeholder="Find in graph"
+        aria-label="Find in graph"
+        spellcheck="false"
+        onkeydown={onFindKeydown}
+      />
+      {#if query || searchKind !== "all"}
+        <button type="button" aria-label="Clear graph search" onclick={clearFind}><X size={14} /></button>
+      {/if}
+    </div>
+    <select bind:value={searchKind} aria-label="Node type" onkeydown={onFindKeydown}>
+      {#each Object.entries(SEARCH_KINDS) as [kind, label]}
+        <option value={kind}>{label}</option>
+      {/each}
+    </select>
+    <span role="status" class="match-count">
+      {#if matchIds !== null}
+        {matchIds.size} {matchIds.size === 1 ? "match" : "matches"}
+      {/if}
+    </span>
+  </div>
+  {@render languageToolbar()}
   <div class="body">
   <div class="canvas">
-    {#if loading && nodes.length === 0}
-      <div class="placeholder">loading graph…</div>
-    {:else if error}
+    {#if error}
       <div class="placeholder error">{error}</div>
-    {:else if !loading && nodes.length === 0}
+    {:else if !loading && !loadingMessage && displayNodes.length === 0}
       <div class="placeholder">
         {emptyStateMessage}
       </div>
     {/if}
-    {#if loading && nodes.length > 0}
-      <div class="stream-status">loading graph… {nodes.length} nodes, {edges.length} edges</div>
+    {#if loadingMessage}
+      <div class="stream-status">
+        <span class="spinner" aria-hidden="true"></span>
+        <span class="load-note" role="status">{loadingMessage}…</span>
+        {#if !languageOnly && graphData.loading && graphData.received.nodes > 0}
+          <span class="load-count">{graphData.received.nodes} nodes, {graphData.received.edges} edges</span>
+        {/if}
+        <button type="button" onclick={cancelLoad}>Cancel</button>
+      </div>
     {/if}
     {#if spineWarnings.length > 0}
       <div class="spine-warning" role="status">
@@ -2706,16 +2909,23 @@
       <GraphCanvas
         open={canvasEverShown}
         paused={!active}
-        nodes={canvasNodes}
-        edges={canvasEdges}
-        visibleNodeIds={canvasVisibleNodeIds}
-        visibleEdges={canvasVisibleEdges}
+        nodes={displayNodes}
+        edges={displayEdges}
+        visibleNodeIds={displayVisibleNodeIds}
+        visibleEdges={displayVisibleEdges}
+        {matchIds}
+        {onLimitChange}
+        {onLayoutBusy}
         focalIds={FOCAL_IDS}
-        {selectedId}
+        focalAnchor={languageOverview ? "bounds" : undefined}
+        selectedId={languageOverview ? languageView.focused?.id ?? null : selectedId}
+        nodeWeights={languageOverview?.weights}
+        treeLayout={languageOverview !== null}
+        scopeKey={languageOverview ? languageView.scopeKey : undefined}
         {expansionFitRequest}
-        onSelect={setSelected}
+        onSelect={selectOnCanvas}
         onContextMenu={onGraphContextMenu}
-        onSetAsScope={onGraphDoubleClick}
+        onSetAsScope={languageOverview ? () => languageView.drill() : onGraphDoubleClick}
       />
     </div>
   </div>
@@ -2892,7 +3102,10 @@
   </div>
   <div class="statusbar">
     <span class="stat">
-      {visibleNodeIds.size}/{nodes.length} nodes · {visibleEdges.length}/{edges.length} edges
+      {drawnNodeCount}/{languageOverview ? displayNodes.length : nodes.length} nodes · {drawnEdgeCount}/{languageOverview ? displayEdges.length : edges.length} edges
+      {#if hiddenCount > 0}
+        · <span class="depth-note" role="status">{hiddenCount} {hiddenCount === 1 ? "node" : "nodes"} omitted at the drawing limit</span>
+      {/if}
       {#if depthNote}
         · <span class="depth-note" role="status">{depthNote}</span>
       {/if}
@@ -2931,6 +3144,77 @@ drag to pan · scroll to zoom · click to select · double-click a directory to 
   .graph-tab.active {
     visibility: visible;
     pointer-events: auto;
+  }
+  .graph-find,
+  .find-field,
+  .stream-status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .graph-find {
+    flex: none;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+  }
+  .find-field,
+  .graph-find select,
+  .stream-status button {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 0 7px;
+    height: 30px;
+    box-sizing: border-box;
+  }
+  .find-field {
+    flex: 0 1 260px;
+    min-width: 105px;
+  }
+  .graph-find input,
+  .graph-find button {
+    background: transparent;
+    border: 0;
+    padding: 0;
+  }
+  .graph-find input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+  }
+  .graph-find button,
+  .graph-find select,
+  .graph-find input,
+  .stream-status button {
+    color: var(--text);
+    font: inherit;
+  }
+  .graph-find button,
+  .graph-find select,
+  .stream-status button {
+    cursor: pointer;
+  }
+  .graph-find button {
+    display: inline-flex;
+    padding: 3px;
+    border-radius: 4px;
+  }
+  .graph-find button:hover,
+  .stream-status button:hover {
+    background: var(--hover-bg);
+  }
+  .graph-find :focus-visible,
+  .stream-status button:focus-visible {
+    outline: 2px solid var(--focus-color, var(--link));
+    outline-offset: -2px;
+  }
+  .match-count {
+    min-width: 9ch;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   /* Slider row used inside the graph tab-menu bubble. Mirrors the
      file tab menu's page-width row so all in-menu sliders read alike. */
@@ -3144,10 +3428,41 @@ drag to pan · scroll to zoom · click to select · double-click a directory to 
     background: var(--bg-card);
     color: var(--text-secondary);
     font-size: 12px;
-    pointer-events: none;
+    max-width: calc(100% - 24px);
+    box-sizing: border-box;
+  }
+  .stream-status {
+    pointer-events: auto;
+  }
+  .load-note,
+  .load-count {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .load-count {
+    flex-shrink: 4;
+    font-variant-numeric: tabular-nums;
+  }
+  .spinner {
+    flex: none;
+    width: 12px;
+    height: 12px;
+    border: 2px solid var(--border);
+    border-top-color: var(--link);
+    border-radius: 50%;
+    animation: graph-spin 800ms linear infinite;
+  }
+  @keyframes graph-spin {
+    to { transform: rotate(1turn); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .spinner { animation: none; }
+  }
+  .stream-status + .spine-warning {
+    top: 58px;
   }
   .spine-warning {
-    max-width: calc(100% - 24px);
     max-height: 30%;
     overflow: auto;
     overflow-wrap: anywhere;

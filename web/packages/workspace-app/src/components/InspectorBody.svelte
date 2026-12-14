@@ -13,6 +13,7 @@
   import TagInfoBody from "./TagInfoBody.svelte";
   import LanguageInfoBody from "./LanguageInfoBody.svelte";
   import type { GraphViewNode } from "../state/graphData.svelte";
+  import type { LanguageInspectorReport } from "../graph/languageView.svelte";
 
   export type InspectorSelection =
     | { kind: "file"; path: string }
@@ -30,6 +31,7 @@
         label: string;
         files?: number;
         code?: number;
+        report?: LanguageInspectorReport;
       }
     | null;
 
@@ -130,6 +132,7 @@
     label={selection.label}
     files={selection.files}
     code={selection.code}
+    report={selection.report}
     {onSetAsScope}
     {onOpenDirectory}
   />
