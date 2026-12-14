@@ -783,6 +783,47 @@ def check_release_build_id_cases() -> tuple[int, int]:
     return failures, len(cases)
 
 
+def check_make_cases() -> tuple[int, int]:
+    """Each case is one edit to the real Makefile; the refusal must say the text given."""
+    macos = '\tRUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test --all-targets\n\t$(MAKE) casefold-test-verdict\n\t$(MAKE) ci-macos-build'
+    final = '\t\texit "$$rust_status"\n'
+    cases = (
+        ("the real Makefile passes", None, None, None),
+        ("ci-macos sentinel run commented out", macos, "\t#" + macos[1:], "is commented out"),
+        ("ci-macos sentinel run failure ignored", macos, "\t-" + macos[1:], "its line starts with '-'"),
+        ("symlink tmpdir failure ignored", "temp path.\n\t@", "temp path.\n\t-@", "it starts with '-'"),
+        ("symlink tmpdir status discarded", "|| rust_status=$$?;", "|| true;", "does not keep its status"),
+        ("symlink tmpdir status overwritten", final, "\t\trust_status=0; \\\n" + final, "assigned again"),
+        ("symlink tmpdir exits 0 at the end", final, "\t\texit 0\n", "does not end in"),
+        ("symlink tmpdir cleanup exits 0", '\t\t\texit "$$status"; \\\n', "\t\t\texit 0; \\\n", "has an 'exit 0'"),
+        ("symlink tmpdir drops -p chan", "test -p chan -p", "test -p", "found 0"),
+    )
+    real = (ROOT / "Makefile").read_text(encoding="utf-8")
+    failures = 0
+    with tempfile.TemporaryDirectory(prefix="chan-make-contract.") as scratch:
+        for label, before, after, says in cases:
+            text = real
+            if before is not None:
+                assert text.count(before) == 1, (label, before)
+                text = text.replace(before, after)
+            (Path(scratch) / "Makefile").write_text(text, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(CHECKER), "make-contract", scratch],
+                capture_output=True, text=True, check=False,
+            )
+            output = result.stdout + result.stderr
+            if says is None:
+                ok = result.returncode == 0 and "build-matrix contract: PASS" in output
+            else:
+                ok = result.returncode == 1 and "FAIL: Makefile target " in output and says in output
+            if ok:
+                print(f"ok - make: {label}")
+            else:
+                failures += 1
+                print(f"not ok - make: {label}: {output.rstrip()}", file=sys.stderr)
+    return failures, len(cases)
+
+
 def check_aur_downstream_cases() -> tuple[int, int]:
     relative = ".github/workflows/publish-downstream.yml"
     original = (ROOT / relative).read_text(encoding="utf-8")
@@ -970,11 +1011,13 @@ def main() -> int:
     failures += appimage_failures
     build_id_failures, build_id_total = check_release_build_id_cases()
     failures += build_id_failures
+    make_failures, make_total = check_make_cases()
+    failures += make_failures
     aur_downstream_failures, aur_downstream_total = check_aur_downstream_cases()
     failures += aur_downstream_failures
     aur_dispatch_failures, aur_dispatch_total = check_aur_dispatch_input_cases()
     failures += aur_dispatch_failures
-    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1 + pin_total + appimage_total + build_id_total + aur_downstream_total + aur_dispatch_total
+    total = len(CASES) + len(ARTIFACT_CASES) + len(BIN_CASES) + 1 + pin_total + appimage_total + build_id_total + make_total + aur_downstream_total + aur_dispatch_total
     if failures:
         print(f"build-matrix contract test: {failures} of {total} cases failed", file=sys.stderr)
         return 1

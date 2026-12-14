@@ -82,12 +82,15 @@ def require_unconditional_step(makefile: str, name: str, step: str) -> None:
     it. make honours a directive behind leading spaces, but reads a tab-led
     `ifeq` or `endif` as a recipe line, so a directive is one whose first
     character is not a tab. A make-level comment or recipe line ending in a
-    backslash swallows the line after it.
+    backslash swallows the line after it. The step behind a comment marker,
+    or behind make's `-`, which runs it but ignores its failure, still reads
+    as wired at a glance, so the failure names that line's problem.
     """
     where = f"Makefile target {name}"
     depth = 0
     seen = False
     continued = False
+    disabled = ""
     for line in make_target(makefile, name).splitlines():
         if re.match(r"^(?!\t)\s*(ifeq|ifneq|ifdef|ifndef)\b", line):
             depth += 1
@@ -99,9 +102,82 @@ def require_unconditional_step(makefile: str, name: str, step: str) -> None:
             if depth > 0:
                 raise ContractError(f"{where}: {step!r} runs inside a conditional block")
             seen = True
+        else:
+            prefix = re.fullmatch(rf"\s*([#@+-][#@+\s-]*){re.escape(step)}", line)
+            if prefix and "#" in prefix.group(1):
+                disabled = f"{step!r} is commented out"
+            elif prefix and "-" in prefix.group(1):
+                disabled = f"make ignores the failure of {step!r}: its line starts with '-'"
         continued = line.endswith("\\")
     if not seen:
-        raise ContractError(f"{where}: missing the live unconditional recipe line {step!r}")
+        problem = disabled or f"missing the live unconditional recipe line {step!r}"
+        raise ContractError(f"{where}: {problem}")
+
+
+def make_recipe_scripts(makefile: str, name: str) -> list[str]:
+    """The shell scripts the recipe of target NAME runs, one per logical line.
+
+    make hands each recipe line to a shell of its own, together with every
+    line its trailing backslashes continue, so a status kept in one script
+    never reaches an `exit` in another. Each script is the code that shell
+    parses: make's leading tab dropped from every line, the continuations
+    joined and the comments cut. A comment ends at its newline, so the line
+    after a commented line that make continues starts a new command of the
+    same script. Lines make reads itself (its comments and directives) are
+    skipped unless a continuation pulls them in.
+    """
+    scripts = []
+    segments: list[str] | None = None
+    pending = ""
+    for line in make_target(makefile, name).splitlines()[1:]:
+        if segments is None:
+            if not line.startswith("\t"):
+                continue
+            segments = []
+        code, continues = shell_code(pending + (line[1:] if line.startswith("\t") else line))
+        if continues:
+            pending = code[:-1]
+            continue
+        segments.append(code)
+        pending = ""
+        if not line.endswith("\\"):
+            scripts.append("\n".join(segments))
+            segments = None
+    if segments is not None:
+        scripts.append("\n".join(segments + [pending]))
+    return scripts
+
+
+def require_kept_status(makefile: str, name: str, command: str, variable: str) -> None:
+    """Target NAME runs COMMAND, keeps its status in VARIABLE and exits with it.
+
+    A recipe that runs more than one suite keeps each status and exits with
+    it at the end, so one failure does not skip the rest. A substring match
+    on COMMAND would accept `|| true` in place of the capture, a later
+    assignment over it, or an `exit 0` anywhere, the EXIT trap's included,
+    and the target would pass on a failing run. COMMAND matches whole words,
+    so `-p chan` is not read in `-p chan-library`, and its words may be split
+    across continued lines. A `!` before COMMAND or an `unset` of VARIABLE is
+    not refused: either fails the target on a passing run, so neither lands
+    unnoticed.
+    """
+    where = f"Makefile target {name}"
+    words = r"\s+".join(re.escape(word) for word in command.split()) + r"(?!\S)"
+    scripts = [script for script in make_recipe_scripts(makefile, name) if re.search(words, script)]
+    if len(scripts) != 1:
+        raise ContractError(f"{where}: expected one recipe line that runs {command!r}, found {len(scripts)}")
+    script = scripts[0]
+    if "-" in re.match(r"\s*[@+\s-]*", script).group(0):
+        raise ContractError(f"{where}: make ignores the failure of the recipe that runs {command!r}: it starts with '-'")
+    capture = re.search(rf"{words}[^;&|\n]*\|\|\s*{variable}=\$\$\?\s*;", script)
+    if capture is None:
+        raise ContractError(f"{where}: {command!r} does not keep its status: it must end in '|| {variable}=$$?;'")
+    if re.search(rf"\b{variable}=", script[capture.end():]):
+        raise ContractError(f"{where}: {variable} is assigned again after {command!r} keeps its status in it")
+    if not re.search(rf'(?:^|[;\n])\s*exit\s+"?\$\${variable}"?\s*;?\s*$', script):
+        raise ContractError(f"{where}: the recipe that runs {command!r} does not end in 'exit \"$${variable}\"'")
+    if re.search(r"\bexit\s+[\"']?0\b", script):
+        raise ContractError(f"{where}: the recipe that runs {command!r} has an 'exit 0', which drops the status in {variable}")
 
 
 def workflow_job(workflow: str, name: str, path: str) -> str:
@@ -524,8 +600,8 @@ def check_appimage_tools_contract() -> None:
         require(seeder, needle, "packaging/desktop/seed-linuxdeploy-tools.py")
 
 
-def check_make_contract() -> None:
-    makefile = read("Makefile")
+def check_make_contract(root: Path = ROOT) -> None:
+    makefile = _read_from(root, "Makefile")
     require_target(
         makefile,
         "pre-push",
@@ -552,10 +628,11 @@ def check_make_contract() -> None:
         "test-socket-sentinel-contract-check",
         ("scripts/test-socket-sentinel.sh",),
     )
-    require_target(
+    require_kept_status(
         makefile,
         "test-symlink-tmpdir",
-        ("scripts/test-socket-sentinel.sh $(CARGO) test -p chan",),
+        "scripts/test-socket-sentinel.sh $(CARGO) test -p chan",
+        "rust_status",
     )
     # The AUR check() contract is only as good as the shapes its contract
     # test proves it refuses, so the target that runs one runs the other.
@@ -590,11 +667,12 @@ def check_make_contract() -> None:
             "$(MAKE) -C desktop ci-linux WEB_ALREADY_BUILT=1",
         ),
     )
-    require_target(
+    require_unconditional_step(
         makefile,
         "ci-macos",
-        ("scripts/test-socket-sentinel.sh $(CARGO) test --all-targets", "$(MAKE) ci-macos-build"),
+        'RUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test --all-targets',
     )
+    require_target(makefile, "ci-macos", ("$(MAKE) ci-macos-build",))
     require_target(
         makefile,
         "ci-windows",
@@ -672,6 +750,16 @@ def check_make_contract() -> None:
             "$(CARGO) test --locked --workspace --bins",
         ),
     )
+
+
+def check_make_root(root: Path) -> int:
+    try:
+        check_make_contract(root)
+    except ContractError as error:
+        print(f"build-matrix contract: FAIL: {error}", file=sys.stderr)
+        return 1
+    print("build-matrix contract: PASS")
+    return 0
 
 
 def check_desktop_contract() -> None:
@@ -2542,6 +2630,8 @@ def main(argv: list[str]) -> int:
         return check_release_build_id_root(Path(argv[2]))
     if argv[1:2] == ["aur-downstream"] and len(argv) == 3:
         return check_aur_downstream_root(Path(argv[2]))
+    if argv[1:2] == ["make-contract"] and len(argv) == 3:
+        return check_make_root(Path(argv[2]))
     # Each contract runs even when an earlier one fails, so one broken
     # contract, or an interpreter too old for the gateway one, does not hide
     # the verdict of the rest.
