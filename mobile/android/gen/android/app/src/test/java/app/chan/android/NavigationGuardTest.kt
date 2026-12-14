@@ -12,6 +12,7 @@ import java.lang.reflect.Modifier
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -20,6 +21,8 @@ import org.junit.Test
 class NavigationGuardTest {
     private val launcher = "http://127.0.0.1:4000/"
     private val remote = "https://devserver.example/?t=secret"
+    private val wryPage = "http://tauri.localhost/"
+    private val wryIpc = "http://ipc.localhost/"
 
     @Test
     fun everyMethodWrysClientOverridesIsForwarded() {
@@ -55,20 +58,36 @@ class NavigationGuardTest {
     }
 
     @Test
-    fun aMainFrameRequestWryLeavesIsAnsweredEmptyOffTheAllowList() {
-        val driver = Driver()
-        assertNotNull(driver.load(remote, main = true))
-        assertNull(driver.load(launcher, main = true))
-        assertNull("subresources stay with wry", driver.load(remote, main = false))
-        assertEquals(listOf("intercept $remote", "intercept $launcher", "intercept $remote"), driver.calls)
-        assertEquals(listOf(remote, launcher), driver.asked)
+    fun aMainFrameRequestOffTheAllowListIsAnsweredEmptyBeforeWryIsAsked() {
+        val served = response()
+        val driver = Driver(served = served)
+        for (target in listOf(wryPage, remote)) {
+            val answer = driver.load(target, main = true)
+            assertNotNull(answer)
+            assertNotSame("wry answered a main frame off the list: $target", served, answer)
+        }
+        assertEquals(emptyList<String>(), driver.calls)
+        assertEquals(listOf(wryPage, remote), driver.asked)
     }
 
     @Test
-    fun wrysOwnResponseWinsOverTheAllowList() {
-        val served = WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(ByteArray(0)))
+    fun anAllowedMainFrameRequestIsWrysToAnswer() {
+        val served = response()
+        assertSame(served, Driver(served = served).load(launcher, main = true))
+        val driver = Driver()
+        assertNull(driver.load(launcher, main = true))
+        assertEquals(listOf("intercept $launcher"), driver.calls)
+        assertEquals(listOf(launcher), driver.asked)
+    }
+
+    @Test
+    fun aSubresourceRequestIsWrysWhateverTheAllowList() {
+        val served = response()
         val driver = Driver(served = served)
-        assertSame(served, driver.load(remote, main = true))
+        assertSame(served, driver.load(wryIpc, main = false))
+        assertSame(served, driver.load(remote, main = false))
+        assertNull(Driver().load(remote, main = false))
+        assertEquals(listOf("intercept $wryIpc", "intercept $remote"), driver.calls)
         assertEquals(emptyList<String>(), driver.asked)
     }
 
@@ -87,6 +106,8 @@ class NavigationGuardTest {
         driver.guard.onPageStarted(driver.page, remote, null)
         assertEquals(listOf("started $remote"), driver.calls)
     }
+
+    private fun response() = WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(ByteArray(0)))
 
     private class Request(val target: String, private val main: Boolean) : WebResourceRequest {
         // The guard asks its predicate; only the bridge reads the Uri.

@@ -1623,14 +1623,7 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
             {
                 tracing::warn!(%error, "stopping the WireGuard page failed");
             }
-            if state.listeners_proved.load(Ordering::Acquire) {
-                if let Err(error) = crate::mobile_auth::navigate_main_to_launcher(&window, &state) {
-                    tracing::warn!(%error, "returning from WireGuard page failed");
-                }
-            } else {
-                crate::show_computers_unavailable(&window, &state);
-                crate::mobile_auth::schedule_listener_recovery(&app_for_stop);
-            }
+            crate::navigation::send_main_home(&app_for_stop, &window, &state);
         }
         let _ = send.send(());
     }) {

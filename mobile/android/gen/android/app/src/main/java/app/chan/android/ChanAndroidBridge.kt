@@ -55,9 +55,10 @@ object ChanAndroidBridge {
         requireMainThread()
         webView = WeakReference(value)
         // wry installs its own client after this returns, in the same main-looper
-        // turn, and queues the first load behind this post: the wrap runs after
-        // the one and before the other.
-        value.post { guardNavigation(value) }
+        // turn, and queues the first load through the view, which holds it until
+        // the view is first attached. The main looper runs the wrap on its next
+        // turn, attached or not: after wry's client and before that load.
+        ui.post { guardNavigation(value) }
     }
 
     private fun guardNavigation(view: WebView) {

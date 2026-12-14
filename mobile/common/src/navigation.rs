@@ -5,11 +5,11 @@
 //! pages. `"main"` holds the native command grants and the devservers'
 //! session cookies, so a page's navigation anywhere else is cancelled. A web,
 //! mail or phone link goes to the system opener instead; a loopback address,
-//! a link carrying a bearer, the page `"main"` is parked on and any other
-//! scheme go nowhere. The WebView asks the filter about native loads as well,
-//! so every native target is on its list, and when a connection is retired
-//! `"main"` leaves its origin. A page that finishes loading off the list all
-//! the same sends `"main"` home.
+//! a link carrying a bearer to one of chan's own origins, the page `"main"`
+//! is parked on and any other scheme go nowhere. The WebView asks the filter
+//! about native loads as well, so every native target is on its list, and
+//! when a connection is retired `"main"` leaves its origin. A page that
+//! finishes loading off the list all the same sends `"main"` home.
 
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -101,9 +101,9 @@ fn is_youtube_video_id(id: &str) -> bool {
 }
 
 /// Decide one navigation of `"main"`: a native page, an http(s) page on an
-/// origin `origin_allowed` admits, or an embed frame loads; a link with a `t`
-/// query parameter and a loopback address are refused; a link the system
-/// opener takes goes there; anything else is refused.
+/// origin `origin_allowed` admits, or an embed frame loads; a loopback
+/// address is refused; a link the system opener takes goes there; anything
+/// else is refused.
 pub(crate) fn decide(url: &Url, origin_allowed: impl Fn(&str) -> bool) -> Decision {
     let origin = http_origin(url);
     if is_native_page(url) || origin.as_deref().is_some_and(&origin_allowed) {
@@ -114,12 +114,6 @@ pub(crate) fn decide(url: &Url, origin_allowed: impl Fn(&str) -> bool) -> Decisi
     // are iframes on these exact shapes. They hold no native grant.
     if is_embed_frame_url(url) {
         return Decision::Allow;
-    }
-    // Native code hands the launcher and a workspace their bearer in `t`. A
-    // page whose connection left, reloaded or opened late, would otherwise
-    // put that bearer in the system browser's history and synced tabs.
-    if url.query_pairs().any(|(key, _)| key == "t") {
-        return Decision::Refuse;
     }
     // A loopback address is never an outside page, and an unproved launcher
     // URL carries the launcher's bearer in `t`, which the system browser
@@ -222,10 +216,29 @@ fn is_parked_origin(state: &AppState, url: &Url) -> bool {
     parked.is_some_and(|(parked, _)| parked == origin) || shown.as_deref() == Some(origin.as_str())
 }
 
-/// [`decide`] for `"main"` as it stands.
+/// Whether `url` carries a `t` query parameter to one of chan's own origins:
+/// one a connection served in this process, a saved direct devserver's, or
+/// one holding a minted grant. Native code hands the launcher and a
+/// workspace their bearer in `t`, and a page or link on such an origin keeps
+/// it after the connection leaves; the system browser would put it in its
+/// history and synced tabs. A `t` on any other site is that site's own, a
+/// video's start time or a post's share id. A loopback address never gets
+/// this far: [`decide`] refuses it first.
+fn carries_own_bearer(state: &AppState, url: &Url) -> bool {
+    url.query_pairs().any(|(key, _)| key == "t")
+        && http_origin(url).is_some_and(|origin| {
+            state.devservers.has_known_origin(&origin)
+                || crate::runtime_capability::is_minted_origin(&origin)
+        })
+}
+
+/// [`decide`] for `"main"` as it stands: a link the system opener would take
+/// stays refused when it is on the parked page's origin or carries a bearer
+/// to one of chan's own origins.
 fn decide_main(state: &AppState, url: &Url) -> Decision {
     match decide(url, |origin| main_origin_allowed(state, origin)) {
         Decision::OpenExternally if is_parked_origin(state, url) => Decision::Refuse,
+        Decision::OpenExternally if carries_own_bearer(state, url) => Decision::Refuse,
         decision => decision,
     }
 }
@@ -1271,30 +1284,155 @@ mod tests {
         assert_eq!(opened, ["https://example.com/"]);
     }
 
-    /// A link with a `t` query parameter, the way native code hands a page
-    /// its bearer, is refused rather than handed to the system opener, on
-    /// any origin; a `t` anywhere else in a link is not one.
+    /// A `t` on a site chan never connected to is that site's own parameter,
+    /// a video's start time or a post's share id: the link reaches the system
+    /// opener whole, with a devserver connected and a page parked.
     #[test]
-    fn a_link_carrying_a_bearer_is_refused_not_opened() {
-        for text in [
-            "https://elsewhere.example/?t=s3cr3t",
-            "https://elsewhere.example/index.html?w=w-1&t=s3cr3t",
-            "http://192.168.1.20:8080/notes/index.html?t=s3cr3t",
-            "https://elsewhere.example/?t=",
-        ] {
-            assert_eq!(decide_with_launcher(text), Decision::Refuse, "{text}");
-        }
-        for text in [
-            "https://elsewhere.example/?tt=1",
-            "https://elsewhere.example/#t=1",
-            "https://elsewhere.example/t?x=t",
-        ] {
+    fn a_t_parameter_on_an_outside_site_reaches_the_system_opener() {
+        let (_dir, state) = test_state();
+        state
+            .devservers
+            .set("tail".into(), direct_conn(DEVSERVER, "tok").unwrap());
+        *state.main_url.lock().unwrap() = Some(url(DEVSERVER_PAGE));
+        crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
+        let links = [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
+            "https://youtu.be/dQw4w9WgXcQ?t=42",
+            "https://x.com/rustlang/status/123456789?s=20&t=AbCdEfGhIj",
+            "https://www.twitch.tv/videos/123456?t=01h02m03s",
+            "mailto:friend@example.com?t=1",
+        ];
+        let gate = ExternalOpenGate::default();
+        let start = Instant::now();
+        let mut opened = Vec::new();
+        for (n, text) in (0u32..).zip(links) {
             assert_eq!(
                 decide_with_launcher(text),
                 Decision::OpenExternally,
                 "{text}"
             );
+            let now = start + EXTERNAL_OPEN_INTERVAL * n;
+            assert!(
+                !filter_main_with(&state, &url(text), now, &gate, |target| opened.push(target)),
+                "{text}"
+            );
         }
+        assert_eq!(opened, links);
+    }
+
+    /// A link with a `t` query parameter to one of chan's own origins, the
+    /// way native code hands a page its bearer, is refused rather than handed
+    /// to the system opener: the parked page's, a loopback address, an
+    /// origin a connection served before it left, and one holding a minted
+    /// grant. A link there without `t` is not one, and goes to the opener
+    /// unless the page is parked on its origin.
+    #[tokio::test]
+    async fn a_link_carrying_a_bearer_to_chans_own_origin_is_refused_not_opened() {
+        let (_dir, state) = test_state();
+        let parked = "https://parked.tail1234.ts.net";
+        let retired = "https://retired.tail1234.ts.net";
+        let gateway = "https://dave--dddddddddddd.p1.devserver.example.test";
+        let minted = "https://minted-bearer.navigation.example.test";
+        crate::mobile_auth::record_last_remote_origin(&state, parked, "parked");
+        state
+            .devservers
+            .set("retired".into(), direct_conn(retired, "tok").unwrap());
+        state
+            .devservers
+            .set("gw:dave".into(), gateway_devserver(gateway));
+        assert!(state.remove_devserver("retired").is_some());
+        assert!(state.remove_devserver("gw:dave").is_some());
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        crate::runtime_capability::mint_exact_origin_grant(app.handle(), minted).unwrap();
+
+        let gate = ExternalOpenGate::default();
+        let now = Instant::now();
+        let mut opened = Vec::new();
+        for origin in [parked, retired, gateway, minted, "http://127.0.0.1:8472"] {
+            for text in [
+                format!("{origin}/?t=s3cr3t"),
+                format!("{origin}/api/notes-1/index.html?w=w-1&t=s3cr3t"),
+                format!("{origin}/?t="),
+            ] {
+                assert_eq!(decide_main(&state, &url(&text)), Decision::Refuse, "{text}");
+                assert!(
+                    !filter_main_with(&state, &url(&text), now, &gate, |target| opened
+                        .push(target)),
+                    "{text}"
+                );
+            }
+        }
+        assert!(opened.is_empty(), "{opened:?}");
+        assert!(gate.admit(now), "a refusal does not move the gate");
+
+        for origin in [retired, gateway, minted] {
+            for text in [
+                format!("{origin}/?tt=1"),
+                format!("{origin}/#t=1"),
+                format!("{origin}/t?x=t"),
+            ] {
+                assert_eq!(
+                    decide_main(&state, &url(&text)),
+                    Decision::OpenExternally,
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    /// A direct http devserver on the local network earns no grant. Once its
+    /// row is deleted or disconnected and `"main"` went home, forgetting the
+    /// page it showed, a link carrying its bearer is still refused.
+    #[tokio::test]
+    async fn a_bearer_link_to_a_deleted_or_disconnected_direct_devserver_is_refused_after_main_went_home(
+    ) {
+        use chan_server::DevserverRegistry;
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        let deleted = "http://192.168.1.20:8080";
+        let disconnected = "http://192.168.1.21:8080";
+        let (app, main) = app_showing(&state, &format!("{deleted}/api/notes-1/index.html?t=x"));
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let registry = boot_wired_registry(&app, &state, None, Arc::clone(&finished));
+        let id = registry.add(address(deleted)).unwrap().id;
+        state
+            .devservers
+            .set(id.clone(), direct_conn(deleted, "tok").unwrap());
+        crate::mobile_auth::record_last_remote_origin(&state, deleted, &id);
+
+        assert!(registry.remove(&id).unwrap());
+        tokio::time::timeout(Duration::from_secs(3), finished.notified())
+            .await
+            .expect("the rest of the teardown ran");
+        assert_eq!(main.url().unwrap(), home);
+
+        state
+            .devservers
+            .set("lan".into(), direct_conn(disconnected, "tok").unwrap());
+        main.navigate(url(&format!("{disconnected}/api/notes-2/index.html?t=y")))
+            .unwrap();
+        *state.main_url.lock().unwrap() = Some(main.url().unwrap());
+        crate::mobile_auth::record_last_remote_origin(&state, disconnected, "lan");
+        crate::disconnect_devserver(app.handle(), &state, "lan").await;
+        assert_eq!(main.url().unwrap(), home);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+
+        let gate = ExternalOpenGate::default();
+        let now = Instant::now();
+        let mut opened = Vec::new();
+        for text in [
+            format!("{deleted}/api/notes-1/index.html?t=s3cr3t"),
+            format!("{disconnected}/api/notes-2/index.html?w=w-2&t=s3cr3t"),
+        ] {
+            assert_eq!(decide_main(&state, &url(&text)), Decision::Refuse, "{text}");
+            assert!(
+                !filter_main_with(&state, &url(&text), now, &gate, |target| opened
+                    .push(target)),
+                "{text}"
+            );
+        }
+        assert!(opened.is_empty(), "{opened:?}");
     }
 
     /// A reconnect's teardown leaves `"main"` on a direct page; when the row

@@ -1259,8 +1259,8 @@ pub(crate) fn refresh_launcher<R: tauri::Runtime>(app: &tauri::AppHandle<R>, sta
 /// removed, moved or lost trust, or a direct devserver rejected the phone's
 /// token. Any connect still in flight is stopped and the connection retired
 /// at the call, before its caller answers anyone, so a removed or moved row
-/// already reads disconnected. The returned future finishes the teardown,
-/// unless a connect started after the call owns the row by then.
+/// already reads disconnected. The returned future reaps the control
+/// terminal, unless a connect started after the call owns the row by then.
 pub(crate) fn disconnect_devserver<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<AppState>,
@@ -1274,9 +1274,24 @@ pub(crate) fn disconnect_devserver<R: tauri::Runtime>(
         if state.devserver_moved_on(&id, retired) {
             return;
         }
-        close_devserver_control_terminal(&app, &state, &id).await;
+        #[cfg(test)]
+        if let Some(probe) = DISCONNECT_CLEANUP_PROBE.with(|probe| probe.borrow_mut().take()) {
+            probe();
+        }
+        // A connect can still commit once the check lets go of the commit
+        // lock. The connection was retired at the call, so what is left
+        // touches no connection, and one committed from here on stays.
+        reap_devserver_control_terminal(&state, &id).await;
         refresh_launcher(&app, &state);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in a disconnect's deferred cleanup right after its check that no
+    /// connect owns the row, for a test to land a connect the check missed.
+    static DISCONNECT_CLEANUP_PROBE: std::cell::RefCell<Option<Box<dyn FnOnce() + Send>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Fully tear down a devserver connection: drop the connection, forget
@@ -2365,6 +2380,12 @@ pub(crate) async fn close_devserver_control_terminal<R: tauri::Runtime>(
         let retired = state.remove_devserver(id);
         navigation::leave_retired_connection(app, state, id, retired.as_ref());
     }
+    reap_devserver_control_terminal(state, id).await;
+}
+
+/// Reap `id`'s control terminal and lift its reconnect block, leaving any
+/// connection alone.
+async fn reap_devserver_control_terminal(state: &AppState, id: &str) {
     // Closing a dead control terminal (the user read the death
     // reason) clears the reconnect block: the devserver is now ready
     // to connect again.
@@ -2639,6 +2660,84 @@ mod tests {
         .await
         .expect("forced return must open the native unavailable page");
         state.cancel_listener_recovery();
+    }
+
+    /// A WireGuard page stopped without listener proof leaves `"main"` on the
+    /// native Computers page recorded as shown, and forgets the remote origin
+    /// it left, as every other return home does.
+    #[tokio::test]
+    async fn a_forced_wireguard_return_without_listener_proof_records_the_computers_page() {
+        let (_dir, state) = test_state();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let origin = "https://proxy-unproved.example.test";
+        let page = format!("{origin}/notes");
+        let main = runtime_capability::tests::window_at(&app, "main", &page);
+        *state.main_url.lock().unwrap() = Some(page.parse().unwrap());
+        mobile_auth::record_last_remote_origin(&state, origin, "gw:unproved-home");
+        wireguard::select_for_test(&state, "gw:unproved-home", origin);
+        state.bump_native_policy_generation("gw:unproved-home");
+
+        wireguard::stop_selected(app.handle(), &state, "gw:unproved-home");
+
+        let computers = computers_unavailable_url();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.main_url.lock().unwrap().as_ref() != Some(&computers) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the Computers page is recorded as shown");
+        assert_eq!(main.url().unwrap(), computers);
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        state.cancel_listener_recovery();
+    }
+
+    /// A connect that commits after a disconnect's deferred cleanup found the
+    /// row idle keeps its connection: the cleanup retires no connection.
+    #[tokio::test]
+    async fn a_connect_committed_during_a_disconnects_cleanup_keeps_its_connection() {
+        let (_dir, state) = test_state();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let address = "https://cleanup.tail1234.ts.net";
+        state.devservers.set(
+            "tail".into(),
+            devserver::direct_conn(address, "old").unwrap(),
+        );
+
+        let cleanup = disconnect_devserver(app.handle(), &state, "tail");
+        assert!(!state.devservers.is_connected("tail"));
+        let connect = Arc::clone(&state);
+        DISCONNECT_CLEANUP_PROBE.with(|probe| {
+            *probe.borrow_mut() = Some(Box::new(move || {
+                let generation = connect.native_policy_generation("tail");
+                let attempt = connect
+                    .begin_devserver_connect("tail", generation)
+                    .unwrap()
+                    .expect("a connect begins after the disconnect");
+                assert!(connect
+                    .at_native_policy_generation("tail", generation, || {
+                        connect.devservers.set(
+                            "tail".into(),
+                            devserver::direct_conn(address, "new").unwrap(),
+                        )
+                    })
+                    .is_some());
+                connect.finish_devserver_connect("tail", &attempt);
+            }));
+        });
+        cleanup.await;
+
+        assert!(
+            DISCONNECT_CLEANUP_PROBE.with(|probe| probe.borrow().is_none()),
+            "the cleanup got past its check"
+        );
+        assert_eq!(
+            state.devservers.get("tail").map(|conn| conn.token),
+            Some("new".to_string()),
+            "the deferred cleanup retired the connection committed after its check"
+        );
     }
 
     /// The page generation `"main"` shows now: what the delivery script of

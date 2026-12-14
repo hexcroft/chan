@@ -245,6 +245,17 @@ pub fn mint_exact_origin_grant<R: tauri::Runtime>(
     Ok(true)
 }
 
+/// Whether this process minted a devserver grant for `origin`, spelled as an
+/// http(s) URL's origin serializes. Grants are never taken back, so an origin
+/// stays here after its devserver leaves. Memory only, so the navigation
+/// filter may ask on the UI thread.
+pub(crate) fn is_minted_origin(origin: &str) -> bool {
+    minted_origins()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(origin)
+}
+
 /// The ports of every launcher origin this process granted: the live one and
 /// each the listener left. Tauri cannot take a grant back, so each keeps the
 /// launcher's commands until the app restarts.
@@ -438,6 +449,28 @@ pub(crate) mod tests {
             super::exact_origin_remote_urls("https://Example.COM.:443").unwrap(),
             vec!["https://example.com.".to_string()]
         );
+    }
+
+    /// A devserver grant reads as minted under the origin a page's URL
+    /// serializes, however the mint spelled it; a launcher grant is not a
+    /// devserver origin.
+    #[test]
+    fn a_minted_devserver_origin_reads_in_its_canonical_form() {
+        let app = mock_mobile_app();
+        let origin = "https://minted-check.runtime.example.test";
+        assert!(!super::is_minted_origin(origin));
+        super::mint_exact_origin_grant(
+            app.handle(),
+            "HTTPS://Minted-Check.Runtime.Example.Test:443",
+        )
+        .unwrap();
+        assert!(super::is_minted_origin(origin));
+        assert!(!super::is_minted_origin(
+            "http://minted-check.runtime.example.test"
+        ));
+        let addr: std::net::SocketAddr = "127.0.0.1:21013".parse().unwrap();
+        super::mint_launcher_origin_grant(app.handle(), addr).unwrap();
+        assert!(!super::is_minted_origin("http://127.0.0.1:21013"));
     }
 
     #[test]

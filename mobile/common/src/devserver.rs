@@ -280,10 +280,24 @@ impl std::fmt::Debug for GatewaySession {
 /// (the single chokepoint every registration site goes through) and read via
 /// `registered_elapsed` in tests. A re-`set` (token rotation) re-stamps it,
 /// and gives the entry a new [`ConnSerial`].
+///
+/// The map also remembers every origin a connection served in this process,
+/// for [`DevserverConns::has_known_origin`].
 #[derive(Default)]
 pub struct DevserverConns {
-    inner: Mutex<HashMap<String, (DevserverConn, Instant, ConnSerial)>>,
+    inner: Mutex<Conns>,
     serials: std::sync::atomic::AtomicU64,
+}
+
+/// The live connections and the origins chan's own pages come from, under one
+/// lock.
+#[derive(Default)]
+struct Conns {
+    live: HashMap<String, (DevserverConn, Instant, ConnSerial)>,
+    /// Native code hands a devserver's pages its bearer in `t`, and a page or
+    /// link from one still carries it after its connection leaves, so an
+    /// origin stays here for the life of the process.
+    known_origins: HashSet<String>,
 }
 
 /// Which `set` put a connection in the map. A later `set` for the same id is
@@ -302,6 +316,7 @@ impl DevserverConns {
         self.inner
             .lock()
             .unwrap()
+            .live
             .get(id)
             .map(|(conn, _, serial)| (conn.clone(), *serial))
     }
@@ -311,6 +326,7 @@ impl DevserverConns {
         self.inner
             .lock()
             .unwrap()
+            .live
             .get(id)
             .is_some_and(|(_, _, current)| *current == serial)
     }
@@ -320,6 +336,7 @@ impl DevserverConns {
         self.inner
             .lock()
             .unwrap()
+            .live
             .iter()
             .find_map(|(id, (conn, _, _))| {
                 conn.gateway
@@ -337,6 +354,7 @@ impl DevserverConns {
         self.inner
             .lock()
             .unwrap()
+            .live
             .iter()
             .find_map(|(id, (conn, _, _))| {
                 (conn_base_origin(conn) == exact_origin).then(|| (id.clone(), conn.clone()))
@@ -354,7 +372,7 @@ impl DevserverConns {
     /// by what it dials with.
     pub(crate) fn is_same_conn(&self, id: &str, conn: &DevserverConn) -> bool {
         let inner = self.inner.lock().unwrap();
-        let Some((current, _, _)) = inner.get(id) else {
+        let Some((current, _, _)) = inner.live.get(id) else {
             return false;
         };
         match (&current.gateway, &conn.gateway) {
@@ -374,22 +392,37 @@ impl DevserverConns {
             self.serials
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
-        self.inner
-            .lock()
-            .unwrap()
-            .insert(id, (conn, Instant::now(), serial));
+        let origin = conn_base_origin(&conn);
+        let mut inner = self.inner.lock().unwrap();
+        inner.known_origins.insert(origin);
+        inner.live.insert(id, (conn, Instant::now(), serial));
     }
 
     pub fn remove(&self, id: &str) -> Option<DevserverConn> {
         self.inner
             .lock()
             .unwrap()
+            .live
             .remove(id)
             .map(|(conn, _, _)| conn)
     }
 
     pub fn is_connected(&self, id: &str) -> bool {
-        self.inner.lock().unwrap().contains_key(id)
+        self.inner.lock().unwrap().live.contains_key(id)
+    }
+
+    /// Remember `origin`, in the form [`conn_base_origin`] gives, as one of
+    /// chan's own: a saved devserver's, before any connection serves it.
+    pub(crate) fn record_known_origin(&self, origin: String) {
+        self.inner.lock().unwrap().known_origins.insert(origin);
+    }
+
+    /// Whether `origin` is one a connection served in this process or one
+    /// recorded as chan's own: a link there may carry the bearer native code
+    /// handed that devserver's pages. Memory only, so the navigation filter
+    /// may ask on the UI thread.
+    pub(crate) fn has_known_origin(&self, origin: &str) -> bool {
+        self.inner.lock().unwrap().known_origins.contains(origin)
     }
 
     /// How long ago this devserver's connection was registered (its latest
@@ -399,6 +432,7 @@ impl DevserverConns {
         self.inner
             .lock()
             .unwrap()
+            .live
             .get(id)
             .map(|(_, registered, _)| registered.elapsed())
     }
@@ -4967,6 +5001,46 @@ mod tests {
         assert!(age < Duration::from_secs(60), "fresh registration: {age:?}");
         assert!(conns.remove("ds1").is_some());
         assert_eq!(conns.registered_elapsed("ds1"), None);
+    }
+
+    /// Every origin a connection served stays known after it leaves, in the
+    /// form a page's URL serializes its origin, and so does one recorded
+    /// with no connection; no other origin is.
+    #[test]
+    fn a_served_origin_stays_known_after_its_connection_leaves() {
+        let conns = DevserverConns::default();
+        let gateway = "https://erin--eeeeeeeeeeee.p1.proxy.chan.app";
+        conns.set(
+            "direct".into(),
+            direct_conn("https://Box.Example.NET:443", "tok").unwrap(),
+        );
+        let mut via_gateway = direct_conn(gateway, "").unwrap();
+        via_gateway.gateway = Some(Box::new(GatewayConn::new(
+            "https://id.chan.app".into(),
+            "https://id.chan.app/mobile/v1/devserver/entry".into(),
+            gateway.into(),
+            "pat".into(),
+        )));
+        conns.set("gw:erin".into(), via_gateway);
+        conns.record_known_origin("http://192.168.1.50:8787".into());
+        assert!(conns.remove("direct").is_some());
+        assert!(conns.remove("gw:erin").is_some());
+        for origin in [
+            "https://box.example.net",
+            gateway,
+            "http://192.168.1.50:8787",
+        ] {
+            assert!(conns.has_known_origin(origin), "{origin}");
+        }
+        assert!(!conns.is_connected("direct"));
+        for origin in [
+            "https://box.example.net:8443",
+            "http://box.example.net",
+            "https://other.example.net",
+            "http://192.168.1.50:8788",
+        ] {
+            assert!(!conns.has_known_origin(origin), "{origin}");
+        }
     }
 
     #[tokio::test]

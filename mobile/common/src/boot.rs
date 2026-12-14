@@ -233,6 +233,7 @@ pub fn run(
                 boot_page_url(&state_for_setup).map_err(std::io::Error::other)?
             };
             let (build_url, native_page) = main_build_target(&url);
+            record_saved_direct_origins(&state_for_setup);
             // Hand out the app handle before main exists: the platform's
             // guard asks the navigation list about main's first load
             // through it, and the auth leg's bridge opens navigate through
@@ -367,6 +368,31 @@ pub(crate) fn open_main_after_clear<R: tauri::Runtime>(
         _ => {
             crate::show_computers_unavailable(main, state);
             crate::mobile_auth::schedule_listener_recovery(app);
+        }
+    }
+}
+
+/// Record each saved direct devserver's origin as one of chan's own, so a
+/// link carrying its bearer in `t` never reaches the system opener, whether
+/// or not this process connects it. Read once before `"main"` exists: the
+/// navigation filter runs on the UI thread and reads memory only.
+fn record_saved_direct_origins(state: &AppState) {
+    let config = state.store.lock().unwrap().get();
+    let saved = match config {
+        Ok(config) => config.devservers,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "saved devservers unreadable; their origins count as chan's once connected"
+            );
+            return;
+        }
+    };
+    for row in saved {
+        if let Ok(conn) = crate::devserver::direct_conn(&row.url, "") {
+            state
+                .devservers
+                .record_known_origin(crate::devserver::conn_base_origin(&conn));
         }
     }
 }
@@ -630,6 +656,83 @@ mod tests {
         let main = setup.find("WebviewWindowBuilder::new(").unwrap();
         assert!(stash < main);
         assert_eq!(setup.matches("stash_mobile_app_handle(").count(), 1);
+    }
+
+    /// Boot records the saved direct devservers' origins before it builds
+    /// main, whose filter reads memory only. The mock runtime cannot run
+    /// boot, so the order is pinned on the source.
+    #[test]
+    fn boot_records_saved_direct_origins_before_main_exists() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let record = setup
+            .find("            record_saved_direct_origins(&state_for_setup);\n")
+            .expect("boot records the saved direct origins");
+        let main = setup.find("WebviewWindowBuilder::new(").unwrap();
+        assert!(record < main);
+    }
+
+    /// A saved direct devserver's origin is chan's own from boot, connected
+    /// or not: a link carrying its bearer never reaches the system opener,
+    /// while a link to any other site, or one there without `t`, does.
+    #[test]
+    fn a_saved_direct_devservers_bearer_link_is_refused_from_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"devservers":[
+                {"id":"lan","url":"http://192.168.1.40:8080"},
+                {"id":"tail","url":"https://Saved.Tail1234.ts.net:443"}
+            ]}"#,
+        )
+        .unwrap();
+        let state = AppState::with_store(Arc::new(Mutex::new(ConfigStore::at_path(path))));
+        record_saved_direct_origins(&state);
+        assert!(state
+            .devservers
+            .has_known_origin("http://192.168.1.40:8080"));
+        assert!(state
+            .devservers
+            .has_known_origin("https://saved.tail1234.ts.net"));
+        assert!(!state.devservers.is_connected("lan"));
+
+        let gate = crate::navigation::ExternalOpenGate::default();
+        let now = std::time::Instant::now();
+        let mut opened = Vec::new();
+        for text in [
+            "http://192.168.1.40:8080/api/notes-1/index.html?t=s3cr3t",
+            "https://saved.tail1234.ts.net/?w=w-1&t=s3cr3t",
+        ] {
+            assert!(!crate::navigation::filter_main_with(
+                &state,
+                &text.parse().unwrap(),
+                now,
+                &gate,
+                |target| opened.push(target)
+            ));
+        }
+        assert!(opened.is_empty(), "{opened:?}");
+        for (n, text) in (0u32..).zip([
+            "http://192.168.1.40:8080/api/notes-1/index.html",
+            "https://elsewhere.example/watch?t=42s",
+        ]) {
+            let at = now + crate::navigation::EXTERNAL_OPEN_INTERVAL * n;
+            assert!(!crate::navigation::filter_main_with(
+                &state,
+                &text.parse().unwrap(),
+                at,
+                &gate,
+                |target| opened.push(target)
+            ));
+        }
+        assert_eq!(
+            opened,
+            [
+                "http://192.168.1.40:8080/api/notes-1/index.html",
+                "https://elsewhere.example/watch?t=42s"
+            ]
+        );
     }
 
     #[tokio::test]
