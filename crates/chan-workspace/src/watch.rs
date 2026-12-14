@@ -1622,16 +1622,17 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 
 /// Drop policy for a workspace-relative watcher path. Mirrors the
 /// bootstrap/index walk's pruning so the watcher feed and the walk
-/// honor ONE ignore set, with two watcher-specific deviations:
+/// honor ONE ignore set, with one watcher-specific deviation:
 ///
 ///   - VCS control files (`.git/HEAD`, `.git/index`, `.hg/dirstate`)
 ///     are FORWARDED even though `.git`/`.hg` are excluded dirs: the
 ///     indexer keys checkout-storm detection off them. The walk has
 ///     no such need and prunes `.git`/`.hg` wholesale.
-///   - A `.chan` directory at any depth is a hard exclusion of that
-///     same `IndexScopePolicy` (below), which no configured filter
-///     lifts: it is chan's own state, an internal invariant the user
-///     cannot un-exclude.
+///
+/// A `.chan` directory at any depth is a hard exclusion of that same
+/// `IndexScopePolicy` (below), for the watcher and the walk alike, and
+/// no configured filter lifts it: it is chan's own state, an internal
+/// invariant the user cannot un-exclude.
 ///
 /// Everything else routes through the SAME `IndexScopePolicy` sampled
 /// by bootstrap, indexing, report, and reconcile. That includes hard,

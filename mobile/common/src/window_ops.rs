@@ -207,7 +207,7 @@ mod consumer_tests {
     async fn the_consumer_refuses_a_local_new_on_its_loop_and_spawns_the_rest() {
         let (tx, rx) = mpsc::channel(4);
         let (new_reply, mut new_answer) = tokio::sync::oneshot::channel();
-        let (open_reply, _open_answer) = tokio::sync::oneshot::channel();
+        let (open_reply, mut open_answer) = tokio::sync::oneshot::channel();
         tx.send(DesktopWindowOp::New {
             kind: chan_server::NewWindowKind::Terminal,
             focus: true,
@@ -235,6 +235,17 @@ mod consumer_tests {
         assert!(
             matches!(&spawned[0], DesktopWindowOp::Open { id, .. } if id == "w-remote"),
             "the remote op is spawned as it was sent"
+        );
+        let Some(DesktopWindowOp::Open { reply, .. }) = spawned.pop() else {
+            unreachable!("the spawned op is the Open");
+        };
+        // The original receiver judges the round trip, so a reply whose
+        // receiver is gone shows there as Closed.
+        let _ = reply.send(Ok(()));
+        assert_eq!(
+            open_answer.try_recv(),
+            Ok(Ok(())),
+            "the spawned Open carries the sender's own reply"
         );
         assert_eq!(
             answered_before_spawn,
