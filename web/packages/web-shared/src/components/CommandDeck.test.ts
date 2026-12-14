@@ -2,8 +2,8 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mount, tick, unmount } from "svelte";
-import type { DeckConfirm, DeckDraft, DeckIcon, DeckItem, DeckScope } from "../command-deck/model";
-import { deckPendingReturnFocus } from "./CommandDeck.svelte";
+import { createDeckDraft, type DeckConfirm, type DeckDraft, type DeckIcon, type DeckItem, type DeckScope } from "../command-deck/model";
+import CommandDeck, { deckPendingReturnFocus } from "./CommandDeck.svelte";
 import CommandDeckHarness from "./CommandDeck.test-harness.svelte";
 
 Element.prototype.scrollIntoView = vi.fn();
@@ -1302,6 +1302,62 @@ describe("command success ownership", () => {
     await settle();
     expect(onSuccess).not.toHaveBeenCalled();
     expect(original.operation).toBeNull();
+  });
+
+  it("a deck destroyed inside its 260 ms retires its card and keeps no timer, reads no prop and runs no handler", async () => {
+    // The deck mounted on its own, its props behind a proxy that records
+    // every read made once the deck is gone. The draft outlives the deck,
+    // as a host's persisted draft does.
+    const shared: Draft = { ...createDeckDraft(), visible: true };
+    const onSuccess = vi.fn();
+    let gone = false;
+    const readsAfter: string[] = [];
+    const props = new Proxy({
+      open: true,
+      draft: shared,
+      items: [{ ...item(undefined), dismissImmediatelyOnSuccess: false }],
+      scopes: [],
+      onChoose: async () => {},
+      onSuccess,
+      onClose: () => {},
+      onBack: () => {},
+      onScope: () => {},
+      onClearScope: () => {},
+      onError: () => {},
+    }, {
+      get(props, key, receiver) {
+        if (gone && typeof key === "string") readsAfter.push(key);
+        return Reflect.get(props, key, receiver);
+      },
+    });
+    const scheduled = vi.spyOn(globalThis, "setTimeout");
+    const cleared = vi.spyOn(globalThis, "clearTimeout");
+    try {
+      const deck = mount(CommandDeck, { target, props });
+      await flush();
+      closeResult().click();
+      await flush();
+      expect(shared.operation?.kind, "the command answered and its card holds").toBe("success");
+      const holds = scheduled.mock.calls.flatMap(([, delay], index) =>
+        delay === 260 ? [scheduled.mock.results[index].value] : []);
+      expect(holds, "the card's hold").toHaveLength(1);
+
+      unmount(deck);
+      gone = true;
+      await flush();
+      expect(cleared, "the hold went with the deck").toHaveBeenCalledWith(holds[0]);
+      expect(shared.operation, "the run retired its own card").toBeNull();
+      await vi.advanceTimersByTimeAsync(260);
+      await flush();
+      expect(onSuccess).not.toHaveBeenCalled();
+      expect(readsAfter).toEqual([]);
+    } finally {
+      scheduled.mockRestore();
+      cleared.mockRestore();
+    }
+
+    // The file's teardown unmounts `app`.
+    app = mount(CommandDeckHarness, { target, props: { items: [] } });
   });
 });
 
