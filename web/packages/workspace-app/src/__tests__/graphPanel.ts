@@ -195,6 +195,7 @@ export function graphApiModule<T extends { api: object }>(actual: T): T {
     ...actual,
     api: {
       ...actual.api,
+      prepareReport: vi.fn(async () => {}),
       graphStream: vi.fn(
         async (
           _scope: unknown,

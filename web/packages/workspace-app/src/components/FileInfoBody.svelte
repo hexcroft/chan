@@ -21,6 +21,7 @@
   // re-runs when the selected path changes ($derived dependency
   // tracking does the gating).
 
+  import { codeReport, reportProgress } from "../state/codeReport.svelte";
   import { untrack } from "svelte";
   import { ApiError, apiErrorCode } from "../api/errors";
   import { isDraftClientPath } from "../api/fileIdentity";
@@ -710,6 +711,7 @@
 
   $effect(() => {
     fileReport = null;
+    void codeReport.settings;
     prefixReport = null;
     reportError = null;
     if (entryPath === null) {
@@ -734,7 +736,7 @@
       ? // Prefer the O(1) /api/report/dir cache and fall back to the walking
         // /api/report/prefix when the cache has no entry yet, so a folder
         // inspected on any surface gets the same cheap path.
-        api.reportDir(target).catch((e) => {
+        api.reportDir(target, controller.signal).catch((e) => {
           if (e instanceof ApiError && e.status === 404 && apiErrorCode(e) === "report_not_found") {
             return api.reportPrefix(target);
           }
@@ -764,7 +766,7 @@
       .catch((err: unknown) => {
         if (req !== reportReq) return;
         if ((err as DOMException).name === "AbortError") return;
-        reportError = (err as Error).message;
+        reportError = err instanceof ApiError && err.status === 409 ? null : (err as Error).message;
         reportLoading = false;
       });
     return () => {
@@ -882,7 +884,7 @@
     {#if prefixReport && prefixReport.totals.files > 0}
       <CodeReportSection report={prefixReport} onLanguageClick={openGraphForLanguage} />
     {:else if reportLoading}
-      <div class="refs-loading">loading report...</div>
+      <div class="refs-loading">{codeReport.phase === "building" ? reportProgress() : "loading report..."}</div>
     {:else if reportError}
       <div class="refs-error">report unavailable: {reportError}</div>
     {/if}

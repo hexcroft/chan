@@ -31,6 +31,7 @@ use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+pub(crate) mod reports;
 pub(crate) mod spine;
 
 const VCS_BURST_REBUILD_THRESHOLD: usize = 64;
@@ -147,6 +148,7 @@ struct IndexerShared {
 /// to stop both the watcher loop and the in-flight initial build.
 pub struct Indexer {
     pub(crate) spine: Arc<spine::Spine>,
+    pub(crate) reports: reports::Jobs,
     status: Arc<Mutex<IndexStatus>>,
     telemetry: Arc<Mutex<IndexerTelemetry>>,
     rebuild_requester: RebuildRequester,
@@ -294,6 +296,7 @@ impl Indexer {
         // walk is needed.
 
         let spine = Arc::new(spine::Spine::default());
+        let reports = reports::Jobs::new(events_tx.clone(), cancel.clone());
         let watcher_task = spawn_watcher_loop(
             workspace_weak,
             shared,
@@ -305,6 +308,7 @@ impl Indexer {
         );
 
         Self {
+            reports,
             spine,
             status,
             telemetry,

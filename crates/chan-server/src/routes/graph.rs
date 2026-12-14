@@ -482,6 +482,8 @@ pub struct GraphQuery {
     depth: usize,
     #[serde(default)]
     stream: Option<String>,
+    #[serde(default)]
+    available: bool,
 }
 
 impl GraphQuery {
@@ -522,10 +524,21 @@ pub struct LanguageGraphParams {
     files_under: Option<String>,
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    stats: bool,
+}
+
+#[derive(Serialize)]
+struct LanguageFileRow {
+    path: String,
+    code: u64,
+    language: String,
 }
 
 #[derive(Serialize)]
 struct LanguageFiles {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows: Option<Vec<LanguageFileRow>>,
     paths: Vec<String>,
     more: bool,
 }
@@ -1678,7 +1691,7 @@ fn merge_filesystem_layer(
     nodes: &mut std::collections::BTreeMap<String, GraphNodeView>,
     edges: &mut Vec<GraphEdgeView>,
 ) -> Result<(), super::fs_graph::FsGraphError> {
-    let report_buckets = report_buckets_for_graph(workspace, None);
+    let report_buckets = report_buckets_for_graph(workspace.report().ok().as_ref());
     let walk = TreeWalk::of(workspace, None);
     merge_filesystem_layer_with_buckets(workspace, p, &walk, nodes, edges, &report_buckets)
 }
@@ -1771,21 +1784,13 @@ fn merge_filesystem_layer_with_buckets(
 }
 
 fn report_buckets_for_graph(
-    workspace: &chan_workspace::Workspace,
-    cancel: Option<&AtomicBool>,
+    report: Option<&chan_workspace::Report>,
 ) -> std::collections::HashMap<String, ReportFileBucket> {
-    if !workspace.reports_enabled().unwrap_or(false) {
-        return std::collections::HashMap::new();
-    }
-    workspace
-        .report_cancelable(cancel)
-        .map(|r| {
-            r.files
-                .into_iter()
-                .filter_map(|f| f.bucket.map(|b| (f.path, b)))
-                .collect()
-        })
-        .unwrap_or_default()
+    report
+        .into_iter()
+        .flat_map(|r| &r.files)
+        .filter_map(|f| f.bucket.clone().map(|b| (f.path.clone(), b)))
+        .collect()
 }
 
 fn apply_report_buckets(
@@ -1821,11 +1826,10 @@ fn stamp_contact_kinds(
 }
 
 fn merge_language_layer(
-    workspace: &chan_workspace::Workspace,
-    cancel: Option<&AtomicBool>,
+    report: Option<&chan_workspace::Report>,
     nodes: &mut std::collections::BTreeMap<String, GraphNodeView>,
     edges: &mut Vec<GraphEdgeView>,
-) -> chan_workspace::Result<()> {
+) {
     // The workspace-graph language layer emits Language -> File
     // edges directly so the language lens (1-hop BFS in GraphPanel)
     // splays out to every file node of that language the answer
@@ -1871,27 +1875,11 @@ fn merge_language_layer(
     // Language-node `files`/`code` counts aggregate only over the
     // file nodes actually rendered.
 
-    if !workspace.reports_enabled()? {
-        return Ok(());
-    }
-    let report = workspace.report_cancelable(cancel)?;
-    let language_by_path: std::collections::HashMap<&str, &str> = report
-        .files
-        .iter()
-        .filter_map(|f| {
-            let language = f.language.trim();
-            if language.is_empty() {
-                None
-            } else {
-                Some((f.path.as_str(), language))
-            }
-        })
-        .collect();
-    let code_by_path: std::collections::HashMap<&str, u64> = report
-        .files
-        .iter()
-        .map(|f| (f.path.as_str(), f.code))
-        .collect();
+    let Some(report) = report else {
+        return;
+    };
+    let by_path: std::collections::HashMap<_, _> =
+        report.files.iter().map(|f| (f.path.as_str(), f)).collect();
 
     // Walk the file nodes the graph already holds; emit one
     // Language -> File edge per file node the report classifies.
@@ -1902,12 +1890,16 @@ fn merge_language_layer(
         let GraphNodeView::File { path, .. } = node else {
             continue;
         };
-        let Some(&language) = language_by_path.get(path.as_str()) else {
+        let Some(file) = by_path.get(path.as_str()) else {
             continue;
         };
+        let language = file.language.trim();
+        if language.is_empty() {
+            continue;
+        }
         let entry = by_language.entry(language).or_default();
         entry.0 += 1;
-        entry.1 += code_by_path.get(path.as_str()).copied().unwrap_or(0);
+        entry.1 += file.code;
         language_edges.push((language_node_id(language), path.clone()));
     }
 
@@ -1936,8 +1928,6 @@ fn merge_language_layer(
             code: None,
         });
     }
-
-    Ok(())
 }
 
 /// Owned by the response, so dropping the body also stops work between sends.
@@ -1974,24 +1964,31 @@ pub async fn api_language_graph(
                     "files_under requires a language".into(),
                 );
             };
-            let report = match workspace.report_for_prefix_cancelable(&dir, Some(&cancel)) {
-                Ok(r) => r,
+            let limit = if p.stats { 25 } else { 128 };
+            let mut matches = match workspace.language_page(
+                &language,
+                &dir,
+                p.offset,
+                limit + 1,
+                Some(&cancel),
+            ) {
+                Ok(rows) => rows,
                 Err(e) => return err_from(&e),
             };
-            // The scoped report is already sorted by path, including over
-            // the workspace graph's listing cap.
-            let filter = language.to_lowercase();
-            let mut matches = report
-                .files
-                .into_iter()
-                .filter(|f| language_matches(&f.language, &filter))
-                .skip(p.offset);
-            let paths = matches.by_ref().take(128).map(|f| f.path).collect();
-            return Json(LanguageFiles {
-                paths,
-                more: matches.next().is_some(),
-            })
-            .into_response();
+            let more = matches.len() > limit;
+            matches.truncate(limit);
+            let paths = matches.iter().map(|f| f.path.clone()).collect();
+            let rows = p.stats.then(|| {
+                matches
+                    .into_iter()
+                    .map(|f| LanguageFileRow {
+                        path: f.path,
+                        code: f.code,
+                        language: f.language,
+                    })
+                    .collect()
+            });
+            return Json(LanguageFiles { paths, rows, more }).into_response();
         }
         let report = match workspace.report_cancelable(Some(&cancel)) {
             Ok(r) => r,
@@ -2019,6 +2016,7 @@ pub async fn api_graph(
         Err(error) => return err_state(&error),
     };
     let stream = query_flag(&q.stream);
+    let available = q.available;
     let params = q.into_params();
     // While a full rebuild holds the index, the graph DB is saturated by
     // the reindex writer (esp. on Windows, where reindex pacing can't read
@@ -2046,6 +2044,7 @@ pub async fn api_graph(
             workspace,
             params,
             accepts_gzip(&headers),
+            available,
         )
         .await;
     }
@@ -2225,6 +2224,7 @@ fn api_graph_sync(workspace: Arc<chan_workspace::Workspace>, p: GraphParams) -> 
 }
 
 fn stream_graph_sync<F>(
+    available: bool,
     workspace: Arc<chan_workspace::Workspace>,
     p: GraphParams,
     cancel: &AtomicBool,
@@ -2257,7 +2257,7 @@ where
     {
         let mut event_emit = |event| send_event(event);
         let mut event_emit = Some(&mut event_emit as &mut dyn FnMut(GraphStreamEvent) -> bool);
-        build_graph_view_until(workspace, p, &mut event_emit, Some(cancel))?;
+        build_graph_view_until(workspace, p, &mut event_emit, Some(cancel), available)?;
     }
 
     if !send_event(GraphStreamEvent::Done) {
@@ -2271,11 +2271,12 @@ async fn stream_graph_response(
     workspace: Arc<chan_workspace::Workspace>,
     p: GraphParams,
     gzip: bool,
+    available: bool,
 ) -> Response {
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = CancelScan(Arc::clone(&cancel));
     let mut bridge = crate::stream_bridge::StreamBridge::spawn(signal, move |frames| {
-        let result = stream_graph_sync(workspace, p, &cancel, |bytes| {
+        let result = stream_graph_sync(available, workspace, p, &cancel, |bytes| {
             frames.send(GraphStreamMessage::Data(bytes))
         });
         match result {
@@ -2375,7 +2376,7 @@ fn build_graph_view(
     p: GraphParams,
     emit: &mut Option<&mut dyn FnMut(GraphStreamEvent) -> bool>,
 ) -> Result<GraphViewResponse, GraphBuildError> {
-    build_graph_view_until(workspace, p, emit, None)
+    build_graph_view_until(workspace, p, emit, None, false)
 }
 
 fn build_graph_view_until(
@@ -2383,6 +2384,7 @@ fn build_graph_view_until(
     p: GraphParams,
     emit: &mut Option<&mut dyn FnMut(GraphStreamEvent) -> bool>,
     cancel: Option<&AtomicBool>,
+    available: bool,
 ) -> Result<GraphViewResponse, GraphBuildError> {
     let check = || {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -2736,7 +2738,16 @@ fn build_graph_view_until(
     emit_graph_edges(emit, edges.clone())?;
 
     check()?;
-    let report_buckets = report_buckets_for_graph(&workspace, cancel);
+    // Both layers must see the same generation. Interactive readers can
+    // finish the reference graph while the report is still being built.
+    let report = if !workspace.reports_enabled()? {
+        None
+    } else if available {
+        workspace.ready_report()
+    } else {
+        Some(workspace.report_cancelable(cancel)?)
+    };
+    let report_buckets = report_buckets_for_graph(report.as_ref());
     check()?;
     apply_report_buckets(&mut nodes, &report_buckets);
     merge_filesystem_layer_with_buckets(
@@ -2748,7 +2759,7 @@ fn build_graph_view_until(
         &report_buckets,
     )?;
     check()?;
-    merge_language_layer(&workspace, cancel, &mut nodes, &mut edges)?;
+    merge_language_layer(report.as_ref(), &mut nodes, &mut edges);
     // The filesystem tree layer adds contact files as plain File nodes;
     // re-stamp the contact discriminator so cross-linked (not
     // @@mentioned) contacts keep the contact glyph in the final batch.
@@ -3542,7 +3553,7 @@ mod tests {
             depth: 2,
         };
         let mut lines = Vec::new();
-        stream_graph_sync(workspace, params, &AtomicBool::new(false), |bytes| {
+        stream_graph_sync(false, workspace, params, &AtomicBool::new(false), |bytes| {
             lines.push(bytes);
             true
         })
@@ -3565,7 +3576,7 @@ mod tests {
             path: String::new(),
             depth: 1,
         };
-        let result = stream_graph_sync(workspace, params, &cancel, |_| {
+        let result = stream_graph_sync(false, workspace, params, &cancel, |_| {
             emitted += 1;
             cancel.store(true, Ordering::Relaxed);
             true
@@ -3614,10 +3625,16 @@ mod tests {
             depth: 2,
         };
         let mut frames = 0;
-        stream_graph_sync(workspace.clone(), params(), &AtomicBool::new(false), |_| {
-            frames += 1;
-            true
-        })
+        stream_graph_sync(
+            false,
+            workspace.clone(),
+            params(),
+            &AtomicBool::new(false),
+            |_| {
+                frames += 1;
+                true
+            },
+        )
         .unwrap();
         assert!(
             frames > crate::stream_bridge::BRIDGE_CAPACITY + 1,
@@ -3627,7 +3644,7 @@ mod tests {
         let bulk = bulk.with_stall_timeout(std::time::Duration::from_millis(25));
         let body = crate::stream_bridge::test_support::assert_unread_stream_frees_its_pool_thread(
             "graph stream",
-            || stream_graph_response(bulk.stall_signal(), workspace, params(), false),
+            || stream_graph_response(bulk.stall_signal(), workspace, params(), false, false),
         );
         assert!(
             body.is_err(),
@@ -6416,7 +6433,7 @@ mod tests {
         let mut nodes = std::collections::BTreeMap::new();
         let mut edges = Vec::new();
         merge_filesystem_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
-        merge_language_layer(&workspace, None, &mut nodes, &mut edges).unwrap();
+        merge_language_layer(Some(&workspace.report().unwrap()), &mut nodes, &mut edges);
 
         assert!(has_node_kind(&nodes, "directory"));
         assert!(has_node_kind(&nodes, "file"));
@@ -6458,7 +6475,7 @@ mod tests {
         let mut nodes = std::collections::BTreeMap::new();
         let mut edges = Vec::new();
         merge_filesystem_layer(&workspace, &params, &mut nodes, &mut edges).unwrap();
-        merge_language_layer(&workspace, None, &mut nodes, &mut edges).unwrap();
+        merge_language_layer(Some(&workspace.report().unwrap()), &mut nodes, &mut edges);
 
         let markdown_id = language_node_id("Markdown");
         let markdown_targets: std::collections::BTreeSet<&str> = edges
@@ -6819,6 +6836,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn available_graph_stream_serves_references_before_language_counts() {
+        let app = graph_route_app();
+        let workspace = app.state.try_workspace().unwrap();
+        recovery_settled(&workspace).await;
+        let uri = "/api/graph?stream=1&available=true";
+        let cold = graph_route_body(&app, uri).await;
+        assert!(cold.contains("graph-pin"));
+        assert!(!cold.contains("language:Markdown"));
+        assert!(!workspace.report_ready());
+        workspace.report().unwrap();
+        let warm = graph_route_body(&app, uri).await;
+        assert!(warm.contains("graph-pin"));
+        assert!(warm.contains("language:Markdown"));
+    }
+
+    #[tokio::test]
     async fn language_graph_files_page_only_matching_paths_below_the_directory() {
         let app = graph_route_app();
         let root = app._root.path();
@@ -6831,6 +6864,16 @@ mod tests {
         ] {
             put(root, path, b"fn func() {}\n");
         }
+        let stats = graph_route_body(
+            &app,
+            "/api/graph/languages?language=rust&files_under=src&offset=1&stats=true",
+        )
+        .await;
+        let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+        assert_eq!(
+            stats["rows"],
+            serde_json::json!([{"path":"src/nested/lib.rs", "language":"Rust", "code":1}])
+        );
         for (dir, offset, expected) in [
             ("src", 0, vec!["src/a.rs", "src/nested/lib.rs"]),
             ("src", 1, vec!["src/nested/lib.rs"]),

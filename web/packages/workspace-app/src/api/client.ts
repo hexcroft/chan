@@ -4,6 +4,7 @@
 // reach the same in-process server over loopback HTTP+WS, so there
 // is one transport implementation rather than platform-specific clients.
 
+import { prepareReport } from "../state/codeReport.svelte";
 import { GRAPH_PREVIEW_LIMIT, graphEdgeKey } from "../graph/sharedGraph";
 import type { MetricsView } from "./metrics";
 import type { TmuxRequest } from "../state/tmux";
@@ -1458,13 +1459,14 @@ const calls = {
   /// Per-directory roll-up via the O(1) maintained cache. Same
   /// response shape as `reportPrefix` but avoids a full file-map
   /// walk. Empty `path` returns the workspace root. 404 when the
-  /// directory has no tracked files (caller treats null as "no
-  /// report yet").
-  reportDir: (path: string) =>
-    req<ReportPrefix>(
+  /// directory has no tracked files.
+  reportDir: async (path: string, signal?: AbortSignal) => {
+    await prepareReport(signal);
+    return req<ReportPrefix>(
       "GET",
-      `/api/report/dir?path=${encodeURIComponent(path)}`,
-    ),
+      `/api/report/dir?path=${encodeURIComponent(path)}`, undefined, signal,
+    );
+  },
   /// Resolve a wiki / markdown link target to the actual workspace file
   /// + node kind. `target` is the path portion of the link (no
   /// `#anchor`); pass through path-encoded segments verbatim. The
@@ -1502,7 +1504,7 @@ const calls = {
   inspector: (path: string) =>
     req<InspectorPayload>(
       "GET",
-      `/api/inspector?path=${encodeURIComponent(path)}`,
+      `/api/inspector?path=${encodeURIComponent(path)}&metadata_only=true`,
     ),
   /// Wipe and rebuild the search index from scratch. Returns when
   /// the rebuild has been kicked off; status moves through
@@ -1568,6 +1570,7 @@ const calls = {
     if (opts.path) params.set("path", opts.path);
     if (opts.depth !== undefined) params.set("depth", String(opts.depth));
     params.set("stream", "1");
+    params.set("available", "true");
     const nodesById = new Map<string, GraphViewNode>();
     const edgesByKey = new Map<string, GraphViewEdge>();
     let done = false;
@@ -1649,13 +1652,21 @@ const calls = {
       streamOpts.signal?.removeEventListener("abort", cancelView);
     }
   },
+  prepareReport,
   /// Language graph payload: language nodes connected to directory nodes.
-  languageGraph: (opts: { depth?: number; language?: string } = {}, signal?: AbortSignal) => {
+  languageGraph: async (opts: { depth?: number; language?: string } = {}, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (opts.depth !== undefined) params.set("depth", String(opts.depth));
     if (opts.language) params.set("language", opts.language);
+    await prepareReport(signal);
     const suffix = params.size > 0 ? `?${params.toString()}` : "";
     return req<LanguageGraphResponse>("GET", `/api/graph/languages${suffix}`, undefined, signal);
+  },
+  searchLanguage: async (language: string, offset: number, signal: AbortSignal) => {
+    await prepareReport(signal);
+    const params = new URLSearchParams({ language, files_under: "", offset: String(offset), stats: "true" });
+    return req<{ rows: Pick<ReportFileStats, "language" | "code" | "path">[]; more: boolean }>(
+      "GET", "/api/graph/languages?" + params, undefined, signal);
   },
   languageFiles: (language: string, dir: string, offset: number, signal: AbortSignal) => {
     const params = new URLSearchParams({ language, files_under: dir, offset: String(offset) });

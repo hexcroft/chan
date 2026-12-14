@@ -47,6 +47,20 @@ export default {
       await page.type(host + ' input[aria-label="Find in graph"]', "module367_0.rs");
       await page.waitForFunction((selector) => document.querySelector(selector)?.textContent.trim() === "1 match", {}, host + " .match-count");
       await shot("367-files");
+      // The same report supplies Search, including counts for files whose
+      // directories have never been expanded in the file browser.
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent("chan:command", { detail: { name: "app.search.toggle" } })));
+      const panel = '[role="dialog"][aria-label="Search"]';
+      const field = panel + " .search input";
+      await page.waitForSelector(field, { visible: true });
+      await page.click(field, { count: 3 });
+      await page.keyboard.press("Backspace");
+      await page.type(field, "language:Rust");
+      await page.waitForFunction((selector, path) => [...document.querySelectorAll(selector)].some((row) =>
+        row.querySelector(".path")?.textContent === path && row.querySelector(".preview")?.textContent === "1 SLOC"
+      ), {}, panel + " .hits li", basename(fixture) + "/server/src/module367_0.rs");
+      await shot("367-language-search");
+      await page.keyboard.press("Escape");
       return { directoriesAndAncestors: points.length };
     } finally {
       await untraceGraphDiscs(page);

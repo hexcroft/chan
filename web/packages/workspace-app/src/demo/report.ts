@@ -85,11 +85,15 @@ export class MockReports {
 
   /// The selected language's directory counts and its drilldown use the
   /// same rows, including files whose names give no clue to their language.
-  language(name: string, dir: string | null, offset: number) {
+  language(name: string, dir: string | null, offset: number, stats = false) {
     const filter = name.toLowerCase();
     const rows = this.#rows.filter((r) => r.language.toLowerCase() === filter);
     if (dir !== null) {
       const all = rows.map((r) => r.path).filter((p) => !dir || p.startsWith(dir + "/")).sort();
+      if (stats) {
+        const paths = all.slice(offset, offset + 25);
+        return { paths, more: all.length > offset + 25, rows: paths.map((p) => this.file(p)!) };
+      }
       return { paths: all.slice(offset, offset + 128), more: all.length > offset + 128 };
     }
     const counts = new Map<string, LanguageGraphDetailDirectory>();

@@ -89,6 +89,7 @@
 <section class="manual-block" id="code-reports">
   <h2><a class="heading-anchor" href="#code-reports">Code reports</a></h2>
   <p><strong>Details</strong> on a source file shows its language and line counts. On a folder it shows the totals for everything under it, by language. The workspace's totals are on the <a href="/manual/dashboard/">Dashboard</a>.</p>
+  <p>Chan can count a single file while it prepares the workspace totals in the background. Folder Details, the graph and language searches share that work. You can keep browsing and editing while the count runs.</p>
   <figure class="inline-shot">
     <div class="shot-placeholder-frame" data-shot="files-code-report" data-shot-kind="still">screenshot to capture<small>Details on a source folder: the Code block, its language rows, and the COCOMO block below</small></div>
   </figure>
@@ -106,7 +107,7 @@
       </tbody>
     </table>
   </div>
-  <p>Reports are on for a new workspace. Turn them off or on in <strong>Settings → This workspace → chan-reports</strong>, or with <code>chan workspace reports disable --path PATH</code> and <code>enable --path PATH</code>. Off deletes the report data; on builds it again.</p>
+  <p>Reports are on for a new workspace. Turn them off or on in <strong>Settings → This workspace → chan-reports</strong>, or with <code>chan workspace reports disable --path PATH</code> and <code>enable --path PATH</code>. Turning reports off deletes the saved report. After you turn them back on, Chan rebuilds the totals the next time you need them.</p>
 </section>
 
 <section class="manual-block" id="cocomo">

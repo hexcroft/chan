@@ -1,28 +1,13 @@
-//! Per-workspace reports feature toggle.
-//!
-//! Three endpoints under `/api/index/reports/`:
-//!
-//! * `GET /state` - `{ enabled: bool }` snapshot.
-//! * `POST /enable` - flip `reports_enabled` to true. Triggers the
-//!   incremental indexing pass per chan-workspace's existing behavior.
-//! * `POST /disable` - flip to false. Idempotent at the
-//!   `set_reports_enabled` layer.
-//!
-//! Consumed by the SPA Settings overlay's Features
-//! section. Mirrors the semantic-toggle shape from
-//! `routes/index.rs` BUT is NOT gated on the `embeddings` feature:
-//! reports are part of the BM25-only baseline.
-//!
-//! The semantic endpoints get a richer state (model id, download
-//! status); reports is a single boolean. We could thread mtime /
-//! last-run state later if the Settings UI wants it.
+//! Optional code reports. Settings reads the toggle without starting work.
+//! Aggregate readers opt in to preparing the shared report and poll progress.
 
 use std::sync::Arc;
 
+use crate::extract::Query;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{err_from, err_state};
 use crate::routes::run_blocking;
@@ -33,59 +18,71 @@ pub struct ReportsState {
     pub enabled: bool,
 }
 
-/// `GET /api/index/reports/state`. Read-only snapshot of the
-/// per-workspace reports toggle.
-pub async fn api_reports_state(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+#[derive(Deserialize, Default)]
+pub struct ReportQuery {
+    #[serde(default)]
+    prepare: bool,
+    #[serde(default)]
+    retry: bool,
+}
+
+/// A plain state read never schedules a scan.
+pub async fn api_reports_state(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ReportQuery>,
+) -> Response {
+    let (workspace, indexer) = match state.try_workspace_and_indexer() {
+        Ok(pair) => pair,
         Err(error) => return err_state(&error),
     };
-    let result = run_blocking("reports state", move || workspace.reports_enabled()).await;
-    match result {
-        Ok(Ok(enabled)) => Json(ReportsState { enabled }).into_response(),
-        Ok(Err(e)) => err_from(&e),
-        Err(failed) => failed.into_response(),
-    }
-}
-
-async fn reports_state_after_set(
-    workspace: Arc<chan_workspace::Workspace>,
-    enabled: bool,
-) -> Response {
-    let result = run_blocking("set reports", move || {
-        workspace.set_reports_enabled(enabled)?;
-        workspace.reports_enabled()
+    // A ready check can briefly contend with a watcher counting a file.
+    // Keep even that read off the async executor.
+    crate::routes::blocking_response("reports state", move || {
+        let enabled = match workspace.reports_enabled() {
+            Ok(enabled) => enabled,
+            Err(e) => return err_from(&e),
+        };
+        if !query.prepare {
+            return Json(ReportsState { enabled }).into_response();
+        }
+        let phase = if enabled {
+            indexer.reports.prepare(workspace.clone(), query.retry)
+        } else {
+            "disabled"
+        };
+        let (processed, total) = workspace.report_progress();
+        Json(serde_json::json!({
+            "enabled": enabled, "state": phase, "processed": processed, "total": total,
+        }))
+        .into_response()
     })
-    .await;
-    match result {
-        Ok(Ok(enabled)) => Json(ReportsState { enabled }).into_response(),
-        Ok(Err(e)) => err_from(&e),
-        Err(failed) => failed.into_response(),
-    }
+    .await
 }
 
-/// `POST /api/index/reports/enable`. Flip the per-workspace reports
-/// toggle to true. Workspace::set_reports_enabled triggers the
-/// incremental indexing pass internally (per `-27`'s contract).
 pub async fn api_reports_enable(State(state): State<Arc<AppState>>) -> Response {
     set_reports(state, true).await
 }
 
-/// `POST /api/index/reports/disable`. Flip the per-workspace reports
-/// toggle to false. Idempotent at the set_reports_enabled layer.
 pub async fn api_reports_disable(State(state): State<Arc<AppState>>) -> Response {
     set_reports(state, false).await
 }
 
 async fn set_reports(state: Arc<AppState>, enabled: bool) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let (workspace, indexer) = match state.try_workspace_and_indexer() {
+        Ok(pair) => pair,
         Err(error) => return err_state(&error),
     };
-    // set_reports_enabled may do non-trivial work (kicks off
-    // indexing); run on the blocking pool to keep the async
-    // runtime responsive.
-    reports_state_after_set(workspace, enabled).await
+    match run_blocking("set reports", move || {
+        workspace.set_reports_enabled(enabled)?;
+        indexer.reports.toggle(enabled);
+        Ok(())
+    })
+    .await
+    {
+        Ok(Ok(())) => Json(ReportsState { enabled }).into_response(),
+        Ok(Err(e)) => err_from(&e),
+        Err(failed) => failed.into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -125,7 +122,11 @@ mod tests {
     }
 
     async fn fetch_state(router: &axum::Router, auth: bool) -> (StatusCode, serde_json::Value) {
-        let mut req = Request::builder().uri("/api/index/reports/state");
+        get(router, "/api/index/reports/state", auth).await
+    }
+
+    async fn get(router: &axum::Router, path: &str, auth: bool) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder().uri(path);
         if auth {
             req = req.header(header::AUTHORIZATION, "Bearer secret");
         }
@@ -161,6 +162,44 @@ mod tests {
             .unwrap();
         let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
         (status, json)
+    }
+
+    #[tokio::test]
+    async fn preparing_aggregate_reports_is_opt_in_and_broadcasts_completion() {
+        let app = route_test_app();
+        std::fs::write(app._root.path().join("sample.rs"), "fn f() {}\n").unwrap();
+        let workspace = app.state.try_workspace().unwrap();
+        let mut events = app.state.events_tx.subscribe();
+        let router = crate::router(app.state);
+        assert_eq!(
+            fetch_state(&router, true).await.1,
+            serde_json::json!({"enabled":true})
+        );
+        assert!(!workspace.report_ready());
+        let prepare = "/api/index/reports/state?prepare=true";
+        let first = get(&router, prepare, true).await.1;
+        assert_eq!(first["state"], "building");
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            loop {
+                let Ok(event) = events.recv().await else {
+                    continue;
+                };
+                let value: serde_json::Value = serde_json::from_str(&event).unwrap();
+                if value["type"] == "report_state" {
+                    assert_eq!(value["state"], "ready");
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("report finished");
+        let ready = get(&router, prepare, true).await.1;
+        assert_eq!(ready["state"], "ready");
+        assert_eq!(ready["processed"], 1);
+        assert_eq!(ready["total"], 1);
+        post(&router, "/api/index/reports/disable").await;
+        assert_eq!(get(&router, prepare, true).await.1["state"], "disabled");
+        assert!(!workspace.report_ready());
     }
 
     #[tokio::test]

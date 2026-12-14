@@ -1,25 +1,11 @@
 // @vitest-environment jsdom
-//
-// `language:<name>` is a workspace-wide query, so it hydrates every directory
-// listing before scanning report rows. Its walk filtered on loaded and loading
-// only, and a directory whose listing failed is neither, so it stayed pending
-// and the loop asked for it again on every one of its 1000 turns while the
-// panel sat on "searching".
-//
-// The real store runs; only the transport is stubbed, so the walk, the latch
-// and tree.dirErrors are the production ones.
-
 import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import SearchPanel from "./SearchPanel.svelte";
 import { searchPanel, tree } from "../state/store.svelte";
 
-/** How many failures the stub serves before it relents, so a broken walk
- *  shows up as a count rather than as a run that never returns. */
-const RETRY_CEILING = 6;
-
-const listed = vi.hoisted(() => ({ calls: [] as string[] }));
+import { api } from "../api/client";
 
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
@@ -27,45 +13,19 @@ vi.mock("../api/client", async (importOriginal) => {
     ...actual,
     api: {
       ...actual.api,
-      list: vi.fn(async (dir: string) => {
-        listed.calls.push(dir);
-        const soFar = listed.calls.filter((d) => d === dir).length;
-        if (dir === "locked" && soFar <= RETRY_CEILING) {
-          throw new Error(`cannot list ${dir}`);
-        }
-        return [];
-      }),
+      list: vi.fn(async () => []),
       searchContent: vi.fn(async () => ({ hits: [], readiness: null })),
-      reportFile: vi.fn(async () => null),
-      reportPrefix: vi.fn(async () => {
-        throw new Error("no report");
-      }),
+      reportFile: vi.fn(),
+      searchLanguage: vi.fn(async () => ({
+        rows: [{ path: "ok/main.rs", code: 37, language: "Rust" }], more: false,
+      })),
     },
   };
 });
 
-// jsdom carries none of these, and the panel's layout code reads all of them.
-class TestResizeObserver {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-globalThis.ResizeObserver = TestResizeObserver as unknown as typeof ResizeObserver;
-Object.defineProperty(window, "matchMedia", {
-  configurable: true,
-  value: (query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addEventListener() {},
-    removeEventListener() {},
-    addListener() {},
-    removeListener() {},
-    dispatchEvent() {
-      return false;
-    },
-  }),
-});
+import { installEditorDom } from "../__tests__/wysiwyg";
+
+installEditorDom();
 
 /// The panel searches from its input's oninput, not from an effect on
 /// searchPanel.query, so a programmatic assignment schedules nothing.
@@ -77,7 +37,7 @@ function typeQuery(target: HTMLElement, text: string): void {
 
 const mounted: Array<Record<string, unknown>> = [];
 
-/// The query is debounced by 200ms before the walk starts, so a settle made
+/// The query is debounced by 200ms before the request starts, so a settle made
 /// only of microtask turns never reaches it.
 async function settle(turns = 14): Promise<void> {
   await tick();
@@ -90,7 +50,7 @@ async function settle(turns = 14): Promise<void> {
 }
 
 beforeEach(() => {
-  listed.calls = [];
+  searchPanel.inspectorOpen = false;
   tree.entries = [
     { path: "locked", is_dir: true, size: 0, mtime: null },
     { path: "ok", is_dir: true, size: 0, mtime: null },
@@ -115,7 +75,7 @@ afterEach(() => {
 });
 
 describe("a language query over a directory that cannot be listed", () => {
-  test("asks for it once", async () => {
+  test("queries the server without walking the file browser or counting individual files", async () => {
     const target = document.createElement("div");
     document.body.append(target);
     mounted.push(mount(SearchPanel, { target }) as Record<string, unknown>);
@@ -124,21 +84,9 @@ describe("a language query over a directory that cannot be listed", () => {
     typeQuery(target, "language:rust");
     await settle();
 
-    const lockedCalls = listed.calls.filter((d) => d === "locked");
-    expect(lockedCalls, `one request, got ${lockedCalls.length}`).toHaveLength(1);
-    expect(tree.dirErrors["locked"], "the failure is recorded").toContain("cannot list");
-  });
-
-  test("still walks the directories that do list", async () => {
-    const target = document.createElement("div");
-    document.body.append(target);
-    mounted.push(mount(SearchPanel, { target }) as Record<string, unknown>);
-    await tick();
-
-    typeQuery(target, "language:rust");
-    await settle();
-
-    expect(listed.calls.filter((d) => d === "ok"), "the readable one loaded").toHaveLength(1);
-    expect(tree.loadedDirs["ok"], "and is marked loaded").toBe(true);
+    expect(api.searchLanguage).toHaveBeenCalledWith("rust", 0, expect.any(AbortSignal));
+    expect(api.list).not.toHaveBeenCalled();
+    expect(api.reportFile).not.toHaveBeenCalled();
+    expect(target.textContent).toContain("main.rs");
   });
 });

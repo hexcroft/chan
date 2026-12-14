@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
-  return { ...actual, api: { ...actual.api, searchContent: vi.fn(), list: vi.fn(), reportFile: vi.fn() } };
+  return { ...actual, api: { ...actual.api, searchContent: vi.fn(), list: vi.fn(), searchLanguage: vi.fn() } };
 });
 vi.mock("../state/graphData.svelte", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../state/graphData.svelte")>()),
@@ -47,7 +47,7 @@ beforeEach(async () => {
   vi.useFakeTimers();
   vi.mocked(api.searchContent).mockResolvedValue(EMPTY);
   vi.mocked(api.list).mockResolvedValue([]);
-  vi.mocked(api.reportFile).mockResolvedValue(STATS);
+  vi.mocked(api.searchLanguage).mockResolvedValue({ rows: [STATS], more: false });
   searchPanel.open = true;
   searchPanel.query = "";
   searchPanel.inspectorOpen = false;
@@ -73,14 +73,14 @@ afterEach(() => {
 async function start(kind: "content" | "language" | "path") {
   const response = deferred<ContentSearchResponse>();
   const listing = deferred<TreeEntry[]>();
-  const report = deferred<ReportFileStats>();
+  const report = deferred<{rows: ReportFileStats[]; more:boolean}>();
   if (kind === "content") vi.mocked(api.searchContent).mockReturnValue(response.promise);
   if (kind === "path") vi.mocked(api.list).mockReturnValue(listing.promise);
-  if (kind === "language") vi.mocked(api.reportFile).mockReturnValue(report.promise);
+  if (kind === "language") vi.mocked(api.searchLanguage).mockReturnValue(report.promise);
   search(kind === "language" ? "language:rust" : kind === "path" ? "folder/a" : "alpha");
   await flush();
   await vi.advanceTimersByTimeAsync(200);
-  expect(kind === "language" ? api.reportFile : kind === "path" ? api.list : api.searchContent).toHaveBeenCalledTimes(1);
+  expect(kind === "language" ? api.searchLanguage : kind === "path" ? api.list : api.searchContent).toHaveBeenCalledTimes(1);
   search("");
   await flush();
   expect(target.querySelectorAll(".hits li")).toHaveLength(0);
@@ -89,7 +89,7 @@ async function start(kind: "content" | "language" | "path") {
     resolve() {
       response.resolve({ ...EMPTY, hits: [{ path: "result.md", chunk_id: "c1", heading: "", start_line: 1, snippet: "alpha", score: 1 }] });
       listing.resolve([FILE]);
-      report.resolve(STATS);
+      report.resolve({rows: [STATS], more:false});
     },
     reject() {
       const error = new Error(`late ${kind} failure`);

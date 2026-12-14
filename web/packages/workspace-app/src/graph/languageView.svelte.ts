@@ -9,6 +9,7 @@ export type LanguageInspectorReport = Pick<LanguageView, "detail" | "error" | "r
 /// A language's directory weights and the inspector come from the same
 /// report. Only a drilldown requests individual paths, one page at a time.
 export class LanguageView {
+  private settings = 0;
   private requested: string | null = null;
   detail = $state.raw<LanguageGraphDetail | null>(null);
   error = $state<string | null>(null);
@@ -44,8 +45,9 @@ export class LanguageView {
     return { kind: "language", id: `language:${language}`, label: language, language, files, code };
   });
 
-  load(name: string | null, visible: boolean): (() => void) | undefined {
-    if (this.requested !== name) {
+  load(name: string | null, visible: boolean, settings = 0): (() => void) | undefined {
+    if (this.requested !== name || this.settings !== settings) {
+      this.settings = settings;
       this.requested = name;
       this.detail = null;
       this.pending = false;

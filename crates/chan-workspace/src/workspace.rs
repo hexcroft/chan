@@ -25,7 +25,7 @@ use crate::lock::WorkspaceLock;
 use crate::markdown;
 use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
-use crate::report::{ReportFanOut, ReportState};
+use crate::report::{ReportFanOut, ReportSlot, ReportState};
 use crate::rooted_fs::{canonical_posix, describe_cap_file_kind, RootedFs, StagedWrite};
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
@@ -1431,15 +1431,8 @@ pub struct Workspace {
     /// plan derived at open, so without a driver a pass requested later has no
     /// claimant at all.
     recovery_driver: std::sync::RwLock<Option<Arc<dyn RecoveryDriver>>>,
-    /// Lazily-initialized SLOC / language / COCOMO report. First
-    /// touch (`report()` / `boot()`) does a full scan; further access
-    /// reads the cached state, and the watcher fanout keeps it current
-    /// incrementally. Kept behind `OnceLock` so workspaces that never
-    /// query the report skip the scan entirely. Wrapped in `Arc` so the
-    /// watcher's `ReportFanOut` shares the same cell: `watch()` attaches
-    /// the fan-out without warming the report, and a later scan fills
-    /// this cell for both the query path and the fan-out at once.
-    report: Arc<std::sync::OnceLock<Arc<ReportState>>>,
+    /// Shared by the report builder, readers and the watcher.
+    report: Arc<ReportSlot>,
     /// Global directory-name baseline captured from the parent `Library`.
     /// The generated scope unions this with the per-workspace additions;
     /// raw editor listings deliberately bypass both so blocked paths remain
@@ -1776,7 +1769,7 @@ impl Workspace {
                 recovery_plan.action
             ))),
             recovery_driver: std::sync::RwLock::new(None),
-            report: Arc::new(std::sync::OnceLock::new()),
+            report: Arc::new(ReportSlot::default()),
             walk_filter,
             scope_policy: Arc::new(std::sync::RwLock::new(scope_policy)),
             _lock: lock,
@@ -4251,7 +4244,9 @@ impl Workspace {
     /// `report.jsonl` so re-enabling later triggers a fresh
     /// scan. Mirrors `set_semantic_enabled`'s shape.
     pub fn set_reports_enabled(&self, enabled: bool) -> Result<()> {
+        let _toggle = self.report.toggles.lock().unwrap();
         self.update_dashboard(|cfg| replace_if_changed(&mut cfg.reports_enabled, enabled))?;
+        self.report.set_enabled(enabled);
         if !enabled {
             // Drop the persisted JSONL so a re-enable later
             // starts from a fresh scan. Best-effort: a missing
@@ -4446,7 +4441,7 @@ impl Workspace {
             // `ReportState`, runs the initial scan if no JSONL
             // is persisted, and primes the watcher fanout. A
             // subsequent `Workspace::report()` consumes the same
-            // OnceLock'd state.
+            // published state.
             if let Err(e) = self.report_state() {
                 tracing::warn!(
                     error = %e,
@@ -5271,14 +5266,8 @@ impl Workspace {
     /// the returned `WatchHandle` to stop. Events for `.chan/`
     /// and `.git/` are filtered out.
     ///
-    /// This does not warm the SLOC / language / COCOMO report: that full
-    /// content scan is the biggest cold-boot cost and must not gate watcher
-    /// registration, so `watch()` performs only the notify registration. The
-    /// report is wired through a lazy fan-out keyed on the shared `self.report`
-    /// cell: once a scan fills the cell (via `report()` / `boot()`) the watcher
-    /// keeps the report current incrementally; until then report events are
-    /// dropped, since the scan reflects the on-disk state regardless. Callers
-    /// that need a warm report call `report()` / `boot()`.
+    /// Registration does not trigger a scan. While a report builds, the
+    /// watcher records changes to replay before publishing the index.
     pub fn watch(self: &Arc<Self>, cb: Arc<dyn WatchCallback>) -> Result<WatchHandle> {
         let report_fan: Arc<dyn WatchCallback> = ReportFanOut::new(
             cb,
@@ -5313,6 +5302,73 @@ impl Workspace {
     }
 
     // ---- report ----
+
+    /// Count a single regular file without starting a workspace scan.
+    /// Use the same policy, byte limit and language detector as a full report.
+    pub fn file_report(&self, path: &str) -> Result<Option<crate::ReportFileStats>> {
+        if !self.reports_enabled()? {
+            return Ok(None);
+        }
+        let (dir, rel) = self.fs.resolve_io(path)?;
+        let policy = self.scope_policy();
+        if fs_ops::rel_path_text(&rel) != path || !policy.includes(path, false) {
+            return Ok(None);
+        }
+        for part in rel.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            match dir.symlink_metadata(part) {
+                Ok(m) if m.is_symlink() || (part == rel && !m.is_file()) => return Ok(None),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(ChanError::Report(e.to_string())),
+            }
+        }
+        let file = match dir.open(&rel) {
+            Ok(f) => f.into_std(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(ChanError::Report(e.to_string())),
+        };
+        let stats = chan_report::count_open_file(path, file)
+            .map_err(|e| ChanError::Report(e.to_string()))?;
+        Ok(stats.filter(|_| self.scope_policy().generation() == policy.generation()))
+    }
+
+    /// Whether a complete, compatible in-memory report can answer now.
+    pub fn report_ready(&self) -> bool {
+        self.report
+            .get()
+            .is_some_and(|r| r.policy_generation() == Some(self.scope_policy().generation().get()))
+    }
+
+    /// Files examined and files discovered by the active code report pass.
+    pub fn report_progress(&self) -> (usize, usize) {
+        self.report.progress()
+    }
+
+    /// Prepare the shared index without copying its file rows.
+    pub fn prepare_report(&self, cancel: &AtomicBool) -> Result<()> {
+        self.report_state_cancelable(Some(cancel)).map(drop)
+    }
+
+    /// One page of matching files from the shared code report.
+    pub fn language_page(
+        &self,
+        language: &str,
+        dir: &str,
+        offset: usize,
+        limit: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<crate::ReportFileStats>> {
+        Ok(self
+            .report_state_cancelable(cancel)?
+            .language_page(language, dir, offset, limit))
+    }
+
+    /// Return a complete in-memory snapshot without loading from disk.
+    pub fn ready_report(&self) -> Option<Report> {
+        let state = self.report.get()?;
+        (state.policy_generation() == Some(self.scope_policy().generation().get()))
+            .then(|| state.snapshot(&ReportScope::All))
+    }
 
     /// Snapshot of the workspace's code/SLOC report covering every
     /// indexed file. Lazy on first call (full scan). Returned
@@ -5424,13 +5480,16 @@ impl Workspace {
         Ok(self.report_state()?.jsonl_path().to_path_buf())
     }
 
-    fn report_state(&self) -> Result<&Arc<ReportState>> {
+    fn report_state(&self) -> Result<Arc<ReportState>> {
         self.report_state_cancelable(None)
     }
 
-    fn report_state_cancelable(&self, cancel: Option<&AtomicBool>) -> Result<&Arc<ReportState>> {
+    fn report_state_cancelable(&self, cancel: Option<&AtomicBool>) -> Result<Arc<ReportState>> {
+        if !self.reports_enabled()? {
+            return Err(ChanError::Report("Code reports are disabled".into()));
+        }
         if let Some(s) = self.report.get() {
-            self.refresh_report_scope_if_needed(s, cancel)?;
+            self.refresh_report_scope_if_needed(&s, cancel)?;
             return Ok(s);
         }
         // The report's initial `Index::scan` walks the workspace and
@@ -5443,16 +5502,15 @@ impl Workspace {
         let _pacing_steps = crate::fd_budget::pace_reindex_worker(cancel);
         #[cfg(all(test, target_os = "linux"))]
         tests::record_report_pacing(self, _pacing_steps);
-        let state =
-            ReportState::open(self.root(), &self.paths.report, self.scope_policy(), cancel)?;
+        let state = self.report.initialize(
+            self.root(),
+            &self.paths.report,
+            || self.scope_policy(),
+            cancel,
+        )?;
         #[cfg(test)]
         tests::cancel_after_report_open(self, cancel);
-        // OnceLock::set is racy with a concurrent caller; the
-        // loser drops its state cleanly, which terminates its
-        // writer thread via Drop. The winner's state stays.
-        let _ = self.report.set(state);
-        let state = self.report.get().expect("report state just set");
-        self.refresh_report_scope_if_needed(state, cancel)?;
+        self.refresh_report_scope_if_needed(&state, cancel)?;
         Ok(state)
     }
 
@@ -5474,6 +5532,9 @@ impl Workspace {
     }
 
     fn rescan_persisted_report(&self) -> Result<()> {
+        if !self.reports_enabled()? {
+            return Ok(());
+        }
         let report = self.report_state()?;
         let _serial = self.write_serial.lock().unwrap();
         report.replace_policy(self.root(), self.scope_policy(), None)
@@ -11785,6 +11846,69 @@ mod tests {
         // indexer rebuilds the vectors from scratch).
         workspace.set_semantic_enabled(true).unwrap();
         assert!(workspace.semantic_enabled().unwrap());
+    }
+
+    #[test]
+    fn selected_file_does_not_initialize_the_report_and_disable_retires_its_writer() {
+        let (_cfg, root, workspace) = fixture();
+        await_recovery_ready(&workspace);
+        let file = root.path().join("main.rs");
+        std::fs::write(&file, "fn hello() {}\n").unwrap();
+        std::fs::create_dir(root.path().join("node_modules")).unwrap();
+        std::fs::write(root.path().join("node_modules/a.js"), "const a = 1;\n").unwrap();
+        assert!(workspace
+            .file_report("node_modules/a.js")
+            .unwrap()
+            .is_none());
+        assert!(workspace.file_report("missing.rs").unwrap().is_none());
+        let stats = workspace.file_report("main.rs").unwrap().unwrap();
+        assert_eq!(stats.language, "Rust");
+        assert_eq!(stats.code, 1);
+        assert!(workspace.ready_report().is_none());
+        let old = workspace.report_state().unwrap();
+        assert_eq!(old.language_page("Rust", "", 0, 10), vec![stats]);
+        workspace.set_reports_enabled(false).unwrap();
+        assert!(!workspace.report_ready());
+        assert!(workspace.file_report("main.rs").unwrap().is_none());
+        assert!(workspace.report_if_available().unwrap().is_none());
+        drop(old);
+        assert!(!workspace.paths.report.exists());
+        std::fs::write(file, "fn hello() {}\nfn there() {}\n").unwrap();
+        workspace.set_reports_enabled(true).unwrap();
+        assert_eq!(workspace.report().unwrap().files[0].code, 2);
+    }
+
+    #[test]
+    fn concurrent_cold_report_readers_share_one_walk_and_one_writer() {
+        let (_cfg, root, workspace) = fixture();
+        await_recovery_ready(&workspace);
+        for i in 0..64 {
+            std::fs::write(root.path().join(format!("a{i}.rs")), "fn f() {}\n").unwrap();
+        }
+        let walks = || {
+            listing_limit_test_hooks::walks_built(&workspace)
+                .get("")
+                .copied()
+                .unwrap_or_default()
+        };
+        let before = walks();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        workspace.report_state().unwrap()
+                    })
+                })
+                .collect();
+            for reader in readers {
+                let report = reader.join().unwrap();
+                assert!(Arc::ptr_eq(&report, &workspace.report.get().unwrap()));
+            }
+        });
+        assert_eq!(walks(), before + 1);
+        assert_eq!(workspace.report_progress(), (64, 64));
     }
 
     #[test]

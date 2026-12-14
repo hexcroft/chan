@@ -1,3 +1,4 @@
+import { reportEvent } from "./codeReport.svelte";
 import { indexingCache } from "./indexingStatus.svelte";
 import { clientSession, identifyClient, endClientIdentification, syncClientIdentifications } from "./clientSession.svelte";
 // Global app state, written with Svelte 5 runes ($state).
@@ -1292,6 +1293,10 @@ export function onWatchEvent(e: unknown): void {
   }
   if (frameType === "window_command") {
     void handleWindowCommand(e);
+    return;
+  }
+  if (frameType === "report_state") {
+    reportEvent((e as { state?: unknown }).state);
     return;
   }
   if (frameType === "indexing_activity") {

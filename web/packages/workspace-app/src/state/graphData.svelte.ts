@@ -10,6 +10,7 @@
 // while the graph route answered empty during recovery. A graph
 // answer marked gated also waits for the next idle index-status poll.
 
+import { setReportChangeSink } from "./codeReport.svelte";
 import { GRAPH_PREVIEW_LIMIT, prepareDrawnGraph } from "../graph/sharedGraph";
 import { api, type GraphTreeCoverage } from "../api/client";
 import type { GraphView, GraphViewEdge, GraphViewNode } from "../api/types";
@@ -40,6 +41,12 @@ let inflight: Promise<void> | null = null;
 let inflightAbort: AbortController | null = null;
 let inflightSeq = 0;
 let readers = 0;
+
+// An active Search panel also holds the reference graph. A standalone
+// language view has no need to start one, even when its report finishes.
+setReportChangeSink(() => {
+  if (graphData.view !== null) noteGraphChanged(() => readers > 0);
+});
 
 /// Hold the current and future stream for a mounted reader. A tab move or
 /// a switch of inspector can replace the last reader in the same flush.
