@@ -40,12 +40,3 @@ export function closeTabMenu(): void {
   tabMenu.anchor = null;
   tabMenu.source = "tab";
 }
-
-export function toggleTabMenu(
-  tabId: string,
-  anchor: AnchorRect,
-  source: TabMenuSource = "tab",
-): void {
-  if (tabMenu.openForTabId === tabId) closeTabMenu();
-  else openTabMenu(tabId, anchor, source);
-}
