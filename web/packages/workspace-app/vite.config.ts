@@ -195,9 +195,58 @@ function ghosttyWidgetUrl(): Plugin {
   };
 }
 
+// The app's one terminal is the Ghostty widget. @xterm/xterm stays installed
+// as a development dependency for the keyboard parity tests, so the app's own
+// build is what keeps production code from bundling it or its stylesheet.
+// The rule holds for that build alone, the one with no input of its own: a
+// build of a smaller input, as the bundle tests make, is not the app. The
+// app's entry, the widget and a stylesheet must be found, so a scan that
+// found nothing fails rather than passes.
+const SECOND_TERMINAL_MODULES = "/node_modules/@xterm/";
+const SECOND_TERMINAL_CSS = ".xterm";
+
+function appHasOneTerminal(): Plugin {
+  let appBuild = false;
+  return {
+    name: "app-has-one-terminal",
+    apply: "build",
+    enforce: "post",
+    configResolved(config) {
+      appBuild = config.build.rollupOptions.input === undefined;
+    },
+    generateBundle(_options, bundle) {
+      if (!appBuild) return;
+      const items = Object.values(bundle);
+      const modules = items.flatMap((item) =>
+        item.type === "chunk" ? Object.keys(item.modules).map((id) => `${item.fileName} ${normalizePath(id)}`) : [],
+      );
+      if (!modules.some((entry) => entry.endsWith("/src/App.svelte"))) {
+        this.error("the app's build holds no src/App.svelte, so its scan for a second terminal saw nothing of the app");
+      }
+      if (!modules.some((entry) => entry.endsWith("/ghostty-web-ng/lib/terminal.ts"))) {
+        this.error("the app's build holds no terminal widget, so its scan for a second terminal saw nothing of the terminal");
+      }
+      const xterm = modules.filter((entry) => entry.includes(SECOND_TERMINAL_MODULES));
+      if (xterm.length > 0) this.error(`the app's build bundles xterm.js: ${xterm.join(", ")}`);
+      const stylesheets = items.flatMap((item) =>
+        item.type === "asset" && item.fileName.endsWith(".css") ? [item] : [],
+      );
+      if (stylesheets.length === 0) {
+        this.error("the app's build emits no stylesheet, so its scan for xterm.js's styles saw nothing");
+      }
+      const styled = stylesheets.filter((asset) =>
+        (typeof asset.source === "string" ? asset.source : Buffer.from(asset.source).toString("utf8")).includes(SECOND_TERMINAL_CSS),
+      );
+      if (styled.length > 0) {
+        this.error(`the app's build carries xterm.js's styles (${SECOND_TERMINAL_CSS}) in ${styled.map((asset) => asset.fileName).join(", ")}`);
+      }
+    },
+  };
+}
+
 export default defineConfig({
   base: "./",
-  plugins: [svelte(), excalidrawFonts(), sourceCodeProLicense(), ghosttyWidgetUrl()],
+  plugins: [svelte(), excalidrawFonts(), sourceCodeProLicense(), ghosttyWidgetUrl(), appHasOneTerminal()],
   resolve: {
     alias: {
       "@chan/web-shared/command-deck": join(dirname(fileURLToPath(import.meta.url)), "../web-shared/src/command-deck/model.ts"),
