@@ -352,11 +352,12 @@ pub(crate) mod test_support {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
-    use std::sync::{mpsc, Arc, Barrier, Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::time::Duration;
 
     use chan_workspace::Library;
-    use tokio::sync::{broadcast, oneshot, watch};
+    use tokio::sync::{broadcast, watch};
 
     use super::AppState;
     use crate::self_writes::SelfWrites;
@@ -649,69 +650,66 @@ pub(crate) mod test_support {
         ));
     }
 
-    #[test]
-    fn try_workspace_does_not_wait_for_a_writer() {
-        let state = make_test_state(false);
-        let reader_state = state.clone();
-        let writer = state
-            .workspace_cell
-            .try_write()
-            .expect("workspace cell writer");
-        let ready = Arc::new(Barrier::new(2));
-        let reader_ready = ready.clone();
-        let (tx, rx) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            reader_ready.wait();
-            tx.send(reader_state.try_workspace())
-                .expect("send snapshot result");
-        });
+    /// How long the contention test's writer holds the cell if the test
+    /// never releases it. Reaching it means the access parked the runtime's
+    /// only thread on the writer, and the test fails.
+    const WRITER_WATCHDOG: Duration = Duration::from_secs(30);
 
-        ready.wait();
-        let result = rx.recv_timeout(Duration::from_millis(100));
-        drop(writer);
-        reader.join().expect("reader thread");
-
-        assert!(
-            matches!(result, Ok(Err(super::StateAccessError::Busy))),
-            "workspace snapshot waited for the writer instead of returning a state access error"
-        );
-    }
-
+    /// A held writer makes `try_workspace` answer `Busy` without parking the
+    /// runtime's only thread: the access and an unrelated task both finish
+    /// while the writer still holds the cell, and the test releases the
+    /// writer only after both have. A watchdog thread releases it in the
+    /// test's place after [`WRITER_WATCHDOG`], and the test then fails.
     #[tokio::test(flavor = "current_thread")]
-    async fn reset_contention_does_not_starve_single_worker_runtime() {
+    async fn try_workspace_answers_busy_while_a_writer_holds_the_cell() {
         let state = make_test_state(false);
-        let workspace_cell = state.workspace_cell.clone();
-        let (writer_ready_tx, writer_ready_rx) = mpsc::sync_channel(0);
-        let (release_tx, release_rx) = mpsc::channel();
+        let cell = state.workspace_cell.clone();
+        let (held_tx, held_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
-            let _guard = workspace_cell.blocking_write();
-            writer_ready_tx.send(()).expect("signal held write lock");
-            let _ = release_rx.recv_timeout(Duration::from_millis(500));
+            let _guard = cell.blocking_write();
+            held_tx.send(()).expect("report the held writer");
+            // The test or the watchdog sends the release; a test that
+            // panics first drops its sender, which releases it as well.
+            let _ = release_rx.recv();
         });
-        writer_ready_rx.recv().expect("writer holds workspace cell");
+        held_rx.recv().expect("the writer holds the workspace cell");
 
-        // Schedule the access task first. A blocking read here parks the only
-        // runtime worker, so the independent timer cannot fire before its
-        // deadline. The nonblocking accessor returns Busy and leaves the
-        // worker free to make unrelated async progress.
+        let rescued = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let watchdog = std::thread::spawn({
+            let rescued = rescued.clone();
+            let release_tx = release_tx.clone();
+            move || {
+                if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(WRITER_WATCHDOG)
+                {
+                    rescued.store(true, Ordering::SeqCst);
+                    let _ = release_tx.send(());
+                }
+            }
+        });
+
+        // The access is spawned first, so an access that blocks parks the
+        // only runtime thread before the unrelated task can run.
         let access_state = state.clone();
-        let access = tokio::spawn(async move { access_state.try_workspace() });
-        let (progress_tx, progress_rx) = oneshot::channel();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let _ = progress_tx.send(());
-        });
-
-        let progress = tokio::time::timeout(Duration::from_millis(100), progress_rx).await;
-        let access = tokio::time::timeout(Duration::from_millis(100), access).await;
+        let access = tokio::spawn(async move { access_state.try_workspace().map(|_| ()) });
+        let progress = tokio::spawn(tokio::task::yield_now());
+        let access = access.await.expect("access task");
+        progress.await.expect("unrelated task");
+        let _ = done_tx.send(());
         let _ = release_tx.send(());
         writer.join().expect("workspace cell writer");
+        watchdog.join().expect("writer watchdog");
 
         assert!(
-            matches!(progress, Ok(Ok(()))),
-            "workspace contention starved unrelated async progress"
+            !rescued.load(Ordering::SeqCst),
+            "the watchdog released the writer: the access waited for it instead of \
+             answering busy (access: {access:?})"
         );
-        assert!(matches!(access, Ok(Ok(Err(super::StateAccessError::Busy)))));
+        assert!(
+            matches!(access, Err(super::StateAccessError::Busy)),
+            "a held writer makes the access answer busy: {access:?}"
+        );
     }
 
     #[test]
