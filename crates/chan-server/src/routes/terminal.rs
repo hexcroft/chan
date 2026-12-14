@@ -2786,15 +2786,160 @@ mod tests {
     /// multi-thread runtime is fine) and releases on drop / process
     /// exit.
     pub(super) fn pty_test_lock() -> std::fs::File {
-        let path = std::env::temp_dir().join(FS_TIMING_GATE);
-        let file = std::fs::OpenOptions::new()
+        exclusive_gate_at(&std::env::temp_dir().join(FS_TIMING_GATE))
+    }
+
+    fn open_gate(path: &std::path::Path) -> std::fs::File {
+        std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
-            .open(&path)
-            .expect("open FS-timing test gate file");
+            .open(path)
+            .expect("open FS-timing test gate file")
+    }
+
+    fn exclusive_gate_at(path: &std::path::Path) -> std::fs::File {
+        let file = open_gate(path);
         file.lock().expect("acquire FS-timing test gate");
         file
+    }
+
+    /// How many bound tests of this process hold the gate together. Each
+    /// runs a real shell, and the flood ones push about 1.3 MB through
+    /// their PTY in about 0.3 s, so six such bursts end within two seconds
+    /// even one after another on one CPU, inside the five seconds of slack
+    /// their closes allow. On a 16-CPU host six brought the streamlag module
+    /// from 218 s to 79 s with no test past libtest's 60-second warning;
+    /// four left it at 124 s with eleven.
+    const BOUND_TEST_SLOTS: usize = 6;
+
+    static BOUND_TESTS: BoundSlots = BoundSlots::new(BOUND_TEST_SLOTS);
+
+    /// The gate for a real-PTY test whose hold is mostly a wait on the
+    /// five-second `NO_PROGRESS_LIMIT`, with little CPU work around it.
+    /// It takes the same OS lock as [`pty_test_lock`], shared: bound tests
+    /// overlap each other, up to [`BOUND_TEST_SLOTS`] in this process, and
+    /// never overlap an exclusive holder in any process (every
+    /// `pty_test_lock`, chan-workspace's FS-timing gate and the hosted
+    /// engine child). Each call opens its own file description, so the
+    /// shared and exclusive locks exclude each other within this process
+    /// as well. The slot is taken before the lock, so a test waiting for a
+    /// slot holds no lock an exclusive holder waits for.
+    pub(super) fn pty_bound_test_lock() -> BoundGate<'static> {
+        bound_gate_at(&std::env::temp_dir().join(FS_TIMING_GATE), &BOUND_TESTS)
+    }
+
+    fn bound_gate_at<'a>(path: &std::path::Path, slots: &'a BoundSlots) -> BoundGate<'a> {
+        let slot = slots.acquire();
+        let file = open_gate(path);
+        file.lock_shared().expect("share FS-timing test gate");
+        BoundGate {
+            _file: file,
+            _slot: slot,
+        }
+    }
+
+    /// A held bound gate: the shared OS lock, then this process's slot.
+    pub(super) struct BoundGate<'a> {
+        _file: std::fs::File,
+        _slot: BoundSlot<'a>,
+    }
+
+    /// A counting semaphore over the bound tests of one process.
+    struct BoundSlots {
+        held: std::sync::Mutex<usize>,
+        freed: std::sync::Condvar,
+        cap: usize,
+    }
+
+    impl BoundSlots {
+        const fn new(cap: usize) -> Self {
+            Self {
+                held: std::sync::Mutex::new(0),
+                freed: std::sync::Condvar::new(),
+                cap,
+            }
+        }
+
+        fn acquire(&self) -> BoundSlot<'_> {
+            let mut held = self.held.lock().expect("bound test slots");
+            while *held >= self.cap {
+                held = self.freed.wait(held).expect("bound test slots");
+            }
+            *held += 1;
+            BoundSlot(self)
+        }
+
+        fn try_acquire(&self) -> Option<BoundSlot<'_>> {
+            let mut held = self.held.lock().expect("bound test slots");
+            (*held < self.cap).then(|| {
+                *held += 1;
+                BoundSlot(self)
+            })
+        }
+    }
+
+    struct BoundSlot<'a>(&'a BoundSlots);
+
+    impl Drop for BoundSlot<'_> {
+        fn drop(&mut self) {
+            *self.0.held.lock().expect("bound test slots") -= 1;
+            self.0.freed.notify_one();
+        }
+    }
+
+    /// A bound gate shares the OS lock with other bound gates, up to its
+    /// slot cap, and excludes every exclusive holder: an exclusive gate
+    /// refuses a shared lock, a bound gate refuses an exclusive lock and
+    /// admits a shared one, a full pool admits no further bound gate until
+    /// one drops, and the last drop frees the lock for an exclusive holder.
+    #[test]
+    fn a_bound_gate_shares_with_bound_gates_and_excludes_exclusive_holders() {
+        use std::fs::TryLockError;
+        let directory = tempfile::tempdir().expect("gate directory");
+        let path = directory.path().join(FS_TIMING_GATE);
+        let probe = || open_gate(&path);
+        let slots = BoundSlots::new(2);
+
+        let exclusive = exclusive_gate_at(&path);
+        assert!(
+            matches!(probe().try_lock_shared(), Err(TryLockError::WouldBlock)),
+            "an exclusive gate refuses a shared lock"
+        );
+        drop(exclusive);
+
+        let first = bound_gate_at(&path, &slots);
+        assert!(
+            matches!(probe().try_lock(), Err(TryLockError::WouldBlock)),
+            "a bound gate refuses an exclusive lock"
+        );
+        // Checked without waiting, so a bound gate that took the lock
+        // exclusively fails here instead of hanging on the second gate.
+        let shared = probe();
+        assert!(
+            shared.try_lock_shared().is_ok(),
+            "a bound gate admits a shared lock"
+        );
+        drop(shared);
+        let second = bound_gate_at(&path, &slots);
+        assert!(
+            slots.try_acquire().is_none(),
+            "a full pool admits no further bound gate"
+        );
+        drop(first);
+        assert!(
+            matches!(probe().try_lock(), Err(TryLockError::WouldBlock)),
+            "the remaining bound gate still refuses an exclusive lock"
+        );
+        let freed = slots
+            .try_acquire()
+            .expect("a dropped bound gate frees its slot");
+        drop(freed);
+        drop(second);
+        assert!(
+            probe().try_lock().is_ok(),
+            "the last bound gate's drop frees the lock for an exclusive holder"
+        );
     }
 
     /// Wait budget for a real-PTY shell probe to emit its end marker. On
