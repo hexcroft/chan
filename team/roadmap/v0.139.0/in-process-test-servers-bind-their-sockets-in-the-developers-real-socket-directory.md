@@ -34,4 +34,8 @@ Read on that machine the same day: his running Chan has `XDG_RUNTIME_DIR=/run/us
 - Whatever `XDG_RUNTIME_DIR` the test process inherits, unset or the session's own, a full test run binds no socket in `/tmp/chan-control-<uid>` or the real runtime directory, and a test pins that.
 - A `chan` child in a test searches only the directories its test gave it.
 
-Next: build.
+## Landed
+
+Landed on `main` at `849042a44` (changes `0f7a5de35`, `ce13ffe32`, `94f54b78f`, `0a26f6a9d`, `d6a09b03d`, `39319bfcc`, `7783536ca`, `ae5d60e2a`, `95a0b31dd`, `8e2bc0608`). `chan-shell::runtime_dir` owns the single runtime directory resolver (process override, then validated `XDG_RUNTIME_DIR`, then fallback) and a hidden test-support call that binds a process-private 0700 directory under `/tmp/chan-test-<pid>-<rand>` with a process-lifetime exclusive `flock` marker so stale sweeps remove only dead, unlocked directories. `chan-server` (`mcp_bridge`, `handoff`, `devserver_handoff`) and `chan` (`control`) route through it, `chan`'s library tests isolate their search under `#[cfg(test)]`, desktop and mobile embedded test helpers call `chan_server::isolate_test_runtime_dir()`, and `chan` searches `/tmp/chan-control-<uid>` only when no valid `XDG_RUNTIME_DIR` or override is set. `scripts/test-socket-sentinel.sh` wraps the gate's Rust test runs with a backdated empty 0700 sentinel `XDG_RUNTIME_DIR` that fails on any entry or mtime movement, pinned by `make test-socket-sentinel-contract-check` and `scripts/check-build-matrix.py`. Verified on Linux with full `make pre-push` (`RC=0`, including the sentinel contract and full workspace `cargo test --all-targets` under the sentinel); macOS APFS fallback verification stays for the macOS readings document on the release candidate.
+
+Next: closed.
