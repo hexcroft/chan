@@ -1,5 +1,5 @@
 use super::tests::{
-    create_quiet_terminal, dial_terminal_with_small_buffer, pty_test_lock,
+    create_quiet_terminal, dial_terminal_with_small_buffer, pty_bound_test_lock, pty_test_lock,
     serve_terminal_route_with_small_buffers, PROBE_BUDGET,
 };
 use super::*;
@@ -3328,7 +3328,7 @@ async fn a_lossy_alternate_screen_redial_holds_no_mode_its_program_reset_while_a
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_alternate_screen_view_closed_for_its_short_ack_redials_with_no_dead_mode() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     // The program enters its alternate screen with mouse tracking, writes
     // past the window until the reader releases the view, and turns the
     // tracking off past it.
@@ -4156,7 +4156,7 @@ async fn released_view_running(body: &str) -> (Rig, Client, u64, u64, Vec<u8>) {
 /// client quiet after it stays open past the bound; its next frame does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_released_view_whose_ack_stays_short_is_closed_within_the_bound() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let (rig, mut view, generation, start, received) = released_view().await;
     let short = start + received - 1;
     ack(&mut view, generation, short).await;
@@ -4237,7 +4237,7 @@ async fn assert_recovers_on_its_socket(view: &mut Client, generation: u64, sent:
 /// it, with no second frame needed to start the clock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_released_view_that_pings_once_is_closed_the_bound_after_its_ping() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let (rig, mut view, _generation, _start, _received) = released_view().await;
     let pinged_at = tokio::time::Instant::now();
     send(&mut view, json!({"type": "ping"})).await;
@@ -4261,7 +4261,7 @@ async fn a_released_view_that_pings_once_is_closed_the_bound_after_its_ping() {
 /// stopped page does, and recovers on its socket once it reports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_released_view_silent_past_the_bound_stays_open_and_recovers() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let (rig, mut view, generation, start, received) = released_view().await;
     let silent_until =
         tokio::time::Instant::now() + NO_PROGRESS_LIMIT + std::time::Duration::from_secs(3);
@@ -4280,7 +4280,7 @@ async fn a_released_view_silent_past_the_bound_stays_open_and_recovers() {
 /// starts only at a frame from the client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_released_silent_view_stays_open_when_its_program_exits() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let (rig, mut view, generation, start, received) = released_view().await;
     let mut lifecycle = rig.handle.lifecycle_rx.clone();
     rig.handle.send_input(b"\n");
@@ -4306,7 +4306,7 @@ async fn a_released_silent_view_stays_open_when_its_program_exits() {
 /// them keeps waiting past the bound and recovers once it reports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_released_view_that_only_answers_protocol_pings_stays_open_and_recovers() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let (rig, mut view, generation, start, received) = released_view().await;
     let until = tokio::time::Instant::now() + NO_PROGRESS_LIMIT + std::time::Duration::from_secs(2);
     let mut ping = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -4345,7 +4345,7 @@ async fn a_released_view_that_only_answers_protocol_pings_stays_open_and_recover
 /// and get no reply, is closed at the bound all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_released_view_flooding_frames_is_closed_within_the_bound() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let (rig, view, generation, start, received) = released_view().await;
     assert_flooding_view_is_closed(view, generation, start + received).await;
     rig.handle.send_input(b"\n");
@@ -4475,7 +4475,7 @@ async fn ping_into_the_pending_send(
 /// clock started there instead would close a whole bound later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ping_read_by_a_send_pending_at_the_release_starts_the_stall_clock() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let (_rig, mut view, _generation, _start, _pending) = released_under_a_pending_send().await;
     let hold = NO_PROGRESS_LIMIT + std::time::Duration::from_secs(2);
     let sent_at = ping_into_the_pending_send(&mut view, hold).await;
@@ -4503,7 +4503,7 @@ async fn a_ping_read_by_a_send_pending_at_the_release_starts_the_stall_clock() {
 /// ping's bound, and the client's next frame starts the clock again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ack_advance_after_a_ping_read_by_a_pending_send_restarts_the_wait() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let (_rig, mut view, generation, start, _pending) = released_under_a_pending_send().await;
     let pinged_at = tokio::time::Instant::now();
     ping_into_the_pending_send(&mut view, std::time::Duration::from_secs(1)).await;
@@ -4612,7 +4612,7 @@ async fn released_in_its_replay() -> (Rig, Client, u64) {
 /// client's first frame starts the clock there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_view_released_while_its_replay_waits_for_credit_is_closed_the_bound_after_its_ping() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let (_rig, mut view, _generation) = released_in_its_replay().await;
     let pinged_at = tokio::time::Instant::now();
     send(&mut view, json!({"type": "ping"})).await;
@@ -4638,7 +4638,7 @@ async fn a_view_released_while_its_replay_waits_for_credit_is_closed_the_bound_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_view_released_while_its_replay_waits_for_credit_flooding_frames_is_closed_within_the_bound(
 ) {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let (_rig, view, generation) = released_in_its_replay().await;
     assert_flooding_view_is_closed(view, generation, 0).await;
 }
@@ -4649,7 +4649,7 @@ async fn a_view_released_while_its_replay_waits_for_credit_flooding_frames_is_cl
 /// no clock, and the wait the released view ended with cannot close it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovery_waiting_for_credit_is_not_closed_by_the_wait_it_recovered_from() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let (rig, mut view, generation, start, received) = released_view().await;
     ack(&mut view, generation, start + received).await;
     let recovery = loop {
@@ -4700,7 +4700,7 @@ async fn a_recovery_waiting_for_credit_is_not_closed_by_the_wait_it_recovered_fr
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recovery_released_while_its_replay_waits_for_credit_is_closed_the_bound_after_its_ping()
 {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let rig = Rig::new(64 * 1024, "while IFS= read -r line; do printf 'T'; done").await;
     let (mut view, initial) = rig.attach_acking().await;
     let generation = number(&initial, "generation");
@@ -4753,7 +4753,7 @@ async fn a_recovery_released_while_its_replay_waits_for_credit_is_closed_the_bou
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lagged_view_whose_ack_stays_short_is_closed_within_the_bound() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     let rig = Rig::new(64 * 1024, "while IFS= read -r line; do :; done").await;
     let (mut view, initial) = rig.attach_acking().await;
     let generation = number(&initial, "generation");
@@ -4776,7 +4776,7 @@ async fn a_lagged_view_whose_ack_stays_short_is_closed_within_the_bound() {
 /// was still owed and the exit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_view_with_a_full_window_when_its_program_exits_is_closed_the_bound_after_its_ping() {
-    let _gate = pty_test_lock();
+    let _gate = pty_bound_test_lock();
     const RING: usize = 64 * 1024;
     // What the program writes once the view's window is full, before it
     // exits. The exit must not wait on the reader: macOS holds a
