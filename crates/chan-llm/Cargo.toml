@@ -11,9 +11,9 @@ publish = false
 [features]
 default = []
 # Enables the MCP server module and the `chan-llm-mcp` binary. Off
-# by default so library consumers don't pull rmcp + its transitive
-# deps unless they want the MCP transport.
-mcp = ["dep:rmcp", "dep:base64"]
+# by default so library consumers don't pull rmcp, tokio, and their
+# transitive deps unless they want the MCP transport.
+mcp = ["dep:rmcp", "dep:base64", "dep:tokio"]
 # Test-only seams into a running MCP tool body, compiled for downstream test
 # builds. This crate's own tests reach them through `cfg(test)`; chan-server's
 # tests link chan-llm as a normal dependency and cannot, so they enable this in
@@ -26,16 +26,17 @@ chan-workspace = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true }
 
 # `mcp` feature deps. rmcp's defaults already pull macros + server +
 # transport-async-rw + schemars, which is everything we need for a
 # stdio tool server. We also depend on schemars directly because the
 # `JsonSchema` derive lives in user code (the params structs).
 # base64 is used by `read_media` to encode binary media bytes for
-# MCP image content and PDF blob resources.
+# MCP image content and PDF blob resources. tokio drives the MCP
+# transport, binary, and MCP tests.
 base64 = { workspace = true, optional = true }
 rmcp = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 schemars = { workspace = true }
 
 [dev-dependencies]
@@ -54,4 +55,9 @@ crate-type = ["lib"]
 [[bin]]
 name = "chan-llm-mcp"
 path = "src/bin/chan-llm-mcp.rs"
+required-features = ["mcp"]
+
+[[test]]
+name = "mcp_read_bound"
+path = "tests/mcp_read_bound.rs"
 required-features = ["mcp"]

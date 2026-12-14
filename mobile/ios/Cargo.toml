@@ -44,7 +44,7 @@ block2 = "0.6"
 [dev-dependencies]
 axum = { workspace = true }
 base64 = { workspace = true }
-chan-server = { workspace = true, default-features = true }
+chan-server = { workspace = true, default-features = false }
 chan-wireguard = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }

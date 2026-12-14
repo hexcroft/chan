@@ -61,8 +61,7 @@ tracing = { workspace = true }
 
 # The name of the process holding a PTY's foreground on macOS and FreeBSD,
 # where there is no /proc to read; the tmux gate's marker policy needs it.
-# Linux reads /proc and compiles this only for the test of the shared path.
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "freebsd"))'.dependencies]
 sysinfo = { workspace = true }
 
 # The PTY foreground group, read as the raw pid. rustix's `tcgetpgrp`
@@ -84,3 +83,8 @@ toml = { workspace = true }
 # (`#[tokio::test(start_paused = true)]`) so the grace bound holds exactly on a
 # loaded host; `start_paused` lives behind tokio's own `test-util` feature.
 tokio = { workspace = true, features = ["test-util"] }
+
+# Linux reads /proc at runtime and compiles the sysinfo path only for tests
+# of the shared process-table foreground-sampling helpers.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+sysinfo = { workspace = true }
