@@ -309,10 +309,20 @@ function setActiveExtensionTab(): void {
   pane.activeTabId = tab.id;
 }
 
+/// Lets Svelte flush and zero-delay work run. Under a test's fake clock the
+/// zero-delay wait is advanced rather than slept, so no later timer comes due.
 async function flush(): Promise<void> {
   await tick();
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+  else await new Promise((resolve) => setTimeout(resolve, 0));
   await tick();
+}
+
+/// The deck's success card holds for 260 ms; a case that watches it run its
+/// course installs this clock before the deck opens and advances it.
+const SUCCESS_HOLD_MS = 260;
+function fakeTimeouts(): void {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 }
 
 function openLauncher(): HTMLElement {
@@ -487,6 +497,7 @@ afterEach(async () => {
   overlayStack.ids = [];
   vi.clearAllMocks();
   vi.restoreAllMocks();
+  vi.useRealTimers();
   delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
 });
 
@@ -1183,6 +1194,7 @@ describe("contextual command deck", () => {
       .mockResolvedValueOnce(0)
       .mockResolvedValueOnce(2)
       .mockResolvedValueOnce(2);
+    fakeTimeouts();
     const target = openLauncher();
     await flush();
     await openWindowPage(target);
@@ -1206,7 +1218,7 @@ describe("contextual command deck", () => {
     // Let the deck's success card run its course inside this test: its timer
     // dismisses the launcher, and a later test would otherwise lose the deck
     // out from under it.
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await vi.advanceTimersByTimeAsync(SUCCESS_HOLD_MS);
     await flush();
     expect(launcherPanel.open).toBe(false);
   });
@@ -1214,6 +1226,7 @@ describe("contextual command deck", () => {
   test("a typed Close asks the same question before it closes", async () => {
     stubPopup();
     scopedLibrary.liveTerminals.mockResolvedValue(1);
+    fakeTimeouts();
     const target = openLauncher();
     await flush();
     await typeQuery(target, "close release");
@@ -1224,7 +1237,7 @@ describe("contextual command deck", () => {
     decision(target, "Close").click();
     await flush();
     expect(scopedLibrary.run).toHaveBeenCalledExactlyOnceWith({ action: "close_window", window_id: "w-captioned" });
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await vi.advanceTimersByTimeAsync(SUCCESS_HOLD_MS);
     await flush();
     expect(launcherPanel.open).toBe(false);
     expect(launcherDraft.query, "a command that ran clears the query").toBe("");
@@ -1326,6 +1339,7 @@ describe("contextual command deck", () => {
           finishHide = () => resolve();
         }),
     );
+    fakeTimeouts();
     const target = openLauncher();
     await flush();
     await openWindowPage(target);
@@ -1340,7 +1354,7 @@ describe("contextual command deck", () => {
     await flush();
     await typeQuery(target, "project");
     finishHide();
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await vi.advanceTimersByTimeAsync(SUCCESS_HOLD_MS);
     await flush();
     expect(launcherPanel.open, "the launcher opened since stays open").toBe(true);
     expect(launcherDraft.query, "with what was typed into it").toBe("project");
@@ -1352,6 +1366,7 @@ describe("contextual command deck", () => {
     stubPopup();
     rosterFollowsActions();
     scopedLibrary.liveTerminals.mockResolvedValueOnce(0).mockResolvedValueOnce(0);
+    fakeTimeouts();
     const target = openLauncher();
     await flush();
     await openWindowPage(target);
@@ -1364,7 +1379,7 @@ describe("contextual command deck", () => {
       window_id: "w-captioned",
     });
     expect(operation(target), "the success card").toContain("Done");
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await vi.advanceTimersByTimeAsync(SUCCESS_HOLD_MS);
     await flush();
     expect(launcherPanel.open).toBe(false);
   });
@@ -1594,7 +1609,23 @@ describe("contextual command deck", () => {
     expect(titles(target)).toContain("New standalone terminal");
   });
 
+  /// The deck polls its roster every ROSTER_POLL_MS while it is open, on a
+  /// clock installed before it opens so the poll's interval is this one.
+  const ROSTER_POLL_MS = 2500;
+  function rosterClock(): void {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  }
+
+  /// Moves the clock to the next poll and requires it to read the roster.
+  async function nextRosterPoll(): Promise<void> {
+    const reads = scopedLibrary.load.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(ROSTER_POLL_MS);
+    await flush();
+    expect(scopedLibrary.load.mock.calls.length, "the poll read the roster").toBe(reads + 1);
+  }
+
   test("falls back to the list when that window closes elsewhere", async () => {
+    rosterClock();
     const target = openLauncher();
     await flush();
     await openWindowPage(target);
@@ -1605,14 +1636,21 @@ describe("contextual command deck", () => {
       windows: [librarySnapshot.windows[0]],
     });
     await flush();
-    await new Promise((resolve) => setTimeout(resolve, 2600));
-    await flush();
+    await nextRosterPoll();
     expect(launcherDraft.path).toEqual([]);
     expect(titles(target)).toEqual(["Project A", "Control terminal", "New standalone terminal"]);
     expect(launcherDraft.contextChanged).toBe(true);
+
+    closeCommandLauncher();
+    await flush();
+    const reads = scopedLibrary.load.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(ROSTER_POLL_MS * 3);
+    await flush();
+    expect(scopedLibrary.load.mock.calls.length, "a closed deck polls no more").toBe(reads);
   });
 
   test("falls back to the workspace's page when a window opened from it closes elsewhere", async () => {
+    rosterClock();
     const target = openLauncher();
     await flush();
     await openComputers(target);
@@ -1623,8 +1661,7 @@ describe("contextual command deck", () => {
       windows: [librarySnapshot.windows[0]],
     });
     await flush();
-    await new Promise((resolve) => setTimeout(resolve, 2600));
-    await flush();
+    await nextRosterPoll();
     expect(launcherDraft.path).toEqual(["workspace:project-a"]);
     expect(titles(target)).toEqual(["New window"]);
   });
