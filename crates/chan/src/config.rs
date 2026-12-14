@@ -305,12 +305,12 @@ const CONFIG_KEYS: &[ConfigKeySpec] = &[
     },
     // Array-of-tables with per-entry optional fields, so it takes the same
     // Collection escape hatch as `editor.shortcuts` rather than a scalar kind:
-    // `chan config get` renders it, and editing goes through the file or the
-    // Settings pane.
+    // `chan config get` renders it, and editing goes through the file, since
+    // Settings has no profile editor.
     ConfigKeySpec {
         key: "server.terminal.profiles",
         kind: ConfigValueKind::Collection(
-            "edit terminal profiles in server.toml or Settings -> Terminal",
+            "edit the [[terminal.profiles]] tables of ~/.chan/server.toml (`chan config --help` shows an example)",
         ),
     },
     ConfigKeySpec {

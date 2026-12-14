@@ -11,7 +11,10 @@ Inside this repository the crate is a workspace dependency:
 chan-workspace = { workspace = true }
 ```
 
-The `embeddings` feature (on by default) adds dense vectors beside BM25 for hybrid search and pulls the candle stack; `--no-default-features` builds BM25-only.
+The `embeddings` feature adds dense vectors beside BM25 for hybrid search and pulls the candle stack. Whether a build has it depends on how the crate is selected:
+
+- As a dependency, the line above inherits the root workspace's declaration, which sets `default-features = false`. The consumer builds BM25-only unless it adds `features = ["embeddings"]`, forwards the feature through one of its own as `chan-server` and `chan` do, or another crate in the same build enables it.
+- Selected directly, as in `cargo build -p chan-workspace` and `cargo test -p chan-workspace` below, the crate builds with its own defaults, which include `embeddings`; `--no-default-features` builds BM25-only.
 
 ## Public API at a glance
 

@@ -2,14 +2,14 @@
 
 Chan is a supercharged terminal emulator, free and open source under the Apache 2.0 license.
 
-It builds up in layers, and one binary carries all of them:
+It builds up in layers, and one binary carries all of them. The first four build on each other into one session model; the last two are ways to reach a session host on another machine, beside the one the desktop app runs locally:
 
 - **A terminal emulator.** Terminals open in tabs and split panes. The session behind a terminal lives in a server process, not in the window, so a window can reload, close or attach from another machine while the shell keeps running.
 - **Scriptable from the shell, the keyboard and the mouse.** Every chan terminal has the `cs` command, which drives the window it runs in: open a file, split a pane, start a named terminal, type into another tab and read its scrollback. The same actions sit behind the command launcher and shortcuts, and behind menus and drag and drop.
-- **A multiplexer of its own, and tmux.** Windows, panes, tabs and named sessions that outlive their views. A `tmux -CC` run in a chan terminal turns that tmux server's windows and panes into chan's.
+- **A multiplexer of its own, and tmux.** Windows, panes, tabs and named sessions that outlive their views. With tmux control mode enabled (it is off by default), a `tmux -CC` run in a chan terminal turns that tmux server's windows and panes into chan's; see the manual's [tmux setup](https://chan.app/manual/tmux/#setup).
 - **Local and remote, the same.** The process that owns the terminals is a server with an HTTP and WebSocket API. The desktop app embeds it for local work; `chan devserver` runs it headless on another machine.
-- **A devserver over a TCP tunnel.** A remote devserver is reached over whatever TCP path already exists: an ssh port forward, a VM, a container.
-- **A devserver through a gateway.** For an always-on setup shared with other people, a devserver dials out to a chan gateway, a set of services you host yourself, which publishes it behind sign-in.
+- **A devserver, directly.** A remote devserver is reached over whatever TCP path already exists: an ssh port forward, a VM, a container, a LAN address. The desktop can save the devserver's token with its address.
+- **A devserver through a gateway, optionally.** For an always-on setup shared with other people, a devserver dials out to a chan gateway, a set of services you host yourself, which publishes it behind sign-in.
 
 Around the terminal, chan turns any directory into a workspace: search, a Markdown editor with diagrams and slide decks, a file browser, a graph of the project, a dashboard, and teams of coding agents in named tabs.
 
@@ -80,9 +80,10 @@ Core, the root Cargo workspace from the bottom up:
 - [crates/chan-winpipe](crates/chan-winpipe/design.md) - the Win32 boundary of chan's named pipes: the account SID, owner-only pipes, the owner of a connected pipe.
 - [crates/fetch-models](crates/fetch-models/design.md) - build-only helper that produces the embedded-model tarball.
 
-Desktop and web, the surfaces a user sees:
+Desktop, mobile and web, the surfaces a user sees:
 
 - [desktop](desktop/design.md) - the Tauri shell: windows, exact-origin trust, native IPC.
+- [mobile](mobile/design.md) - the iOS and Android apps: one WebView, the local launcher, remote sessions, sleep and reconnect, what the platform decides.
 - [web/packages/workspace-app/src](web/packages/workspace-app/src/design.md) - the web frontend: the SPAs and how each is served, the color system.
 - [web/packages/workspace-app/src/editor](web/packages/workspace-app/src/editor/design.md) - the CM6 editor surface.
 - [web/packages/launcher](web/packages/launcher/design.md) - the launcher SPA and its three-surface serving.

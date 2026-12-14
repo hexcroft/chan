@@ -18,10 +18,10 @@ cd chan
 
 The Rust toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml). `cargo` auto-installs the pinned version through rustup on first use, so contributor and CI lint sets stay locked together.
 
-The web apps need Node.js and npm; [`.nvmrc`](.nvmrc) declares the Node.js major. Their dependencies install under `web/`:
+The web apps need Node.js and npm; [`.nvmrc`](.nvmrc) declares the Node.js major. Their dependencies install under `web/`; the subshell leaves you at the repository root, where every command below runs (`make web` runs the same install):
 
 ```bash
-cd web && npm install
+(cd web && npm install)
 ```
 
 ## Build and test
@@ -41,7 +41,9 @@ To run these gates in a Linux container that mirrors CI (natively on Linux, or v
 
 ## Pre-push gate
 
-`./scripts/install-hooks` wires `make pre-push`, the gate CI runs: static lints for the shell scripts and workflows, the build-matrix and Nix hash contracts, formatting, clippy and rustdoc with warnings denied, the tests, the no-default-features build, the gateway workspace's own checks on Linux (formatting, lints, rustdoc, the database-free tests and a build of the crates a release ships), the web checks, a release devserver boot smoke and the native desktop package. Linux produces an AppImage; macOS produces an ad-hoc-signed `.app`. The step list, what each host skips, and the isolated-gate model for multi-agent rounds are in [`.agents/skills/gate/SKILL.md`](.agents/skills/gate/SKILL.md). Run it locally before pushing; CI fails fast otherwise.
+`./scripts/install-hooks` wires `make pre-push`, the local gate: static lints for the shell scripts and workflows, the build-matrix and Nix hash contracts, formatting, clippy and rustdoc with warnings denied, the tests, the no-default-features build, the gateway workspace's own checks on Linux (formatting, lints, rustdoc, the database-free tests and a build of the crates a release ships), the web checks, a release devserver boot smoke and the native desktop package. Linux produces an AppImage; macOS produces an ad-hoc-signed `.app`. The step list, what each host skips, and the isolated-gate model for multi-agent rounds are in [`.agents/skills/gate/SKILL.md`](.agents/skills/gate/SKILL.md). Run it locally before pushing; CI fails fast otherwise.
+
+CI runs more than the hook. Its Linux job runs `make ci-linux`, which is `make pre-push` plus two Linux checks: the build-matrix contracts and the CLI, library, server and workspace tests under a symlinked temporary directory (`make test-symlink-tmpdir`), and a Windows-target clippy pass (`make check-windows-test-target`). The macOS and Windows jobs run their own focused targets, `make ci-macos` and `make ci-windows`, and separate jobs build the direct-download Linux packages, the distro source packages, the AUR and Nix packages and the chan container image. The gateway and FreeBSD have workflows of their own.
 
 Two steps need a word. The static linters download shellcheck and actionlint at pinned, checksummed versions into `${XDG_CACHE_HOME:-~/.cache}/chan/lint-tools` (`CHAN_LINT_TOOLS_DIR` moves it); only a cold cache needs network, and severity and excludes live in [`.shellcheckrc`](.shellcheckrc). `make nix-hash-check` fails when `Cargo.lock` changed and the Nix `cargoHash` pins were not harvested for it: harvest on a Linux host with `make nix-sdme-check NIX_PACKAGE=chan` (or `make nix-check` where Nix is installed), then pin with `make nix-hash-pin CARGO_HASH=sha256-...`. Neither harvest runs on macOS or Windows, so harvest in a Linux VM or container or ask a maintainer; [`packaging/nix/README.md`](packaging/nix/README.md) has the detail.
 
@@ -53,7 +55,7 @@ Do not bypass with `--no-verify` unless explicitly agreed. Hook failures get fix
 2. Make changes; keep commits focused.
 3. Run the pre-push gate locally.
 4. Open a PR against `hexcroft/chan:main`.
-5. CI runs the same gate. Resolve any failures.
+5. CI runs the gate on Linux, with the extra Linux checks, platform jobs and packaging jobs described above. Resolve any failures.
 6. Address review feedback as new commits.
 
 ### Commit message conventions
@@ -74,7 +76,7 @@ These are load-bearing for chan's identity; PRs that breach them get bounced for
 
 ## Gateway (server-side, Postgres)
 
-`gateway/` is a separate nested Cargo workspace: the self-hosted account, sign-in and reverse-proxy services (profile, identity, devserver-proxy, devserver-control + devserver-control-proto, wireguard-agent, admin, gateway-common). It is NOT a member of the root workspace, so a root `cargo build` never touches it and the core build stays free of Postgres and the sqlx/oauth2 stack. On Linux, `make pre-push` crosses that boundary: it checks the gateway workspace's formatting, lints and rustdoc, runs its database-free tests and builds the six crates a release ships. The gateway's own workflow ([`.github/workflows/gateway-ci.yml`](.github/workflows/gateway-ci.yml)) has three jobs: the gateway gate builds and checks the profile SPA, runs Rust formatting, clippy and rustdoc, and runs all gateway tests against PostgreSQL 16; the packaging job checks Kubernetes manifests and package isolation and runs the database-role suite against its own PostgreSQL 16 service; the containers job builds all four OCI service images without publishing them. A release ships the gateway as six `.deb` packages for linux amd64/arm64 and four container images, versioned in lockstep with the root (bump `gateway/Cargo.toml` in the same commit as the root version).
+`gateway/` is a separate nested Cargo workspace: the self-hosted account, sign-in and reverse-proxy services (profile, identity, devserver-proxy, devserver-control + devserver-control-proto, wireguard-agent, admin, gateway-common). It is NOT a member of the root workspace, so a root `cargo build` never touches it and the core build stays free of Postgres and the sqlx/oauth2 stack. On Linux, `make pre-push` crosses that boundary: it checks the gateway workspace's formatting, lints and rustdoc, runs its database-free tests and builds the six crates a release ships. The gateway's own workflow ([`.github/workflows/gateway-ci.yml`](.github/workflows/gateway-ci.yml)) has three jobs: the gateway gate builds and checks the profile SPA, runs Rust formatting, clippy and rustdoc, and runs all gateway tests against PostgreSQL 16; the packaging job checks Kubernetes manifests and package isolation and runs the database-role suite against its own PostgreSQL 16 service; the containers job builds the OCI images for the services and the admin CLI without publishing them. A release ships the gateway's services and admin CLI as `.deb` packages for linux amd64/arm64 and as container images (the WireGuard agent as a package only; the [container packaging guide](packaging/docker/README.md) lists the images), versioned in lockstep with the root (bump `gateway/Cargo.toml` in the same commit as the root version).
 
 Unlike the core, the gateway is Postgres-backed. Its integration tests (`profile`, `identity`) create a throwaway schema per test under `TEST_DATABASE_URL`. The supported, reproducible local setup runs Postgres in an `sdme` container and works on both Linux and macOS; see [`gateway/docs/dev-setup.md`](gateway/docs/dev-setup.md). CI uses a GitHub Actions PostgreSQL service container. Any Postgres with a `chan_gateway_test` database also works:
 

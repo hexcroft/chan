@@ -1,6 +1,21 @@
 # chan-desktop design
 
-chan-desktop is the desktop edition of chan, a supercharged terminal emulator. It is a Tauri shell: it puts chan's windows on the desktop, embeds the server for local work, reaches devservers over a TCP tunnel or through a self-hosted gateway, and is the `chan` and `cs` command line at the same time. This document says what the shell is, where it sits, which flows run through it, and why it is built the way it is. The product framing is in [../design.md](../design.md); the launcher page it shows is designed in [../web/packages/launcher/design.md](../web/packages/launcher/design.md); the gateway side is in [../gateway/design.md](../gateway/design.md).
+chan-desktop is the desktop edition of chan, a supercharged terminal emulator. It is a Tauri shell: it puts chan's windows on the desktop, embeds the server for local work, reaches devservers over a TCP tunnel or through a self-hosted gateway, and is the `chan` and `cs` command line at the same time. The product framing is in the [system design](../design.md), the page the shell shows in the [launcher design](../web/packages/launcher/design.md), and the gateway side in the [gateway design](../gateway/design.md).
+
+## Decisions at a glance
+
+| Question                      | Answer                                       |
+|-------------------------------|----------------------------------------------|
+| Where do sessions run?        | Here, or on the devserver you connected to   |
+| What stays on this computer?  | Windows, clipboard, dialogs, file transfers  |
+| Who may call native commands? | Loopback pages, and a gateway page by origin |
+| What does the last close do?  | Asks Close and Quit; local terminals end     |
+| What does a disconnect do?    | Closes its windows; the devserver runs on    |
+
+- **Sessions.** Local workspaces and terminals run in this process. A devserver owns its runtimes, tokens and window records; the desktop keeps the connection recipe and the native windows, and disconnecting closes those windows while everything on the devserver keeps running ([Devserver connections](#devserver-connections)).
+- **Native features.** The clipboard, file dialogs, transfers and the ports `cs tunnel` binds are this computer's, whichever machine serves the page ([Clipboard, dialogs and transfers](#clipboard-dialogs-and-transfers)). Native commands are granted by window and loading origin: a page on a loopback origin, from the embedded server or a devserver reached on loopback, holds a fixed grant, a gateway window gets one for its exact origin after the entry checks, and a shared gateway row connects only once the user trusts it, because its page will receive native commands ([Exact-origin trust and native IPC](#exact-origin-trust-and-native-ipc)).
+- **Closing.** Closing the last shown window asks Close and Quit, because every terminal this process holds ends with it; remote sessions survive and are not counted. A minimized window counts as shown; a window the desktop put away, a browser tab and the About window do not. Hiding the last shown window is refused while a terminal this process owns runs ([Close, hide and restore](#close-hide-and-restore), [Menus and the key bridge](#menus-and-the-key-bridge)).
+- **macOS.** A window hidden with Cmd+H still counts as shown, and a Dock click that finds no visible window opens a standalone terminal unless a window is on its way. Only local windows may read the system-wide drag pasteboard, so a devserver's page cannot harvest paths dragged in other applications.
 
 ## Purpose and non-goals
 
