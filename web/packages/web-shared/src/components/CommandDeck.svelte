@@ -512,8 +512,9 @@
       onSuccess?.(item);
     } finally {
       // Still open: the host kept the deck up, or its handler threw and the
-      // error card is showing, so the next close is a dismissal.
-      if (open && closingRun === run) closingRun = null;
+      // error card is showing, so the next close is a dismissal. A handler
+      // that destroyed the deck left nothing to dismiss.
+      if (!destroyed && open && closingRun === run) closingRun = null;
     }
   }
 
@@ -588,6 +589,12 @@
       closeVersion === executionCloseVersion && !closedDuringChoose;
 
     function reject(error: unknown): void {
+      // A deck destroyed during the run has no host to report to: the run
+      // retires the spinner it still owns and leaves any other card.
+      if (destroyed) {
+        if (ownsPending()) executionDraft.operation = null;
+        return;
+      }
       if (holdsDeck() && (!item.awaitResult || ownsPending())) {
         executionDraft.operation = {
           kind: "error",
