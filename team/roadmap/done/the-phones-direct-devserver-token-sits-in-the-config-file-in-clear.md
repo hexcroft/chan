@@ -1,6 +1,6 @@
 # The phone's direct devserver token sits in the config file in clear
 
-Status: accepted for v0.138.0 by the owner on 2026-12-04 as a follow-up row from the phone lane ("Add the seven rows"); not started, and not built in this round's phone lane. Moved to v0.139.0 at the v0.138.0 GA on 2026-12-09, not started in v0.138.0. Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140"). Moved back to v0.139.0 by the owner on 2026-12-13, not started ("yes the 2 items you suggested: The phone navigation filter and direct token storage").
+Status: shipped in v0.139.0: moved direct devserver tokens to iOS Keychain / Android Keystore under `direct:<row id>` with one-time startup migration, `?t=` URL stripping, debug redaction, and serialized atomic `(url, token)` reads (`c9174d498`, `89e449e7c`, `8aa4abf37`, merged at `466021355`), verified on the Android API 35 emulator and the iOS simulator (Keychain CRUD and migration); closed at [v0.139.0](../../release/release-v0.139.0.md).
 
 ## What is asked
 

@@ -1,6 +1,6 @@
 # chan-shell's tests leave a helper unused on Windows, and no Windows lint covers the crate
 
-Status: accepted for v0.139.0 by the owner on 2026-12-09 ("do add this one more possible cheap cleanup with no row"), from the v0.138.0 release report's follow-ups ("The Windows-GNU clippy dead function in chan-shell, not recorded as fixed"); not started.
+Status: shipped in v0.139.0: gated the `resolved` AppImage test helper with `#[cfg(not(windows))]`, probed a process-unique absent Windows pipe in `control.rs`, and added `chan-shell` to `CHAN_WINDOWS_TEST_CRATES` (`a509178ce`, `63d443be6`, `053eef135`, `c0e8b3856`, merged at `d8ad6e61c`), verified with `make windows-cross-check`, native Windows CI (`ci-windows`), and the local Windows 11 VM (`chan-shell` 165/165); closed at [v0.139.0](../../release/release-v0.139.0.md).
 
 ## What is there now
 

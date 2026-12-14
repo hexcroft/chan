@@ -1,6 +1,6 @@
 # Revoking a desktop's or phone's sign-in token drops every tunnel and session of its owner
 
-Status: accepted for v0.140.0 by the owner on 2026-12-09, as a row of its own beside [revoking one access token drops every tunnel and browser session of its owner](../v0.139.0/revoking-one-access-token-drops-every-tunnel-and-browser-session-of-its-owner.md), to keep v0.139.0 lean ("let's do b but let's then move this as an item to v0.140 and we keep v0.139 lean"); not started. It ships in a gateway release.
+Status: accepted for v0.140.0 by the owner on 2026-12-09, as a row of its own beside [revoking one access token drops every tunnel and browser session of its owner](../done/revoking-one-access-token-drops-every-tunnel-and-browser-session-of-its-owner.md), to keep v0.139.0 lean ("let's do b but let's then move this as an item to v0.140 and we keep v0.139 lean"); not started. It ships in a gateway release.
 
 ## What is there now
 

@@ -1,6 +1,6 @@
 # The desktop keeps a devserver's token when its address moves to another origin
 
-Status: accepted for v0.138.0 by the owner on 2026-12-04 as a follow-up row from the phone lane ("Add the seven rows"); not started, and not built in this round's phone lane. Moved to v0.139.0 at the v0.138.0 GA on 2026-12-09, not started in v0.138.0.
+Status: shipped in v0.139.0: cleared the stored devserver token on origin moves in `DevserverConfigRegistry::update`, applied the origin-move prompt in `DevserverForm.svelte`, and gated local devserver token fallback on strict loopback hosts (`274628c7b`, `8c92fb6e7`, merged at `0d443b8f7`), verified on Linux, Windows 11 VM (`chan-desktop` 1108/1108), and macOS (`chan-desktop` 1158/1158 plus live isolated `Chan.app`); closed at [v0.139.0](../../release/release-v0.139.0.md).
 
 ## What is asked
 

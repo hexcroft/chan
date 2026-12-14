@@ -1,6 +1,6 @@
 # Revoking one access token drops every tunnel and browser session of its owner
 
-Status: accepted for v0.139.0 by the owner on 2026-12-09, after the v0.138.0 GA ("then the token revoke"); not started. The owner settled its two choices the same day; they are under "Decided". It ships in a gateway release.
+Status: shipped in v0.139.0: scoped pure `tunnel` PAT revocations to their own `(owner_user_id, devserver_id)` tunnel and devserver sessions with migration `0020_control_revocation_devserver_kind.sql` (`EXPECTED_SQLX_MIGRATION=20`), atomic outbox coalescing, deferred account delete, and global lock ordering (`26d14689d`, `2327c592b`, `093987985`, `06edcd1ce`, merged at `14cab285b`), verified against live PostgreSQL 18.6 (`profile` 118/118, `identity` 389/389, `gateway-database-roles-test` 68 privileges on 30 objects) and `gateway-ci.yml`; closed at [v0.139.0](../../release/release-v0.139.0.md).
 
 ## What is there now
 

@@ -1,6 +1,6 @@
 # In-process test servers bind their sockets in the developer's real socket directory
 
-Status: accepted for v0.138.0 by the owner on 2026-12-04 as a follow-up row from the phone lane (decision 19, "Add it as an eighth follow-up row"); not started, and not built in this round's phone lane. Moved to v0.139.0 at the v0.138.0 GA on 2026-12-09, not started in v0.138.0 beyond a private runtime directory for re-run test children (`83a8fce24`).
+Status: shipped in v0.139.0: unified local runtime directory resolution and `flock`-guarded private test directories in `chan-shell::runtime_dir`, isolated `chan`/`chan-server`/desktop/mobile tests, and wrapped gate Rust test runs with `scripts/test-socket-sentinel.sh` (`0f7a5de35`, `ce13ffe32`, `94f54b78f`, `0a26f6a9d`, `d6a09b03d`, `39319bfcc`, `7783536ca`, `ae5d60e2a`, `95a0b31dd`, `8e2bc0608`, merged at `849042a44`), verified on Linux, Windows, and macOS APFS fallback; closed at [v0.139.0](../../release/release-v0.139.0.md).
 
 ## What is asked
 

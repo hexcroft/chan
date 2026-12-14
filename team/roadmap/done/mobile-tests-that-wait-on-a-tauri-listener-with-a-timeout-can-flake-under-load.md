@@ -1,6 +1,6 @@
 # Mobile tests that wait on a Tauri listener with a timeout can flake under load
 
-Status: accepted for v0.138.0 by the owner on 2026-12-04 as a follow-up row from the phone lane ("Add the seven rows"); not started, and not built in this round's phone lane. Moved to v0.139.0 at the v0.138.0 GA on 2026-12-09, not started in v0.138.0.
+Status: shipped in v0.139.0: replaced the remaining bounded Tauri listener wait in `rostered_unauthorized_returns_before_its_row_policy_lock_is_released` with direct gateway-state polling and synchronized test event helpers (`3680de99a`, merged at `b0c5e90b6`), verified across 100/100 parallel runs on Linux and macOS; closed at [v0.139.0](../../release/release-v0.139.0.md).
 
 ## What is asked
 

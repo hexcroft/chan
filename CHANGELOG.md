@@ -4,6 +4,39 @@ All notable changes to this project will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [v0.139.0] - 2026-12-14
+
+v0.139.0 is the first release published from `hexcroft/chan` and `docker.io/hexcroft/`. It adds streaming project trees, language distribution in the Graph tab, and shared background code-report scans; locks down the phone apps' WebView navigation and moves direct devserver tokens into iOS Keychain and Android Keystore; narrows gateway tunnel token revocation to the revoked devserver; clears desktop devserver tokens on origin moves with tighter capability and launcher event dispatch; and fixes Android duplicate init scripts, terminal-tenant proxy transfer limits, and isolated test sockets.
+
+### Added
+
+- **Graph streams project directory trees and shows language distribution.** Directory indexing coverage streams per path so the Dashboard lights up only the active directories rather than the whole workspace. The Graph tab renders directory trees in batches, groups dense branches until zoomed in, moves large layouts onto a worker, and dims non-matching nodes in place when filtering by search or type. A language view sizes directories by direct file count or lines of code and loads matching files one page at a time when opening a directory.
+- **Background code-report scans are shared across Details, Graph, and Search.** Details counts the selected file directly so language and line counts appear right away while the workspace report builds; Graph serves references immediately and refreshes its language layer when the report finishes; Search queries matching files and line counts in path order without depending on the file browser's cache; and aggregate readers share one scan that replays watcher changes and stops after ten seconds with no reader.
+
+### Changed
+
+- **Revoking a gateway tunnel access token ends only that devserver's tunnel and browser sessions.** Revoking a pure `tunnel` PAT now cuts that devserver's tunnel and the sessions opened against it (owner and grantees) instead of dropping every tunnel and browser session of the token's owner. Non-tunnel sign-in tokens and `chan-gateway-admin user revoke-access` keep their owner-wide cut.
+- **Releases, container images, and package metadata move to Hexcroft.** Repository links and release workflows target `hexcroft/chan`, container images publish under `docker.io/hexcroft/`, package maintainer metadata names Hexcroft (keeping existing copyright notices), and release channels can be switched per repository variable.
+
+### Fixed
+
+- **Terminal-window transfers through a gateway proxy get the transfer size and timeout allowance.** Uploads, downloads, and server-side copies from a terminal window mounted at `/api/terminal` now match the proxy's transfer route class instead of hitting the general request cap (413/502) and request timeout.
+- **The desktop clears a stored direct devserver token when its address moves to another origin.** Editing a direct devserver row to a different origin drops the saved token unless a replacement is provided, prompts for the new token in the devserver form, and restricts local devserver token and port fallback to loopback hosts.
+- **Desktop capability grants and launcher events match the phone apps' hardening.** Capability host validation rejects metacharacters and escapes IPv6 literal colons, and launcher panel events dispatch directly on the main thread instead of passing through `listen_any`, eliminating parked event delivery under contention.
+- **Android runs Tauri's init scripts once on the loopback launcher.** When `DOCUMENT_START_SCRIPT` is active, `MainActivity` clears duplicate `onPageStarted` init script replays, removing startup `Cannot redefine property` console errors and duplicate `launcher.first_paint` reports while keeping the fallback on older WebViews.
+- **In-process test servers no longer bind sockets in the developer's real runtime directory.** Local socket resolution goes through one shared resolver, tests isolate into `flock`-guarded private `/tmp/chan-test-*` directories, and gate Rust test runs fail under a socket sentinel if any test touches `XDG_RUNTIME_DIR`. `chan-shell` now lints and runs its tests on Windows CI, mobile listener tests poll gateway state directly instead of racing Tauri emit parking, and pre-push and fixture scripts clear inherited git local environment variables in linked worktrees.
+
+### Security
+
+- **The phone apps' WebView accepts only allow-listed pages and hands external links to the system browser.** `"main"` navigates only to the proved loopback launcher, live connected gateway or direct devserver origins, exact native pages, and exact YouTube/Google Maps markdown embeds. Off-list `http`, `https`, `mailto`, and `tel` links cancel in the WebView and open in the system browser with a 2-second rate limit, while off-list loopback addresses, parked remote origins, and links carrying a `t` bearer query parameter on chan's own origins are refused in place without leaking secrets to logs. On Android, a native `NavigationGuard` blocks disallowed subframes and answers disallowed main-frame GET/POST requests with HTTP 204 before wry sees them. Restart-only WireGuard reconciles on foreground resume keep `"main"` parked for in-place recovery while policy changes still return `"main"` home.
+- **Direct devserver bearer tokens on iOS and Android live in the platform credential store.** Direct devserver tokens move out of `config.json` into iOS Keychain and Android Keystore under keys disjoint from gateway PATs, with an automatic one-time migration on startup, `?t=` query stripping from stored URLs, redaction from debug and URL error output, and serialized atomic `(url, token)` reads.
+
+### Notes
+
+- **Upgrading a gateway from v0.138.0.** Set `EXPECTED_SQLX_MIGRATION=20` in `migrate.env`, `identity.env`, and `profile.env` before installing (migration `0020_control_revocation_devserver_kind.sql`), run `chan-gateway-migrate` first, and update `devserver-control` and `devserver-proxy` before `profile` and `identity` so devserver-scoped revocation calls are accepted during a rolling upgrade.
+- **Container image namespace.** Starting at v0.139.0, official images publish to `docker.io/hexcroft/`. Releases before v0.139.0 stay under `docker.io/fiorix/`.
+- **Known limits on the phones.** Direct devserver tokens now live in iOS Keychain and Android Keystore rather than `config.json`. On iOS WKWebView, `window.open(..., "_blank")` stays inert because wry/Tauri does not wire `on_new_window` on iOS; regular external links open in Safari.
+
 ## [v0.138.0] - 2026-12-09
 
 v0.138.0 closes the known ways the editor could lose, double or overwrite text, apart from the cases named under Notes; brings `cs tunnel`, `cs upload` and `cs download` to the phone apps, with direct https devservers and hardened release builds; asks before closing Chan's last window quits it; lets a gateway sign people in through an OpenID Connect issuer its operator chooses; and offers post-quantum key exchange on Chan's TLS connections, with preshared keys on WireGuard peers.

@@ -1,6 +1,6 @@
 # A remote page can navigate the phone WebView to any address
 
-Status: accepted for v0.138.0 by the owner on 2026-12-04 as a follow-up row from the phone lane ("Add the seven rows"); not started, and not built in this round's phone lane. Moved to v0.139.0 at the v0.138.0 GA on 2026-12-09, not started in v0.138.0. Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140"). Moved back to v0.139.0 by the owner on 2026-12-13, not started ("yes the 2 items you suggested: The phone navigation filter and direct token storage").
+Status: shipped in v0.139.0: live native navigation filter for `"main"` in `mobile/common/src/navigation.rs`, Android `NavigationGuard.kt`, and restart-only WireGuard reconcile preservation (`d00e54e62`, `43102cb2f`, `189986e29`, merged at `5a9c109ba`; follow-up `f842f3c3c`, `846f3f7fd`, `7cacda675`, merged at `0a497a35d`), verified on the Android API 35 emulator and the iOS simulator (`window.open` stays inert on iOS WKWebView because wry/Tauri has no `on_new_window` on iOS); closed at [v0.139.0](../../release/release-v0.139.0.md).
 
 ## What is asked
 

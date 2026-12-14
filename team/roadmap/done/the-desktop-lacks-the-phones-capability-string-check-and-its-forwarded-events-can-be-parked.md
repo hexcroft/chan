@@ -1,6 +1,6 @@
 # The desktop lacks the phone's capability-string check and its forwarded events can be parked
 
-Status: accepted for v0.138.0 by the owner on 2026-12-04 as a follow-up row from the phone lane ("Add the seven rows"); not started, and not built in this round's phone lane. Moved to v0.139.0 at the v0.138.0 GA on 2026-12-09, not started in v0.138.0.
+Status: shipped in v0.139.0: validated capability hosts and IPv6 escaping in `runtime_capability.rs`, replaced `listen_any` event forwarding with direct main-thread `launcher_panel::emit_event`, and aligned `abandon_devserver_for_window` (`e6c603c8f`, `1c6b6b4fd`, merged at `5bfdc67ff`), verified on Linux, Windows 11 VM, and macOS; closed at [v0.139.0](../../release/release-v0.139.0.md).
 
 ## What is asked
 

@@ -1,6 +1,6 @@
 # Android runs Tauri's init scripts twice on the loopback launcher
 
-Status: not started; found by the Android bench in v0.137.0 (discovery-12, 2026-12-02). Moved to v0.139.0 at the v0.138.0 GA on 2026-12-09, not started in v0.138.0.
+Status: shipped in v0.139.0: `MainActivity.onWebViewCreate` clears `webView.initScripts` when `isDocumentStartScriptEnabled` is true (`18668c47a`, merged at `221397da2`), verified on the Android API 35 emulator with 0 console errors and 1 `launcher.first_paint` on cold start and reload; closed at [v0.139.0](../../release/release-v0.139.0.md).
 
 ## What exists
 
