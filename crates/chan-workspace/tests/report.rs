@@ -45,11 +45,20 @@ impl Collector {
         Arc::new(Self(Mutex::new(Vec::new())))
     }
 
-    /// Whether an event named `path`, created or modified, has arrived.
-    fn saw(&self, path: &str) -> bool {
-        self.0.lock().unwrap().iter().any(|ev| {
-            matches!(ev.kind, WatchKind::Created | WatchKind::Modified)
-                && ev.path.as_deref() == Some(path)
+    /// Whether an event that lands `path` under `root` has arrived: its
+    /// creation or modification, or a rename onto it. An atomic write is a
+    /// rename, and macOS FSEvents reports it unpaired, naming one path and
+    /// no destination; that path is where the rename landed when the file
+    /// is there now.
+    fn saw(&self, root: &Path, path: &str) -> bool {
+        self.0.lock().unwrap().iter().any(|ev| match ev.kind {
+            WatchKind::Created | WatchKind::Modified => ev.path.as_deref() == Some(path),
+            WatchKind::Renamed => match (ev.path.as_deref(), ev.to.as_deref()) {
+                (_, Some(to)) => to == path,
+                (Some(only), None) => only == path && root.join(path).is_file(),
+                (None, None) => false,
+            },
+            WatchKind::Removed | WatchKind::ProviderError => false,
         })
     }
 }
@@ -173,7 +182,10 @@ fn watcher_keeps_report_current() {
 
     workspace.write_text("b.md", "# b\n").unwrap();
     assert!(
-        wait_for(|| collector.saw("b.md"), Duration::from_secs(5)),
+        wait_for(
+            || collector.saw(workspace_root.path(), "b.md"),
+            Duration::from_secs(5)
+        ),
         "watcher did not report the new file"
     );
     // The fan-out applies an event to the warm report before it calls the
