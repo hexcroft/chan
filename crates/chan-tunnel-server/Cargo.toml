@@ -10,8 +10,6 @@ publish = false
 
 [dev-dependencies]
 chan-tunnel-client = { workspace = true }
-futures = { workspace = true }
-reqwest = { workspace = true, features = ["rustls-tls", "stream"] }
 url = { workspace = true }
 
 [dependencies]
@@ -23,14 +21,10 @@ chrono = { workspace = true }
 futures = { workspace = true }
 h2 = { workspace = true }
 http = { workspace = true }
-http-body-util = { workspace = true }
-hyper = { workspace = true }
-hyper-util = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-tower-http = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 yamux = { workspace = true }
