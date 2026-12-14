@@ -120,9 +120,9 @@ EXAMPLES:
 Confirm you are in a chan terminal, and find out which one:
   test -n "$CHAN" && echo "in chan: $CHAN_TAB_NAME @ $CHAN_WORKSPACE_NAME"
 
-Find out whether this window has a workspace:
-  cs search --limit 1 x >/dev/null 2>&1 \
-    && echo workspace || echo "standalone terminal"
+Find out whether this window has a workspace (prints workspace or
+terminal):
+  cs session self --json | jq -r .tenant
 
 Open a file, create a pane, and place a named terminal exactly:
   cs open notes/plan.md
