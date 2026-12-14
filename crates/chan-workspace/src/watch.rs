@@ -1628,9 +1628,10 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 ///     are FORWARDED even though `.git`/`.hg` are excluded dirs: the
 ///     indexer keys checkout-storm detection off them. The walk has
 ///     no such need and prunes `.git`/`.hg` wholesale.
-///   - `.chan/` is always dropped via `is_chan_internal` regardless
-///     of the configurable filter set: it is chan's own state, an
-///     internal invariant the user cannot un-exclude.
+///   - A `.chan` directory at any depth is a hard exclusion of that
+///     same `IndexScopePolicy` (below), which no configured filter
+///     lifts: it is chan's own state, an internal invariant the user
+///     cannot un-exclude.
 ///
 /// Everything else routes through the SAME `IndexScopePolicy` sampled
 /// by bootstrap, indexing, report, and reconcile. That includes hard,
