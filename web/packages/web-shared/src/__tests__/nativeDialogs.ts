@@ -4,10 +4,11 @@
 // no_native_dialogs test scans its shipped sources with this matcher.
 //
 // It reads text, not a syntax tree. Shapes it is known to misread: a regex
-// literal after `)`, `]`, `}`, `<`, `>` or a name other than a keyword is
-// read as division, so a `/*`, `//`, quote or backtick in it is taken for
-// what it would be in code; a quote in a component's markup opens a string
-// that ends at its line. A comment opener with no closer blanks nothing.
+// literal after `)`, `]`, `}`, `<`, a `>` that is not an arrow's `=>`, or a
+// name other than a keyword is read as division, so a `/*`, `//`, quote or
+// backtick in it is taken for what it would be in code; a quote in a
+// component's markup opens a string that ends at its line. A comment
+// opener with no closer blanks nothing.
 
 /// Bare, or qualified by the global object (`window.`, `globalThis.`,
 /// `self.`). A leading dot or word character means it is somebody else's
@@ -117,13 +118,15 @@ const REGEX_AFTER_WORD = new Set([
 
 /// Whether the `/` at `at` can open a regex literal, judged by the code
 /// before it (`out`, with the comments so far already blank): the start of
-/// the text, an operator, an opening bracket, a comma or a keyword. After a
-/// name, a number, `)` or `]` it divides; `<`, `>` and `}` are left out so a
-/// component's markup (`</p>`, `{a}/{b}`) is not read as one.
+/// the text, an operator, an arrow's `=>`, an opening bracket, a comma or a
+/// keyword. After a name, a number, `)` or `]` it divides; `<`, a lone `>`
+/// and `}` are left out so a component's markup (`</p>`, `{a}/{b}`) is not
+/// read as one.
 function regexMayStart(out: string[], at: number): boolean {
   let k = at - 1;
   while (k >= 0 && /\s/.test(out[k])) k--;
   if (k < 0) return true;
+  if (out[k] === ">" && k > 0 && out[k - 1] === "=") return true;
   if ("(,=:[!&|?{;+-*%~^".includes(out[k])) return true;
   if (!/[\w$]/.test(out[k])) return false;
   let start = k;

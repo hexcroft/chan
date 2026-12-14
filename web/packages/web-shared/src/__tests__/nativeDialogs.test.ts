@@ -119,6 +119,18 @@ describe("the native dialog matcher", () => {
     }
   });
 
+  test("reads a call past a regex literal an arrow function returns", () => {
+    const source = [
+      `const invalidName = (name: string) => /[/*?]/.test(name);`,
+      `if (invalidName("a/b")) window.alert("Invalid name");`,
+      `/* a real later comment */`,
+    ].join("\n");
+    expect(nativeDialogCalls("./x.ts", source)).toEqual(["./x.ts:2"]);
+    // A `>` closing markup is no arrow: the slashes in this prose divide,
+    // and the comment between them is still blanked.
+    expect(nativeDialogCalls("./x.svelte", `<p>/a <!-- the confirm (prose) --> b/</p>`)).toEqual([]);
+  });
+
   test("still reads division as division", () => {
     for (const source of [
       `const half = total / 2; // the confirm (prose)`,
