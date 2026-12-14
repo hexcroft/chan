@@ -2811,8 +2811,10 @@ mod tests {
     /// their closes allow. On a 16-CPU host six brought the streamlag module
     /// from 218 s to 79 s with no test past libtest's 60-second warning;
     /// four left it at 124 s with eleven.
+    #[cfg(unix)]
     const BOUND_TEST_SLOTS: usize = 6;
 
+    #[cfg(unix)]
     static BOUND_TESTS: BoundSlots = BoundSlots::new(BOUND_TEST_SLOTS);
 
     /// The gate for a real-PTY test whose hold is mostly a wait on the
@@ -2825,6 +2827,7 @@ mod tests {
     /// shared and exclusive locks exclude each other within this process
     /// as well. The slot is taken before the lock, so a test waiting for a
     /// slot holds no lock an exclusive holder waits for.
+    #[cfg(unix)]
     pub(super) fn pty_bound_test_lock() -> BoundGate<'static> {
         bound_gate_at(&std::env::temp_dir().join(FS_TIMING_GATE), &BOUND_TESTS)
     }
