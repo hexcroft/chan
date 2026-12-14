@@ -10,14 +10,31 @@ declare module "*.ts?raw" {
 
 // Minimal `node:fs` shim for tests that need to read on-disk files
 // the `?raw` Vite import can't surface (notably `.css`, which the
-// CSS plugin chain consumes before vitest sees the file), and for the
-// measurements that write their figures out. The full `@types/node`
-// package isn't a dev dep; this declaration carries just the helpers
-// we actually call.
+// CSS plugin chain consumes before vitest sees the file), for the
+// source scans that list and read src/ once (__tests__/shippedSources.ts),
+// and for the measurements that write their figures out. The full
+// `@types/node` package isn't a dev dep; this declaration carries just
+// the helpers we actually call.
 declare module "node:fs" {
   export function readFileSync(path: string, encoding: string): string;
   export function readFileSync(path: string): Uint8Array<ArrayBuffer>;
   export function writeFileSync(path: string, data: string): void;
+  export function readdirSync(
+    path: string,
+    options: { withFileTypes: true },
+  ): Array<{ name: string; isDirectory(): boolean }>;
+}
+
+// The `node:path` and `node:url` helpers the source scans use to find src/.
+declare module "node:path" {
+  export function dirname(path: string): string;
+  export function join(...paths: string[]): string;
+  export function relative(from: string, to: string): string;
+  export const sep: string;
+}
+
+declare module "node:url" {
+  export function fileURLToPath(url: string | URL): string;
 }
 
 // The `node:process` members a measurement reads: its settings from the
