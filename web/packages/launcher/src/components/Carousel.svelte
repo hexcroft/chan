@@ -31,7 +31,7 @@
   // or inside fields stay with the host back gesture or the control.
   // Shift+Left/Right turn directly, including from fields; other modified
   // arrows stay local.
-  import { tick, type Snippet } from "svelte";
+  import { onDestroy, tick, type Snippet } from "svelte";
   import { dialog } from "../state/dialog.svelte";
   import { confirm } from "../state/confirm.svelte";
   import { activeCommandLauncherDraft } from "../state/commandLauncher.svelte";
@@ -120,8 +120,17 @@
     move(shortestDelta(activeIndex, index, count, layout.fullRing));
   }
 
+  // Set as the deck goes. Focus asked for just before then lands a tick
+  // later, when the deck's front is no longer its own to read.
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+  });
+
   function focusFront(): void {
-    void tick().then(() => slotEls[activeIndex]?.focus({ preventScroll: true }));
+    void tick().then(() => {
+      if (!destroyed) slotEls[activeIndex]?.focus({ preventScroll: true });
+    });
   }
 
   // A pointer press on a side button selects the card it brings in front, as
