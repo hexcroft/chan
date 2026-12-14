@@ -23,33 +23,47 @@ use crate::AppState;
 
 /// Drain the window-ops channel until it closes (process exit drops the
 /// host that owns the sender). Spawned once from Tauri `.setup()`.
-pub async fn run(app: AppHandle, state: Arc<AppState>, mut rx: mpsc::Receiver<DesktopWindowOp>) {
-    while let Some(op) = rx.recv().await {
-        let Some(op) = refuse_local_new(op) else {
-            continue;
-        };
+pub async fn run(app: AppHandle, state: Arc<AppState>, rx: mpsc::Receiver<DesktopWindowOp>) {
+    drive(rx, |op| {
         let app = app.clone();
         let state = Arc::clone(&state);
         tauri::async_runtime::spawn(async move {
             handle(app, state, op).await;
         });
+    })
+    .await;
+}
+
+/// The consumer's loop, apart from the app it serves: a local `New` is
+/// answered here, on the loop, and spawns nothing; every other op goes to
+/// `spawn`.
+async fn drive(mut rx: mpsc::Receiver<DesktopWindowOp>, mut spawn: impl FnMut(DesktopWindowOp)) {
+    while let Some(op) = rx.recv().await {
+        if let Some(op) = refuse_local_new(op) {
+            spawn(op);
+        }
     }
 }
 
 pub(crate) fn refuse_local_new(op: DesktopWindowOp) -> Option<DesktopWindowOp> {
     if let DesktopWindowOp::New { reply, .. } = op {
-        let _ = reply.send(Err("local windows are unavailable on mobile".into()));
+        refuse_local_window(reply);
         None
     } else {
         Some(op)
     }
 }
 
+/// The phone opens no local window: a native window needs the desktop.
+fn refuse_local_window(reply: tokio::sync::oneshot::Sender<Result<String, String>>) {
+    let _ = reply.send(Err("local windows are unavailable on mobile".into()));
+}
+
 async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
     match op {
-        DesktopWindowOp::New { reply, .. } => {
-            let _ = reply.send(Err("local windows are unavailable on mobile".into()));
-        }
+        // `drive` answers a New before it spawns; the arm keeps the match
+        // exhaustive and answers the same way.
+        DesktopWindowOp::New { reply, .. } => refuse_local_window(reply),
         DesktopWindowOp::Open { id, reply } => {
             let remote = state
                 .devserver_feed
@@ -180,6 +194,56 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
 
 fn answer_pick_folder(reply: tokio::sync::oneshot::Sender<Result<Option<String>, String>>) {
     let _ = reply.send(Ok(None));
+}
+
+#[cfg(test)]
+mod consumer_tests {
+    use super::*;
+
+    /// A local New sent through the channel is refused on the consumer's
+    /// loop, before the next op is read, and spawns nothing; the remote op
+    /// after it is spawned as it was sent.
+    #[tokio::test]
+    async fn the_consumer_refuses_a_local_new_on_its_loop_and_spawns_the_rest() {
+        let (tx, rx) = mpsc::channel(4);
+        let (new_reply, mut new_answer) = tokio::sync::oneshot::channel();
+        let (open_reply, _open_answer) = tokio::sync::oneshot::channel();
+        tx.send(DesktopWindowOp::New {
+            kind: chan_server::NewWindowKind::Terminal,
+            focus: true,
+            reply: new_reply,
+        })
+        .await
+        .expect("queue a New");
+        tx.send(DesktopWindowOp::Open {
+            id: "w-remote".into(),
+            reply: open_reply,
+        })
+        .await
+        .expect("queue an Open");
+        drop(tx);
+
+        let mut spawned = Vec::new();
+        let mut answered_before_spawn = Vec::new();
+        drive(rx, |op| {
+            answered_before_spawn.push(new_answer.try_recv());
+            spawned.push(op);
+        })
+        .await;
+
+        assert_eq!(spawned.len(), 1, "the refused New spawns nothing");
+        assert!(
+            matches!(&spawned[0], DesktopWindowOp::Open { id, .. } if id == "w-remote"),
+            "the remote op is spawned as it was sent"
+        );
+        assert_eq!(
+            answered_before_spawn,
+            vec![Ok(Err(
+                "local windows are unavailable on mobile".to_string()
+            ))],
+            "the New is answered on the loop before the next op is spawned"
+        );
+    }
 }
 
 #[cfg(test)]
