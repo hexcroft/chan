@@ -223,6 +223,10 @@ pub struct AppState {
     /// ([`StateAccessError::Reopening`]) rather than that the workspace is
     /// missing.
     pub(crate) reopen_owed: std::sync::atomic::AtomicBool,
+    /// A test state's own fixture resources. Last, so they outlive every
+    /// other field of the state.
+    #[cfg(test)]
+    pub(crate) test_fixture: test_support::TestFixture,
 }
 
 /// Everything the standalone filesystem surface owns beyond the plain
@@ -352,11 +356,12 @@ pub(crate) mod test_support {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
-    use std::sync::{mpsc, Arc, Barrier, Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::time::Duration;
 
     use chan_workspace::Library;
-    use tokio::sync::{broadcast, oneshot, watch};
+    use tokio::sync::{broadcast, watch};
 
     use super::AppState;
     use crate::self_writes::SelfWrites;
@@ -462,6 +467,17 @@ pub(crate) mod test_support {
             .tenant()
     }
 
+    /// What a test state owns for its fixture: the private directory its
+    /// library keeps the registry in, and the sender of its shutdown
+    /// channel, which no test trips. Both go when the state's last owner
+    /// drops it, so the directory is removed and the receiver sees the
+    /// channel close.
+    #[derive(Default)]
+    pub struct TestFixture {
+        _registry_dir: Option<tempfile::TempDir>,
+        _shutdown_tx: Option<watch::Sender<bool>>,
+    }
+
     /// Owned workspace-less state rooted at the caller's fixture directory.
     /// Callers can override fields before wrapping it in an Arc.
     pub fn base_app_state(library: Library, workspace_root: PathBuf) -> AppState {
@@ -478,12 +494,10 @@ pub(crate) mod test_support {
         let terminal = server_config.terminal.clone();
         let (events_tx, _) = broadcast::channel::<String>(1);
         let (index_events_tx, _) = broadcast::channel::<chan_workspace::WatchEvent>(1);
-        // A never-tripped shutdown channel: tests don't run the
-        // signal watcher, so the receiver stays parked on the
-        // initial `false` value for the lifetime of the AppState.
-        // Sender is leaked so the rx isn't seen as closed.
+        // Tests don't run the signal watcher, so nothing trips this
+        // channel: the receiver stays on `false` while the state, which
+        // owns the sender, lives.
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        std::mem::forget(shutdown_tx);
         let path_locks = Arc::new(crate::path_locks::PathLocks::default());
         AppState {
             library,
@@ -534,6 +548,10 @@ pub(crate) mod test_support {
             editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
             reopen_owed: std::sync::atomic::AtomicBool::new(false),
             standalone_files: None,
+            test_fixture: TestFixture {
+                _registry_dir: None,
+                _shutdown_tx: Some(shutdown_tx),
+            },
         }
     }
 
@@ -612,15 +630,9 @@ pub(crate) mod test_support {
         token: Option<String>,
         server_config: ServerConfig,
     ) -> Arc<AppState> {
-        // The TempDir's path is what Library::open_at uses for any
-        // later registry writes (register_workspace, ...). Letting it
-        // drop here would delete the directory and
-        // make those writes fail with ENOENT, which is a subtle
-        // footgun for any future test that uses make_test_state and
-        // mutates the registry. Leak the guard so the directory
-        // outlives the test process: cheap (`#[cfg(test)]` only,
-        // the process exits in seconds), avoids the footgun, and is
-        // simpler than threading a lifetime through AppState.
+        // The library writes its registry under this directory, so the
+        // state owns it (`TestFixture`) for as long as anything holds the
+        // state.
         let tmp = tempfile::tempdir().expect("tempdir");
         let config_path = tmp.path().join("config.toml");
         if let Some(max_bytes) = transfer_max_bytes {
@@ -631,12 +643,72 @@ pub(crate) mod test_support {
             .expect("write transfer config");
         }
         let lib = Library::open_at(config_path).expect("open library");
-        std::mem::forget(tmp);
-        Arc::new(AppState {
-            settings_disabled,
-            token,
-            ..base_app_state_under(lib, PathBuf::from("/dev/null"), server_config)
-        })
+        let mut state = base_app_state_under(lib, PathBuf::from("/dev/null"), server_config);
+        state.settings_disabled = settings_disabled;
+        state.token = token;
+        state.test_fixture._registry_dir = Some(tmp);
+        Arc::new(state)
+    }
+
+    /// A test state owns its registry directory and its shutdown sender for
+    /// as long as any owner holds it: registry writes persist and reopen,
+    /// and the receiver stays open on `false`. Once the last owner drops,
+    /// the directory is gone from disk and the receiver sees the channel
+    /// close.
+    #[test]
+    fn a_test_state_owns_its_registry_directory_and_shutdown_sender() {
+        let state = make_test_state(false);
+        let config_path = state.library.config_path();
+        let registry_dir = config_path
+            .parent()
+            .expect("registry directory")
+            .to_path_buf();
+        assert!(
+            registry_dir.starts_with(std::env::temp_dir()),
+            "fixture: the registry directory is private to the test's temp root"
+        );
+        let shutdown = state.shutdown_rx.clone();
+        let retained = state.clone();
+        drop(state);
+        assert!(
+            registry_dir.is_dir(),
+            "a retained owner keeps the registry directory"
+        );
+
+        // A registry write recreates a missing directory, so the check
+        // above, not this write, is what shows the state still owns it.
+        let workspace = tempfile::tempdir().expect("workspace root");
+        let registered = retained
+            .library
+            .register_workspace(workspace.path())
+            .expect("a retained owner writes the registry");
+        let reopened = Library::open_at(config_path).expect("reopen the registry");
+        assert!(
+            reopened
+                .list_workspaces()
+                .iter()
+                .any(|known| known.root_path == registered.root_path),
+            "a registry write persists and reopens while an owner holds the state"
+        );
+        drop(reopened);
+        assert!(
+            !*shutdown.borrow(),
+            "nothing trips a test state's shutdown channel"
+        );
+        assert!(
+            shutdown.has_changed().is_ok(),
+            "the shutdown sender lives while an owner holds the state"
+        );
+
+        drop(retained);
+        assert!(
+            !registry_dir.exists(),
+            "the last owner's drop removes the registry directory"
+        );
+        assert!(
+            shutdown.has_changed().is_err(),
+            "the shutdown receiver sees the channel close with the last owner"
+        );
     }
 
     #[test]
@@ -649,69 +721,66 @@ pub(crate) mod test_support {
         ));
     }
 
-    #[test]
-    fn try_workspace_does_not_wait_for_a_writer() {
-        let state = make_test_state(false);
-        let reader_state = state.clone();
-        let writer = state
-            .workspace_cell
-            .try_write()
-            .expect("workspace cell writer");
-        let ready = Arc::new(Barrier::new(2));
-        let reader_ready = ready.clone();
-        let (tx, rx) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            reader_ready.wait();
-            tx.send(reader_state.try_workspace())
-                .expect("send snapshot result");
-        });
+    /// How long the contention test's writer holds the cell if the test
+    /// never releases it. Reaching it means the access parked the runtime's
+    /// only thread on the writer, and the test fails.
+    const WRITER_WATCHDOG: Duration = Duration::from_secs(30);
 
-        ready.wait();
-        let result = rx.recv_timeout(Duration::from_millis(100));
-        drop(writer);
-        reader.join().expect("reader thread");
-
-        assert!(
-            matches!(result, Ok(Err(super::StateAccessError::Busy))),
-            "workspace snapshot waited for the writer instead of returning a state access error"
-        );
-    }
-
+    /// A held writer makes `try_workspace` answer `Busy` without parking the
+    /// runtime's only thread: the access and an unrelated task both finish
+    /// while the writer still holds the cell, and the test releases the
+    /// writer only after both have. A watchdog thread releases it in the
+    /// test's place after [`WRITER_WATCHDOG`], and the test then fails.
     #[tokio::test(flavor = "current_thread")]
-    async fn reset_contention_does_not_starve_single_worker_runtime() {
+    async fn try_workspace_answers_busy_while_a_writer_holds_the_cell() {
         let state = make_test_state(false);
-        let workspace_cell = state.workspace_cell.clone();
-        let (writer_ready_tx, writer_ready_rx) = mpsc::sync_channel(0);
-        let (release_tx, release_rx) = mpsc::channel();
+        let cell = state.workspace_cell.clone();
+        let (held_tx, held_rx) = mpsc::sync_channel(0);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let writer = std::thread::spawn(move || {
-            let _guard = workspace_cell.blocking_write();
-            writer_ready_tx.send(()).expect("signal held write lock");
-            let _ = release_rx.recv_timeout(Duration::from_millis(500));
+            let _guard = cell.blocking_write();
+            held_tx.send(()).expect("report the held writer");
+            // The test or the watchdog sends the release; a test that
+            // panics first drops its sender, which releases it as well.
+            let _ = release_rx.recv();
         });
-        writer_ready_rx.recv().expect("writer holds workspace cell");
+        held_rx.recv().expect("the writer holds the workspace cell");
 
-        // Schedule the access task first. A blocking read here parks the only
-        // runtime worker, so the independent timer cannot fire before its
-        // deadline. The nonblocking accessor returns Busy and leaves the
-        // worker free to make unrelated async progress.
+        let rescued = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let watchdog = std::thread::spawn({
+            let rescued = rescued.clone();
+            let release_tx = release_tx.clone();
+            move || {
+                if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(WRITER_WATCHDOG)
+                {
+                    rescued.store(true, Ordering::SeqCst);
+                    let _ = release_tx.send(());
+                }
+            }
+        });
+
+        // The access is spawned first, so an access that blocks parks the
+        // only runtime thread before the unrelated task can run.
         let access_state = state.clone();
-        let access = tokio::spawn(async move { access_state.try_workspace() });
-        let (progress_tx, progress_rx) = oneshot::channel();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let _ = progress_tx.send(());
-        });
-
-        let progress = tokio::time::timeout(Duration::from_millis(100), progress_rx).await;
-        let access = tokio::time::timeout(Duration::from_millis(100), access).await;
+        let access = tokio::spawn(async move { access_state.try_workspace().map(|_| ()) });
+        let progress = tokio::spawn(tokio::task::yield_now());
+        let access = access.await.expect("access task");
+        progress.await.expect("unrelated task");
+        let _ = done_tx.send(());
         let _ = release_tx.send(());
         writer.join().expect("workspace cell writer");
+        watchdog.join().expect("writer watchdog");
 
         assert!(
-            matches!(progress, Ok(Ok(()))),
-            "workspace contention starved unrelated async progress"
+            !rescued.load(Ordering::SeqCst),
+            "the watchdog released the writer: the access waited for it instead of \
+             answering busy (access: {access:?})"
         );
-        assert!(matches!(access, Ok(Ok(Err(super::StateAccessError::Busy)))));
+        assert!(
+            matches!(access, Err(super::StateAccessError::Busy)),
+            "a held writer makes the access answer busy: {access:?}"
+        );
     }
 
     #[test]

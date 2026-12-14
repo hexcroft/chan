@@ -117,6 +117,95 @@ impl Drop for PendingSend {
     }
 }
 
+/// Arm equal-size observers for two sessions, the other session's first so
+/// a match that ignored the session would take it, and report a pending
+/// send of the own session: only the own observer wakes, and dropping both
+/// leaves neither registered.
+fn assert_observers_match_their_own_session(
+    label: &str,
+    arm: fn(&str, usize) -> PendingSend,
+    pending: fn(&str, usize),
+    observers: &Mutex<Vec<PendingObserver>>,
+) {
+    // No real session id has this shape (those are 32 hex digits).
+    let other_id = format!("observer-isolation-{label}-other");
+    let own_id = format!("observer-isolation-{label}-own");
+    let mut other = arm(&other_id, BLOCKED_BYTES);
+    let mut own = arm(&own_id, BLOCKED_BYTES);
+    pending(&own_id, BLOCKED_BYTES);
+    assert_eq!(
+        own.observed.try_recv(),
+        Ok(()),
+        "a pending {label} send wakes its own session's observer"
+    );
+    assert_eq!(
+        other.observed.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty),
+        "a pending {label} send leaves another session's equal-size observer armed"
+    );
+    drop(own);
+    drop(other);
+    assert!(
+        !observers
+            .lock()
+            .expect("pending send observers")
+            .iter()
+            .any(|(id, _, _)| *id == own_id || *id == other_id),
+        "dropping a {label} observer removes what it armed"
+    );
+}
+
+#[test]
+fn a_pending_binary_send_wakes_only_its_own_sessions_observer() {
+    assert_observers_match_their_own_session(
+        "binary",
+        PendingSend::at_least,
+        send_pending,
+        &PENDING_SENDS,
+    );
+}
+
+#[test]
+fn a_pending_text_send_wakes_only_its_own_sessions_observer() {
+    assert_observers_match_their_own_session(
+        "text",
+        PendingSend::text_at_least,
+        text_send_pending,
+        &PENDING_TEXT_SENDS,
+    );
+}
+
+/// The same through a real blocked write: a 1 MiB frame pending on one
+/// pane's socket wakes that pane's observer and not the equal-size observer
+/// armed first for a second pane, whose socket sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_write_wakes_only_its_own_panes_observer() {
+    let own = Rig::tmux(2 * BLOCKED_BYTES).await;
+    let other = Rig::tmux(2 * BLOCKED_BYTES).await;
+    let (_own_client, _) = own.attach().await;
+    let (_other_client, _) = other.attach().await;
+    let mut other_pending = PendingSend::arm(other.handle.id());
+    let mut own_pending = PendingSend::arm(own.handle.id());
+    own.output(&vec![b'B'; BLOCKED_BYTES]);
+    let woken = bounded("the blocked write wakes an observer", async {
+        tokio::select! {
+            biased;
+            _ = &mut own_pending.observed => "own",
+            _ = &mut other_pending.observed => "other",
+        }
+    })
+    .await;
+    assert_eq!(
+        woken, "own",
+        "a blocked write wakes its own pane's observer"
+    );
+    assert_eq!(
+        other_pending.observed.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty),
+        "another pane's blocked write leaves this pane's observer armed"
+    );
+}
+
 async fn bounded<T>(what: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(PROBE_BUDGET, future)
         .await
@@ -1865,7 +1954,11 @@ async fn a_redial_whose_ring_starts_inside_a_switch_split_twice_after_a_bare_esc
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tmux_pane_redial_names_the_alternate_screen_its_capture_selected() {
-    let _gate = pty_test_lock();
+    // No `pty_test_lock`: the pane has no process or PTY, its output is
+    // injected, nothing here waits on a clock shorter than `PROBE_BUDGET`,
+    // and the process-wide send observers match on the session id, which is
+    // random per pane, so this pane and the tests beside it cannot wake each
+    // other's observers.
     let rig = Rig::tmux(SCREEN_RING).await;
     let shown = b"$ ";
     // While the socket is down the pane is captured on its alternate
