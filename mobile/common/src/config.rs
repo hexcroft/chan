@@ -1245,15 +1245,22 @@ impl DevserverRegistry for DevserverConfigRegistry {
         } else if input.clear_token || origin_moved {
             ds.token.clear();
         }
-        let entry = entry_from_devserver(ds, &self.conns, &self.connecting, &self.feed);
+        let row = ds.clone();
         store.save(&cfg).map_err(|e| e.to_string())?;
         // A moved origin retires the old devserver's connection as a remove
-        // does, with the store released first.
+        // does, with the store released first. The answer describes the row
+        // after that, so it never reports the old connection for the new
+        // address.
         drop(store);
         if let Some(hook) = self.on_remove.get().filter(|_| origin_moved) {
             std::mem::drop(hook(id));
         }
-        Ok(Some(entry))
+        Ok(Some(entry_from_devserver(
+            &row,
+            &self.conns,
+            &self.connecting,
+            &self.feed,
+        )))
     }
 
     fn remove(&self, id: &str) -> Result<bool, String> {

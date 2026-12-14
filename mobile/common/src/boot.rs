@@ -137,18 +137,22 @@ pub fn run(
                 embedded.install_devserver_feed(feed);
             }
             // Fill the registry's remove hook now that the AppHandle
-            // exists: the launcher's HTTP DELETE then reaps a live
-            // devserver's connection. The closure holds only the AppHandle
-            // (no Arc cycle) and resolves the AppState from it at call time.
+            // exists: the launcher's HTTP DELETE, and an edit that moves a
+            // row's address, then reap a live devserver's connection. The
+            // disconnect retires the connection before the hook returns, so
+            // the HTTP answer already reads disconnected and a Connect after
+            // it is not the retired one's; the task finishes the rest. The
+            // closure holds only the AppHandle (no Arc cycle) and resolves
+            // the AppState from it at call time.
             let app_for_teardown = app.handle().clone();
             let _ = state_for_setup.devserver_remove_hook.set(Arc::new(
                 move |id: &str| {
-                    let app = app_for_teardown.clone();
-                    let id = id.to_string();
-                    tauri::async_runtime::spawn(async move {
-                        let state = Arc::clone(&app.state::<Arc<AppState>>());
-                        crate::disconnect_devserver(&app, &state, &id).await;
-                    })
+                    let state = Arc::clone(&app_for_teardown.state::<Arc<AppState>>());
+                    tauri::async_runtime::spawn(crate::disconnect_devserver(
+                        &app_for_teardown,
+                        &state,
+                        id,
+                    ))
                 },
             ));
             // The roster poll's node-move handling fires this after tearing
@@ -229,6 +233,11 @@ pub fn run(
                 boot_page_url(&state_for_setup).map_err(std::io::Error::other)?
             };
             let (build_url, native_page) = main_build_target(&url);
+            // Hand out the app handle before main exists: the platform's
+            // guard asks the navigation list about main's first load
+            // through it, and the auth leg's bridge opens navigate through
+            // it.
+            crate::mobile_auth::stash_mobile_app_handle(app.handle());
             let builder =
                 WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(build_url))
                     .title("Chan");
@@ -286,10 +295,8 @@ pub fn run(
                 app.handle(),
                 &state_for_setup,
             );
-            // Hand the auth leg the app handle its bridge opens navigate
-            // through, and start the lifecycle observer that suspends
-            // and resyncs the roster across background/foreground.
-            crate::mobile_auth::stash_mobile_app_handle(app.handle());
+            // Start the lifecycle observer that suspends and resyncs the
+            // roster across background/foreground.
             state_for_setup
                 .platform()
                 .map_err(std::io::Error::other)?
@@ -583,6 +590,46 @@ mod tests {
             1,
             "main has one navigation filter"
         );
+    }
+
+    /// The remove hook disconnects at the call, so the connection is
+    /// retired before the registry answers, and spawns only the rest. The
+    /// mock runtime cannot run boot, so the hook is pinned on the source.
+    #[test]
+    fn boot_retires_a_removed_devserver_before_the_hook_returns() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        assert!(
+            setup.contains(concat!(
+                "            let _ = state_for_setup.devserver_remove_hook.set(Arc::new(\n",
+                "                move |id: &str| {\n",
+                "                    let state = Arc::clone(&app_for_teardown.state::<Arc<AppState>>());\n",
+                "                    tauri::async_runtime::spawn(crate::disconnect_devserver(\n",
+                "                        &app_for_teardown,\n",
+                "                        &state,\n",
+                "                        id,\n",
+                "                    ))\n",
+                "                },\n",
+                "            ));\n",
+            )),
+            "the remove hook disconnects before it spawns"
+        );
+    }
+
+    /// Boot hands out the app handle before it builds main, so the
+    /// platform's guard can ask the navigation list about main's first
+    /// load. The mock runtime cannot run boot, so the order is pinned on the
+    /// source.
+    #[test]
+    fn boot_hands_out_the_app_handle_before_main_exists() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let stash = setup
+            .find("crate::mobile_auth::stash_mobile_app_handle(app.handle());")
+            .expect("boot hands out the app handle");
+        let main = setup.find("WebviewWindowBuilder::new(").unwrap();
+        assert!(stash < main);
+        assert_eq!(setup.matches("stash_mobile_app_handle(").count(), 1);
     }
 
     #[tokio::test]

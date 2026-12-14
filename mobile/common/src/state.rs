@@ -516,6 +516,16 @@ impl AppState {
         *generation = generation.saturating_add(1);
     }
 
+    /// Whether `id` moved on from the generation a disconnect retired it at:
+    /// a connect started or committed since, or another retirement. Read at
+    /// the commit boundary, where a connect marks its start and commits.
+    pub(crate) fn devserver_moved_on(&self, id: &str, retired: u64) -> bool {
+        let _commit = self.native_policy_commit.lock().unwrap();
+        self.native_policy_generation(id) != retired
+            || self.devservers.is_connected(id)
+            || self.devserver_connecting.lock().unwrap().contains(id)
+    }
+
     pub(crate) fn invalidate_gateway_native(&self, gateway: &str) -> Vec<String> {
         let _commit = self.native_policy_commit.lock().unwrap();
         let mut ids = Vec::new();

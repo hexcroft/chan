@@ -54,6 +54,20 @@ object ChanAndroidBridge {
     internal fun attachWebView(value: WebView) {
         requireMainThread()
         webView = WeakReference(value)
+        // wry installs its own client after this returns, in the same main-looper
+        // turn, and queues the first load behind this post: the wrap runs after
+        // the one and before the other.
+        value.post { guardNavigation(value) }
+    }
+
+    private fun guardNavigation(view: WebView) {
+        val client = view.webViewClient
+        if (client is NavigationGuard) return
+        view.webViewClient = NavigationGuard(
+            client,
+            allowed = { nativeMainUrlAllowed(it.url.toString()) },
+            home = ::nativeMainIsHome,
+        )
     }
 
     internal fun detach(value: MainActivity) {
@@ -225,4 +239,6 @@ object ChanAndroidBridge {
     @JvmStatic private external fun nativeCookieRequestCurrent(id: Long): Boolean
     @JvmStatic private external fun nativeCookiesComplete(id: Long, error: String?)
     @JvmStatic private external fun nativeBack(): Boolean
+    @JvmStatic private external fun nativeMainUrlAllowed(url: String): Boolean
+    @JvmStatic private external fun nativeMainIsHome(url: String): Boolean
 }

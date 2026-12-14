@@ -430,3 +430,34 @@ extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeBack(
         }
     }
 }
+
+/// Asks `answer` about a URL from Java. Chromium's request thread calls in too,
+/// and a panic unwinding into Java aborts the app, so an unreadable string or a
+/// panic answers false.
+fn answer_url(env: &mut JNIEnv<'_>, url: JString<'_>, answer: fn(&str) -> bool) -> jboolean {
+    let Ok(Some(url)) = crate::native::string(env, url.into()) else {
+        return JNI_FALSE;
+    };
+    match std::panic::catch_unwind(|| answer(&url)) {
+        Ok(true) => JNI_TRUE,
+        Ok(false) | Err(_) => JNI_FALSE,
+    }
+}
+
+#[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeMainUrlAllowed(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    url: JString<'_>,
+) -> jboolean {
+    answer_url(&mut env, url, chan_mobile::main_url_allowed)
+}
+
+#[no_mangle]
+extern "system" fn Java_app_chan_android_ChanAndroidBridge_nativeMainIsHome(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    url: JString<'_>,
+) -> jboolean {
+    answer_url(&mut env, url, chan_mobile::main_is_home)
+}

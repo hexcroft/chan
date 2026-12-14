@@ -328,9 +328,10 @@ pub fn settle_mobile_outcome<R: tauri::Runtime>(
     }
 }
 
-/// The app handle mobile boot setup stashes for the bridge-open path,
-/// which runs without one. Set once; an open before setup completes refuses
-/// instead of navigating nowhere.
+/// The app handle mobile boot setup stashes, before it builds `"main"`, for
+/// the bridge-open path and the platform's navigation guard, which run
+/// without one. Set once; an open before setup completes refuses instead of
+/// navigating nowhere.
 static MOBILE_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
 /// Stash the app handle bridge opens navigate through. Idempotent: app boot
@@ -345,14 +346,27 @@ pub(crate) fn mobile_app_handle() -> Option<tauri::AppHandle> {
 
 /// The live connection `id` names, for a mobile open: a gateway-backed one
 /// navigates through its entry session, a direct one to the tenant URL its
-/// window record carries the token for.
+/// window record carries the token for. The Open's navigation is fenced on
+/// what this looked up, read before the Open awaits anything.
 pub(crate) fn mobile_devserver_conn(
-    conns: &crate::devserver::DevserverConns,
+    state: &crate::AppState,
     id: &str,
-) -> Result<crate::devserver::DevserverConn, String> {
-    conns
-        .get(id)
-        .ok_or_else(|| "devserver is not connected".to_string())
+) -> Result<
+    (
+        crate::devserver::DevserverConn,
+        crate::wireguard::OpenedConnection,
+    ),
+    String,
+> {
+    let generation = state.native_policy_generation(id);
+    let (conn, serial) = state
+        .devservers
+        .get_with_serial(id)
+        .ok_or_else(|| "devserver is not connected".to_string())?;
+    Ok((
+        conn,
+        crate::wireguard::OpenedConnection { serial, generation },
+    ))
 }
 
 /// Build the navigation URL for a remote window on `"main"`, stamping the
@@ -459,7 +473,7 @@ pub(crate) async fn mobile_open_devserver_with_app<R: tauri::Runtime>(
     path: Option<String>,
     start_terminal: bool,
 ) -> Result<(), String> {
-    let conn = mobile_devserver_conn(&state.devservers, id)?;
+    let (conn, opened) = mobile_devserver_conn(state, id)?;
     let epoch = conn
         .gateway
         .as_ref()
@@ -482,7 +496,20 @@ pub(crate) async fn mobile_open_devserver_with_app<R: tauri::Runtime>(
         .get_webview_window("main")
         .or_else(|| app.webview_windows().into_values().next())
         .ok_or_else(|| "no webview to open the devserver in".to_string())?;
-    crate::wireguard::navigate(app, state, id, &conn, webview, url, epoch).await
+    crate::wireguard::navigate_guarded(
+        app,
+        state,
+        id,
+        &conn,
+        webview,
+        url,
+        crate::wireguard::NavigationFence {
+            operation_epoch: epoch,
+            reconnect: None,
+            opened: Some(opened),
+        },
+    )
+    .await
 }
 
 /// Navigate `"main"` to an already-existing remote window record on a connected
@@ -546,7 +573,7 @@ async fn mobile_open_existing_window_with_app_inner<R: tauri::Runtime>(
         Ok(())
     };
     recheck()?;
-    let conn = mobile_devserver_conn(&state.devservers, id)?;
+    let (conn, opened) = mobile_devserver_conn(state, id)?;
     let epoch = conn
         .gateway
         .as_ref()
@@ -585,6 +612,7 @@ async fn mobile_open_existing_window_with_app_inner<R: tauri::Runtime>(
         crate::wireguard::NavigationFence {
             operation_epoch: epoch,
             reconnect: guard,
+            opened: Some(opened),
         },
     )
     .await
@@ -3649,16 +3677,19 @@ mod tests {
 
     #[test]
     fn mobile_open_takes_connected_gateway_and_direct_rows() {
-        let conns = crate::devserver::DevserverConns::default();
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::AppState::with_store(Arc::new(std::sync::Mutex::new(
+            crate::config::ConfigStore::at_path(dir.path().join("config.json")),
+        )));
         assert_eq!(
-            mobile_devserver_conn(&conns, "gw:1").unwrap_err(),
+            mobile_devserver_conn(&state, "gw:1").err().unwrap(),
             "devserver is not connected",
         );
-        conns.set("direct".into(), direct_conn());
-        let conn = mobile_devserver_conn(&conns, "direct").expect("a direct row opens");
+        state.devservers.set("direct".into(), direct_conn());
+        let (conn, _) = mobile_devserver_conn(&state, "direct").expect("a direct row opens");
         assert!(conn.gateway.is_none());
-        conns.set("gw:1".into(), gateway_conn());
-        let conn = mobile_devserver_conn(&conns, "gw:1").expect("gateway-backed row opens");
+        state.devservers.set("gw:1".into(), gateway_conn());
+        let (conn, _) = mobile_devserver_conn(&state, "gw:1").expect("gateway-backed row opens");
         assert!(conn.gateway.is_some());
     }
 
@@ -4243,6 +4274,205 @@ mod tests {
         assert_eq!(q.get("lib").map(String::as_str), Some("lib-77"));
         assert_eq!(q.get("pane").map(String::as_str), Some("#abcdef"));
 
+        server.abort();
+    }
+
+    /// An Open of a new window that a disconnect, a same-row replacement or
+    /// a policy change overtakes while the devserver mints the window fails
+    /// without moving `"main"` or its recorded page; with nothing in its way
+    /// it lands.
+    #[tokio::test]
+    async fn an_overtaken_open_leaves_main_and_its_recorded_page_alone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let hold = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let router = {
+            let (hold, entered, release) = (
+                Arc::clone(&hold),
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            );
+            axum::Router::new().route(
+                "/api/library/windows",
+                axum::routing::post(
+                    move |axum::Json(req): axum::Json<chan_server::CreateWindow>| {
+                        let (hold, entered, release) = (
+                            Arc::clone(&hold),
+                            Arc::clone(&entered),
+                            Arc::clone(&release),
+                        );
+                        async move {
+                            if hold.load(Ordering::Acquire) {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                            axum::Json(test_window_record("w-open", "lib-open", req.kind))
+                        }
+                    },
+                )
+                .get(|| async { axum::Json(Vec::<chan_server::WindowRecord>::new()) }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::AppState::with_store(Arc::new(
+            std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+                dir.path().join("config.json"),
+            )),
+        )));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let start: url::Url = "about:blank".parse().unwrap();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", start.as_str());
+        *state.main_url.lock().unwrap() = Some(start.clone());
+        let conn = || crate::devserver::direct_conn(&origin, "tok").unwrap();
+        let open = || {
+            mobile_open_devserver_with_app(
+                app.handle(),
+                &state,
+                "row",
+                chan_server::WindowKind::Workspace,
+                None,
+                false,
+            )
+        };
+
+        state.devservers.set("row".into(), conn());
+        let (result, ()) = tokio::join!(open(), async {
+            entered.notified().await;
+            crate::disconnect_devserver(app.handle(), &state, "row").await;
+            release.notify_one();
+        });
+        assert!(result.is_err(), "an Open a disconnect overtook landed");
+        assert_eq!(main.url().unwrap(), start);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(start.clone()));
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+
+        state.devservers.set("row".into(), conn());
+        let (result, ()) = tokio::join!(open(), async {
+            entered.notified().await;
+            state.devservers.set("row".into(), conn());
+            release.notify_one();
+        });
+        assert!(result.is_err(), "an Open a replacement overtook landed");
+        assert_eq!(main.url().unwrap(), start);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(start.clone()));
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+
+        let (result, ()) = tokio::join!(open(), async {
+            entered.notified().await;
+            state.bump_native_policy_generation("row");
+            release.notify_one();
+        });
+        assert!(result.is_err(), "an Open a policy change overtook landed");
+        assert_eq!(main.url().unwrap(), start);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(start.clone()));
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+
+        hold.store(false, Ordering::Release);
+        open().await.expect("an Open with nothing in its way lands");
+        let shown = main.url().unwrap();
+        assert_eq!(shown.origin().ascii_serialization(), origin);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(shown));
+        assert_eq!(
+            state.last_remote_origin.lock().unwrap().as_ref(),
+            Some(&(origin.clone(), "row".to_string()))
+        );
+        server.abort();
+    }
+
+    /// The same for an Open of an existing hidden window, overtaken while
+    /// the devserver unhides it.
+    #[tokio::test]
+    async fn an_overtaken_open_of_an_existing_window_leaves_main_and_its_recorded_page_alone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let hold = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let router = {
+            let (hold, entered, release) = (
+                Arc::clone(&hold),
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            );
+            axum::Router::new()
+                .route(
+                    "/api/library/windows/w-open/visibility",
+                    axum::routing::post(move || {
+                        let (hold, entered, release) = (
+                            Arc::clone(&hold),
+                            Arc::clone(&entered),
+                            Arc::clone(&release),
+                        );
+                        async move {
+                            if hold.load(Ordering::Acquire) {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/api/library/windows",
+                    axum::routing::get(|| async {
+                        axum::Json(Vec::<chan_server::WindowRecord>::new())
+                    }),
+                )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::AppState::with_store(Arc::new(
+            std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+                dir.path().join("config.json"),
+            )),
+        )));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let start: url::Url = "about:blank".parse().unwrap();
+        let main = crate::runtime_capability::tests::window_at(&app, "main", start.as_str());
+        *state.main_url.lock().unwrap() = Some(start.clone());
+        let mut record =
+            test_window_record("w-open", "lib-open", chan_server::WindowKind::Workspace);
+        record.hidden = true;
+        let conn = || crate::devserver::direct_conn(&origin, "tok").unwrap();
+        let open = || mobile_open_existing_window_with_app(app.handle(), &state, "row", &record);
+
+        state.devservers.set("row".into(), conn());
+        let (result, ()) = tokio::join!(open(), async {
+            entered.notified().await;
+            crate::disconnect_devserver(app.handle(), &state, "row").await;
+            release.notify_one();
+        });
+        assert!(result.is_err(), "an Open a disconnect overtook landed");
+        assert_eq!(main.url().unwrap(), start);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(start.clone()));
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+
+        state.devservers.set("row".into(), conn());
+        let (result, ()) = tokio::join!(open(), async {
+            entered.notified().await;
+            state.devservers.set("row".into(), conn());
+            release.notify_one();
+        });
+        assert!(result.is_err(), "an Open a replacement overtook landed");
+        assert_eq!(main.url().unwrap(), start);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(start.clone()));
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+
+        hold.store(false, Ordering::Release);
+        open().await.expect("an Open with nothing in its way lands");
+        let shown = main.url().unwrap();
+        assert_eq!(shown.origin().ascii_serialization(), origin);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(shown));
+        assert_eq!(
+            state.last_remote_origin.lock().unwrap().as_ref(),
+            Some(&(origin.clone(), "row".to_string()))
+        );
         server.abort();
     }
 

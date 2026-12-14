@@ -4,10 +4,12 @@
 //! proved loopback origin, the devservers it connected, and its own native
 //! pages. `"main"` holds the native command grants and the devservers'
 //! session cookies, so a page's navigation anywhere else is cancelled. A web,
-//! mail or phone link goes to the system opener instead; a loopback address
-//! and any other scheme go nowhere. The WebView asks the filter about native
-//! loads as well, so every native target is on its list, and when a
-//! connection is retired `"main"` leaves its origin.
+//! mail or phone link goes to the system opener instead; a loopback address,
+//! a link carrying a bearer, the page `"main"` is parked on and any other
+//! scheme go nowhere. The WebView asks the filter about native loads as well,
+//! so every native target is on its list, and when a connection is retired
+//! `"main"` leaves its origin. A page that finishes loading off the list all
+//! the same sends `"main"` home.
 
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -99,9 +101,9 @@ fn is_youtube_video_id(id: &str) -> bool {
 }
 
 /// Decide one navigation of `"main"`: a native page, an http(s) page on an
-/// origin `origin_allowed` admits, or an embed frame loads; a loopback
-/// address is refused; a link the system opener takes goes there; anything
-/// else is refused.
+/// origin `origin_allowed` admits, or an embed frame loads; a link with a `t`
+/// query parameter and a loopback address are refused; a link the system
+/// opener takes goes there; anything else is refused.
 pub(crate) fn decide(url: &Url, origin_allowed: impl Fn(&str) -> bool) -> Decision {
     let origin = http_origin(url);
     if is_native_page(url) || origin.as_deref().is_some_and(&origin_allowed) {
@@ -112,6 +114,12 @@ pub(crate) fn decide(url: &Url, origin_allowed: impl Fn(&str) -> bool) -> Decisi
     // are iframes on these exact shapes. They hold no native grant.
     if is_embed_frame_url(url) {
         return Decision::Allow;
+    }
+    // Native code hands the launcher and a workspace their bearer in `t`. A
+    // page whose connection left, reloaded or opened late, would otherwise
+    // put that bearer in the system browser's history and synced tabs.
+    if url.query_pairs().any(|(key, _)| key == "t") {
+        return Decision::Refuse;
     }
     // A loopback address is never an outside page, and an unproved launcher
     // URL carries the launcher's bearer in `t`, which the system browser
@@ -170,6 +178,18 @@ fn origin_allowed(launcher: Option<&str>, live: impl Fn(&str) -> bool, origin: &
     launcher == Some(origin) || live(origin)
 }
 
+/// The launcher's origin while its listeners are proved, as boot and the
+/// listener recovery prove them: before the first proof, while the app is
+/// suspended, and after a check that could not finish, the port may be
+/// another process's.
+fn proved_launcher_origin(state: &AppState) -> Option<String> {
+    let server = state.embedded()?;
+    let proved = state.listeners_proved.load(Ordering::Acquire)
+        && server.listener_started()
+        && !server.origin_unproved();
+    launcher_origin(server.addr(), proved)
+}
+
 /// Whether `"main"` may show a page on `origin`: the proved launcher origin,
 /// or the origin a connected devserver serves. A connection's origin leaves
 /// with the connection, and a launcher listener that moves takes its origin
@@ -177,14 +197,110 @@ fn origin_allowed(launcher: Option<&str>, live: impl Fn(&str) -> bool, origin: &
 /// the list: grants are never taken back, and a rostered devserver native
 /// code has not entered has no connection.
 pub(crate) fn main_origin_allowed(state: &AppState, origin: &str) -> bool {
-    let launcher = state
-        .embedded()
-        .and_then(|server| launcher_origin(server.addr(), !server.origin_unproved()));
     origin_allowed(
-        launcher.as_deref(),
+        proved_launcher_origin(state).as_deref(),
         |origin| state.devservers.entry_for_origin(origin).is_some(),
         origin,
     )
+}
+
+/// Whether `url` is on the origin of the remote page `"main"` was last sent
+/// to or recorded on. Once that page's connection leaves, its own reload or
+/// a link on it is refused in place: it carries the page's bearer, and the
+/// person is on that page, not leaving it.
+fn is_parked_origin(state: &AppState, url: &Url) -> bool {
+    let Some(origin) = http_origin(url) else {
+        return false;
+    };
+    let parked = state.last_remote_origin.lock().unwrap().clone();
+    let shown = state
+        .main_url
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(http_origin);
+    parked.is_some_and(|(parked, _)| parked == origin) || shown.as_deref() == Some(origin.as_str())
+}
+
+/// [`decide`] for `"main"` as it stands.
+fn decide_main(state: &AppState, url: &Url) -> Decision {
+    match decide(url, |origin| main_origin_allowed(state, origin)) {
+        Decision::OpenExternally if is_parked_origin(state, url) => Decision::Refuse,
+        decision => decision,
+    }
+}
+
+/// Log a navigation `"main"` refused, by its scheme and, for http(s), its
+/// origin only: a URL can carry a bearer, an address or a page's whole
+/// content.
+fn warn_refused(url: &Url) {
+    let refused = http_origin(url);
+    tracing::warn!(
+        scheme = url.scheme(),
+        origin = refused.as_deref(),
+        "main refused a navigation off its list"
+    );
+}
+
+/// Whether `"main"` may load `url`, for a platform guard that sees loads the
+/// filter is not asked about. Only a load the filter allows passes; a URL
+/// that does not parse does not.
+pub(crate) fn main_url_allowed(state: &AppState, url: &str) -> bool {
+    let Ok(url) = Url::parse(url) else {
+        tracing::warn!("main refused a navigation that does not parse");
+        return false;
+    };
+    let allowed = decide(&url, |origin| main_origin_allowed(state, origin)) == Decision::Allow;
+    if !allowed {
+        warn_refused(&url);
+    }
+    allowed
+}
+
+/// Whether `url` is a home page of `"main"`: the launcher on its proved
+/// origin, or the native Computers page.
+pub(crate) fn main_is_home(state: &AppState, url: &Url) -> bool {
+    if *url == crate::computers_unavailable_url() {
+        return true;
+    }
+    proved_launcher_origin(state).is_some()
+        && crate::mobile_auth::mobile_launcher_url(state)
+            .is_ok_and(|home| crate::same_page(url, &home))
+}
+
+/// Whether `"main"` may keep a page that finished loading at `url`: one the
+/// filter allows, or one on the origin of the remote page native code last
+/// opened, which stays up across a reconnect while its connection is gone.
+pub(crate) fn main_may_show(state: &AppState, url: &Url) -> bool {
+    decide(url, |origin| main_origin_allowed(state, origin)) == Decision::Allow
+        || http_origin(url).is_some_and(|origin| {
+            state
+                .last_remote_origin
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(parked, _)| *parked == origin)
+        })
+}
+
+/// Send `"main"` home from a page it must not keep: to the launcher when its
+/// listener is proved, else to the native Computers page, recorded as shown
+/// so no check reads the page it left.
+pub(crate) fn send_main_home<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+) {
+    if state.listeners_proved.load(Ordering::Acquire) {
+        if let Err(error) = crate::mobile_auth::navigate_main_to_launcher(window, state) {
+            tracing::warn!(%error, "returning main home failed");
+        }
+    } else {
+        crate::show_computers_unavailable(window, state);
+        state.last_remote_origin.lock().unwrap().take();
+        *state.main_url.lock().unwrap() = Some(crate::computers_unavailable_url());
+        crate::mobile_auth::schedule_listener_recovery(app);
+    }
 }
 
 /// The navigation filter of `"main"`, with the clock and the system opener
@@ -198,15 +314,10 @@ pub(crate) fn filter_main_with(
     gate: &ExternalOpenGate,
     open: impl FnOnce(String),
 ) -> bool {
-    match decide(url, |origin| main_origin_allowed(state, origin)) {
+    match decide_main(state, url) {
         Decision::Allow => true,
         Decision::Refuse => {
-            let origin = http_origin(url);
-            tracing::warn!(
-                scheme = url.scheme(),
-                origin = origin.as_deref(),
-                "main refused a navigation off its list"
-            );
+            warn_refused(url);
             false
         }
         Decision::OpenExternally => {
@@ -253,20 +364,24 @@ pub(crate) fn filter_main<R: tauri::Runtime>(
 /// just lost, and nothing on the list still serves that origin: to the
 /// launcher when its listener is proved, else to the native Computers page.
 /// The origin is off the list now, so the page could no longer move within
-/// it. The shown page comes from the recorded URL, never the WebView's
-/// getter, so this may run on any thread. A WireGuard-selected page is left
-/// to [`crate::wireguard::stop_selected`], which also stops the platform's
-/// load.
+/// it. With no connection left to retire, the page is the one native code
+/// last opened for `id`, still up after a reconnect's teardown. The shown
+/// page comes from the recorded URL, never the WebView's getter, so this may
+/// run on any thread. A WireGuard-selected page is left to
+/// [`crate::wireguard::stop_selected`], which also stops the platform's load.
 pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
     id: &str,
     retired: Option<&DevserverConn>,
 ) {
-    let Some(retired) = retired else {
-        return;
+    let origin = match retired {
+        Some(retired) => crate::devserver::conn_base_origin(retired),
+        None => match state.last_remote_origin.lock().unwrap().clone() {
+            Some((origin, held)) if held == id => origin,
+            _ => return,
+        },
     };
-    let origin = crate::devserver::conn_base_origin(retired);
     if main_origin_allowed(state, &origin) {
         return;
     }
@@ -291,14 +406,7 @@ pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    if state.listeners_proved.load(Ordering::Acquire) {
-        if let Err(error) = crate::mobile_auth::navigate_main_to_launcher(&window, state) {
-            tracing::warn!(%error, "returning main home from a retired devserver failed");
-        }
-    } else {
-        crate::show_computers_unavailable(&window, state);
-        crate::mobile_auth::schedule_listener_recovery(app);
-    }
+    send_main_home(app, &window, state);
 }
 
 #[cfg(test)]
@@ -857,6 +965,7 @@ mod tests {
         )
         .await;
         state.embedded.set(server).ok().unwrap();
+        state.listeners_proved.store(true, Ordering::Release);
         let server = state.embedded().unwrap();
         let launcher = format!("http://{}", server.addr());
         let home = crate::mobile_auth::mobile_launcher_url(&state).unwrap();
@@ -1050,5 +1159,718 @@ mod tests {
         state.selected_wireguard.lock().unwrap().take();
         leave_retired_connection(app.handle(), &state, "tail", Some(&conn));
         assert_ne!(main.url().unwrap(), url(DEVSERVER_PAGE));
+    }
+
+    /// A launcher whose listeners were never proved is off the list on the
+    /// port it holds, and so is one whose listener never started.
+    #[tokio::test]
+    async fn a_launcher_is_listed_only_once_its_listeners_are_proved() {
+        let (dir, state) = test_state();
+        let server = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(server).ok().unwrap();
+        let home = crate::mobile_auth::mobile_launcher_url(&state).unwrap();
+        let launcher = http_origin(&home).unwrap();
+        assert!(!main_origin_allowed(&state, &launcher));
+        assert_eq!(
+            decide(&home, |origin| main_origin_allowed(&state, origin)),
+            Decision::Refuse
+        );
+        state.listeners_proved.store(true, Ordering::Release);
+        assert!(main_origin_allowed(&state, &launcher));
+
+        let (dir, state) = test_state();
+        let server = crate::embedded::EmbeddedServer::for_tests(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(server).ok().unwrap();
+        state.listeners_proved.store(true, Ordering::Release);
+        let home = crate::mobile_auth::mobile_launcher_url(&state).unwrap();
+        assert!(!main_origin_allowed(&state, &http_origin(&home).unwrap()));
+    }
+
+    /// Backgrounding the app takes the launcher's origin off the list until
+    /// its listeners are proved again: a page's way back to it is refused in
+    /// place, never handed to the system opener.
+    #[tokio::test]
+    async fn suspending_the_app_refuses_the_launcher_until_it_is_proved_again() {
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        let launcher = http_origin(&home).unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let gate = ExternalOpenGate::default();
+        let now = Instant::now();
+        let mut opened = Vec::new();
+        assert!(filter_main_with(&state, &home, now, &gate, |target| opened.push(target)));
+
+        crate::mobile_auth::suspend_mobile(app.handle()).unwrap();
+        assert!(!main_origin_allowed(&state, &launcher));
+        assert_eq!(
+            decide(&home, |origin| main_origin_allowed(&state, origin)),
+            Decision::Refuse
+        );
+        assert!(!filter_main_with(&state, &home, now, &gate, |target| {
+            opened.push(target)
+        }));
+        assert!(opened.is_empty(), "{opened:?}");
+
+        state.listeners_proved.store(true, Ordering::Release);
+        assert!(main_origin_allowed(&state, &launcher));
+        assert!(filter_main_with(&state, &home, now, &gate, |target| opened.push(target)));
+        assert!(opened.is_empty(), "{opened:?}");
+    }
+
+    /// Once a page's connection left, its reload and any link on its origin
+    /// stay cancelled in place, whether the origin is the one native code
+    /// opened or the page recorded as shown: the page's bearer never reaches
+    /// the system opener. A link elsewhere still goes there.
+    #[test]
+    fn a_parked_pages_reload_after_its_connection_left_stays_in_place() {
+        let (_dir, state) = test_state();
+        *state.main_url.lock().unwrap() = Some(url(DEVSERVER_PAGE));
+        crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
+        let gate = ExternalOpenGate::default();
+        let now = Instant::now();
+        let mut opened = Vec::new();
+        for text in [
+            "https://devbox.tail1234.ts.net/api/notes-1/index.html?t=s3cr3t&w=w-1",
+            "https://devbox.tail1234.ts.net/api/notes-1/index.html",
+            "https://devbox.tail1234.ts.net/other",
+        ] {
+            assert!(
+                !filter_main_with(&state, &url(text), now, &gate, |target| opened.push(target)),
+                "{text}"
+            );
+        }
+        assert!(opened.is_empty(), "{opened:?}");
+
+        state.last_remote_origin.lock().unwrap().take();
+        let gateway_page = "https://carol--cccccccccccc.p1.devserver.example.test/notes/index.html";
+        *state.main_url.lock().unwrap() = Some(url(gateway_page));
+        assert!(!filter_main_with(
+            &state,
+            &url(gateway_page),
+            now,
+            &gate,
+            |target| opened.push(target)
+        ));
+        assert!(opened.is_empty(), "{opened:?}");
+        assert!(gate.admit(now), "a refusal does not move the gate");
+
+        assert!(!filter_main_with(
+            &state,
+            &url("https://example.com/"),
+            now + EXTERNAL_OPEN_INTERVAL,
+            &gate,
+            |target| opened.push(target)
+        ));
+        assert_eq!(opened, ["https://example.com/"]);
+    }
+
+    /// A link with a `t` query parameter, the way native code hands a page
+    /// its bearer, is refused rather than handed to the system opener, on
+    /// any origin; a `t` anywhere else in a link is not one.
+    #[test]
+    fn a_link_carrying_a_bearer_is_refused_not_opened() {
+        for text in [
+            "https://elsewhere.example/?t=s3cr3t",
+            "https://elsewhere.example/index.html?w=w-1&t=s3cr3t",
+            "http://192.168.1.20:8080/notes/index.html?t=s3cr3t",
+            "https://elsewhere.example/?t=",
+        ] {
+            assert_eq!(decide_with_launcher(text), Decision::Refuse, "{text}");
+        }
+        for text in [
+            "https://elsewhere.example/?tt=1",
+            "https://elsewhere.example/#t=1",
+            "https://elsewhere.example/t?x=t",
+        ] {
+            assert_eq!(
+                decide_with_launcher(text),
+                Decision::OpenExternally,
+                "{text}"
+            );
+        }
+    }
+
+    /// A reconnect's teardown leaves `"main"` on a direct page; when the row
+    /// is then disconnected for good, `"main"` leaves that origin for the
+    /// launcher, though no connection was left to retire.
+    #[tokio::test]
+    async fn a_final_disconnect_after_a_reconnects_teardown_sends_main_home_from_a_direct_page() {
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        state
+            .devservers
+            .set("tail".into(), direct_conn(DEVSERVER, "tok").unwrap());
+        let (app, main) = app_showing(&state, DEVSERVER_PAGE);
+        crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
+
+        crate::teardown_devserver_connection_with_page_stop(app.handle(), &state, "tail", false)
+            .await;
+        assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
+        crate::disconnect_devserver(app.handle(), &state, "tail").await;
+        assert_eq!(main.url().unwrap(), home);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+    }
+
+    /// The same for a gateway page with no WireGuard selection, retired by
+    /// the gateway's teardown.
+    #[tokio::test]
+    async fn a_final_teardown_after_a_reconnects_teardown_sends_main_home_from_a_gateway_page() {
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        let proxy = "https://carol--cccccccccccc.p1.devserver.example.test";
+        state
+            .devservers
+            .set("gw:carol".into(), gateway_devserver(proxy));
+        let (app, main) = app_showing(&state, &format!("{proxy}/api/notes-3/index.html"));
+        crate::mobile_auth::record_last_remote_origin(&state, proxy, "gw:carol");
+
+        crate::teardown_devserver_connection_with_page_stop(
+            app.handle(),
+            &state,
+            "gw:carol",
+            false,
+        )
+        .await;
+        assert_ne!(main.url().unwrap(), home);
+        crate::teardown_devserver_connection(app.handle(), &state, "gw:carol").await;
+        assert_eq!(main.url().unwrap(), home);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+    }
+
+    /// Without a proved launcher, the final disconnect after a reconnect's
+    /// teardown shows the native Computers page, recorded as shown.
+    #[tokio::test]
+    async fn a_final_disconnect_after_a_reconnects_teardown_shows_the_computers_page_from_a_direct_page(
+    ) {
+        let (_dir, state) = test_state();
+        state
+            .devservers
+            .set("tail".into(), direct_conn(DEVSERVER, "tok").unwrap());
+        let (app, main) = app_showing(&state, DEVSERVER_PAGE);
+        crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
+
+        crate::teardown_devserver_connection_with_page_stop(app.handle(), &state, "tail", false)
+            .await;
+        assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
+        crate::disconnect_devserver(app.handle(), &state, "tail").await;
+        let computers = crate::computers_unavailable_url();
+        assert_eq!(main.url().unwrap(), computers);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        state.cancel_listener_recovery();
+    }
+
+    /// The same for a gateway page with no WireGuard selection.
+    #[tokio::test]
+    async fn a_final_teardown_after_a_reconnects_teardown_shows_the_computers_page_from_a_gateway_page(
+    ) {
+        let (_dir, state) = test_state();
+        let proxy = "https://carol--cccccccccccc.p1.devserver.example.test";
+        let page = format!("{proxy}/api/notes-3/index.html");
+        state
+            .devservers
+            .set("gw:carol".into(), gateway_devserver(proxy));
+        let (app, main) = app_showing(&state, &page);
+        crate::mobile_auth::record_last_remote_origin(&state, proxy, "gw:carol");
+
+        crate::teardown_devserver_connection_with_page_stop(
+            app.handle(),
+            &state,
+            "gw:carol",
+            false,
+        )
+        .await;
+        assert_eq!(main.url().unwrap(), url(&page));
+        crate::teardown_devserver_connection(app.handle(), &state, "gw:carol").await;
+        let computers = crate::computers_unavailable_url();
+        assert_eq!(main.url().unwrap(), computers);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        state.cancel_listener_recovery();
+    }
+
+    /// After a reconnect's teardown, disconnecting another row leaves the
+    /// parked page; only its own row's final disconnect takes `"main"` off.
+    #[tokio::test]
+    async fn only_the_parked_rows_final_disconnect_takes_main_off_its_page() {
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        state
+            .devservers
+            .set("tail".into(), direct_conn(DEVSERVER, "tok").unwrap());
+        state.devservers.set(
+            "other".into(),
+            direct_conn("https://other.tail1234.ts.net", "tok").unwrap(),
+        );
+        let (app, main) = app_showing(&state, DEVSERVER_PAGE);
+        crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
+
+        crate::teardown_devserver_connection_with_page_stop(app.handle(), &state, "tail", false)
+            .await;
+        crate::disconnect_devserver(app.handle(), &state, "other").await;
+        assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
+        crate::disconnect_devserver(app.handle(), &state, "tail").await;
+        assert_eq!(main.url().unwrap(), home);
+    }
+
+    /// A parked page whose origin a second live connection still serves
+    /// stays when its own row is disconnected for good, and leaves with the
+    /// last connection on that origin.
+    #[tokio::test]
+    async fn a_parked_page_another_connection_serves_stays_until_that_one_leaves() {
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        for id in ["a", "b"] {
+            state
+                .devservers
+                .set(id.into(), direct_conn(DEVSERVER, "tok").unwrap());
+        }
+        let (app, main) = app_showing(&state, DEVSERVER_PAGE);
+        crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "a");
+
+        crate::teardown_devserver_connection_with_page_stop(app.handle(), &state, "a", false).await;
+        crate::disconnect_devserver(app.handle(), &state, "a").await;
+        assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
+        crate::disconnect_devserver(app.handle(), &state, "b").await;
+        assert_eq!(main.url().unwrap(), home);
+    }
+
+    /// The Computers page `"main"` falls back to without a proved launcher
+    /// is recorded as shown, and the remote origin it left is forgotten.
+    #[tokio::test]
+    async fn a_torn_down_connection_records_the_computers_page_it_shows() {
+        let (_dir, state) = test_state();
+        state
+            .devservers
+            .set("tail".into(), direct_conn(DEVSERVER, "tok").unwrap());
+        let (app, main) = app_showing(&state, DEVSERVER_PAGE);
+        crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
+
+        crate::teardown_devserver_connection(app.handle(), &state, "tail").await;
+        let computers = crate::computers_unavailable_url();
+        assert_eq!(main.url().unwrap(), computers);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
+        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        state.cancel_listener_recovery();
+    }
+
+    /// A page off the list that finished loading all the same, by a load
+    /// no filter was asked about, is not recorded and `"main"` goes home. A
+    /// page on the origin of the remote page native code opened stays, its
+    /// connection gone through a reconnect or not.
+    #[tokio::test]
+    async fn a_page_off_the_list_that_finishes_loading_sends_main_home() {
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        let off = url("https://elsewhere.example/landing?q=1");
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let main = crate::runtime_capability::tests::window_at(&app, "main", off.as_str());
+        *state.main_url.lock().unwrap() = Some(home.clone());
+
+        crate::on_main_page_load(main.as_ref(), tauri::webview::PageLoadEvent::Finished, &off);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(home.clone()));
+        assert_eq!(main.url().unwrap(), home);
+
+        crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
+        main.navigate(url(DEVSERVER_PAGE)).unwrap();
+        crate::on_main_page_load(
+            main.as_ref(),
+            tauri::webview::PageLoadEvent::Finished,
+            &url(DEVSERVER_PAGE),
+        );
+        assert_eq!(*state.main_url.lock().unwrap(), Some(url(DEVSERVER_PAGE)));
+        assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
+    }
+
+    /// Without a proved launcher, such a page sends `"main"` to the native
+    /// Computers page instead, recorded as shown.
+    #[tokio::test]
+    async fn a_page_off_the_list_that_finishes_loading_without_a_proved_launcher_shows_the_computers_page(
+    ) {
+        let (_dir, state) = test_state();
+        let off = url("https://elsewhere.example/landing");
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let main = crate::runtime_capability::tests::window_at(&app, "main", off.as_str());
+
+        crate::on_main_page_load(main.as_ref(), tauri::webview::PageLoadEvent::Finished, &off);
+        let computers = crate::computers_unavailable_url();
+        assert_eq!(main.url().unwrap(), computers);
+        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
+        state.cancel_listener_recovery();
+    }
+
+    /// The filter's logs name a link it stops by its scheme and, for
+    /// http(s), its origin: never its bearer, user info, path, query or
+    /// fragment, nor the payload of a mail, data or file link.
+    #[test]
+    fn the_filter_logs_only_the_scheme_and_origin_of_a_link_it_stops() {
+        let (_dir, state) = test_state();
+        let gate = ExternalOpenGate::default();
+        let now = Instant::now();
+        let mut opened = Vec::new();
+        let lines = crate::devserver::log_capture::Lines::default();
+        let capture = lines.install();
+        for text in [
+            "https://alice:hunter2@example.com/s3cr3t-path?q=s3cr3t#s3cr3t-frag",
+            "http://127.0.0.1:9/s3cr3t-path?t=s3cr3t#s3cr3t-frag",
+            "mailto:s3cr3t@example.com?subject=s3cr3t",
+            "data:text/html,s3cr3t",
+            "file:///s3cr3t/path",
+            "javascript:s3cr3t()",
+        ] {
+            assert!(
+                !filter_main_with(&state, &url(text), now, &gate, |target| opened.push(target)),
+                "{text}"
+            );
+        }
+        drop(capture);
+        let warnings = lines.warnings();
+        assert_eq!(warnings.len(), 6, "{warnings:#?}");
+        for line in &warnings {
+            for secret in ["s3cr3t", "alice", "hunter2"] {
+                assert!(!line.contains(secret), "{secret} in {line}");
+            }
+        }
+        assert!(
+            warnings[0].contains("https://example.com"),
+            "{}",
+            warnings[0]
+        );
+        assert!(warnings[0].contains("system opener"), "{}", warnings[0]);
+        assert!(
+            warnings[1].contains("http://127.0.0.1:9"),
+            "{}",
+            warnings[1]
+        );
+        assert!(warnings[1].contains("refused"), "{}", warnings[1]);
+        for (line, scheme) in warnings[2..]
+            .iter()
+            .zip(["mailto", "data", "file", "javascript"])
+        {
+            assert!(line.contains(scheme), "{scheme} not in {line}");
+        }
+        assert_eq!(opened.len(), 1, "one link per interval: {opened:?}");
+    }
+
+    /// A registry wired as boot wires it, with `"main"` shown on `page`:
+    /// the remove hook disconnects at the call and spawns the rest, after
+    /// `release` when one is given. `finished` fires once the rest ran.
+    fn boot_wired_registry(
+        app: &MockApp,
+        state: &Arc<AppState>,
+        release: Option<Arc<tokio::sync::Notify>>,
+        finished: Arc<tokio::sync::Notify>,
+    ) -> crate::config::DevserverConfigRegistry {
+        let app_for_hook = app.handle().clone();
+        state
+            .devserver_remove_hook
+            .set(Arc::new(move |id: &str| {
+                let state = Arc::clone(&app_for_hook.state::<Arc<AppState>>());
+                let teardown = crate::disconnect_devserver(&app_for_hook, &state, id);
+                let release = release.clone();
+                let finished = Arc::clone(&finished);
+                tauri::async_runtime::spawn(async move {
+                    if let Some(release) = release {
+                        release.notified().await;
+                    }
+                    teardown.await;
+                    finished.notify_one();
+                })
+            }))
+            .ok()
+            .unwrap();
+        crate::config::DevserverConfigRegistry::new(
+            Arc::clone(&state.store),
+            Arc::clone(&state.devserver_remove_hook),
+            Arc::clone(&state.devservers),
+            Arc::clone(&state.devserver_connecting),
+            Arc::clone(&state.devserver_feed),
+            Arc::clone(&state.gateway_manager),
+        )
+    }
+
+    fn address(text: &str) -> chan_server::DevserverInput {
+        chan_server::DevserverInput {
+            url: Some(text.into()),
+            ..Default::default()
+        }
+    }
+
+    /// An edit that moves a connected row's address retires its connection
+    /// before the edit answers: the answer reads disconnected for the new
+    /// address, any connect then in flight is stopped, and `"main"` has left
+    /// the old origin.
+    #[tokio::test]
+    async fn an_address_edit_retires_the_connection_before_it_answers() {
+        use chan_server::DevserverRegistry;
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        let (app, main) = app_showing(&state, DEVSERVER_PAGE);
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let registry = boot_wired_registry(&app, &state, None, Arc::clone(&finished));
+        let id = registry.add(address(DEVSERVER)).unwrap().id;
+        state
+            .devservers
+            .set(id.clone(), direct_conn(DEVSERVER, "tok").unwrap());
+        let before = state.native_policy_generation(&id);
+
+        let entry = registry
+            .update(&id, address("https://moved.tail1234.ts.net"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.host, "moved.tail1234.ts.net");
+        assert_eq!(entry.status, chan_server::DevserverStatus::Disconnected);
+        assert!(!state.devservers.is_connected(&id));
+        assert!(state.native_policy_generation(&id) > before);
+        assert_eq!(main.url().unwrap(), home);
+        tokio::time::timeout(Duration::from_secs(3), finished.notified())
+            .await
+            .expect("the rest of the teardown ran");
+        assert_eq!(main.url().unwrap(), home);
+    }
+
+    /// The rest of an address edit's teardown, finishing after a Connect on
+    /// the edited row began and committed, leaves that Connect and its
+    /// connection alone.
+    #[tokio::test]
+    async fn a_connect_after_an_address_edit_outlives_the_edits_teardown() {
+        use chan_server::DevserverRegistry;
+        let (_dir, state) = test_state();
+        let (app, _main) = app_showing(&state, "about:blank");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let registry = boot_wired_registry(
+            &app,
+            &state,
+            Some(Arc::clone(&release)),
+            Arc::clone(&finished),
+        );
+        let id = registry
+            .add(address("https://one.example.test"))
+            .unwrap()
+            .id;
+        assert!(!state.devservers.is_connected(&id));
+
+        registry
+            .update(&id, address("https://two.example.test"))
+            .unwrap()
+            .unwrap();
+        let generation = state.native_policy_generation(&id);
+        let attempt = state
+            .begin_devserver_connect(&id, generation)
+            .unwrap()
+            .expect("a Connect begins on the edited row");
+        assert!(state
+            .at_native_policy_generation(&id, generation, || {
+                state.devservers.set(
+                    id.clone(),
+                    direct_conn("https://two.example.test", "tok").unwrap(),
+                )
+            })
+            .is_some());
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), finished.notified())
+            .await
+            .expect("the rest of the teardown ran");
+        assert!(
+            !attempt.is_cancelled(),
+            "the edit's teardown cancelled the Connect after it"
+        );
+        assert!(
+            state.devservers.is_connected(&id),
+            "the edit's teardown retired the connection after it"
+        );
+    }
+
+    /// The platform guard passes what the filter allows and nothing else: a
+    /// link the filter would hand to the opener or refuse is blocked, with
+    /// no opener involved, and so is a page whose connection left. Its log
+    /// names the scheme and origin only.
+    #[tokio::test]
+    async fn the_platform_guard_passes_only_what_the_filter_allows() {
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        state
+            .devservers
+            .set("tail".into(), direct_conn(DEVSERVER, "tok").unwrap());
+        let computers = crate::computers_unavailable_url();
+        for text in [
+            home.as_str(),
+            DEVSERVER_PAGE,
+            "about:blank",
+            computers.as_str(),
+            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+        ] {
+            assert!(main_url_allowed(&state, text), "{text}");
+        }
+        let lines = crate::devserver::log_capture::Lines::default();
+        let capture = lines.install();
+        for text in [
+            "https://alice:hunter2@example.com/s3cr3t-path?q=s3cr3t#s3cr3t-frag",
+            "mailto:s3cr3t@example.com",
+            "http://127.0.0.1:9/s3cr3t?t=s3cr3t",
+            "data:text/html,s3cr3t",
+            "not a URL s3cr3t",
+        ] {
+            assert!(!main_url_allowed(&state, text), "{text}");
+        }
+        drop(capture);
+        let warnings = lines.warnings();
+        assert_eq!(warnings.len(), 5, "{warnings:#?}");
+        for line in &warnings {
+            for secret in ["s3cr3t", "alice", "hunter2"] {
+                assert!(!line.contains(secret), "{secret} in {line}");
+            }
+        }
+        assert!(
+            warnings[0].contains("https://example.com"),
+            "{}",
+            warnings[0]
+        );
+
+        state.remove_devserver("tail");
+        assert!(!main_url_allowed(&state, DEVSERVER_PAGE));
+    }
+
+    /// Home is the launcher on its proved origin, its bearer or not, and
+    /// the native Computers page; no other page, and not the launcher once
+    /// its listeners are unproved.
+    #[tokio::test]
+    async fn home_is_the_proved_launcher_or_the_computers_page() {
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        let computers = crate::computers_unavailable_url();
+        let mut bare = home.clone();
+        bare.set_query(None);
+        for page in [&home, &bare, &computers] {
+            assert!(main_is_home(&state, page), "{page}");
+        }
+        let elsewhere = url(&format!(
+            "http://{}/other",
+            state.embedded().unwrap().addr()
+        ));
+        for page in [
+            url(DEVSERVER_PAGE),
+            url("about:blank"),
+            crate::webview_cache::starting_url(),
+            elsewhere,
+        ] {
+            assert!(!main_is_home(&state, &page), "{page}");
+        }
+        state.listeners_proved.store(false, Ordering::Release);
+        assert!(!main_is_home(&state, &home));
+        assert!(main_is_home(&state, &computers));
+    }
+
+    /// An edit that moves a connected row's address answers for the row
+    /// after the teardown hook retired its connection: disconnected, not the
+    /// old connection reported for the new address.
+    #[test]
+    fn registry_update_answers_for_the_row_after_its_hook_retires_the_connection() {
+        use chan_server::DevserverRegistry;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let conns = Arc::new(crate::devserver::DevserverConns::default());
+        let hook_cell: Arc<std::sync::OnceLock<crate::config::DevserverRemoveHook>> =
+            Arc::new(std::sync::OnceLock::new());
+        let conns_for_hook = Arc::clone(&conns);
+        hook_cell
+            .set(Arc::new(move |id: &str| {
+                conns_for_hook.remove(id);
+                tauri::async_runtime::spawn(async {})
+            }))
+            .ok();
+        let reg = crate::config::DevserverConfigRegistry::new(
+            Arc::clone(&store),
+            Arc::clone(&hook_cell),
+            Arc::clone(&conns),
+            Arc::new(Mutex::new(std::collections::HashSet::new())),
+            Arc::new(crate::DevserverFeed::default()),
+            Arc::new(crate::gateway::GatewayManager::default()),
+        );
+        let input = |port: u16| chan_server::DevserverInput {
+            host: "127.0.0.1".into(),
+            port,
+            ..Default::default()
+        };
+        let id = reg.add(input(8787)).expect("add").id;
+        conns.set(
+            id.clone(),
+            crate::devserver::direct_conn("http://127.0.0.1:8787", "tok").unwrap(),
+        );
+        let entry = reg
+            .update(&id, input(8788))
+            .expect("update")
+            .expect("the row");
+        assert_eq!(entry.port, 8788);
+        assert_eq!(entry.status, chan_server::DevserverStatus::Disconnected);
+        assert!(!conns.is_connected(&id));
+    }
+
+    /// An edit that keeps the row's origin, and one whose save fails, leave
+    /// the connection alone and fire no teardown.
+    #[test]
+    fn registry_update_keeps_the_connection_on_a_same_origin_edit_or_a_failed_save() {
+        use chan_server::DevserverRegistry;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let conns = Arc::new(crate::devserver::DevserverConns::default());
+        let fired: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_cell: Arc<std::sync::OnceLock<crate::config::DevserverRemoveHook>> =
+            Arc::new(std::sync::OnceLock::new());
+        let (conns_for_hook, fired_for_hook) = (Arc::clone(&conns), Arc::clone(&fired));
+        hook_cell
+            .set(Arc::new(move |id: &str| {
+                fired_for_hook.lock().unwrap().push(id.to_string());
+                conns_for_hook.remove(id);
+                tauri::async_runtime::spawn(async {})
+            }))
+            .ok();
+        let reg = crate::config::DevserverConfigRegistry::new(
+            Arc::clone(&store),
+            Arc::clone(&hook_cell),
+            Arc::clone(&conns),
+            Arc::new(Mutex::new(std::collections::HashSet::new())),
+            Arc::new(crate::DevserverFeed::default()),
+            Arc::new(crate::gateway::GatewayManager::default()),
+        );
+        let input = |port: u16, label: &str| chan_server::DevserverInput {
+            host: "127.0.0.1".into(),
+            port,
+            label: Some(label.into()),
+            ..Default::default()
+        };
+        let id = reg.add(input(8787, "one")).expect("add").id;
+        conns.set(
+            id.clone(),
+            crate::devserver::direct_conn("http://127.0.0.1:8787", "tok").unwrap(),
+        );
+        let entry = reg
+            .update(&id, input(8787, "two"))
+            .expect("update")
+            .expect("the row");
+        assert_eq!(entry.status, chan_server::DevserverStatus::Connected);
+        store.lock().unwrap().fail_save_for_test(false, 0);
+        assert!(reg.update(&id, input(8788, "three")).is_err());
+        assert!(fired.lock().unwrap().is_empty());
+        assert!(conns.is_connected(&id));
+        let rows = store.lock().unwrap().get().unwrap().devservers;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].url.contains(":8787"), "{}", rows[0].url);
     }
 }

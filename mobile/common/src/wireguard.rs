@@ -1647,6 +1647,7 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
     });
 }
 
+#[cfg(test)]
 pub(crate) async fn navigate<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<crate::AppState>,
@@ -1666,6 +1667,7 @@ pub(crate) async fn navigate<R: tauri::Runtime>(
         NavigationFence {
             operation_epoch: epoch,
             reconnect: None,
+            opened: None,
         },
     )
     .await
@@ -1675,6 +1677,17 @@ pub(crate) async fn navigate<R: tauri::Runtime>(
 pub(crate) struct NavigationFence {
     pub operation_epoch: Option<u64>,
     pub reconnect: Option<(u64, u64)>,
+    pub opened: Option<OpenedConnection>,
+}
+
+/// The connection an Open looked up before it awaited the devserver: which
+/// registration it was, and the row's policy generation then. The Open
+/// navigates only while both still stand, so one that a disconnect or a
+/// replacement overtook leaves `"main"` and its recorded page alone.
+#[derive(Clone, Copy)]
+pub(crate) struct OpenedConnection {
+    pub serial: crate::devserver::ConnSerial,
+    pub generation: u64,
 }
 
 pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
@@ -1699,6 +1712,11 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
         let navigate = || {
             if queued.is_cancelled() {
                 return Err("gateway navigation expired".into());
+            }
+            if let Some(opened) = fence.opened {
+                if !state.devservers.is_serial(&id, opened.serial) {
+                    return Err("the devserver connection changed while opening".into());
+                }
             }
             let origin = url.origin().ascii_serialization();
             if let Some(access) = &access {
@@ -1740,7 +1758,14 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
             }
             Ok(())
         };
-        let result = if let Some((generation, _)) = fence.reconnect {
+        // Abandon and a disconnect move the generation under the same lock,
+        // so a navigation either lands first, where their teardown finds its
+        // page, or does not land at all.
+        let generation = fence
+            .reconnect
+            .map(|(generation, _)| generation)
+            .or(fence.opened.map(|opened| opened.generation));
+        let result = if let Some(generation) = generation {
             state
                 .at_native_policy_generation(&id, generation, navigate)
                 .ok_or_else(|| "the devserver connection was superseded".to_string())

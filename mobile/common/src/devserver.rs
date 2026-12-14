@@ -278,19 +278,41 @@ impl std::fmt::Debug for GatewaySession {
 ///
 /// Every entry carries the `Instant` it was registered, stamped inside `set`
 /// (the single chokepoint every registration site goes through) and read via
-/// `registered_elapsed` in tests. A re-`set` (token rotation) re-stamps it.
+/// `registered_elapsed` in tests. A re-`set` (token rotation) re-stamps it,
+/// and gives the entry a new [`ConnSerial`].
 #[derive(Default)]
 pub struct DevserverConns {
-    inner: Mutex<HashMap<String, (DevserverConn, Instant)>>,
+    inner: Mutex<HashMap<String, (DevserverConn, Instant, ConnSerial)>>,
+    serials: std::sync::atomic::AtomicU64,
 }
+
+/// Which `set` put a connection in the map. A later `set` for the same id is
+/// another connection, even one that dials the same address with the same
+/// token: work that started on the first must not land on the second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConnSerial(u64);
 
 impl DevserverConns {
     pub fn get(&self, id: &str) -> Option<DevserverConn> {
+        self.get_with_serial(id).map(|(conn, _)| conn)
+    }
+
+    /// The live connection for `id` and which registration it is.
+    pub(crate) fn get_with_serial(&self, id: &str) -> Option<(DevserverConn, ConnSerial)> {
         self.inner
             .lock()
             .unwrap()
             .get(id)
-            .map(|(conn, _)| conn.clone())
+            .map(|(conn, _, serial)| (conn.clone(), *serial))
+    }
+
+    /// Whether `id` is still connected through the registration `serial`.
+    pub(crate) fn is_serial(&self, id: &str, serial: ConnSerial) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|(_, _, current)| *current == serial)
     }
 
     /// Find the live `(devserver_id, conn)` entry pinned to `exact_origin`.
@@ -299,7 +321,7 @@ impl DevserverConns {
             .lock()
             .unwrap()
             .iter()
-            .find_map(|(id, (conn, _))| {
+            .find_map(|(id, (conn, _, _))| {
                 conn.gateway
                     .as_ref()
                     .is_some_and(|gw| gw.proxy_origin == exact_origin)
@@ -316,7 +338,7 @@ impl DevserverConns {
             .lock()
             .unwrap()
             .iter()
-            .find_map(|(id, (conn, _))| {
+            .find_map(|(id, (conn, _, _))| {
                 (conn_base_origin(conn) == exact_origin).then(|| (id.clone(), conn.clone()))
             })
     }
@@ -332,7 +354,7 @@ impl DevserverConns {
     /// by what it dials with.
     pub(crate) fn is_same_conn(&self, id: &str, conn: &DevserverConn) -> bool {
         let inner = self.inner.lock().unwrap();
-        let Some((current, _)) = inner.get(id) else {
+        let Some((current, _, _)) = inner.get(id) else {
             return false;
         };
         match (&current.gateway, &conn.gateway) {
@@ -348,14 +370,22 @@ impl DevserverConns {
     }
 
     pub fn set(&self, id: String, conn: DevserverConn) {
+        let serial = ConnSerial(
+            self.serials
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
         self.inner
             .lock()
             .unwrap()
-            .insert(id, (conn, Instant::now()));
+            .insert(id, (conn, Instant::now(), serial));
     }
 
     pub fn remove(&self, id: &str) -> Option<DevserverConn> {
-        self.inner.lock().unwrap().remove(id).map(|(conn, _)| conn)
+        self.inner
+            .lock()
+            .unwrap()
+            .remove(id)
+            .map(|(conn, _, _)| conn)
     }
 
     pub fn is_connected(&self, id: &str) -> bool {
@@ -370,7 +400,7 @@ impl DevserverConns {
             .lock()
             .unwrap()
             .get(id)
-            .map(|(_, registered)| registered.elapsed())
+            .map(|(_, registered, _)| registered.elapsed())
     }
 }
 
