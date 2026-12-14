@@ -57,8 +57,8 @@
   <section class="drafts-group" class:right-dock={rightDock} aria-label="Drafts">
     <div class="drafts-title">Drafts</div>
     <p class="drafts-note">
-      Drafts are kept outside the workspace. They are not in search or the graph until saved
-      to the workspace.
+      You can open drafts from Files or the workspace graph. They stay outside your project and
+      its search index until you save them into the workspace.
     </p>
     {#if drafts.preflight}
       <div class="drafts-banner" role="alert">

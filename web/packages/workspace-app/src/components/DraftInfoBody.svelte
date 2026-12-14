@@ -37,9 +37,9 @@
   </header>
   <h3 class="title" title={shown ?? heading}>{heading}</h3>
   <div class="drafts-notice" role="note">
-    <strong>Drafts are kept outside the workspace.</strong>
-    They are not in search or the graph until saved to the workspace. Save or discard a draft
-    from its editor tab.
+    <strong>You can open drafts from Files or the workspace graph.</strong>
+    They stay outside your project and its search index until you save them into the workspace.
+    Save or discard a draft from its editor tab.
   </div>
   {#if busy}
     <div class="draft-busy">This draft is busy.</div>

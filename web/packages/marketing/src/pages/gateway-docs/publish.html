@@ -41,6 +41,13 @@ chan devserver start --port 8787 \
 <section class="manual-block" id="dial-wireguard">
   <h2><a class="heading-anchor" href="#dial-wireguard">Dial in through WireGuard</a></h2>
   <p>A devserver can reach a gateway that sits behind a WireGuard peer. chan runs the peer inside the devserver's own process: no network interface, no host routes, no root and no VPN client.</p>
+  <p>A gateway with <a href="/gateway/wireguard/">WireGuard enrollment</a> hands the devserver its key, its address and the list of nodes. Name the gateway in place of a tunnel URL and a file; the first start enrolls. Enrolling needs the devserver's token in <code>CHAN_TUNNEL_TOKEN</code>, a token with the <code>tunnel</code> scope, which every token from the <strong>Tokens</strong> tab has.</p>
+  <div class="command-copy multiline" data-copy-block>
+    <code><span>$</span><b data-copy-value>export CHAN_TUNNEL_TOKEN=chan_pat_...
+chan devserver start --gateway https://gw.example.com</b></code>
+    {{copyButton}}
+  </div>
+  <p>To enroll ahead of the first start, run <code>chan devserver enroll --gateway https://gw.example.com</code>; later starts use the saved enrollment. <code>chan devserver enroll --help</code> lists its options, and <code>chan devserver --help</code> which services carry a tunnel. On a gateway that does not enroll, write the WireGuard file yourself and pass it with the tunnel URL:</p>
   <div class="command-copy multiline" data-copy-block>
     <code><span>$</span><b data-copy-value>chan devserver run \
   --tunnel-url https://proxy.example.com/v1/tunnel \

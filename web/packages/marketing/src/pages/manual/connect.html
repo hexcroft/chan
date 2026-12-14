@@ -7,7 +7,7 @@
   <h2><a class="heading-anchor" href="#can-do">What you can do</a></h2>
   <ul class="can-do">
     <li>Add a devserver with the script that reaches it: ssh, Eternal Terminal, Lima, WSL, or none.</li>
-    <li>Connect with one key. Chan Desktop reads the devserver's token, so you never copy it.</li>
+    <li>Connect with one key. A connect script, or a devserver on the local machine, gives Chan Desktop the token, so you never copy it.</li>
     <li>Open the devserver's terminals and workspaces as native windows.</li>
     <li>Disconnect, sleep, or quit, and find everything still running when you connect again.</li>
     <li>Script it all with <code>chan devserver</code>.</li>
@@ -37,6 +37,7 @@
           </tbody>
         </table>
       </div>
+      <p id="address-token"><strong>Which token does the Address need?</strong> With an ssh or Eternal Terminal <a href="#recipes">recipe</a>, none: the connect script supplies it. Connecting directly to another machine, paste its full address with the token, <code>http://host:8787/?t=TOKEN</code>. With no script and no token, only a loopback address such as <code>127.0.0.1:8787</code> connects, to the devserver on the local machine. When you edit a devserver that has a saved token and change the scheme, host or port, paste the new address's token, or end the address with an empty <code>?t=</code> to clear the saved one: the form refuses a bare new address. A new name, or a bare address with the same scheme, host and port, keeps the saved token.</p>
     </li>
     <li>
       <h3>Add and connect</h3>
@@ -161,8 +162,8 @@
     <ul>
       <li>Keep connect scripts in the foreground, as the form's tip says (<code>ssh -N</code>). A script that exits cleanly right after connecting, such as one that starts a background tunnel, leaves the connection up; one that exits cleanly later disconnects.</li>
       <li>A token in the Address is stored and wins over the one the script prints, so a script can be only the tunnel, such as <code>ssh -N -L ...</code>, to a devserver already running as a service. After <code>rotate-token</code>, edit the devserver and paste the new URL.</li>
-      <li>The stored token is never shown again. An edit with a bare <code>host:port</code> keeps it, and a URL with an empty <code>?t=</code> clears it.</li>
-      <li>With no script and no token, Chan Desktop reads the token and port of the devserver that shares its own chan home on the local machine.</li>
+      <li>The stored token is never shown again. <a href="#address-token">Which token does the Address need?</a> says which edits keep it.</li>
+      <li>On a loopback address with no script and no token, Chan Desktop reads the token and port of the devserver that shares its own chan home.</li>
       <li>Click a devserver's name on its card to edit it. A connected devserver's settings are read-only: disconnect first.</li>
       <li>While a dead control terminal is open, Connect stays off and says to close it first.</li>
       <li>A devserver whose window feed stays silent is marked unreachable on its card; disconnect and connect again.</li>

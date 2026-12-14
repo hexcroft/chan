@@ -84,7 +84,7 @@ describe("the Drafts group", () => {
 
     expect(target.querySelector(".drafts-title")?.textContent).toBe("Drafts");
     expect(target.querySelector(".drafts-note")?.textContent?.replace(/\s+/g, " ").trim()).toBe(
-      "Drafts are kept outside the workspace. They are not in search or the graph until saved to the workspace.",
+      "You can open drafts from Files or the workspace graph. They stay outside your project and its search index until you save them into the workspace.",
     );
     expect(names(target)).toEqual(["untitled", "sketch"]);
     const marks = [...target.querySelectorAll(".draft-row")].map((el) => el.querySelector(".draft-mark") !== null);

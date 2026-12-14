@@ -26,8 +26,8 @@
       <tbody>
         <tr><td><code>add PATH</code></td><td>Registers a directory without serving it. <code>--semantic-search</code> turns on semantic search for it.</td><td><a href="/manual/workspaces/#open">Workspaces</a></td></tr>
         <tr><td><code>ls</code></td><td>Lists the registered workspaces, most recent first, with each one's key. Takes <code>--json</code>.</td><td><a href="/manual/workspaces/#list">Workspaces</a></td></tr>
-        <tr><td><code>serve</code>, <code>close</code></td><td>The same as <code>chan serve</code> and <code>chan close</code>.</td><td></td></tr>
-        <tr><td><code>forget PATH</code></td><td>Stops serving a workspace, unregisters it, and deletes chan's data for it. Your files stay.</td><td><a href="/manual/workspaces/#list">Workspaces</a></td></tr>
+        <tr><td><code>serve</code>, <code>close</code></td><td>The same as <code>chan serve</code> and <code>chan close</code>, except that only <code>chan close</code> takes <code>--forget</code>.</td><td></td></tr>
+        <tr><td><code>forget PATH</code></td><td>Stops serving a workspace, unregisters it, and deletes chan's data for it. Your files stay. Refuses while recovered edits or drafts with text remain.</td><td><a href="/manual/workspaces/#unsaved-work">Unsaved work</a></td></tr>
         <tr><td><code>index rebuild PATH</code></td><td>Builds the search index and graph again.</td><td><a href="/manual/dashboard/#index">Index</a></td></tr>
         <tr><td><code>index download-model</code>, <code>list-models</code>, <code>set-model</code>, <code>enable-semantic</code>, <code>disable-semantic</code>, <code>status</code></td><td>Fetch, list and choose the embedding model, turn a workspace's semantic search on or off, and report it.</td><td><a href="/manual/dashboard/#semantic-search">Semantic search</a></td></tr>
         <tr><td><code>reports enable</code>, <code>reports disable</code></td><td>Turn a workspace's code reports on or off, named with <code>--path PATH</code>. Off deletes the report and asks first; <code>-y</code> skips the question.</td><td><a href="/manual/files/#code-reports">Code reports</a></td></tr>
@@ -53,6 +53,7 @@
         <tr><td><code>status</code></td><td>Prints the service's state and, in a terminal or with <code>--url</code>, its URL with the token.</td><td><a href="/manual/devserver/#token">The token</a></td></tr>
         <tr><td><code>join</code></td><td>Starts the service if it is down and stays attached until <kbd>Ctrl+C</kbd>. Connect scripts run it.</td><td><a href="/manual/devserver/#token">The token</a></td></tr>
         <tr><td><code>rotate-token</code></td><td>Replaces the token and prints the new URL.</td><td><a href="/manual/devserver/#token">The token</a></td></tr>
+        <tr><td><code>enroll --gateway URL</code></td><td>Enrolls this devserver's WireGuard key with a gateway, using the <code>tunnel</code> token in <code>CHAN_TUNNEL_TOKEN</code>. <code>start --gateway URL</code> enrolls on its first start.</td><td><a href="/gateway/publish/#dial-wireguard">Publish a devserver</a></td></tr>
         <tr><td><code>register URL</code></td><td>Adds a devserver to the Computers screen without connecting. <code>--name</code> and <code>--script</code> fill the form's Name and Connect script.</td><td><a href="/manual/connect/#cli">Connect</a></td></tr>
         <tr><td><code>ls</code></td><td>Lists the devservers on the Computers screen with their state. Takes <code>--json</code>.</td><td><a href="/manual/connect/#cli">Connect</a></td></tr>
         <tr><td><code>connect NAME</code>, <code>disconnect NAME</code></td><td>Connect to a devserver, or drop the connection; it keeps running.</td><td><a href="/manual/connect/#cli">Connect</a></td></tr>
