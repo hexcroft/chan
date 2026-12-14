@@ -434,7 +434,7 @@ function changedLineRuns(a: readonly string[], b: readonly string[]): { fromA: n
 /// A line goes with the newline after it, and a run that reaches the end of
 /// the text goes with the newline before each line, as the last line has
 /// none after it.
-function lineChange(from: string, to: string): ChangeSet {
+export function lineChange(from: string, to: string): ChangeSet {
   const a = from.split("\n");
   const b = to.split("\n");
   const starts: number[] = [0];
