@@ -1,33 +1,62 @@
 use super::*;
 use crate::terminal_sessions::{CloseReason, CreateOptions, SessionEvent};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Mutex;
 use tower::ServiceExt;
+
+const CHILD: &str = "CHAN_TEST_SOCKET_DIAGNOSTIC";
 
 /// Environment-sensitive builders run in a child so caches and discovery
 /// cannot inherit another test's home or control socket.
 pub(crate) async fn isolated_child(test: &str, long: bool) -> Option<std::process::Output> {
-    const CHILD: &str = "CHAN_TEST_SOCKET_DIAGNOSTIC";
-    if std::env::var(CHILD).ok().as_deref() == Some(test) {
+    if in_child(test) {
         return None;
     }
+    let runtime_root = short_runtime_root();
+    let runtime = if long {
+        runtime_root.path().join("\u{e9}".repeat(60))
+    } else {
+        runtime_root.path().join("run")
+    };
+    private_dir(&runtime);
+    Some(run_child(test, &runtime).await)
+}
+
+fn in_child(test: &str) -> bool {
+    std::env::var(CHILD).ok().as_deref() == Some(test)
+}
+
+fn short_runtime_root() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("chan-sock-")
+        .tempdir_in("/tmp")
+        .expect("short runtime root")
+}
+
+fn private_dir(dir: &Path) {
+    std::fs::create_dir(dir).expect("runtime directory");
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// In a child whose assertions read the runtime directory its parent gave
+/// it, bind there: make it the process override before anything resolves
+/// one. Any other child binds in a private directory of its own.
+pub(crate) fn bind_in_the_given_runtime_dir() {
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").expect("given runtime dir"));
+    chan_shell::set_runtime_dir_override(runtime)
+        .expect("the runtime directory resolved before the child chose it");
+}
+
+/// Re-run `test` alone in a child with a home of its own and `runtime` as its
+/// `$XDG_RUNTIME_DIR`, and require that it ran and passed.
+async fn run_child(test: &str, runtime: &Path) -> std::process::Output {
     // Capture libtest's caller before awaiting, independently of the selector.
     let caller = std::thread::current()
         .name()
         .expect("libtest caller name")
         .to_owned();
     let home = tempfile::tempdir().expect("isolated home");
-    let runtime_root = tempfile::Builder::new()
-        .prefix("chan-sock-")
-        .tempdir_in("/tmp")
-        .expect("short runtime root");
-    let runtime = if long {
-        runtime_root.path().join("\u{e9}".repeat(60))
-    } else {
-        runtime_root.path().join("run")
-    };
-    std::fs::create_dir(&runtime).expect("runtime directory");
-    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
     let output =
         tokio::time::timeout(
             Duration::from_secs(60),
@@ -41,7 +70,7 @@ pub(crate) async fn isolated_child(test: &str, long: bool) -> Option<std::proces
                 .env("HOME", home.path())
                 .env("CHAN_HOME", home.path().join("chan"))
                 .env("XDG_CONFIG_HOME", home.path().join("config"))
-                .env("XDG_RUNTIME_DIR", &runtime)
+                .env("XDG_RUNTIME_DIR", runtime)
                 .env("SHELL", "/bin/sh")
                 .kill_on_drop(true)
                 .output(),
@@ -69,13 +98,119 @@ pub(crate) async fn isolated_child(test: &str, long: bool) -> Option<std::proces
         String::from_utf8_lossy(&output.stdout)
     );
     eprint!("{}", String::from_utf8_lossy(&output.stderr));
-    Some(output)
+    output
 }
 
 #[tokio::test]
 #[should_panic(expected = "socket diagnostic child did not run one test")]
 async fn diagnostic_child_requires_one_test() {
     isolated_child("control_socket_diagnostics_tests::no_such_test", false).await;
+}
+
+/// Whatever runtime directory a test process inherits, a server it builds
+/// binds its control and MCP sockets in the process's private directory, and
+/// no entry comes or goes in the inherited one.
+#[tokio::test]
+async fn a_test_server_binds_in_a_private_runtime_dir_and_leaves_the_inherited_one_untouched() {
+    const TEST: &str = "control_socket_diagnostics_tests::\
+        a_test_server_binds_in_a_private_runtime_dir_and_leaves_the_inherited_one_untouched";
+    if in_child(TEST) {
+        private_runtime_dir_case().await;
+        return;
+    }
+    let runtime_root = short_runtime_root();
+    let inherited = runtime_root.path().join("run");
+    private_dir(&inherited);
+    // A socket unlinks itself when its server stops, leaving the directory
+    // empty; its mtime still moves past this.
+    let past = std::time::UNIX_EPOCH + Duration::from_secs(24 * 60 * 60);
+    std::fs::File::open(&inherited)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(past))
+        .unwrap();
+    run_child(TEST, &inherited).await;
+    let left: Vec<_> = std::fs::read_dir(&inherited)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(
+        left.is_empty(),
+        "the child left {left:?} in its inherited runtime directory"
+    );
+    assert_eq!(
+        std::fs::metadata(&inherited).unwrap().modified().unwrap(),
+        past,
+        "an entry came and went in the child's inherited runtime directory"
+    );
+}
+
+async fn private_runtime_dir_case() {
+    use std::os::unix::fs::FileTypeExt;
+
+    let home = PathBuf::from(std::env::var_os("CHAN_HOME").unwrap());
+    let inherited = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+    let root = home.join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    let library = Library::open_at(home.join("library.toml")).unwrap();
+    library.register_workspace(&root).unwrap();
+    let workspace = library.open_workspace(&root).unwrap();
+    workspace.stop_open_recovery();
+    let mut tenant = crate::route_builder()
+        .build_workspace(
+            library,
+            workspace,
+            &ServeConfig {
+                addr: ([127, 0, 0, 1], 0).into(),
+                prefix: "/private-runtime".into(),
+                no_token: true,
+                idle_timeout: None,
+                open_browser: false,
+                search_aggression: None,
+                settings_disabled: false,
+                verbose: false,
+            },
+            DesktopBridge::default(),
+            chan_library::UnserveMode::Standalone,
+            None,
+        )
+        .await
+        .expect("workspace tenant starts");
+    // Asked only after the build, so the build alone chose the directory.
+    let private = chan_shell::isolate_runtime_dir_for_tests();
+    let sockets: Vec<PathBuf> = std::fs::read_dir(private)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_socket())
+        .map(|entry| entry.path())
+        .collect();
+    for prefix in ["chan-control-", "chan-mcp-"] {
+        let bound: Vec<_> = sockets
+            .iter()
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(prefix)
+            })
+            .collect();
+        assert_eq!(
+            bound.len(),
+            1,
+            "one {prefix}* socket in the private directory {}: {sockets:?}",
+            private.display()
+        );
+        assert_eq!(bound[0].parent(), Some(private));
+    }
+    assert_ne!(
+        private, inherited,
+        "the private directory is the inherited one"
+    );
+    assert_ne!(
+        private,
+        chan_shell::control_socket_fallback_dir_at(Path::new("/tmp")),
+        "the private directory is the per-user fallback"
+    );
+    tenant.tasks.shutdown().await;
 }
 
 #[test]
@@ -197,6 +332,7 @@ async fn serving_and_terminal(artifacts: &mut AppArtifacts) -> (axum::http::Stat
 }
 
 async fn run_tenant_case(long: bool) {
+    bind_in_the_given_runtime_dir();
     let events = Arc::new(Mutex::new(Vec::new()));
     tracing::subscriber::set_global_default(Capture(events.clone())).unwrap();
     let home = PathBuf::from(std::env::var_os("CHAN_HOME").unwrap());
@@ -436,7 +572,7 @@ async fn refused_directory_case(test: &str, case: RefusedDirectory) {
             dir.display()
         ),
     };
-    mcp_bridge::TEST_SOCKET_DIR.set(dir.clone()).unwrap();
+    chan_shell::set_runtime_dir_override(dir.clone()).unwrap();
     let library = Library::open_at(home.join("library.toml")).unwrap();
     for identity in [Some("refused-directory".to_owned()), None] {
         events.lock().unwrap().clear();
@@ -559,7 +695,7 @@ async fn non_utf8_bound_path_has_no_failure_report() {
     let dir = runtime.join(std::ffi::OsString::from_vec(vec![0xff]));
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    mcp_bridge::TEST_SOCKET_DIR.set(dir).unwrap();
+    chan_shell::set_runtime_dir_override(dir).unwrap();
     let library = Library::open_at(home.join("library.toml")).unwrap();
     for identity in [Some("non-utf8-path".to_owned()), None] {
         events.lock().unwrap().clear();
@@ -634,7 +770,7 @@ async fn mcp_bound_path_case(test: &str, non_utf8: bool) {
     };
     std::fs::create_dir(&dir).unwrap();
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    mcp_bridge::TEST_SOCKET_DIR.set(dir.clone()).unwrap();
+    chan_shell::set_runtime_dir_override(dir.clone()).unwrap();
     let root = home.join("workspace");
     std::fs::create_dir_all(&root).unwrap();
     let library = Library::open_at(home.join("library.toml")).unwrap();

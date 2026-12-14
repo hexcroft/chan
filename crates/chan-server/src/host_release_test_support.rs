@@ -62,10 +62,18 @@ pub(crate) fn isolated(suffix: &str) -> bool {
 
     const CHILD: &str = "CHAN_TEST_HOST_RELEASE_CHILD";
     if std::env::var(CHILD).as_deref() == Ok(suffix) {
+        // Resolved before the private directory is asked for, so only the
+        // servers' own isolation can make the two equal.
+        let bound = crate::mcp_bridge::unix_socket_dir();
+        let private = chan_shell::isolate_runtime_dir_for_tests();
         assert_eq!(
-            Some(crate::mcp_bridge::unix_socket_dir()),
-            std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from),
-            "the isolated case's servers would bind outside its own runtime dir"
+            bound, private,
+            "the isolated case's servers would bind outside its own private runtime dir"
+        );
+        assert_ne!(
+            std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+            Some(private.as_os_str()),
+            "the isolated case's private runtime dir is the one its parent gave it"
         );
         return false;
     }
@@ -140,8 +148,9 @@ pub(crate) fn isolated(suffix: &str) -> bool {
     true
 }
 
-/// The child's XDG_RUNTIME_DIR, where its servers bind their sockets. It must
-/// be private: a server rejects any other runtime dir and binds in the shared
+/// The child's XDG_RUNTIME_DIR. Its servers bind in a private directory of
+/// their own, and one that missed it would bind here, so this one is
+/// owner-only too: a runtime dir that is not 0700 is rejected for the shared
 /// per-user fallback, `/tmp/chan-control-<uid>`, beside the person's own
 /// running Chan.
 fn isolated_runtime_dir() -> tempfile::TempDir {

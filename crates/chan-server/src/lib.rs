@@ -1719,6 +1719,20 @@ pub fn route_builder() -> Arc<dyn chan_library::TenantBuilder> {
     })
 }
 
+/// Give this process a private runtime directory for the control, MCP,
+/// desktop handoff and devserver discovery sockets of every server it builds,
+/// and for the sockets its clients look for. Crates that embed chan-server
+/// (the desktop and the phone app) call this from their test helpers, so
+/// servers their tests build never bind beside, or probe, the developer's
+/// running chan; chan-server's own tests isolate themselves. Test code only:
+/// the directory replaces `$XDG_RUNTIME_DIR` for the rest of the process. Does
+/// nothing off unix, where endpoints are named pipes.
+#[doc(hidden)]
+pub fn isolate_test_runtime_dir() {
+    #[cfg(unix)]
+    chan_shell::isolate_runtime_dir_for_tests();
+}
+
 /// Phone hosts do not construct local workspace or terminal HTTP tenants.
 pub fn phone_route_builder() -> Arc<dyn chan_library::TenantBuilder> {
     Arc::new(PhoneRouteBuilder {

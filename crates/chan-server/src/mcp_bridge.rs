@@ -59,47 +59,33 @@ pub(crate) fn pick_named_socket_path(name: &str) -> PathBuf {
     ))
 }
 
+/// The runtime directory chan-shell resolves for this process (its override,
+/// else `$XDG_RUNTIME_DIR` as given), which the desktop handoff endpoint and
+/// devserver discovery place their sockets from.
 #[cfg(unix)]
-fn xdg_runtime_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
+pub(crate) fn runtime_dir() -> Option<PathBuf> {
+    isolate_tests();
+    chan_shell::runtime_dir()
 }
 
+/// Where this process binds its control and MCP sockets: chan-shell's control
+/// socket directory. A rejected directory is logged; the bind refuses an
+/// unsafe fallback with its own diagnostic.
 #[cfg(unix)]
 pub(crate) fn unix_socket_dir() -> PathBuf {
-    #[cfg(test)]
-    if let Some(dir) = TEST_SOCKET_DIR.get() {
-        return dir.clone();
-    }
-    let xdg = xdg_runtime_dir();
-    unix_socket_dir_from(xdg.as_deref(), Path::new("/tmp"))
+    isolate_tests();
+    chan_shell::control_socket_dir(|err| tracing::warn!("local socket directory rejected: {err}"))
 }
 
-// Only isolated diagnostic children set this; the real bind still validates it.
-#[cfg(all(test, unix))]
-pub(crate) static TEST_SOCKET_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-
+/// chan-server's own tests place and search every local endpoint in a private
+/// directory of their process, so a test server never binds beside, and a
+/// test client never probes, the developer's running chan. The directory is
+/// made on first use, so a re-run test child that set its own override first
+/// keeps that one.
 #[cfg(unix)]
-fn unix_socket_dir_from(xdg: Option<&Path>, fallback_root: &Path) -> PathBuf {
-    let fallback = chan_shell::control_socket_fallback_dir_at(fallback_root);
-    if let Some(dir) = xdg {
-        match chan_shell::validate_control_socket_dir(dir) {
-            Ok(()) => return dir.to_path_buf(),
-            Err(err) => tracing::warn!(
-                "local socket directory {} rejected: {err}; using {}",
-                dir.display(),
-                fallback.display()
-            ),
-        }
-    }
-    if let Err(err) = chan_shell::ensure_control_socket_dir(&fallback) {
-        tracing::warn!(
-            "local socket fallback directory {} rejected: {err}",
-            fallback.display()
-        );
-    }
-    fallback
+fn isolate_tests() {
+    #[cfg(test)]
+    chan_shell::isolate_runtime_dir_for_tests();
 }
 
 #[cfg(windows)]
@@ -187,35 +173,51 @@ async fn connect_owner_socket(socket: &Path) -> std::io::Result<transport::Clien
     transport::connect(socket).await
 }
 
+/// Every directory a server may have bound its MCP socket in: the configured
+/// socket's own, then the directories chan-shell searches for servers of this
+/// process's environment (the override; else a valid runtime directory alone;
+/// else the private fallback when it exists and validates). Nothing is
+/// created; the candidate search validates each directory again.
 #[cfg(unix)]
 fn mcp_socket_fallback_dirs(socket: &Path) -> Vec<PathBuf> {
-    let xdg = xdg_runtime_dir();
-    mcp_socket_fallback_dirs_from(socket, xdg.as_deref(), Path::new("/tmp"))
+    isolate_tests();
+    socket_dir_then(
+        socket,
+        chan_shell::control_socket_search_dirs(report_search_dir),
+    )
 }
 
-/// Every directory a server may have bound its MCP socket in: the configured
-/// socket's own, the runtime directory, and the private fallback a server
-/// started without a usable runtime directory binds in. The list only names
-/// them and creates nothing; the candidate search validates each directory
-/// and skips one that is missing or unsafe.
-#[cfg(unix)]
+/// [`mcp_socket_fallback_dirs`] without the override, for a given
+/// `$XDG_RUNTIME_DIR` and fallback parent.
+#[cfg(all(test, unix))]
 fn mcp_socket_fallback_dirs_from(
     socket: &Path,
     xdg: Option<&Path>,
     fallback_root: &Path,
 ) -> Vec<PathBuf> {
+    socket_dir_then(
+        socket,
+        chan_shell::control_socket_search_dirs_at(xdg, fallback_root, report_search_dir),
+    )
+}
+
+#[cfg(unix)]
+fn socket_dir_then(socket: &Path, search: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(parent) = socket.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         push_unique_path(&mut dirs, parent.to_path_buf());
     }
-    if let Some(dir) = xdg {
-        push_unique_path(&mut dirs, dir.to_path_buf());
+    for dir in search {
+        push_unique_path(&mut dirs, dir);
     }
-    push_unique_path(
-        &mut dirs,
-        chan_shell::control_socket_fallback_dir_at(fallback_root),
-    );
     dirs
+}
+
+/// The proxy's stdout carries the MCP stream, so a rejected search directory
+/// goes to the log alone.
+#[cfg(unix)]
+fn report_search_dir(err: &std::io::Error) {
+    tracing::warn!("MCP socket search directory rejected: {err}");
 }
 
 #[cfg(unix)]
@@ -427,60 +429,18 @@ mod tests {
         Ok(dir)
     }
 
-    #[test]
-    fn absent_xdg_creates_and_uses_an_owner_only_fallback() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = private_tempdir().unwrap();
-        let dir = unix_socket_dir_from(None, root.path());
-        assert_eq!(
-            dir,
-            root.path().join(format!(
-                "chan-control-{}",
-                rustix::process::geteuid().as_raw()
-            ))
-        );
-        assert_eq!(
-            std::fs::symlink_metadata(&dir)
-                .expect("fallback directory was not created")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-    }
-
-    #[test]
-    fn invalid_xdg_uses_the_owner_only_fallback() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = private_tempdir().unwrap();
-        let xdg = root.path().join("unsafe-xdg");
-        std::fs::create_dir(&xdg).unwrap();
-        std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let dir = unix_socket_dir_from(Some(&xdg), root.path());
-        assert_ne!(dir, xdg, "selected a writable XDG directory");
-        assert!(dir.starts_with(root.path()));
-        assert_eq!(
-            std::fs::symlink_metadata(&dir)
-                .expect("fallback directory was not created")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-    }
-
     #[tokio::test]
     async fn rejected_fallback_does_not_bind_an_endpoint() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = private_tempdir().unwrap();
         let fallback = chan_shell::control_socket_fallback_dir_at(root.path());
         std::fs::create_dir(&fallback).unwrap();
         std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let selected = unix_socket_dir_from(None, root.path());
+        let mut rejected = Vec::new();
+        let selected = chan_shell::control_socket_dir_at(None, root.path(), |err| {
+            rejected.push(err.to_string())
+        });
         assert_eq!(selected, fallback);
+        assert_eq!(rejected.len(), 1, "{rejected:?}");
         let socket = selected.join("chan-mcp-refused.sock");
         let error = match start(socket.clone(), || async { None }) {
             Ok(_) => panic!("bound an MCP endpoint in an unsafe fallback"),
@@ -495,9 +455,10 @@ mod tests {
         let xdg = private_tempdir().unwrap();
         let root = private_tempdir().unwrap();
         assert_eq!(
-            unix_socket_dir_from(Some(xdg.path()), root.path()),
+            chan_shell::control_socket_dir_at(Some(xdg.path()), root.path(), |err| panic!("{err}")),
             xdg.path()
         );
+        assert!(!chan_shell::control_socket_fallback_dir_at(root.path()).exists());
         let path = xdg.path().join("chan-control-systemd.sock");
         let _listener = start(path.clone(), || async { None }).unwrap();
         assert!(path.exists());
@@ -1105,42 +1066,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_connect_finds_a_fallback_server_from_a_valid_runtime_directory() {
-        let xdg = private_tempdir().unwrap();
+    async fn proxy_connect_searches_the_fallback_only_without_a_valid_runtime_directory() {
         let root = private_tempdir().unwrap();
         let fallback = chan_shell::control_socket_fallback_dir_at(root.path());
         chan_shell::ensure_control_socket_dir(&fallback).unwrap();
         let live = fallback.join("chan-mcp-live.sock");
         let listener = tokio::net::UnixListener::bind(&live).unwrap();
-        let accept = tokio::spawn(async move {
-            let _ = listener.accept().await.unwrap();
-        });
+        let unsafe_xdg = root.path().join("unsafe-runtime");
+        std::fs::create_dir(&unsafe_xdg).unwrap();
+        std::fs::set_permissions(&unsafe_xdg, std::fs::Permissions::from_mode(0o777)).unwrap();
 
+        // A server of a valid runtime directory's environment binds in it,
+        // never in the fallback, so a live socket there is not this proxy's.
+        let xdg = private_tempdir().unwrap();
         let stale = xdg.path().join("chan-mcp-stale.sock");
         let dirs = mcp_socket_fallback_dirs_from(&stale, Some(xdg.path()), root.path());
-        let client = connect_mcp_in(&stale, dirs).await.unwrap();
-        drop(client);
-        accept.await.unwrap();
+        let refused = connect_mcp_in(&stale, dirs).await;
+        assert!(
+            refused.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            "the proxy left a valid runtime directory for the fallback"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err(),
+            "the fallback server was reached"
+        );
+
+        let configured = private_tempdir().unwrap();
+        let stale = configured.path().join("chan-mcp-stale.sock");
+        for xdg in [None, Some(unsafe_xdg.as_path())] {
+            let dirs = mcp_socket_fallback_dirs_from(&stale, xdg, root.path());
+            let client = connect_mcp_in(&stale, dirs).await.unwrap();
+            let _ = tokio::time::timeout(HANG_GUARD, listener.accept())
+                .await
+                .expect("the fallback server was not reached")
+                .unwrap();
+            drop(client);
+        }
     }
 
     #[test]
-    fn fallback_dirs_name_the_configured_runtime_and_private_directories_once() {
+    fn fallback_dirs_name_the_configured_directory_then_the_searched_ones_once() {
         let root = private_tempdir().unwrap();
+        let configured = Path::new("/configured");
         let xdg = root.path().join("runtime");
+        std::fs::create_dir(&xdg).unwrap();
+        std::fs::set_permissions(&xdg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let unsafe_xdg = root.path().join("unsafe-runtime");
+        std::fs::create_dir(&unsafe_xdg).unwrap();
+        std::fs::set_permissions(&unsafe_xdg, std::fs::Permissions::from_mode(0o777)).unwrap();
         let fallback = chan_shell::control_socket_fallback_dir_at(root.path());
-        let (configured, xdg, fallback) =
-            (Path::new("/configured"), xdg.as_path(), fallback.as_path());
         let dirs = |socket_dir: &Path, xdg: Option<&Path>| {
             mcp_socket_fallback_dirs_from(&socket_dir.join("chan-mcp-old.sock"), xdg, root.path())
         };
-        assert_eq!(dirs(configured, Some(xdg)), [configured, xdg, fallback]);
-        assert_eq!(dirs(configured, None), [configured, fallback]);
-        assert_eq!(dirs(xdg, Some(xdg)), [xdg, fallback]);
-        assert_eq!(dirs(fallback, None), [fallback]);
+
+        assert_eq!(dirs(configured, None), [configured]);
         assert!(
             !fallback.exists(),
             "naming the directories created {}",
             fallback.display()
         );
+
+        chan_shell::ensure_control_socket_dir(&fallback).unwrap();
+        let (xdg, unsafe_xdg, fallback) = (xdg.as_path(), unsafe_xdg.as_path(), fallback.as_path());
+        assert_eq!(dirs(configured, Some(xdg)), [configured, xdg]);
+        assert_eq!(dirs(xdg, Some(xdg)), [xdg]);
+        assert_eq!(dirs(configured, None), [configured, fallback]);
+        assert_eq!(dirs(configured, Some(unsafe_xdg)), [configured, fallback]);
+        assert_eq!(dirs(fallback, None), [fallback]);
     }
 }
