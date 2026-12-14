@@ -10,7 +10,7 @@
   import Modal from "./Modal.svelte";
   import DevserverForm from "./DevserverForm.svelte";
   import GatewayForm from "./GatewayForm.svelte";
-  import { SquareTerminal } from "@lucide/svelte";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import { closeDialog, dialog } from "../state/dialog.svelte";
   import { addLocalWorkspace, pickFolder } from "../state/library.svelte";
   import { hasDesktopBridge, readOnly } from "../state/capabilities";

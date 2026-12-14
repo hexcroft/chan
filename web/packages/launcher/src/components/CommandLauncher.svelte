@@ -30,35 +30,33 @@
     type ComputersWorkspace,
     type WindowActionId,
   } from "@chan/web-shared/computers-deck";
-  import {
-    AppWindow,
-    ArrowRightLeft,
-    Columns3,
-    Copy,
-    ExternalLink,
-    Eye,
-    EyeOff,
-    Focus,
-    Folder,
-    Layers,
-    LogOut,
-    Monitor,
-    MonitorCog,
-    Moon,
-    PanelsTopLeft,
-    Pencil,
-    Plug,
-    Plus,
-    Power,
-    RotateCw,
-    Server,
-    ShieldOff,
-    SquareCheckBig,
-    SquareTerminal,
-    Sun,
-    Unplug,
-    X,
-  } from "@lucide/svelte";
+  import AppWindow from "@lucide/svelte/icons/app-window";
+  import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
+  import Columns3 from "@lucide/svelte/icons/columns-3";
+  import Copy from "@lucide/svelte/icons/copy";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import Eye from "@lucide/svelte/icons/eye";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import Focus from "@lucide/svelte/icons/focus";
+  import Folder from "@lucide/svelte/icons/folder";
+  import Layers from "@lucide/svelte/icons/layers";
+  import LogOut from "@lucide/svelte/icons/log-out";
+  import Monitor from "@lucide/svelte/icons/monitor";
+  import MonitorCog from "@lucide/svelte/icons/monitor-cog";
+  import Moon from "@lucide/svelte/icons/moon";
+  import PanelsTopLeft from "@lucide/svelte/icons/panels-top-left";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import Plug from "@lucide/svelte/icons/plug";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Power from "@lucide/svelte/icons/power";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
+  import Server from "@lucide/svelte/icons/server";
+  import ShieldOff from "@lucide/svelte/icons/shield-off";
+  import SquareCheckBig from "@lucide/svelte/icons/square-check-big";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import Sun from "@lucide/svelte/icons/sun";
+  import Unplug from "@lucide/svelte/icons/unplug";
+  import X from "@lucide/svelte/icons/x";
   import { workspaceCondition } from "../api/library";
   import type {
     DevserverEntry,

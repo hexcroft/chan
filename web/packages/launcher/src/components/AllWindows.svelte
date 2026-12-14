@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { PanelsTopLeft } from "@lucide/svelte";
+  import PanelsTopLeft from "@lucide/svelte/icons/panels-top-left";
   import WindowRow from "./WindowRow.svelte";
   import { windowOverview, type MachineTree } from "../lib/machineTree";
   import { rootName } from "../lib/windowLabel";

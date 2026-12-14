@@ -20,7 +20,12 @@
   // the devserver identity row's machine icon turned red (Library.svelte), not a
   // pill on this row.
   import { tick, type Snippet } from "svelte";
-  import { AppWindow, ExternalLink, Eye, EyeOff, Focus, SquareTerminal } from "@lucide/svelte";
+  import AppWindow from "@lucide/svelte/icons/app-window";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import Eye from "@lucide/svelte/icons/eye";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import Focus from "@lucide/svelte/icons/focus";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import {
     focusWindow,
     toggleWindow,

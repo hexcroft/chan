@@ -7,7 +7,8 @@
   // open-terminal lives in each machine header, so the top bar stays the
   // global chrome: title + command launcher + select. The command launcher
   // lists machines and gateways alike, so its button sits on both screens.
-  import { Command, SquareCheckBig } from "@lucide/svelte";
+  import Command from "@lucide/svelte/icons/command";
+  import SquareCheckBig from "@lucide/svelte/icons/square-check-big";
   import { selection, toggleSelectMode } from "../state/selection.svelte";
   import { readOnly, hasDesktopBridge } from "../state/capabilities";
   import { screen, toggleScreen } from "../state/screen.svelte";

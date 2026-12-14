@@ -3,7 +3,7 @@
   // New/Edit dialog mounted while open. Data loads on mount and the tree stays
   // live through the window-watch subscription.
   import { onMount } from "svelte";
-  import { RotateCw } from "@lucide/svelte";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
   import TopBar from "./components/TopBar.svelte";
   import PlasmaBackground from "./components/PlasmaBackground.svelte";
   import { DEFAULT_WAVE_SPEED } from "./lib/plasmaBackground";

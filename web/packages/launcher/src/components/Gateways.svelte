@@ -23,7 +23,12 @@
   // (Carousel): the gateways sorted by name, then the Add gateway card, which
   // turns over to the gateway form. Other surfaces list the badges one under
   // another.
-  import { ArrowRightLeft, Copy, LoaderCircle, Pencil, Plug, Unplug } from "@lucide/svelte";
+  import ArrowRightLeft from "@lucide/svelte/icons/arrow-right-left";
+  import Copy from "@lucide/svelte/icons/copy";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import Plug from "@lucide/svelte/icons/plug";
+  import Unplug from "@lucide/svelte/icons/unplug";
   import Carousel from "./Carousel.svelte";
   import AddCard from "./AddCard.svelte";
   import GatewayForm from "./GatewayForm.svelte";

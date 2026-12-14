@@ -35,7 +35,8 @@
   import { dialog } from "../state/dialog.svelte";
   import { confirm } from "../state/confirm.svelte";
   import { activeCommandLauncherDraft } from "../state/commandLauncher.svelte";
-  import { ChevronLeft, ChevronRight } from "@lucide/svelte";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import { decks, showCard, type DeckName } from "../state/deck.svelte";
   import {
     HIDE_BEYOND_DEG,

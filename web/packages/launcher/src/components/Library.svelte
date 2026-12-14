@@ -20,25 +20,23 @@
   // connections, a Connecting card while windows wait for their machine, and
   // the Add devserver card last. Other surfaces list the cards one under
   // another.
-  import {
-    AppWindow,
-    ChevronRight,
-    CircleAlert,
-    Columns3,
-    EyeOff,
-    FolderPlus,
-    Globe,
-    House,
-    LoaderCircle,
-    CircleQuestionMark,
-    Lock,
-    Pencil,
-    Plug,
-    Power,
-    SquareTerminal,
-    ShieldOff,
-    Unplug,
-  } from "@lucide/svelte";
+  import AppWindow from "@lucide/svelte/icons/app-window";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import Columns3 from "@lucide/svelte/icons/columns-3";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import FolderPlus from "@lucide/svelte/icons/folder-plus";
+  import Globe from "@lucide/svelte/icons/globe";
+  import House from "@lucide/svelte/icons/house";
+  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import CircleQuestionMark from "@lucide/svelte/icons/circle-question-mark";
+  import Lock from "@lucide/svelte/icons/lock";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import Plug from "@lucide/svelte/icons/plug";
+  import Power from "@lucide/svelte/icons/power";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import ShieldOff from "@lucide/svelte/icons/shield-off";
+  import Unplug from "@lucide/svelte/icons/unplug";
   import WindowRow from "./WindowRow.svelte";
   import Carousel from "./Carousel.svelte";
   import AllWindows from "./AllWindows.svelte";
