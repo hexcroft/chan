@@ -183,12 +183,12 @@
   /// Take focus in the next frame if the host allows it when the frame runs.
   function focusNextFrame(): void {
     // A frame that runs before its handle is returned (a test's synchronous
-    // frame) leaves nothing pending.
+    // frame) leaves nothing pending, and has no handle of its own to drop.
     let ran = false;
-    let handle = 0;
+    let handle: number | undefined;
     handle = requestAnimationFrame(() => {
       ran = true;
-      focusFrames.delete(handle);
+      if (handle !== undefined) focusFrames.delete(handle);
       if (view && mayTakeFocus()) view.focus();
     });
     if (!ran) focusFrames.add(handle);

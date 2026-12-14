@@ -146,4 +146,48 @@ describe.each(editors)("a focus frame %s asked for", (_name, mountEditor) => {
     expect(mayTakeFocus).not.toHaveBeenCalled();
     expect(focus).not.toHaveBeenCalled();
   });
+
+  /// A scheduler that queues the frames asked for while `queueing()` holds and
+  /// runs any other before it returns. The first frame, CodeMirror's measure
+  /// as the view is built, gets 1000 and the rest count up from 0, so the
+  /// editor's own first focus frame is 0: the id a handle not yet returned
+  /// must not be mistaken for. (CodeMirror reads a negative id as none.)
+  function mixedScheduler(queueing: () => boolean): void {
+    let next = 0;
+    let first = true;
+    globalThis.requestAnimationFrame = ((callback: FrameRequestCallback) => {
+      const id = first ? 1000 : next++;
+      first = false;
+      if (queueing()) frames.set(id, callback);
+      else callback(0);
+      return id;
+    }) as typeof requestAnimationFrame;
+  }
+
+  test("queued as 0 under a mixed scheduler, is the editor's own focus frame", async () => {
+    mixedScheduler(() => true);
+    const mayTakeFocus = vi.fn(() => true);
+    await mountEditor(mayTakeFocus);
+    const frame = frames.get(0);
+    expect(frame, "a frame queued as 0").toBeDefined();
+    frames.delete(0);
+    frame!(0);
+    expect(mayTakeFocus, "it asks the host").toHaveBeenCalledOnce();
+  });
+
+  test("run at once by a mixed scheduler, leaves the one queued as 0 to be cancelled", async () => {
+    let queueing = true;
+    mixedScheduler(() => queueing);
+    const mayTakeFocus = vi.fn(() => true);
+    const { editor, destroy } = await mountEditor(mayTakeFocus);
+    expect(frames.has(0), "the editor's first focus frame is queued as 0").toBe(true);
+
+    queueing = false;
+    (editor as unknown as CaretReset).resetCaret(0, 0);
+    expect(mayTakeFocus, "the reset's frame ran at once").toHaveBeenCalledOnce();
+    destroy();
+    runFrames();
+
+    expect(mayTakeFocus, "no queued frame ran after the destroy").toHaveBeenCalledOnce();
+  });
 });
