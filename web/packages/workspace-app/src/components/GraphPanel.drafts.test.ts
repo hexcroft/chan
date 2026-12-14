@@ -50,7 +50,7 @@ const MARK = String.fromCharCode(0);
 const MARK_TEXT = "\\" + "u0000";
 const GROUP = "drafts:";
 const SENTENCE =
-  "Drafts are kept outside the workspace. They are not in search or the graph until saved to the workspace.";
+  "You can open drafts from Files or the workspace graph. They stay outside your project and its search index until you save them into the workspace.";
 
 const A = "notes/a.md";
 const B = "notes/b.md";

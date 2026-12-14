@@ -26,7 +26,7 @@ chan devserver start --port 8787 \
     </li>
   </ol>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How does the devserver keep its token and tunnel?</summary>
     <ul>
       <li>The systemd service keeps the token and the URL, so a later <code>start</code>, <code>restart</code> or <code>join</code> reuses them.</li>
       <li>Pass the token in the environment, not as <code>--tunnel-token</code>: a flag is visible to every user in the process list.</li>
@@ -41,6 +41,13 @@ chan devserver start --port 8787 \
 <section class="manual-block" id="dial-wireguard">
   <h2><a class="heading-anchor" href="#dial-wireguard">Dial in through WireGuard</a></h2>
   <p>A devserver can reach a gateway that sits behind a WireGuard peer. chan runs the peer inside the devserver's own process: no network interface, no host routes, no root and no VPN client.</p>
+  <p>When the gateway offers devserver enrollment, as one with <a href="/gateway/wireguard/">WireGuard enrollment</a> does, name the gateway in place of a tunnel URL and a file. On first use the devserver makes its own WireGuard key pair, keeps the private key, and registers the public key; the gateway answers with its tunnel address, its nodes and a preshared key. A gateway that advertises WireGuard without devserver enrollment is refused with a pointer to the file below, and one without WireGuard is dialled directly at its tunnel URL. Enrolling needs the devserver's token in <code>CHAN_TUNNEL_TOKEN</code>, a token with the <code>tunnel</code> scope, which every token from the <strong>Tokens</strong> tab has.</p>
+  <div class="command-copy multiline" data-copy-block>
+    <code><span>$</span><b data-copy-value>export CHAN_TUNNEL_TOKEN=chan_pat_...
+chan devserver start --gateway https://gw.example.com</b></code>
+    {{copyButton}}
+  </div>
+  <p>To enroll ahead of the first start, run <code>chan devserver enroll --gateway https://gw.example.com</code> with the same token, then start with the same <code>--gateway</code> as above. A start with that token and no <code>--gateway</code>, <code>--tunnel-url</code> or <code>--tunnel-wireguard</code> also finds the saved enrollment, unless the systemd service already records a tunnel endpoint. <code>chan devserver enroll --help</code> lists its options, and <code>chan devserver --help</code> which services carry a tunnel. On a gateway that does not enroll, write the WireGuard file yourself and pass it with the tunnel URL:</p>
   <div class="command-copy multiline" data-copy-block>
     <code><span>$</span><b data-copy-value>chan devserver run \
   --tunnel-url https://proxy.example.com/v1/tunnel \
@@ -68,7 +75,7 @@ chan devserver start --port 8787 \
   <h2><a class="heading-anchor" href="#desktop">Connect Chan Desktop</a></h2>
   <p>Chan Desktop adds your self-hosted gateway by its URL and signs in through the browser; <a href="/manual/gateway/#add">Connect to a gateway</a> has the steps. The gateway carries the connection, with no connect script or control terminal, and <code>cs tunnel</code> works through it.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What happens to a sign-in token Chan Desktop gives back?</summary>
     <ul>
       <li>A desktop gives back a sign-in token it does not keep, as after a cancelled sign-in. The token's audit reads <code>revoked_via_desktop</code>.</li>
       <li>A token given back after it was used also disconnects that account's tunnels and gateway sessions.</li>
@@ -114,7 +121,7 @@ chan-gateway-admin flag grant oauth_login friend@example.com</b></code>
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How do shared links, sessions and revokes behave?</summary>
     <ul>
       <li><strong>Copy link</strong> on your own row shows only while the devserver is online.</li>
       <li>A row under <strong>Shared with me</strong> does not say whether the devserver is online; while it is offline, its link answers not found.</li>
@@ -123,11 +130,4 @@ chan-gateway-admin flag grant oauth_login friend@example.com</b></code>
       <li>Ending someone's sessions leaves their shares in place; they can open the devserver again.</li>
     </ul>
   </details>
-</section>
-
-<section class="manual-block" id="next">
-  <h2><a class="heading-anchor" href="#next">Next</a></h2>
-  <div class="next-cards">
-    <a class="next-card" href="/gateway/wireguard/"><strong>WireGuard</strong><span>Optionally, let desktops reach the proxy nodes through WireGuard.</span></a>
-  </div>
 </section>

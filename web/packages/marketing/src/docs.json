@@ -14,8 +14,7 @@
             {
               "slug": "",
               "title": "Overview",
-              "description": "The layers of chan, from a terminal to devservers and gateways, and where each is taught.",
-              "head": "scene"
+              "description": "Where to start, on this computer, in a browser or on another machine, and every chapter by layer."
             },
             {
               "slug": "install",
@@ -197,7 +196,7 @@
             {
               "slug": "commands",
               "title": "Commands",
-              "description": "Every chan command and subcommand, the chan serve flags no other page covers, and the other names of the chan binary."
+              "description": "Which chan or cs command does each task, where its flags are explained, and the other names of the chan binary."
             },
             {
               "slug": "troubleshooting",

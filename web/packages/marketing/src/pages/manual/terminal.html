@@ -50,13 +50,13 @@
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What happens when a tab is renamed, reattached or lags?</summary>
     <ul>
       <li>On reattach, chan asks the program to redraw and restores the cursor-key, mouse, focus-reporting and bracketed-paste modes it had on. Mouse encodings still depend on what Ghostty, the terminal engine, supports.</li>
       <li>Renaming or regrouping a running terminal applies at once, but its shell keeps the old <code>$CHAN_TAB_NAME</code> and <code>$CHAN_TAB_GROUP</code>: the tab menu reads <em>stale env</em> and offers <strong>Restart terminal</strong>.</li>
       <li>Two terminals can share a name. A <code>cs</code> command that selects by name reaches both.</li>
-      <li>For shells chan starts itself, a view that falls behind slows the program until it has caught up, so it loses nothing. A view that reports no progress for five seconds stops holding the program and resumes from retained output when it runs again, with a line saying how many bytes it missed if the retained output no longer reaches back that far. Other views of the same shell share the output rate of the slowest one that is still progressing. tmux panes keep producing and recover only the output still retained; older bytes can be lost.</li>
-      <li>On Windows, where chan finds several shells (PowerShell, cmd, Git Bash, WSL), the pane menu lists them under <strong>New terminal</strong>, and the command launcher has <strong>New terminal with profile</strong>.</li>
+      <li>For shells chan starts itself, a view that falls behind slows the program until it has caught up, so it loses nothing. A view that stops reporting progress soon stops holding the program and resumes from retained output when it runs again, with a line saying how many bytes it missed if the retained output no longer reaches back that far. Other views of the same shell share the output rate of the slowest one that is still progressing. tmux panes keep producing and recover only the output still retained; older bytes can be lost.</li>
+      <li>With more than one shell profile, the pane menu lists them under <strong>New terminal</strong>, and the command launcher has <strong>New terminal with profile</strong>. On Windows chan finds the installed shells (PowerShell, cmd, Git Bash, WSL). Elsewhere, and to rename, hide or add a shell, list profiles as <code>[[terminal.profiles]]</code> in <code>~/.chan/server.toml</code>; Settings has no profile editor. The <a href="{{githubRepoUrl}}/blob/main/docs/config-reference.md#authoring-terminal-profiles">configuration reference</a> shows how.</li>
       <li>Most browsers keep <kbd>Ctrl+Shift+T</kbd> to reopen a closed tab. Use the pane menu, or bind another key in <a href="/manual/shortcuts/#customize">Keyboard shortcuts</a>.</li>
     </ul>
   </details>
@@ -96,7 +96,7 @@
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How do the find keys and the selected match behave?</summary>
     <ul>
       <li>Off macOS a plain <kbd>Ctrl+F</kbd> stays with the shell.</li>
       <li>Steps wrap around at both ends.</li>
@@ -133,7 +133,7 @@
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>Where does a copy go, and what does a paste send?</summary>
     <ul>
       <li>A mouse selection, a double click and a triple click also copy to the clipboard.</li>
       <li>Muse draws a line longer than the terminal is wide by itself, cutting it at the right edge, so the terminal sees no wrap. While Muse is the program in front of a terminal, and for the whole life of a terminal chan started with Muse as its command, even after Muse exits to a shell, every copy joins a row that reaches the right edge with the row below it, so a command Muse printed across rows pastes as one line. A full-width rule of box-drawing characters and a row with a blank row below it keep their line breaks, and so do rows that stop short of the edge, such as Muse's prose. Every other terminal copies only its own wraps as one line.</li>
@@ -151,7 +151,7 @@
   <p>A terminal underlines the links in its output when the pointer is over them: web addresses, and the links a program marks, such as the file paths an agent prints. Click one to open a menu that shows where the link really points, which can differ from the text on the screen, and for a web address the site it goes to on a line of its own. For a web link it offers <strong>Open in browser</strong> and <strong>Copy link</strong>; for a file it offers <strong>Open in editor</strong> and <strong>Copy path</strong>. Hold <kbd>Cmd</kbd> on macOS or <kbd>Ctrl</kbd> elsewhere while you click to open the link at once, with no menu. <kbd>Esc</kbd> closes the menu.</p>
   <p><strong>Open in editor</strong> selects the file as <code>cs open --focus</code> would in that terminal: a relative path starts from the shell's current directory, and a path starting <code>~/</code> from your home on the machine the terminal runs on. A file that does not exist is not created; the entry reads <strong>not found</strong> instead.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>Why won't a terminal link open?</summary>
     <ul>
       <li>When a program reads the mouse, such as vim or tmux, a click goes to the program. Hold <kbd>Shift</kbd> to click a link or to select text instead; the program receives nothing for it.</li>
       <li><strong>Open in browser</strong> opens http, https, mailto and tel links, in a new browser tab or, on the desktop, in your default browser. For other schemes the entry is shown disabled; <strong>Copy link</strong> still works.</li>
@@ -193,7 +193,7 @@
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How far does broadcast reach, and how do I turn it on?</summary>
     <ul>
       <li>Broadcast never leaves the group, nor the workspace or the standalone terminals it belongs to.</li>
       <li>The menu lists the group's terminals in other windows under <em>other windows</em>. Each receives only while its own box is checked.</li>
@@ -210,7 +210,7 @@
     <div class="shot-placeholder-frame" data-shot="terminal-pane-tree" data-shot-kind="still">screenshot to capture<small>the pane tree over a window with four terminals, reading vim, cargo, bash and an ssh session's remote title beside their tab names</small></div>
   </figure>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What decides the name the pane tree shows?</summary>
     <ul>
       <li>A title lasts while the program that set it stays in front. When that program ends, the row reads the command again; an earlier title does not come back.</li>
       <li>Every window and browser tab attached to the terminal shows the same text.</li>

@@ -1,9 +1,9 @@
 <section class="manual-block" id="chan">
   <h2><a class="heading-anchor" href="#chan">chan</a></h2>
-  <p><code>chan</code> serves workspaces, runs devservers and changes chan's settings, from any shell. Add <code>--help</code> to any command for its flags and examples.</p>
+  <p>Find the task, then run its command. <code>chan</code> works from any shell: it serves workspaces, runs devservers and changes settings. <code>cs</code> works only inside a chan terminal and acts on the window it runs in: see <a href="#cs">below</a>. Add <code>--help</code> to any command for its flags and examples.</p>
   <p>A prefix that names one command is enough, at every level: <code>chan w ls</code> is <code>chan workspace ls</code>, and <code>chan de status</code> is <code>chan devserver status</code>. A prefix that fits two commands, such as <code>s</code> for serve and shell, is refused.</p>
 
-  <h3 id="serve-commands"><a class="heading-anchor" href="#serve-commands">Serve a workspace</a></h3>
+  <h3 id="serve-commands"><a class="heading-anchor" href="#serve-commands">Open, close or forget a workspace</a></h3>
   <div class="manual-table-wrap">
     <table class="manual-table">
       <thead>
@@ -16,8 +16,9 @@
       </tbody>
     </table>
   </div>
+  <p>Done with a workspace for now? <code>chan close ~/notes</code> keeps it registered. Done for good? <code>chan workspace forget ~/notes</code> deletes chan's state for it and leaves your files. Want it in a browser with no desktop app? <code>chan serve --standalone ~/notes</code> serves it from this shell.</p>
 
-  <h3 id="workspace-commands"><a class="heading-anchor" href="#workspace-commands">chan workspace</a></h3>
+  <h3 id="workspace-commands"><a class="heading-anchor" href="#workspace-commands">Register, list and index workspaces: chan workspace</a></h3>
   <div class="manual-table-wrap">
     <table class="manual-table">
       <thead>
@@ -26,8 +27,8 @@
       <tbody>
         <tr><td><code>add PATH</code></td><td>Registers a directory without serving it. <code>--semantic-search</code> turns on semantic search for it.</td><td><a href="/manual/workspaces/#open">Workspaces</a></td></tr>
         <tr><td><code>ls</code></td><td>Lists the registered workspaces, most recent first, with each one's key. Takes <code>--json</code>.</td><td><a href="/manual/workspaces/#list">Workspaces</a></td></tr>
-        <tr><td><code>serve</code>, <code>close</code></td><td>The same as <code>chan serve</code> and <code>chan close</code>.</td><td></td></tr>
-        <tr><td><code>forget PATH</code></td><td>Stops serving a workspace, unregisters it, and deletes chan's data for it. Your files stay.</td><td><a href="/manual/workspaces/#list">Workspaces</a></td></tr>
+        <tr><td><code>serve</code>, <code>close</code></td><td>The same as <code>chan serve</code> and <code>chan close</code>, except that only <code>chan close</code> takes <code>--forget</code>.</td><td></td></tr>
+        <tr><td><code>forget PATH</code></td><td>Stops serving a workspace, unregisters it, and deletes chan's data for it. Your files stay. Refuses while recovered edits or drafts with text remain.</td><td><a href="/manual/workspaces/#unsaved-work">Unsaved work</a></td></tr>
         <tr><td><code>index rebuild PATH</code></td><td>Builds the search index and graph again.</td><td><a href="/manual/dashboard/#index">Index</a></td></tr>
         <tr><td><code>index download-model</code>, <code>list-models</code>, <code>set-model</code>, <code>enable-semantic</code>, <code>disable-semantic</code>, <code>status</code></td><td>Fetch, list and choose the embedding model, turn a workspace's semantic search on or off, and report it.</td><td><a href="/manual/dashboard/#semantic-search">Semantic search</a></td></tr>
         <tr><td><code>reports enable</code>, <code>reports disable</code></td><td>Turn a workspace's code reports on or off, named with <code>--path PATH</code>. Off deletes the report and asks first; <code>-y</code> skips the question.</td><td><a href="/manual/files/#code-reports">Code reports</a></td></tr>
@@ -40,7 +41,7 @@
     </table>
   </div>
 
-  <h3 id="devserver-commands"><a class="heading-anchor" href="#devserver-commands">chan devserver</a></h3>
+  <h3 id="devserver-commands"><a class="heading-anchor" href="#devserver-commands">Run or reach a devserver: chan devserver</a></h3>
   <p>The first commands run the devserver of the machine you type them on. The rest manage the devservers on Chan Desktop's Computers screen, so they need Chan Desktop running; <code>NAME</code> is the name or URL <code>chan devserver ls</code> shows.</p>
   <div class="manual-table-wrap">
     <table class="manual-table">
@@ -53,6 +54,7 @@
         <tr><td><code>status</code></td><td>Prints the service's state and, in a terminal or with <code>--url</code>, its URL with the token.</td><td><a href="/manual/devserver/#token">The token</a></td></tr>
         <tr><td><code>join</code></td><td>Starts the service if it is down and stays attached until <kbd>Ctrl+C</kbd>. Connect scripts run it.</td><td><a href="/manual/devserver/#token">The token</a></td></tr>
         <tr><td><code>rotate-token</code></td><td>Replaces the token and prints the new URL.</td><td><a href="/manual/devserver/#token">The token</a></td></tr>
+        <tr><td><code>enroll --gateway URL</code></td><td>Registers this devserver's own WireGuard key with a gateway that offers devserver enrollment, using the <code>tunnel</code> token in <code>CHAN_TUNNEL_TOKEN</code>. <code>start --gateway URL</code> enrolls on first use when the gateway offers it, and dials a gateway without WireGuard directly.</td><td><a href="/gateway/publish/#dial-wireguard">Publish a devserver</a></td></tr>
         <tr><td><code>register URL</code></td><td>Adds a devserver to the Computers screen without connecting. <code>--name</code> and <code>--script</code> fill the form's Name and Connect script.</td><td><a href="/manual/connect/#cli">Connect</a></td></tr>
         <tr><td><code>ls</code></td><td>Lists the devservers on the Computers screen with their state. Takes <code>--json</code>.</td><td><a href="/manual/connect/#cli">Connect</a></td></tr>
         <tr><td><code>connect NAME</code>, <code>disconnect NAME</code></td><td>Connect to a devserver, or drop the connection; it keeps running.</td><td><a href="/manual/connect/#cli">Connect</a></td></tr>
@@ -60,9 +62,9 @@
       </tbody>
     </table>
   </div>
-  <p>The commands for a machine's own devserver share <code>--bind</code>, <code>--port</code> and <code>--service</code>, and the tunnel flags that <a href="/gateway/publish/#publish">publish a devserver through a gateway</a>.</p>
+  <p>On the machine that runs it, <code>start</code> brings the devserver up as a service. From the machine you work on, <code>register URL</code> and <code>connect NAME</code> reach it. The service commands, <code>run</code>, <code>start</code>, <code>stop</code>, <code>restart</code>, <code>status</code>, <code>join</code> and <code>rotate-token</code>, share <code>--bind</code>, <code>--port</code> and <code>--service</code>, and the tunnel flags that <a href="/gateway/publish/#publish">publish a devserver through a gateway</a>; <code>enroll</code> takes only its own.</p>
 
-  <h3 id="other-commands"><a class="heading-anchor" href="#other-commands">Other commands</a></h3>
+  <h3 id="other-commands"><a class="heading-anchor" href="#other-commands">Settings, metrics, completions and upgrades</a></h3>
   <div class="manual-table-wrap">
     <table class="manual-table">
       <thead>
@@ -79,40 +81,14 @@
     </table>
   </div>
 
-  <h3 id="serve-flags"><a class="heading-anchor" href="#serve-flags">chan serve flags</a></h3>
-  <p><a href="/manual/workspaces/#serve">Workspaces</a> explains <code>--standalone</code>, <code>--desktop</code>, <code>--devserver</code> and <code>--on</code>. <a href="/manual/browser/#standalone">Chan in a browser</a> explains <code>--port</code>, <code>--host</code>, <code>--no-browser</code>, <code>--here</code>, <code>--timeout</code>, <code>--no-settings</code> and <code>--no-token</code>. The rest:</p>
-  <div class="manual-table-wrap">
-    <table class="manual-table">
-      <thead>
-        <tr><th>Flag</th><th>What it does</th></tr>
-      </thead>
-      <tbody>
-        <tr><td><code>-4</code>, <code>--ipv4</code></td><td>Listens on IPv4 only, on <code>127.0.0.1</code> unless <code>--host</code> names another IPv4 address.</td></tr>
-        <tr><td><code>-6</code>, <code>--ipv6</code></td><td>Listens on IPv6 only, on <code>::1</code> unless <code>--host</code> names another IPv6 address.</td></tr>
-        <tr><td><code>--search-aggression LEVEL</code></td><td>Sets how hard the indexer works for this run: <code>conservative</code>, <code>balanced</code> or <code>aggressive</code>. It overrides <strong>Settings → Search → Search indexing</strong>.</td></tr>
-        <tr><td><code>--prefix /team/alice</code></td><td>Serves under a URL path, so a reverse proxy can put several servers on one host. Each segment takes letters, digits and <code>-</code>.</td></tr>
-      </tbody>
-    </table>
-  </div>
-  <details class="doc-details">
-    <summary>Details and limits</summary>
-    <ul>
-      <li>Only a server the command binds itself can enforce <code>--no-settings</code>, so a serve that would hand the workspace to Chan Desktop or a devserver is refused. Add <code>--standalone</code>.</li>
-      <li><code>--timeout</code> takes a whole number with <code>s</code>, <code>m</code> or <code>h</code>, such as <code>30s</code>; zero is refused.</li>
-      <li><code>--devserver=PORT</code> also takes a URL on the same machine, such as <code>--devserver=http://127.0.0.1:9999</code>, always with <code>=</code>. A URL of another host is refused.</li>
-      <li><code>--on NAME</code> takes no other serve flag, and its PATH is a path on that devserver.</li>
-      <li><code>-4</code> or <code>-6</code> with a <code>--host</code> of the other kind is refused.</li>
-      <li><code>chan serve</code> takes a path only; a URL is refused with a pointer to <code>chan devserver register</code>.</li>
-      <li>A path inside a Git, Mercurial or Subversion working tree exits with status 70. See <a href="/manual/troubleshooting/#serve">Troubleshooting</a>.</li>
-      <li><code>chan close</code> and <code>chan workspace forget</code> exit with status 75 while a workspace is still releasing; run them again.</li>
-      <li><code>-v</code>, <code>-vv</code> and <code>-vvv</code> raise logging on every command. <code>chan --version</code> prints the release and the build.</li>
-    </ul>
-  </details>
+  <h3 id="serve-flags"><a class="heading-anchor" href="#serve-flags">Find a flag</a></h3>
+  <p><code>chan serve --help</code> lists every flag, and so does <code>--help</code> on each command. <a href="/manual/workspaces/#serve">Workspaces</a> explains <code>--standalone</code>, <code>--desktop</code>, <code>--devserver</code> and <code>--on</code>, and <a href="/manual/browser/#standalone">Chan in a browser</a> the flags for serving to a browser, <code>--port</code>, <code>--host</code> and <code>--no-token</code> among them. <code>-v</code>, <code>-vv</code> and <code>-vvv</code> raise logging on every command, and <code>chan --version</code> prints the release.</p>
 </section>
 
 <section class="manual-block" id="cs">
   <h2><a class="heading-anchor" href="#cs">cs</a></h2>
   <p><code>cs</code> runs inside a chan terminal and drives the window it runs in: it opens files, terminals and panes, writes to and reads other terminals, and reports a program's status on its tab. <code>chan shell</code> is the same command, and prefixes work the same way: <code>cs te l</code> is <code>cs terminal list</code>.</p>
+  <p>Opening something from a script? <code>cs open notes.md</code> opens it in a background tab and keeps the keyboard in the terminal; <code>cs open notes.md --focus</code> selects the tab and its pane.</p>
   <div class="next-cards">
     <a class="next-card" href="/manual/cs/#verbs"><strong>Script it with cs</strong><span>Every <code>cs</code> command, where each one works, and its output.</span></a>
   </div>
@@ -150,7 +126,7 @@
   <p>If <code>command -v cs</code> finds nothing, link it once:</p>
   <div class="command-copy" data-copy-block><code><span>$</span><b data-copy-value>ln -s "$(command -v chan)" ~/.local/bin/cs</b></code>{{copyButton}}</div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How do chan's other names work with Chan Desktop?</summary>
     <ul>
       <li>Chan Desktop repairs the names it wrote in <code>~/.local/bin</code> when they go stale, and leaves alone a name you put there yourself.</li>
       <li>The <code>chan</code> that Chan Desktop installs hands a workspace to Chan Desktop, and its <code>chan upgrade</code> updates Chan Desktop.</li>

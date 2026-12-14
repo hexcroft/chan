@@ -90,7 +90,7 @@ capabilities = []</code></pre>
   </ol>
   <p>The <a href="{{githubRepoUrl}}/blob/main/docs/extensions.md">extension authoring guide</a> covers the handshake, the sandbox, the lifecycle and a working example. The <a href="{{githubRepoUrl}}/blob/main/docs/config-reference.md">configuration reference</a> lists the declaration's fields.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How does chan start, run and stop extensions?</summary>
     <ul>
       <li>chan starts each extension once per serving process, so a devserver with many workspaces runs one copy.</li>
       <li>A declaration that does not parse, or a program that fails to start or to hand-shake, is logged and skipped. chan still starts.</li>

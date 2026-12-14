@@ -92,7 +92,7 @@ sudo nginx -t &amp;&amp; sudo systemctl reload nginx</b></code>
     {{copyButton}}
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What breaks if I change this nginx configuration?</summary>
     <ul>
       <li>The proxy routes on the <code>Host</code> header, so the edge passes it through unchanged.</li>
       <li>nginx ends a request body idle for 60 seconds by default, and a tunnel is idle whenever nobody uses its devserver. Without the raised <code>client_body_timeout</code>, a devserver dials again about once a minute.</li>
@@ -123,11 +123,4 @@ sudo nginx -t &amp;&amp; sudo systemctl reload nginx</b></code>
     <strong>Never publish the internal ports</strong>
     <p>Ports 7004, 7001, 7003 and 7101 carry the services' own credentials. Keep them on loopback, where the setup script binds them.</p>
   </aside>
-</section>
-
-<section class="manual-block" id="next">
-  <h2><a class="heading-anchor" href="#next">Next</a></h2>
-  <div class="next-cards">
-    <a class="next-card" href="/gateway/accounts/"><strong>Accounts and OAuth2 sign-in</strong><span>Let yourself in and choose who else may sign in with OAuth2.</span></a>
-  </div>
 </section>

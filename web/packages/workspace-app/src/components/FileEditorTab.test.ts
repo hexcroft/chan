@@ -2191,7 +2191,7 @@ describe("the side panels' widths", () => {
       ),
     ].join(" ");
 
-    expect.soft(readable).toContain("Drafts are kept outside the workspace.");
+    expect.soft(readable).toContain("They stay outside your project and its search index until you save them into the workspace.");
     expect.soft(readable).toContain("Drafts/untitled-1/draft.md");
     expect.soft(readable.includes(String.fromCharCode(0)), "the mark is shown").toBe(false);
     expect.soft(readable).not.toContain("life-untitled-1");

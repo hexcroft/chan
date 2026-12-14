@@ -306,6 +306,8 @@ function renderDoc(set, index, content) {
     const target = set.pages[index + offset];
     return target ? `<a href="${docUrl(set, target)}" rel="${offset < 0 ? "prev" : "next"}"><span>${label}</span>${escapeHtml(target.title)}</a>` : "<span></span>";
   };
+  // A page without a Next section of its own lends the anchor to the
+  // generated Next link, so an old link to #next still lands on one.
   const navId = `${set.id}-nav`;
   const groups = set.groups
     .map((group) => {
@@ -333,7 +335,7 @@ function renderDoc(set, index, content) {
     </header>
 ${contents}
 ${content}
-    <nav class="manual-pagination" aria-label="Adjacent ${escapeHtml(set.label.toLowerCase())} sections">
+    <nav class="manual-pagination"${/\sid="next"/.test(content) ? "" : ' id="next"'} aria-label="Adjacent ${escapeHtml(set.label.toLowerCase())} sections">
       ${adjacent(-1, "Previous")}
       ${adjacent(1, "Next")}
     </nav>

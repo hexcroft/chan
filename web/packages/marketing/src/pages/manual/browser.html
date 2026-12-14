@@ -59,8 +59,9 @@ http://127.0.0.1:8787/?t=Zr8mT2xQwN6vLb3HcY5dKp7sJf9aGe4u</code></pre>
 
 <section class="manual-block" id="work">
   <h2><a class="heading-anchor" href="#work">Work in the browser</a></h2>
-  <p>The URL opens a workspace window, with panes and tabs as on the desktop. Open a terminal from the pane menu and try:</p>
-  <div class="command-copy" data-copy-block><code><span>$</span><b data-copy-value>echo '# Hello' &gt; hello.md &amp;&amp; cs open hello.md</b></code>{{copyButton}}</div>
+  <p>The URL opens a workspace window, with panes and tabs as on the desktop. Open a terminal from the pane menu and run:</p>
+  <div class="command-copy" data-copy-block><code><span>$</span><b data-copy-value>cs open . --focus</b></code>{{copyButton}}</div>
+  <p>The file browser opens on the workspace in a new tab and takes the keyboard. Double-click a file to open it in the editor.</p>
   <ul>
     <li>The shells live in the server, not in the tab. Reload or reopen the URL and your terminals are still running, with their scrollback.</li>
     <li>A second browser on the same URL joins one <a href="/manual/collaboration/#shared-workspace">shared session</a>.</li>
@@ -181,7 +182,7 @@ served   standalone      41873  -           -        -          -          -    
   </figure>
   <p>When several pages show the same Computers screen, only the <a href="/manual/collaboration/#leadership">session leader</a>'s page shows, hides, and opens a workspace's windows.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How do serving, tokens and upgrades work for a browser?</summary>
     <ul>
       <li>To upgrade a devserver, run <code>chan upgrade</code>, then <code>chan devserver restart</code>. On Linux under systemd, terminals survive the restart; elsewhere they end, and workspaces, windows, and layouts come back.</li>
       <li>If <strong>Open window</strong> opens nothing, the browser blocked the pop-up: allow pop-ups for the page.</li>

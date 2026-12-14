@@ -48,7 +48,7 @@
       </tbody>
     </table>
   </div>
-  <p>It needs Chan Desktop showing the window, and a devserver terminal: a browser cannot listen on your machine, and a terminal of the local machine refuses. Through a gateway, only the devserver owner's Chan Desktop can open one.</p>
+  <p>It needs a devserver terminal shown in Chan Desktop or the Chan phone app: a browser cannot listen on your machine, and a terminal of the local machine refuses. The phone app forwards only while it is in the foreground, and listens on 127.0.0.1 only; <code>cs tunnel --help</code> lists its other limits. Through a gateway, only the devserver owner's Chan Desktop or phone app can open one.</p>
 </section>
 
 <section class="manual-block" id="transfers">
@@ -92,9 +92,9 @@
   </div>
   <p>Copy and paste keys, and selecting text in a terminal, are on <a href="/manual/terminal/#copy-paste">Terminal basics</a>.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What limits do tunnels, transfers and the clipboard have?</summary>
     <ul>
-      <li><code>cs tunnel</code> runs for the tunnels' whole life, and exits when Chan Desktop disconnects or the window closes.</li>
+      <li><code>cs tunnel</code> runs for the tunnels' whole life, and exits when the app disconnects, the phone app leaves the foreground, or the window closes.</li>
       <li>A tunnel group is all or nothing: a port the local machine cannot bind fails the command and closes the others. With no listener after 10 seconds it exits 124.</li>
       <li>A devserver holds at most 32 live tunnels across its terminals: <code>server.tunnel.max_live</code> in <code>server.toml</code>.</li>
       <li>Tunnels carry TCP only. A standalone <code>chan serve</code> hosts none.</li>

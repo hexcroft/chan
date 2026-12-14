@@ -1,23 +1,14 @@
 <section class="manual-block" id="what-is-chan">
   <h2><a class="heading-anchor" href="#what-is-chan">What is chan?</a></h2>
-  <p>chan is a supercharged terminal emulator whose terminals live in a server process, not in the window, on your machine or on another one. Around the terminal it turns any directory into a workspace, and it is built in layers, each on the one before:</p>
-  <div class="tour-figure layers-scene layers-build" data-tour="steps">
-    <figure class="doc-scene">
-      <div class="tour-stage">
-{{layersScene}}
-        <button type="button" class="tour-play" data-tour-play aria-pressed="true">Pause</button>
-      </div>
-      <figcaption>The layers, one at a time: a window, the library behind it, the local machine, a devserver on another machine, and a gateway you host.</figcaption>
-    </figure>
-    <ol class="tour-steps">
-      <li data-beat="window"><button type="button" class="tour-step" aria-label="Show the terminal in the diagram">1</button><span><strong><a href="/manual/terminal/">Terminal</a>.</strong> Tabs and split panes in windows, scriptable from the shell with <code>cs</code>, with tmux control mode. A window can reload or hide and the shell keeps running.</span></li>
-      <li data-beat="library"><button type="button" class="tour-step" aria-label="Show the workspace and the library in the diagram">2</button><span><strong><a href="/manual/workspaces/">Workspace</a>.</strong> Any directory, with search, an editor, a file browser, a graph and agent teams beside your terminals. <code>chan serve</code> opens one in a browser.</span></li>
-      <li data-beat="desktop"><button type="button" class="tour-step" aria-label="Show the local machine in the diagram">3</button><span><strong><a href="/manual/computers/">Computers</a>.</strong> Chan Desktop's screen of the local machine, its workspaces, its standalone terminals and every window.</span></li>
-      <li data-beat="devserver"><button type="button" class="tour-step" aria-label="Show a devserver in the diagram">4</button><span><strong><a href="/manual/remote/">Remote</a>.</strong> A devserver on another machine, reached over ssh or any TCP path you already have. Disconnecting leaves everything running there.</span></li>
-      <li data-beat="gateway"><button type="button" class="tour-step" aria-label="Show the gateway in the diagram">5</button><span><strong><a href="/manual/gateway/">Gateway</a>.</strong> A gateway you host publishes a devserver behind sign-in, to you and the people you share it with.</span></li>
-    </ol>
+  <p>chan is a supercharged terminal emulator whose terminals live in a server process, not in the window, on your machine or on another one. Around the terminal it turns any directory into a workspace. Start from where you are:</p>
+  <div class="next-cards">
+    <a class="next-card" href="/manual/install/#first-run"><strong>First run</strong><span>Install Chan Desktop, open its terminal, and make a first workspace.</span></a>
+    <a class="next-card" href="/manual/browser/"><strong>Chan in a browser</strong><span>Serve a directory to any browser with <code>chan serve --standalone</code>, no desktop app.</span></a>
+    <a class="next-card" href="/manual/remote/"><strong>Remote overview</strong><span>Run chan on another machine and reach it from Chan Desktop or a browser.</span></a>
+    <a class="next-card" href="/manual/troubleshooting/"><strong>Troubleshooting</strong><span>Start from the message or symptom you see.</span></a>
   </div>
-  <p><a href="/manual/concepts/">Concepts</a> shows how the layers fit together and what each one needs. chan is free and open source; its <a href="{{githubRepoUrl}}/blob/main/design.md">design documents</a> describe the same layers from the inside.</p>
+  <p>A terminal needs no workspace: Chan Desktop starts with a standalone terminal, and <code>cs</code> works in it. A browser reaches a devserver without Chan Desktop: see <a href="/manual/browser/#devserver">a devserver in a browser</a>.</p>
+  <p><a href="/manual/concepts/">Concepts</a> draws how the layers fit together, from a window to a gateway, and what each one needs. chan is free and open source; its <a href="{{githubRepoUrl}}/blob/main/design.md">design documents</a> describe the same layers from the inside.</p>
 </section>
 
 {{manualChapters}}

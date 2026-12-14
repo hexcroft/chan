@@ -45,7 +45,7 @@ chan-gateway-admin flag grant share_workspaces you@example.com</b></code>
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How do grants, blocks and account lookups behave?</summary>
     <ul>
       <li>A refused sign-in still creates the account, so a grant by email also works once the person has tried to sign in.</li>
       <li>Through an OpenID Connect issuer, a person reaches an account by email only when the issuer marks that email verified. Without a verified email, a first sign-in is refused and creates no account.</li>
@@ -56,11 +56,4 @@ chan-gateway-admin flag grant share_workspaces you@example.com</b></code>
       <li>More commands, with <code>--json</code> and the exit codes, are on <a href="/gateway/operate/">Operate</a>.</li>
     </ul>
   </details>
-</section>
-
-<section class="manual-block" id="next">
-  <h2><a class="heading-anchor" href="#next">Next</a></h2>
-  <div class="next-cards">
-    <a class="next-card" href="/gateway/publish/"><strong>Publish a devserver</strong><span>Dial a devserver in, open it, and share it.</span></a>
-  </div>
 </section>

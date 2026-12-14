@@ -34,7 +34,7 @@
         <tr><td><code>cs session</code></td><td>Lists and detaches the clients viewing this server; hands over session leadership.</td><td><a href="/manual/collaboration/#client-sessions">Collaboration</a></td></tr>
         <tr><td><code>cs copy</code>, <code>cs paste</code></td><td>Pipe into and out of the clipboard of the machine viewing the window.</td><td><a href="/manual/terminal/#copy-paste">Copy and paste</a></td></tr>
         <tr><td><code>cs upload DIR</code>, <code>cs download PATH</code></td><td>Upload into a directory through a picker; download a file, or a directory as a tar.</td><td><a href="/manual/remote-tools/#transfers">Transfers</a></td></tr>
-        <tr><td><code>cs tunnel SPEC</code></td><td>Forwards ports on the desktop's machine to ports on this one.</td><td><a href="/manual/remote-tools/#tunnel">Tunnels</a></td></tr>
+        <tr><td><code>cs tunnel SPEC</code></td><td>Forwards ports on the machine viewing the window, with Chan Desktop or the Chan phone app, to ports on this one.</td><td><a href="/manual/remote-tools/#tunnel">Tunnels</a></td></tr>
         <tr><td><code>cs dump-skill</code></td><td>Prints chan's manual for agents, offline: <code>--list</code> for its topics, <code>--topic SLUG</code> for one.</td><td></td></tr>
       </tbody>
     </table>
@@ -54,7 +54,7 @@
         <tr><td>A workspace, or a standalone terminal whose machine serves files</td><td><code>open</code> of a path, <code>terminal new PATH</code></td></tr>
         <tr><td>A workspace</td><td><code>graph</code>, <code>search</code>, <code>export</code>, <code>terminal team</code>, <code>session handover</code> and <code>takeover</code>, <code>open</code> of a <code>chan://graph</code> link</td></tr>
         <tr><td>The desktop's local terminal or workspace, except a <code>chan-term</code> window started with a command, <code>--hold</code>, <code>--app-id</code> or <code>--title</code></td><td><code>window new</code>, <code>open</code> and <code>hide</code></td></tr>
-        <tr><td>A devserver viewed in Chan Desktop</td><td><code>tunnel</code></td></tr>
+        <tr><td>A devserver terminal viewed in Chan Desktop or the Chan phone app</td><td><code>tunnel</code></td></tr>
         <tr><td>Nothing: any terminal, over ssh too</td><td><code>terminal status</code>, <code>dump-skill</code></td></tr>
       </tbody>
     </table>
@@ -74,14 +74,19 @@
       </tbody>
     </table>
   </div>
-  <p>No variable tells a workspace from a standalone terminal; a workspace command refusing is the test:</p>
-  <pre><code>cs search --limit 1 x &gt;/dev/null 2&gt;&amp;1 &amp;&amp; echo workspace || echo standalone</code></pre>
+  <p>No variable tells a workspace from a standalone terminal. Ask the window instead: <code>cs session self --json</code> names its <code>tenant</code>, <code>workspace</code> or <code>terminal</code>.</p>
+  <pre><code>case $(cs session self --json 2&gt;/dev/null | jq -r .tenant) in
+  workspace) echo workspace ;;
+  terminal) echo standalone ;;
+  *) echo unknown ;;
+esac</code></pre>
+  <p>Treat a failed query as unknown, not as standalone. It fails when no client is attached to the window, as when it is disconnected, and when several clients share the window: run from a terminal, it asks you to pick yours in the window, and a script passes <code>--id</code> with an id from <code>cs session list</code> (see <a href="/manual/collaboration/#client-sessions">Collaboration</a>). A workspace window where you have not joined as a participant still answers <code>workspace</code>.</p>
   <p>In a desktop workspace terminal, open a second window and use its id immediately:</p>
   <pre><code>w=$(cs window new) &amp;&amp; cs open README.md --window "$w"</code></pre>
   <p><code>new</code> waits up to ten seconds after the desktop creates the window record for the new window to connect. If it does not, the command prints no id on stdout and exits 124 with an error naming the window; the record remains and may connect later. A successful reply confirms the connection, not operating-system focus. <code>cs window new --focus</code> requests that the desktop raise the new window; the default builds it without requesting initial focus or a later raise. The window order is the window manager's: on X11 with Openbox, a background window opens above the window that ran the command, which keeps the keyboard. <code>cs window open ID</code> raises an existing window. Browser popup policy and the operating system's window manager can still activate or refuse to activate a window. A terminal served by a devserver refuses <code>window new</code>, <code>open</code> and <code>hide</code> even when the desktop views it.</p>
   <p>A browser may block a background routed <code>cs open</code> popup. In that case a status names the window for opening from the window list without interrupting the caller. Later opens offer an unheld window again.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>When does cs refuse a command, and why?</summary>
     <ul>
       <li>Outside a chan terminal, a window command refuses: <em>not running inside a chan session; this needs $CHAN_WINDOW_ID</em>.</li>
       <li>When the server that started the terminal has gone, <code>cs</code> says <em>the chan window or server that spawned this terminal is no longer running</em>.</li>
@@ -136,7 +141,7 @@
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What limits apply to cs terminal commands?</summary>
     <ul>
       <li><code>write</code>, <code>restart</code> and <code>close</code> need <code>--tab-name</code> or <code>--tab-group</code>, so a forgotten filter cannot reach every terminal. <code>scrollback</code> takes a name that matches exactly one terminal.</li>
       <li>Matching nothing is an error: <em>no live terminal session matched</em>.</li>
@@ -179,7 +184,7 @@
     <div class="shot-placeholder-frame" data-shot="cs-status-marks" data-shot-kind="still">screenshot to capture<small>a tab strip with four terminals: a pie at 40%, an amber shield, a green check and a red exclamation mark; Details open on the blocked one</small></div>
   </figure>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How do status reports and their marks behave?</summary>
     <ul>
       <li><code>--kind</code> applies to <code>blocked</code> only, and <code>--progress</code>, a whole number from 0 to 100, to <code>working</code> and <code>blocked</code>.</li>
       <li>Hover a mark to read the report's state, kind, progress, app, title and message.</li>
@@ -223,7 +228,7 @@
   <pre><code>right=$(cs pane new right)
 cs terminal new --pane "$right" --side a --tab-name runner</code></pre>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What should a script expect from cs pane?</summary>
     <ul>
       <li><code>cs open</code>, <code>cs graph</code>, <code>cs dashboard</code> and <code>cs terminal team</code> take the same <code>--window</code>, <code>--pane</code> and <code>--side</code>.</li>
       <li>Pane ids look like <code>pane-4</code> and hold only while the window is open. Read them from <code>cs pane list</code>.</li>

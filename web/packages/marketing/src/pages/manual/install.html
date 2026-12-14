@@ -48,12 +48,12 @@
     </li>
   </ol>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How do windows, the menu bar and chan open behave?</summary>
     <ul>
       <li>On Windows and Linux the window's menu bar, with the same <strong>View → Computers</strong> item, shows only while the Computers screen is open.</li>
       <li>Inside a git repository <code>chan open</code> expects the repository's root; add <code>--here</code> to open a subdirectory.</li>
       <li>Quit and reopen Chan Desktop and your windows and layouts come back. Terminals on the local machine keep their layout and start fresh shells.</li>
-      <li>Starting Chan Desktop while it runs opens no second copy: the running one comes forward, and opens a terminal window when none is shown. On Windows, finish starting an older copy before opening a newer build beside it; opening the new build while the older copy is still starting can leave two copies running. The same can happen if the newer build cannot connect to the older copy during its five-second startup check because all of the older copy's handoff connections are busy.</li>
+      <li>Starting Chan Desktop while it runs opens no second copy: the running one comes forward, and opens a terminal window when none is shown. On Windows, opening a newer build beside an older copy that is still starting can leave two running: see <a href="/manual/troubleshooting/#desktop">Troubleshooting</a>.</li>
     </ul>
   </details>
 </section>
@@ -61,7 +61,6 @@
 <section class="manual-block" id="next">
   <h2><a class="heading-anchor" href="#next">Next</a></h2>
   <div class="next-cards">
-    <a class="next-card" href="/manual/concepts/"><strong>Concepts</strong><span>Workspaces, libraries, windows, devservers and gateways, and how they fit.</span></a>
     <a class="next-card" href="/manual/computers/"><strong>Computers screen</strong><span>Every machine and window on one screen, from the mouse or the keyboard.</span></a>
     <a class="next-card" href="/manual/workspaces/"><strong>Workspaces</strong><span>Open a directory as a workspace and turn it on and off.</span></a>
   </div>

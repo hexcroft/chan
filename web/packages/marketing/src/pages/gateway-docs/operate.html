@@ -22,7 +22,7 @@
   </div>
   <p>Add <code>--json</code> to any command for scripts. The exit code is <code>0</code> for success, <code>1</code> for an upstream or network error, <code>2</code> for a bad argument, and <code>3</code> for not found.</p>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>How do admin commands find and act on accounts?</summary>
     <ul>
       <li>An account is found by its uuid, by <code>oidc:&lt;sub&gt;</code>, its subject at an OpenID Connect issuer, by its email, or by its username, tried in that order.</li>
       <li><code>user unblock</code> lets an account sign in again; its tokens stay revoked.</li>
@@ -49,7 +49,7 @@
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What else does a second proxy node need?</summary>
     <ul>
       <li>The other values of <code>p2</code>'s <code>devserver-proxy.env</code>, such as the verifying keys and <code>IDENTITY_INTERNAL_TOKEN</code>, are the first node's.</li>
       <li>The controller expands each node id into its origin with <code>DEVSERVER_PROXY_BASE_URL_TEMPLATE</code>, and refuses a node whose <code>DEVSERVER_PROXY_BASE_URL</code> differs.</li>
@@ -88,7 +88,7 @@ sudo systemctl restart chan-gateway-profile chan-gateway-identity \
     </li>
   </ol>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>What must an upgrade restart, and in what order?</summary>
     <ul>
       <li>Restart the schema unit even when the release changes nothing in the database: a finished one-shot does not run again by itself.</li>
       <li>Where identity and profile run on separate hosts, upgrade profile with the schema step, before identity or together with it.</li>
@@ -115,7 +115,7 @@ sudo systemctl restart chan-gateway-profile chan-gateway-identity \
     </table>
   </div>
   <details class="doc-details">
-    <summary>Details and limits</summary>
+    <summary>Why might the gateway refuse or drop connections?</summary>
     <ul>
       <li>After a start, the controller refuses admissions and admin reads for about 30 seconds while the proxy nodes report in.</li>
       <li>A proxy that loses the controller for longer than a grace period closes every tunnel and browser session; devservers dial again once it is back.</li>
