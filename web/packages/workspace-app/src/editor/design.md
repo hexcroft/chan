@@ -1,6 +1,16 @@
 # chan editor design
 
-The editor is the CodeMirror 6 surface behind every file tab of the workspace app: Markdown rendered live, source mode for everything else, a JSON tree, a CSV grid and an Excalidraw board. This document is its reference: the model and its invariants, the decoration pipeline, the modes, the bubbles, how a document is saved and who holds authority over the disk, drawings, recovery records, slide decks and PDF export. The frontend as a whole is [../design.md](../design.md); the server's document and scene sessions are described in [crates/chan-server/design.md](../../../../../crates/chan-server/design.md). The interaction model a user sees is [EDITOR.md](../../EDITOR.md).
+The editor is the CodeMirror 6 surface behind every file tab of the workspace app: Markdown rendered live, source for any text file, a JSON tree, a CSV grid and an Excalidraw board. What a person sees and does is in [Editor UX](../../EDITOR.md), the rest of the frontend in the [web frontend design](../design.md), and the server's side of a live file in [Documents, drawings and files](../../../../../crates/chan-server/design.md#documents-drawings-and-files).
+
+## Text, views and who saves
+
+The document is the file's source text, and a save writes exactly that text. A rendered view decorates it in place, hiding markers and drawing widgets, while every character stays editable ([Model](#model)). The tab holds the text and its unsaved edits and each view draws them, so switching views never changes the text; the JSON tree only renders, and the CSV grid writes its cells back as text ([Modes](#modes)).
+
+The editor never writes a file. While a tab is attached to the server's live session, the server orders every tab's edits, acknowledges them and writes the file; without one, a debounced autosave writes the text with the base it was edited from, and a write whose base the file no longer holds opens a conflict dialog. A change another program makes merges into a live session unless it touches text not yet written; then every window shows the conflict until someone chooses which version to keep. A drawing merges by element instead ([Drawings](#drawings)). [Save authority](#save-authority) holds the rules, and the system design's [Editing text](../../../../../design.md#editing-text) the promises they keep.
+
+## One edit, start to finish
+
+A keystroke reaches the tab at once; the tab keeps unsaved text in a recovery copy in the browser and, while attached, sends the edit to the server's session, which passes it to every other tab on the file. Once the server acknowledges it, the tab reads saved and drops its copy; the server writes its recovery record shortly after and the file a little later, so a server crash in between can lose an edit the tab showed as saved, and an explicit save waits for the file. If the connection drops first, the tab keeps its text, reads unsaved and writes nothing around the session. The session dials again and judges the edit by what the server holds: an edit the server took is not sent twice, one it never took is sent again, and against any other text the tab keeps its own and asks which to keep. A page reload meanwhile offers the recovery copy in a banner when it differs from the file ([Recovery records](#recovery-records)), and a server restart rebuilds the session from its recovery record.
 
 ## Where it sits
 

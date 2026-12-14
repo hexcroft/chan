@@ -1,6 +1,20 @@
 # chan-server design
 
-chan-server is the serving layer. It takes a tenant that `chan-library` hosts, a workspace or the shared terminal, and turns it into a web app: the HTTP and WebSocket routes the workspace app speaks, the embedded SPA bundles, bearer authentication, the control socket `cs` speaks, the in-process MCP bridge agents connect to, the extension proxy, and the headless devserver with its supervision and its gateway tunnel. It is the crate behind every shape the root [design.md](../../design.md) describes: `chan serve` on loopback, the desktop's embedded server, and `chan devserver` reached over a TCP tunnel or through a gateway.
+chan-server is the serving layer: it turns a tenant that `chan-library` hosts, a workspace or the shared terminal, into a web app, and it runs the headless devserver with its supervision and its gateway tunnel. `chan serve` on loopback, the desktop's embedded server and `chan devserver` all serve through it ([Runtime shapes](../../design.md#runtime-shapes)).
+
+## What a tenant serves and who may call it
+
+A workspace tenant serves one workspace: its files with live document and drawing sessions, drafts, search, the link graph and its indexing, terminals, extensions, a control socket for `cs` and an MCP bridge for agents. A terminal tenant has no workspace, index, MCP bridge or live document sessions: it serves standalone terminal windows and, when its host gives it a durable layout store, the standalone Files application over the machine's own filesystem, and its control socket refuses workspace commands by tenant kind. One function builds both ([Tenants and route tables](#tenants-and-route-tables)).
+
+Each caller passes its own check ([Authentication and caller authority](#authentication-and-caller-authority)):
+
+- A page or an HTTP client presents its tenant's bearer token on every `/api` route and on `/ws`; static assets stay open, because the browser loads them before a script can carry a token.
+- `cs` reaches the control socket whose path the tenant gave its terminal: a Unix socket in an owner-only directory, or a named pipe on Windows ([The control socket](#the-control-socket)).
+- An agent reaches a workspace tenant's MCP bridge over a local socket of the same kind and has no HTTP surface ([The MCP bridge](#the-mcp-bridge)).
+- The launcher root takes a launcher bearer; the devserver's management routes take the devserver bearer in a header and answer local callers only.
+- Through a gateway, the server verifies the signed caller assertion on each forwarded request and admits the caller as the devserver's owner or as a grantee, who meets what the owner meets except the reverse-tunnel legs and a tunnel's state.
+
+Two rules shape the live sockets. A slow viewer must let the program go: a terminal view that acknowledges what it has parsed paces the program's output, so a page that stops reading would hold the program for every view; after 5 s without progress the view stops holding it and recovers when it reads again ([Terminals](#terminals)). A live document needs a single writer: several tabs and other programs can change one file at once, so while it is open live the server's session orders every tab's edits and alone writes the file, and an outside change that overlaps text not yet written becomes a conflict that only an explicit choice resolves, never a silent replacement ([Documents, drawings and files](#documents-drawings-and-files)).
 
 ## Where it sits
 

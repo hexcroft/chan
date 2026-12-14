@@ -2,6 +2,7 @@
 
 chan is a supercharged terminal emulator. This is the whole-system reference: what the product is, what builds it, and the rules that hold across all of it. It reads from the outside in:
 
+- [Where a session runs](#where-a-session-runs) - who runs a session, where its state lives, and what a stop ends.
 - [What chan is](#what-chan-is) - the product, as four layers, the ways to reach a session host, and the workspaces around them.
 - [Components](#components) - the crates, apps and services, and the direction they depend in.
 - [Runtime shapes](#runtime-shapes) - the same system run locally, as a devserver over a TCP tunnel, and as a devserver through a gateway.
@@ -9,6 +10,36 @@ chan is a supercharged terminal emulator. This is the whole-system reference: wh
 - [State and ownership](#state-and-ownership), [Invariants](#invariants) - what is stored where, and the rules every component keeps.
 
 It stays above the level of routes, flags and timeouts; those live in the code and in each crate's own design document, indexed in the root [README.md](README.md#design-documents).
+
+## Where a session runs
+
+A terminal window shows a session running on a host. On your computer, Chan Desktop can be that host. For work on another machine, run a devserver there and connect to it from Desktop, a browser or a phone. A self-hosted gateway adds sign-in and sharing.
+
+Closing a view and ending a session have different effects. A session keeps running while its host stays alive, and a view that comes back reattaches to it. Quitting the host can end its sessions. Files stay on the machine that owns the workspace.
+
+To understand a reconnect, start with the host in [Runtime shapes](#runtime-shapes). For unsaved work, start with [Editing text](#editing-text). For a change to the product, start with the component that owns the state, in [State and ownership](#state-and-ownership).
+
+```mermaid
+flowchart LR
+  subgraph Views["Views"]
+    Win["Chan Desktop window"]
+    Tab["Browser tab"]
+    Phone["Phone app"]
+  end
+  subgraph Hosts["Session hosts"]
+    Local["Chan Desktop's embedded server, on your computer"]
+    Dev["Devserver, on another machine"]
+  end
+  Gw["Self-hosted gateway (optional): sign-in, sharing"]
+  Win --> Local
+  Win -->|"direct: ssh -L, a VM port, a LAN address"| Dev
+  Tab -->|"direct"| Dev
+  Phone -->|"direct"| Dev
+  Win --> Gw
+  Tab --> Gw
+  Phone --> Gw
+  Gw --> Dev
+```
 
 ## What chan is
 
