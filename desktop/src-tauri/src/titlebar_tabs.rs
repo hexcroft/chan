@@ -1623,7 +1623,7 @@ mod tests {
             .find("refresh_titles(&app)")
             .expect("the setter retitles every window");
         let announce = set
-            .find("app.emit(EVENT, &settings)")
+            .find("crate::launcher_panel::emit_event(&app, EVENT, &settings)")
             .expect("the setter announces the settings");
         assert!(refresh < announce, "the retitle comes first");
     }

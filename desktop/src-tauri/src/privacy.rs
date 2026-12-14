@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager, State};
+use tauri::{Manager, State};
 
 use crate::{config::ConfigStore, AppState};
 
@@ -123,7 +123,7 @@ pub(crate) fn set_privacy_settings(
     if let Err(error) = refresh_titles(&app) {
         tracing::warn!(%error, "refreshing privacy window titles");
     }
-    if let Err(error) = app.emit(EVENT, &settings) {
+    if let Err(error) = crate::launcher_panel::emit_event(&app, EVENT, &settings) {
         tracing::warn!(%error, "broadcasting privacy settings");
     }
     Ok(settings)
