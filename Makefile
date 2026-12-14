@@ -707,7 +707,15 @@ endif
 	# script's header says how it sees a socket its server already removed.
 	RUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test --all-targets
 	$(MAKE) casefold-test-verdict
-	RUSTFLAGS="-D warnings" $(CARGO) build --no-default-features
+	# Build the standalone CLI without default features (embeddings/Candle off;
+	# also builds chan-server and chan-workspace without embeddings and
+	# chan-revtunnel without client), then check the two remaining distinct
+	# feature-off crate surfaces (chan-shell without client, chan-llm without
+	# mcp/tokio). A workspace-wide `cargo build --no-default-features` keeps
+	# embeddings enabled through chan-desktop and fetch-models.
+	RUSTFLAGS="-D warnings" $(CARGO) build --locked -p chan --no-default-features
+	RUSTFLAGS="-D warnings" $(CARGO) check --locked -p chan-shell --no-default-features
+	RUSTFLAGS="-D warnings" $(CARGO) check --locked -p chan-llm --no-default-features
 ifeq ($(UNAME_S),Linux)
 	# chan-gateway and the Nix packaging driver are Linux-only (see
 	# LINUX_ONLY), so this block is the Linux arm's alone. A macOS or

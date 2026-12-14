@@ -802,6 +802,9 @@ def check_make_cases() -> tuple[int, int]:
         ("gateway-test drops standalone devserver-proxy", "$(CARGO) test --locked -p devserver-proxy", "$(CARGO) test --locked -p profile --lib", "-p devserver-proxy"),
         ("gateway-test drops identity wireguard", "$(CARGO) test --locked -p identity --test wireguard", "true", "-p identity --test wireguard"),
         ("gateway-test drops admin help_hides_tokens", "$(CARGO) test --locked -p admin --test help_hides_tokens", "true", "-p admin --test help_hides_tokens"),
+        ("pre-push reverts to workspace no-default-features", 'RUSTFLAGS="-D warnings" $(CARGO) build --locked -p chan --no-default-features', 'RUSTFLAGS="-D warnings" $(CARGO) build --no-default-features', "-p chan --no-default-features"),
+        ("pre-push drops chan-shell no-default-features", 'RUSTFLAGS="-D warnings" $(CARGO) check --locked -p chan-shell --no-default-features', "true", "-p chan-shell --no-default-features"),
+        ("pre-push drops chan-llm no-default-features", 'RUSTFLAGS="-D warnings" $(CARGO) check --locked -p chan-llm --no-default-features', "true", "-p chan-llm --no-default-features"),
     )
     real = (ROOT / "Makefile").read_text(encoding="utf-8")
     failures = 0

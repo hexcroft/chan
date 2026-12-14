@@ -621,6 +621,9 @@ def check_make_contract(root: Path = ROOT) -> None:
     for step in (
         "$(MAKE) test-socket-sentinel-contract-check",
         'RUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test --all-targets',
+        'RUSTFLAGS="-D warnings" $(CARGO) build --locked -p chan --no-default-features',
+        'RUSTFLAGS="-D warnings" $(CARGO) check --locked -p chan-shell --no-default-features',
+        'RUSTFLAGS="-D warnings" $(CARGO) check --locked -p chan-llm --no-default-features',
     ):
         require_unconditional_step(makefile, "pre-push", step)
     require_target(
