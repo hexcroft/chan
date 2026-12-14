@@ -871,20 +871,50 @@ impl Fabric {
             .compare_exchange(ticket, ticket & !1, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
+}
 
-    pub(crate) fn changes_routes(&self, id: &str, prepared: &Prepared, enabled: bool) -> bool {
+/// How a reconciled WireGuard gateway configuration differs from the active
+/// routes held by [`Fabric`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteChange {
+    /// Configured routes match and every active tunnel is open, or the gateway
+    /// holds no active routes and the reconciled config produces none.
+    None,
+    /// Configured routes match, but at least one tunnel stopped and will restart.
+    RestartOnly,
+    /// The gateway id is unknown, or its enabled state, config validity with
+    /// live routes, route count, ingress ids, or fingerprints changed.
+    PolicyChanged,
+}
+
+impl Fabric {
+    pub(crate) fn route_change(&self, id: &str, prepared: &Prepared, enabled: bool) -> RouteChange {
         let policy = self.policy.lock().unwrap();
         let Some(row) = policy.rows.get(id) else {
-            return true;
+            return RouteChange::PolicyChanged;
         };
         match &prepared.configs {
             Ok(configs) if enabled => {
-                configs.len() != row.routes.len()
-                    || configs.iter().zip(&row.routes).any(|(next, old)| {
-                        next.id != old.id || next.fingerprint != old.fingerprint || old.is_closed()
-                    })
+                if configs.len() != row.routes.len()
+                    || configs
+                        .iter()
+                        .zip(&row.routes)
+                        .any(|(next, old)| next.id != old.id || next.fingerprint != old.fingerprint)
+                {
+                    RouteChange::PolicyChanged
+                } else if row.routes.iter().any(|old| old.is_closed()) {
+                    RouteChange::RestartOnly
+                } else {
+                    RouteChange::None
+                }
             }
-            _ => !row.routes.is_empty(),
+            _ => {
+                if row.routes.is_empty() {
+                    RouteChange::None
+                } else {
+                    RouteChange::PolicyChanged
+                }
+            }
         }
     }
 
@@ -1538,11 +1568,9 @@ pub(crate) fn reconcile_saved(state: &crate::AppState, id: &str) -> Result<(), S
     if changed {
         store.save(&config).map_err(|error| error.to_string())?;
     }
-    if fabric.changes_routes(id, &prepared, gateway.enabled) {
-        if let Some(invalidate) = state.gateway_manager.transport_invalidate.get() {
-            invalidate(id);
-        }
-    }
+    state
+        .gateway_manager
+        .invalidate_transport(id, fabric.route_change(id, &prepared, gateway.enabled));
     fabric.reconcile(&gateway, prepared)
 }
 
@@ -1550,11 +1578,20 @@ pub(crate) fn invalidate_native<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<crate::AppState>,
     gateway: &str,
+    change: RouteChange,
 ) {
+    if change == RouteChange::None {
+        return;
+    }
     for id in state.invalidate_gateway_native(gateway) {
         let retired = state.remove_devserver(&id);
-        crate::navigation::leave_retired_connection(app, state, &id, retired.as_ref());
-        stop_selected(app, state, &id);
+        // Only a policy/route change evicts `"main"` off the remote page;
+        // restarting a stopped tunnel with identical routes keeps `"main"`
+        // parked on DisconnectOverlay so reconnect recovers in place.
+        if change == RouteChange::PolicyChanged {
+            crate::navigation::leave_retired_connection(app, state, &id, retired.as_ref());
+            stop_selected(app, state, &id);
+        }
     }
     crate::refresh_launcher(app, state);
 }
@@ -2457,7 +2494,10 @@ pub(crate) mod tests {
         let (status, ingresses, _) = fabric.view(&gw.id);
         assert_eq!(status.as_deref(), Some(STOPPED));
         assert_eq!(ingresses[0].status, STOPPED);
-        assert!(fabric.changes_routes(&gw.id, &prepare(&gw), true));
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::RestartOnly
+        );
         assert!(fabric
             .require_destination(&gw.id, "https://tenant.private.example.test")
             .unwrap_err()
@@ -2466,7 +2506,10 @@ pub(crate) mod tests {
         fabric.reconcile(&gw, prepare(&gw)).unwrap();
         fabric.settled().await.unwrap();
         assert_ne!(fabric.ingress_instances(&gw.id), before);
-        assert!(!fabric.changes_routes(&gw.id, &prepare(&gw), true));
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::None
+        );
         assert!(fabric
             .require_destination(&gw.id, "https://tenant.private.example.test")
             .is_ok());
@@ -2475,6 +2518,133 @@ pub(crate) mod tests {
             "ok"
         );
         assert_eq!(fabric.view(&gw.id).0.as_deref(), Some("connected"));
+    }
+
+    #[tokio::test]
+    async fn route_change_distinguishes_restart_only_from_policy_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let client_key = crate::wireguard_keys::generate(dir.path(), "gw-rc").unwrap();
+        let peer = start_loopback_peer(&client_key.public_key, "ok").await;
+        let gw = enrolled_gateway_with_peers("gw-rc", &client_key, &[("p1", &peer)]);
+
+        let fabric = fabric().await;
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+
+        // Identical config with all tunnels open -> None.
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::None
+        );
+
+        // Mark tunnel closed: identical config -> RestartOnly.
+        fabric.mark_closed_for_test(&gw.id, "gw-rc/p1");
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::RestartOnly
+        );
+
+        // Closed tunnel + peer key changed -> PolicyChanged.
+        let mut peer_key_changed = gw.clone();
+        let (_, other_pub) = generate_secret();
+        peer_key_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses[0]
+            .public_key = other_pub;
+        assert!(
+            prepare(&peer_key_changed).configs.is_ok(),
+            "peer_key_changed must reach the route compare"
+        );
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&peer_key_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Closed tunnel + endpoint changed -> PolicyChanged.
+        let mut endpoint_changed = gw.clone();
+        endpoint_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses[0]
+            .endpoint = "127.0.0.1:9".into();
+        assert!(
+            prepare(&endpoint_changed).configs.is_ok(),
+            "endpoint_changed must reach the route compare"
+        );
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&endpoint_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Closed tunnel + host changed -> PolicyChanged.
+        let mut host_changed = gw.clone();
+        host_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses[0]
+            .hosts[0]
+            .name = "*.other.example.test".into();
+        assert!(
+            prepare(&host_changed).configs.is_ok(),
+            "host_changed must reach the route compare"
+        );
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&host_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Closed tunnel + ingress id changed -> PolicyChanged.
+        let mut id_changed = gw.clone();
+        id_changed.wireguard_enrollment.as_mut().unwrap().ingresses[0].id = "p2".into();
+        assert!(
+            prepare(&id_changed).configs.is_ok(),
+            "id_changed must reach the route compare"
+        );
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&id_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Closed tunnel + ingress count changed -> PolicyChanged.
+        let mut count_changed = gw.clone();
+        let mut second = count_changed
+            .wireguard_enrollment
+            .as_ref()
+            .unwrap()
+            .ingresses[0]
+            .clone();
+        second.id = "p2".into();
+        second.hosts[0].name = "*.p2.example.test".into();
+        count_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses
+            .push(second);
+        assert!(
+            prepare(&count_changed).configs.is_ok(),
+            "count_changed must reach the route compare"
+        );
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&count_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Gateway disabled while it still has routes -> PolicyChanged.
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), false),
+            RouteChange::PolicyChanged
+        );
+
+        // Unknown gateway id -> PolicyChanged.
+        assert_eq!(
+            fabric.route_change("gw-unknown", &prepare(&gw), true),
+            RouteChange::PolicyChanged
+        );
     }
 
     /// A gateway whose one ingress is the silent peer at 127.0.0.1:9.
@@ -2849,7 +3019,10 @@ pub(crate) mod tests {
         assert_eq!(ingresses[0].status, "connecting");
         assert_eq!(ingresses[1].status, STOPPED);
         assert_eq!(summary.as_deref(), Some(STOPPED));
-        assert!(fabric.changes_routes(&gw.id, &prepare(&gw), true));
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::RestartOnly
+        );
 
         fabric.reconcile(&gw, prepare(&gw)).unwrap();
         fabric.settled().await.unwrap();
@@ -2935,9 +3108,9 @@ pub(crate) mod tests {
         let _ = state
             .gateway_manager
             .transport_invalidate
-            .set(Arc::new(move |id| {
+            .set(Arc::new(move |id, change| {
                 let state = app_for_invalidate.state::<Arc<crate::AppState>>();
-                invalidate_native(&app_for_invalidate, &state, id);
+                invalidate_native(&app_for_invalidate, &state, id, change);
             }));
 
         reconcile_saved(&state, &gw.id).unwrap();
@@ -2982,7 +3155,10 @@ pub(crate) mod tests {
             .require_destination(&gw.id, "https://tenant.p1.example.test")
             .unwrap_err()
             .contains(STOPPED));
-        assert!(fabric.changes_routes(&gw.id, &prepare(&gw), true));
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::RestartOnly
+        );
 
         // Execute the exact mobile_auth::resume_wireguard foreground call sequence.
         fabric.suspend();
@@ -3058,9 +3234,9 @@ pub(crate) mod tests {
         let _ = state
             .gateway_manager
             .transport_invalidate
-            .set(Arc::new(move |id| {
+            .set(Arc::new(move |id, change| {
                 let state = app_for_invalidate.state::<Arc<crate::AppState>>();
-                invalidate_native(&app_for_invalidate, &state, id);
+                invalidate_native(&app_for_invalidate, &state, id, change);
             }));
 
         reconcile_saved(&state, &gw.id).unwrap();
@@ -3071,7 +3247,10 @@ pub(crate) mod tests {
             .shut_down_ingress_for_test(&gw.id, "gw-no-ds/p1")
             .await;
         assert_eq!(fabric.view(&gw.id).0.as_deref(), Some(STOPPED));
-        assert!(fabric.changes_routes(&gw.id, &prepare(&gw), true));
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::RestartOnly
+        );
 
         while signal_rx.try_recv().is_ok() {}
         let notified = notify.notified();
@@ -3114,9 +3293,9 @@ pub(crate) mod tests {
         let _ = state
             .gateway_manager
             .transport_invalidate
-            .set(Arc::new(move |id| {
+            .set(Arc::new(move |id, change| {
                 let state = app_for_invalidate.state::<Arc<crate::AppState>>();
-                invalidate_native(&app_for_invalidate, &state, id);
+                invalidate_native(&app_for_invalidate, &state, id, change);
             }));
 
         // Bind UDP sockets for p1 and p2 ahead of discovery so discovery advertises real endpoints.
@@ -3686,9 +3865,9 @@ pub(crate) mod tests {
         let _ = state
             .gateway_manager
             .transport_invalidate
-            .set(Arc::new(move |id| {
+            .set(Arc::new(move |id, change| {
                 let state = app_for_invalidate.state::<Arc<crate::AppState>>();
-                invalidate_native(&app_for_invalidate, &state, id);
+                invalidate_native(&app_for_invalidate, &state, id, change);
             }));
 
         let registry = crate::config::GatewayConfigRegistry::new(
@@ -3927,7 +4106,10 @@ pub(crate) mod tests {
             }
             assert_eq!(ingresses[0].status, STOPPED);
             assert_eq!(ingresses[1].status, "connected");
-            assert!(fabric.changes_routes(&gw_id, &prepare(&gw_cfg), true));
+            assert_eq!(
+                fabric.route_change(&gw_id, &prepare(&gw_cfg), true),
+                RouteChange::RestartOnly
+            );
             assert!(fabric
                 .require_destination(&gw_id, &p1_origin)
                 .unwrap_err()

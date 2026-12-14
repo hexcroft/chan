@@ -181,17 +181,31 @@ pub struct FetchEffect {
     pub diff: RosterDiff,
 }
 
+pub(crate) type TransportInvalidateHook =
+    Arc<dyn Fn(&str, crate::wireguard::RouteChange) + Send + Sync>;
+
 /// Process-wide gateway runtime map. Lives in [`AppState`] and is shared
 /// with the config registry for its live-state projection.
 #[derive(Default)]
 pub struct GatewayManager {
     pub(crate) fabric: std::sync::OnceLock<Arc<crate::wireguard::Fabric>>,
-    pub(crate) transport_invalidate: std::sync::OnceLock<crate::config::GatewayRemoveHook>,
+    pub(crate) transport_invalidate: std::sync::OnceLock<TransportInvalidateHook>,
     state: Mutex<GatewayState>,
     #[cfg(test)]
     after_cancel_intent: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     before_discovery: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl GatewayManager {
+    pub(crate) fn invalidate_transport(&self, id: &str, change: crate::wireguard::RouteChange) {
+        if change == crate::wireguard::RouteChange::None {
+            return;
+        }
+        if let Some(invalidate) = self.transport_invalidate.get() {
+            invalidate(id, change);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1299,11 +1313,10 @@ fn publish_discovery<R: tauri::Runtime>(
                 if changed {
                     store.save(&config).map_err(|error| error.to_string())?;
                 }
-                if fabric.changes_routes(gateway_id, &prepared, gateway.enabled) {
-                    if let Some(invalidate) = state.gateway_manager.transport_invalidate.get() {
-                        invalidate(gateway_id);
-                    }
-                }
+                state.gateway_manager.invalidate_transport(
+                    gateway_id,
+                    fabric.route_change(gateway_id, &prepared, gateway.enabled),
+                );
                 fabric.reconcile(&gateway, prepared)?;
             }
             return Ok(Some(discovery));
@@ -2188,7 +2201,12 @@ pub async fn cascade_disconnect<R: tauri::Runtime>(
         .get()
         .is_some_and(|fabric| fabric.is_configured(gateway_id))
     {
-        crate::wireguard::invalidate_native(app, state, gateway_id);
+        crate::wireguard::invalidate_native(
+            app,
+            state,
+            gateway_id,
+            crate::wireguard::RouteChange::PolicyChanged,
+        );
     }
     signal_rows_changed(app, state);
     let app = app.clone();

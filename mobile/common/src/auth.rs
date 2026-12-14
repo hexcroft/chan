@@ -894,14 +894,14 @@ fn enrolling_key(
         let gateway = gateway.clone();
         if let Err(error) = store.save(&cfg) {
             let _ = fabric.deny(id);
-            if let Some(invalidate) = state.gateway_manager.transport_invalidate.get() {
-                invalidate(id);
-            }
+            state
+                .gateway_manager
+                .invalidate_transport(id, crate::wireguard::RouteChange::PolicyChanged);
             return Err(error.to_string());
         }
-        if let Some(invalidate) = state.gateway_manager.transport_invalidate.get() {
-            invalidate(id);
-        }
+        state
+            .gateway_manager
+            .invalidate_transport(id, crate::wireguard::RouteChange::PolicyChanged);
         fabric.reconcile(&gateway, prepared)?;
         Ok(Some(Enrolling {
             marker,

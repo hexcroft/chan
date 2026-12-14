@@ -638,8 +638,8 @@ function main(argv) {
             return "unauthenticated roster returns 401";
         });
         check("tier2", "f4-neg-direct-devserver-refused", () => {
-            assertTestOk(libResults, "mobile_auth::tests::mobile_open_takes_only_connected_gateway_backed_rows");
-            return "non-gateway / disconnected devserver open refused";
+            assertTestOk(libResults, "mobile_auth::tests::mobile_open_takes_connected_gateway_and_direct_rows");
+            return "disconnected devserver open refused while connected gateway and direct rows open";
         });
         check("tier2", "f4-neg-malformed-callback-fails", () => {
             assertTestOk(libResults, "mobile_auth::tests::malformed_callback_fails_loudly_instead_of_ignoring");
