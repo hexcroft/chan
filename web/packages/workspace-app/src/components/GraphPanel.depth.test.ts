@@ -23,6 +23,7 @@ import {
   canvas,
   fsg,
   g,
+  GRAPH_PANE,
   graphServer,
   graphTab,
   installGraphDom,
@@ -32,13 +33,13 @@ import {
   unmountGraphPanels,
   visibleIds,
 } from "../__tests__/graphPanel";
-import { graphData, invalidateGraph, refreshGraph } from "../state/graphData.svelte";
+import { GRAPH_QUIET_MS, graphData, invalidateGraph, refreshGraph } from "../state/graphData.svelte";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { graphReloadSignal } from "../state/store.svelte";
 import { closeTabMenu, openTabMenu } from "../state/tabMenu.svelte";
 import { GRAPH_DRAWN_NODE_BUDGET, openedForPath } from "../graph/selectionView";
 import { FS_GRAPH_DEPTH_MAX } from "../graph/depth";
-import { layout, type GraphTab } from "../state/tabs.svelte";
+import { layout, type GraphTab, type LeafNode } from "../state/tabs.svelte";
 
 installGraphDom();
 
@@ -142,6 +143,26 @@ async function depthRow(tab: GraphTab): Promise<HTMLElement> {
   const row = document.body.querySelector<HTMLElement>(".tab-menu-bubble .depth-row");
   if (!row) throw new Error("no depth row");
   return row;
+}
+
+/// Runs the panel's quiet period after a change on the test's clock: Svelte
+/// first applies the change, so the panel has armed its timer, then the clock
+/// moves to the end of the period and no further.
+async function passQuietPeriod(): Promise<void> {
+  await settle(1);
+  await vi.advanceTimersByTimeAsync(GRAPH_QUIET_MS);
+}
+
+/// The clock a describe block that waits out the panel's quiet period runs
+/// on. Installed after the file's timer tracking and given back before it is
+/// released, so tracking still clears the real timers and none of these leak.
+function useQuietPeriodClock(): void {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 }
 
 describe("the depth slider", () => {
@@ -453,6 +474,8 @@ describe("the depth's bounds", () => {
 });
 
 describe("the drawn-node budget holds", () => {
+  useQuietPeriodClock();
+
   /// The tab's drawn count, its depth row's text, and whether u0 is open.
   async function reading(tab: GraphTab): Promise<{ drawn: number; depth: string; open: boolean }> {
     const row = await depthRow(tab);
@@ -497,7 +520,7 @@ describe("the drawn-node budget holds", () => {
     graphServer.fs.edges.push(...Array.from({ length: 60 }, (_, i) => fsg.contains(`u${i}`, `u${i}/new.md`)));
     graphReloadSignal.paths = Array.from({ length: 60 }, (_, i) => `u${i}/new.md`);
     graphReloadSignal.nonce += 1;
-    await new Promise((r) => setTimeout(r, 400));
+    await passQuietPeriod();
     await settle(30);
     const after = await reading(tab);
     expect(after.drawn, "drawn after the burst").toBeLessThanOrEqual(GRAPH_DRAWN_NODE_BUDGET);
@@ -546,7 +569,7 @@ describe("the drawn-node budget holds", () => {
     graphServer.fs.edges.push(...arriving.map((path) => fsg.contains(path.split("/")[0], path)));
     graphReloadSignal.paths = arriving;
     graphReloadSignal.nonce += 1;
-    await new Promise((r) => setTimeout(r, 400));
+    await passQuietPeriod();
     await settle(30);
     const after = await reading(tab);
     expect(after.drawn, "drawn once the files arrived").toBeLessThanOrEqual(GRAPH_DRAWN_NODE_BUDGET);
@@ -602,7 +625,7 @@ describe("the drawn-node budget holds", () => {
     graphServer.fs.edges.push(...arriving.map((path) => fsg.contains(path.split("/")[0], path)));
     graphReloadSignal.paths = arriving;
     graphReloadSignal.nonce += 1;
-    await new Promise((r) => setTimeout(r, 400));
+    await passQuietPeriod();
     await settle(30);
     expect(visibleIds().length).toBeLessThanOrEqual(GRAPH_DRAWN_NODE_BUDGET);
     expect(tab.expanded.u1, "the folder the files grew closes").toBeUndefined();
@@ -625,7 +648,7 @@ describe("the drawn-node budget holds", () => {
     graphServer.fs.edges.push(...arriving.map((path) => fsg.contains(path.split("/")[0], path)));
     graphReloadSignal.paths = arriving;
     graphReloadSignal.nonce += 1;
-    await new Promise((r) => setTimeout(r, 400));
+    await passQuietPeriod();
     await settle(30);
     expect(tab.expanded.u0, "u0 closed with its level").toBeUndefined();
     expect(note(), "u0 alone fits, so no note says otherwise").toBeNull();
@@ -675,7 +698,7 @@ describe("the drawn-node budget holds", () => {
     graphServer.fs.edges.push(...arriving.map((path) => fsg.contains("p", path)));
     graphReloadSignal.paths = arriving;
     graphReloadSignal.nonce += 1;
-    await new Promise((r) => setTimeout(r, 400));
+    await passQuietPeriod();
     await settle(30);
     expect(visibleIds().length).toBeLessThanOrEqual(GRAPH_DRAWN_NODE_BUDGET);
     expect(tab.expanded["p/u0"], "p's subfolders close").toBeUndefined();
@@ -799,7 +822,7 @@ describe("the drawn-node budget holds", () => {
     for (const path of arriving) add(path.split("/").slice(0, 2).join("/"), path, true);
     graphReloadSignal.paths = arriving;
     graphReloadSignal.nonce += 1;
-    await new Promise((r) => setTimeout(r, 400));
+    await passQuietPeriod();
     await settle(30);
     expect(visibleIds().length).toBeLessThanOrEqual(GRAPH_DRAWN_NODE_BUDGET);
     expect(tab.expanded["p/u0"], "the folders the files grew close").toBeUndefined();
@@ -926,6 +949,8 @@ function serveUnreadFolders(count: number, notes: number): void {
 }
 
 describe("the workspace tree", () => {
+  useQuietPeriodClock();
+
   test("shows a directory's files only while it and its ancestors are expanded", async () => {
     await mountGraphPanel(GraphPanel, layout, graphTab({ expanded: { "": true } }));
     let ids = visibleIds();
@@ -1361,7 +1386,7 @@ describe("the workspace tree", () => {
     try {
       graphReloadSignal.paths = [];
       graphReloadSignal.nonce += 1;
-      await new Promise((r) => setTimeout(r, 400));
+      await passQuietPeriod();
       await settle();
       expect(levelReads(""), "the whole fetch is in flight").toBe(2);
       await doubleClick("directory:a");
@@ -1398,7 +1423,7 @@ describe("the workspace tree", () => {
     const changeNamingNoPath = async (): Promise<void> => {
       graphReloadSignal.paths = [];
       graphReloadSignal.nonce += 1;
-      await new Promise((r) => setTimeout(r, 400));
+      await passQuietPeriod();
       await settle(20);
     };
     const reads = () => ({ root: levelReads(""), a: levelReads("a") });
@@ -1461,7 +1486,7 @@ describe("the workspace tree", () => {
     graphServer.fs.edges.push(fsg.contains("a/b", "a/b/y.md"));
     graphReloadSignal.paths = ["a/b/y.md"];
     graphReloadSignal.nonce += 1;
-    await new Promise((r) => setTimeout(r, 400));
+    await passQuietPeriod();
     await settle();
     graphServer.view = {
       nodes: [g.dir(""), g.dir("a"), g.dir("a/b")],
@@ -1500,7 +1525,7 @@ describe("the workspace tree", () => {
     graphServer.fs.edges.push(fsg.contains("a/b", "a/b/y.md"));
     graphReloadSignal.paths = ["a/b/y.md"];
     graphReloadSignal.nonce += 1;
-    await new Promise((r) => setTimeout(r, 400));
+    await passQuietPeriod();
     await settle();
     expect(graphServer.fsGraphCalls.length, "the patch skips a/b").toBe(calls);
     expect(canvas.props!.nodes, "a patch that read no level does not lay the spine out again").toBe(drawn);
@@ -1511,7 +1536,7 @@ describe("the workspace tree", () => {
   async function changeNames(paths: string[]): Promise<void> {
     graphReloadSignal.paths = paths;
     graphReloadSignal.nonce += 1;
-    await new Promise((r) => setTimeout(r, 400));
+    await passQuietPeriod();
     await settle();
   }
 
@@ -1522,7 +1547,7 @@ describe("the workspace tree", () => {
     graphServer.fsGate = new Promise<void>((resolve) => (release = resolve));
     graphReloadSignal.paths = [];
     graphReloadSignal.nonce += 1;
-    await new Promise((r) => setTimeout(r, 400));
+    await passQuietPeriod();
     await settle();
     return () => {
       graphServer.fsGate = null;
@@ -1537,6 +1562,80 @@ describe("the workspace tree", () => {
     graphServer.view.nodes.push(g.file("a/x.md"));
     graphServer.view.edges.push(g.edge("directory:a", "a/x.md", "contains"));
   }
+
+  // The tab takes a change once the workspace has been quiet for
+  // GRAPH_QUIET_MS, and a change inside that period starts it over. Request
+  // starts are recorded as they reach the server.
+  describe("a change's quiet period", () => {
+    /// `a` opened and read over the listing cap, so a change under it is a
+    /// patch of its level. Returns the paths of the reads started from here.
+    async function openedA(active?: () => boolean): Promise<string[]> {
+      serveFoldersWithoutFiles();
+      graphServer.tree = "folders";
+      await mountGraphPanel(GraphPanel, layout, graphTab({ expanded: { "": true, a: true } }), active ? { active } : {});
+      expect(levelReads("a"), "a's level is read as the tab opens").toBe(1);
+      const started: string[] = [];
+      graphServer.onFsGraph = (request) => started.push(request.path);
+      return started;
+    }
+
+    /// Writes `path` under `a` and signals the change; Svelte applies it, so
+    /// the tab has armed its quiet period when this returns.
+    async function write(path: string): Promise<void> {
+      graphServer.fs.nodes.push(fsg.file(path));
+      graphServer.fs.edges.push(fsg.contains("a", path));
+      graphReloadSignal.paths = [path];
+      graphReloadSignal.nonce += 1;
+      await settle();
+    }
+
+    async function advance(ms: number): Promise<void> {
+      await vi.advanceTimersByTimeAsync(ms);
+      await settle();
+    }
+
+    test("reads nothing before it ends and the changed level once when it does", async () => {
+      const started = await openedA();
+      await write("a/y.md");
+      await advance(GRAPH_QUIET_MS - 1);
+      expect(started, "1 ms before it ends").toEqual([]);
+      await advance(1);
+      expect(started, "as it ends").toEqual(["a"]);
+      await advance(GRAPH_QUIET_MS * 4);
+      expect(started, "and nothing after").toEqual(["a"]);
+      expect(filesOfA()).toEqual(["a/x.md", "a/y.md"]);
+    });
+
+    test("starts over on a change inside it, and reads both changes together once", async () => {
+      const started = await openedA();
+      await write("a/y.md");
+      await advance(GRAPH_QUIET_MS - 1);
+      await write("a/z.md");
+      await advance(GRAPH_QUIET_MS - 1);
+      expect(started, "1 ms before the period the second change began ends").toEqual([]);
+      await advance(1);
+      expect(started, "as it ends").toEqual(["a"]);
+      await advance(GRAPH_QUIET_MS * 4);
+      expect(started, "and nothing after").toEqual(["a"]);
+      expect(filesOfA()).toEqual(["a/x.md", "a/y.md", "a/z.md"]);
+    });
+
+    test("in a tab hidden before it ends reads nothing until the tab is shown, then once", async () => {
+      const pane = (): LeafNode => layout.nodes[GRAPH_PANE] as LeafNode;
+      const started = await openedA(() => pane().activeTabId === "graph-1");
+      await write("a/y.md");
+      await advance(GRAPH_QUIET_MS / 2);
+      pane().activeTabId = "another-tab";
+      await advance(GRAPH_QUIET_MS * 4);
+      expect(started, "while hidden").toEqual([]);
+      pane().activeTabId = "graph-1";
+      await settle();
+      expect(started, "once shown").toEqual(["a"]);
+      await advance(GRAPH_QUIET_MS * 4);
+      expect(started, "and nothing after").toEqual(["a"]);
+      expect(filesOfA()).toEqual(["a/x.md", "a/y.md"]);
+    });
+  });
 
   // Over the listing cap the shared graph's children of `a` do not show its
   // level is drawn, so the double-click reads it: the whole fetch's landing
@@ -1895,7 +1994,7 @@ describe("the workspace tree", () => {
     graphServer.fs.edges.push(fsg.contains("a", "a/b"), fsg.contains("a/b", "a/b/y.md"));
     graphReloadSignal.paths = ["a/b"];
     graphReloadSignal.nonce += 1;
-    await new Promise((r) => setTimeout(r, 400));
+    await passQuietPeriod();
     await settle();
     expect({ a: levelReads("a"), "a/b": levelReads("a/b") }).toEqual({ a: 2, "a/b": 0 });
 
@@ -2117,7 +2216,7 @@ describe("the workspace tree", () => {
       // leaves to a whole fetch of its own once it lands.
       graphReloadSignal.paths = [];
       graphReloadSignal.nonce += 1;
-      await new Promise((r) => setTimeout(r, 400));
+      await passQuietPeriod();
       await settle();
       expect({ root: levelReads(""), a: levelReads("a") }).toEqual({ root: 2, a: 0 });
     } finally {

@@ -336,7 +336,9 @@ const mounted: Array<Record<string, unknown>> = [];
 /// per-test dynamic import of the component can outlast a test's timeout under
 /// a loaded full suite) on `tab`, seated as the active tab of the active pane
 /// of `layout` so the panel's launcher commands and its reactivity see a live
-/// tab. Returns the live tab and the host element.
+/// tab. `active` given as a function is read each time the panel reads the
+/// prop, so a test can hide and show the tab through state it changes.
+/// Returns the live tab and the host element.
 export async function mountGraphPanel(
   panel: Component<{ tab: GraphTab; active?: boolean; onClose?: () => void }>,
   layout: {
@@ -345,7 +347,7 @@ export async function mountGraphPanel(
     nodes: Record<string, unknown>;
   },
   tab: GraphTab,
-  opts: { active?: boolean } = {},
+  opts: { active?: boolean | (() => boolean) } = {},
 ): Promise<{ tab: GraphTab; target: HTMLElement }> {
   layout.nodes = {
     [GRAPH_PANE]: { kind: "leaf", id: GRAPH_PANE, tabs: [tab], activeTabId: tab.id },
@@ -355,11 +357,17 @@ export async function mountGraphPanel(
   const live = (layout.nodes[GRAPH_PANE] as LeafNode).tabs[0] as GraphTab;
   const target = document.createElement("div");
   document.body.append(target);
+  const active = opts.active ?? true;
   mounted.push(
-    mount(panel, { target, props: { tab: live, active: opts.active ?? true } }) as Record<
-      string,
-      unknown
-    >,
+    mount(panel, {
+      target,
+      props: {
+        tab: live,
+        get active() {
+          return typeof active === "function" ? active() : active;
+        },
+      },
+    }) as Record<string, unknown>,
   );
   await settle();
   return { tab: live, target };
@@ -370,11 +378,15 @@ export function unmountGraphPanels(): void {
   document.body.innerHTML = "";
 }
 
+/// Lets Svelte flush and the panel's zero-delay work run, `turns` times. Under
+/// a test's fake clock the zero-delay wait is advanced rather than slept, so
+/// no later timer (a quiet period, a publication cadence) comes due.
 export async function settle(turns = 10): Promise<void> {
   for (let i = 0; i < turns; i += 1) {
     await tick();
     await Promise.resolve();
-    await new Promise((r) => setTimeout(r, 0));
+    if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+    else await new Promise((r) => setTimeout(r, 0));
   }
 }
 
