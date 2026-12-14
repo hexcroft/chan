@@ -2,7 +2,7 @@
 
 chan is a supercharged terminal emulator. This is the whole-system reference: what the product is, what builds it, and the rules that hold across all of it. It reads from the outside in:
 
-- [What chan is](#what-chan-is) - the product, as six layers and the workspaces around them.
+- [What chan is](#what-chan-is) - the product, as four layers, the ways to reach a session host, and the workspaces around them.
 - [Components](#components) - the crates, apps and services, and the direction they depend in.
 - [Runtime shapes](#runtime-shapes) - the same system run locally, as a devserver over a TCP tunnel, and as a devserver through a gateway.
 - [The terminal](#the-terminal), [The workspace](#the-workspace), [Editing text](#editing-text), [The web apps and the desktop shell](#the-web-apps-and-the-desktop-shell), [Process metrics](#process-metrics) - how each part works.
@@ -12,26 +12,32 @@ It stays above the level of routes, flags and timeouts; those live in the code a
 
 ## What chan is
 
-The product reads as layers. Each one builds on the previous, and the same binary carries all of them. The diagram names them; the list after it describes each.
+The product reads as layers, and the same binary carries all of them. The first four build on each other into one session model, in which a server process owns the terminals and workspaces. The last two are not further layers but ways to reach such a server on another machine, beside the one Chan Desktop hosts locally: directly, or through an optional self-hosted gateway. The diagram names them; the list after it describes each.
 
 ```mermaid
 flowchart TB
   L1["1. Terminal emulator: tabs, split panes, sessions that outlive the view"]
   L2["2. Scriptable: cs over the control socket, the command launcher, the mouse, OSC 7501, Rich Prompt"]
-  L3["3. Multiplexer: windows, panes, sides, named sessions; tmux -CC"]
-  L4["4. One server, local or remote: embedded in the desktop, or a headless devserver"]
-  L5["5. Devserver over a TCP tunnel: ssh -L, a VM port, a LAN address"]
-  L6["6. Devserver through a self-hosted gateway: sign-in, sharing, always on"]
+  L3["3. Multiplexer: windows, panes, sides, named sessions; tmux -CC when enabled"]
+  L4["4. One server, local or remote: it owns every session"]
+  subgraph Reach["Ways to reach a session host"]
+    Local["Local: Chan Desktop embeds the server"]
+    L5["5. Direct: a devserver over ssh -L, a VM port or a LAN address, with a saved token or a connect script"]
+    L6["6. Optional: a devserver through a self-hosted gateway, sign-in, sharing, always on"]
+  end
   W["Workspaces: search, editor, files, graph, dashboard, agent teams"]
-  L1 --> L2 --> L3 --> L4 --> L5 --> L6
+  L1 --> L2 --> L3 --> L4
+  L4 --> Local
+  L4 --> L5
+  L4 --> L6
   L4 --> W
 ```
 
 1. **A terminal emulator.** Terminals open in tabs and split panes inside windows. The terminal widget is `@chan/ghostty-web-ng`, chan's widget derived from ghostty-web over Ghostty's libghostty-vt compiled to WebAssembly. The workspace package contains the renderer, input handler and selection machinery chan uses, the vendored core and chan's binding. The session behind a terminal, its program and its scrollback, lives in the server process rather than in the view, so a window can reload, close, or attach from another machine and the shell keeps running.
 2. **Scriptable, from the shell, the keyboard and the mouse.** Every chan terminal carries a control socket and the `cs` command, so a shell can drive the window that spawned it: open a file, split a pane, start a named terminal, type into another tab and read its scrollback, raise a survey, put bytes on the viewer's clipboard, upload and download files, export a document to PDF. The same actions sit behind the command launcher and configurable shortcuts for the keyboard, and behind pane menus, tab drag and drop and context menus for the mouse. Programs report back through the terminal too: the Program Status Protocol (OSC 7501) marks a tab as working, done or blocked, and the Rich Prompt composes Markdown and images into a program's input.
-3. **A multiplexer of its own, and tmux.** chan's multiplexer is windows, panes with two sides, tabs, and named sessions that outlive their views and are listed, grouped and addressed by name. It also speaks tmux control mode: a `tmux -CC` run in a chan terminal, locally or through ssh, turns that tmux server's windows and panes into chan windows and panes, with tmux keeping the geometry.
+3. **A multiplexer of its own, and tmux.** chan's multiplexer is windows, panes with two sides, tabs, and named sessions that outlive their views and are listed, grouped and addressed by name. It also speaks tmux control mode, which is off by default: with it enabled, a `tmux -CC` run in a chan terminal, locally or through ssh, turns that tmux server's windows and panes into chan windows and panes, with tmux keeping the geometry. The manual's [tmux setup](https://chan.app/manual/tmux/#setup) covers turning it on and when chan asks first.
 4. **Local and remote, the same.** The process that owns terminals and workspaces is a server with an HTTP and WebSocket API. The desktop app embeds it for local work; `chan devserver` runs it headless on another machine. Browsers and desktop windows attach to either, and several viewers can share one session.
-5. **A devserver over a TCP tunnel.** A devserver binds loopback by default and is reached over whatever TCP path already exists: an `ssh -L` port forward, a VM's or container's published port, a LAN address. The desktop stores the address and a connect script, runs the script in a control terminal, and opens the devserver's terminals and workspaces as native windows. Disconnecting leaves everything running there.
+5. **A devserver over a TCP tunnel.** A devserver binds loopback by default and is reached over whatever TCP path already exists: an `ssh -L` port forward, a VM's or container's published port, a LAN address. The desktop stores the address with an optional saved token and connect script, runs any script in a control terminal, and opens the devserver's terminals and workspaces as native windows. Disconnecting leaves everything running there.
 6. **A devserver through a gateway.** For an always-on, team-wide setup, a devserver dials out to a chan gateway with a personal access token, and the gateway publishes it at an origin of its own behind sign-in, to the owner and to the accounts the owner shares it with, from any browser or desktop. The gateway is a set of services you deploy on your own infrastructure. Nothing about chan is an online service, and chan itself is free and open source under the Apache 2.0 license.
 
 Around the terminal, chan turns any directory into a workspace: content search, a Markdown editor with diagrams, slide decks and PDF export, a file browser with transfers, a graph of the project's links, tags, mentions and code, a dashboard, and teams of coding agents provisioned into named tabs. A workspace is commonly a git repository. A terminal window with no workspace behind it still browses and edits the machine's own filesystem and has a Dashboard with Metrics and About.
@@ -127,7 +133,7 @@ chan-desktop embeds a `WorkspaceHost` and serves every local workspace from one 
 
 ### A devserver over a TCP tunnel
 
-`chan devserver start` installs the devserver as a user service, systemd on Linux, launchd on macOS, chan's own daemon elsewhere, listening on loopback with a persisted bearer token. It hosts a library of workspaces and standalone terminals and keeps them running whether or not anyone is connected. The desktop's Computers screen stores a devserver as an address plus a connect script. Connecting runs the script in a control terminal (`ssh -L`, `limactl shell`, `wsl`, or nothing for a LAN address), reads the token the supervisor prints, and from then on the devserver's windows appear beside the local ones. The systemd unit uses `NotifyAccess=main` for a plain binary and `NotifyAccess=all` for an AppImage, whose runtime may fork before starting the server; `all` admits readiness, watchdog and fd-store notifications from any process in this user service's cgroup. If the server's parent executable is that AppImage runtime, the server announces `MAINPID` in the same datagram as `READY=1` and accepts watchdog and inherited descriptors addressed to that verified parent (including its `LISTEN_PIDFDID` when supplied). The wrapper remains main during startup, so its exit exposes a startup failure promptly. A stop or start timeout during that window reaches the wrapper first. The child arms a Linux parent-death SIGTERM after verifying that parent, checks the PID again to close the arm race, and clears the signal after readiness. Parent loss during startup stops the child promptly; the readiness call also refuses an already reparented child. Before the server installs its signal watcher, that SIGTERM ends the child immediately; no terminal has been restored or parked yet. systemd signals the ready server but cannot wait for or directly track that non-child: the AppImage unit's `ExecStop` sends it `SIGTERM` and polls for exit for up to 30 seconds, below `TimeoutStopSec=40s`, so graceful shutdown can seal parked terminals before the final kill step. When parked terminals keep the cgroup populated, an unprompted server exit is detected by the watchdog within 30 seconds and even a clean exit becomes a failure/restart; if the cgroup empties instead, systemd may mark the unit successful without restarting it. Other launches keep the ordinary own-PID checks and direct-child supervision. Under systemd, a restart of the devserver keeps every terminal alive: PTYs and scrollback are parked in the fd store and picked up by the new process. Reverse port forwarding (`cs tunnel`) rides the same connection, so a port on the devserver can be reached from the desktop machine without a second ssh session.
+`chan devserver start` installs the devserver as a user service, systemd on Linux, launchd on macOS, chan's own daemon elsewhere, listening on loopback with a persisted bearer token. It hosts a library of workspaces and standalone terminals and keeps them running whether or not anyone is connected. The desktop's Computers screen stores a devserver as an address with an optional saved token and connect script. Connecting runs any script in a control terminal (`ssh -L`, `limactl shell`, `wsl`, or nothing for a LAN address), reads the token the supervisor prints unless one is saved, and from then on the devserver's windows appear beside the local ones. The systemd unit uses `NotifyAccess=main` for a plain binary and `NotifyAccess=all` for an AppImage, whose runtime may fork before starting the server; `all` admits readiness, watchdog and fd-store notifications from any process in this user service's cgroup. If the server's parent executable is that AppImage runtime, the server announces `MAINPID` in the same datagram as `READY=1` and accepts watchdog and inherited descriptors addressed to that verified parent (including its `LISTEN_PIDFDID` when supplied). The wrapper remains main during startup, so its exit exposes a startup failure promptly. A stop or start timeout during that window reaches the wrapper first. The child arms a Linux parent-death SIGTERM after verifying that parent, checks the PID again to close the arm race, and clears the signal after readiness. Parent loss during startup stops the child promptly; the readiness call also refuses an already reparented child. Before the server installs its signal watcher, that SIGTERM ends the child immediately; no terminal has been restored or parked yet. systemd signals the ready server but cannot wait for or directly track that non-child: the AppImage unit's `ExecStop` sends it `SIGTERM` and polls for exit for up to 30 seconds, below `TimeoutStopSec=40s`, so graceful shutdown can seal parked terminals before the final kill step. When parked terminals keep the cgroup populated, an unprompted server exit is detected by the watchdog within 30 seconds and even a clean exit becomes a failure/restart; if the cgroup empties instead, systemd may mark the unit successful without restarting it. Other launches keep the ordinary own-PID checks and direct-child supervision. Under systemd, a restart of the devserver keeps every terminal alive: PTYs and scrollback are parked in the fd store and picked up by the new process. Reverse port forwarding (`cs tunnel`) rides the same connection, so a port on the devserver can be reached from the desktop machine without a second ssh session.
 
 ```mermaid
 sequenceDiagram
@@ -144,7 +150,7 @@ sequenceDiagram
   S-->>D: window feed: terminals and workspaces as native windows
 ```
 
-*Connecting to a devserver: the connect script runs in a control terminal, the join supervisor prints the token, and the desktop attaches over the forwarded port.*
+*The SSH and join example of a direct connection: the connect script runs in a control terminal, the join supervisor prints the token, and the desktop attaches over the forwarded port.*
 
 ### A devserver through a gateway
 
