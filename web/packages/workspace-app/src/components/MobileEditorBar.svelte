@@ -5,7 +5,7 @@
   // has no other way to do. The terminal's key bar is its counterpart.
 
   import type { Snippet } from "svelte";
-  import { ChevronDown } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
 
   let {
     children,

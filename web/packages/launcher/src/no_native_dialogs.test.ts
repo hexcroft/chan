@@ -3,10 +3,11 @@
 // window.alert / window.confirm / window.prompt fail silently in chan's
 // WKWebView and block the SPA elsewhere, so the launcher routes every prompt
 // through the in-SPA Modal instead. This scans every shipped source via
-// Vite's import.meta.glob (zero node-types footprint) and fails if a
-// forbidden call appears.
+// Vite's import.meta.glob (zero node-types footprint) with the matcher the
+// three apps share, and fails if a call appears, bare or on window.
 
 import { describe, expect, test } from "vitest";
+import { nativeDialogCalls } from "../../web-shared/src/__tests__/nativeDialogs";
 
 // import.meta.glob must be referenced by its full property path on a literal
 // import.meta so Vite can rewrite it statically; the type isn't part of the
@@ -20,24 +21,17 @@ const sources = (
   })
 ) as Record<string, string>;
 
-const FORBIDDEN = /\bwindow\.(?:alert|confirm|prompt)\s*\(/g;
-
 function isShipped(rel: string): boolean {
   return !/\.test\.[mc]?[tj]sx?$/.test(rel);
 }
 
 describe("no native browser dialogs in shipped sources", () => {
   // Source-text contract: no shipped module calls a native dialog, which fails silently in the desktop WebView.
-  test("window.alert / window.confirm / window.prompt are not invoked", () => {
+  test("alert / confirm / prompt are not invoked, bare or on window", () => {
     const offences: string[] = [];
     for (const [rel, text] of Object.entries(sources)) {
       if (!isShipped(rel)) continue;
-      FORBIDDEN.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = FORBIDDEN.exec(text)) !== null) {
-        const line = text.slice(0, match.index).split("\n").length;
-        offences.push(`${rel}:${line}`);
-      }
+      offences.push(...nativeDialogCalls(rel, text));
     }
     expect(offences, `Native dialogs are forbidden; use the in-SPA Modal.`).toEqual([]);
   });

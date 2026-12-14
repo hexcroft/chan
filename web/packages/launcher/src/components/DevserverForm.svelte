@@ -21,7 +21,7 @@
   // tokened row's address to another origin needs the new devserver's token
   // (or an explicit `?t=` clear on desktop): the stored token is cleared on a
   // move.
-  import { SquareTerminal } from "@lucide/svelte";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
   import { isMobileAppShell } from "../state/capabilities";
   import { saveDevserver } from "../state/library.svelte";
   import { addressOrigin, parseAddress, phoneAddressRefusal, validPort } from "../lib/devserverAddress";

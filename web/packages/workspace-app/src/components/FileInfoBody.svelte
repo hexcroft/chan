@@ -77,7 +77,7 @@
   import CodeReportSection from "./CodeReportSection.svelte";
   import KindChip from "./KindChip.svelte";
   import InspectorActionPill, { type InspectorAction } from "./InspectorActionPill.svelte";
-  import { Copy } from "@lucide/svelte";
+  import Copy from "@lucide/svelte/icons/copy";
   import "../editor/copy_button.css";
 
   /// Visual / behavioural kind for a file reference. Images route to

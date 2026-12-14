@@ -17,23 +17,21 @@
   import { onMount, tick, untrack } from "svelte";
   import { deckPendingReturnFocus } from "@chan/web-shared/CommandDeck.svelte";
   import { canTakeFocus } from "@chan/web-shared/modal-focus";
-  import {
-    Blocks,
-    ChartNoAxesColumn,
-    CircleAlert,
-    CircleCheck,
-    CircleQuestionMark,
-    FileText,
-    Folder,
-    KeyRound,
-    Network,
-    Pause,
-    Search,
-    Shapes,
-    Shield,
-    Terminal,
-    User,
-  } from "@lucide/svelte";
+  import Blocks from "@lucide/svelte/icons/blocks";
+  import ChartNoAxesColumn from "@lucide/svelte/icons/chart-no-axes-column";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import CircleCheck from "@lucide/svelte/icons/circle-check";
+  import CircleQuestionMark from "@lucide/svelte/icons/circle-question-mark";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import Folder from "@lucide/svelte/icons/folder";
+  import KeyRound from "@lucide/svelte/icons/key-round";
+  import Network from "@lucide/svelte/icons/network";
+  import Pause from "@lucide/svelte/icons/pause";
+  import Search from "@lucide/svelte/icons/search";
+  import Shapes from "@lucide/svelte/icons/shapes";
+  import Shield from "@lucide/svelte/icons/shield";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import User from "@lucide/svelte/icons/user";
   import { menuEscape } from "./menuEscape";
   import {
     activatePaneTreeTab,

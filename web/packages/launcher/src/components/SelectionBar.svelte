@@ -15,7 +15,8 @@
     cancelBulkDelete,
     confirmBulkDelete,
   } from "../state/selection.svelte";
-  import { Power, Trash } from "@lucide/svelte";
+  import Power from "@lucide/svelte/icons/power";
+  import Trash from "@lucide/svelte/icons/trash";
 
   const count = $derived(selectedCount());
   const visible = $derived(checksVisible());

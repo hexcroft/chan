@@ -38,27 +38,25 @@
   // then renders rows with expand/collapse, click-to-open, and a context
   // menu for create/rename/delete.
 
-  import {
-    Check,
-    ChevronDown,
-    ChevronLeft,
-    ChevronRight,
-    Command as CommandIcon,
-    Copy,
-    Download,
-    Ellipsis,
-    Eye,
-    FilePlus,
-    FileText,
-    Folder,
-    FolderOpen,
-    Network,
-    Pencil,
-    Settings2,
-    Terminal as TerminalIcon,
-    Trash,
-    Upload,
-  } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CommandIcon from "@lucide/svelte/icons/command";
+  import Copy from "@lucide/svelte/icons/copy";
+  import Download from "@lucide/svelte/icons/download";
+  import Ellipsis from "@lucide/svelte/icons/ellipsis";
+  import Eye from "@lucide/svelte/icons/eye";
+  import FilePlus from "@lucide/svelte/icons/file-plus";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import Folder from "@lucide/svelte/icons/folder";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import Network from "@lucide/svelte/icons/network";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import Settings2 from "@lucide/svelte/icons/settings-2";
+  import TerminalIcon from "@lucide/svelte/icons/terminal";
+  import Trash from "@lucide/svelte/icons/trash";
+  import Upload from "@lucide/svelte/icons/upload";
   import { tick, untrack } from "svelte";
   import { directoryEntries, type BrowserSort } from "../state/browserEntries";
   import { browserKeys } from "../state/browserKeys.svelte";

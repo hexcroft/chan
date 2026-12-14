@@ -5,7 +5,7 @@
 // `Show on Computers screen`, run from the Gateways screen, turns to the
 // Computers screen and asks in one step, before that deck has mounted.
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createRawSnippet, flushSync, mount, tick, unmount } from "svelte";
 import Carousel from "./Carousel.svelte";
 import { decks, resetDeck, showCard } from "../state/deck.svelte";
@@ -109,5 +109,24 @@ describe("focus asked onto the card in front", () => {
     flushSync();
     await settle();
     expect(focusedCard()).toBe("ds-b");
+  });
+
+  it("asked just before the deck unmounts, moves nothing and reads nothing of the gone deck", async () => {
+    mountDeck();
+    await settle();
+    const warn = vi.spyOn(console, "warn");
+    try {
+      showCard("computers", "ds-a", { focus: true });
+      flushSync();
+      unmountDeck();
+      // The front moves on after the deck is gone, so a late read of it
+      // would find its derived state stale.
+      showCard("computers", "ds-b");
+      await settle();
+      expect(focusedCard()).toBeNull();
+      expect(warn.mock.calls.flat().filter((arg) => String(arg).includes("derived_inert"))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

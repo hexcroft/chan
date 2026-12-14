@@ -16,7 +16,7 @@
   // Primary-action pill plus a caret that drops the secondary actions. The
   // category logic lives in each caller's action model; this component owns
   // the markup, dropdown state, and outside-click / Escape dismissal.
-  import { ChevronDown } from "@lucide/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import { commandTitle } from "../state/commands";
   import "../state/commands/install";
   import { menuEscape } from "./menuEscape";

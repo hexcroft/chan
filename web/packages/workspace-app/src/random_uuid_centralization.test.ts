@@ -1,3 +1,5 @@
+// @vitest-environment node
+//
 // Build-time guard keeping one id mint in the app.
 //
 // `crypto.randomUUID` is restricted to secure contexts, and a devserver
@@ -8,15 +10,7 @@
 // except the modules OWN_MINT lists, which still carry a fallback of their own.
 
 import { describe, expect, test } from "vitest";
-
-// Vite resolves `import.meta.glob` statically: it MUST be referenced by its
-// full property path on a literal `import.meta` so the Vite transform can
-// rewrite it to a static set of imports. The prop's type comes from
-// vite/client (referenced in src/vite-env.d.ts).
-const sources = import.meta.glob(
-  ["./**/*.ts", "./**/*.tsx", "./**/*.js", "./**/*.jsx", "./**/*.svelte"],
-  { query: "?raw", import: "default", eager: true },
-) as Record<string, string>;
+import { isTestSource, sources } from "./__tests__/shippedSources";
 
 const ID_MODULE = "./state/ids.ts";
 
@@ -30,18 +24,12 @@ const OWN_MINT = [
   "./state/extensions.svelte.ts",
 ];
 
-function isShipped(rel: string): boolean {
-  // Tests name the global to stub it away, which is how the insecure context
-  // is reproduced at all.
-  if (/\.test\.[mc]?[tj]sx?$/.test(rel)) return false;
-  if (rel.includes("/__tests__/")) return false;
-  return true;
-}
-
 function modulesNamingRandomUuid(): string[] {
   const named: string[] = [];
   for (const [rel, text] of Object.entries(sources)) {
-    if (!isShipped(rel) || rel === ID_MODULE) continue;
+    // Tests name the global to stub it away, which is how the insecure
+    // context is reproduced at all.
+    if (isTestSource(rel) || rel === ID_MODULE) continue;
     if (/\brandomUUID\b/.test(text)) named.push(rel);
   }
   return named.sort();

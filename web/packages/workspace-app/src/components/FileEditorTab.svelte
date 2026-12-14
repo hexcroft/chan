@@ -27,25 +27,23 @@
     openLinkPreview,
     type InternalLinkHit,
   } from "../editor/link_preview";
-  import {
-    Check,
-    ClipboardPaste,
-    Command as CommandIcon,
-    Copy,
-    ExternalLink,
-    Eye,
-    Files,
-    Folder,
-    Link as LinkIcon,
-    Pencil,
-    RefreshCw,
-    Save,
-    Scissors,
-    Search as SearchIcon,
-    Settings2,
-    Trash,
-    X,
-  } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import ClipboardPaste from "@lucide/svelte/icons/clipboard-paste";
+  import CommandIcon from "@lucide/svelte/icons/command";
+  import Copy from "@lucide/svelte/icons/copy";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import Eye from "@lucide/svelte/icons/eye";
+  import Files from "@lucide/svelte/icons/files";
+  import Folder from "@lucide/svelte/icons/folder";
+  import LinkIcon from "@lucide/svelte/icons/link";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Save from "@lucide/svelte/icons/save";
+  import Scissors from "@lucide/svelte/icons/scissors";
+  import SearchIcon from "@lucide/svelte/icons/search";
+  import Settings2 from "@lucide/svelte/icons/settings-2";
+  import Trash from "@lucide/svelte/icons/trash";
+  import X from "@lucide/svelte/icons/x";
   import { chordFor, currentOS, shortcutLabel } from "../state/shortcuts";
   import { commandState, commandTitle } from "../state/commands";
   import "../state/commands/install";

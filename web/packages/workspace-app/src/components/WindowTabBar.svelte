@@ -22,7 +22,8 @@
   // the title while hiding the tree button and strip in place.
 
   import { untrack } from "svelte";
-  import { Command as CommandIcon, RefreshCw } from "@lucide/svelte";
+  import CommandIcon from "@lucide/svelte/icons/command";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
   import {
     isTauriDesktop,
     isTauriMobileApp,

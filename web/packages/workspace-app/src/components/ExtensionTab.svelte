@@ -1,5 +1,11 @@
 <script lang="ts">
-  import { Check, Command as CommandIcon, Maximize2, Minimize2, RefreshCw, Settings2, X } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import CommandIcon from "@lucide/svelte/icons/command";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
+  import Minimize2 from "@lucide/svelte/icons/minimize-2";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Settings2 from "@lucide/svelte/icons/settings-2";
+  import X from "@lucide/svelte/icons/x";
   import { onDestroy, onMount } from "svelte";
   import { sessionWindowId } from "../api/client";
   import { apiPath } from "../api/transport";

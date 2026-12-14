@@ -8,7 +8,7 @@
   // dealt into the deck by name, to the front. The deck can also ask for the
   // form (showAddForm), which turns the card over without moving focus.
   import { tick, untrack, type Snippet } from "svelte";
-  import { Plus } from "@lucide/svelte";
+  import Plus from "@lucide/svelte/icons/plus";
   import ScreenFlip from "./ScreenFlip.svelte";
   import { decks, showCard, type DeckName } from "../state/deck.svelte";
 

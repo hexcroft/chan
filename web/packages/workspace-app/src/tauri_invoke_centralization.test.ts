@@ -1,3 +1,5 @@
+// @vitest-environment node
+//
 // Build-time guard keeping the Tauri IPC vocabulary auditable.
 //
 // chan-desktop's origin-aware ACL parity test (desktop/src-tauri/src/
@@ -8,21 +10,11 @@
 // editor/external_links.ts (its host opener and older-shell plugin fallback). An invoke
 // added anywhere else would escape the walk and surface only as a
 // runtime ACL denial in the shipped app, so this test scans every
-// shipped source (import.meta.glob, mirroring no_native_dialogs) and
-// pins the call sites to the audited modules.
+// shipped source (src/__tests__/shippedSources.ts) and pins the call
+// sites to the audited modules.
 
 import { describe, expect, test } from "vitest";
-
-// Vite resolves `import.meta.glob` statically: it MUST be referenced
-// by its full property path on a literal `import.meta` so the Vite
-// transform can rewrite it to a static set of imports. The prop's
-// type comes from vite/client (referenced in src/vite-env.d.ts).
-const sources = (
-  import.meta.glob(
-    ["./**/*.ts", "./**/*.tsx", "./**/*.js", "./**/*.jsx", "./**/*.svelte"],
-    { query: "?raw", import: "default", eager: true },
-  )
-) as Record<string, string>;
+import { isTestSource, sources } from "./__tests__/shippedSources";
 
 // The single tauriInvoke dispatch module: every app-command IPC the
 // SPA fires is a named helper here.
@@ -38,11 +30,9 @@ const TAURI_GLOBAL_ALLOWED = new Set<string>([
   "./state/shortcuts.ts",
 ]);
 
+// Test files spy on the invoke bridge to assert dispatch behavior.
 function isShipped(rel: string): boolean {
-  // Test files spy on the invoke bridge to assert dispatch behavior.
-  if (/\.test\.[mc]?[tj]sx?$/.test(rel)) return false;
-  if (rel.includes("/__tests__/")) return false;
-  return true;
+  return !isTestSource(rel);
 }
 
 describe("tauri invoke centralization", () => {

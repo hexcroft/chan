@@ -22,7 +22,7 @@
   // covered.
 
   import { tick } from "svelte";
-  import { Lock } from "@lucide/svelte";
+  import Lock from "@lucide/svelte/icons/lock";
   import {
     screensaver,
     unlockWithPin,

@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import { ArrowLeft, ArrowRight, X } from "@lucide/svelte";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import ArrowRight from "@lucide/svelte/icons/arrow-right";
+  import X from "@lucide/svelte/icons/x";
   import ResizeHandle from "./ResizeHandle.svelte";
 
   let {

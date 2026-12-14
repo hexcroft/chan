@@ -12,7 +12,9 @@
   // land on: the surface switches to the section, brings the field into
   // view, focuses its first control and marks it for a moment.
 
-  import { Maximize2, Minimize2, X } from "@lucide/svelte";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
+  import Minimize2 from "@lucide/svelte/icons/minimize-2";
+  import X from "@lucide/svelte/icons/x";
   import { setContext, tick, untrack } from "svelte";
   import { SAVE_STATUS, type SaveStatus } from "./settings/commit";
   import { changePatch, clonePreferences as clone } from "./settings/preferenceState.svelte";

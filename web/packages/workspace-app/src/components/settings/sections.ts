@@ -6,17 +6,15 @@
 // the next surface that gets commands without a section goes red.
 
 import type { CommandCategory } from "../../state/commands";
-import {
-  FolderCog,
-  FolderOpen,
-  Keyboard,
-  LayoutDashboard,
-  Palette,
-  Search,
-  SlidersHorizontal,
-  SquareTerminal,
-  Waypoints,
-} from "@lucide/svelte";
+import FolderCog from "@lucide/svelte/icons/folder-cog";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import Keyboard from "@lucide/svelte/icons/keyboard";
+  import LayoutDashboard from "@lucide/svelte/icons/layout-dashboard";
+  import Palette from "@lucide/svelte/icons/palette";
+  import Search from "@lucide/svelte/icons/search";
+  import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
+  import SquareTerminal from "@lucide/svelte/icons/square-terminal";
+  import Waypoints from "@lucide/svelte/icons/waypoints";
 
 export type SettingsSectionDef = {
   id: string;

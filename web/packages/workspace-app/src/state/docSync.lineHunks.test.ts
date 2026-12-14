@@ -19,12 +19,14 @@
 // The Rust test `line_hunk_mapping_fixture_is_current` fails while the fixture
 // is not what the server sends; CHAN_RECORD_LINE_HUNKS=1 makes it record it.
 //
-// The page builds a change of whole lines too, wherever it knows a change only
-// as two texts and sends it: Overwrite server text is the difference from the
-// server's text to the tab's. The same fixture's pairs, taken as the server's
-// text and the tab's, pin that it replaces whole changed lines and keeps
-// whole lines, so another writer's change that lands before the server takes
-// it removes nothing from a line the tab's text changed.
+// The page builds a change of whole lines too (`lineChange`), wherever it
+// knows a change only as two texts and sends it: Overwrite server text is the
+// difference from the server's text to the tab's. Every pair of the fixture,
+// taken as the server's text and the tab's, pins that the change replaces
+// whole changed lines and keeps whole lines, so another writer's change that
+// lands before the server takes it removes nothing from a line the tab's text
+// changed. Each way the session sends such a change then carries a pair of
+// each shape (`boundaryPairs`) to the socket and reads the same of the push.
 //
 // So is the text of an editor no collab carried while a push waited for its
 // answer, which the session sends as an edit on the text that push made: a
@@ -44,7 +46,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ChangeSet, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { setSocketFactory } from "../api/transport";
-import { acquireDocSession, resetDocSyncForTests } from "./docSync.svelte";
+import { acquireDocSession, lineChange, resetDocSyncForTests } from "./docSync.svelte";
 import { fileTab } from "../__tests__/tabs";
 
 type Edit = { from: number; to: number; insert: string };
@@ -444,6 +446,67 @@ function keptPartLines(old: string, changes: ChangeSet): string[] {
   return broken;
 }
 
+/// The shapes a change of whole lines has to get right at the edges of a
+/// text, each as a test of an (old, new) pair.
+const SHAPES: Record<string, (old: string, now: string) => boolean> = {
+  "astral text": (old, now) => /[\u{10000}-\u{10ffff}]/u.test(old + now),
+  "an empty old text": (old) => old === "",
+  "an empty new text": (_old, now) => now === "",
+  "a final newline taken or given": (old, now) => old.endsWith("\n") !== now.endsWith("\n"),
+  "a line repeated": (old) => new Set(old.split("\n")).size < old.split("\n").length,
+};
+
+/// The pairs each way the session sends a change of two texts carries to the
+/// socket: every named pair (repeated lines among them; generated pairs hold
+/// each line once), and the first generated pair of each other shape. The
+/// builder itself is checked over every pair below.
+function boundaryPairs(): [string, string][] {
+  const changed = fixture.cases.filter((c) => c.old !== c.new);
+  const firstOf = (shape: (old: string, now: string) => boolean): [string, string][] => {
+    const c = changed.find((g) => shape(g.old, g.new));
+    return c === undefined ? [] : [[c.old, c.new]];
+  };
+  return [
+    ...fixture.hand.map((c): [string, string] => [c.old, c.new]),
+    ...firstOf(SHAPES["astral text"]!),
+    ...firstOf(SHAPES["an empty old text"]!),
+    ...firstOf(SHAPES["an empty new text"]!),
+    ...firstOf(SHAPES["a final newline taken or given"]!),
+  ];
+}
+
+describe("the change of whole lines the page builds from two texts", () => {
+  test("replaces whole changed lines and keeps whole lines, over every pair of the fixture", () => {
+    const pairs: [string, string][] = [
+      ["[P1]\n[X1]\nhello", "hello\n[T1]\n[T2]"],
+      ["hello", "hello\n[T1]"],
+      ["hello\n[T1]", "hello"],
+      ["a\n\nb", "x\n\ny"],
+      ["one\ntwo\nthree\n", "one\n2\nthree\n"],
+      ["", "typed"],
+      ["typed", ""],
+      ["same end\n", "same end"],
+      ["alpha\nbeta\ngamma", "alpha\nbeta two\nbeta\ngamma"],
+      ["a\nb\nc\n", "a\nB\nc\n"],
+      ["hello", "hello world"],
+      ...[...fixture.hand, ...fixture.cases].map((c): [string, string] => [c.old, c.new]),
+    ];
+    let checked = 0;
+    for (const [from, to] of pairs) {
+      if (from === to) continue;
+      const changes = lineChange(from, to);
+      expect(applied(from, changes), JSON.stringify({ from, to })).toBe(to);
+      expect(keptPartLines(from, changes), JSON.stringify({ from, to })).toEqual([]);
+      checked += 1;
+    }
+    expect(checked, "the fixture's 199 changed pairs and the named ones").toBeGreaterThan(200);
+  });
+
+  test.each(Object.keys(SHAPES))("carries a pair with %s to the sessions", (shape) => {
+    expect(boundaryPairs().some(([old, now]) => SHAPES[shape]!(old, now))).toBe(true);
+  });
+});
+
 describe("a change the page builds from two texts to send", () => {
   // The overwrite is the difference of two texts too, so it is not mapped
   // under another writer's update either: met by one before the server takes
@@ -484,7 +547,7 @@ describe("a change the page builds from two texts to send", () => {
       ["", "typed"],
       ["typed", ""],
       ["same end\n", "same end"],
-      ...[...fixture.hand, ...fixture.cases].map((c): [string, string] => [c.old, c.new]),
+      ...boundaryPairs(),
     ];
     let checked = 0;
     for (const [server, mine] of pairs) {
@@ -500,7 +563,7 @@ describe("a change the page builds from two texts to send", () => {
       expect(keptPartLines(server, changes), JSON.stringify({ server, mine })).toEqual([]);
       checked += 1;
     }
-    expect(checked).toBeGreaterThan(100);
+    expect(checked).toBe(pairs.length);
   });
 
   // A guard: a line both texts hold alike is kept, not sent again. Another
@@ -815,10 +878,10 @@ describe("the text of an editor no collab carried while a push waited, sent as a
       expect(reading).toEqual({ shown: mine, asks: true, reason: "combine", sent: 0, saved: base, version: 7 });
     });
 
-    test("every pair of the fixture is sent as whole changed lines", async () => {
+    test("a pair of each shape is sent as whole changed lines on the push's text", async () => {
       let checked = 0;
-      for (const c of [...fixture.hand, ...fixture.cases]) {
-        if (c.old === c.new) continue;
+      for (const [old, mine] of boundaryPairs()) {
+        const c = { old, new: mine };
         const { sock, end } = await remounted(c.old, c.new, how);
         const push = (sock.pushes() as unknown as Push[]).at(-1);
         end();
@@ -828,7 +891,7 @@ describe("the text of an editor no collab carried while a push waited, sent as a
         expect(keptPartLines(c.old, changes), JSON.stringify(c)).toEqual([]);
         checked += 1;
       }
-      expect(checked).toBeGreaterThan(100);
+      expect(checked).toBe(boundaryPairs().length);
     });
   });
 });
@@ -954,9 +1017,8 @@ describe("text typed before the session's first snapshot, attached as the differ
   const base = "alpha\nbeta\ngamma";
   const mine = "alpha\nbeta two\nbeta\ngamma";
 
-  test("it is built of whole changed lines, over every pair of the fixture", async () => {
-    const pairs: [string, string][] = [[base, mine], ["a\nb\nc\n", "a\nB\nc\n"], ["hello", "hello world"],
-      ...[...fixture.hand, ...fixture.cases].map((c): [string, string] => [c.old, c.new])];
+  test("it is built of whole changed lines, over a pair of each shape", async () => {
+    const pairs: [string, string][] = [[base, mine], ["a\nb\nc\n", "a\nB\nc\n"], ["hello", "hello world"], ...boundaryPairs()];
     let checked = 0;
     for (const [from, to] of pairs) {
       if (from === to) continue;
@@ -965,7 +1027,7 @@ describe("text typed before the session's first snapshot, attached as the differ
       expect(keptPartLines(from, pushed(r.push, from)), JSON.stringify({ from, to })).toEqual([]);
       checked += 1;
     }
-    expect(checked).toBeGreaterThan(100);
+    expect(checked).toBe(pairs.length);
   });
 
   test("another writer's update taken first is not mapped under it: the tab keeps its text and the session asks", async () => {

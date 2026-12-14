@@ -7,7 +7,7 @@
   // no tunnel list (the desktop, a browser) or while no tunnel is open.
 
   import { onMount } from "svelte";
-  import { Cable } from "@lucide/svelte";
+  import Cable from "@lucide/svelte/icons/cable";
   import { listPhoneTunnels, openPhoneTunnel, type PhoneTunnel } from "../api/desktop";
   import { setTransientStatus } from "../state/store.svelte";
 

@@ -11,14 +11,12 @@
   import { codeReport, reportProgress } from "../state/codeReport.svelte";
   import { onDestroy, tick } from "svelte";
   import { untrack } from "svelte";
-  import {
-    ArrowLeft,
-    Check,
-    Maximize2,
-    Minimize2,
-    RotateCw,
-    X,
-  } from "@lucide/svelte";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import Check from "@lucide/svelte/icons/check";
+  import Maximize2 from "@lucide/svelte/icons/maximize-2";
+  import Minimize2 from "@lucide/svelte/icons/minimize-2";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
+  import X from "@lucide/svelte/icons/x";
   import {
     overlayMaximized,
     setOverlayMaximized,

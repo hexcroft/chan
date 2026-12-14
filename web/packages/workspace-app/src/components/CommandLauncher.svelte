@@ -29,32 +29,30 @@
   } from "@chan/web-shared/computers-deck";
   import { privateText } from "@chan/web-shared/privacy";
   import { windowDisplayName } from "@chan/web-shared/window-label";
-  import {
-    AppWindow,
-    ChartNoAxesColumn,
-    Command as CommandIcon,
-    ExternalLink,
-    Eye,
-    EyeOff,
-    FilePlus,
-    FileText,
-    Focus,
-    Folder,
-    FolderRoot,
-    Layers,
-    Monitor,
-    MonitorCog,
-    Network,
-    PanelTop,
-    PanelsTopLeft,
-    Puzzle,
-    Search as SearchIcon,
-    Settings2,
-    Shapes,
-    SquareStack,
-    Terminal,
-    X,
-  } from "@lucide/svelte";
+  import AppWindow from "@lucide/svelte/icons/app-window";
+  import ChartNoAxesColumn from "@lucide/svelte/icons/chart-no-axes-column";
+  import CommandIcon from "@lucide/svelte/icons/command";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import Eye from "@lucide/svelte/icons/eye";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
+  import FilePlus from "@lucide/svelte/icons/file-plus";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import Focus from "@lucide/svelte/icons/focus";
+  import Folder from "@lucide/svelte/icons/folder";
+  import FolderRoot from "@lucide/svelte/icons/folder-root";
+  import Layers from "@lucide/svelte/icons/layers";
+  import Monitor from "@lucide/svelte/icons/monitor";
+  import MonitorCog from "@lucide/svelte/icons/monitor-cog";
+  import Network from "@lucide/svelte/icons/network";
+  import PanelTop from "@lucide/svelte/icons/panel-top";
+  import PanelsTopLeft from "@lucide/svelte/icons/panels-top-left";
+  import Puzzle from "@lucide/svelte/icons/puzzle";
+  import SearchIcon from "@lucide/svelte/icons/search";
+  import Settings2 from "@lucide/svelte/icons/settings-2";
+  import Shapes from "@lucide/svelte/icons/shapes";
+  import SquareStack from "@lucide/svelte/icons/square-stack";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import X from "@lucide/svelte/icons/x";
   import { untrack } from "svelte";
   import {
     clearLauncherDraft,

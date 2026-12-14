@@ -14,7 +14,14 @@
 // mirrors chan-workspace's classifier via `classifyPath` so the editor
 // and the workspace agree on what counts as text.
 
-import { FileText, User, FileCode, Image, File, Hash, Calendar, Folder } from "@lucide/svelte";
+import FileText from "@lucide/svelte/icons/file-text";
+  import User from "@lucide/svelte/icons/user";
+  import FileCode from "@lucide/svelte/icons/file-code";
+  import Image from "@lucide/svelte/icons/image";
+  import File from "@lucide/svelte/icons/file";
+  import Hash from "@lucide/svelte/icons/hash";
+  import Calendar from "@lucide/svelte/icons/calendar";
+  import Folder from "@lucide/svelte/icons/folder";
 
 import type { TreeEntry } from "../api/types";
 import { classifyPath, isMarkdown } from "./fileTypes";
