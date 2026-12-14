@@ -187,6 +187,35 @@ fn expected(paths: &[&str]) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn indexing_activity_brackets_a_watcher_apply_without_an_early_graph_invalidation() {
+    let fixture = Fixture::new();
+    let indexer = fixture.state.try_indexer().unwrap();
+    drop(indexer.spine.acquire(true).await);
+    let mut rx = fixture.state.events_tx.subscribe();
+    let (applied, after_apply) = oneshot::channel();
+    let (publish, publish_rx) = oneshot::channel();
+    let path = "notes/todo.md";
+    fixture.workspace.write_text(path, "new text").unwrap();
+    test_hooks::on_after_apply(&fixture.workspace.root().join(path), (applied, publish_rx));
+    let drained = fixture.drain_frames();
+    fixture.changed(path);
+    receive(after_apply).await;
+    assert_eq!(
+        frames(&mut rx),
+        [json!({"type":"indexing_activity","file":path})]
+    );
+    publish.send(()).unwrap();
+    receive(drained).await;
+    assert_eq!(
+        frames(&mut rx),
+        [
+            json!({"type":"indexing_activity","file":null}),
+            json!({"type":"graph_applied","paths":[path]}),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn graph_applied_ignores_an_unapplied_path_beside_an_applied_control() {
     let fixture = Fixture::new();
     let drained = fixture.drain_frames();

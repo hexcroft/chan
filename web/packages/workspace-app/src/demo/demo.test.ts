@@ -792,6 +792,19 @@ describe("report endpoints", () => {
     return demoFetch(new MockWorkspaceStore(d), d);
   };
 
+  test("the language graph and its file pages agree with the code report", async () => {
+    const f = setup();
+    const url = "/api/graph/languages?language=rust";
+    const summary = await (await f(url)).json();
+    expect(summary).toMatchObject({ detail: {
+      language: "Rust", files: 2, code: 100,
+      directories: [{ path: "src", files: 2, code: 100, rank: 1 }],
+    } });
+    expect(await (await f(url + "&files_under=src&offset=1")).json()).toEqual({
+      paths: ["src/util.rs"], more: false,
+    });
+  });
+
   test("reports are enabled in the demo", async () => {
     const f = setup();
     expect(await (await f("/api/index/reports/state")).json()).toEqual({ enabled: true });

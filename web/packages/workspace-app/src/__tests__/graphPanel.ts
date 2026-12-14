@@ -44,9 +44,14 @@ export type CanvasProps = {
   open: boolean;
   paused: boolean;
   scopeKey?: string;
+  treeLayout?: boolean;
+  nodeWeights?: ReadonlyMap<string, number>;
   nodes: Array<{ id: string; kind: string; path?: string; label?: string }>;
   edges: Array<{ source: string; target: string; kind: string }>;
   visibleNodeIds: Set<string>;
+  matchIds: Set<string> | null;
+  onLayoutBusy: (busy: boolean) => void;
+  onLimitChange: (hidden: number, drawnIds: Set<string> | null) => void;
   visibleEdges: Array<{ source: string; target: string; kind: string }>;
   focalIds: string[];
   focalAnchor?: "center" | "bottom" | "bounds";

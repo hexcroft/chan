@@ -10,6 +10,7 @@
 // while the graph route answered empty during recovery. A graph
 // answer marked gated also waits for the next idle index-status poll.
 
+import { GRAPH_PREVIEW_LIMIT, prepareDrawnGraph } from "../graph/sharedGraph";
 import { api, type GraphTreeCoverage } from "../api/client";
 import type { GraphView, GraphViewEdge, GraphViewNode } from "../api/types";
 
@@ -19,6 +20,7 @@ class GraphState {
   /// signal per field it reads.
   view = $state.raw<GraphView | null>(null);
   loading = $state(false);
+  received = $state.raw({ nodes: 0, edges: 0 });
   error = $state<string | null>(null);
   gated = $state(false);
   /// True while the view is a first load's accumulation that no stream has
@@ -37,6 +39,21 @@ export const graphData = new GraphState();
 let inflight: Promise<void> | null = null;
 let inflightAbort: AbortController | null = null;
 let inflightSeq = 0;
+let readers = 0;
+
+/// Hold the current and future stream for a mounted reader. A tab move or
+/// a switch of inspector can replace the last reader in the same flush.
+/// Wait for its replacement before aborting, and never cancel a newer load.
+export function retainGraph(): () => void {
+  readers++;
+  return () => {
+    if (--readers !== 0 || !inflight) return;
+    const seq = inflightSeq;
+    queueMicrotask(() => {
+      if (readers === 0 && inflight && seq === inflightSeq) invalidateGraph();
+    });
+  };
+}
 
 /// A burst of filesystem changes ends when this long passes with no change;
 /// the graph is then fetched once. A graph tab's reload of its own spine
@@ -79,6 +96,7 @@ function loadGraph(): Promise<void> {
   const abort = new AbortController();
   inflightAbort = abort;
   graphData.loading = true;
+  graphData.received = { nodes: 0, edges: 0 };
   if (mode === "first") graphData.error = null;
   let stalled = false;
   let stallTimer: ReturnType<typeof setTimeout> | null = null;
@@ -104,6 +122,9 @@ function loadGraph(): Promise<void> {
         {
           signal: abort.signal,
           onProgress: progress,
+          onSize(nodes, edges) {
+            if (seq === inflightSeq) graphData.received = { nodes, edges };
+          },
           // The mark comes on a second `meta`, ahead of the first node. A
           // first load's partial views are this answer's, so it is published
           // as it arrives; a refresh shows the previous answer until it
@@ -122,6 +143,10 @@ function loadGraph(): Promise<void> {
           } : undefined,
         },
       );
+      if (stallTimer !== null) clearTimeout(stallTimer);
+      if (seq === inflightSeq && readers && view.nodes.length + view.edges.length > GRAPH_PREVIEW_LIMIT) {
+        await prepareDrawnGraph(view, abort.signal);
+      }
       // A load an invalidate dropped publishes nothing over the drop.
       if (seq === inflightSeq) {
         graphData.view = view;

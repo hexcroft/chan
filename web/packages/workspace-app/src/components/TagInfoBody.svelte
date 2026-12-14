@@ -12,6 +12,7 @@
   import {
     documentsReferencing,
     ensureGraphLoaded,
+    retainGraph,
     graphData,
     type GraphViewNode,
   } from "../state/graphData.svelte";
@@ -66,6 +67,7 @@
   $effect(() => {
     void graphDropped;
     untrack(() => void ensureGraphLoaded());
+    return retainGraph();
   });
 
   type FileGraphNode = Extract<GraphViewNode, { kind: "file" }>;

@@ -1,3 +1,4 @@
+import { indexingCache } from "./indexingStatus.svelte";
 import { clientSession, identifyClient, endClientIdentification, syncClientIdentifications } from "./clientSession.svelte";
 // Global app state, written with Svelte 5 runes ($state).
 // One module-level singleton per concern; components import them directly.
@@ -1291,6 +1292,11 @@ export function onWatchEvent(e: unknown): void {
   }
   if (frameType === "window_command") {
     void handleWindowCommand(e);
+    return;
+  }
+  if (frameType === "indexing_activity") {
+    const file = (e as { file?: string | null }).file;
+    indexingCache.progress(typeof file === "string" ? file : null);
     return;
   }
   if (frameType === "progress") {
@@ -5205,6 +5211,7 @@ type ProgressFrame = {
 function applyProgressEvent(ev: ProgressFrame | null): void {
   if (!ev) return;
   if (ev.stage === "GraphRebuild" || ev.stage === "IndexFile") {
+    indexingCache.progress(ev.label ?? "");
     indexStatus.value = {
       state: "building",
       current: ev.current,

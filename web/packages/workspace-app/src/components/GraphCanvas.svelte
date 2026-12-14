@@ -20,15 +20,9 @@
   //   - depth slider, inspector, scope breadcrumb, tab menu
 
   import { onDestroy, onMount, tick, untrack } from "svelte";
-  import {
-    forceCollide,
-    forceLink,
-    forceManyBody,
-    forceSimulation,
-    forceX,
-    forceY,
-    type Simulation,
-  } from "d3-force";
+  import { layoutTree, layoutSimulation, yBand, type LayoutFrame, type LayoutJob } from "../graph/layout";
+  import { GRAPH_DRAWN_NODE_BUDGET } from "../graph/selectionView";
+  import { limitCanvas } from "../graph/drawBudget";
   import { draftsDir } from "../state/workspace.svelte";
   import { fileBucket } from "../state/kinds";
   import { GRAPH_FS_EDGE_DEFAULTS, GRAPH_PALETTE_DEFAULTS } from "../state/graphPalette.svelte";
@@ -52,6 +46,18 @@
 
   type Props = {
     open: boolean;
+    matchIds?: ReadonlySet<string> | null;
+    treeLayout?: boolean;
+    nodeWeights?: ReadonlyMap<string, number>;
+    onLayoutBusy?: (busy: boolean) => void;
+    onLimitChange?: (hidden: number, drawn: Set<string> | null) => void;
+    /// Colour and activity change independently of directory positions.
+    directoryStates?: ReadonlyMap<string, "pending" | "indexed" | "empty" | "unknown">;
+    activeDirs?: ReadonlySet<string>;
+    /// Keep a manually adjusted view while a carousel slide is unmounted.
+    viewport?: { saved?: { x: number; y: number; k: number } };
+    onZoom?: (scale: number, id: string | null) => void;
+
     /// Suspend the animation loop without tearing the canvas down.
     /// Set by a keep-alive host (GraphPanel) when its tab is hidden:
     /// `open` LATCHES true once the graph is first shown (so the sim +
@@ -105,6 +111,15 @@
   };
   let {
     open,
+    matchIds = null,
+    treeLayout = false,
+    nodeWeights,
+    onLayoutBusy,
+    onLimitChange,
+    directoryStates,
+    activeDirs,
+    onZoom,
+    viewport,
     paused = false,
     scopeKey,
     nodes,
@@ -160,12 +175,6 @@
     /// non-hierarchical kinds only: `force.metaLift` seats them that many
     /// bands above it.
     linkedDepth: number;
-    /// Per-directory indexing status surfaced by the Dashboard
-    /// indexing slide. When set on a `folder` node the
-    /// paint pass overrides the standard folder fill with the
-    /// indexing palette (green/grey/pulsing-orange). Undefined for
-    /// normal Graph-tab views.
-    indexState?: "pending" | "indexed" | "indexing";
     // d3-force mutates these in-place; declared optional so the
     // first tick can initialise them.
     index?: number;
@@ -173,8 +182,8 @@
     fx?: number | null; fy?: number | null;
   };
   type DEdge = {
-    source: string | DNode;
-    target: string | DNode;
+    source: DNode;
+    target: DNode;
     kind: RenderedEdgeKind;
     broken?: boolean;
   };
@@ -233,7 +242,14 @@
   let canvas: HTMLCanvasElement | undefined = $state();
   let containerEl: HTMLDivElement | undefined = $state();
   let resizeObs: ResizeObserver | null = null;
-  let sim: Simulation<DNode, DEdge> | null = null;
+  let sim: ReturnType<typeof layoutSimulation<DNode, DEdge>> | null = null;
+  let worker: Worker | null = null;
+  let workerFailed = false;
+  let resumeLayout = false;
+  let started = false;
+  let renderedIds: Set<string> | null = null;
+  let layoutEdges: RenderedEdge[] = [];
+  let maximumWeight = 0;
   let rafId: number | null = null;
   let dNodes: DNode[] = [];
   let dEdges: DEdge[] = [];
@@ -247,6 +263,7 @@
   /// Pan + zoom transform. Same shape as d3-zoom's: viewportPx =
   /// worldCoord * k + (tx, ty). Updated by mouse wheel + drag-pan
   /// handlers; consumed once per paint pass.
+  let zoomAnchor: string | null = null;
   let transform = { x: 0, y: 0, k: 1 };
 
   /// The fit's seat for the focal node in canvas CSS pixels, "x,y", when
@@ -326,11 +343,6 @@
   /// `rebuildWorkingSet()` so paint-time caches keyed on it invalidate
   /// exactly when nodes or edges actually change, and not on every frame.
   let workingSetRev = 0;
-
-  /// True while any node carries `indexState: "indexing"`. Those discs
-  /// breathe on a timer, so they are the one thing that must keep painting
-  /// even when the layout has settled and nothing else has changed.
-  let hasIndexingPulse = false;
 
   // ---- icon rasterisation ----------------------------------------------
 
@@ -584,10 +596,10 @@
     adjacency = new Map();
     // `edges` keeps string ids: forceLink resolves node refs only on the
     // sim's own copies in `dEdges`.
-    containsParent = containmentParents(edges);
+    containsParent = containmentParents(layoutEdges);
     backlinks = new Map();
     maxBacklinks = 0;
-    for (const e of edges) {
+    for (const e of layoutEdges) {
       let a = adjacency.get(e.source);
       if (!a) { a = new Set(); adjacency.set(e.source, a); }
       a.add(e.target);
@@ -619,6 +631,9 @@
     // would dominate the canvas. Pin workspace to the base; the 1.5x
     // gap stays visible at every backlink density.
     if (kind === "workspace") return base;
+    if (nodeWeights && maximumWeight > 0 && kind === "folder") {
+      return Math.sqrt(base * base + 700 * (nodeWeights.get(id) ?? 0) / maximumWeight);
+    }
     if (maxBacklinks <= 0) return base;
     const bl = backlinks.get(id) ?? 0;
     // Linear ramp from base to base*RADIUS_HUB_SCALE across the
@@ -674,13 +689,30 @@
   /// DNodes when ids match (preserves position + velocity through a
   /// scope/depth tick); creates fresh ones for newly-visible ids and
   /// drops any whose id left the visible set.
-  function rebuildWorkingSet(): { added: DNode[]; removed: DNode[] } {
+  function rebuildWorkingSet(): { added: DNode[]; removed: DNode[]; changed: boolean } {
+    const limit = limitCanvas(visibleNodeIds, visibleEdges, selectedId, focalIds);
+    if (limit || renderedIds) onLimitChange?.(limit ? visibleNodeIds.size - limit.size : 0, limit);
+    renderedIds = limit;
+    const ids = limit ?? visibleNodeIds;
+    // Keep hidden relationships between drawn endpoints in the simulation,
+    // but do not materialize an adjacency list for the rest of the workspace.
+    const nextEdges = edges.filter((e) => ids.has(e.source) && ids.has(e.target));
+    let changed = nextEdges.length !== layoutEdges.length || nextEdges.some((e, i) => {
+      const existing = layoutEdges[i];
+      return e.source !== existing.source || e.target !== existing.target || e.kind !== existing.kind;
+    });
+    layoutEdges = nextEdges;
+    if (changed) rebuildAdjacency();
+    maximumWeight = 0;
+    if (nodeWeights) {
+      for (const [id, value] of nodeWeights) if (id !== "" && ids.has(id)) maximumWeight = Math.max(maximumWeight, value);
+    }
     const newById = new Map<string, DNode>();
     const added: DNode[] = [];
     const removed: DNode[] = [];
     const focalSet = new Set(focalIds);
     for (const n of nodes) {
-      if (!visibleNodeIds.has(n.id)) continue;
+      if (!ids.has(n.id)) continue;
       // A draft node is drawn with a folder's shape for the group and a
       // document's for a draft; its colour is the drafts colour.
       const kind: DKind = n.kind === "draft"
@@ -698,11 +730,8 @@
       const isFocal = focalSet.has(n.id);
       const radius = renderRadius(kind, n.id);
       const { depth, parentId } = nodeHierarchy(n);
-      // Only folder nodes carry an indexState; everything else gets
-      // undefined and the paint pass falls back to the standard
-      // kind-fill.
-      const indexState = n.kind === "folder" ? n.indexState : undefined;
       if (existing) {
+        changed ||= existing.radius !== radius || existing.isFocal !== isFocal || existing.depth !== depth;
         existing.label = n.label;
         existing.kind = kind;
         existing.missing = missing;
@@ -711,12 +740,11 @@
         existing.radius = radius;
         existing.depth = depth;
         existing.parentId = parentId;
-        existing.indexState = indexState;
         newById.set(n.id, existing);
       } else {
         const fresh: DNode = {
           id: n.id, label: n.label, kind, missing, draft,
-          isFocal, radius, depth, parentId, linkedDepth: -1, indexState,
+          isFocal, radius, depth, parentId, linkedDepth: -1,
         };
         newById.set(n.id, fresh);
         added.push(fresh);
@@ -745,7 +773,7 @@
     // its band, and the link spring that keeps the two apart holds it on
     // the far side instead, most firmly below a pinned root.
     for (const a of added) {
-      const band = yBand(a);
+      const band = yBand(a, force);
       const bandY = band < 0 ? null : -band * force.hierarchyYSpacing;
       const adj = adjacency.get(a.id);
       let anchor: DNode | null = null;
@@ -799,153 +827,89 @@
     }
     nodeById = newById;
     dNodes = [...newById.values()];
-    // Rebuild edges from `edges` (the full set), keyed by string
-    // ids until d3-force's forceLink resolves them to objects on
-    // its next tick.
+    // Resolve the endpoints here. A static tree or a layout in a worker
+    // has no forceLink on the UI thread to do it before paint.
     dEdges = [];
     visibleEdgeRefs = [];
-    const visibleSet = new Set<string>();
-    for (const e of visibleEdges) {
-      visibleSet.add(`${e.source}|${e.target}|${e.kind}`);
-    }
-    for (const e of edges) {
-      const key = `${e.source}|${e.target}|${e.kind}`;
-      // Only feed the sim edges whose endpoints are visible. The
-      // visibleEdges prop already encodes the chip-filter logic;
-      // we cross-check the endpoint set here in case it lags by a
-      // tick.
-      if (!newById.has(e.source) || !newById.has(e.target)) continue;
-      const de: DEdge = {
-        source: e.source, target: e.target, kind: e.kind, broken: e.broken,
-      };
+    const visibleSet = new Set(visibleEdges.map((e) => JSON.stringify([e.source, e.target, e.kind])));
+    for (const e of layoutEdges) {
+      const source = newById.get(e.source);
+      const target = newById.get(e.target);
+      if (!source || !target) continue;
+      const de = { source, target, kind: e.kind, broken: e.broken };
       dEdges.push(de);
-      if (visibleSet.has(key)) visibleEdgeRefs.push(de);
+      if (visibleSet.has(JSON.stringify([e.source, e.target, e.kind]))) visibleEdgeRefs.push(de);
     }
     // Nodes and edges just changed identity, so every paint-time cache
     // keyed on the working set is now stale and the canvas owes a frame.
     workingSetRev++;
-    hasIndexingPulse = false;
-    for (const n of dNodes) {
-      if (n.indexState === "indexing") { hasIndexingPulse = true; break; }
-    }
     markDirty();
-    return { added, removed };
+    return { added, removed, changed };
   }
 
   // ---- sim plumbing -----------------------------------------------------
 
-  function buildSim(): void {
-    if (!canvas) return;
+  function stopLayout(): void {
     sim?.stop();
-    sim = forceSimulation<DNode>(dNodes)
-      .force(
-        "link",
-        forceLink<DNode, DEdge>(dEdges)
-          .id((d) => d.id)
-          .distance((d) =>
-            d.kind === "link" ? force.linkDistance : force.linkDistanceTag,
-          )
-          .strength(force.linkStrength),
-      )
-      .force("charge", forceManyBody<DNode>().strength(force.chargeStrength))
-      .force(
-        "collide",
-        forceCollide<DNode>().radius((d) => d.radius + force.collidePad),
-      )
-      .force("x", forceX<DNode>(0).strength(force.centerStrength))
-      // Filesystem-hierarchy spine:
-      //   * Hierarchical nodes (file / folder / media) get a
-      //     depth-anchored forceY pulling each toward
-      //     `-depth * hierarchyYSpacing` so the layout reads
-      //     bottom-to-top as workspace-root → top-level dirs → nested
-      //     dirs → files. The workspace root (depth 0) settles at
-      //     the BOTTOM and the containment spine grows UPWARD from it.
-      //     Non-hierarchical nodes (tag / mention / language;
-      //     depth = -1) keep the weak center force.
-      //   * A custom parent-anchored forceX pulls each
-      //     hierarchical node toward its parent directory's X
-      //     position, so siblings under the same parent cluster
-      //     together. The existing `contains` edges stay in the
-      //     link force; the parent-X anchor reinforces the
-      //     hierarchy without removing the link spring's
-      //     contribution.
-      .force(
-        "y",
-        forceY<DNode>((d) => {
-          const band = yBand(d);
-          if (band < 0) return 0;
-          // Negative pull so deeper nodes rise ABOVE their
-          // ancestors; the workspace root (depth 0) anchors the bottom.
-          return -band * force.hierarchyYSpacing;
-        }).strength((d) =>
-          yBand(d) < 0 ? force.centerStrength : force.hierarchyYStrength,
-        ),
-      )
-      .force("parentX", parentXForce(force.parentXStrength))
-      .velocityDecay(force.velocityDecay)
-      .alpha(1)
-      .alphaTarget(0)
-      // The animation loop drives painting independently; the sim
-      // just needs to mutate positions. No-op on tick keeps us from
-      // doing per-tick work twice (rAF + tick callback).
-      .on("tick", () => {});
-  }
-
-  /// The depth band a node is pulled to, or -1 for a node on the weak pull
-  /// toward the center. A hierarchical node's band is its depth. With
-  /// `force.metaLift` set, a tag, mention or language node sits that many
-  /// bands above the deepest file it is linked to, so it reads as growing
-  /// out of the tree; one linked to no file, or any of them with the lift
-  /// at 0, floats.
-  function yBand(d: DNode): number {
-    if (d.depth >= 0) return d.depth;
-    if (force.metaLift <= 0 || d.linkedDepth < 0) return -1;
-    return d.linkedDepth + force.metaLift;
-  }
-
-  /// Parent-anchored X force. Each hierarchical node (depth >= 0)
-  /// with a known parent gets
-  /// pulled toward its parent's current X position. The pull is
-  /// proportional to `strength * alpha` so the simulation
-  /// converges as alpha decays. Non-hierarchical nodes + nodes
-  /// whose parent is missing from the working set are skipped.
-  function parentXForce(strength: number) {
-    let initialized: DNode[] = [];
-    function force(alpha: number) {
-      for (const node of initialized) {
-        if (node.depth < 0) continue;
-        if (node.parentId === null) continue;
-        const parent = nodeById.get(node.parentId);
-        if (!parent || parent.x == null) continue;
-        const nodeX = node.x ?? 0;
-        const dx = parent.x - nodeX;
-        node.vx = (node.vx ?? 0) + dx * strength * alpha;
-      }
+    sim = null;
+    if (worker) {
+      worker.terminate();
+      worker = null;
+      onLayoutBusy?.(false);
     }
-    force.initialize = (n: DNode[]) => {
-      initialized = n;
-    };
-    return force;
   }
 
-  /// Re-warm with a fresh `dNodes` / `dEdges` set without
-  /// reconstructing the simulation. d3-force keeps node positions
-  /// across `nodes(...)` swaps when objects are reused, which is
-  /// the entire point of preserving DNode identity in
-  /// `rebuildWorkingSet`. Pass a higher alpha for full-rebuild
-  /// gestures (scope change), a smaller one for incremental
-  /// depth bumps.
-  function rewarmSim(alpha: number): void {
-    if (!sim) {
-      buildSim();
+  function runLayout(alpha: number, initial = false): void {
+    stopLayout();
+    if (treeLayout) {
+      layoutTree(dNodes);
+      markDirty();
       return;
     }
-    sim.nodes(dNodes);
-    const link = sim.force("link") as unknown as {
-      links(ls: DEdge[]): unknown;
-    } | undefined;
-    if (link && typeof link.links === "function") link.links(dEdges);
-    sim.alpha(alpha).restart();
+    if (paused) {
+      resumeLayout = true;
+      return;
+    }
+    if (dNodes.length >= 200 && !workerFailed && typeof Worker !== "undefined") {
+      try {
+        const job: LayoutJob = {
+          nodes: dNodes,
+          edges: dEdges.map(({ source, target, kind }) => ({ source: source.id, target: target.id, kind })),
+          force: { ...force },
+          alpha,
+        };
+        const task = new Worker(new URL("../graph/layout.worker.ts", import.meta.url), { type: "module" });
+        worker = task;
+        task.onmessage = ({ data }: MessageEvent<LayoutFrame>) => {
+          if (task !== worker) return;
+          for (let i = 0; i < dNodes.length; i++) {
+            dNodes[i].x = data.xy[2 * i];
+            dNodes[i].y = data.xy[2 * i + 1];
+          }
+          markDirty();
+          if (data.done) {
+            stopLayout();
+            scheduleRefit(200);
+          }
+        };
+        task.onerror = () => {
+          if (task !== worker) return;
+          workerFailed = true;
+          runLayout(alpha);
+        };
+        task.postMessage(job);
+        onLayoutBusy?.(true);
+        return;
+      } catch {
+        // Some embedded hosts disallow module workers. Let d3's own timer
+        // spread the bounded working set across frames there.
+        workerFailed = true;
+        stopLayout();
+      }
+    }
+    sim = layoutSimulation(dNodes, dEdges, force, alpha);
+    // Settle tiny graphs before fitting. Larger graphs must yield to input.
+    if (initial && dNodes.length <= 24) sim.tick(300);
   }
 
   // ---- canvas sizing + DPR ----------------------------------------------
@@ -1012,7 +976,7 @@
       if (n.x == null || n.y == null) continue;
       const dx = n.x - p.x;
       const dy = n.y - p.y;
-      const r = n.radius + slackPx / Math.max(0.5, transform.k);
+      const r = n.radius + slackPx / transform.k;
       const d2 = dx * dx + dy * dy;
       if (d2 <= r * r && d2 < bestD2) {
         best = n;
@@ -1074,6 +1038,7 @@
   type SelectionPaint = {
     rev: number;
     selected: string | null;
+    matches: ReadonlySet<string> | null;
     spine: { nodes: Set<string>; edges: Set<string> };
     base: EdgeBuckets;
     lit: EdgeBuckets | null;
@@ -1091,7 +1056,7 @@
     if (
       paintCache
       && paintCache.rev === workingSetRev
-      && paintCache.selected === selectedId
+      && paintCache.selected === selectedId && paintCache.matches === matchIds
     ) {
       return paintCache;
     }
@@ -1118,12 +1083,15 @@
     paintCache = {
       rev: workingSetRev,
       selected: selectedId,
+      matches: matchIds,
       spine,
       base: bucketEdges(visibleEdgeRefs),
       // Lit overlay: the edges touching the selection, plus its path home
       // to the workspace root. Drawn on top of the dimmed base pass.
-      lit:
-        selectedId === null
+      lit: matchIds !== null
+        ? bucketEdges(visibleEdgeRefs.filter((e) =>
+            matchIds.has((e.source as DNode).id) && matchIds.has((e.target as DNode).id)))
+        : selectedId === null
           ? null
           : bucketEdges(
             visibleEdgeRefs.filter((e) => isIncidentEdge(e) || isSpineEdge(e)),
@@ -1178,7 +1146,7 @@
     // dims so the selection reads at a glance. Drives both the node
     // alpha (below) and the edge emphasis (incident edges lit, the rest
     // faded).
-    const hasSelection = selectedId !== null;
+    const hasSelection = matchIds !== null || selectedId !== null;
     const sel = selectionPaint();
     const spine = sel.spine;
 
@@ -1195,7 +1163,8 @@
     // its colour derived from the SOURCE document's kind so a markdown
     // link reads orange (--g-doc), a source-file link royalblue
     // (--g-source), and so on, honouring the Graph settings palette.
-    ctx.lineWidth = 1 / Math.max(0.5, transform.k);
+    // A zoomed-out tree still needs a pixel-wide line between levels.
+    ctx.lineWidth = 1 / (treeLayout ? transform.k : Math.max(0.5, transform.k));
 
     // `link` edges are coloured per source document type, so they are
     // sub-grouped by the source node's kind and stroked in their own
@@ -1283,28 +1252,27 @@
     }
     ctx.globalAlpha = 1;
 
-    // Nodes: fill disc, stroke ring, blit icon, optional label.
+    // At the project scale a branch may be just a few pixels wide. Label
+    // the deepest visible active directory and keep the pulse readable.
+    const active = activeDirs?.size ? [...activeDirs].at(-1) : undefined;
+    const labels: { node: DNode; priority: number }[] = [];
     for (const n of dNodes) {
       if (n.x == null || n.y == null) continue;
       const isSel = n.id === selectedId;
       const isAdj = adj?.has(n.id) === true;
-      // Labelled nodes are exempt from culling: a label is drawn centred
-      // above its disc and can be far wider than it, so a node just past
-      // the pad could still owe visible text. There are only ever a
-      // handful of them (the selection, its neighbours, its spine).
-      const labelled = isSel || isAdj || spine.nodes.has(n.id);
-      if (
-        !labelled
-        && (n.x < viewMinX - cullPad || n.x > viewMaxX + cullPad
-          || n.y < viewMinY - cullPad || n.y > viewMaxY + cullPad)
-      ) {
-        continue;
-      }
+      if (n.x < viewMinX - cullPad || n.x > viewMaxX + cullPad
+        || n.y < viewMinY - cullPad || n.y > viewMaxY + cullPad) continue;
       const isHover = n.id === hoverId;
-      // Out of the spotlight: a selection is active and this node is
-      // neither the selection nor one of its 1st-degree neighbours, so
-      // it fades to let the focused neighbourhood read.
-      const isDimmed = hasSelection && !isSel && !isAdj && !spine.nodes.has(n.id);
+      const focused = matchIds !== null
+        ? matchIds.has(n.id)
+        : isSel || isAdj || spine.nodes.has(n.id);
+      const isDimmed = hasSelection && !focused;
+      const weight = nodeWeights?.get(n.id);
+      if (isHover || n.id === active || focused || (weight !== undefined && !isDimmed)) {
+        const priority = isHover ? 6 : isSel ? 5 : n.id === active ? 4 : spine.nodes.has(n.id) ? 3
+          : weight !== undefined ? 1 + Math.min(1, weight / Math.max(1, maximumWeight)) : 0;
+        labels.push({ node: n, priority });
+      }
       // Ghost styling fires only for broken-link targets - files
       // that another doc points at but don't exist on disk. A
       // `@@name` mention is free-form by design (the indexer
@@ -1325,21 +1293,14 @@
       const draftsRoot = draftsDir();
       const isDraftsRoot =
         draftsRoot !== null && n.kind === "folder" && n.id === `directory:${draftsRoot}`;
-      // Indexing palette override. When a
-      // folder/workspace node carries `indexState` (the Dashboard
-      // indexing slide feeds this; the main graph leaves it
-      // undefined), paint the disc in the indexing colour and let
-      // the pulse below modulate alpha for the in-flight state.
-      // The override takes precedence over isDraftsRoot so the
-      // Drafts directory still reads green/grey/orange in the
-      // indexing slide.
-      const indexFill = n.indexState === "indexed"
-        ? theme.accent
-        : n.indexState === "indexing"
-          ? theme.doc
-          : n.indexState === "pending"
-            ? theme.textSec
-            : null;
+      // Current activity takes precedence over the last committed counts.
+      const state = n.kind === "folder" && activeDirs?.has(n.id)
+        ? "indexing" : directoryStates?.get(n.id);
+      const indexFill = state === "indexed" ? theme.accent
+        : state === "indexing" ? theme.doc
+        : state === "pending" ? theme.language
+        : state === "empty" ? theme.textSec
+        : state === "unknown" ? theme.bgCard : null;
       const fill = isGhost
         ? theme.bgCard
         : indexFill ?? (
@@ -1364,8 +1325,8 @@
       // `prefers-reduced-motion: reduce` users get a flat
       // mid-strength alpha (no pulse) so the indexing colour still
       // reads as distinct from pending/indexed without animating.
-      let baseAlpha = isDimmed ? FOCUS_DIM_NODE : 1;
-      if (n.indexState === "indexing") {
+      let baseAlpha = isDimmed ? FOCUS_DIM_NODE : state === "pending" ? 0.65 : 1;
+      if (state === "indexing") {
         if (reduceMotion) {
           baseAlpha = 0.78;
         } else {
@@ -1390,7 +1351,11 @@
         ? theme.textSec
         : isSel ? theme.text
         : isHover ? theme.text
-        : strokeColor;
+        : state === "unknown" ? theme.textSec : strokeColor;
+      if (state === "indexing" && n.radius * transform.k < 4 && !isSel && !isHover) {
+        ctx.lineWidth = 2 / transform.k;
+        ctx.strokeStyle = theme.doc;
+      }
       if (isGhost) {
         ctx.save();
         ctx.setLineDash([2 / Math.max(0.5, transform.k), 2 / Math.max(0.5, transform.k)]);
@@ -1413,22 +1378,48 @@
         ctx.globalAlpha = 1;
       }
       ctx.globalAlpha = 1;
-      // Label: the selected node, its first-degree neighbours, and the
-      // containment spine directories on the path to the root, so the
-      // canvas stays uncluttered at rest while the path home reads by name.
-      if (isSel || isAdj || spine.nodes.has(n.id)) {
-        const fontPx = 11 / Math.max(0.5, transform.k);
-        ctx.font = `${fontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "bottom";
-        const labelY = n.y - n.radius - 4 / Math.max(0.5, transform.k);
-        // Halo: thick stroke in page-bg, then thin fill in text.
-        ctx.lineWidth = 3 / Math.max(0.5, transform.k);
-        ctx.strokeStyle = theme.bg;
-        ctx.strokeText(n.label, n.x, labelY);
-        ctx.fillStyle = textColor;
-        ctx.fillText(n.label, n.x, labelY);
+    }
+    // Draw text last. Rank in screen space so hover wins over selection,
+    // and large language groups keep their names as the view zooms out.
+    if (!labels.length) return;
+    const k = transform.k;
+    ctx.font = `${11 / k}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    ctx.lineWidth = 3 / k;
+    ctx.strokeStyle = theme.bg;
+    ctx.fillStyle = textColor;
+    const occupied: { left: number; right: number; y: number }[] = [];
+    const dense = labels.length > 8 || nodeWeights !== undefined;
+    const budget = Math.max(8, Math.min(80, Math.floor(canvas.clientWidth * canvas.clientHeight * Math.min(2, k) / 14000)));
+    if (dense) labels.sort((a, b) => b.priority - a.priority);
+    for (const { node: n } of labels) {
+      let x = n.x!;
+      let y = n.y! - n.radius - 4 / k;
+      if (dense) {
+        if (occupied.length >= budget) break;
+        if (x < viewMinX || x > viewMaxX || y < viewMinY || y > viewMaxY) continue;
+        const half = (ctx.measureText(n.label).width / 2) + 4 / k;
+        // A wide language tree can put the busiest directory at either
+        // edge. Reserve the text's actual position for collision checks.
+        if (nodeWeights && half * 2 <= viewMaxX - viewMinX) {
+          x = Math.max(viewMinX + half, Math.min(viewMaxX - half, x));
+        }
+        const left = x - half, right = x + half;
+        const collision = () => occupied.find((b) => Math.abs(y - b.y) < 16 / k && left < b.right && right > b.left);
+        const overlap = collision();
+        if (overlap) {
+          // Two leading directories often sit side by side. Try one row
+          // above the taller disc before dropping the second count.
+          const weight = nodeWeights?.get(n.id) ?? 0;
+          if (weight <= 1 || weight < maximumWeight / 10) continue;
+          y = Math.min(y, overlap.y) - 17 / k;
+          if (y < viewMinY + 12 / k || collision()) continue;
+        }
+        occupied.push({ left, right, y });
       }
+      ctx.strokeText(n.label, x, y);
+      ctx.fillText(n.label, x, y);
     }
   }
 
@@ -1445,7 +1436,7 @@
     // `sim.alpha()` is the authoritative "is the layout still moving"
     // signal: d3-force stops its own timer once alpha decays past
     // alphaMin, and node positions are fixed from then on.
-    const simRunning = sim !== null && sim.alpha() > SIM_ALPHA_MIN;
+    const simRunning = worker !== null || (sim !== null && sim.alpha() > SIM_ALPHA_MIN);
     // An untouched view follows the layout for as long as the layout moves,
     // including the small warm-up a content refresh gives it: a refit
     // window can close while nodes still spread, and one would end past an
@@ -1490,8 +1481,8 @@
     // themselves through `markDirty()`; the continuous sources below
     // advance on their own schedule and so have to be polled here
     // (`simRunning` is read at the top of the frame).
-    const pulsing = hasIndexingPulse && !reduceMotion;
-    if (dirty || simRunning || fitTarget !== null || pulsing) {
+    const pulsing = !!activeDirs?.size && !reduceMotion;
+    if (dirty || (simRunning && !worker) || fitTarget !== null || pulsing) {
       paint();
       dirty = false;
     }
@@ -1542,6 +1533,7 @@
     dragActive = true;
     n.fx = n.x;
     n.fy = n.y;
+    if (worker) stopLayout();
     sim?.alphaTarget(0.3).restart();
   }
 
@@ -1566,6 +1558,7 @@
       const w = screenToWorld(p.x, p.y);
       n.fx = w.x;
       n.fy = w.y;
+      if (!sim) { n.x = w.x; n.y = w.y; }
       markDirty();
       return;
     }
@@ -1615,7 +1608,8 @@
           n.fx = null;
           n.fy = null;
         }
-        sim?.alphaTarget(0);
+        if (sim) sim.alphaTarget(0);
+        else if (!treeLayout) runLayout(0.3);
       }
       dragActive = false;
       dragId = null;
@@ -1668,7 +1662,7 @@
     // pinch doesn't snap-zoom across the cluster.
     const SENSITIVITY = 0.0015;
     const factor = Math.exp(-e.deltaY * SENSITIVITY);
-    const k2 = Math.min(6, Math.max(0.15, transform.k * factor));
+    const k2 = Math.min(6, Math.max(treeLayout ? 0.005 : 0.15, transform.k * factor));
     cancelRefit();
     // Zoom is user interaction; subsequent same-set data refreshes
     // must not snap the view back.
@@ -1679,6 +1673,10 @@
     transform.x = p.x - ((p.x - transform.x) * k2) / transform.k;
     transform.y = p.y - ((p.y - transform.y) * k2) / transform.k;
     transform.k = k2;
+    if (onZoom) {
+      zoomAnchor = pickNode(p.x, p.y, 32)?.id ?? null;
+      onZoom(k2, zoomAnchor);
+    }
     markDirty();
   }
 
@@ -1696,19 +1694,14 @@
     if (!canvas || !containerEl) return;
     refreshTheme();
     resize();
-    rebuildAdjacency();
+    started = true;
     rebuildWorkingSet();
     // Centre the world origin in the viewport so the focal-pinned
     // cluster lands in the middle of the canvas on first paint.
     if (canvas) {
       transform = { x: canvas.clientWidth / 2, y: canvas.clientHeight / 2, k: 1 };
     }
-    buildSim();
-    // Pre-tick so node positions settle before we measure the
-    // bounding box. d3-force's tick(n) advances the layout without
-    // firing the rAF loop, so the first painted frame already shows
-    // a fitted cluster instead of nodes flying out from the origin.
-    if (sim) sim.tick(300);
+    runLayout(1, true);
     // Defer the initial fit when the host hasn't been measured yet
     // (the carousel mounts GraphCanvas before its slide is visible,
     // so the first `resize()` may clamp the canvas to 0x0).
@@ -1716,7 +1709,11 @@
     // dims.
     const cw = canvas?.clientWidth ?? 0;
     const ch = canvas?.clientHeight ?? 0;
-    if (cw > 0 && ch > 0) {
+    if (viewport?.saved) {
+      transform = { ...viewport.saved };
+      userInteracted = true;
+      cancelRefit();
+    } else if (cw > 0 && ch > 0) {
       fitToContent(24);
     } else {
       pendingInitialFit = true;
@@ -1788,6 +1785,7 @@
     const availHalfW = Math.max(1, cw / 2 - pad);
     // Clamp to the wheel-zoom range, with the same upper cap so a
     // tiny cluster (1-2 nodes) doesn't zoom in past a sensible level.
+    const minZoom = treeLayout ? 0.005 : 0.15;
     const kFit = (room: number, need: number): number => room / Math.max(1, need);
     const focalNode = focalAnchor === "bottom" ? focal : null;
     let anchorY: number;
@@ -1801,7 +1799,7 @@
       if (maxK !== undefined) kAbove = Math.min(kAbove, maxK);
       if (kAbove * belowNeed <= roomBelowSeat) {
         anchorY = ch - FOCAL_BOTTOM_MARGIN;
-        k = Math.max(0.15, kAbove);
+        k = Math.max(minZoom, kAbove);
       } else {
         // The seat rises: fit the whole height, seating as low as it fits.
         // The top then sits at or above `pad` because the raised zoom fits
@@ -1810,7 +1808,7 @@
         let kRaised = Math.min(6, kFit(availHalfW, halfW), kFit(Math.max(1, ch - 2 * pad), totalNeed));
         if (maxK !== undefined) kRaised = Math.min(kRaised, maxK);
         anchorY = Math.min(ch - FOCAL_BOTTOM_MARGIN, ch - pad - kRaised * belowNeed);
-        k = Math.max(0.15, kRaised);
+        k = Math.max(minZoom, kRaised);
       }
     } else {
       anchorY = ch / 2;
@@ -1818,7 +1816,7 @@
       k = Math.min(
         6,
         Math.max(
-          0.15,
+          minZoom,
           Math.min(availHalfW / Math.max(1, halfW), availHalfH / Math.max(1, halfH)),
         ),
       );
@@ -1831,7 +1829,8 @@
   function computeFit(pad: number): { x: number; y: number; k: number } | null {
     // The bounds framing anchors no focal, which is the fit's bbox-center
     // branch: the box in the middle of the canvas on both axes.
-    return computeFitForNodes(pad, null, focalAnchor !== "bounds");
+    // Leave room above the first row for two stacked language labels.
+    return computeFitForNodes(nodeWeights ? Math.max(40, pad) : pad, null, focalAnchor !== "bounds");
   }
 
   /// Snap the transform to fit the current node set. Used at first
@@ -1839,6 +1838,9 @@
   function fitToContent(pad: number): void {
     const t = computeFit(pad);
     if (t) {
+      // A static tree is already at its final coordinates. A resize may
+      // still be easing towards an earlier, much smaller preview.
+      if (treeLayout) cancelRefit();
       transform = t;
       markDirty();
     }
@@ -1891,8 +1893,11 @@
       cancelAnimationFrame(rafId);
       rafId = null;
     }
-    sim?.stop();
-    sim = null;
+    stopLayout();
+    started = false;
+    resumeLayout = false;
+    layoutEdges = [];
+    rebuildAdjacency();
     nodeById = new Map();
     dNodes = [];
     dEdges = [];
@@ -1930,7 +1935,7 @@
       markDirty();
     };
     reduceMotionQuery.addEventListener("change", onReduceMotionChange);
-    if (open) start();
+    if (open) untrack(start);
     return () => {
       themeObs.disconnect();
       reduceMotionQuery.removeEventListener("change", onReduceMotionChange);
@@ -1938,6 +1943,7 @@
   });
 
   onDestroy(() => {
+    if (viewport && userInteracted) viewport.saved = { ...transform };
     resizeObs?.disconnect();
     stop();
   });
@@ -1949,7 +1955,7 @@
   /// working set.
   $effect(() => {
     if (open) {
-      if (!sim) start();
+      if (!started) untrack(start);
     } else {
       stop();
     }
@@ -1965,8 +1971,19 @@
   /// still pending), then restart the rAF loop. No transform reset, no
   /// sim rebuild: pan/zoom/selection are preserved across the switch.
   $effect(() => {
-    if (paused) return;
-    if (!sim || rafId !== null) return;
+    if (!open || !started) return;
+    if (paused) {
+      if (worker || (sim && sim.alpha() > SIM_ALPHA_MIN)) {
+        stopLayout();
+        resumeLayout = true;
+      }
+      return;
+    }
+    if (resumeLayout) {
+      resumeLayout = false;
+      untrack(() => runLayout(0.2));
+    }
+    if (rafId !== null) return;
     resize();
     markDirty();
     rafId = requestAnimationFrame(loop);
@@ -1979,6 +1996,9 @@
   /// screen until the next unrelated repaint.
   $effect(() => {
     void selectedId;
+    void matchIds;
+    void activeDirs;
+    void directoryStates;
     markDirty();
   });
 
@@ -1996,120 +2016,50 @@
     userInteracted = false;
   });
 
-  /// Nodes / edges arrays changed (new graph payload from the
-  /// server). Regenerate adjacency, rebuild the working set, and
-  /// re-warm the sim with an alpha picked by how much of the set
-  /// changed.
+  // A publication can change data, filters and pins together. Reconcile
+  // them once, and leave a simulation alone on a paint-only refresh.
+  let previousNodes = untrack(() => nodes);
+  let previousEdges = untrack(() => edges);
+  let previousTree = untrack(() => treeLayout);
+  let previousPins = untrack(() => JSON.stringify(focalIds));
   $effect(() => {
-    void nodes;
-    void edges;
-    untrack(() => {
-      if (!sim) return;
-      // The Dashboard indexing slide polls /api/indexing/state every
-      // 3s and hands over new `nodes`/`edges` arrays for each answer
-      // that differs from the last. When the working set hasn't changed
-      // (only node fields like `indexState` colour have refreshed),
-      // this is a content-update tick, not a structural change: skip
-      // the refit so the user's view stays put rather than zooming
-      // back to fit-content. Scope / depth / first-load swaps still
-      // refit because the set actually differs. The working set holds
-      // only the visible nodes, so the delta is the one rebuilding it
-      // reports: comparing it with every node in `nodes` would read a
-      // graph with any node hidden as a new set on every publish.
-      const before = dNodes.length;
-      // Pick the simulation re-warm alpha by structural delta, not by
-      // a binary "same set vs not". The Dashboard indexing slide adds
-      // a level of nodes when a directory is opened, and a node when one
-      // appears on disk; alpha=1 (full-swap
-      // strength) would yank every node toward the layout origin and
-      // look more like a scope change than a fluid file-browser update.
-      // Treat anything with >=50% overlap as incremental (gentle alpha
-      // so existing nodes barely move and the new ones ease in);
-      // zero-or-low overlap reads as a real scope swap and warrants the
-      // strong re-warm.
-      //
-      // Capture emptiness BEFORE rebuildWorkingSet reassigns dNodes. An
-      // empty -> non-empty transition means the canvas opened before its
-      // data arrived (a first load): start()'s fit ran
-      // on an empty set and left the viewport at the origin placeholder.
-      // We re-fit once the nodes have landed (below), independent of the
-      // userInteracted gate since there was nothing to interact with.
-      const wasEmpty = before === 0;
-      rebuildAdjacency();
-      const { added, removed } = rebuildWorkingSet();
-      const sameSet = before > 0 && added.length === 0 && removed.length === 0;
-      const incremental = !sameSet && before > 0 && (before - removed.length) * 2 >= before;
-      const alpha = sameSet ? 0.05 : incremental ? 0.2 : 1;
-      rewarmSim(alpha);
-      if (wasEmpty && dNodes.length > 0) {
-        fitToContent(24);
-      }
-      // scheduleRefit is itself gated on `userInteracted`, so calling
-      // it on a structural change is a no-op once the user has taken
-      // control of the view. First-load (userInteracted false) still
-      // gets the auto-fit. The interaction flag is never reset on set
-      // changes: the file-browser-style expectation is that new nodes
-      // appear in place while the user's chosen viewport stays put.
-      if (!sameSet) {
-        scheduleRefit(1200);
-      }
-    });
-  });
-
-  /// The focal ids the effect below last ran with, as their JSON.
-  let prevFocalKey: string | undefined;
-
-  /// Visibility change without a full data swap: scope / depth /
-  /// chip filters moved. Incremental rebuild that preserves existing
-  /// node positions, seeds new arrivals near a visible neighbour, and
-  /// re-warms with a small alpha so the cluster relaxes around the
-  /// edit instead of jumping.
-  $effect(() => {
+    const dataChanged = nodes !== previousNodes || edges !== previousEdges;
+    const treeChanged = treeLayout !== previousTree;
+    const pins = JSON.stringify(focalIds);
+    const pinsChanged = pins !== previousPins;
+    previousNodes = nodes;
+    previousEdges = edges;
+    previousTree = treeLayout;
+    previousPins = pins;
     void visibleNodeIds;
     void visibleEdges;
-    // The focal ids arrive as a new array whenever the panel derives them
-    // again, so a change is read from their content.
-    const focalKey = JSON.stringify(focalIds);
-    const focalMoved = prevFocalKey !== undefined && focalKey !== prevFocalKey;
-    prevFocalKey = focalKey;
-    if (!sim) return;
-    const { added, removed } = rebuildWorkingSet();
-    // The Dashboard indexing slide re-derives its `visibleNodeIds`
-    // (a new Set ref) + `visibleEdges` (a new array ref) with each
-    // poll answer that differs from the last. When the working set is
-    // unchanged (no nodes added or removed), this is a content-only
-    // re-render: skip the refit + the alpha bump so the canvas stays
-    // still.
-    //
-    // The same-set path still rebinds the d3-force link force to the
-    // freshly-rebuilt `dEdges` (rebuildWorkingSet replaces it on
-    // every call). Skipping that rebind would orphan the link force
-    // pointing at stale DEdge objects, and the render would walk the
-    // new `visibleEdgeRefs` whose endpoints were never resolved, so
-    // the canvas would paint no edges. The rebind happens with no
-    // alpha bump and no refit so edges keep rendering while the
-    // user's view stays put.
-    if (added.length === 0 && removed.length === 0) {
-      sim.nodes(dNodes);
-      const link = sim.force("link") as unknown as {
-        links(ls: DEdge[]): unknown;
-      } | undefined;
-      if (link && typeof link.links === "function") link.links(dEdges);
-      // A change of the focal ids alone pins and releases nodes of the same
-      // set, and a settled simulation applies a pin only on a tick: warm it
-      // as a content refresh does, with no refit. A payload published in
-      // the same flush has warmed the layout by more, and keeps that.
-      if (focalMoved) sim.alpha(Math.max(sim.alpha(), 0.05)).restart();
-      return;
-    }
-    const alpha = added.length > 0 ? 0.35 : 0.2;
-    rewarmSim(alpha);
-    // Scope / filter / depth change: re-fit so the focal node stays
-    // centered and the new visible set lands inside the viewport.
-    // Depth bumps that add nodes need the longest window; pure
-    // filter toggles settle fastest.
-    const ms = added.length > 0 ? 900 : 600;
-    scheduleRefit(ms);
+    void nodeWeights;
+    if (visibleNodeIds.size > GRAPH_DRAWN_NODE_BUDGET) void selectedId;
+    untrack(() => {
+      if (!started) return;
+      // Revealing more of a tree can move every column. Leave the folder
+      // under the pointer in place as the user zooms into its branch.
+      const anchor = treeLayout && userInteracted ? zoomAnchor ?? selectedId : null;
+      const old = anchor !== null ? nodeScreenCircle(anchor) : null;
+      const before = dNodes.length;
+      const { added, removed, changed } = rebuildWorkingSet();
+      const sameSet = added.length === 0 && removed.length === 0;
+      if (sameSet && !changed && !treeChanged && !pinsChanged) return;
+      const incremental = before > 0 && (before - removed.length) * 2 >= before;
+      const alpha = sameSet ? 0.05 : dataChanged ? (incremental ? 0.2 : 1) : added.length ? 0.35 : 0.2;
+      runLayout(alpha);
+      const current = anchor !== null ? nodeScreenCircle(anchor) : null;
+      if (old && current) {
+        transform.x += old.x - current.x;
+        transform.y += old.y - current.y;
+      }
+      if (treeChanged) {
+        userInteracted = false;
+        cancelRefit();
+      }
+      if (before === 0 || treeChanged || (treeLayout && !userInteracted)) fitToContent(24);
+      else if (!sameSet) scheduleRefit(added.length ? 900 : 600);
+    });
   });
 
   /// Directory expansion fit. Runs after the visibility effect above so
@@ -2121,9 +2071,9 @@
   $effect(() => {
     const request = expansionFitRequest;
     if (!request || request.nonce === seenExpansionFitNonce) return;
-    if (!sim) {
+    if (!started) {
       void tick().then(() => {
-        if (expansionFitRequest !== request || !sim || request.nonce === seenExpansionFitNonce) {
+        if (expansionFitRequest !== request || !started || request.nonce === seenExpansionFitNonce) {
           return;
         }
         applyExpansionFitRequest(request);
@@ -2152,9 +2102,7 @@
     }
     if (force === prevForce) return;
     prevForce = force;
-    if (!sim) return;
-    buildSim();
-    sim.alpha(0.5).restart();
+    if (started) untrack(() => runLayout(0.5));
   });
 
   /// Cursor: pointer over a node when nothing is being dragged.

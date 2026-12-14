@@ -312,11 +312,19 @@ impl AppState {
 
     /// Snapshot the live indexer Arc without waiting for a reset writer.
     pub fn try_indexer(&self) -> Result<Arc<indexer::Indexer>, StateAccessError> {
+        Ok(self.try_workspace_and_indexer()?.1)
+    }
+
+    /// Keep a directory coverage cache paired with its workspace across
+    /// resets. Full-text reader generations are local to an open workspace.
+    pub(crate) fn try_workspace_and_indexer(
+        &self,
+    ) -> Result<(Arc<Workspace>, Arc<indexer::Indexer>), StateAccessError> {
         let cell = self.try_workspace_cell()?;
         let Some(cell) = cell.as_ref() else {
             return Err(self.empty_cell());
         };
-        Ok(cell.indexer.clone())
+        Ok((cell.workspace.clone(), cell.indexer.clone()))
     }
 
     /// What an empty cell is: a workspace being reopened while the tenant

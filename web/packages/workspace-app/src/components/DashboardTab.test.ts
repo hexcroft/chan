@@ -14,7 +14,7 @@
 // the donation QR and the free-software line; its dots and rotation skip a
 // switched-off slide, and its index graph draws only while the carousel is
 // active; a directory picked on that graph opens an inspector that offers no
-// upload, and a double-click on one opens it on the tab, which its layout
+// upload, and a double-click on one collapses it on the tab, which its layout
 // saves. A lone pane with no tabs shows the welcome surface
 // instead, and the pane menu's Apps rows, in title order, spawn every tab
 // kind, the dashboard included.
@@ -312,18 +312,35 @@ describe("the dashboard's menu", () => {
   });
 });
 
+async function streamDirectories({ onEvent }: Parameters<typeof api.indexingState>[0]): Promise<void> {
+  onEvent({ type: "meta", mode: "replace", root: "", activity: "idle", file: null });
+  onEvent({ type: "nodes", nodes: [
+    { path: "", state: "indexed", children_count: 1, indexable_files: 2, indexed_files: 2 },
+    { path: "docs", state: "indexed", children_count: 1, indexable_files: 2, indexed_files: 2 },
+    { path: "docs/api", state: "indexed", children_count: 0, indexable_files: 1, indexed_files: 1 },
+  ] });
+  onEvent({ type: "done", revision: "1" });
+}
+
+function clearIndexing(): void {
+  indexingCache.tree = null;
+  indexingCache.revision = undefined;
+  indexingCache.error = null;
+}
+
 describe("the carousel's slides", () => {
   let view: Record<string, unknown> | null = null;
   let target: HTMLElement;
 
   beforeEach(() => {
     vi.spyOn(api, "buildInfo").mockResolvedValue({ version: "1.2.3", build: "abc", features: { embeddings: false } });
-    vi.spyOn(api, "indexingState").mockResolvedValue(null as never);
+    vi.spyOn(api, "indexingState").mockImplementation(streamDirectories);
   });
 
   afterEach(() => {
     if (view) unmount(view);
     view = null;
+    clearIndexing();
     document.body.innerHTML = "";
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -394,16 +411,6 @@ describe("the carousel's slides", () => {
   });
 
   test("draws the index graph while it is active and stops drawing while it is not", async () => {
-    const state = {
-      root: "",
-      nodes: [
-        { path: "", state: "indexed" as const, children_count: 1 },
-        { path: "docs", state: "indexed" as const, children_count: 0 },
-      ],
-    };
-    vi.mocked(api.indexingState).mockResolvedValue(state);
-    // An inactive carousel does not poll; it draws what the last poll left.
-    indexingCache.last = state;
     const frames = vi.spyOn(globalThis, "requestAnimationFrame");
     async function framesDrawn(active: boolean): Promise<number> {
       show({ slide: 1, active });
@@ -416,22 +423,12 @@ describe("the carousel's slides", () => {
       return frames.mock.calls.length - before;
     }
 
-    try {
-      expect(await framesDrawn(true)).toBeGreaterThan(0);
-      expect(await framesDrawn(false)).toBe(0);
-    } finally {
-      indexingCache.last = null;
-    }
+    expect(await framesDrawn(true)).toBeGreaterThan(0);
+    expect(await framesDrawn(false)).toBe(0);
+    expect(api.indexingState).toHaveBeenCalledTimes(1);
   });
 
   test("opens a directory the index graph shows in an inspector that offers no upload", async () => {
-    vi.mocked(api.indexingState).mockResolvedValue({
-      root: "",
-      nodes: [
-        { path: "", state: "indexed", children_count: 1 },
-        { path: "docs", state: "indexed", children_count: 0 },
-      ],
-    });
     tree.entries = [{ path: "docs", is_dir: true, size: 0, mtime: null }];
     try {
       show({ slide: 1, active: true });
@@ -457,11 +454,11 @@ describe("the carousel's slides", () => {
         ...[...inspector.querySelectorAll(".action-menu-item")].map((item) => item.textContent!.trim()),
       ];
 
+      expect(inspector.querySelector(".index-coverage")?.textContent?.trim()).toBe("2/2 indexed");
       expect(actions).toContain("Download");
       expect(actions).not.toContain("Upload");
     } finally {
       tree.entries = [];
-      indexingCache.last = null;
     }
   });
 });
@@ -469,16 +466,7 @@ describe("the carousel's slides", () => {
 describe("the Search slide of a dashboard tab in a pane", () => {
   beforeEach(async () => {
     vi.spyOn(api, "buildInfo").mockResolvedValue({ version: "1.2.3", build: "abc", features: { embeddings: false } });
-    // The route's answer: the root's level, and the level of each directory
-    // the request names as open.
-    vi.spyOn(api, "indexingState").mockImplementation(async (open = []) => ({
-      root: "",
-      nodes: [
-        { path: "", state: "indexed", children_count: 1 },
-        { path: "docs", state: "indexed", children_count: 1 },
-        ...(open.includes("docs") ? [{ path: "docs/api", state: "indexed" as const, children_count: 0 }] : []),
-      ],
-    }));
+    vi.spyOn(api, "indexingState").mockImplementation(streamDirectories);
     await mountApp(
       demoData([
         { path: "docs/a.md", kind: "document", size: 5, mtime: 100, content: "hello" },
@@ -490,14 +478,13 @@ describe("the Search slide of a dashboard tab in a pane", () => {
   });
 
   afterEach(async () => {
-    indexingCache.last = null;
     vi.restoreAllMocks();
     await unmountApp();
+    clearIndexing();
   });
 
-  test("a double-click on a directory opens it on the tab, which its layout saves", async () => {
+  async function toggleDocs(): Promise<void> {
     await vi.waitFor(() => expect(graphCanvas.last?.nodeScreenCircle("directory:docs")).toBeTruthy());
-    expect(graphCanvas.last!.nodeScreenCircle("directory:docs/api"), "a closed directory's level").toBeNull();
     const docs = graphCanvas.last!.nodeScreenCircle("directory:docs")!;
     const canvas = document.querySelector<HTMLCanvasElement>(".indexing-graph-host canvas")!;
     for (const type of ["mousedown", "mouseup", "mousedown", "mouseup", "dblclick"]) {
@@ -506,11 +493,25 @@ describe("the Search slide of a dashboard tab in a pane", () => {
       );
     }
 
-    const tab = pane().tabs[0] as Dashboard;
-    await vi.waitFor(() => expect(tab.indexingExpanded).toEqual(["docs"]));
+    await tick();
+  }
+
+  test("a double-click collapses a branch and the next restores it, both saved in the layout", async () => {
     await vi.waitFor(() => expect(graphCanvas.last?.nodeScreenCircle("directory:docs/api")).toBeTruthy());
-    expect(api.indexingState).toHaveBeenLastCalledWith(["docs"]);
-    expect((serializeLayout() as Extract<SerNode, { k: "l" }>).t[0]).toMatchObject({ k: "d", de: ["docs"] });
+    const tab = pane().tabs[0] as Dashboard;
+    const saved = () => (serializeLayout() as Extract<SerNode, { k: "l" }>).t[0];
+    await toggleDocs();
+    expect(tab.indexingCollapsed).toEqual(["docs"]);
+    expect(graphCanvas.last!.nodeScreenCircle("directory:docs/api")).toBeNull();
+    expect(saved()).toMatchObject({ k: "d", dc: ["docs"] });
+    expect(saved().de).toBeUndefined();
+
+    await toggleDocs();
+    expect(tab.indexingExpanded).toEqual(["docs"]);
+    expect(graphCanvas.last!.nodeScreenCircle("directory:docs/api")).toBeTruthy();
+    expect(saved()).toMatchObject({ k: "d", de: ["docs"] });
+    expect(saved().dc).toBeUndefined();
+    expect(api.indexingState).toHaveBeenCalledTimes(1);
   });
 });
 

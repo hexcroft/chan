@@ -68,7 +68,10 @@ describe("a dashboard that is not active", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
-    vi.spyOn(api, "indexingState").mockResolvedValue(null as never);
+    vi.spyOn(api, "indexingState").mockImplementation(async ({ onEvent, since }) => {
+      onEvent({ type: "meta", mode: since ? "unchanged" : "replace", root: "", activity: "idle", file: null });
+      onEvent({ type: "done", revision: "1" });
+    });
     vi.spyOn(api, "buildInfo").mockResolvedValue(null as never);
   });
 
@@ -87,15 +90,16 @@ describe("a dashboard that is not active", () => {
     flushSync();
   }
 
-  test("polls the index on its Search slide only while active", () => {
+  test("polls the index on its Search slide only while active", async () => {
     show(dashboard({ carouselSlide: 1 }), false);
-    vi.advanceTimersByTime(6_000);
+    await vi.advanceTimersByTimeAsync(6_000);
     expect(api.indexingState).not.toHaveBeenCalled();
 
     unmount(view!);
-    show(dashboard({ carouselSlide: 1 }), true);
-    vi.advanceTimersByTime(6_000);
+    show(dashboard({ carouselSlide: 1, autoRotate: false }), true);
+    await vi.advanceTimersByTimeAsync(6_000);
     expect(api.indexingState).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(api.indexingState).mock.calls.map(([request]) => request.since)).toEqual([undefined, "1", "1"]);
   });
 
   test("rotates its slides only while active", () => {

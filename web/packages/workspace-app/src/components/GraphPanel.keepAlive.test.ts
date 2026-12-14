@@ -33,6 +33,8 @@ import {
   settle,
 } from "../__tests__/graphPanel";
 import { graphData, invalidateGraph, noteGraphChanged, refreshGraph } from "../state/graphData.svelte";
+import { api } from "../api/client";
+import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { failOnOwnershipWarnings } from "../__tests__/svelteWarnings";
 import { graphReloadSignal } from "../state/store.svelte";
@@ -55,6 +57,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  if (confirmState.open) resolveConfirm(false);
   closeTabMenu();
   for (const app of mounted.splice(0)) unmount(app);
   document.body.innerHTML = "";
@@ -610,6 +613,49 @@ describe("graph tabs in a pane", () => {
     await settle();
     expect(two!.open, "stays open once shown").toBe(true);
     expect(two!.paused).toBe(true);
+  });
+
+  test("Cancel confirms, closes its own tab, and aborts just the reads that lose their last reader", async () => {
+    let release!: () => void;
+    graphServer.fsGate = graphServer.streamGate = new Promise<void>((resolve) => (release = resolve));
+    try {
+      const { pane, panels } = await renderPane();
+      const stream = vi.mocked(api.graphStream).mock.calls.at(-1)![1]!.signal!;
+      const first = vi.mocked(api.fsGraph).mock.calls.at(-1)![0].signal!;
+      const cancel = (index: number) => panels()[index]!.querySelector<HTMLButtonElement>(".stream-status button")!.click();
+      cancel(0);
+      expect(confirmState).toMatchObject({
+        open: true, title: "Close the tab?", confirmLabel: "Close tab", cancelLabel: "Keep loading",
+      });
+      resolveConfirm(false);
+      await settle(2);
+      expect(pane.tabs).toHaveLength(2);
+      expect(first.aborted).toBe(false);
+      expect(stream.aborted).toBe(false);
+
+      cancel(0);
+      pane.activeTabId = "two";
+      await settle(2);
+      const second = vi.mocked(api.fsGraph).mock.calls.at(-1)![0].signal!;
+      resolveConfirm(true);
+      await settle();
+      expect(pane.tabs.map((t) => t.id)).toEqual(["two"]);
+      expect(first.aborted).toBe(true);
+      expect(second.aborted).toBe(false);
+      expect(stream.aborted).toBe(false);
+      expect(graphServer.graphStreamCalls).toBe(1);
+
+      cancel(0);
+      resolveConfirm(true);
+      await settle();
+      expect(second.aborted).toBe(true);
+      expect(stream.aborted).toBe(true);
+    } finally {
+      release();
+      await settle(2);
+    }
+    expect(graphData.view, "late responses after close are ignored").toBeNull();
+    expect(graphData.loading).toBe(false);
   });
 
   test("Close tab in a tab's menu closes that tab, not the active one", async () => {

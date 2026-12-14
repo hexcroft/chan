@@ -7,10 +7,11 @@
 //! is on disk. `/api/index/status` and `/api/index/rebuild` surface the
 //! background indexer's state machine.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -20,11 +21,13 @@ use chan_workspace::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::{err_from, err_state};
+use crate::error::{err, err_from, err_state};
 use crate::extract::{Json, Query, Rejection};
+use crate::indexer::spine::{parent_dir, IndexingDirectoryState, IndexingStateNode, Mode, Scan};
 use crate::indexer::IndexStatus;
 use crate::routes::blocking_response;
 use crate::state::AppState;
+use crate::stream_bridge::{BridgeSender, StreamBridge};
 
 /// Missing-file recovery params. `q` is the complete basename.
 #[derive(Deserialize)]
@@ -312,12 +315,8 @@ where
 /// flight and to Idle (with chunk + vector counts plus the
 /// embedding model id) when it settles.
 pub async fn api_index_status(State(state): State<Arc<AppState>>) -> Response {
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
-        Err(error) => return err_state(&error),
-    };
-    match state.try_indexer() {
-        Ok(indexer) => {
+    match state.try_workspace_and_indexer() {
+        Ok((workspace, indexer)) => {
             let readiness = workspace.readiness();
             Json(IndexStatusResponse {
                 status: indexer.snapshot(),
@@ -343,88 +342,76 @@ pub struct IndexingStateResponse {
     readiness: WorkspaceReadiness,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct IndexingStateNode {
-    path: String,
-    state: IndexingDirectoryState,
-    children_count: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IndexingDirectoryState {
-    Indexed,
-    Indexing,
-    Pending,
-}
-
-#[derive(Default)]
-struct DirectoryStateAccum {
-    children_count: usize,
-    indexable_files: usize,
-    indexed_files: usize,
-    indexing: bool,
-}
-
-/// Dir-only indexing state for the Dashboard's Search slide. The server
-/// derives the view from the same filtered tree used by reindexing
-/// plus the persisted BM25 path snapshot, avoiding any parse/embed
-/// work on the request path.
-///
-/// The response lists the levels the slide draws, not the tree: the root,
-/// its directories, and the directories of each directory the query names
-/// with `open`. A directory's state covers everything below it, so one
-/// left closed still reports what its subtree holds.
+/// The JSON view keeps the `open` query for level-by-level readers. A
+/// streaming reader gets the full directory tree once, then sends the last
+/// completed revision for activity and coverage updates.
 pub async fn api_indexing_state(
     State(state): State<Arc<AppState>>,
     RawQuery(query): RawQuery,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    let opened = opened_dirs(query.as_deref());
-    let workspace = match state.try_workspace() {
-        Ok(workspace) => workspace,
+    let (workspace, indexer) = match state.try_workspace_and_indexer() {
+        Ok(pair) => pair,
         Err(e) => return err_state(&e),
     };
-    let indexer = match state.try_indexer() {
-        Ok(indexer) => indexer,
-        Err(e) => return err_state(&e),
-    };
-    let readiness = workspace.readiness();
+    let mut stream = false;
+    let mut since = None;
+    for (name, value) in
+        url::form_urlencoded::parse(query.as_deref().unwrap_or_default().as_bytes())
+    {
+        match name.as_ref() {
+            "stream" => stream = value == "1",
+            "since" => since = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    let scan = indexer.spine.acquire(stream).await;
     let status = indexer.snapshot();
-    // The embed sweep reaches Idle{embedding:Some} (BM25 committed, vectors
-    // still flushing) with the chip's per-file label, which names a file
-    // for the whole sweep, as `current_file`. The sweep flag, read
-    // separately, decides the spine only for a chip with no label (see
-    // is_embedding_sweep).
-    let embed_sweep = is_embedding_sweep(&status);
-    let current_file = current_index_file(status);
-    blocking_response("indexing state", move || {
-        let entries = match fs_ops::list_tree_filtered(workspace.root(), workspace.walk_filter()) {
-            Ok(entries) => entries,
-            Err(e) => return err_from(&e),
-        };
-        let indexed_paths = match workspace.indexed_paths() {
-            Ok(paths) => paths.into_iter().collect::<BTreeSet<_>>(),
-            Err(e) => {
-                tracing::warn!(error = %e, "indexing-state: failed to snapshot indexed paths");
-                BTreeSet::new()
+    let readiness = workspace.readiness();
+    if stream {
+        let mut bridge = StreamBridge::spawn(state.bulk_transfer.stall_signal(), move |frames| {
+            let result = stream_spine(
+                scan,
+                &workspace,
+                status,
+                readiness,
+                since.as_deref(),
+                frames,
+            );
+            if let Err(error) = result {
+                if !matches!(error, chan_workspace::ChanError::Cancelled) {
+                    let _ = send_event(
+                        frames,
+                        SpineEvent::Error {
+                            error: error.to_string(),
+                        },
+                    );
+                }
             }
+        });
+        let Some(first) = bridge.first().await else {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "indexing stream ended before metadata".into(),
+            );
         };
-        let mut response = build_indexing_state(
-            &entries,
-            &indexed_paths,
-            current_file.as_deref(),
-            embed_sweep,
-            readiness,
+        return super::graph::node_stream_response(
+            bridge.into_stream(first, std::convert::identity),
+            super::graph::accepts_gzip(&headers),
         );
-        response.retain_opened_levels(&opened);
-        Json(response).into_response()
+    }
+    let opened = opened_dirs(query.as_deref());
+    blocking_response("indexing state", move || {
+        let answer = match scan.load(&workspace, None, |_| Ok(()), |_| Ok(()), || false) {
+            Ok(answer) => answer,
+            Err(error) => return err_from(&error),
+        };
+        let (_, current) = current_activity(&workspace, &status, readiness);
+        Json(levels(&answer.snapshot.nodes, &opened, current, readiness)).into_response()
     })
     .await
 }
 
-/// The directories a query string names with `open`, one per value. They
-/// are compared with the paths the walk yields and never resolved, so a
-/// value that names no directory of the tree matches nothing.
 fn opened_dirs(query: Option<&str>) -> BTreeSet<String> {
     url::form_urlencoded::parse(query.unwrap_or_default().as_bytes())
         .filter(|(key, _)| key == "open")
@@ -432,131 +419,32 @@ fn opened_dirs(query: Option<&str>) -> BTreeSet<String> {
         .collect()
 }
 
-impl IndexingStateResponse {
-    /// Keeps the root, its directories and the directories of each
-    /// directory in `opened`. The states were worked out over the whole
-    /// tree first, which is what lets a kept directory answer for the
-    /// levels dropped below it.
-    fn retain_opened_levels(&mut self, opened: &BTreeSet<String>) {
-        self.nodes.retain(|node| {
-            let parent = parent_dir(&node.path);
-            parent.is_empty() || opened.contains(parent)
-        });
-    }
-}
-
-fn current_index_file(status: IndexStatus) -> Option<String> {
-    match status {
-        IndexStatus::Building { file, .. } | IndexStatus::Reindexing { file } => Some(file),
-        // During the background embed sweep the search index is Idle, but the
-        // embed pass still drains file by file and stamps the live label onto
-        // the chip. Surface it so the indexing spine pulses one directory at a
-        // time instead of the whole tree (see build_indexing_state). A batch
-        // flush keeps the last file's label, so the chip names a file for the
-        // whole sweep.
-        IndexStatus::Idle {
-            embedding: Some(p), ..
-        } => p.file,
-        IndexStatus::Idle { .. } | IndexStatus::Error { .. } => None,
-    }
-}
-
-/// True while the background embedding pass is running: the search index
-/// flips to `Idle { embedding: Some(..) }` once BM25 is committed and
-/// searchable, then keeps re-embedding in the background for the rest of
-/// the (minutes-long, on a big workspace) sweep. `current_index_file`
-/// returns the chip's file across that whole window, and that label
-/// decides the spine. This flag decides it only for a chip with no file,
-/// which the indexer does not publish: `build_indexing_state` then
-/// pulses every dir with indexable files.
-fn is_embedding_sweep(status: &IndexStatus) -> bool {
-    matches!(
-        status,
-        IndexStatus::Idle {
-            embedding: Some(_),
-            ..
-        }
-    )
-}
-
-fn build_indexing_state(
-    entries: &[TreeEntry],
-    indexed_paths: &BTreeSet<String>,
-    current_file: Option<&str>,
-    embedding_sweep: bool,
+fn levels(
+    nodes: &[IndexingStateNode],
+    opened: &BTreeSet<String>,
+    current: Option<&str>,
     readiness: WorkspaceReadiness,
 ) -> IndexingStateResponse {
-    let mut dirs = BTreeMap::<String, DirectoryStateAccum>::new();
-    dirs.insert(String::new(), DirectoryStateAccum::default());
-
-    for entry in entries.iter().filter(|entry| entry.is_dir) {
-        dirs.entry(entry.path.clone()).or_default();
-        dirs.entry(parent_dir(&entry.path).to_string())
-            .or_default()
-            .children_count += 1;
-    }
-
-    let mut current_file_matched_entry = false;
-    for entry in entries
+    let nodes = nodes
         .iter()
-        .filter(|entry| !entry.is_dir && fs_ops::is_indexable_text(&entry.path))
-    {
-        for dir in ancestor_dirs_for_file(&entry.path) {
-            let accum = dirs.entry(dir).or_default();
-            accum.indexable_files += 1;
-            if indexed_paths.contains(&entry.path) {
-                accum.indexed_files += 1;
+        .filter(|node| {
+            let parent = parent_dir(&node.path);
+            parent.is_empty() || opened.contains(parent)
+        })
+        .map(|node| {
+            let mut copy = node.clone();
+            if current.is_some_and(|file| {
+                !file.is_empty()
+                    && (node.path.is_empty()
+                        || file
+                            .strip_prefix(&node.path)
+                            .is_some_and(|suffix| suffix.starts_with('/')))
+            }) {
+                copy.state = IndexingDirectoryState::Indexing;
             }
-            if current_file == Some(entry.path.as_str()) {
-                accum.indexing = true;
-                current_file_matched_entry = true;
-            }
-        }
-    }
-
-    // Broaden "one dir is indexing" into "the whole sweep is indexing" ONLY
-    // when there's active indexing but no matching per-file label to pin it
-    // to, so a long pass pulses the spine instead of looking idle - without
-    // painting every dir orange when we DO know which file is in flight:
-    //
-    // - `embedding_sweep`: the background embed phase. The indexer commits
-    //   BM25 then flips to `Idle { embedding: Some(..) }` and re-embeds for
-    //   the rest of the (minutes-long) pass. It stamps the draining file
-    //   onto the chip and keeps it across batch flushes, so `current_file`
-    //   names a file for the whole sweep (matched per-entry above -> one dir
-    //   pulses). The broad sweep is the fallback when no entry matches that
-    //   path, or when the chip carries no file, which the indexer does not
-    //   publish.
-    //
-    // - `current_file.is_some()`: the foreground build emits `Building.file`
-    //   as a real workspace-relative path during `GraphRebuild` / `IndexFile`
-    //   (matched per-entry above, one dir) but as the empty string `""` in the
-    //   initial Building window before the first per-file event
-    //   (indexer.rs:310-314). The empty label matches no entry.
-    //
-    // Whenever the label DID match an entry (`current_file_matched_entry`) -
-    // a real IndexFile / Reindexing / embed-drain file - stay on the narrower
-    // one-dir path so individual paths transition independently.
-    let broad_sweep = (embedding_sweep || current_file.is_some()) && !current_file_matched_entry;
-    let nodes = dirs
-        .into_iter()
-        .map(|(path, accum)| {
-            let in_progress = accum.indexing || (broad_sweep && accum.indexable_files > 0);
-            let state = if in_progress {
-                IndexingDirectoryState::Indexing
-            } else if accum.indexable_files > 0 && accum.indexed_files == accum.indexable_files {
-                IndexingDirectoryState::Indexed
-            } else {
-                IndexingDirectoryState::Pending
-            };
-            IndexingStateNode {
-                path,
-                state,
-                children_count: accum.children_count,
-            }
+            copy
         })
         .collect();
-
     IndexingStateResponse {
         root: String::new(),
         nodes,
@@ -564,18 +452,154 @@ fn build_indexing_state(
     }
 }
 
-fn ancestor_dirs_for_file(path: &str) -> Vec<String> {
-    let mut dirs = vec![String::new()];
-    let mut rel = path;
-    while let Some((parent, _name)) = rel.rsplit_once('/') {
-        dirs.push(parent.to_string());
-        rel = parent;
+/// A batch carries the most recent file, while a scan or recovery can
+/// have no path at all. Neither changes a directory's committed coverage.
+fn activity(status: &IndexStatus, readiness: WorkspaceReadiness) -> (&'static str, Option<&str>) {
+    match status {
+        IndexStatus::Building { file, .. } if file.is_empty() => ("scanning", None),
+        IndexStatus::Building { file, .. } | IndexStatus::Reindexing { file } => (
+            "indexing",
+            fs_ops::is_indexable_text(file).then_some(file.as_str()),
+        ),
+        IndexStatus::Idle {
+            embedding: Some(progress),
+            ..
+        } => (
+            "embedding",
+            progress.file.as_deref().filter(|file| !file.is_empty()),
+        ),
+        IndexStatus::Idle { .. } if !readiness.is_ready() => ("scanning", None),
+        IndexStatus::Idle { .. } => ("idle", None),
+        IndexStatus::Error { .. } => ("error", None),
     }
-    dirs
 }
 
-fn parent_dir(path: &str) -> &str {
-    path.rsplit_once('/').map_or("", |(parent, _name)| parent)
+/// A watcher can be forgetting a path already gone, or the last file
+/// reported by a slow batch can have vanished since its progress tick.
+fn current_activity<'a>(
+    workspace: &chan_workspace::Workspace,
+    status: &'a IndexStatus,
+    readiness: WorkspaceReadiness,
+) -> (&'static str, Option<&'a str>) {
+    let (stage, file) = activity(status, readiness);
+    let file = file.filter(|path| {
+        workspace.scope_policy().includes(path, false)
+            && matches!(
+                workspace.classify_workspace_path(path),
+                Ok(chan_workspace::WorkspacePath::Regular(_))
+            )
+    });
+    (stage, file)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum SpineEvent<'a> {
+    Meta {
+        root: &'a str,
+        mode: Mode,
+        activity: &'a str,
+        file: Option<&'a str>,
+    },
+    Nodes {
+        nodes: &'a [IndexingStateNode],
+    },
+    Done {
+        revision: &'a str,
+    },
+    Error {
+        error: String,
+    },
+}
+
+fn send_event(frames: &BridgeSender<Bytes>, event: SpineEvent<'_>) -> chan_workspace::Result<()> {
+    let mut line = serde_json::to_vec(&event)
+        .map_err(|e| chan_workspace::ChanError::Io(format!("indexing stream: {e}")))?;
+    line.push(b'\n');
+    if !frames.send(Bytes::from(line)) {
+        return Err(chan_workspace::ChanError::Cancelled);
+    }
+    Ok(())
+}
+
+fn stream_spine(
+    scan: Scan,
+    workspace: &chan_workspace::Workspace,
+    status: IndexStatus,
+    readiness: WorkspaceReadiness,
+    since: Option<&str>,
+    frames: &BridgeSender<Bytes>,
+) -> chan_workspace::Result<()> {
+    const BATCH: usize = 128;
+    let (activity, file) = current_activity(workspace, &status, readiness);
+    let mut pending = Vec::with_capacity(BATCH);
+    let flush = |batch: &mut Vec<IndexingStateNode>| -> chan_workspace::Result<()> {
+        if !batch.is_empty() {
+            send_event(frames, SpineEvent::Nodes { nodes: batch })?;
+            batch.clear();
+        }
+        Ok(())
+    };
+    let mut seen = 0;
+    let mut last = std::time::Instant::now();
+    let answer = scan.load(
+        workspace,
+        since,
+        |mode| {
+            send_event(
+                frames,
+                SpineEvent::Meta {
+                    root: "",
+                    mode,
+                    activity,
+                    file,
+                },
+            )
+        },
+        |path| {
+            let Some(path) = path else {
+                return flush(&mut pending);
+            };
+            pending.push(IndexingStateNode::pending(path.to_owned()));
+            seen += 1;
+            if seen <= 2
+                || pending.len() == BATCH
+                || last.elapsed() >= std::time::Duration::from_millis(50)
+            {
+                flush(&mut pending)?;
+                last = std::time::Instant::now();
+            }
+            Ok(())
+        },
+        || frames.is_closed(),
+    )?;
+    flush(&mut pending)?;
+    if answer.mode != Mode::Unchanged {
+        for (i, node) in answer.snapshot.nodes.iter().enumerate() {
+            if frames.is_closed() {
+                return Err(chan_workspace::ChanError::Cancelled);
+            }
+            if answer.mode == Mode::Patch
+                && answer.previous.as_ref().and_then(|old| old.nodes.get(i)) == Some(node)
+            {
+                continue;
+            }
+            if seen > 0 && node.children_count == 0 && node.indexable_files == 0 {
+                continue;
+            }
+            pending.push(node.clone());
+            if pending.len() == BATCH {
+                flush(&mut pending)?;
+            }
+        }
+        flush(&mut pending)?;
+    }
+    send_event(
+        frames,
+        SpineEvent::Done {
+            revision: &answer.snapshot.revision,
+        },
+    )
 }
 
 /// Trigger a full reindex of the workspace (search + graph). Routed
@@ -669,307 +693,98 @@ mod tests {
         assert_eq!(expanded_content_candidate_limit(500), 500);
     }
 
-    fn tree_entry(path: &str, is_dir: bool) -> TreeEntry {
-        TreeEntry {
-            path: path.to_string(),
-            is_dir,
-            mtime: None,
-            size: 0,
-        }
+    fn tree_entry(path: &str, is_dir: bool) -> (String, bool) {
+        (path.to_owned(), is_dir)
     }
 
-    #[test]
-    fn indexing_state_shape_uses_dir_states_only() {
-        let entries = vec![
-            tree_entry("indexed", true),
-            tree_entry("indexed/done.md", false),
-            tree_entry("indexing", true),
-            tree_entry("indexing/live.md", false),
-            tree_entry("pending", true),
-            tree_entry("pending/todo.md", false),
-            tree_entry("assets", true),
-            tree_entry("assets/logo.png", false),
-        ];
-        let indexed_paths = BTreeSet::from([
-            "indexed/done.md".to_string(),
-            "indexing/live.md".to_string(),
-        ]);
-
-        let response = build_indexing_state(
-            &entries,
-            &indexed_paths,
-            Some("indexing/live.md"),
-            false,
+    fn build_indexing_state(
+        entries: &[(String, bool)],
+        indexed: &[&str],
+        current: Option<&str>,
+        opened: &[&str],
+    ) -> IndexingStateResponse {
+        let nodes = crate::indexer::spine::walk(
+            Vec::new(),
+            entries.iter().cloned(),
+            &mut indexed.iter().map(|path| path.to_string()).collect(),
+            |_| Ok(()),
+            || false,
+        )
+        .unwrap();
+        levels(
+            &nodes,
+            &opened.iter().map(|dir| dir.to_string()).collect(),
+            current,
             WorkspaceReadiness::default(),
-        );
-
-        assert_eq!(response.root, "");
-        assert!(response
-            .nodes
-            .iter()
-            .all(|node| !node.path.ends_with(".md")));
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "indexed")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Indexed)
-        );
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "indexing")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Indexing)
-        );
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "pending")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Pending)
-        );
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path.is_empty())
-                .map(|node| node.children_count),
-            Some(4)
-        );
-
-        let json = serde_json::to_value(&response).unwrap();
-        assert_eq!(json["root"], "");
-        assert_eq!(json["nodes"][0]["path"], "");
-        assert!(matches!(
-            json["nodes"][0]["state"].as_str(),
-            Some("indexed" | "indexing" | "pending")
-        ));
-        assert!(json["nodes"][0]["children_count"].is_u64());
+        )
     }
 
-    /// During the background embedding phase the indexer reports
-    /// `IndexStatus::Idle { embedding: Some(..) }` (BM25 committed and
-    /// searchable, vectors still flushing). This pins the fallback for a
-    /// chip with no per-file label, which the indexer does not publish,
-    /// so `current_file` is `None`. BM25 commits before each embed flush and
-    /// a build does not clear it first, so while the chip shows,
-    /// `workspace.indexed_paths()` (the BM25 index) holds what the build has
-    /// committed so far and any path an earlier index still holds; on a
-    /// first build it can lack files the drain has not reached. The fixture
-    /// lists every indexable file, as over an earlier index that holds them
-    /// all or from the tail flush on, so comparing `indexed_files` with
-    /// `indexable_files` alone would read every dir with indexable text as
-    /// Indexed, with nothing in progress. The `embedding_sweep` flag is then
-    /// the only in-progress signal (mapped from `Idle.embedding` by
-    /// `is_embedding_sweep`); it marks every dir with indexable content
-    /// because embeddings are still pending across the whole sweep.
     #[test]
-    fn indexing_state_marks_every_dir_with_indexable_files_during_embedding_sweep() {
-        let entries = vec![
-            tree_entry("notes", true),
-            tree_entry("notes/finished.md", false),
-            tree_entry("docs", true),
-            tree_entry("docs/done.md", false),
-            tree_entry("docs/another.md", false),
-            tree_entry("assets", true),
-            tree_entry("assets/logo.png", false),
-        ];
-        // Every text file is in the BM25 index, as over an earlier index
-        // that holds them all or from the tail flush on.
-        let indexed_paths = BTreeSet::from([
-            "notes/finished.md".to_string(),
-            "docs/done.md".to_string(),
-            "docs/another.md".to_string(),
-        ]);
-
-        // A chip with no per-file label, which the indexer does not
-        // publish; the embedding flag carries the signal instead.
-        let response = build_indexing_state(
-            &entries,
-            &indexed_paths,
-            None,
-            true,
-            WorkspaceReadiness::default(),
-        );
-
-        // Every dir with indexable text flips to Indexing during the
-        // embedding sweep, even if BM25 already finished. The
-        // embeddings haven't flushed yet, so "in-flight" is correct.
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "notes")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Indexing)
-        );
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "docs")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Indexing)
-        );
-        // Asset-only dirs carry no indexable text, so they stay
-        // Pending - they're not part of the embedding sweep.
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "assets")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Pending)
-        );
-        // Workspace root aggregates every descendant's indexable
-        // content, so it also reads as Indexing.
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path.is_empty())
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Indexing)
-        );
-    }
-
-    /// The embed sweep carries the draining file's live label, so a known
-    /// `current_file` during embedding pulses only that directory. The remaining
-    /// BM25-committed directories read as Indexed instead of sharing one aggregate
-    /// progress state during the embed phase.
-    #[test]
-    fn indexing_state_embedding_sweep_with_current_file_pulses_one_dir() {
-        let entries = vec![
-            tree_entry("notes", true),
-            tree_entry("notes/embedding.md", false),
-            tree_entry("docs", true),
-            tree_entry("docs/done.md", false),
-        ];
-        // Both files are listed, as they are at an embed flush that follows
-        // their drain: BM25 commits before each flush.
-        let indexed_paths =
-            BTreeSet::from(["notes/embedding.md".to_string(), "docs/done.md".to_string()]);
-
-        // Embed sweep AND a live per-file label for the file being drained.
-        let response = build_indexing_state(
-            &entries,
-            &indexed_paths,
-            Some("notes/embedding.md"),
-            true,
-            WorkspaceReadiness::default(),
-        );
-
-        // Only the dir holding the file being embedded pulses Indexing.
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "notes")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Indexing)
-        );
-        // A sibling whose files are all committed reads Indexed, not
-        // Indexing: with a matching file the embed sweep does not
-        // broaden into an all-orange pulse.
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "docs")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Indexed)
-        );
-    }
-
-    /// The initial Building
-    /// window between `IndexStatus::Building { file: String::new(), .. }`
-    /// (indexer.rs:310-314) and the first per-file event also
-    /// signals "indexing in progress" - treat any `current_file`
-    /// that doesn't match an entry path as a broad sweep so the
-    /// pre-event window doesn't read as Idle on the dashboard.
-    #[test]
-    fn indexing_state_marks_broad_sweep_during_initial_building_empty_file_window() {
-        let entries = vec![
-            tree_entry("notes", true),
-            tree_entry("notes/a.md", false),
-            tree_entry("docs", true),
-            tree_entry("docs/b.md", false),
-        ];
-        let indexed_paths = BTreeSet::new();
-
-        let response = build_indexing_state(
-            &entries,
-            &indexed_paths,
-            Some(""),
-            false,
-            WorkspaceReadiness::default(),
-        );
-
-        // Empty current_file is the initial Building state; treat
-        // as a broad sweep.
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "notes")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Indexing)
-        );
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "docs")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Indexing)
-        );
-    }
-
-    /// Per-entry match still takes the narrower path: a real file
-    /// path being processed marks only the dirs that contain it
-    /// (and its ancestors), not the rest of the workspace.
-    #[test]
-    fn indexing_state_per_file_match_only_marks_ancestors_of_current_file() {
+    fn indexing_state_keeps_coverage_when_no_file_identifies_the_activity() {
+        use crate::indexer::EmbedProgress;
         let entries = vec![
             tree_entry("notes", true),
             tree_entry("notes/current.md", false),
-            tree_entry("docs", true),
-            tree_entry("docs/done.md", false),
+            tree_entry("notes2", true),
+            tree_entry("notes2/done.txt", false),
+            tree_entry("assets", true),
+            tree_entry("assets/logo.png", false),
         ];
-        let indexed_paths = BTreeSet::from(["docs/done.md".to_string()]);
-
-        let response = build_indexing_state(
-            &entries,
-            &indexed_paths,
-            Some("notes/current.md"),
-            false,
-            WorkspaceReadiness::default(),
-        );
-
-        // The ancestor chain of the in-flight file is Indexing.
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "notes")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Indexing)
-        );
-        // A sibling dir that's fully BM25-indexed reads as Indexed,
-        // not Indexing - the per-entry match didn't broaden into
-        // a sweep.
-        assert_eq!(
-            response
-                .nodes
-                .iter()
-                .find(|node| node.path == "docs")
-                .map(|node| node.state),
-            Some(IndexingDirectoryState::Indexed)
-        );
+        let embed = |file| IndexStatus::Idle {
+            indexed_docs: 2,
+            indexed_vectors: 0,
+            model: String::new(),
+            embedding: Some(EmbedProgress {
+                done: 1,
+                total: 2,
+                file,
+            }),
+        };
+        let current = "notes/current.md";
+        for (status, phase, file) in [
+            (
+                IndexStatus::Building {
+                    current: 0,
+                    total: 0,
+                    file: String::new(),
+                },
+                "scanning",
+                None,
+            ),
+            (
+                IndexStatus::Reindexing {
+                    file: current.into(),
+                },
+                "indexing",
+                Some(current),
+            ),
+            (embed(Some(current.into())), "embedding", Some(current)),
+            (embed(None), "embedding", None),
+        ] {
+            assert_eq!(
+                activity(&status, WorkspaceReadiness::default()),
+                (phase, file)
+            );
+            let response = build_indexing_state(&entries, &[current, "notes2/done.txt"], file, &[]);
+            let state = if file.is_some() {
+                IndexingDirectoryState::Indexing
+            } else {
+                IndexingDirectoryState::Indexed
+            };
+            assert_eq!(state_of(&response, ""), Some(state));
+            assert_eq!(state_of(&response, "notes"), Some(state));
+            assert_eq!(
+                state_of(&response, "notes2"),
+                Some(IndexingDirectoryState::Indexed)
+            );
+            assert_eq!(
+                state_of(&response, "assets"),
+                Some(IndexingDirectoryState::Pending)
+            );
+            assert_eq!(response.nodes[0].indexed_files, 2);
+            assert_eq!(response.nodes[0].indexable_files, 2);
+            assert_eq!(response.nodes[0].children_count, 3);
+        }
     }
 
     fn listed(response: &IndexingStateResponse) -> Vec<&str> {
@@ -1005,17 +820,7 @@ mod tests {
             tree_entry("notes/deep", true),
             tree_entry("notes/deep/c.md", false),
         ];
-        let build = |opened: &[&str]| {
-            let mut response = build_indexing_state(
-                &entries,
-                &BTreeSet::new(),
-                None,
-                false,
-                WorkspaceReadiness::default(),
-            );
-            response.retain_opened_levels(&opened.iter().map(|dir| dir.to_string()).collect());
-            response
-        };
+        let build = |opened: &[&str]| build_indexing_state(&entries, &[], None, opened);
 
         assert_eq!(listed(&build(&[])), ["", "docs", "notes"]);
         assert_eq!(
@@ -1055,15 +860,7 @@ mod tests {
             tree_entry("notes/done.md", false),
         ];
         let build = |indexed: &[&str], current_file: Option<&str>| {
-            let mut response = build_indexing_state(
-                &entries,
-                &indexed.iter().map(|path| path.to_string()).collect(),
-                current_file,
-                false,
-                WorkspaceReadiness::default(),
-            );
-            response.retain_opened_levels(&BTreeSet::new());
-            response
+            build_indexing_state(&entries, indexed, current_file, &[])
         };
 
         // Its own file is indexed and one three levels down is not.
@@ -1109,45 +906,6 @@ mod tests {
             opened_dirs(Some("open=docs&t=1&open=docs%2Fapi+notes&open=docs")),
             BTreeSet::from(["docs".to_string(), "docs/api notes".to_string()])
         );
-    }
-
-    /// `is_embedding_sweep` marks the background embed pass, the flag that
-    /// makes the spine pulse every dir with indexable files when the chip
-    /// carries no file. Only `Idle { embedding: Some(..) }` (BM25
-    /// committed, vectors still flushing) counts; a settled idle, a
-    /// foreground Building/Reindexing pass (`current_index_file` returns
-    /// their `file`), and Error do not.
-    #[test]
-    fn is_embedding_sweep_only_true_for_idle_with_embedding() {
-        use crate::indexer::EmbedProgress;
-
-        assert!(is_embedding_sweep(&IndexStatus::Idle {
-            indexed_docs: 3,
-            indexed_vectors: 1,
-            model: "m".to_string(),
-            embedding: Some(EmbedProgress {
-                done: 1,
-                total: 3,
-                file: None,
-            }),
-        }));
-        assert!(!is_embedding_sweep(&IndexStatus::Idle {
-            indexed_docs: 3,
-            indexed_vectors: 3,
-            model: "m".to_string(),
-            embedding: None,
-        }));
-        assert!(!is_embedding_sweep(&IndexStatus::Building {
-            current: 1,
-            total: 3,
-            file: "notes/a.md".to_string(),
-        }));
-        assert!(!is_embedding_sweep(&IndexStatus::Reindexing {
-            file: "notes/a.md".to_string(),
-        }));
-        assert!(!is_embedding_sweep(&IndexStatus::Error {
-            message: "boom".to_string(),
-        }));
     }
 
     struct RouteTestApp {
@@ -1280,6 +1038,237 @@ mod tests {
         .expect("instrumented recovery");
 
         assert_eq!(contact_set_queries, 1);
+    }
+
+    async fn spine_frames(app: &RouteTestApp, since: &str) -> Vec<serde_json::Value> {
+        let request = Request::builder()
+            .uri(format!("/api/indexing/state?stream=1&since={since}"))
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::router(app.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/x-ndjson"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let frames: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(frames[0]["type"], "meta");
+        assert_eq!(frames.last().unwrap()["type"], "done", "{frames:?}");
+        frames
+    }
+
+    fn spine_revision(frames: &[serde_json::Value]) -> &str {
+        frames.last().unwrap()["revision"].as_str().unwrap()
+    }
+
+    fn spine_rows(
+        frames: &[serde_json::Value],
+    ) -> std::collections::BTreeMap<&str, &serde_json::Value> {
+        let mut rows = std::collections::BTreeMap::new();
+        for frame in &frames[1..frames.len() - 1] {
+            assert_eq!(frame["type"], "nodes");
+            let batch = frame["nodes"].as_array().unwrap();
+            assert!(batch.len() <= 128);
+            for node in batch {
+                let path = node["path"].as_str().unwrap();
+                if frames[0]["mode"] == "replace" && !path.is_empty() {
+                    assert!(rows.contains_key(parent_dir(path)), "parent of {path}");
+                }
+                rows.insert(path, node);
+            }
+        }
+        rows
+    }
+
+    #[tokio::test]
+    async fn indexing_stream_delivers_deep_directories_then_only_changed_coverage() {
+        use chan_workspace::workspace::listing_limit_test_hooks::{lower_tree_walk, walks_built};
+        let app = route_test_app();
+        let workspace = app.state.try_workspace().unwrap();
+        workspace
+            .write_text("notes/deep/files/item.txt", "hello")
+            .unwrap();
+        workspace.write_text("src/only.rs", "fn main() {}").unwrap();
+        let _cap = lower_tree_walk(&workspace, 3);
+        assert!(matches!(
+            workspace.list_tree_filtered_unified(),
+            Err(chan_workspace::ChanError::ListingTooLarge { .. })
+        ));
+        let before = walks_built(&workspace);
+        let first = spine_frames(&app, "").await;
+        assert_eq!(first[0]["mode"], "replace");
+        assert_eq!(first[1]["nodes"][0]["path"], "");
+        let first_tier = first
+            .iter()
+            .filter_map(|frame| frame["nodes"].as_array())
+            .flatten()
+            .map(|node| node["path"].as_str().unwrap())
+            .take_while(|path| !path.contains('/'))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            first_tier,
+            BTreeSet::from(["", "archive", "contacts", "notes", "src"])
+        );
+        let rows = spine_rows(&first);
+        assert_eq!(rows["notes/deep/files"]["indexable_files"], 1);
+        assert_eq!(rows["notes"]["indexable_files"], 3);
+        assert_eq!(rows["notes"]["indexed_files"], 1);
+        assert_eq!(rows["src"]["indexable_files"], 0);
+        assert_eq!(rows["contacts"]["state"], "indexed");
+        assert_eq!(rows[""]["indexed_files"], 2);
+        assert_eq!(rows.len(), 7);
+        let scanned = walks_built(&workspace);
+        assert_eq!(scanned[""], before[""] + 1);
+
+        let same = spine_frames(&app, spine_revision(&first)).await;
+        assert_eq!(same[0]["mode"], "unchanged");
+        assert_eq!(same.len(), 2);
+        assert_eq!(spine_revision(&same), spine_revision(&first));
+        workspace.index_file("notes/deep/files/item.txt").unwrap();
+        let patch = spine_frames(&app, spine_revision(&first)).await;
+        assert_eq!(patch[0]["mode"], "patch");
+        let delta = spine_rows(&patch);
+        assert_eq!(
+            delta.keys().copied().collect::<Vec<_>>(),
+            ["", "notes", "notes/deep", "notes/deep/files"]
+        );
+        assert_eq!(delta["notes/deep"]["state"], "indexed");
+        assert_eq!(delta["notes"]["indexed_files"], 2);
+        assert_eq!(delta[""]["indexed_files"], 3);
+        assert_ne!(spine_revision(&patch), spine_revision(&first));
+        let late = spine_frames(&app, spine_revision(&first)).await;
+        assert_eq!(late[0]["mode"], "replace");
+        assert_eq!(spine_rows(&late).len(), rows.len());
+        assert_eq!(walks_built(&workspace), scanned);
+    }
+
+    #[tokio::test]
+    async fn indexing_stream_invalidates_the_tree_for_scope_changes_and_directory_events() {
+        use chan_workspace::{WatchEvent, WatchKind};
+        let app = route_test_app();
+        let workspace = app.state.try_workspace().unwrap();
+        let first = spine_frames(&app, "").await;
+        assert!(spine_rows(&first).contains_key("archive"));
+        workspace
+            .write_bytes(".gitignore", b"/contacts/\n")
+            .unwrap();
+        workspace
+            .set_excluded_dirs(vec!["archive".to_owned()])
+            .unwrap();
+        let filtered = spine_frames(&app, spine_revision(&first)).await;
+        assert_eq!(filtered[0]["mode"], "replace");
+        let rows = spine_rows(&filtered);
+        assert!(!rows.contains_key("archive"));
+        assert!(!rows.contains_key("contacts"));
+        workspace.write_bytes("media/day/img.png", b"raw").unwrap();
+        let indexer = app.state.try_indexer().unwrap();
+        app.state
+            .index_events_tx
+            .send(WatchEvent::dir(
+                WatchKind::Created,
+                "media",
+                workspace.generation(),
+            ))
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while indexer.health_snapshot().last_event_at.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let added = spine_frames(&app, spine_revision(&filtered)).await;
+        assert_eq!(added[0]["mode"], "replace");
+        assert!(spine_rows(&added).contains_key("media/day"));
+    }
+
+    #[tokio::test]
+    async fn indexing_stream_gzip_decodes_to_the_directory_frames() {
+        use std::io::Read;
+        let app = route_test_app();
+        let request = Request::builder()
+            .uri("/api/indexing/state?stream=1")
+            .header(header::AUTHORIZATION, "Bearer secret")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::router(app.state).oneshot(request).await.unwrap();
+        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut decoded = String::new();
+        flate2::read::GzDecoder::new(&bytes[..])
+            .read_to_string(&mut decoded)
+            .unwrap();
+        let frames: Vec<serde_json::Value> = decoded
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(frames[0]["type"], "meta");
+        assert_eq!(frames.last().unwrap()["type"], "done");
+        assert_eq!(spine_rows(&frames).len(), 4);
+    }
+
+    #[test]
+    fn indexing_directory_budget_does_not_count_files() {
+        let files = (0..=fs_ops::LIST_TREE_LIMIT).map(|i| (format!("notes/{i}.rs"), false));
+        let rows = crate::indexer::spine::walk(
+            vec!["notes".into()],
+            files.chain([
+                tree_entry("notes/deep", true),
+                tree_entry("notes/deep/last.md", false),
+            ]),
+            &mut Default::default(),
+            |_| Ok(()),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].indexable_files, 1);
+        assert_eq!(rows[2].path, "notes/deep");
+    }
+
+    #[tokio::test]
+    async fn indexing_cancel_during_discovery_leaves_no_partial_cache() {
+        let app = route_test_app();
+        let (workspace, indexer) = app.state.try_workspace_and_indexer().unwrap();
+        let scan = indexer.spine.acquire(true).await;
+        let seen = std::cell::Cell::new(0);
+        let result = scan.load(
+            &workspace,
+            None,
+            |_| Ok(()),
+            |_| {
+                seen.set(seen.get() + 1);
+                Ok(())
+            },
+            || seen.get() == 2,
+        );
+        assert!(matches!(result, Err(chan_workspace::ChanError::Cancelled)));
+        assert_eq!(seen.get(), 2);
+        assert!(matches!(
+            workspace.indexed_path_set(|| true),
+            Err(chan_workspace::ChanError::Cancelled)
+        ));
+        let full = spine_frames(&app, "").await;
+        assert_eq!(spine_rows(&full).len(), 4);
+        assert_eq!(
+            full[1]["nodes"].as_array().unwrap().len(),
+            1,
+            "a fresh scan previews just the root first"
+        );
     }
 
     #[tokio::test]

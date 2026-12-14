@@ -4,7 +4,9 @@
 // Basic COCOMO, matching chan-report's shapes and formulas
 // (crates/chan-report: summary.rs, cocomo.rs).
 
+import { parentOf } from "./store";
 import type {
+  LanguageGraphDetailDirectory,
   ReportCocomoSummary,
   ReportFileStats,
   ReportLanguageStats,
@@ -79,6 +81,34 @@ export class MockReports {
   /// unrecognized language) - which the inspector renders as "no report".
   file(path: string): ReportFileStats | null {
     return this.#byPath.get(path) ?? null;
+  }
+
+  /// The selected language's directory counts and its drilldown use the
+  /// same rows, including files whose names give no clue to their language.
+  language(name: string, dir: string | null, offset: number) {
+    const filter = name.toLowerCase();
+    const rows = this.#rows.filter((r) => r.language.toLowerCase() === filter);
+    if (dir !== null) {
+      const all = rows.map((r) => r.path).filter((p) => !dir || p.startsWith(dir + "/")).sort();
+      return { paths: all.slice(offset, offset + 128), more: all.length > offset + 128 };
+    }
+    const counts = new Map<string, LanguageGraphDetailDirectory>();
+    const language = rows[0]?.language ?? name;
+    const { totals, cocomo } = rollup(rows);
+    for (const r of rows) {
+      const path = parentOf(r.path);
+      const label = path.slice(path.lastIndexOf("/") + 1) || "/";
+      const d = counts.get(path) ?? { path, label, rank: 0, files: 0, code: 0 };
+      d.files++;
+      d.code += r.code;
+      counts.set(path, d);
+    }
+    const directories = [...counts.values()].sort((a, b) =>
+      b.files - a.files || b.code - a.code || a.path.localeCompare(b.path),
+    );
+    directories.forEach((d, index) => d.rank = index + 1);
+    const detail = { language, directories, cocomo, files: totals.files, code: totals.code };
+    return { nodes: [], edges: [], max_depth: directories.length, detail };
   }
 
   /// Roll-up for a subtree. Empty path is the whole-workspace roll-up.

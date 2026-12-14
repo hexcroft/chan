@@ -9,6 +9,13 @@ export function ancestorsExpanded(
   nodePath: string,
   expanded: Record<string, boolean>,
 ): boolean {
+  // Most of a large workspace sits under a closed first-level folder.
+  // Avoid splitting each of those paths into all of its components.
+  if (rootPath === "") {
+    const slash = nodePath.indexOf("/");
+    if (slash === -1) return true;
+    if (slash < nodePath.length - 1 && !expanded[nodePath.slice(0, slash)]) return false;
+  }
   const root = rootPath.replace(/\/+$/, "");
   const node = nodePath.replace(/\/+$/, "");
   if (!node || node === root) return true;

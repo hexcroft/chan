@@ -89,9 +89,10 @@
   <h2><a class="heading-anchor" href="#index">Follow the index</a></h2>
   <p>Each workspace has its own index, kept under the chan home, not in the workspace. It makes content <a href="/manual/search/">searchable</a>, gives <a href="/manual/graph/">the graph</a> its links, tags and mentions, and follows the files as they change.</p>
   <ul>
-    <li>The Search slide draws the workspace's first level of directories as a graph: green when indexed, pulsing orange while indexing, grey while pending. A directory's colour covers everything inside it.</li>
-    <li>Double-click a directory to open or close it in place. Click one for its Details.</li>
-    <li>Saved layouts and shared links restore up to 256 opened directories (<code>DASHBOARD_MAX_RESTORED_DIRECTORIES</code>), with a 32 KiB limit on their encoded query. Invalid paths and entries over 1 KiB of UTF-8 bytes are ignored; an invalid selected directory is cleared.</li>
+    <li>The Search slide draws the project's directories as it reads them. Green means all eligible files are indexed. Grey means there are no eligible files. Pending means some files are still waiting for the index.</li>
+    <li>The directory containing the file being indexed pulses orange along with its ancestors. While chan is scanning or has no current file, follow progress above the graph.</li>
+    <li>Click a directory to see the indexed and eligible file counts for its whole subtree. Double-click to collapse or expand it. Large projects group branches marked with a plus sign. Zoom in near a branch for more detail.</li>
+    <li>Saved layouts remember the selection and which branches you opened or collapsed. The slide can draw up to 3,000 directories at once and read up to 500,000 directories.</li>
     <li>While the index works, a pill in the status bar says so. Click it to open the Search slide.</li>
     <li>A draft enters the index once you save it into the workspace.</li>
   </ul>

@@ -228,6 +228,8 @@ flowchart TB
 
 `Workspace::workspace_search` is the unified retrieval contract the transports share: one owned request combining optional content retrieval, lexical matching of files, directories, tags, mentions, contacts and languages, exact typed selectors, and bounded breadth-first traversal of the graph, with normalization and hard caps applied once here. It never initializes a cold report or triggers a rebuild, and during recovery it returns an explicit not-ready envelope rather than partial rows.
 
+Dashboard coverage uses the committed BM25 reader. Its generation identifies the searchable snapshot and `indexed_path_set` reads its paths with cancellation checks. The caller can compare those paths with the live scoped tree and retain only directory counts. File activity is independent of when a commit makes a file searchable.
+
 ## The graph
 
 sqlite (rusqlite, bundled) backs the graph. `nodes` are Markdown documents and contacts keyed by path, with title, basename, stat stamp, and a contact's emails and aliases; `edges` are `(src, dst, kind, anchor)` with kind `Link`, `Mention` or `Tag`, the anchor in the primary key so one file can link the same target through two anchors; `headings` are the in-file anchors; `text_files` stamps non-Markdown text for reconciliation without making it a node. A tag is an edge destination, never a node. Directories and the report's languages are not stored: the workspace search joins them in memory from the tree walk and the report.

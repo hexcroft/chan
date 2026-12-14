@@ -30,19 +30,31 @@ afterEach(() => {
 });
 
 describe("the indexing state request", () => {
-  test("names each opened directory in an open value of its own, whatever characters it holds", async () => {
-    const requests = recordRequests(() => json({ root: "", nodes: [] }));
+  test("streams directory batches and resumes at the last completed revision", async () => {
+    const revision = "a b/c&d%+x";
+    const first = [
+      { type: "meta", root: "", mode: "replace", activity: "scanning", file: null },
+      { type: "nodes", nodes: [{ path: "", state: "pending", children_count: 0, indexed_files: 0, indexable_files: 0 }] },
+      { type: "done", revision },
+    ];
+    const next = [{ ...first[0], mode: "unchanged", activity: "idle" }, first[2]];
+    const requests = recordRequests(({ query }) => new Response(
+      (query.has("since") ? next : first).map((event) => JSON.stringify(event)).join("\n"),
+      { headers: { "content-type": "application/x-ndjson" } },
+    ));
     try {
-      await api.indexingState();
-      const opened = ["docs", "a b/c&d", "50%+x", "caf\u00e9/open=1"];
-      await api.indexingState(opened);
-
+      const signal = new AbortController().signal;
+      const onEvent = vi.fn();
+      await api.indexingState({ signal, onEvent });
+      await api.indexingState({ signal, onEvent, since: revision });
+      expect(onEvent.mock.calls.map(([event]) => event)).toEqual([...first, ...next]);
       expect(requests.map((r) => `${r.method} ${r.path}`)).toEqual([
         "GET /api/indexing/state",
         "GET /api/indexing/state",
       ]);
-      expect(requests[0]!.query.has("open"), "nothing opened").toBe(false);
-      expect(requests[1]!.query.getAll("open")).toEqual(opened);
+      expect(requests.map((r) => Object.fromEntries(r.query))).toEqual([
+        { stream: "1" }, { stream: "1", since: revision },
+      ]);
     } finally {
       stopRecordingRequests();
     }

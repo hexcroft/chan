@@ -33,7 +33,7 @@
     tree,
     workspace,
   } from "../state/store.svelte";
-  import { ensureGraphLoaded, graphData } from "../state/graphData.svelte";
+  import { ensureGraphLoaded, graphData, retainGraph } from "../state/graphData.svelte";
   import { uploadToEntry } from "../state/commands/browser";
   import { openTerminalInActivePane } from "../state/tabs.svelte";
   import { terminalFromHereTarget } from "../terminal/fromHere";
@@ -267,6 +267,7 @@
   $effect(() => {
     void graphDropped;
     untrack(() => void ensureGraphLoaded());
+    return retainGraph();
   });
 
   type ContactPill = {

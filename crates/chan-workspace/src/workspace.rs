@@ -2744,7 +2744,7 @@ impl Workspace {
 
     /// [`Workspace::list_tree_filtered_unified`] that stops at the next walked
     /// entry once `cancel` is set, returning [`ChanError::Cancelled`].
-    pub(crate) fn list_tree_filtered_unified_cancelable(
+    pub fn list_tree_filtered_unified_cancelable(
         &self,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<TreeEntry>> {
@@ -4117,6 +4117,24 @@ impl Workspace {
     /// persisted full-text index.
     pub fn indexed_paths(&self) -> Result<Vec<String>> {
         Ok(self.index()?.known_paths()?)
+    }
+
+    /// In-memory revision of the committed full-text reader. Valid only
+    /// within this open workspace, including across commits that leave the
+    /// document count unchanged.
+    pub fn index_reader_generation(&self) -> Result<u64> {
+        Ok(self.index()?.reader_generation())
+    }
+
+    /// The same committed paths as [`Self::indexed_paths`] for membership
+    /// tests, stopping during the term scan when the caller disconnects.
+    pub fn indexed_path_set(&self, cancelled: impl Fn() -> bool) -> Result<HashSet<String>> {
+        self.index()?
+            .indexed_path_set(cancelled)
+            .map_err(|error| match error {
+                crate::index::IndexError::Cancelled => ChanError::Cancelled,
+                other => other.into(),
+            })
     }
 
     fn dashboard_lock(&self) -> Result<std::sync::MutexGuard<'_, ()>> {

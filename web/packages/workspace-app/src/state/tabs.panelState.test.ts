@@ -50,6 +50,32 @@ test("a dashboard's opened directories survive serialization, and none are saved
   expect(tab.indexingExpanded).toEqual(["docs"]);
 });
 
+test("dashboard collapse choices survive a round trip independently of expansion priorities", async () => {
+  await restoreLayout({ k: "l", t: [{ k: "d", cs: 1, de: ["docs"], dc: ["notes", "docs/api"] }] });
+  const saved = serializeLayout() as SerLeaf;
+  expect(saved.t[0]).toMatchObject({ de: ["docs"], dc: ["notes", "docs/api"] });
+  await restoreLayout(saved);
+  const tab = activePane().tabs[0];
+  if (tab.kind !== "dashboard") throw new Error("expected dashboard");
+  expect(tab.indexingCollapsed).toEqual(["notes", "docs/api"]);
+  tab.indexingCollapsed = [];
+  expect((serializeLayout() as SerLeaf).t[0].dc).toBeUndefined();
+  expect((serializeLayout() as SerLeaf).t[0].de).toEqual(["docs"]);
+});
+
+test("dashboard restores valid collapsed paths and keeps the selected ancestry open", async () => {
+  await restoreLayout({ k: "l", t: [{
+    k: "d", dsi: "directory:docs/api", de: ["notes"],
+    dc: ["", "/x", "x/../y", "docs", "notes", "docs/api", "__proto__", "docs/api", "x".repeat(1025)],
+  }] });
+  expect((serializeLayout() as SerLeaf).t[0]).toMatchObject({
+    de: ["notes", "docs"], dc: ["docs/api", "__proto__"],
+  });
+  const paths = Array.from({ length: 300 }, (_, i) => `src-${i}`);
+  await restoreLayout({ k: "l", t: [{ k: "d", dc: paths }] });
+  expect((serializeLayout() as SerLeaf).t[0].dc).toEqual(paths.slice(0, DASHBOARD_MAX_RESTORED_DIRECTORIES));
+});
+
 test("dashboard restore drops paths the index cannot list, keeping valid directory names", async () => {
   await restoreLayout({ k: "l", t: [{ k: "d", de: [
     "../docs", "docs/../notes", "..", "/docs", "docs//api", "docs/", "",
@@ -93,7 +119,7 @@ test("dashboard restore measures directory bytes and keeps the one-KiB boundary"
   expect(tab.indexingExpanded).toEqual([boundary, "notes"]);
 });
 
-test("dashboard restore bounds the encoded poll query and stops at its first overflow", async () => {
+test("dashboard restore bounds encoded expansion priorities and stops at its first overflow", async () => {
   const dirs = Array.from({ length: 100 }, (_, i) => `${i.toString().padStart(3, "0")}-${"%".repeat(500)}`);
   await restoreLayout({ k: "l", t: [{ k: "d", de: [...dirs, "notes"] }] });
   const tab = activePane().tabs[0];

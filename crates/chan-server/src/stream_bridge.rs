@@ -45,6 +45,12 @@ pub(crate) struct BridgeSender<T> {
 }
 
 impl<T> BridgeSender<T> {
+    /// Check between sends so a disconnected reader stops a long walk even
+    /// when the producer has no new frame to send.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed() || self.signal.is_cancelled()
+    }
+
     /// Queue a frame, waiting for room within the bound. `false` once the
     /// reader is gone or the bound elapsed; the producer stops at the first
     /// `false`, and after a stall every later send refuses at once.

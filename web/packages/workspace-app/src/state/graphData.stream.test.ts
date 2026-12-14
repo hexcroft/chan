@@ -5,7 +5,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { api } from "../api/client";
 import type { GraphView } from "../api/types";
 import captured from "./fixtures/graph-stream/response.ndjson?raw";
-import { GRAPH_STALL_MS, ensureGraphLoaded, graphData, invalidateGraph, refreshGraph } from "./graphData.svelte";
+import { GRAPH_STALL_MS, ensureGraphLoaded, graphData, invalidateGraph, refreshGraph, retainGraph } from "./graphData.svelte";
 
 afterEach(() => {
   invalidateGraph();
@@ -150,6 +150,66 @@ test("a first load builds and publishes one immutable view per animation frame",
   expect(graphData.view).toEqual(completed);
   expect(graphData.partial).toBe(false);
   expect(clock.callbacks.size).toBe(0);
+});
+
+test("large streams report progress between increasingly spaced snapshots and keep the final upserts", async () => {
+  vi.useFakeTimers();
+  const source = stream();
+  const clock = frames();
+  const count = materializations();
+  const load = ensureGraphLoaded();
+  const files = (start: number, size: number) => ({
+    type: "nodes",
+    nodes: Array.from({ length: size }, (_, i) => {
+      const path = `file-${i + start}.md`;
+      return { kind: "file", path, label: path, id: path };
+    }),
+  });
+  source.send([meta, initialNodes, files(0, 4096)]);
+  await drain();
+  clock.run();
+  const preview = graphData.view;
+  expect(count()).toBe(1);
+  await vi.advanceTimersByTimeAsync(100);
+  source.send([files(4096, 1)]);
+  await drain();
+  clock.run();
+  expect(count(), "a small addition does not copy both maps").toBe(1);
+  expect(graphData.view).toBe(preview);
+  expect(graphData.received.nodes).toBe(preview!.nodes.length + 1);
+  source.send([files(4097, 5000)]);
+  await drain();
+  clock.run();
+  expect(count(), "doubling the displayed size warrants another preview").toBe(2);
+  source.send([files(9097, 10000)]);
+  await drain();
+  clock.run();
+  expect(count(), "large maps wait for the final indexed answer").toBe(2);
+  source.send([replacementNodes, done]);
+  source.close();
+  await load;
+  expect(count()).toBe(3);
+  expect(graphData.view!.nodes.find((n) => n.id === "a.md")).toEqual(replacementNodes.nodes[2]);
+  expect(graphData.partial).toBe(false);
+});
+
+test("a shared graph fetch survives a reader replacement and ends when its last reader leaves", async () => {
+  const source = stream();
+  const first = retainGraph();
+  const load = ensureGraphLoaded();
+  await drain();
+  const signal = vi.mocked(globalThis.fetch).mock.calls[0]![1]!.signal!;
+  first();
+  const replacement = retainGraph();
+  await drain();
+  expect(signal.aborted).toBe(false);
+  replacement();
+  await drain();
+  expect(signal.aborted).toBe(true);
+  source.fail(new DOMException("cancelled", "AbortError"));
+  await load;
+  expect(graphData.view).toBeNull();
+  expect(graphData.loading).toBe(false);
 });
 
 test("refresh builds no partial views and retains the completed view until replacement", async () => {

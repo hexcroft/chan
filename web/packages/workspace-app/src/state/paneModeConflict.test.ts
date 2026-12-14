@@ -341,6 +341,7 @@ const allCurrentTabFields = {
   cs: true,
   dsi: true,
   de: true,
+  dc: true,
   ds: true,
   ar: true,
   xi: true,
@@ -416,7 +417,7 @@ const representativeTabs = {
     bsel: ["src/main.ts"],
     iw: 240,
   } as SerTab,
-  d: { k: "d", a: 1, cs: 1, ds: [1], ar: true, dsi: "directory:docs", de: ["docs"], iw: 320 } as SerTab,
+  d: { k: "d", a: 1, cs: 1, ds: [1], ar: true, dsi: "directory:docs", de: ["docs"], dc: ["notes"], iw: 320 } as SerTab,
   x: { k: "x", a: 1, xi: "calendar", n: "Calendar" } as SerTab,
 } satisfies Record<TabKind, SerTab>;
 
@@ -548,6 +549,7 @@ const excludedTabFields: ExcludedTabField[] = [
   ["terminal Details width iw", "t", "iw", 280, 320],
   ["dashboard Details selection dsi", "d", "dsi", undefined, "directory:docs"],
   ["dashboard opened directories de", "d", "de", ["docs"], ["docs", "docs/api"]],
+  ["dashboard collapsed directories dc", "d", "dc", undefined, ["docs"]],
   ["dashboard Details width iw", "d", "iw", 320, 350],
   ["controlled terminal tc", "t", "tc", undefined, 1],
   ["keyboard protocol kp", "t", "kp", { modifyOtherKeys: 1 }, { kitty: true }],

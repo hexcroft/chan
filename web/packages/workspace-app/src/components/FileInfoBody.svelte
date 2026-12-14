@@ -39,6 +39,7 @@
   import { windowCaps } from "../state/windowCaps";
   import {
     ensureGraphLoaded,
+    retainGraph,
     graphData,
     selectionEdgesFor,
   } from "../state/graphData.svelte";
@@ -420,6 +421,7 @@
     if (!workspaceRefs || entryPath === null || entryIsDir) return;
     void graphDropped;
     untrack(() => void ensureGraphLoaded());
+    return retainGraph();
   });
 
   $effect(() => {

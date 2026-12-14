@@ -108,6 +108,13 @@ type Props = {
   open: boolean;
   paused?: boolean;
   scopeKey?: string;
+  treeLayout?: boolean;
+  matchIds?: ReadonlySet<string> | null;
+  nodeWeights?: ReadonlyMap<string, number>;
+  activeDirs?: ReadonlySet<string>;
+  directoryStates?: ReadonlyMap<string, "pending" | "indexed" | "empty">;
+  onLayoutBusy?: (busy: boolean) => void;
+  viewport?: { saved?: { x: number; y: number; k: number } };
   nodes: DrawnNode[];
   edges: CanvasEdge[];
   visibleNodeIds: Set<string>;
@@ -1257,5 +1264,165 @@ describe("the cursor", () => {
     mouse(canvas, "mouseleave", at.x, at.y);
     flushSync();
     expect({ hovering, left: canvas.style.cursor }).toEqual({ hovering: "pointer", left: "grab" });
+  });
+});
+
+const workerJobs: FakeWorker[] = [];
+class FakeWorker {
+  onmessage?: (e: { data: { xy: Float32Array; done: boolean } }) => void;
+  postMessage = vi.fn();
+  terminate = vi.fn();
+  constructor() { workerJobs.push(this); }
+}
+
+describe("progressive graph rendering", () => {
+  test("matches override the selection until cleared and keep every node in place", () => {
+    const p = props(tree(), { treeLayout: true, selectedId: "#t" });
+    const { api, target } = render(p);
+    const positions = () => p.nodes.map((n) => circle(api, n.id));
+    const original = positions();
+    const alpha = (id: string) => discOf(api, lastFrame(target), id).alpha;
+    p.matchIds = new Set(["src/c.rs"]);
+    flushSync();
+    runFrames(1);
+    expect(alpha("src/c.rs")).toBe(1);
+    expect(alpha("#t")).toBeLessThan(0.5);
+    expect(lastFrame(target).labels).toEqual(["c.rs"]);
+    p.matchIds = new Set();
+    flushSync();
+    runFrames(1);
+    expect(lastFrame(target).labels).toEqual([]);
+    expect(alpha("src/c.rs")).toBeLessThan(0.5);
+    p.matchIds = null;
+    flushSync();
+    runFrames(1);
+    expect(alpha("#t")).toBe(1);
+    expect(positions()).toEqual(original);
+  });
+
+  test("one active directory can pulse beside a complete and an empty directory", () => {
+    const states = new Map<string, "indexed" | "empty">([["directory:a", "indexed"], ["directory:e", "indexed"], ["directory:a/d", "empty"]]);
+    const p = props(spine(), { treeLayout: true, directoryStates: states });
+    const { api, target } = render(p);
+    const fill = (id: string) => discOf(api, lastFrame(target), id).fill;
+    const green = fill("directory:e");
+    const original = circle(api, "directory:a");
+    expect(fill("directory:a")).toBe(green);
+    p.activeDirs = new Set(["directory:a"]);
+    flushSync();
+    runFrames(1);
+    expect(fill("directory:e")).toBe(green);
+    expect(lastFrame(target).labels).toEqual(["a/"]);
+    expect(new Set(["directory:a", "directory:e", "directory:a/d"].map(fill)).size).toBe(3);
+    expect(circle(api, "directory:a")).toEqual(original);
+  });
+
+  test("a wide tree fits, prefers the largest direct count and suppresses nearby labels", () => {
+    const dirs = Array.from({ length: 201 }, (_, i) => n.dir("package-" + i));
+    const nodes = [n.dir(""), ...dirs];
+    const edges = dirs.map((d) => n.edge("", d.id, "contains"));
+    const weights = new Map(dirs.map((d, i) => [d.id, i === 100 ? 500 : 1]));
+    const p = props({ nodes, edges }, { treeLayout: true, nodeWeights: weights, focalAnchor: "bounds" });
+    const { api, target, canvas } = render(p);
+    const frame = lastFrame(target);
+    expect(frame.discs).toHaveLength(nodes.length);
+    expect(circle(api, dirs[0].id).x).toBeGreaterThan(0);
+    expect(circle(api, dirs[200].id).x).toBeLessThan(canvasHost.width);
+    expect(circle(api, dirs[100].id).r).toBeGreaterThan(circle(api, dirs[0].id).r);
+    expect(frame.labels[0]).toBe(dirs[100].label);
+    expect(frame.labels.length).toBeLessThan(10);
+
+    // A search can promote the two outermost labels. Both 160px labels
+    // must stay inside the canvas, even when their discs hug the edges.
+    const ctx = canvas.getContext("2d")!;
+    const { k, x } = frame.transform;
+    vi.spyOn(ctx, "measureText").mockReturnValue({ width: 160 / k } as TextMetrics);
+    const text = vi.spyOn(ctx, "fillText");
+    p.matchIds = new Set([dirs[0].id, dirs[200].id]);
+    flushSync();
+    runFrames(2);
+    expect(lastFrame(target).labels).toEqual([dirs[0].label, dirs[200].label]);
+    for (const [, cx] of text.mock.calls) {
+      expect(cx * k + x).toBeGreaterThanOrEqual(80);
+      expect(cx * k + x).toBeLessThanOrEqual(canvasHost.width - 80);
+    }
+  });
+
+  test("adjacent directories with different radii can both show their counts", () => {
+    const dirs = Array.from({ length: 10 }, (_, i) => n.dir("package-" + i));
+    const nodes = [n.dir(""), ...dirs];
+    const edges = dirs.map((d) => n.edge("", d.id, "contains"));
+    const weights = new Map([[dirs[0].id, 380], [dirs[1].id, 305]]);
+    const p = props({ nodes, edges }, { treeLayout: true, nodeWeights: weights, focalAnchor: "bounds" });
+    const { target, canvas } = render(p);
+    const ctx = canvas.getContext("2d")!;
+    const { k } = lastFrame(target).transform;
+    vi.spyOn(ctx, "measureText").mockReturnValue({ width: 160 / k } as TextMetrics);
+    const text = vi.spyOn(ctx, "fillText");
+    p.matchIds = new Set(weights.keys());
+    flushSync();
+    runFrames(2);
+    expect(lastFrame(target).labels).toEqual([dirs[0].label, dirs[1].label]);
+    expect((text.mock.calls[0][2] - text.mock.calls[1][2]) * k).toBeGreaterThanOrEqual(16);
+  });
+
+  test("a late batch supersedes the pending fit of the shallow preview", () => {
+    let now = 1000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    const p = props(spine(), { treeLayout: true, focalAnchor: "bounds" });
+    const { target } = render(p);
+    fireResize();
+    runFrames(1);
+    // The last fit window expired before the browser painted another frame.
+    now += 400;
+    const dirs = Array.from({ length: 300 }, (_, i) => n.dir("item-" + i));
+    p.nodes = [n.dir(""), ...dirs];
+    p.edges = dirs.map((d) => n.edge("", d.id, "contains"));
+    p.visibleEdges = p.edges;
+    p.visibleNodeIds = new Set(p.nodes.map((n) => n.id));
+    flushSync();
+    runFrames(60);
+    expect(lastFrame(target).discs).toHaveLength(p.nodes.length);
+  });
+
+  test("reopening a carousel slide restores a manually zoomed tree", () => {
+    const p = props(spine(), { treeLayout: true, viewport: {} });
+    const { api, canvas } = render(p);
+    canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, clientX: 80, clientY: 100 }));
+    runFrames(2);
+    const zoomed = circle(api, "directory:a");
+    unmount(mounted.pop()!);
+    expect(p.viewport!.saved).toBeDefined();
+    expect(circle(render(p).api, "directory:a")).toEqual(zoomed);
+  });
+
+  test("a hidden or closed tab stops its layout worker and ignores a late frame", () => {
+    workerJobs.length = 0;
+    vi.stubGlobal("Worker", FakeWorker);
+    try {
+      const nodes = Array.from({ length: 201 }, (_, i) => n.dir("folder" + i));
+      const onLayoutBusy = vi.fn();
+      const p = props({ nodes, edges: [] }, { onLayoutBusy });
+      const { api } = render(p);
+      expect(workerJobs[0].postMessage).toHaveBeenCalledTimes(1);
+      expect(onLayoutBusy).toHaveBeenLastCalledWith(true);
+      p.paused = true;
+      flushSync();
+      expect(workerJobs[0].terminate).toHaveBeenCalledOnce();
+      expect(onLayoutBusy).toHaveBeenLastCalledWith(false);
+      p.paused = false;
+      flushSync();
+      expect(workerJobs).toHaveLength(2);
+      const current = circle(api, nodes[0].id);
+      workerJobs[0].onmessage!({ data: { xy: new Float32Array(nodes.length * 2), done: true } });
+      expect(circle(api, nodes[0].id)).toEqual(current);
+      expect(workerJobs[1].terminate).not.toHaveBeenCalled();
+      p.open = false;
+      flushSync();
+      expect(workerJobs[1].terminate).toHaveBeenCalledOnce();
+      expect(onLayoutBusy).toHaveBeenLastCalledWith(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

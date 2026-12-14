@@ -50,6 +50,12 @@
   // list each time it reads an unset field.
   const NO_DIRECTORIES: string[] = [];
 
+  function setIndexingCollapsed(dirs: string[]): void {
+    tab.indexingCollapsed = dirs.length > 0 ? dirs : undefined;
+    schedulePersistStateToHash();
+    scheduleSessionSave();
+  }
+
   function setIndexingExpanded(dirs: string[]): void {
     tab.indexingExpanded = dirs.length > 0 ? dirs : undefined;
     schedulePersistStateToHash();
@@ -201,6 +207,7 @@
 
   <EmptyPaneCarousel
     bind:selectedIndexId={() => tab.indexingSelectedId ?? null, (id) => (tab.indexingSelectedId = id)}
+    bind:collapsedIndexDirs={() => tab.indexingCollapsed ?? NO_DIRECTORIES, setIndexingCollapsed}
     bind:expandedIndexDirs={() => tab.indexingExpanded ?? NO_DIRECTORIES, setIndexingExpanded}
     bind:inspectorWidth={() => tab.inspectorWidth ?? 320, (width) => (tab.inspectorWidth = width)}
     slide={tab.carouselSlide ?? 0}

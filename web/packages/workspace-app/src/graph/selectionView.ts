@@ -45,15 +45,9 @@ const REFERENCE_KINDS: ReadonlySet<string> = new Set([
 /// The most hops a selection's depth offers.
 export const SELECTION_HOPS_MAX = 6;
 
-/// The most files and folders opened folders may draw below the root's own
-/// level, which always shows and is not counted, so a workspace whose root
-/// alone holds more still opens folders. The layout runs on
-/// the page's main thread, one tick a frame over every drawn node, and
-/// starts over when a depth step brings many in, so this bounds what one
-/// step costs a frame. One d3-force tick with the canvas's forces at
-/// `DEFAULT_FORCE`, measured in Node's V8 on a desktop CPU, costs about
-/// 13 ms over 3,000 nodes, inside a 16.7 ms frame, and about 110 ms over
-/// 20,000.
+/// Opening folders counts descendants below the first level. The canvas
+/// separately applies the same limit to the entire drawing, including a
+/// wide root and any neighbours the selection reveals.
 export const GRAPH_DRAWN_NODE_BUDGET = 3000;
 
 /// Whether the budget counts the node at `path`: one inside a folder, below
@@ -138,6 +132,15 @@ export function selectionReveal(
   return visited;
 }
 
+/// With only the root open, checking a path needs no slicing, hashing or
+/// ancestor walk. Both the drawing and its budget check visit every path.
+function openedTree(opened: Opened): (path: string) => boolean {
+  if (Object.keys(opened).some((path) => path && opened[path])) {
+    return (path) => ancestorsExpanded("", path, opened);
+  }
+  return (path) => !path.includes("/");
+}
+
 /// The node ids the graph includes, before the filter chips: the opened
 /// tree, what the selection reveals, and every tag, mention and language.
 /// The meta nodes all pass here, as they do in a workspace scope; the chips'
@@ -151,10 +154,11 @@ export function graphNodeIds(input: {
 }): Set<string> {
   const { nodes, edges, opened, selectedId, depth } = input;
   const visible = selectionReveal(nodes, edges, selectedId, depth);
+  const inTree = openedTree(opened);
   for (const n of nodes) {
     if (n.kind !== "file" && n.kind !== "folder") {
       visible.add(n.id);
-    } else if (ancestorsExpanded("", n.path ?? "", opened)) {
+    } else if (inTree(n.path ?? "")) {
       visible.add(n.id);
     }
   }
@@ -311,9 +315,10 @@ export function depthWithinBudget(
 /// The paths of the files and folders the opened set draws.
 export function drawnTreePaths(nodes: readonly ViewNode[], opened: Opened): Set<string> {
   const drawn = new Set<string>();
+  const inTree = openedTree(opened);
   for (const n of nodes) {
     if ((n.kind !== "file" && n.kind !== "folder") || n.path === undefined) continue;
-    if (ancestorsExpanded("", n.path, opened)) drawn.add(n.path);
+    if (inTree(n.path)) drawn.add(n.path);
   }
   return drawn;
 }
