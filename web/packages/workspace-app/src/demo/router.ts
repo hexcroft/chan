@@ -29,9 +29,14 @@ const JSON_HEADERS = { "content-type": "application/json" } as const;
 /// The one command capability the demo mints.
 const COMMAND_CAPABILITY = "demo-command-capability";
 
-// Log every routed request so a component test's output shows which mock
-// routes the app reached and in what order.
-const DEMO_TRACE = true;
+// With CHAN_DEMO_TRACE=1 every routed request is logged, so a component
+// test's output shows which mock routes the app reached and in what order.
+// Off otherwise: a full suite routes thousands of requests. An unhandled
+// route is logged either way. Read through `globalThis` so the module loads
+// where there is no `process`.
+const DEMO_TRACE =
+  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+    ?.CHAN_DEMO_TRACE === "1";
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data ?? null), { status, headers: JSON_HEADERS });

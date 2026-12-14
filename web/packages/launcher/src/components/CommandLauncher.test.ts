@@ -291,10 +291,14 @@ async function key(value: string): Promise<void> {
   await tick();
 }
 
+/// Carries a command that answered past its success card's 260 ms on the
+/// test's clock, so the deck has dismissed itself. A case that checks only
+/// the dispatch flushes promises instead and leaves the card to the
+/// teardown, which drops the clock with it.
 async function settle(): Promise<void> {
-  await tick();
-  await new Promise((resolve) => setTimeout(resolve, 280));
-  await tick();
+  await flushPromises();
+  await vi.advanceTimersByTimeAsync(260);
+  await flushPromises();
 }
 
 async function flushPromises(): Promise<void> {
@@ -341,6 +345,8 @@ async function openWindowPage(): Promise<void> {
 }
 
 beforeEach(() => {
+  // Only the timeouts: the deck's success card and the host's own delays.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   actions.desktop = false;
   actions.readOnly = false;
   actions.hostOs = "linux";
@@ -561,7 +567,7 @@ describe("Computers command deck", () => {
       open();
       expect(titles()).toContain("Reload");
       result("Reload").click();
-      await settle();
+      await flushPromises();
       expect(invoke).toHaveBeenCalledWith("mobile_recover_connection", undefined);
       expect(invoke).toHaveBeenCalledWith("reload_window", undefined);
       expect(reloadSpy).toHaveBeenCalledTimes(1);
@@ -578,7 +584,7 @@ describe("Computers command deck", () => {
   it("focuses a window from its own row", async () => {
     open();
     result(WINDOW_1).click();
-    await settle();
+    await flushPromises();
     expect(actions.focus).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ window_id: "w-project-1" }),
     );
@@ -590,7 +596,7 @@ describe("Computers command deck", () => {
     await query("focus deploy shell");
     // Typed search reaches the action itself, titled with its window.
     result("Focus Control terminal").click();
-    await settle();
+    await flushPromises();
     expect(actions.focus).toHaveBeenCalledWith(expect.objectContaining({ window_id: "w-terminal-2" }));
   });
 
@@ -601,7 +607,7 @@ describe("Computers command deck", () => {
     expect(titles()).toEqual(["Focus window", "Hide window", "Close window"]);
 
     result("Hide window").click();
-    await settle();
+    await flushPromises();
     expect(actions.setShown).toHaveBeenCalledWith(
       expect.objectContaining({ window_id: "w-project-1" }),
       false,
@@ -625,7 +631,7 @@ describe("Computers command deck", () => {
         : ["Open window", "Hide window", "Close window"],
     );
     result("Open window").click();
-    await settle();
+    await flushPromises();
     expect(actions.open).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ window_id: "w-project-1", origin: "native" }));
     expect(actions.focus).not.toHaveBeenCalled();
     expect(actions.setShown).not.toHaveBeenCalled();
@@ -635,7 +641,7 @@ describe("Computers command deck", () => {
     library.windows = [{ ...windowRecord, origin: "native" }];
     open();
     result(WINDOW_1).click();
-    await settle();
+    await flushPromises();
     expect(actions.open).toHaveBeenCalledOnce();
     expect(actions.focus).not.toHaveBeenCalled();
   });
@@ -646,7 +652,7 @@ describe("Computers command deck", () => {
     await openWindowPage();
     expect(titles()).toContain("Focus window");
     result("Focus window").click();
-    await settle();
+    await flushPromises();
     expect(actions.focus).toHaveBeenCalledOnce();
   });
 
@@ -660,7 +666,7 @@ describe("Computers command deck", () => {
       "Only the session leader can show or hide this window",
     ]);
     result("Window 1 [held elsewhere]").click();
-    await settle();
+    await flushPromises();
     expect(actions.focus).not.toHaveBeenCalled();
     expect(actions.open).not.toHaveBeenCalled();
   });
@@ -894,7 +900,7 @@ describe("Computers command deck", () => {
   it("opens a new window of a running workspace from its own row", async () => {
     open();
     result("Project").click();
-    await settle();
+    await flushPromises();
     expect(actions.newWorkspace).toHaveBeenCalledWith(expect.objectContaining({ path: "/work/project" }));
   });
 
@@ -908,7 +914,7 @@ describe("Computers command deck", () => {
       `Windows: ${WINDOW_1}`,
     ]);
     result("New terminal window").click();
-    await settle();
+    await flushPromises();
     expect(actions.newTerminalWindow).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ workspace_id: "ws-project" }),
     );
@@ -1227,7 +1233,7 @@ describe("workspace power", () => {
     open();
     expect(item("Project").value).toBe("off");
     result("Project").click();
-    await settle();
+    await flushPromises();
     expect(actions.turnOnAndOpen).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ workspace_id: "ws-project" }),
     );
@@ -1350,7 +1356,7 @@ describe("the desktop's library", () => {
     expect(activeCommandLauncherDraft().path).toEqual(["machine:ds-a"]);
     expect(titles()).toEqual(["New terminal", "Disconnect", "Edit config", "Show on Computers screen"]);
     result("New terminal").click();
-    await settle();
+    await flushPromises();
     expect(actions.newTerminal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "ds-a" }));
   });
 
@@ -1376,7 +1382,7 @@ describe("the desktop's library", () => {
     open();
     await query("connect beta");
     result("Connect beta").click();
-    await settle();
+    await flushPromises();
     expect(actions.connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "ds-b" }));
   });
 
@@ -1568,7 +1574,7 @@ describe("the desktop's library", () => {
     open();
     await query("detach");
     result("Detach tmux -CC on this machine (main)").click();
-    await settle();
+    await flushPromises();
     expect(actions.detach).toHaveBeenCalledExactlyOnceWith("tm-1");
   });
 });
