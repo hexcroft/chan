@@ -126,14 +126,21 @@ fn bind_embedded_port(
 fn bind_embedded_port_drawing(
     saved_port: Option<u16>,
     excluded_ports: &[u16],
+    draw: impl FnMut() -> std::io::Result<u16>,
+) -> std::io::Result<(TcpListener, bool)> {
+    bind_embedded_port_with(saved_port, excluded_ports, draw, bind_embedded_listener)
+}
+
+fn bind_embedded_port_with(
+    saved_port: Option<u16>,
+    excluded_ports: &[u16],
     mut draw: impl FnMut() -> std::io::Result<u16>,
+    mut bind: impl FnMut(SocketAddr) -> std::io::Result<TcpListener>,
 ) -> std::io::Result<(TcpListener, bool)> {
     let mut excluded = excluded_ports.to_vec();
     if let Some(port) = saved_port.filter(|port| *port != 0) {
         if !excluded_ports.contains(&port) {
-            if let Ok(listener) =
-                bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
-            {
+            if let Ok(listener) = bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
                 return Ok((listener, false));
             }
         }
@@ -144,7 +151,7 @@ fn bind_embedded_port_drawing(
         if excluded.contains(&port) {
             continue;
         }
-        match bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
+        match bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
             Ok(listener) => return Ok((listener, saved_port.is_some())),
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
             Err(error) => return Err(error),
@@ -2127,9 +2134,11 @@ mod tests {
             devserver_feed: Arc::new(crate::DevserverFeed::default()),
             server_config_hook: Arc::new(|_| {}),
         };
-        let free_port = free_launcher_port;
-        // Control: a free saved launcher port is the next origin.
-        let saved = free_port();
+        // Control: a free saved launcher port outside the ephemeral range is
+        // reused as the next origin.
+        let reserved = bind_test_embedded_listener();
+        let saved = reserved.local_addr().unwrap().port();
+        drop(reserved);
         store
             .lock()
             .unwrap()
@@ -2139,48 +2148,235 @@ mod tests {
         assert_eq!(first.addr().port(), saved, "a free saved port is reused");
         first.shutdown_all().await.unwrap();
         drop(first);
-        // A free saved port that a tunnel listened on while the launcher was
-        // elsewhere is not.
-        let port = free_port();
+        // A saved port that a tunnel listened on while the launcher was
+        // elsewhere is neither reused nor drawn again.
+        let port = crate::config::draw_port(&crate::config::LAUNCHER_PORTS).unwrap();
         {
             let mut store = store.lock().unwrap();
             store.retire_embedded_port(saved).unwrap();
             store.save_embedded_port_if_absent(port).unwrap();
             store.record_tunnel_port(port).unwrap();
         }
+        test_launcher_draws().lock().unwrap().push_back(port);
         let second = EmbeddedServer::start(deps()).await.unwrap();
         assert_ne!(second.addr().port(), port);
+        assert!(
+            test_launcher_draws().lock().unwrap().is_empty(),
+            "scripted tunnel port draw was consumed and skipped"
+        );
         second.shutdown_all().await.unwrap();
-    }
-
-    /// A free port the launcher could draw.
-    fn free_launcher_port() -> u16 {
-        loop {
-            let port = crate::config::draw_port(&crate::config::LAUNCHER_PORTS).unwrap();
-            if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
-                return port;
-            }
-        }
     }
 
     #[test]
     fn a_launcher_draw_skips_excluded_and_busy_ports_and_never_returns_one() {
-        let excluded = free_launcher_port();
-        let fresh = loop {
-            let port = free_launcher_port();
-            if port != excluded {
-                break port;
-            }
-        };
-        let busy = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut draws = vec![excluded, busy.local_addr().unwrap().port(), fresh].into_iter();
-        let (listener, _) =
-            bind_embedded_port_drawing(None, &[excluded], || Ok(draws.next().unwrap())).unwrap();
-        assert_eq!(listener.local_addr().unwrap().port(), fresh);
+        let excluded = 52_001;
+        let busy_first = 52_002;
+        let busy_second = 52_003;
+        let fresh = 52_004;
+
+        // Excluded ports never reach bind; multiple busy candidates retry onto
+        // subsequent draws; the first successful bind returns its listener.
+        let expected_listener =
+            bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let expected_addr = expected_listener.local_addr().unwrap();
+        let mut winning_listener = Some(expected_listener);
+        let mut draws = [excluded, busy_first, busy_second, fresh].into_iter();
+        let mut draw_count = 0usize;
+        let mut bound_ports = Vec::new();
+        let (listener, fell_back) = bind_embedded_port_with(
+            None,
+            &[excluded],
+            || {
+                draw_count += 1;
+                Ok(draws.next().expect("scripted draw"))
+            },
+            |addr| {
+                assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
+                bound_ports.push(addr.port());
+                match addr.port() {
+                    port if port == busy_first || port == busy_second => {
+                        Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "busy"))
+                    }
+                    port if port == fresh => {
+                        Ok(winning_listener.take().expect("winning bind called once"))
+                    }
+                    other => panic!("unexpected bind attempt on port {other}"),
+                }
+            },
+        )
+        .unwrap();
+        assert!(!fell_back);
+        assert_eq!(listener.local_addr().unwrap(), expected_addr);
+        assert_eq!(draw_count, 4);
+        assert_eq!(bound_ports, vec![busy_first, busy_second, fresh]);
+        assert!(winning_listener.is_none());
         drop(listener);
-        let err = bind_embedded_port_drawing(None, &[excluded], || Ok(excluded))
-            .expect_err("an excluded port is never the launcher's");
+
+        // An excluded saved port is never passed to bind; a busy saved port is
+        // attempted once and excluded from fallback draws.
+        let saved = 52_010;
+        let fallback = 52_011;
+        let saved_expected =
+            bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let saved_expected_addr = saved_expected.local_addr().unwrap();
+        let mut saved_winner = Some(saved_expected);
+        let mut saved_draws = [saved, fallback].into_iter();
+        let mut saved_bound = Vec::new();
+        let (listener, fell_back) = bind_embedded_port_with(
+            Some(saved),
+            &[saved],
+            || Ok(saved_draws.next().expect("scripted fallback draw")),
+            |addr| {
+                saved_bound.push(addr.port());
+                assert_eq!(addr.port(), fallback);
+                Ok(saved_winner.take().expect("fallback bind called once"))
+            },
+        )
+        .unwrap();
+        assert!(fell_back);
+        assert_eq!(listener.local_addr().unwrap(), saved_expected_addr);
+        assert_eq!(saved_bound, vec![fallback]);
+        drop(listener);
+
+        let busy_saved_expected =
+            bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let busy_saved_expected_addr = busy_saved_expected.local_addr().unwrap();
+        let mut busy_saved_winner = Some(busy_saved_expected);
+        let mut busy_saved_draws = [saved, fallback].into_iter();
+        let mut busy_saved_bound = Vec::new();
+        let (listener, fell_back) = bind_embedded_port_with(
+            Some(saved),
+            &[],
+            || Ok(busy_saved_draws.next().expect("scripted fallback draw")),
+            |addr| {
+                busy_saved_bound.push(addr.port());
+                match addr.port() {
+                    port if port == saved => {
+                        Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "busy"))
+                    }
+                    port if port == fallback => {
+                        Ok(busy_saved_winner.take().expect("fallback bind called once"))
+                    }
+                    other => panic!("unexpected bind attempt on port {other}"),
+                }
+            },
+        )
+        .unwrap();
+        assert!(fell_back);
+        assert_eq!(listener.local_addr().unwrap(), busy_saved_expected_addr);
+        assert_eq!(busy_saved_bound, vec![saved, fallback]);
+        drop(listener);
+
+        // Exhaustion on excluded candidates reaches the configured draw bound
+        // without calling bind and reports the bound.
+        let mut excluded_draws = 0usize;
+        let err = bind_embedded_port_with(
+            None,
+            &[excluded],
+            || {
+                excluded_draws += 1;
+                Ok(excluded)
+            },
+            |addr| panic!("excluded port {} must never be bound", addr.port()),
+        )
+        .expect_err("an excluded port is never the launcher's");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert_eq!(excluded_draws, LAUNCHER_PORT_DRAWS);
+        assert!(
+            err.to_string()
+                .contains(&format!("{LAUNCHER_PORT_DRAWS} draws")),
+            "exhaustion error should report the draw bound: {err}"
+        );
+
+        // Exhaustion on busy candidates attempts every draw up to the bound
+        // and reports the bound.
+        let mut busy_draws = 0usize;
+        let mut busy_binds = 0usize;
+        let err = bind_embedded_port_with(
+            None,
+            &[],
+            || {
+                let port = 52_100 + busy_draws as u16;
+                busy_draws += 1;
+                Ok(port)
+            },
+            |_| {
+                busy_binds += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "busy"))
+            },
+        )
+        .expect_err("exhausted busy draws must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        assert_eq!(busy_draws, LAUNCHER_PORT_DRAWS);
+        assert_eq!(busy_binds, LAUNCHER_PORT_DRAWS);
+        assert!(
+            err.to_string()
+                .contains(&format!("{LAUNCHER_PORT_DRAWS} draws")),
+            "exhaustion error should report the draw bound: {err}"
+        );
+
+        // Unrelated bind errors propagate immediately without retrying.
+        let mut err_draws = [52_200, 52_201].into_iter();
+        let mut err_draw_count = 0usize;
+        let mut err_bound = Vec::new();
+        let err = bind_embedded_port_with(
+            None,
+            &[],
+            || {
+                err_draw_count += 1;
+                Ok(err_draws.next().expect("scripted error draw"))
+            },
+            |addr| {
+                assert_eq!(
+                    addr.port(),
+                    52_200,
+                    "unrelated bind error must not retry onto port {}",
+                    addr.port()
+                );
+                err_bound.push(addr.port());
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied",
+                ))
+            },
+        )
+        .expect_err("unrelated bind error must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(err_draw_count, 1);
+        assert_eq!(err_bound, vec![52_200]);
+    }
+
+    #[test]
+    fn a_launcher_draw_real_loopback_skips_held_busy_and_excluded_ports() {
+        let busy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        let excluded = if busy_port == *crate::config::LAUNCHER_PORTS.start() {
+            busy_port + 1
+        } else {
+            *crate::config::LAUNCHER_PORTS.start()
+        };
+        let mut scripted = [excluded, busy_port].into_iter();
+        let mut draws = 0usize;
+        let (listener, fell_back) = bind_embedded_port_drawing(None, &[excluded], || {
+            draws += 1;
+            if let Some(port) = scripted.next() {
+                Ok(port)
+            } else {
+                crate::config::draw_port(&crate::config::LAUNCHER_PORTS)
+            }
+        })
+        .unwrap();
+        let chosen = listener.local_addr().unwrap().port();
+        assert!(!fell_back);
+        assert!(
+            draws >= 3,
+            "expected excluded and busy draws before a free loopback port, got {draws}"
+        );
+        assert_ne!(chosen, excluded);
+        assert_ne!(chosen, busy_port);
+        assert!(crate::config::LAUNCHER_PORTS.contains(&chosen));
+        drop(listener);
+        drop(busy);
     }
 
     #[cfg(unix)]
@@ -2204,28 +2400,34 @@ mod tests {
         .unwrap();
         let held = server.addr().port();
         let tunnel = loop {
-            let port = free_launcher_port();
+            let port = crate::config::draw_port(&crate::config::LAUNCHER_PORTS).unwrap();
             if port != held {
                 break port;
             }
         };
-        let fresh = loop {
-            let port = free_launcher_port();
-            if port != held && port != tunnel {
-                break port;
-            }
-        };
         store.lock().unwrap().record_tunnel_port(tunnel).unwrap();
-        test_launcher_draws()
+        test_launcher_draws().lock().unwrap().extend([held, tunnel]);
+        server.restart_listener_on_fresh_port().await.unwrap();
+        let chosen = server.addr().port();
+        assert!(
+            test_launcher_draws().lock().unwrap().is_empty(),
+            "both retired and tunnel port draws were consumed and skipped"
+        );
+        assert_ne!(
+            chosen, held,
+            "the rebind skipped the retired launcher origin"
+        );
+        assert_ne!(chosen, tunnel, "the rebind skipped the tunnel's port");
+        assert!(crate::config::LAUNCHER_PORTS.contains(&chosen));
+        let excluded = store
             .lock()
             .unwrap()
-            .extend([tunnel, fresh]);
-        server.restart_listener_on_fresh_port().await.unwrap();
-        assert_eq!(
-            server.addr().port(),
-            fresh,
-            "the rebind skipped the tunnel's port"
-        );
+            .get()
+            .unwrap()
+            .launcher_excluded_ports();
+        assert!(excluded.contains(&held));
+        assert!(excluded.contains(&tunnel));
+        assert!(server.probe_listener().await.unwrap());
         server.shutdown_all().await.unwrap();
     }
 
