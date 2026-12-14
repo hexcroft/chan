@@ -797,6 +797,11 @@ def check_make_cases() -> tuple[int, int]:
         ("symlink tmpdir exits 0 at the end", final, "\t\texit 0\n", "does not end in"),
         ("symlink tmpdir cleanup exits 0", '\t\t\texit "$$status"; \\\n', "\t\t\texit 0; \\\n", "has an 'exit 0'"),
         ("symlink tmpdir drops -p chan", "test -p chan -p", "test -p", "found 0"),
+        ("gateway-test drops inventory check", '$(PYTHON) scripts/check-gateway-test-inventory.py --cargo "$(CARGO)"', "true", "check-gateway-test-inventory.py"),
+        ("gateway-test drops --locked on workspace pass", "$(CARGO) test --locked --workspace --exclude devserver-proxy --lib --bins", "$(CARGO) test --workspace --exclude devserver-proxy --lib --bins", "--locked --workspace --exclude devserver-proxy --lib --bins"),
+        ("gateway-test drops standalone devserver-proxy", "$(CARGO) test --locked -p devserver-proxy", "$(CARGO) test --locked -p profile --lib", "-p devserver-proxy"),
+        ("gateway-test drops identity wireguard", "$(CARGO) test --locked -p identity --test wireguard", "true", "-p identity --test wireguard"),
+        ("gateway-test drops admin help_hides_tokens", "$(CARGO) test --locked -p admin --test help_hides_tokens", "true", "-p admin --test help_hides_tokens"),
     )
     real = (ROOT / "Makefile").read_text(encoding="utf-8")
     failures = 0

@@ -716,11 +716,12 @@ ifeq ($(UNAME_S),Linux)
 	#
 	# gateway-lint compiles every gateway test target without executing it;
 	# gateway-doc renders the gateway docs the root rustdoc step never
-	# reaches; gateway-test executes the database-free subset (every
-	# library's unit tests, devserver-proxy's tests and every gateway
-	# binary's unit tests) and reports the seven Postgres-backed
-	# integration-test files as not run; gateway-build only compiles the
-	# release crates.
+	# reaches; gateway-test verifies the metadata-derived integration-test
+	# classification, executes the database-free subset (workspace lib/bins
+	# excluding devserver-proxy, standalone devserver-proxy, identity's
+	# wireguard target and admin's help_hides_tokens target) and reports
+	# every skipped Postgres-backed integration target; gateway-build only
+	# compiles the release crates.
 	$(MAKE) gateway-fmt
 	$(MAKE) gateway-version-pin-check
 	$(MAKE) web-deps
@@ -1065,19 +1066,20 @@ gateway-doc: $(GATEWAY_SPA_PREREQ) ## Rustdoc the separate gateway workspace wit
 .PHONY: gateway-test
 gateway-test: $(GATEWAY_SPA_PREREQ) ## Execute gateway tests that do not require Postgres.
 	$(LINUX_ONLY)
-	@printf '%s\n' \
-		'gateway-test: EXECUTE: all gateway library unit tests' \
-		'gateway-test: EXECUTE: devserver-proxy unit, integration, and doc tests' \
-		'gateway-test: EXECUTE: unit tests of every gateway binary' \
-		'gateway-test: NOT RUN: 8 profile/identity integration-test files (full suite requires TEST_DATABASE_URL)'
-	# --locked for the reason gateway-build gives: the same stale lock would
-	# re-resolve here.
-	cd gateway && $(CARGO) test --locked --workspace --lib
-	cd gateway && $(CARGO) test --locked -p devserver-proxy
-	# --lib above never selects a binary target's unit tests: admin is a
-	# binary crate with no library target, and the identity and profile
-	# service binaries keep tests of their own beside their libraries.
-	cd gateway && $(CARGO) test --locked --workspace --bins
+	# Derive and verify the integration-test inventory from gateway/Cargo.toml
+	# before running tests: fails loudly on any new unclassified integration
+	# target or vanished DB-free/DB-backed target, and prints the exact count
+	# and names skipped locally for Postgres.
+	$(PYTHON) scripts/check-gateway-test-inventory.py --cargo "$(CARGO)"
+	# --locked for the reason gateway-build gives: a stale gateway/Cargo.lock
+	# must fail instead of silently re-resolving. Exclude devserver-proxy from
+	# the workspace lib/bins pass because the standalone `-p devserver-proxy`
+	# invocation below exercises its tighter production feature set along with
+	# its `api` integration suite and doctests, avoiding 111 duplicate runs.
+	cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked --workspace --exclude devserver-proxy --lib --bins
+	cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p devserver-proxy
+	cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p identity --test wireguard
+	cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p admin --test help_hides_tokens
 
 .PHONY: gateway-release-crates
 gateway-release-crates: ## Print the gateway release crate names on one line.

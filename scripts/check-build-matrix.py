@@ -745,9 +745,11 @@ def check_make_contract(root: Path = ROOT) -> None:
         makefile,
         "gateway-test",
         (
-            "$(CARGO) test --locked --workspace --lib",
+            "$(PYTHON) scripts/check-gateway-test-inventory.py",
+            "$(CARGO) test --locked --workspace --exclude devserver-proxy --lib --bins",
             "$(CARGO) test --locked -p devserver-proxy",
-            "$(CARGO) test --locked --workspace --bins",
+            "$(CARGO) test --locked -p identity --test wireguard",
+            "$(CARGO) test --locked -p admin --test help_hides_tokens",
         ),
     )
 
