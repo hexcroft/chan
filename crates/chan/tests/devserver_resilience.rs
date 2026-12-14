@@ -26,7 +26,7 @@
 
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,10 @@ use tempfile::TempDir;
 // file of it that scrubs a child's environment is mounted here by path.
 #[path = "../src/test_env/child_env.rs"]
 mod child_env;
+
+mod support;
+
+use support::{Server, Transcript};
 
 /// The built `chan` binary under test (Cargo points this at the target dir).
 const CHAN: &str = env!("CARGO_BIN_EXE_chan");
@@ -109,71 +113,7 @@ impl Sandbox {
     }
 }
 
-/// Drains a child's stdout+stderr in background threads into one transcript,
-/// so the pipe buffers never fill (which would wedge the child) and a test
-/// can wait for a marker line or scan the whole output after the fact.
-#[derive(Clone)]
-struct Transcript {
-    lines: Arc<Mutex<Vec<String>>>,
-    /// The drain threads, joined once the child has exited so a read after
-    /// the exit sees every line the child wrote.
-    readers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
-}
-
-/// How long the drain threads may take to reach EOF after the child has
-/// exited. The child's pipes close with it, so they finish at once unless a
-/// process it started still holds a pipe, which fails the test rather than
-/// letting it read a partial transcript.
-const READERS_AFTER_EXIT: Duration = Duration::from_secs(10);
-
 impl Transcript {
-    fn capture(child: &mut Child) -> Self {
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let mut readers = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            readers.push(drain(out, lines.clone()));
-        }
-        if let Some(err) = child.stderr.take() {
-            readers.push(drain(err, lines.clone()));
-        }
-        Self {
-            lines,
-            readers: Arc::new(Mutex::new(readers)),
-        }
-    }
-
-    /// Join the drain threads. Call only once the child has exited: until
-    /// then its pipes stay open and the readers never finish.
-    async fn join_readers(&self) {
-        let deadline = Instant::now() + READERS_AFTER_EXIT;
-        while !self
-            .readers
-            .lock()
-            .unwrap()
-            .iter()
-            .all(std::thread::JoinHandle::is_finished)
-        {
-            assert!(
-                Instant::now() < deadline,
-                "the child exited but its output pipes stayed open for {READERS_AFTER_EXIT:?}: \
-                 a process it started still holds them"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        for reader in self.readers.lock().unwrap().drain(..) {
-            reader.join().expect("a transcript reader panicked");
-        }
-    }
-
-    fn find(&self, needle: &str) -> Option<String> {
-        self.lines
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|line| line.contains(needle))
-            .cloned()
-    }
-
     /// Poll the transcript for a line containing `needle` until `timeout`.
     async fn wait_for(&self, needle: &str, timeout: Duration) -> Option<String> {
         let deadline = Instant::now() + timeout;
@@ -187,42 +127,11 @@ impl Transcript {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
-
-    fn dump(&self) -> String {
-        self.lines.lock().unwrap().join("\n")
-    }
-}
-
-fn drain<R: std::io::Read + Send + 'static>(
-    reader: R,
-    lines: Arc<Mutex<Vec<String>>>,
-) -> std::thread::JoinHandle<()> {
-    use std::io::BufRead;
-    std::thread::spawn(move || {
-        let buf = std::io::BufReader::new(reader);
-        for line in buf.lines().map_while(Result::ok) {
-            lines.lock().unwrap().push(line);
-        }
-    })
-}
-
-/// A spawned server process plus its captured output. Dropping it always
-/// kills and reaps the child, so a panicking test never strands a server.
-struct Server {
-    child: Child,
-    out: Transcript,
 }
 
 impl Server {
     fn pid(&self) -> u32 {
         self.child.id()
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

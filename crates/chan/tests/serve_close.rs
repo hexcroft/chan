@@ -731,49 +731,63 @@ fn close_beside_a_desktop_that_does_not_serve_the_workspace_stops_the_serve() {
 }
 
 /// A holder that accepts the close and still holds the writer lock at the
-/// bound has not let the workspace go: `chan close` and `chan workspace
-/// forget` fail naming its pid without a `closed:` line, and the forget
-/// leaves the workspace registered.
+/// bound has not let the workspace go: the verb in `args` fails naming its
+/// pid without a `closed:` line, asks the holder to close with `remove` as
+/// the verb means it, and leaves the workspace registered. Each verb runs as
+/// its own test in its own sandbox, so the two bounds can wait side by side.
+fn assert_a_held_lock_past_the_bound_fails_naming_its_holder(args: &[&str], remove: bool) {
+    let sandbox = Sandbox::new();
+    let ws = sandbox.workspace();
+    register(&sandbox, &ws);
+    let holder = holder_binding_after(
+        &sandbox,
+        &ws,
+        Duration::ZERO,
+        HolderAnswer::ClosedKeepingTheLock,
+    );
+    let out = sandbox.command().args(args).arg(&ws).output().unwrap();
+    let (request, kept) = holder.join().expect("the holder thread");
+    assert!(
+        matches!(
+            &request,
+            Some(chan_shell::ControlRequest::Close { remove: asked, .. }) if *asked == remove
+        ),
+        "{args:?}: the holder was not asked to close with remove: {remove}: {request:?}\n{out:?}"
+    );
+    assert!(kept.is_some(), "{args:?}: the holder let go of the lock");
+    assert!(!out.status.success(), "{args:?}: {out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("closed:"),
+        "{args:?}: {out:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!(
+            "pid {} still holds its writer lock",
+            std::process::id()
+        )),
+        "{args:?}: {out:?}"
+    );
+    let lib = chan_workspace::Library::open_at(sandbox.chan_home.path().join("config.toml"))
+        .expect("open the sandbox registry");
+    assert!(
+        lib.workspace_paths_for(&ws).is_some(),
+        "{args:?}: the workspace left the registry while its lock was held"
+    );
+    drop(kept);
+}
+
+/// `chan close` whose holder keeps the writer lock past the bound fails
+/// naming it.
 #[test]
 fn a_close_whose_holder_keeps_the_lock_past_the_bound_fails_naming_it() {
-    let verbs: [&[&str]; 2] = [&["close"], &["workspace", "forget"]];
-    for verb in verbs {
-        let sandbox = Sandbox::new();
-        let ws = sandbox.workspace();
-        register(&sandbox, &ws);
-        let holder = holder_binding_after(
-            &sandbox,
-            &ws,
-            Duration::ZERO,
-            HolderAnswer::ClosedKeepingTheLock,
-        );
-        let out = sandbox.command().args(verb).arg(&ws).output().unwrap();
-        let (request, kept) = holder.join().expect("the holder thread");
-        assert!(
-            matches!(&request, Some(chan_shell::ControlRequest::Close { .. })),
-            "{verb:?}: the holder was not asked to close: {request:?}\n{out:?}"
-        );
-        assert!(kept.is_some(), "{verb:?}: the holder let go of the lock");
-        assert!(!out.status.success(), "{verb:?}: {out:?}");
-        assert!(
-            !String::from_utf8_lossy(&out.stdout).contains("closed:"),
-            "{verb:?}: {out:?}"
-        );
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains(&format!(
-                "pid {} still holds its writer lock",
-                std::process::id()
-            )),
-            "{verb:?}: {out:?}"
-        );
-        let lib = chan_workspace::Library::open_at(sandbox.chan_home.path().join("config.toml"))
-            .expect("open the sandbox registry");
-        assert!(
-            lib.workspace_paths_for(&ws).is_some(),
-            "{verb:?}: the workspace left the registry while its lock was held"
-        );
-        drop(kept);
-    }
+    assert_a_held_lock_past_the_bound_fails_naming_its_holder(&["close"], false);
+}
+
+/// `chan workspace forget` whose holder keeps the writer lock past the bound
+/// fails naming it and leaves the workspace registered.
+#[test]
+fn a_forget_whose_holder_keeps_the_lock_past_the_bound_fails_naming_it() {
+    assert_a_held_lock_past_the_bound_fails_naming_its_holder(&["workspace", "forget"], true);
 }
 
 /// A desktop's completed close does not answer for the writer lock: when

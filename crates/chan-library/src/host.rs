@@ -441,8 +441,6 @@ pub struct WorkspaceHost {
     open_release_budget: std::time::Duration,
     #[cfg(any(test, feature = "test-util"))]
     shutdown_release_budget: Mutex<Option<Duration>>,
-    #[cfg(any(test, feature = "test-util"))]
-    late_release_poll: OnceLock<Duration>,
     #[cfg(test)]
     root_check_probe: std::sync::Mutex<Option<RootCheckProbe>>,
     #[cfg(test)]
@@ -837,9 +835,24 @@ struct TeardownHold {
     permits: Vec<OwnedMutexGuard<()>>,
     mount_state: Arc<Mutex<HashMap<PathBuf, MountState>>>,
     changed: Arc<Notify>,
-    late_poll: Duration,
     #[cfg(test)]
     before_look: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl TeardownHold {
+    /// Run a test's probe armed for the next look of the late release
+    /// wait, once. Nothing outside tests.
+    async fn probe_before_look(&self) {
+        #[cfg(test)]
+        {
+            let probe = self.before_look.lock().unwrap().take();
+            if let Some(probe) = probe {
+                // A test's probe may wait on a channel: on the blocking pool,
+                // not on the worker the teardown task runs on.
+                let _ = tokio::task::spawn_blocking(probe).await;
+            }
+        }
+    }
 }
 
 impl Drop for TeardownHold {
@@ -1685,8 +1698,6 @@ impl WorkspaceHost {
             open_release_budget: WORKSPACE_OPEN_RELEASE_TIMEOUT,
             #[cfg(any(test, feature = "test-util"))]
             shutdown_release_budget: Mutex::new(None),
-            #[cfg(any(test, feature = "test-util"))]
-            late_release_poll: OnceLock::new(),
             #[cfg(test)]
             root_check_probe: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -6211,25 +6222,6 @@ impl WorkspaceHost {
             .unwrap_or_else(|error| error.into_inner()) = Some(budget);
     }
 
-    /// How often a close's teardown hop looks, past its budget, for its
-    /// workspace to be let go (`WORKSPACE_LATE_RELEASE_POLL_INTERVAL`).
-    fn late_release_poll(&self) -> Duration {
-        #[cfg(any(test, feature = "test-util"))]
-        if let Some(poll) = self.late_release_poll.get() {
-            return *poll;
-        }
-        WORKSPACE_LATE_RELEASE_POLL_INTERVAL
-    }
-
-    /// Space those looks out, for a test that orders a call of its own
-    /// between two of them. Set once, before the first teardown.
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn test_set_late_release_poll(&self, poll: Duration) {
-        self.late_release_poll
-            .set(poll)
-            .expect("the late release poll is set once");
-    }
-
     /// The teardown permits of a workspace runtime a close has taken out of
     /// the map, one under each of `keys`, the keys the runtime went by, with
     /// what its hop needs to end the retry state when it returns.
@@ -6255,7 +6247,6 @@ impl WorkspaceHost {
             permits,
             mount_state: Arc::clone(&self.mount_state),
             changed: Arc::clone(&self.library_change_notify),
-            late_poll: self.late_release_poll(),
             #[cfg(test)]
             before_look: std::sync::Mutex::new(self.late_release_probe.lock().unwrap().take()),
         })
@@ -7697,19 +7688,11 @@ async fn lock_is_free(lock_dir: &Path) -> bool {
 /// two looks.
 async fn wait_for_late_release(weak: &Weak<Workspace>, lock_dir: &Path, hold: &TeardownHold) {
     loop {
-        #[cfg(test)]
-        {
-            let probe = hold.before_look.lock().unwrap().take();
-            if let Some(probe) = probe {
-                // A test's probe may wait on a channel: on the blocking pool,
-                // not on the worker the teardown task runs on.
-                let _ = tokio::task::spawn_blocking(probe).await;
-            }
-        }
+        hold.probe_before_look().await;
         if weak.strong_count() == 0 && released_or_anothers(lock_dir).await {
             return;
         }
-        tokio::time::sleep(hold.late_poll).await;
+        tokio::time::sleep(WORKSPACE_LATE_RELEASE_POLL_INTERVAL).await;
     }
 }
 

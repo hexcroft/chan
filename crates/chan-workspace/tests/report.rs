@@ -18,7 +18,7 @@ use std::fs;
 use std::path::Path;
 
 #[cfg(unix)]
-use chan_workspace::watch::{WatchCallback, WatchEvent};
+use chan_workspace::watch::{WatchCallback, WatchEvent, WatchKind};
 use chan_workspace::{Library, ReportScope};
 use tempfile::TempDir;
 
@@ -44,9 +44,36 @@ impl Collector {
     fn new() -> Arc<Self> {
         Arc::new(Self(Mutex::new(Vec::new())))
     }
-    fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
+
+    /// Whether an event that lands `path` under `root` has arrived: its
+    /// creation or modification, or a rename onto it. An atomic write is a
+    /// rename, and macOS FSEvents reports it unpaired, naming one path and
+    /// no destination; that path is where the rename landed when the file
+    /// is there now.
+    fn saw(&self, root: &Path, path: &str) -> bool {
+        self.0.lock().unwrap().iter().any(|ev| match ev.kind {
+            WatchKind::Created | WatchKind::Modified => ev.path.as_deref() == Some(path),
+            WatchKind::Renamed => match (ev.path.as_deref(), ev.to.as_deref()) {
+                (_, Some(to)) => to == path,
+                (Some(only), None) => only == path && root.join(path).is_file(),
+                (None, None) => false,
+            },
+            WatchKind::Removed | WatchKind::ProviderError => false,
+        })
     }
+}
+
+/// Whether the report persisted at `jsonl` holds a file row for `path`.
+/// A cache not written yet holds none.
+#[cfg(unix)]
+fn persisted_has(jsonl: &Path, path: &str) -> bool {
+    let Ok(text) = fs::read_to_string(jsonl) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let row: serde_json::Value = serde_json::from_str(line).expect("a JSONL report row");
+        row["kind"] == "file" && row["path"] == path
+    })
 }
 
 #[cfg(unix)]
@@ -139,40 +166,47 @@ fn watcher_keeps_report_current() {
     // would reflect it.
     let _ = workspace.report().unwrap();
 
-    // Add a file and wait for the watcher to deliver an event.
-    workspace.write_text("b.md", "# b\n").unwrap();
-    assert!(
-        wait_for(|| collector.len() >= 1, Duration::from_secs(5)),
-        "watcher did not fire for new file"
-    );
-
-    // Poll the report until b.md lands, instead of a fixed-window
-    // sleep. The report writer's debounce (500ms in
-    // chan-workspace/src/report.rs) plus the per-platform filesystem-
-    // event latency can push the flush past any single short sleep;
-    // on a slow Windows runner that drifts well over 700ms. Polling
-    // with a generous upper bound is cross-platform-correct and
-    // converges as fast as the writer commits.
-    let saw_b = wait_for(
-        || {
-            workspace
-                .report()
-                .map(|r| r.files.iter().any(|f| f.path == "b.md"))
-                .unwrap_or(false)
-        },
-        Duration::from_secs(5),
-    );
-    assert!(saw_b, "report missed b.md within 5s");
-
-    // JSONL is now persisted at the advertised path.
+    // The warm report persists its first snapshot, without b.md, once the
+    // writer's debounce has passed. The check below then reads a cache that
+    // existed on disk before the new file did.
     let path = workspace.report_jsonl_path().unwrap();
     assert!(
-        wait_for(|| path.exists(), Duration::from_secs(3)),
-        "report jsonl never written: {}",
+        wait_for(|| persisted_has(&path, "a.md"), Duration::from_secs(5)),
+        "the warm report was never persisted: {}",
         path.display()
     );
-    let bytes = std::fs::read_to_string(&path).unwrap();
-    assert!(bytes.contains("\"kind\":\"meta\""));
+    assert!(
+        !persisted_has(&path, "b.md"),
+        "fixture: the first persisted report predates b.md"
+    );
+
+    workspace.write_text("b.md", "# b\n").unwrap();
+    assert!(
+        wait_for(
+            || collector.saw(workspace_root.path(), "b.md"),
+            Duration::from_secs(5)
+        ),
+        "watcher did not report the new file"
+    );
+    // The fan-out applies an event to the warm report before it calls the
+    // watcher's callback, so the report holds b.md once its event arrives.
+    assert!(
+        workspace
+            .report()
+            .unwrap()
+            .files
+            .iter()
+            .any(|f| f.path == "b.md"),
+        "the report holds b.md when its event arrives"
+    );
+
+    // The writer persists the change after its debounce (500 ms in
+    // chan-workspace/src/report.rs), replacing the older snapshot.
+    assert!(
+        wait_for(|| persisted_has(&path, "b.md"), Duration::from_secs(5)),
+        "the persisted report never gained b.md: {}",
+        path.display()
+    );
 }
 
 #[test]
