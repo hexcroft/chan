@@ -6,6 +6,6 @@ export default defineConfig({
   resolve: { conditions: ["browser"] },
   test: {
     environment: "jsdom",
-    setupFiles: ["../workspace-app/vitest.setup.ts"],
+    setupFiles: ["./vitest.setup.ts"],
   },
 });
