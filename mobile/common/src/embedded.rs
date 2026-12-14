@@ -128,7 +128,11 @@ fn bind_embedded_port_drawing(
     excluded_ports: &[u16],
     draw: impl FnMut() -> std::io::Result<u16>,
 ) -> std::io::Result<(TcpListener, bool)> {
-    bind_embedded_port_with(saved_port, excluded_ports, draw, bind_embedded_listener)
+    #[cfg(all(test, unix))]
+    let bind = test_bind_embedded_listener;
+    #[cfg(not(all(test, unix)))]
+    let bind = bind_embedded_listener;
+    bind_embedded_port_with(saved_port, excluded_ports, draw, bind)
 }
 
 fn bind_embedded_port_with(
@@ -177,6 +181,76 @@ fn draw_launcher_port() -> std::io::Result<u16> {
 fn test_launcher_draws() -> &'static Mutex<std::collections::VecDeque<u16>> {
     static DRAWS: OnceLock<Mutex<std::collections::VecDeque<u16>>> = OnceLock::new();
     DRAWS.get_or_init(Default::default)
+}
+
+#[cfg(all(test, unix))]
+struct TestBindHook {
+    attempted_ports: Vec<u16>,
+    staged_listener: Option<(u16, TcpListener)>,
+}
+
+#[cfg(all(test, unix))]
+fn test_bind_hook() -> &'static Mutex<Option<TestBindHook>> {
+    static HOOK: OnceLock<Mutex<Option<TestBindHook>>> = OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(all(test, unix))]
+struct TestBindGuard;
+
+#[cfg(all(test, unix))]
+impl TestBindGuard {
+    fn install(staged_listener: Option<(u16, TcpListener)>) -> Self {
+        let mut slot = test_bind_hook().lock().unwrap();
+        assert!(slot.is_none(), "concurrent test bind hook installed");
+        *slot = Some(TestBindHook {
+            attempted_ports: Vec::new(),
+            staged_listener,
+        });
+        Self
+    }
+
+    fn finish(self) -> (Vec<u16>, Option<(u16, TcpListener)>) {
+        let hook = test_bind_hook()
+            .lock()
+            .unwrap()
+            .take()
+            .expect("test bind hook remained installed");
+        std::mem::forget(self);
+        (hook.attempted_ports, hook.staged_listener)
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for TestBindGuard {
+    fn drop(&mut self) {
+        *test_bind_hook().lock().unwrap() = None;
+    }
+}
+
+#[cfg(all(test, unix))]
+fn test_bind_embedded_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let staged = {
+        let mut slot = test_bind_hook().lock().unwrap();
+        if let Some(hook) = slot.as_mut() {
+            hook.attempted_ports.push(addr.port());
+            if hook
+                .staged_listener
+                .as_ref()
+                .is_some_and(|(port, _)| *port == addr.port())
+            {
+                hook.staged_listener.take().map(|(_, listener)| listener)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(listener) = staged {
+        return Ok(listener);
+    }
+    bind_embedded_listener(addr)
 }
 
 pub(crate) fn bind_embedded_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -2116,6 +2190,25 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn bind_live_launcher_port(avoid: &[u16]) -> (u16, TcpListener) {
+        for _ in 0..LAUNCHER_PORT_DRAWS {
+            let port = crate::config::draw_port(&crate::config::LAUNCHER_PORTS).unwrap();
+            if avoid.contains(&port) {
+                continue;
+            }
+            match bind_embedded_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
+                Ok(listener) => return (port, listener),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(error) => panic!("binding live launcher port {port}: {error}"),
+            }
+        }
+        panic!(
+            "no free launcher port in {:?}",
+            crate::config::LAUNCHER_PORTS
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_port_a_tunnel_held_is_not_the_next_launcher_origin() {
         if !in_own_chan_home(
@@ -2134,23 +2227,31 @@ mod tests {
             devserver_feed: Arc::new(crate::DevserverFeed::default()),
             server_config_hook: Arc::new(|_| {}),
         };
-        // Control: a free saved launcher port outside the ephemeral range is
-        // reused as the next origin.
-        let reserved = bind_test_embedded_listener();
-        let saved = reserved.local_addr().unwrap().port();
-        drop(reserved);
+        // Control: a valid saved port in LAUNCHER_PORTS is reused at startup
+        // without releasing the socket across a reclaim window.
+        let (saved, staged_listener) = bind_live_launcher_port(&[]);
+        assert!(crate::config::LAUNCHER_PORTS.contains(&saved));
         store
             .lock()
             .unwrap()
             .save_embedded_port_if_absent(saved)
             .unwrap();
+        let bind_guard = TestBindGuard::install(Some((saved, staged_listener)));
         let first = EmbeddedServer::start(deps()).await.unwrap();
+        let (attempted, remaining_staged) = bind_guard.finish();
         assert_eq!(first.addr().port(), saved, "a free saved port is reused");
+        assert_eq!(attempted, vec![saved]);
+        assert!(
+            remaining_staged.is_none(),
+            "startup adopted the staged in-range saved listener"
+        );
+        assert!(first.probe_listener().await.unwrap());
         first.shutdown_all().await.unwrap();
         drop(first);
         // A saved port that a tunnel listened on while the launcher was
-        // elsewhere is neither reused nor drawn again.
-        let port = crate::config::draw_port(&crate::config::LAUNCHER_PORTS).unwrap();
+        // elsewhere is never even passed to bind, even while occupied, and is
+        // skipped on fallback draws as well.
+        let (port, _busy_tunnel_holder) = bind_live_launcher_port(&[saved]);
         {
             let mut store = store.lock().unwrap();
             store.retire_embedded_port(saved).unwrap();
@@ -2158,12 +2259,25 @@ mod tests {
             store.record_tunnel_port(port).unwrap();
         }
         test_launcher_draws().lock().unwrap().push_back(port);
+        let bind_guard = TestBindGuard::install(None);
         let second = EmbeddedServer::start(deps()).await.unwrap();
-        assert_ne!(second.addr().port(), port);
+        let (attempted, _) = bind_guard.finish();
+        let chosen = second.addr().port();
+        assert_ne!(chosen, port);
+        assert!(
+            !attempted.contains(&port),
+            "startup must never attempt to bind a recorded tunnel port {port}; attempted: {attempted:?}"
+        );
+        assert_eq!(
+            attempted.last().copied(),
+            Some(chosen),
+            "startup completed with a real loopback fallback bind"
+        );
         assert!(
             test_launcher_draws().lock().unwrap().is_empty(),
             "scripted tunnel port draw was consumed and skipped"
         );
+        assert!(second.probe_listener().await.unwrap());
         second.shutdown_all().await.unwrap();
     }
 
@@ -2344,6 +2458,24 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(err_draw_count, 1);
         assert_eq!(err_bound, vec![52_200]);
+
+        // Draw errors propagate immediately without binding or retrying.
+        let mut draw_error_attempts = 0usize;
+        let err = bind_embedded_port_with(
+            None,
+            &[],
+            || {
+                draw_error_attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "rng interrupted",
+                ))
+            },
+            |addr| panic!("draw error must not attempt bind on port {}", addr.port()),
+        )
+        .expect_err("draw error must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(draw_error_attempts, 1);
     }
 
     #[test]
@@ -2399,19 +2531,31 @@ mod tests {
         .await
         .unwrap();
         let held = server.addr().port();
-        let tunnel = loop {
-            let port = crate::config::draw_port(&crate::config::LAUNCHER_PORTS).unwrap();
-            if port != held {
-                break port;
-            }
-        };
+        // Hold the tunnel port busy so a missing exclusion cannot hide behind
+        // AddrInUse: pre-bind observation fails on any bind attempt to it.
+        let (tunnel, _busy_tunnel_holder) = bind_live_launcher_port(&[held]);
         store.lock().unwrap().record_tunnel_port(tunnel).unwrap();
         test_launcher_draws().lock().unwrap().extend([held, tunnel]);
+        let bind_guard = TestBindGuard::install(None);
         server.restart_listener_on_fresh_port().await.unwrap();
+        let (attempted, _) = bind_guard.finish();
         let chosen = server.addr().port();
         assert!(
             test_launcher_draws().lock().unwrap().is_empty(),
             "both retired and tunnel port draws were consumed and skipped"
+        );
+        assert!(
+            !attempted.contains(&held),
+            "restart must never attempt to bind the retired launcher origin {held}; attempted: {attempted:?}"
+        );
+        assert!(
+            !attempted.contains(&tunnel),
+            "restart must never attempt to bind a recorded tunnel port {tunnel}; attempted: {attempted:?}"
+        );
+        assert_eq!(
+            attempted.last().copied(),
+            Some(chosen),
+            "restart completed with a real loopback fallback bind"
         );
         assert_ne!(
             chosen, held,
