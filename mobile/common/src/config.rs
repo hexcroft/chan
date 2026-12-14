@@ -1945,11 +1945,8 @@ impl GatewayRegistry for GatewayConfigRegistry {
         let gw = gw.clone();
         store.save(&cfg).map_err(|e| e.to_string())?;
         if let Some(fabric) = self.manager.fabric.get() {
-            if fabric.changes_routes(id, &prepared, gw.enabled) {
-                if let Some(invalidate) = self.manager.transport_invalidate.get() {
-                    invalidate(id);
-                }
-            }
+            self.manager
+                .invalidate_transport(id, fabric.route_change(id, &prepared, gw.enabled));
             fabric.reconcile(&gw, prepared)?;
         }
         if previous.as_deref() != gw.wireguard.as_deref() {
@@ -1987,9 +1984,8 @@ impl GatewayRegistry for GatewayConfigRegistry {
                 .get()
                 .is_some_and(|fabric| fabric.is_configured(id))
             {
-                if let Some(invalidate) = self.manager.transport_invalidate.get() {
-                    invalidate(id);
-                }
+                self.manager
+                    .invalidate_transport(id, crate::wireguard::RouteChange::PolicyChanged);
             }
             (keys, removed.expect("removed row existed"), owned)
         };
@@ -2069,20 +2065,14 @@ pub(crate) async fn generate_wireguard_key(
         if uncertain {
             if let Some(fabric) = manager.fabric.get() {
                 let _ = fabric.deny(id);
-                if let Some(invalidate) = manager.transport_invalidate.get() {
-                    invalidate(id);
-                }
+                manager.invalidate_transport(id, crate::wireguard::RouteChange::PolicyChanged);
             }
         }
         return Err(error.to_string());
     }
     if let Some(fabric) = manager.fabric.get() {
         let prepared = crate::wireguard::prepare(&gw);
-        if fabric.changes_routes(id, &prepared, gw.enabled) {
-            if let Some(invalidate) = manager.transport_invalidate.get() {
-                invalidate(id);
-            }
-        }
+        manager.invalidate_transport(id, fabric.route_change(id, &prepared, gw.enabled));
         fabric.reconcile(&gw, prepared)?;
     }
     for key in previous {

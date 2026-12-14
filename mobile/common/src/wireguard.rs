@@ -871,21 +871,54 @@ impl Fabric {
             .compare_exchange(ticket, ticket & !1, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
+}
 
-    pub(crate) fn changes_routes(&self, id: &str, prepared: &Prepared, enabled: bool) -> bool {
+/// How a reconciled WireGuard gateway configuration differs from the active
+/// routes held by [`Fabric`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteChange {
+    /// Configured routes match and every active tunnel is open.
+    None,
+    /// Configured routes match, but at least one tunnel stopped and will restart.
+    RestartOnly,
+    /// The gateway's enabled state, route count, ingress ids, or fingerprints changed.
+    PolicyChanged,
+}
+
+impl Fabric {
+    pub(crate) fn route_change(&self, id: &str, prepared: &Prepared, enabled: bool) -> RouteChange {
         let policy = self.policy.lock().unwrap();
         let Some(row) = policy.rows.get(id) else {
-            return true;
+            return RouteChange::PolicyChanged;
         };
         match &prepared.configs {
             Ok(configs) if enabled => {
-                configs.len() != row.routes.len()
-                    || configs.iter().zip(&row.routes).any(|(next, old)| {
-                        next.id != old.id || next.fingerprint != old.fingerprint || old.is_closed()
-                    })
+                if configs.len() != row.routes.len()
+                    || configs
+                        .iter()
+                        .zip(&row.routes)
+                        .any(|(next, old)| next.id != old.id || next.fingerprint != old.fingerprint)
+                {
+                    RouteChange::PolicyChanged
+                } else if row.routes.iter().any(|old| old.is_closed()) {
+                    RouteChange::RestartOnly
+                } else {
+                    RouteChange::None
+                }
             }
-            _ => !row.routes.is_empty(),
+            _ => {
+                if row.routes.is_empty() {
+                    RouteChange::None
+                } else {
+                    RouteChange::PolicyChanged
+                }
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changes_routes(&self, id: &str, prepared: &Prepared, enabled: bool) -> bool {
+        self.route_change(id, prepared, enabled) != RouteChange::None
     }
 
     pub(crate) fn is_configured(&self, id: &str) -> bool {
@@ -1538,11 +1571,9 @@ pub(crate) fn reconcile_saved(state: &crate::AppState, id: &str) -> Result<(), S
     if changed {
         store.save(&config).map_err(|error| error.to_string())?;
     }
-    if fabric.changes_routes(id, &prepared, gateway.enabled) {
-        if let Some(invalidate) = state.gateway_manager.transport_invalidate.get() {
-            invalidate(id);
-        }
-    }
+    state
+        .gateway_manager
+        .invalidate_transport(id, fabric.route_change(id, &prepared, gateway.enabled));
     fabric.reconcile(&gateway, prepared)
 }
 
@@ -1550,11 +1581,20 @@ pub(crate) fn invalidate_native<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<crate::AppState>,
     gateway: &str,
+    change: RouteChange,
 ) {
+    if change == RouteChange::None {
+        return;
+    }
     for id in state.invalidate_gateway_native(gateway) {
         let retired = state.remove_devserver(&id);
-        crate::navigation::leave_retired_connection(app, state, &id, retired.as_ref());
-        stop_selected(app, state, &id);
+        // Only a policy/route change evicts `"main"` off the remote page;
+        // restarting a stopped tunnel with identical routes keeps `"main"`
+        // parked on DisconnectOverlay so reconnect recovers in place.
+        if change == RouteChange::PolicyChanged {
+            crate::navigation::leave_retired_connection(app, state, &id, retired.as_ref());
+            stop_selected(app, state, &id);
+        }
     }
     crate::refresh_launcher(app, state);
 }
@@ -2935,9 +2975,9 @@ pub(crate) mod tests {
         let _ = state
             .gateway_manager
             .transport_invalidate
-            .set(Arc::new(move |id| {
+            .set(Arc::new(move |id, change| {
                 let state = app_for_invalidate.state::<Arc<crate::AppState>>();
-                invalidate_native(&app_for_invalidate, &state, id);
+                invalidate_native(&app_for_invalidate, &state, id, change);
             }));
 
         reconcile_saved(&state, &gw.id).unwrap();
@@ -3058,9 +3098,9 @@ pub(crate) mod tests {
         let _ = state
             .gateway_manager
             .transport_invalidate
-            .set(Arc::new(move |id| {
+            .set(Arc::new(move |id, change| {
                 let state = app_for_invalidate.state::<Arc<crate::AppState>>();
-                invalidate_native(&app_for_invalidate, &state, id);
+                invalidate_native(&app_for_invalidate, &state, id, change);
             }));
 
         reconcile_saved(&state, &gw.id).unwrap();
@@ -3114,9 +3154,9 @@ pub(crate) mod tests {
         let _ = state
             .gateway_manager
             .transport_invalidate
-            .set(Arc::new(move |id| {
+            .set(Arc::new(move |id, change| {
                 let state = app_for_invalidate.state::<Arc<crate::AppState>>();
-                invalidate_native(&app_for_invalidate, &state, id);
+                invalidate_native(&app_for_invalidate, &state, id, change);
             }));
 
         // Bind UDP sockets for p1 and p2 ahead of discovery so discovery advertises real endpoints.
@@ -3686,9 +3726,9 @@ pub(crate) mod tests {
         let _ = state
             .gateway_manager
             .transport_invalidate
-            .set(Arc::new(move |id| {
+            .set(Arc::new(move |id, change| {
                 let state = app_for_invalidate.state::<Arc<crate::AppState>>();
-                invalidate_native(&app_for_invalidate, &state, id);
+                invalidate_native(&app_for_invalidate, &state, id, change);
             }));
 
         let registry = crate::config::GatewayConfigRegistry::new(

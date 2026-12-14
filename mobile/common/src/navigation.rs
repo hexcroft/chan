@@ -1150,7 +1150,12 @@ mod tests {
         state.bump_native_policy_generation(&id);
         let (app, main) = app_showing(&state, &format!("{proxy}/api/notes-3/index.html"));
 
-        crate::wireguard::invalidate_native(app.handle(), &state, gateway_id);
+        crate::wireguard::invalidate_native(
+            app.handle(),
+            &state,
+            gateway_id,
+            crate::wireguard::RouteChange::PolicyChanged,
+        );
         assert!(!state.devservers.is_connected(&id));
         assert_eq!(main.url().unwrap(), home);
     }

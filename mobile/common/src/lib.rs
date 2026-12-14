@@ -5657,6 +5657,14 @@ mod tests {
 
         let app = runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
+        let app_for_invalidate = app.handle().clone();
+        let _ = state
+            .gateway_manager
+            .transport_invalidate
+            .set(Arc::new(move |id, change| {
+                let state = app_for_invalidate.state::<Arc<AppState>>();
+                wireguard::invalidate_native(&app_for_invalidate, &state, id, change);
+            }));
         let main = tauri::WebviewWindowBuilder::new(
             &app,
             "main",
@@ -5757,6 +5765,34 @@ mod tests {
             assert_eq!(q.get("lib").map(String::as_str), Some("lib-reconn"));
             assert_eq!(q.get("pane").map(String::as_str), Some("#223344"));
             assert!(peer.hits.load(Ordering::Relaxed) > hits_before);
+
+            // A real policy change (disabling the gateway) must still retire
+            // the connection and return `"main"` home.
+            {
+                let mut guard = store.lock().unwrap();
+                let mut cfg = guard.get().unwrap();
+                cfg.gateways
+                    .iter_mut()
+                    .find(|g| g.id == gateway_id)
+                    .unwrap()
+                    .enabled = false;
+                guard.save(&cfg).unwrap();
+            }
+            wireguard::reconcile_saved(&state, gateway_id).unwrap();
+            fabric.settled_gateway(gateway_id).await.unwrap();
+            assert!(!state.devservers.is_connected(&synth_id));
+            assert!(
+                state.selected_wireguard.lock().unwrap().is_none(),
+                "policy change reconcile must clear selected_wireguard"
+            );
+            assert!(
+                state.last_remote_origin.lock().unwrap().is_none(),
+                "policy change reconcile must return main home and clear last_remote_origin"
+            );
+            assert!(
+                navigation::main_is_home(&state, &main.url().unwrap()),
+                "policy change reconcile must navigate main back to home"
+            );
         })
         .await;
 
@@ -8423,7 +8459,12 @@ mod tests {
             }
 
             state.bump_native_policy_generation(&synth_id);
-            wireguard::invalidate_native(app.handle(), &state, gateway_id);
+            wireguard::invalidate_native(
+                app.handle(),
+                &state,
+                gateway_id,
+                wireguard::RouteChange::PolicyChanged,
+            );
             tokio::time::timeout(std::time::Duration::from_secs(2), watch_closed_rx.recv())
                 .await
                 .expect("invalidation closes the watch socket")

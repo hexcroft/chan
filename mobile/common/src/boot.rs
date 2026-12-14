@@ -103,9 +103,9 @@ pub fn run(
             tauri::async_runtime::block_on(fabric.settled()).map_err(std::io::Error::other)?;
             let _ = state_for_setup.gateway_manager.fabric.set(fabric);
             let app_for_invalidate = app.handle().clone();
-            let _ = state_for_setup.gateway_manager.transport_invalidate.set(Arc::new(move |id| {
+            let _ = state_for_setup.gateway_manager.transport_invalidate.set(Arc::new(move |id, change| {
                 let state = app_for_invalidate.state::<Arc<AppState>>();
-                crate::wireguard::invalidate_native(&app_for_invalidate, &state, id);
+                crate::wireguard::invalidate_native(&app_for_invalidate, &state, id, change);
             }));
 
             let registry_deps = embedded::RegistryDeps {
