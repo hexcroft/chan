@@ -27,6 +27,9 @@ WEB_DEPS_READY ?= 0
 WEB_DEPS_PREREQ = $(if $(filter 1,$(WEB_DEPS_READY)),,web-deps)
 GATEWAY_SPA_ALREADY_BUILT ?= 0
 GATEWAY_SPA_PREREQ = $(if $(filter 1,$(GATEWAY_SPA_ALREADY_BUILT)),,gateway-spa)
+# Only pull web-deps into gateway-spa on Linux so unsupported hosts hit
+# $(LINUX_ONLY) immediately with zero npm side effects.
+GATEWAY_SPA_WEB_DEPS_PREREQ = $(if $(filter Linux,$(UNAME_S)),$(WEB_DEPS_PREREQ),)
 AUR_ROOTFS ?= archlinux
 AUR_REV ?= HEAD
 WINDOWS_CROSS_ROOTFS ?= ubuntu
@@ -998,7 +1001,7 @@ web-deps: ## Install frontend workspace dependencies once (runs postinstall patc
 	cd web && $(NPM_INSTALL)
 
 .PHONY: gateway-spa
-gateway-spa: $(WEB_DEPS_PREREQ) ## Build the gateway identity SPA bundle (rust-embed input).
+gateway-spa: $(GATEWAY_SPA_WEB_DEPS_PREREQ) ## Build the gateway identity SPA bundle (rust-embed input).
 	$(LINUX_ONLY)
 	cd web && $(NPM) run build -w @chan/profile
 	test -f gateway/crates/identity/web/dist/index.html

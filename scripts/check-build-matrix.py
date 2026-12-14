@@ -744,17 +744,14 @@ def check_make_contract(root: Path = ROOT) -> None:
     require_target(makefile, "gateway-build", ("$(CARGO) build --locked",))
     require_target(makefile, "gateway-lint", ("$(CARGO) clippy --locked",))
     require_target(makefile, "gateway-doc", ("$(CARGO) doc --locked",))
-    require_target(
-        makefile,
-        "gateway-test",
-        (
-            "$(PYTHON) scripts/check-gateway-test-inventory.py",
-            "$(CARGO) test --locked --workspace --exclude devserver-proxy --lib --bins",
-            "$(CARGO) test --locked -p devserver-proxy",
-            "$(CARGO) test --locked -p identity --test wireguard",
-            "$(CARGO) test --locked -p admin --test help_hides_tokens",
-        ),
-    )
+    for step in (
+        '$(PYTHON) scripts/check-gateway-test-inventory.py --cargo "$(CARGO)"',
+        'cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked --workspace --exclude devserver-proxy --lib --bins',
+        'cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p devserver-proxy',
+        'cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p identity --test wireguard',
+        'cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p admin --test help_hides_tokens',
+    ):
+        require_unconditional_step(makefile, "gateway-test", step)
 
 
 def check_make_root(root: Path) -> int:

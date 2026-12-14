@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -50,9 +51,21 @@ def fmt_targets(targets: set[tuple[str, str]] | frozenset[tuple[str, str]]) -> s
     return ", ".join(f"{pkg}/{name}" for pkg, name in sorted(targets))
 
 
-def discover_integration_targets(cargo: str, manifest_path: Path) -> set[tuple[str, str]]:
+def parse_cargo_command(cargo: str) -> list[str]:
+    try:
+        parts = shlex.split(cargo)
+    except ValueError as exc:
+        sys.stderr.write(f"gateway-test: FAIL: invalid --cargo command {cargo!r}: {exc}\n")
+        sys.exit(2)
+    if not parts:
+        sys.stderr.write("gateway-test: FAIL: --cargo command must not be empty\n")
+        sys.exit(2)
+    return parts
+
+
+def discover_integration_targets(cargo_cmd: list[str], manifest_path: Path) -> set[tuple[str, str]]:
     cmd = [
-        cargo,
+        *cargo_cmd,
         "metadata",
         "--manifest-path",
         str(manifest_path),
@@ -61,10 +74,14 @@ def discover_integration_targets(cargo: str, manifest_path: Path) -> set[tuple[s
         "--format-version",
         "1",
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except OSError as exc:
+        sys.stderr.write(f"gateway-test: FAIL: cannot run `{shlex.join(cmd)}`: {exc}\n")
+        sys.exit(1)
     if proc.returncode != 0:
         sys.stderr.write(
-            f"gateway-test: FAIL: `{' '.join(cmd)}` exited {proc.returncode}:\n{proc.stderr}"
+            f"gateway-test: FAIL: `{shlex.join(cmd)}` exited {proc.returncode}:\n{proc.stderr}"
         )
         sys.exit(proc.returncode)
     meta = json.loads(proc.stdout)
@@ -90,7 +107,8 @@ def main(argv: list[str]) -> int:
         )
         return 1
 
-    discovered = discover_integration_targets(args.cargo, args.manifest_path)
+    cargo_cmd = parse_cargo_command(args.cargo)
+    discovered = discover_integration_targets(cargo_cmd, args.manifest_path)
     known = EXECUTED_DB_FREE | SKIPPED_DB_REQUIRED
     unclassified = discovered - known
     missing_executed = EXECUTED_DB_FREE - discovered
