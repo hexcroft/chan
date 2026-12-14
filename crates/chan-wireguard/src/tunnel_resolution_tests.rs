@@ -815,18 +815,104 @@ async fn a_hung_lookup_keeps_a_live_session_past_reject_after_time() {
     .await;
 }
 
-/// Walk the clock 190 s in 5 s steps, past `REJECT_AFTER_TIME`, handing
-/// every lookup the tunnel starts to `answer`; returns how many it started.
+/// Advance the shared test clock by `by`, wait until both drivers have
+/// completed a full timer tick at or after the stepped instant and finished any
+/// initiated handshake, and service every lookup query started along the way,
+/// observing each answer land in the client driver before returning.
+async fn step_and_service_lookups(
+    f: &mut Fixture,
+    by: Duration,
+    mut answer: impl FnMut(Answer),
+) -> usize {
+    if !by.is_zero() {
+        clock::advance(by);
+    }
+    let stepped_at = Instant::now();
+    let mut rx_a = f.a.progress_rx();
+    let mut rx_b = f.b.progress_rx();
+    let mut resolution_rx = f.a.inner.resolution.clone();
+    let mut pre_tick_a = rx_a.borrow_and_update().ticks;
+    let mut pre_tick_b = rx_b.borrow_and_update().ticks;
+    let mut lookups = 0usize;
+    let mut awaiting_resolution = false;
+    let mut pending_query: Option<Answer> = None;
+
+    run_with_progress(&f.a, &f.b, "step clock and service lookups", async {
+        loop {
+            let pa = *rx_a.borrow_and_update();
+            let pb = *rx_b.borrow_and_update();
+            if awaiting_resolution && resolution_rx.has_changed().unwrap_or(false) {
+                resolution_rx.borrow_and_update();
+                awaiting_resolution = false;
+                lookups += 1;
+            }
+            if pending_query.is_none() && !awaiting_resolution {
+                if let Ok(query) = f.queries.try_recv() {
+                    pending_query = Some(query);
+                }
+            }
+            let handshake_in_progress = f.a.timer_state().handshake_in_progress;
+            // When the endpoint is already known, let the in-flight rekey
+            // handshake finish before delivering the lookup answer so a
+            // trailing handshake response cannot roam back an endpoint that
+            // error handling dropped.
+            let can_answer = !handshake_in_progress || f.a.status().endpoint.is_none();
+            if can_answer && !awaiting_resolution {
+                if let Some(query) = pending_query.take() {
+                    resolution_rx.borrow_and_update();
+                    awaiting_resolution = true;
+                    answer(query);
+                    continue;
+                }
+            }
+            let a_through = f.a.timer_state().ticked_through(stepped_at);
+            let b_through = f.b.timer_state().ticked_through(stepped_at);
+            if !a_through {
+                pre_tick_a = pa.ticks;
+            }
+            if !b_through {
+                pre_tick_b = pb.ticks;
+            }
+            let ticked = a_through && b_through && pa.ticks > pre_tick_a && pb.ticks > pre_tick_b;
+            if ticked && pending_query.is_none() && !awaiting_resolution && !handshake_in_progress {
+                if let Ok(query) = f.queries.try_recv() {
+                    pending_query = Some(query);
+                    continue;
+                }
+                return;
+            }
+            tokio::select! {
+                query = f.queries.recv(), if pending_query.is_none() && !awaiting_resolution => {
+                    pending_query = Some(query.expect("controlled lookup channel stayed open"));
+                }
+                changed = resolution_rx.changed(), if awaiting_resolution => {
+                    changed.expect("client driver stayed alive while awaiting lookup completion");
+                    resolution_rx.borrow_and_update();
+                    awaiting_resolution = false;
+                    lookups += 1;
+                }
+                changed = rx_a.changed() => {
+                    changed.expect("client driver stayed alive while awaiting progress");
+                }
+                changed = rx_b.changed() => {
+                    changed.expect("peer driver stayed alive while awaiting progress");
+                }
+            }
+        }
+    })
+    .await;
+
+    lookups
+}
+
+/// Walk the clock 190 s in 38 steps of 5 s, past `REJECT_AFTER_TIME`, waiting
+/// for both drivers to tick through each step and handing every lookup the
+/// tunnel starts to `answer`; returns how many lookups were answered and
+/// observed completing in the client driver.
 async fn walk_past_reject(f: &mut Fixture, mut answer: impl FnMut(Answer)) -> usize {
     let mut lookups = 0;
     for _ in 0..38 {
-        clock::advance(Duration::from_secs(5));
-        tokio::time::sleep(2 * TICK).await;
-        while let Ok(query) = f.queries.try_recv() {
-            lookups += 1;
-            answer(query);
-        }
-        tokio::time::sleep(2 * TICK).await;
+        lookups += step_and_service_lookups(f, Duration::from_secs(5), &mut answer).await;
     }
     lookups
 }
@@ -865,13 +951,47 @@ async fn rekeys_past_reject_after_time_with_working_lookups() {
     let _clock = clock::test_offset_guard();
     let mut f = Fixture::new().await;
     let (mut a, mut b) = f.establish().await;
-    exchange(&mut a, &mut b).await;
+    exchange_progress(&f.a, &f.b, &mut a, &mut b, "initial exchange").await;
+    settle_peers(&f.a, &f.b).await;
+    let initial_handshakes = progress_of(&f.a).initiator_handshakes;
+    assert!(
+        initial_handshakes >= 1,
+        "initial establish completes an initiator handshake"
+    );
     let b_at = f.b_at;
-    walk_past_reject(&mut f, |query| {
-        let _ = query.send(Ok(b_at));
+    let lookups = walk_past_reject(&mut f, |query| {
+        query
+            .send(Ok(b_at))
+            .expect("rekey lookup receiver stayed open");
     })
     .await;
-    exchange(&mut a, &mut b).await;
+    assert!(
+        lookups > 0,
+        "rekeying past reject time must perform at least one post-establishment lookup"
+    );
+    // Assert renewal before the final exchange so post-expiry traffic cannot
+    // start a fresh handshake and mask a suppressed rekey.
+    assert!(
+        progress_of(&f.a).initiator_handshakes > initial_handshakes,
+        "expected a post-establishment rekey handshake before final exchange ({})",
+        pair_state(&f.a, &f.b),
+    );
+    let status_before_exchange = f.a.status();
+    assert_eq!(status_before_exchange.endpoint, Some(f.b_at));
+    assert_eq!(
+        status_before_exchange.resolution_error, None,
+        "working lookup must leave no resolution error: {status_before_exchange:?}"
+    );
+    assert!(
+        matches!(status_before_exchange.handshake, HandshakeState::Live(age) if age < Duration::from_secs(180)),
+        "client session must remain live and renewed before final exchange: {status_before_exchange:?}"
+    );
+    assert!(
+        matches!(f.b.status().handshake, HandshakeState::Live(age) if age < Duration::from_secs(180)),
+        "peer session must remain live and renewed before final exchange: {:?}",
+        f.b.status()
+    );
+    exchange_progress(&f.a, &f.b, &mut a, &mut b, "post-rekey exchange").await;
 }
 
 #[tokio::test]
@@ -879,14 +999,52 @@ async fn failing_lookups_keep_rekeying_to_the_known_endpoint() {
     let _clock = clock::test_offset_guard();
     let mut f = Fixture::new().await;
     let (mut a, mut b) = f.establish().await;
-    exchange(&mut a, &mut b).await;
+    exchange_progress(&f.a, &f.b, &mut a, &mut b, "initial exchange").await;
+    settle_peers(&f.a, &f.b).await;
+    let initial_handshakes = progress_of(&f.a).initiator_handshakes;
+    assert!(
+        initial_handshakes >= 1,
+        "initial establish completes an initiator handshake"
+    );
     let lookups = walk_past_reject(&mut f, |query| {
-        let _ = query.send(Err(io::Error::other("resolver down")));
+        query
+            .send(Err(io::Error::other("resolver down")))
+            .expect("rekey lookup receiver stayed open");
     })
     .await;
     assert!(lookups > 0, "the rekey still asks for a lookup");
-    exchange(&mut a, &mut b).await;
+    // Assert renewal, retained endpoint, and lookup failure before the final
+    // exchange so post-expiry traffic cannot mask a suppressed rekey.
+    assert!(
+        progress_of(&f.a).initiator_handshakes > initial_handshakes,
+        "expected a post-establishment rekey handshake before final exchange ({})",
+        pair_state(&f.a, &f.b),
+    );
+    let status_before_exchange = f.a.status();
+    assert_eq!(
+        status_before_exchange.endpoint,
+        Some(f.b_at),
+        "failed lookup must retain the known endpoint: {status_before_exchange:?}"
+    );
+    assert!(
+        matches!(status_before_exchange.handshake, HandshakeState::Live(age) if age < Duration::from_secs(180)),
+        "client session must remain live and renewed before final exchange: {status_before_exchange:?}"
+    );
+    assert!(
+        matches!(f.b.status().handshake, HandshakeState::Live(age) if age < Duration::from_secs(180)),
+        "peer session must remain live and renewed before final exchange: {:?}",
+        f.b.status()
+    );
+    assert!(
+        status_before_exchange
+            .resolution_error
+            .as_deref()
+            .is_some_and(|error| error.contains("resolver down")),
+        "the failure stays in the status before final exchange: {status_before_exchange:?}"
+    );
+    exchange_progress(&f.a, &f.b, &mut a, &mut b, "post-rekey exchange").await;
     let status = f.a.status();
+    assert_eq!(status.endpoint, Some(f.b_at));
     assert!(
         matches!(status.handshake, HandshakeState::Live(age) if age < Duration::from_secs(180)),
         "{status:?}"
