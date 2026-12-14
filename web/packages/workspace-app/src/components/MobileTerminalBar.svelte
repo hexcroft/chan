@@ -1,6 +1,10 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ChevronDown } from "@lucide/svelte";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import ArrowRight from "@lucide/svelte/icons/arrow-right";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import {
     cycleLatchMode,
     resetMobileComposition,

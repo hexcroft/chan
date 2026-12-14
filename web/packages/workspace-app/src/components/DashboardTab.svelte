@@ -1,6 +1,10 @@
 <script lang="ts">
   // The dashboard stays mounted while hidden, preserving its selected slide.
-  import { Check, Command as CommandIcon, RefreshCw, Settings2, X } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import CommandIcon from "@lucide/svelte/icons/command";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import Settings2 from "@lucide/svelte/icons/settings-2";
+  import X from "@lucide/svelte/icons/x";
   import "../state/windowReload";
   import { reloadWindow } from "../api/desktop";
   import { notify } from "../state/notify.svelte";

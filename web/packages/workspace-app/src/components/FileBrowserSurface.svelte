@@ -1,6 +1,19 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { ArrowLeft, ArrowRight, ArrowUp, Check, ChevronRight, Folder, FolderOpen, HardDrive, ListFilter, PanelLeftOpen, PanelRightOpen, Plus, Search, X } from "@lucide/svelte";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import ArrowRight from "@lucide/svelte/icons/arrow-right";
+  import ArrowUp from "@lucide/svelte/icons/arrow-up";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import Folder from "@lucide/svelte/icons/folder";
+  import FolderOpen from "@lucide/svelte/icons/folder-open";
+  import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import ListFilter from "@lucide/svelte/icons/list-filter";
+  import PanelLeftOpen from "@lucide/svelte/icons/panel-left-open";
+  import PanelRightOpen from "@lucide/svelte/icons/panel-right-open";
+  import Plus from "@lucide/svelte/icons/plus";
+  import Search from "@lucide/svelte/icons/search";
+  import X from "@lucide/svelte/icons/x";
   import FileTree from "./FileTree.svelte";
   import Inspector from "./Inspector.svelte";
   import FileInfoBody from "./FileInfoBody.svelte";

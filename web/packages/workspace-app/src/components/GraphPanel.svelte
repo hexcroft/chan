@@ -77,7 +77,11 @@
   import { menuEscape } from "./menuEscape";
   import { portal } from "./portal";
   import { tabMenu, openTabMenu, closeTabMenu } from "../state/tabMenu.svelte";
-  import { Command as CommandIcon, HardDrive, Search, Settings2, X } from "@lucide/svelte";
+  import CommandIcon from "@lucide/svelte/icons/command";
+  import HardDrive from "@lucide/svelte/icons/hard-drive";
+  import Search from "@lucide/svelte/icons/search";
+  import Settings2 from "@lucide/svelte/icons/settings-2";
+  import X from "@lucide/svelte/icons/x";
   import DraftInfoBody from "./DraftInfoBody.svelte";
   import WorkspaceInfoBody from "./WorkspaceInfoBody.svelte";
   import Inspector from "./Inspector.svelte";

@@ -62,35 +62,33 @@
     type Tab,
   } from "../state/tabs.svelte";
 
-  import {
-    Blocks,
-    Bug,
-    ChartNoAxesColumn,
-    Check,
-    ChevronLeft,
-    ChevronRight,
-    CircleAlert,
-    CircleCheck,
-    CircleQuestionMark,
-    FileText,
-    Folder,
-    Command as CommandIcon,
-    LayoutGrid,
-    KeyRound,
-    Network,
-    Palette,
-    Pause,
-    Presentation,
-    Radio,
-    RefreshCw,
-    Search as SearchIcon,
-    Shield,
-    Shapes,
-    Terminal,
-    User,
-    Users,
-    X,
-  } from "@lucide/svelte";
+  import Blocks from "@lucide/svelte/icons/blocks";
+  import Bug from "@lucide/svelte/icons/bug";
+  import ChartNoAxesColumn from "@lucide/svelte/icons/chart-no-axes-column";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
+  import CircleCheck from "@lucide/svelte/icons/circle-check";
+  import CircleQuestionMark from "@lucide/svelte/icons/circle-question-mark";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import Folder from "@lucide/svelte/icons/folder";
+  import CommandIcon from "@lucide/svelte/icons/command";
+  import LayoutGrid from "@lucide/svelte/icons/layout-grid";
+  import KeyRound from "@lucide/svelte/icons/key-round";
+  import Network from "@lucide/svelte/icons/network";
+  import Palette from "@lucide/svelte/icons/palette";
+  import Pause from "@lucide/svelte/icons/pause";
+  import Presentation from "@lucide/svelte/icons/presentation";
+  import Radio from "@lucide/svelte/icons/radio";
+  import RefreshCw from "@lucide/svelte/icons/refresh-cw";
+  import SearchIcon from "@lucide/svelte/icons/search";
+  import Shield from "@lucide/svelte/icons/shield";
+  import Shapes from "@lucide/svelte/icons/shapes";
+  import Terminal from "@lucide/svelte/icons/terminal";
+  import User from "@lucide/svelte/icons/user";
+  import Users from "@lucide/svelte/icons/users";
+  import X from "@lucide/svelte/icons/x";
 
   import EmptyPaneWelcome from "./EmptyPaneWelcome.svelte";
   import ExtensionTab from "./ExtensionTab.svelte";

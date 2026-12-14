@@ -32,18 +32,16 @@
   // callback so this toolbar reflects the live cursor position.
 
   import { onDestroy } from "svelte";
-  import {
-    Bold,
-    CodeXml,
-    Image,
-    Italic,
-    Link,
-    List,
-    ListOrdered,
-    ListTodo,
-    Minus,
-    Strikethrough,
-  } from "@lucide/svelte";
+  import Bold from "@lucide/svelte/icons/bold";
+  import CodeXml from "@lucide/svelte/icons/code-xml";
+  import Image from "@lucide/svelte/icons/image";
+  import Italic from "@lucide/svelte/icons/italic";
+  import Link from "@lucide/svelte/icons/link";
+  import List from "@lucide/svelte/icons/list";
+  import ListOrdered from "@lucide/svelte/icons/list-ordered";
+  import ListTodo from "@lucide/svelte/icons/list-todo";
+  import Minus from "@lucide/svelte/icons/minus";
+  import Strikethrough from "@lucide/svelte/icons/strikethrough";
   import type Wysiwyg from "../editor/Wysiwyg.svelte";
   import type { BlockKind } from "../editor/commands/format";
   import { SHORTCUTS, currentOS, currentPlatform, formatChord, osChord } from "../state/shortcuts";

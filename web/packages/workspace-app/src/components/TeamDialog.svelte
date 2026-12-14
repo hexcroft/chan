@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Bot, X } from "@lucide/svelte";
+  import Bot from "@lucide/svelte/icons/bot";
+  import X from "@lucide/svelte/icons/x";
   import { onMount } from "svelte";
   import { api } from "../api/client";
   import {

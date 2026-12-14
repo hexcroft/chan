@@ -26,7 +26,8 @@
   import "../state/commands/install";
   import { slidePreviewCss } from "../editor/slide_dom";
   import SlideThumbnail from "./SlideThumbnail.svelte";
-  import { Eye, Play } from "@lucide/svelte";
+  import Eye from "@lucide/svelte/icons/eye";
+  import Play from "@lucide/svelte/icons/play";
   import { fenceLineTracker } from "../editor/commands/fence";
   import { parseSlidesSpec, splitSlidePages, slideIndexForLine } from "../editor/slides";
 

@@ -1,21 +1,19 @@
 <script lang="ts">
   import { clientDetached } from "../api/clientSession";
   import { tick, untrack } from "svelte";
-  import {
-    Check,
-    Clipboard,
-    ClipboardPaste,
-    Command as CommandIcon,
-    ExternalLink,
-    FileText,
-    Link as LinkIcon,
-    Pencil,
-    Radio,
-    Search,
-    Settings2,
-    Users,
-    X,
-  } from "@lucide/svelte";
+  import Check from "@lucide/svelte/icons/check";
+  import Clipboard from "@lucide/svelte/icons/clipboard";
+  import ClipboardPaste from "@lucide/svelte/icons/clipboard-paste";
+  import CommandIcon from "@lucide/svelte/icons/command";
+  import ExternalLink from "@lucide/svelte/icons/external-link";
+  import FileText from "@lucide/svelte/icons/file-text";
+  import LinkIcon from "@lucide/svelte/icons/link";
+  import Pencil from "@lucide/svelte/icons/pencil";
+  import Radio from "@lucide/svelte/icons/radio";
+  import Search from "@lucide/svelte/icons/search";
+  import Settings2 from "@lucide/svelte/icons/settings-2";
+  import Users from "@lucide/svelte/icons/users";
+  import X from "@lucide/svelte/icons/x";
   import { api, sessionWindowId, windowLibraryId, withTokenQuery } from "../api/client";
   import {
     createSocket,

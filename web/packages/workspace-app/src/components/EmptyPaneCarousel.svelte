@@ -40,14 +40,12 @@
   import InspectorBody from "./InspectorBody.svelte";
   import MetricsSlide from "./MetricsSlide.svelte";
   import WorkspaceInfoBody from "./WorkspaceInfoBody.svelte";
-  import {
-    ChevronLeft,
-    ChevronRight,
-    CodeXml,
-    Globe,
-    Pause,
-    Play,
-  } from "@lucide/svelte";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CodeXml from "@lucide/svelte/icons/code-xml";
+  import Globe from "@lucide/svelte/icons/globe";
+  import Pause from "@lucide/svelte/icons/pause";
+  import Play from "@lucide/svelte/icons/play";
 
 
   // ---- About slide -------------------------------------------------------
