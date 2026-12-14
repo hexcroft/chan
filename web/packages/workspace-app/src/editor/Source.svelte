@@ -118,6 +118,26 @@
 
   let host: HTMLDivElement | undefined;
   let view: EditorView | undefined;
+
+  /// Focus frames requested and not yet run. One that ran after the editor
+  /// is destroyed would ask a host that no longer exists whether it may take
+  /// focus, so the destroy cancels them.
+  const focusFrames = new Set<number>();
+
+  /// Take focus in the next frame if the host allows it when the frame runs.
+  function focusNextFrame(): void {
+    // A frame that runs before its handle is returned (a test's synchronous
+    // frame) leaves nothing pending, and has no handle of its own to drop.
+    let ran = false;
+    let handle: number | undefined;
+    handle = requestAnimationFrame(() => {
+      ran = true;
+      if (handle !== undefined) focusFrames.delete(handle);
+      if (view && mayTakeFocus()) view.focus();
+    });
+    if (!ran) focusFrames.add(handle);
+  }
+
   const sync = createValueSync();
   // svelte-ignore state_referenced_locally
   const theme = makeThemeCompartment(effectiveHybridSurfaceTheme(surface));
@@ -215,10 +235,7 @@
       effects: EditorView.scrollIntoView(f, { y: "nearest" }),
     });
     if (autoFocus) {
-      requestAnimationFrame(() => {
-        if (!view) return;
-        if (mayTakeFocus()) view.focus();
-      });
+      focusNextFrame();
     }
   }
 
@@ -327,10 +344,7 @@
     // Gated on autoFocus so hosts that own their focus policy stay
     // unfocused.
     if (autoFocus) {
-      requestAnimationFrame(() => {
-        if (!view) return;
-        if (mayTakeFocus()) view.focus();
-      });
+      focusNextFrame();
     }
     // Kick off the async resolve for text-class langs. No-op for
     // markdown (already seeded) and for "no extension" / unknown
@@ -425,14 +439,15 @@
     // open path. Gated on `autoFocus` to respect hosts that own
     // their focus policy.
     if (autoFocus) {
-      requestAnimationFrame(() => {
-        if (!view) return;
-        if (mayTakeFocus()) view.focus();
-      });
+      focusNextFrame();
     }
   }
 
-  onDestroy(() => view?.destroy());
+  onDestroy(() => {
+    for (const handle of focusFrames) cancelAnimationFrame(handle);
+    focusFrames.clear();
+    view?.destroy();
+  });
 
   $effect(() => {
     const before = view?.state.doc.toString();

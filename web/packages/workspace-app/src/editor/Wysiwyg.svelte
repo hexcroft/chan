@@ -174,6 +174,26 @@
   let host: HTMLDivElement | undefined;
   let view: EditorView | undefined;
   let overlayLifetime: EditorOverlayLifetime | undefined;
+
+  /// Focus frames requested and not yet run. One that ran after the editor
+  /// is destroyed would ask a host that no longer exists whether it may take
+  /// focus, so the destroy cancels them.
+  const focusFrames = new Set<number>();
+
+  /// Take focus in the next frame if the host allows it when the frame runs.
+  function focusNextFrame(): void {
+    // A frame that runs before its handle is returned (a test's synchronous
+    // frame) leaves nothing pending, and has no handle of its own to drop.
+    let ran = false;
+    let handle: number | undefined;
+    handle = requestAnimationFrame(() => {
+      ran = true;
+      if (handle !== undefined) focusFrames.delete(handle);
+      if (view && mayTakeFocus()) view.focus();
+    });
+    if (!ran) focusFrames.add(handle);
+  }
+
   const sync = createValueSync();
   // Seed the theme with the surface's current light/dark; the $effect below
   // keeps it in sync on theme flips, and `surface` itself is fixed per mount.
@@ -540,10 +560,7 @@
       effects: EditorView.scrollIntoView(f, { y: "nearest" }),
     });
     if (autoFocus) {
-      requestAnimationFrame(() => {
-        if (!view) return;
-        if (mayTakeFocus()) view.focus();
-      });
+      focusNextFrame();
     }
   }
 
@@ -780,10 +797,7 @@
     // unfocused. Gated on autoFocus so hosts that own their focus
     // policy stay unfocused.
     if (autoFocus) {
-      requestAnimationFrame(() => {
-        if (!view) return;
-        if (mayTakeFocus()) view.focus();
-      });
+      focusNextFrame();
     }
   });
 
@@ -817,14 +831,13 @@
     // open path and after layout settles. Gated on `autoFocus` so
     // hosts that own their focus policy stay unfocused.
     if (autoFocus) {
-      requestAnimationFrame(() => {
-        if (!view) return;
-        if (mayTakeFocus()) view.focus();
-      });
+      focusNextFrame();
     }
   }
 
   onDestroy(() => {
+    for (const handle of focusFrames) cancelAnimationFrame(handle);
+    focusFrames.clear();
     if (activeBubble) activeBubble.dismiss();
     overlayLifetime?.destroy();
     view?.destroy();

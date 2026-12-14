@@ -16,7 +16,7 @@
 
 <script lang="ts">
   import PrivateField from "./PrivateField.svelte";
-  import { tick } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import { canTakeFocus } from "../modalFocus";
   import type {
     DeckConfirm,
@@ -168,6 +168,18 @@
   // Tokens bind card writes to the preparation or command currently owning it.
   let preparationToken: object | null = null;
   let executionToken: object | null = null;
+  // Set once the deck is destroyed. A run that outlives the deck paints no
+  // card, runs no success handler and settles no focus: the deck's props
+  // may belong to a host that is gone too.
+  let destroyed = false;
+  // The success cards still holding, each released early when the deck is
+  // destroyed so its run retires its own card at once rather than 260 ms
+  // later against a host that is gone.
+  const successHolds = new Set<() => void>();
+  onDestroy(() => {
+    destroyed = true;
+    for (const release of [...successHolds]) release();
+  });
 
   const activeIndex = $derived(pointerIndex ?? keyboardIndex);
   const availableScopes = $derived(scopes.filter((scope) => scope.available !== false));
@@ -500,8 +512,9 @@
       onSuccess?.(item);
     } finally {
       // Still open: the host kept the deck up, or its handler threw and the
-      // error card is showing, so the next close is a dismissal.
-      if (open && closingRun === run) closingRun = null;
+      // error card is showing, so the next close is a dismissal. A handler
+      // that destroyed the deck left nothing to dismiss.
+      if (!destroyed && open && closingRun === run) closingRun = null;
     }
   }
 
@@ -527,7 +540,7 @@
   async function settleRunFocus(opener: HTMLElement | null, published: HTMLElement | null): Promise<void> {
     await tick();
     if (pendingReturnFocus === published) pendingReturnFocus = null;
-    if (open || holdsFocus(document.activeElement)) return;
+    if (destroyed || open || holdsFocus(document.activeElement)) return;
     const heir = canTakeFocus(deferredFocus) ? deferredFocus : canTakeFocus(opener) ? opener : null;
     if (mayTakeFocus && !mayTakeFocus(heir)) return;
     if (heir) heir.focus({ preventScroll: true });
@@ -544,7 +557,8 @@
     try {
       await runItem(item);
     } finally {
-      if (open) {
+      // A deck destroyed during the run has no focus to settle.
+      if (destroyed || open) {
         if (pendingReturnFocus === published) pendingReturnFocus = null;
       } else {
         void settleRunFocus(opener, published);
@@ -571,10 +585,16 @@
     // so a run that saw one answers nothing in a deck opened after it: it
     // paints no card there and does not close it.
     const holdsDeck = (): boolean =>
-      open && draft === executionDraft && executionToken === token &&
+      !destroyed && open && draft === executionDraft && executionToken === token &&
       closeVersion === executionCloseVersion && !closedDuringChoose;
 
     function reject(error: unknown): void {
+      // A deck destroyed during the run has no host to report to: the run
+      // retires the spinner it still owns and leaves any other card.
+      if (destroyed) {
+        if (ownsPending()) executionDraft.operation = null;
+        return;
+      }
       if (holdsDeck() && (!item.awaitResult || ownsPending())) {
         executionDraft.operation = {
           kind: "error",
@@ -613,7 +633,7 @@
       } finally {
         // Still open: the host kept the deck up (a submenu, a refusal), so
         // the next close is a dismissal.
-        if (open && closingRun === run) closingRun = null;
+        if (!destroyed && open && closingRun === run) closingRun = null;
       }
       return;
     }
@@ -657,7 +677,15 @@
       }
       executionDraft.operation = { kind: "success", itemId: item.id, title: item.title };
       const successOperation = executionDraft.operation;
-      await new Promise((resolve) => setTimeout(resolve, 260));
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(release, 260);
+        function release(): void {
+          clearTimeout(timer);
+          successHolds.delete(release);
+          resolve();
+        }
+        successHolds.add(release);
+      });
       // The deck can be hidden or its draft replaced while the card shows,
       // and the host's handler closes the deck, so the hold is read again
       // before it runs.
