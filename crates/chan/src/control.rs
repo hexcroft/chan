@@ -37,6 +37,12 @@ pub(super) async fn control_socket_for_workspace(
 
 #[cfg(unix)]
 fn unix_control_socket_dirs() -> Vec<PathBuf> {
+    // This crate's own tests search a private directory of their process, so
+    // a status or close test never lists, or connects to, the developer's
+    // running servers; chan-server's test isolation does not reach this
+    // crate's test build.
+    #[cfg(test)]
+    chan_shell::isolate_runtime_dir_for_tests();
     chan_shell::control_socket_search_dirs(|err| eprintln!("{err}"))
 }
 
@@ -329,6 +335,75 @@ mod tests {
         assert!(!dirs.contains(&fallback));
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains(&fallback.display().to_string()));
+    }
+
+    /// Set in the children of the inherited-directory case: which half to run.
+    #[cfg(unix)]
+    const SEARCH_CHILD: &str = "CHAN_TEST_CONTROL_SEARCH_CHILD";
+
+    /// Run one test of this binary in a child whose inherited runtime directory
+    /// is `xdg`, and require it to pass.
+    #[cfg(unix)]
+    fn run_child(test: &str, xdg: &Path, half: Option<&str>) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", test, "--test-threads=1"])
+            .env("XDG_RUNTIME_DIR", xdg)
+            .env_remove(SEARCH_CHILD);
+        if let Some(half) = half {
+            command.env(SEARCH_CHILD, half);
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{test} failed in a child:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tests_search_their_own_directory_not_the_inherited_one() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const SELF: &str = "control::tests::tests_search_their_own_directory_not_the_inherited_one";
+        if std::env::var(SEARCH_CHILD).as_deref() == Ok("search") {
+            let inherited = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+            let dirs = unix_control_socket_dirs();
+            assert_eq!(
+                dirs,
+                vec![chan_shell::isolate_runtime_dir_for_tests().to_path_buf()]
+            );
+            assert!(!dirs.contains(&inherited), "{dirs:?}");
+            return;
+        }
+        if std::env::var_os(SEARCH_CHILD).is_some() {
+            return;
+        }
+        // A valid runtime directory holding a live devserver-shaped socket,
+        // which a search that reached it would connect to and ask who it is.
+        let xdg = tempfile::Builder::new()
+            .prefix("chan-xdg-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(xdg.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stable = xdg.path().join("chan-control-s00aa11bb22cc33dd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&stable).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        run_child(SELF, xdg.path(), Some("search"));
+        run_child(
+            "status::tests::workspace_status_reports_a_served_workspace_without_taking_the_lock",
+            xdg.path(),
+            None,
+        );
+
+        match listener.accept() {
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => panic!("a test connected to {}", stable.display()),
+            Err(err) => panic!("accept on {}: {err}", stable.display()),
+        }
     }
 
     /// A runtime directory and the per-user fallback beside it, both private,
