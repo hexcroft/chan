@@ -1636,11 +1636,16 @@ impl ControllerState {
             .ok_or(StateError::NotReady)
     }
 
-    /// Exact admin kill for one immutable `(owner_user_id, devserver_id)` key. The command
-    /// targets the registration UUID read at issue time, never the key, so
-    /// a delayed command cannot kill a successor registration. Returns the
-    /// command id when a row was found so the actor can register a waiter
-    /// before applying the send effect.
+    /// Exact admin kill for one immutable `(owner_user_id, devserver_id)` key.
+    /// If a live row exists on an unreachable owning proxy, this refuses with
+    /// `AuthorityTemporarilyUnavailable` before mutating state so any handover
+    /// pending claim stays intact. Otherwise, any pending admission claim for
+    /// that key is cancelled before checking for a live row so a late
+    /// `TunnelUp` arrives without a matching claim and is killed by the
+    /// unclaimed-row path. The command targets the registration UUID read at
+    /// issue time, never the key, so a delayed command cannot kill a successor
+    /// registration. Returns the command id when a row was found so the actor
+    /// can register a waiter before applying the send effect.
     pub fn begin_exact_kill(
         &mut self,
         owner_user_id: Uuid,
@@ -1650,14 +1655,20 @@ impl ControllerState {
         if !self.ready {
             return Err(StateError::NotReady);
         }
-        let Some(owned) = self.tunnels.get(&(owner_user_id, devserver_id.to_string())) else {
+        let key = (owner_user_id, devserver_id.to_string());
+        if self
+            .tunnels
+            .get(&key)
+            .is_some_and(|owned| !self.owns_aggregate_rows(&owned.session))
+        {
+            return Err(StateError::AuthorityTemporarilyUnavailable);
+        }
+        self.remove_pending(&key);
+        let Some(owned) = self.tunnels.get(&key) else {
             return Ok((None, Vec::new()));
         };
         let session = owned.session.clone();
         let registration_id = owned.row.registration_id;
-        if !self.owns_aggregate_rows(&session) {
-            return Err(StateError::AuthorityTemporarilyUnavailable);
-        }
         let (command_id, effects) =
             self.issue_kill(session, vec![registration_id], CommandPurpose::Runtime, now);
         Ok((Some(command_id), effects))
@@ -5879,6 +5890,198 @@ pub(super) mod tests {
             assert!(effects.is_empty());
         }
         assert!(state.commands.is_empty());
+    }
+
+    #[test]
+    fn exact_kill_cancels_pending_claim_for_target_devserver_only() {
+        let now = Instant::now();
+        let mut state = ControllerState::new(100);
+        let (id, incarnation, _) = ready_one(&mut state, "p1", vec![], now);
+        let active_at = now + CONVERGENCE_WINDOW;
+
+        let target_reg = Uuid::new_v4();
+        let sibling_reg = Uuid::new_v4();
+        for (devserver, reg) in [("one", target_reg), ("two", sibling_reg)] {
+            let admit = state
+                .request_admission(
+                    &id,
+                    incarnation,
+                    Uuid::new_v4(),
+                    reg,
+                    "alice".into(),
+                    devserver.into(),
+                    active_at,
+                    Utc::now(),
+                )
+                .unwrap();
+            assert!(has_decision(&admit, AdmissionDecision::Admit));
+        }
+        assert_eq!(state.pending.len(), 2);
+
+        // No live tunnel row exists yet, so exact kill issues no command,
+        // yet still cancels only the targeted devserver's pending claim.
+        let (command_id, effects) = state
+            .begin_exact_kill(legacy_owner_user_id("alice"), "one", active_at)
+            .unwrap();
+        assert!(command_id.is_none());
+        assert!(effects.is_empty());
+        assert_eq!(state.pending.len(), 1);
+
+        // A late TunnelUp for the cancelled claim hits the unclaimed kill path.
+        let late_target = state
+            .tunnel_up(
+                &id,
+                incarnation,
+                1,
+                row("alice", "one", target_reg),
+                active_at,
+                Utc::now(),
+            )
+            .unwrap();
+        kill_command(&late_target, "p1", target_reg);
+
+        // The sibling devserver's pending claim survives and activates cleanly.
+        let sibling_up = state
+            .tunnel_up(
+                &id,
+                incarnation,
+                2,
+                row("alice", "two", sibling_reg),
+                active_at,
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(sibling_up.is_empty());
+        assert_eq!(state.tunnel_views().len(), 1);
+        assert_eq!(state.tunnel_views()[0].devserver_id, "two");
+    }
+
+    #[test]
+    fn exact_kill_cancels_handover_pending_claim_and_kills_live_row() {
+        let now = Instant::now();
+        let mut state = ControllerState::new(100);
+        let live_reg = Uuid::new_v4();
+        let sibling_reg = Uuid::new_v4();
+        let (id, incarnation, _) = ready_one(
+            &mut state,
+            "p1",
+            vec![
+                row("alice", "one", live_reg),
+                row("alice", "two", sibling_reg),
+            ],
+            now,
+        );
+        let active_at = now + CONVERGENCE_WINDOW;
+
+        // A reconnect handover admits a replacement claim while the live row
+        // still occupies the same key.
+        let handover_reg = Uuid::new_v4();
+        let admit = state
+            .request_admission(
+                &id,
+                incarnation,
+                Uuid::new_v4(),
+                handover_reg,
+                "alice".into(),
+                "one".into(),
+                active_at,
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(has_decision(&admit, AdmissionDecision::Admit));
+        assert_eq!(state.pending.len(), 1);
+
+        let (command_id, effects) = state
+            .begin_exact_kill(legacy_owner_user_id("alice"), "one", active_at)
+            .unwrap();
+        let command_id = command_id.expect("live row issues a kill command");
+        assert_eq!(kill_command(&effects, "p1", live_reg), command_id);
+        assert!(state.pending.is_empty());
+
+        // The cancelled handover claim cannot resurrect the killed devserver.
+        let late_handover = state
+            .tunnel_up(
+                &id,
+                incarnation,
+                1,
+                row("alice", "one", handover_reg),
+                active_at,
+                Utc::now(),
+            )
+            .unwrap();
+        kill_command(&late_handover, "p1", handover_reg);
+
+        state
+            .command_result(
+                &id,
+                incarnation,
+                command_id,
+                vec![live_reg],
+                Vec::new(),
+                Vec::new(),
+                active_at,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(state.tunnel_views().len(), 1);
+        assert_eq!(state.tunnel_views()[0].devserver_id, "two");
+    }
+
+    #[test]
+    fn exact_kill_refuses_disconnected_owner_proxy_without_dropping_handover_claim() {
+        let now = Instant::now();
+        let mut state = ControllerState::new(100);
+        let live_reg = Uuid::new_v4();
+        let (p1, p1_incarnation) = begin(&mut state, "p1", now);
+        snapshot(
+            &mut state,
+            &p1,
+            p1_incarnation,
+            vec![row("alice", "one", live_reg)],
+            now,
+        );
+        let (p2, p2_incarnation) = begin(&mut state, "p2", now);
+        snapshot(
+            &mut state,
+            &p2,
+            p2_incarnation,
+            vec![row("bob", "one", Uuid::new_v4())],
+            now,
+        );
+        let active_at = now + CONVERGENCE_WINDOW;
+        for (proxy, incarnation) in [(&p1, p1_incarnation), (&p2, p2_incarnation)] {
+            state
+                .record_activity(proxy, incarnation, active_at, Utc::now())
+                .unwrap();
+        }
+        state.tick(active_at, Utc::now());
+        assert!(state.is_ready());
+
+        // p2 holds a handover claim for the devserver still live on p1.
+        let handover_reg = Uuid::new_v4();
+        let admit = state
+            .request_admission(
+                &p2,
+                p2_incarnation,
+                Uuid::new_v4(),
+                handover_reg,
+                "alice".into(),
+                "one".into(),
+                active_at,
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(has_decision(&admit, AdmissionDecision::Admit));
+        assert_eq!(state.pending.len(), 1);
+
+        // Once p1 disconnects, its orphaned row makes authority unavailable.
+        state.disconnect(&p1, p1_incarnation, active_at).unwrap();
+        assert!(state.is_ready());
+        assert!(matches!(
+            state.begin_exact_kill(legacy_owner_user_id("alice"), "one", active_at),
+            Err(StateError::AuthorityTemporarilyUnavailable)
+        ));
+        assert_eq!(state.pending.len(), 1);
     }
 
     #[test]

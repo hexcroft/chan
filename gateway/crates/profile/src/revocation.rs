@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 const MAX_CONCURRENCY: i64 = 8;
 const CLAIM_LEASE_SECONDS: i64 = 15;
+const DEFER_SECONDS: i64 = 5;
 const RETRY_WINDOW_SECONDS: i64 = 5 * 60;
 pub const SETTLEMENT_SECONDS: i64 = gateway_common::devserver_gate::ENTRY_LIFETIME_SECONDS
     + 2 * gateway_common::devserver_gate::ENTRY_CLOCK_SKEW_SECONDS;
@@ -26,6 +27,10 @@ pub const SETTLEMENT_SECONDS: i64 = gateway_common::devserver_gate::ENTRY_LIFETI
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevocationJob {
     Subject(Uuid),
+    Devserver {
+        owner_user_id: Uuid,
+        devserver_id: String,
+    },
     Exact {
         subject_user_id: Uuid,
         owner_user_id: Uuid,
@@ -38,6 +43,7 @@ impl RevocationJob {
     fn subject_user_id(&self) -> Uuid {
         match self {
             Self::Subject(id) | Self::AccountDelete(id) => *id,
+            Self::Devserver { owner_user_id, .. } => *owner_user_id,
             Self::Exact {
                 subject_user_id, ..
             } => *subject_user_id,
@@ -47,6 +53,10 @@ impl RevocationJob {
     fn key(&self) -> String {
         match self {
             Self::Subject(id) | Self::AccountDelete(id) => format!("subject:{id}"),
+            Self::Devserver {
+                owner_user_id,
+                devserver_id,
+            } => format!("devserver:{owner_user_id}:{devserver_id}"),
             Self::Exact {
                 subject_user_id,
                 owner_user_id,
@@ -58,6 +68,7 @@ impl RevocationJob {
     fn kind(&self) -> &'static str {
         match self {
             Self::Subject(_) => "subject",
+            Self::Devserver { .. } => "devserver",
             Self::Exact { .. } => "exact",
             Self::AccountDelete(_) => "account_delete",
         }
@@ -65,12 +76,16 @@ impl RevocationJob {
 
     fn owner_and_devserver(&self) -> (Option<Uuid>, Option<&str>) {
         match self {
-            Self::Exact {
+            Self::Devserver {
+                owner_user_id,
+                devserver_id,
+            }
+            | Self::Exact {
                 owner_user_id,
                 devserver_id,
                 ..
             } => (Some(*owner_user_id), Some(devserver_id)),
-            _ => (None, None),
+            Self::Subject(_) | Self::AccountDelete(_) => (None, None),
         }
     }
 }
@@ -84,25 +99,62 @@ pub async fn reserve_tx(
     job: &RevocationJob,
 ) -> sqlx::Result<()> {
     let subject = job.subject_user_id();
-    if !matches!(job, RevocationJob::Exact { .. }) {
-        sqlx::query(
-            "DELETE FROM control_revocation_jobs \
-             WHERE subject_user_id = $1 AND kind = 'exact'",
-        )
-        .bind(subject)
-        .execute(&mut **tx)
-        .await?;
-    } else {
-        let subject_key = format!("subject:{subject}");
-        let broader = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM control_revocation_jobs WHERE job_key = $1)",
-        )
-        .bind(&subject_key)
-        .fetch_one(&mut **tx)
-        .await?;
-        if broader {
-            extend_existing(tx, &subject_key).await?;
-            return Ok(());
+    // Lock `users` before `control_revocation_jobs` for every job variant so
+    // `INSERT`/`UPDATE` on the outbox (whose `subject_user_id` FK acquires
+    // `FOR KEY SHARE` on `users`) serializes with `complete`'s `FOR UPDATE` /
+    // `DELETE` on `users` while staying compatible with `begin_user_delete`'s
+    // `FOR NO KEY UPDATE`. If the subject row is already gone, `account_delete`
+    // has already settled their cuts and cascaded their tokens and grants.
+    let subject_exists =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(subject)
+            .fetch_optional(&mut **tx)
+            .await?;
+    if subject_exists.is_none() {
+        return Ok(());
+    }
+    match job {
+        RevocationJob::Subject(_) | RevocationJob::AccountDelete(_) => {
+            // Leave `devserver` rows intact: a subject cut only revokes the
+            // owner's own sessions and does not evict grantees on a revoked
+            // devserver.
+            sqlx::query(
+                "DELETE FROM control_revocation_jobs \
+                 WHERE subject_user_id = $1 AND kind = 'exact'",
+            )
+            .bind(subject)
+            .execute(&mut **tx)
+            .await?;
+        }
+        RevocationJob::Devserver {
+            owner_user_id,
+            devserver_id,
+        } => {
+            // A devserver cut revokes every session on (owner, devserver),
+            // strictly superseding per-grantee exact rows for that target
+            // without touching exact rows for other devservers or owners.
+            sqlx::query(
+                "DELETE FROM control_revocation_jobs \
+                 WHERE owner_user_id = $1 AND devserver_id = $2 AND kind = 'exact'",
+            )
+            .bind(*owner_user_id)
+            .bind(devserver_id.as_str())
+            .execute(&mut **tx)
+            .await?;
+        }
+        RevocationJob::Exact {
+            subject_user_id,
+            owner_user_id,
+            devserver_id,
+        } => {
+            let subject_key = format!("subject:{subject_user_id}");
+            if extend_existing(tx, &subject_key).await? {
+                return Ok(());
+            }
+            let devserver_key = format!("devserver:{owner_user_id}:{devserver_id}");
+            if extend_existing(tx, &devserver_key).await? {
+                return Ok(());
+            }
         }
     }
 
@@ -131,8 +183,8 @@ pub async fn reserve_tx(
     Ok(())
 }
 
-async fn extend_existing(tx: &mut Transaction<'_, Postgres>, key: &str) -> sqlx::Result<()> {
-    sqlx::query(
+async fn extend_existing(tx: &mut Transaction<'_, Postgres>, key: &str) -> sqlx::Result<bool> {
+    let result = sqlx::query(
         "UPDATE control_revocation_jobs SET \
            phase = 'pending_first_cut', first_cut_confirmed_at = NULL, \
            settle_not_before = NULL, deadline = NULL, next_attempt_at = now(), \
@@ -142,7 +194,7 @@ async fn extend_existing(tx: &mut Transaction<'_, Postgres>, key: &str) -> sqlx:
     .bind(key)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn reserve(pool: &PgPool, job: &RevocationJob) -> sqlx::Result<()> {
@@ -170,6 +222,24 @@ impl JobRow {
         match self.kind.as_str() {
             "subject" => Ok(RevocationJob::Subject(self.subject_user_id)),
             "account_delete" => Ok(RevocationJob::AccountDelete(self.subject_user_id)),
+            "devserver" => {
+                let owner_user_id = self
+                    .owner_user_id
+                    .ok_or_else(|| anyhow::anyhow!("devserver job missing owner"))?;
+                let devserver_id = self
+                    .devserver_id
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("devserver job missing devserver"))?;
+                anyhow::ensure!(
+                    owner_user_id == self.subject_user_id,
+                    "devserver job owner_user_id {owner_user_id} does not match subject_user_id {}",
+                    self.subject_user_id,
+                );
+                Ok(RevocationJob::Devserver {
+                    owner_user_id,
+                    devserver_id,
+                })
+            }
             "exact" => Ok(RevocationJob::Exact {
                 subject_user_id: self.subject_user_id,
                 owner_user_id: self
@@ -252,6 +322,17 @@ async fn attempt(client: &DevserverControlClient, job: &RevocationJob) -> anyhow
             let (kill, revoke) = tokio::join!(
                 client.kill_owner_tunnels(*id),
                 client.revoke_subject_sessions(*id),
+            );
+            kill?;
+            revoke?
+        }
+        RevocationJob::Devserver {
+            owner_user_id,
+            devserver_id,
+        } => {
+            let (kill, revoke) = tokio::join!(
+                client.kill_tunnel(*owner_user_id, devserver_id),
+                client.revoke_devserver_sessions(*owner_user_id, devserver_id),
             );
             kill?;
             revoke?
@@ -348,9 +429,34 @@ async fn process_job(
     }
 }
 
+async fn wake_deferred_account_delete(pool: &PgPool, owner_user_id: Uuid) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE control_revocation_jobs \
+         SET next_attempt_at = now(), updated_at = now() \
+         WHERE job_key = $1 AND kind = 'account_delete' \
+           AND phase = 'settling' AND settle_not_before <= now()",
+    )
+    .bind(format!("subject:{owner_user_id}"))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn complete(pool: &PgPool, row: &JobRow) -> sqlx::Result<()> {
     if row.kind == "account_delete" {
         let mut tx = pool.begin().await?;
+        // Lock `users` before `control_revocation_jobs` so finalization
+        // serializes cleanly with `reserve_tx(Devserver)`'s `FOR KEY SHARE` on
+        // `users` without a lock-order cycle.
+        let owner_exists =
+            sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+                .bind(row.subject_user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if owner_exists.is_none() {
+            tx.rollback().await?;
+            return Ok(());
+        }
         let current = sqlx::query_scalar::<_, String>(
             "SELECT job_key FROM control_revocation_jobs \
              WHERE job_key = $1 AND generation = $2 AND settle_not_before <= now() \
@@ -362,6 +468,35 @@ async fn complete(pool: &PgPool, row: &JobRow) -> sqlx::Result<()> {
         .await?;
         if current.is_none() {
             tx.rollback().await?;
+            return Ok(());
+        }
+        // Defer deleting the user while any per-devserver revocation job is
+        // still pending: `DELETE FROM users` cascades away outbox rows, which
+        // would drop grantee session cuts on already-revoked devservers.
+        let pending_devserver = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS( \
+               SELECT 1 FROM control_revocation_jobs \
+               WHERE subject_user_id = $1 AND owner_user_id = $1 AND kind = 'devserver' \
+             )",
+        )
+        .bind(row.subject_user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if pending_devserver {
+            sqlx::query(
+                "UPDATE control_revocation_jobs \
+                 SET next_attempt_at = now() + make_interval(secs => $3), \
+                     deadline = now() + make_interval(secs => $4), \
+                     attempts = 0, updated_at = now() \
+                 WHERE job_key = $1 AND generation = $2",
+            )
+            .bind(&row.job_key)
+            .bind(row.generation)
+            .bind(DEFER_SECONDS as f64)
+            .bind(RETRY_WINDOW_SECONDS as f64)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
             return Ok(());
         }
         // Ordering only: this account-owned row is removed by the user cascade
@@ -379,17 +514,35 @@ async fn complete(pool: &PgPool, row: &JobRow) -> sqlx::Result<()> {
             .await?;
         tx.commit().await?;
     } else {
-        sqlx::query("DELETE FROM control_revocation_jobs WHERE job_key = $1 AND generation = $2")
-            .bind(&row.job_key)
-            .bind(row.generation)
-            .execute(pool)
-            .await?;
+        let deleted = sqlx::query(
+            "DELETE FROM control_revocation_jobs WHERE job_key = $1 AND generation = $2",
+        )
+        .bind(&row.job_key)
+        .bind(row.generation)
+        .execute(pool)
+        .await?;
+        if row.kind == "devserver" && deleted.rows_affected() > 0 {
+            wake_deferred_account_delete(pool, row.subject_user_id).await?;
+        }
     }
     Ok(())
 }
 
 async fn exhaust(pool: &PgPool, row: &JobRow, note: &str) -> sqlx::Result<()> {
     let mut tx = pool.begin().await?;
+    // Lock `users` before `control_revocation_jobs` so `INSERT INTO auth_audit`
+    // (whose `user_id` FK acquires `FOR KEY SHARE` on `users`) cannot deadlock
+    // against `complete(account_delete)`, `admin_block_user`, or
+    // `admin_revoke_user_access`.
+    let subject_exists =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(row.subject_user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if subject_exists.is_none() {
+        tx.rollback().await?;
+        return Ok(());
+    }
     let current = sqlx::query_scalar::<_, String>(
         "SELECT job_key FROM control_revocation_jobs \
          WHERE job_key = $1 AND generation = $2 FOR UPDATE",
@@ -432,7 +585,11 @@ async fn exhaust(pool: &PgPool, row: &JobRow, note: &str) -> sqlx::Result<()> {
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await
+    tx.commit().await?;
+    if row.kind == "devserver" {
+        wake_deferred_account_delete(pool, row.subject_user_id).await?;
+    }
+    Ok(())
 }
 
 fn retry_delay(attempt: i32) -> Duration {
@@ -447,5 +604,68 @@ mod tests {
     #[test]
     fn quiet_window_covers_lifetime_and_symmetric_skew() {
         assert_eq!(SETTLEMENT_SECONDS, 40);
+    }
+
+    #[test]
+    fn devserver_job_metadata_and_key() {
+        let owner = Uuid::new_v4();
+        let devserver_id = "a".repeat(64);
+        let job = RevocationJob::Devserver {
+            owner_user_id: owner,
+            devserver_id: devserver_id.clone(),
+        };
+        assert_eq!(job.subject_user_id(), owner);
+        assert_eq!(job.key(), format!("devserver:{owner}:{devserver_id}"));
+        assert_eq!(job.kind(), "devserver");
+        assert_eq!(
+            job.owner_and_devserver(),
+            (Some(owner), Some(devserver_id.as_str()))
+        );
+    }
+
+    fn devserver_job_row(
+        subject_user_id: Uuid,
+        owner_user_id: Option<Uuid>,
+        devserver_id: Option<String>,
+    ) -> JobRow {
+        let key_owner = owner_user_id.unwrap_or(subject_user_id);
+        let key_devserver = devserver_id.as_deref().unwrap_or("");
+        JobRow {
+            job_key: format!("devserver:{key_owner}:{key_devserver}"),
+            kind: "devserver".to_string(),
+            subject_user_id,
+            owner_user_id,
+            devserver_id,
+            phase: "pending_first_cut".to_string(),
+            attempts: 0,
+            generation: 0,
+            settlement_due: false,
+            deadline_elapsed: false,
+        }
+    }
+
+    #[test]
+    fn job_row_decodes_devserver_and_rejects_malformed_rows() {
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let devserver_id = "b".repeat(64);
+
+        let valid = devserver_job_row(owner, Some(owner), Some(devserver_id.clone()));
+        assert_eq!(
+            valid.job().expect("valid devserver row decodes"),
+            RevocationJob::Devserver {
+                owner_user_id: owner,
+                devserver_id: devserver_id.clone(),
+            }
+        );
+
+        let missing_owner = devserver_job_row(owner, None, Some(devserver_id.clone()));
+        assert!(missing_owner.job().is_err());
+
+        let missing_devserver = devserver_job_row(owner, Some(owner), None);
+        assert!(missing_devserver.job().is_err());
+
+        let mismatched_owner = devserver_job_row(owner, Some(other), Some(devserver_id));
+        assert!(mismatched_owner.job().is_err());
     }
 }

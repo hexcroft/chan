@@ -18,6 +18,10 @@
 //!     throttle in `devserver_proxy::throttle_validator` and
 //!     `identity::token_throttle`; both wrap this primitive in a
 //!     thin trait-level adapter.
+//!   * `token_revocation`: canonical devserver-id derivation from a
+//!     stored API token hash, scope-based revocation cut
+//!     classification, and the shared `TokenRevocation` wire contract
+//!     between profile-service and identity-service.
 //!   * `validators`: username shape validation and the lifetime
 //!     rename cap, shared by identity, profile, and devserver-proxy.
 //!   * `wireguard`: enrollment key and host validation, the `Ingress`
@@ -43,6 +47,7 @@ pub mod profile_client;
 pub mod shutdown;
 pub mod static_files;
 pub mod token_bucket;
+pub mod token_revocation;
 pub mod validators;
 pub mod wireguard;
 

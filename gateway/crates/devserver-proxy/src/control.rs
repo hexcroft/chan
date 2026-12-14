@@ -807,6 +807,13 @@ where
                                 owner_user_id,
                                 devserver_id,
                             },
+                            SessionRevocation::Devserver {
+                                owner_user_id,
+                                devserver_id,
+                            } => crate::session_store::Revocation::Devserver {
+                                owner_user_id,
+                                devserver_id,
+                            },
                             SessionRevocation::Subject { subject_user_id } => {
                                 crate::session_store::Revocation::Subject { subject_user_id }
                             }
@@ -1555,6 +1562,128 @@ mod tests {
             AttemptError::Retry(reason)
                 if reason == "controller sent a frame illegal in the current state"
         ));
+    }
+
+    #[tokio::test]
+    async fn stream_revokes_devserver_sessions_without_touching_other_devservers() {
+        let config = test_config("127.0.0.1:1".parse().unwrap());
+        let registry = Registry::new();
+        let sessions = SessionStore::new(100, Duration::from_secs(3600));
+        let owner = Uuid::new_v4();
+        let grantee = Uuid::new_v4();
+        let other_owner = Uuid::new_v4();
+        let issue = |subject_user_id, owner_user_id, devserver_id: &str| {
+            sessions
+                .issue(
+                    crate::session_store::SessionPrincipal {
+                        subject_user_id,
+                        owner_user_id,
+                        devserver_id: devserver_id.into(),
+                        audience: format!("https://alice--{devserver_id}.p1.proxy.chan.app"),
+                    },
+                    chan_tunnel_proto::gateway_assertion::ClientType::Browser,
+                )
+                .unwrap()
+        };
+        let owner_d1 = issue(owner, owner, "d1");
+        let grantee_d1 = issue(grantee, owner, "d1");
+        let owner_d2 = issue(owner, owner, "d2");
+        let other_d3 = issue(owner, other_owner, "d3");
+
+        let (_requests_tx, mut requests_rx) = mpsc::channel(1);
+        let (readiness_tx, mut readiness) = watch::channel(false);
+        let (lifecycle_tx, _lifecycle_rx) = mpsc::channel(4);
+        let (proxy_stream, mut controller) = duplex(64 * 1024);
+        let stream = tokio::spawn({
+            let sessions = sessions.clone();
+            async move {
+                run_stream(
+                    proxy_stream,
+                    config.as_ref(),
+                    Uuid::new_v4(),
+                    &registry,
+                    &sessions,
+                    &mut requests_rx,
+                    &readiness_tx,
+                    lifecycle_tx,
+                )
+                .await
+            }
+        });
+
+        let _: ClientFrame = read_frame(&mut controller).await.unwrap();
+        write_frame(
+            &mut controller,
+            &ServerFrame::ServerHello {
+                protocol_version: PROTOCOL_VERSION,
+                package_version: env!("CARGO_PKG_VERSION").into(),
+                heartbeat_seconds: 5,
+                dead_seconds: 15,
+                grace_seconds: 30,
+            },
+        )
+        .await
+        .unwrap();
+        let mut snapshot_sessions = 0_usize;
+        let base_generation = loop {
+            match read_frame::<_, ClientFrame>(&mut controller).await.unwrap() {
+                ClientFrame::SnapshotStart { .. } => {}
+                ClientFrame::BrowserSessionSnapshotChunk { rows } => {
+                    snapshot_sessions += rows.len();
+                }
+                ClientFrame::SnapshotEnd { base_generation } => break base_generation,
+                other => panic!("unexpected frame during snapshot: {other:?}"),
+            }
+        };
+        assert_eq!(snapshot_sessions, 4);
+        write_frame(
+            &mut controller,
+            &ServerFrame::SnapshotAccepted { base_generation },
+        )
+        .await
+        .unwrap();
+        write_frame(&mut controller, &ServerFrame::FleetReady)
+            .await
+            .unwrap();
+        readiness.wait_for(|ready| *ready).await.unwrap();
+
+        let command_id = Uuid::new_v4();
+        write_frame(
+            &mut controller,
+            &ServerFrame::RevokeSessions {
+                command_id,
+                revocation: SessionRevocation::Devserver {
+                    owner_user_id: owner,
+                    devserver_id: "d1".into(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let reply: ClientFrame = read_frame(&mut controller).await.unwrap();
+        assert!(
+            matches!(
+                reply,
+                ClientFrame::SessionRevocationResult {
+                    command_id: reply_id,
+                    revoked: 2,
+                } if reply_id == command_id
+            ),
+            "expected devserver revocation confirmation, got {reply:?}"
+        );
+
+        assert!(sessions.lookup(owner_d1.id()).is_none());
+        assert!(sessions.lookup(grantee_d1.id()).is_none());
+        assert!(owner_d1.record.cancellation.is_cancelled());
+        assert!(grantee_d1.record.cancellation.is_cancelled());
+        assert!(sessions.lookup(owner_d2.id()).is_some());
+        assert!(sessions.lookup(other_d3.id()).is_some());
+        assert!(!owner_d2.record.cancellation.is_cancelled());
+        assert!(!other_d3.record.cancellation.is_cancelled());
+        assert_eq!(sessions.len(), 2);
+
+        drop(controller);
+        let _ = stream.await;
     }
 
     #[tokio::test(start_paused = true)]

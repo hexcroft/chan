@@ -94,7 +94,7 @@ Proxy listener (`PROXY_BIND_ADDR`):
 |--------|-----------------------|----------------------------------|
 | POST   | `/v1/proxies/connect` | raw h2c control stream per proxy |
 
-Aggregate reads fail closed until the controller is ready (a convergence window plus reconciliation). Kills route by registration id to the owning proxy only. Session revocation answers a partial failure unless every connected proxy confirms the drain and no retained disconnected authority is unreachable. Operator credentials can use every route; identity credentials can use owner, exact and fleet drain mutations; profile credentials keep exact and subject revocation plus their tunnel reads and kills, and request-body authorization prevents a profile token from selecting identity-only revocation variants.
+Aggregate reads fail closed until the controller is ready (a convergence window plus reconciliation). Kills route by registration id to the owning proxy only. Session revocation answers a partial failure unless every connected proxy confirms the drain and no retained disconnected authority is unreachable. Operator credentials can use every route; identity credentials can use owner, exact and fleet drain mutations; profile credentials keep exact, devserver and subject revocation plus their tunnel reads and kills, and request-body authorization prevents a profile token from selecting identity-only revocation variants.
 
 ## Design rationale
 

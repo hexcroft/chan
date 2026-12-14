@@ -5,6 +5,9 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use gateway_common::devserver_control_client::DevserverControlClient;
+use gateway_common::token_revocation::{
+    classify_token_revocation, TokenRevocation, TokenRevocationCut,
+};
 use gateway_common::validators::{valid_username, MAX_USERNAME_EDITS};
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -425,6 +428,62 @@ struct RevokeUserToken {
     user_agent: Option<String>,
 }
 
+/// Classify one revoked API token into its narrowest live data-plane cut and
+/// reserve the matching durable outbox job(s) inside the denial transaction.
+/// A non-canonical token hash fails closed to a subject cut so a corrupt row
+/// cannot under-revoke.
+async fn reserve_token_cut(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    token_id: Uuid,
+    user_id: Uuid,
+    token_hash: &str,
+    scopes: &[String],
+) -> sqlx::Result<TokenRevocation> {
+    let cut = match classify_token_revocation(scopes, token_hash) {
+        Ok(cut) => cut,
+        Err(_) => {
+            tracing::warn!(
+                %token_id,
+                %user_id,
+                "api token hash is not a canonical digest; falling back to subject revocation"
+            );
+            TokenRevocationCut::Subject
+        }
+    };
+    match &cut {
+        TokenRevocationCut::Devserver { devserver_id } => {
+            crate::revocation::reserve_tx(
+                tx,
+                &crate::revocation::RevocationJob::Devserver {
+                    owner_user_id: user_id,
+                    devserver_id: devserver_id.clone(),
+                },
+            )
+            .await?;
+        }
+        TokenRevocationCut::Subject => {
+            crate::revocation::reserve_tx(tx, &crate::revocation::RevocationJob::Subject(user_id))
+                .await?;
+        }
+        TokenRevocationCut::SubjectAndDevserver { devserver_id } => {
+            crate::revocation::reserve_tx(tx, &crate::revocation::RevocationJob::Subject(user_id))
+                .await?;
+            crate::revocation::reserve_tx(
+                tx,
+                &crate::revocation::RevocationJob::Devserver {
+                    owner_user_id: user_id,
+                    devserver_id: devserver_id.clone(),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(TokenRevocation {
+        owner_user_id: Some(user_id),
+        cut,
+    })
+}
+
 /// Identity-service PAT revocation boundary. Profile owns both the token row
 /// and revocation outbox, so ownership verification, local denial, audit, and
 /// durable first-cut reservation commit atomically.
@@ -432,10 +491,21 @@ async fn revoke_user_token(
     State(state): State<AppState>,
     Path((id, token_id)): Path<(Uuid, Uuid)>,
     Json(body): Json<RevokeUserToken>,
-) -> Result<StatusCode> {
+) -> Result<(StatusCode, Json<TokenRevocation>)> {
     let mut tx = state.pool.begin().await?;
-    let active = sqlx::query_scalar::<_, bool>(
-        "SELECT revoked_at IS NULL FROM api_tokens \
+    // Lock `users` before `api_tokens` so single-token revocation shares the
+    // `users -> api_tokens -> control_revocation_jobs` lock order with account
+    // deletion and cannot deadlock against cascading deletes.
+    let user_exists =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if user_exists.is_none() {
+        return Err(Error::NotFound);
+    }
+    let (token_hash, raw_scopes, active): (String, Vec<Option<String>>, bool) = sqlx::query_as(
+        "SELECT token_hash, scopes, revoked_at IS NULL FROM api_tokens \
          WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(token_id)
@@ -443,6 +513,10 @@ async fn revoke_user_token(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;
+    let scopes: Vec<String> = raw_scopes
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
     if active {
         sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
             .bind(token_id)
@@ -458,9 +532,9 @@ async fn revoke_user_token(
         .execute(&mut *tx)
         .await?;
     }
-    crate::revocation::reserve_tx(&mut tx, &crate::revocation::RevocationJob::Subject(id)).await?;
+    let revocation = reserve_token_cut(&mut tx, token_id, id, &token_hash, &scopes).await?;
     tx.commit().await?;
-    Ok(StatusCode::ACCEPTED)
+    Ok((StatusCode::ACCEPTED, Json(revocation)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1235,45 +1309,61 @@ async fn admin_user_tokens(
 
 /// Soft-revoke any non-revoked token, from the operator surface. The
 /// audit row says `revoked_via_admin` so the owner's token audit does
-/// not attribute an operator's action to them. Answers 202: the local
-/// denial is committed but the subject-revocation outbox still settles
-/// the data plane. An already-revoked token re-reserves that settlement
-/// without a duplicate audit row, so a CLI retry doesn't error out; an
-/// unknown token id 404s so the CLI flags the typo.
+/// not attribute an operator's action to them. Answers 202 with the
+/// classified cut: the local denial is committed while the durable
+/// revocation outbox settles the matching data-plane scope. An
+/// already-revoked token re-reserves that settlement without a
+/// duplicate audit row, so a CLI retry does not error out; an unknown
+/// token id 404s so the CLI flags the typo.
 async fn admin_revoke_token(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<StatusCode> {
+) -> Result<(StatusCode, Json<TokenRevocation>)> {
     let mut tx = state.pool.begin().await?;
-    let revoked_user = sqlx::query_scalar::<_, Uuid>(
-        "UPDATE api_tokens SET revoked_at = now() \
-         WHERE id = $1 AND revoked_at IS NULL \
-         RETURNING user_id",
+    // Read the owner unlocked first so we acquire `FOR KEY SHARE` on `users`
+    // before `FOR UPDATE` on `api_tokens`, matching the global lock order.
+    let user_id = sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM api_tokens WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let user_exists =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if user_exists.is_none() {
+        return Err(Error::NotFound);
+    }
+    let (token_hash, raw_scopes, active): (String, Vec<Option<String>>, bool) = sqlx::query_as(
+        "SELECT token_hash, scopes, revoked_at IS NULL FROM api_tokens \
+         WHERE id = $1 AND user_id = $2 FOR UPDATE",
     )
     .bind(id)
+    .bind(user_id)
     .fetch_optional(&mut *tx)
-    .await?;
-    let user_id = match revoked_user {
-        Some(user_id) => {
-            sqlx::query(
-                "INSERT INTO api_token_audit (token_id, action) \
-                 VALUES ($1, 'revoked_via_admin')",
-            )
+    .await?
+    .ok_or(Error::NotFound)?;
+    let scopes: Vec<String> = raw_scopes
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
+    if active {
+        sqlx::query("UPDATE api_tokens SET revoked_at = now() WHERE id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;
-            user_id
-        }
-        None => sqlx::query_scalar::<_, Uuid>("SELECT user_id FROM api_tokens WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::NotFound)?,
-    };
-    crate::revocation::reserve_tx(&mut tx, &crate::revocation::RevocationJob::Subject(user_id))
+        sqlx::query(
+            "INSERT INTO api_token_audit (token_id, action) \
+             VALUES ($1, 'revoked_via_admin')",
+        )
+        .bind(id)
+        .execute(&mut *tx)
         .await?;
+    }
+    let revocation = reserve_token_cut(&mut tx, id, user_id, &token_hash, &scopes).await?;
     tx.commit().await?;
-    Ok(StatusCode::ACCEPTED)
+    Ok((StatusCode::ACCEPTED, Json(revocation)))
 }
 
 /// Idempotent devserver create. Re-issuing for the same
@@ -1488,16 +1578,40 @@ async fn create_devserver_grant(
     if !valid_email(email) {
         return Err(Error::BadRequest("invalid email".into()));
     }
-    let owner_exists =
-        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
-            .bind(owner_id)
-            .fetch_one(&state.pool)
+    let peeked_grantee: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower($1)")
+            .bind(email)
+            .fetch_optional(&state.pool)
             .await?;
-    if !owner_exists {
-        return Err(Error::NotFound);
-    }
 
     let mut tx = state.pool.begin().await?;
+
+    // Lock involved `users` row(s) in canonical UUID order before touching
+    // `devservers` or `devserver_grants` so FK `FOR KEY SHARE` checks never
+    // invert `complete(account_delete)`'s `users -> devserver_grants` cascade.
+    let mut user_ids = vec![owner_id];
+    if let Some(grantee_id) = peeked_grantee {
+        user_ids.push(grantee_id);
+    }
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    let mut grantee_id = peeked_grantee;
+    for uid in user_ids {
+        let locked =
+            sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+                .bind(uid)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if locked.is_none() {
+            if uid == owner_id {
+                tx.rollback().await?;
+                return Err(Error::NotFound);
+            }
+            // The recipient's account was deleted concurrently; leave the grant
+            // unclaimed for the email address rather than failing an FK check.
+            grantee_id = None;
+        }
+    }
 
     // Ensure the parent `devservers` row exists. The FK from
     // devserver_grants requires it; auto-creating here keeps the grant
@@ -1512,12 +1626,6 @@ async fn create_devserver_grant(
     .bind(&devserver_id)
     .execute(&mut *tx)
     .await?;
-
-    let grantee_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower($1)")
-            .bind(email)
-            .fetch_optional(&mut *tx)
-            .await?;
 
     let row = sqlx::query_as::<_, DevserverGrant>(
         "INSERT INTO devserver_grants \
@@ -1569,41 +1677,89 @@ async fn delete_devserver_grant(
     State(state): State<AppState>,
     Path((owner_id, grant_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode> {
-    let mut tx = state.pool.begin().await?;
-    let grant = sqlx::query_as::<_, (Option<Uuid>, Uuid, String)>(
-        "SELECT grantee_user_id, owner_user_id, devserver_id \
-         FROM devserver_grants WHERE id = $1 AND owner_user_id = $2 FOR UPDATE",
+    // Peek `grantee_user_id` unlocked first so the transaction acquires
+    // `FOR KEY SHARE` on all involved `users` rows in canonical UUID order
+    // before `FOR UPDATE` on `devserver_grants` and `control_revocation_jobs`.
+    let mut hint_grantee = sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT grantee_user_id FROM devserver_grants \
+         WHERE id = $1 AND owner_user_id = $2",
     )
     .bind(grant_id)
     .bind(owner_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&state.pool)
     .await?
     .ok_or(Error::NotFound)?;
-    let Some(subject_user_id) = grant.0 else {
-        sqlx::query("DELETE FROM devserver_grants WHERE id = $1 AND owner_user_id = $2")
-            .bind(grant_id)
-            .bind(owner_id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        return Ok(StatusCode::NO_CONTENT);
-    };
-    let job = crate::revocation::RevocationJob::Exact {
-        subject_user_id,
-        owner_user_id: grant.1,
-        devserver_id: grant.2,
-    };
-    crate::revocation::reserve_tx(&mut tx, &job).await?;
-    let deleted = sqlx::query("DELETE FROM devserver_grants WHERE id = $1 AND owner_user_id = $2")
+
+    for attempt in 0..2 {
+        let mut tx = state.pool.begin().await?;
+        let mut user_ids = vec![owner_id];
+        if let Some(grantee_id) = hint_grantee {
+            user_ids.push(grantee_id);
+        }
+        user_ids.sort_unstable();
+        user_ids.dedup();
+        for &uid in &user_ids {
+            let locked =
+                sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+                    .bind(uid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if locked.is_none() {
+                tx.rollback().await?;
+                return Err(Error::NotFound);
+            }
+        }
+        let grant = sqlx::query_as::<_, (Option<Uuid>, Uuid, String)>(
+            "SELECT grantee_user_id, owner_user_id, devserver_id \
+             FROM devserver_grants WHERE id = $1 AND owner_user_id = $2 FOR UPDATE",
+        )
         .bind(grant_id)
         .bind(owner_id)
-        .execute(&mut *tx)
-        .await?;
-    if deleted.rows_affected() == 0 {
-        return Err(Error::NotFound);
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+        // A concurrent `claim_grants` can move `grantee_user_id` from `NULL` to
+        // `Some(uid)` once in the grant's lifetime; if `uid` was not in the
+        // pre-locked `users` set, roll back and retry once with `uid` locked in
+        // canonical order before touching `control_revocation_jobs`.
+        if let Some(claimed_grantee) = grant.0 {
+            if !user_ids.contains(&claimed_grantee) {
+                tx.rollback().await?;
+                if attempt == 0 {
+                    hint_grantee = Some(claimed_grantee);
+                    continue;
+                }
+                return Err(Error::Conflict("grant changed concurrently"));
+            }
+        }
+        let Some(subject_user_id) = grant.0 else {
+            sqlx::query("DELETE FROM devserver_grants WHERE id = $1 AND owner_user_id = $2")
+                .bind(grant_id)
+                .bind(owner_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(StatusCode::NO_CONTENT);
+        };
+        let job = crate::revocation::RevocationJob::Exact {
+            subject_user_id,
+            owner_user_id: grant.1,
+            devserver_id: grant.2,
+        };
+        crate::revocation::reserve_tx(&mut tx, &job).await?;
+        let deleted =
+            sqlx::query("DELETE FROM devserver_grants WHERE id = $1 AND owner_user_id = $2")
+                .bind(grant_id)
+                .bind(owner_id)
+                .execute(&mut *tx)
+                .await?;
+        if deleted.rows_affected() == 0 {
+            return Err(Error::NotFound);
+        }
+        tx.commit().await?;
+        return Ok(StatusCode::ACCEPTED);
     }
-    tx.commit().await?;
-    Ok(StatusCode::ACCEPTED)
+    Err(Error::NotFound)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1711,14 +1867,27 @@ async fn claim_grants(
     Path(user_id): Path<Uuid>,
     Json(body): Json<ClaimGrantsRequest>,
 ) -> Result<Json<ClaimGrantsResponse>> {
-    require_user(&state.pool, user_id).await?;
     let normalized: Vec<String> = body
         .emails
         .iter()
         .map(|e| e.trim().to_owned())
         .filter(|e| !e.is_empty())
         .collect();
+    let mut tx = state.pool.begin().await?;
+    // Lock `users` before updating `devserver_grants` so the `grantee_user_id`
+    // FK check cannot deadlock against `complete(account_delete)`'s cascade on
+    // a self-owned unclaimed grant or hit an FK error after a concurrent delete.
+    let user_exists =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM users WHERE id = $1 FOR KEY SHARE")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if user_exists.is_none() {
+        tx.rollback().await?;
+        return Err(Error::NotFound);
+    }
     if normalized.is_empty() {
+        tx.commit().await?;
         return Ok(Json(ClaimGrantsResponse { claimed: 0 }));
     }
     let res = sqlx::query(
@@ -1729,8 +1898,9 @@ async fn claim_grants(
     )
     .bind(user_id)
     .bind(&normalized)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(Json(ClaimGrantsResponse {
         claimed: res.rows_affected() as i64,
     }))

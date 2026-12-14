@@ -802,6 +802,40 @@ mod tests {
     }
 
     #[test]
+    fn token_hash_derives_same_devserver_id_as_secret() {
+        // Profile derives devserver_id from the stored base64url token_hash
+        // during single-token revocation while identity and proxy derive it
+        // from the plaintext PAT secret. Keep both paths pinned to identical
+        // output across fixed vectors and freshly generated tokens.
+        for secret in ["abc", "chan_pat_example"] {
+            let expected = devserver_id_from_token(secret);
+            assert_eq!(
+                gateway_common::token_revocation::devserver_id_from_token_hash(&hash_token(secret))
+                    .as_deref(),
+                Some(expected.as_str())
+            );
+        }
+
+        for _ in 0..4 {
+            let (secret, hash) = generate_token();
+            assert!(secret.starts_with(TOKEN_PREFIX));
+            assert_eq!(hash, hash_token(&secret));
+            let expected = devserver_id_from_token(&secret);
+            assert_eq!(
+                gateway_common::token_revocation::devserver_id_from_token_hash(&hash).as_deref(),
+                Some(expected.as_str())
+            );
+            assert_eq!(
+                gateway_common::token_revocation::devserver_id_from_token_hash(&hash_token(
+                    &secret
+                ))
+                .as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    #[test]
     fn validate_response_wire_pins_devserver_id() {
         // Cross-service contract: devserver-proxy keys the registry
         // and the devserver-gate `drv` claim on this exact JSON field

@@ -82,7 +82,7 @@ The packaged env file and the dev-run example point `IDENTITY_URL` at identity's
 - On-demand TLS admission (`TLS_ASK_BIND_ADDR`, optional internal listener): `GET /tls-ask?domain=<host>`. Never mounted on `BIND_ADDR`. Returns `503` while not `FleetReady`, `200` only for a strict DNS hostname naming an exact `{owner}--{disc}` live tunnel on this proxy, and `404` for everything else (including bare `{owner}` hosts and the apex).
 - Wildcard (`{owner}--{disc}.{proxy}.proxy.{domain}`, addressing one devserver by a prefix of its id): the per-devserver reverse proxy. `POST /_chan/entry` exchanges a body credential; ordinary paths require the opaque `__Host-devserver_gate` cookie and unsafe methods the `X-Chan-CSRF` mirror. On pass the full `/{workspace}/...` path is forwarded into the tunnel unchanged and the devserver routes the tenant. `/api/devserver/*` (the local-only management API) is not-found here.
 
-Each opaque tenant session has a separate random admin UUID plus creation and expiry; the proxy publishes only that redacted record over the control protocol. Controller revocations support exact subject/owner/devserver, subject, admin UUID, owner and all sessions, and acknowledgement waits for matching HTTP and WebSocket transports to drain.
+Each opaque tenant session has a separate random admin UUID plus creation and expiry; the proxy publishes only that redacted record over the control protocol. Controller revocations support exact subject/owner/devserver, devserver (every session and binding on one `(owner, devserver_id)`), subject, admin UUID, owner and all sessions, and acknowledgement waits for matching HTTP and WebSocket transports to drain.
 
 ## Design rationale
 

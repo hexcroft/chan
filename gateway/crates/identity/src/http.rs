@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, TimeDelta, Utc};
+use gateway_common::token_revocation::TokenRevocationCut;
 use gateway_common::validators::{valid_username, MAX_USERNAME_EDITS};
 use oauth2::PkceCodeVerifier;
 use rustrict::CensorStr;
@@ -1426,36 +1427,97 @@ async fn tokens_revoke(
     let user = current_active_user(&state, &session).await?;
     let uid = user.id;
     let meta = request_meta(&headers);
-    state
+    let revocation = state
         .cfg
         .profile_client
         .revoke_user_api_token(uid, id, meta.ip.as_deref(), meta.user_agent.as_deref())
         .await?;
-    first_cut(&state, uid, &user.username).await;
+    first_cut(&state, uid, &user.username, &revocation.cut).await;
     Ok(StatusCode::ACCEPTED)
 }
 
-/// Best-effort first cut of an owner's whole live surface after one of
-/// their PATs is revoked: every tunnel they own and every proxy session
-/// they are the subject of. The scope is the owner and not the one PAT.
-/// The owner's revoke ([`tokens_revoke`]) has only the token id, and
-/// profile's revoke returns nothing that maps it to the token's devserver
-/// id. The desktop give-back ([`cut_given_back_token`]) was handed the
-/// token itself and makes the same owner-wide cut by choice: it is the cut
-/// the owner's revoke of that token makes. devserver-control's exact
-/// per-tunnel kill is open to identity, and identity does not call it. A
-/// devserver on another PAT is cut here too and comes back on its next
-/// dial; one on the revoked PAT redials and fails validation every time.
-async fn first_cut(state: &AppState, user_id: Uuid, username: &str) {
-    let (kill, revoke) = tokio::join!(
-        state.cfg.workspace_admin.kill_owner_tunnels(user_id),
-        state.cfg.workspace_admin.revoke_subject_sessions(user_id),
-    );
-    if let Err(error) = kill {
-        tracing::warn!(error = ?error, user = %username, "PAT first tunnel cut failed");
-    }
-    if let Err(error) = revoke {
-        tracing::warn!(error = ?error, user = %username, "PAT first session cut failed");
+/// Best-effort immediate data-plane cut after a single PAT is revoked.
+///
+/// The cut follows the scope classified by profile-service: a pure tunnel
+/// token evicts only its own tunnel registration and devserver-scoped tenant
+/// sessions so unrelated sessions survive, a non-tunnel sign-in token cuts all
+/// of the owner's tunnels and subject sessions, and a mixed token cuts both.
+/// Profile reserves the matching durable outbox job in its revocation
+/// transaction, so a failed leg delays teardown until outbox retry without
+/// failing the revoke response.
+async fn first_cut(state: &AppState, user_id: Uuid, user_label: &str, cut: &TokenRevocationCut) {
+    match cut {
+        TokenRevocationCut::Devserver { devserver_id } => {
+            let (kill, revoke) = tokio::join!(
+                state.cfg.workspace_admin.kill_tunnel(user_id, devserver_id),
+                state
+                    .cfg
+                    .workspace_admin
+                    .revoke_devserver_sessions(user_id, devserver_id),
+            );
+            if let Err(error) = kill {
+                tracing::warn!(
+                    error = ?error,
+                    user = %user_label,
+                    devserver_id = %devserver_id,
+                    "PAT first tunnel cut failed"
+                );
+            }
+            if let Err(error) = revoke {
+                tracing::warn!(
+                    error = ?error,
+                    user = %user_label,
+                    devserver_id = %devserver_id,
+                    "PAT first devserver session cut failed"
+                );
+            }
+        }
+        TokenRevocationCut::Subject => {
+            let (kill, revoke) = tokio::join!(
+                state.cfg.workspace_admin.kill_owner_tunnels(user_id),
+                state.cfg.workspace_admin.revoke_subject_sessions(user_id),
+            );
+            if let Err(error) = kill {
+                tracing::warn!(error = ?error, user = %user_label, "PAT first tunnel cut failed");
+            }
+            if let Err(error) = revoke {
+                tracing::warn!(error = ?error, user = %user_label, "PAT first session cut failed");
+            }
+        }
+        TokenRevocationCut::SubjectAndDevserver { devserver_id } => {
+            let (kill, revoke_subject, revoke_devserver) = tokio::join!(
+                state.cfg.workspace_admin.kill_owner_tunnels(user_id),
+                state.cfg.workspace_admin.revoke_subject_sessions(user_id),
+                state
+                    .cfg
+                    .workspace_admin
+                    .revoke_devserver_sessions(user_id, devserver_id),
+            );
+            if let Err(error) = kill {
+                tracing::warn!(
+                    error = ?error,
+                    user = %user_label,
+                    devserver_id = %devserver_id,
+                    "PAT first tunnel cut failed"
+                );
+            }
+            if let Err(error) = revoke_subject {
+                tracing::warn!(
+                    error = ?error,
+                    user = %user_label,
+                    devserver_id = %devserver_id,
+                    "PAT first subject session cut failed"
+                );
+            }
+            if let Err(error) = revoke_devserver {
+                tracing::warn!(
+                    error = ?error,
+                    user = %user_label,
+                    devserver_id = %devserver_id,
+                    "PAT first devserver session cut failed"
+                );
+            }
+        }
     }
 }
 
@@ -1526,6 +1588,13 @@ async fn client_token_revoke(
     use tracing::instrument::WithSubscriber as _;
     use tracing::Instrument as _;
 
+    let fallback_cut = if presented.scopes.iter().any(|s| s == TUNNEL_SCOPE) {
+        TokenRevocationCut::SubjectAndDevserver {
+            devserver_id: chan_tunnel_proto::gateway_assertion::devserver_id_from_token(token),
+        }
+    } else {
+        TokenRevocationCut::Subject
+    };
     let meta = request_meta(&headers);
     // Commit and cut dispatch share a task the request only joins. Dropping
     // the request after the database commits cannot cancel the next step.
@@ -1537,7 +1606,7 @@ async fn client_token_revoke(
         match given_back {
             Some(GivenBack::Unused) => {}
             Some(GivenBack::Used) => {
-                let cut = cut_given_back_token(state, presented, meta);
+                let cut = cut_given_back_token(state, presented, meta, client_label, fallback_cut);
                 tokio::spawn(cut.in_current_span().with_current_subscriber());
             }
             // Another revoke landed between the lookup and this one: the
@@ -1551,26 +1620,25 @@ async fn client_token_revoke(
         .map_err(|error| Error::Anyhow(error.into()))?
 }
 
-/// The cut a used token's give-back owes. A desktop gives back only a token
-/// it does not keep, but the token can have been presented first: another
-/// reader of the desktop's credential store (a roster poll, an entry mint)
-/// can pick it up in the moment between a cancelled sign-in storing it and
-/// taking it back, and a stolen token is presented by whoever holds it.
-/// Either way tunnels and proxy sessions it opened may still be live, so it
-/// gets the owner's revoke cut. Profile finds the token already revoked, so
-/// it writes no second audit row, and reserves its durable cut of the
-/// owner's live surface; the first cut then runs as the owner's revoke runs
-/// it. The owner's revoke can await both in its request, because profile
-/// commits that revoke and its reservation together; here the revoke has
-/// already committed in identity, so the task owning that revoke spawns
-/// this before it returns the handler's answer.
-/// A failed reservation is logged and does not stop the first cut, but
-/// nothing durable repeats the cut then: the token authenticates nothing,
-/// a tunnel on it ends at its next lease refresh, and a proxy session the
-/// first cut missed runs to its lifetime. An identity that stops before
-/// the reservation lands loses the cut the same way.
-async fn cut_given_back_token(state: AppState, presented: PresentedToken, meta: RequestMeta) {
-    if let Err(error) = state
+/// Run the live data-plane cut owed by a used client PAT give-back.
+///
+/// A desktop or mobile client only gives back a token it does not keep, but
+/// another reader or holder may have presented it first, leaving tunnels or
+/// proxy sessions live. Identity has already committed the soft revoke
+/// locally; calling profile-service reserves the durable outbox work without
+/// writing a second audit row and returns the classified cut scope. When
+/// profile returns a legacy empty `202` (`owner_user_id` is `None`) or the
+/// reservation fails, identity logs any reservation error and still issues the
+/// immediate cut using `fallback_cut` derived from the presented token's
+/// scopes.
+async fn cut_given_back_token(
+    state: AppState,
+    presented: PresentedToken,
+    meta: RequestMeta,
+    client_label: &'static str,
+    fallback_cut: TokenRevocationCut,
+) {
+    let cut = match state
         .cfg
         .profile_client
         .revoke_user_api_token(
@@ -1581,14 +1649,24 @@ async fn cut_given_back_token(state: AppState, presented: PresentedToken, meta: 
         )
         .await
     {
-        tracing::error!(
-            error = ?error,
-            user = %presented.username,
-            token_id = %presented.token_id,
-            "reserving the cut of a used desktop token given back failed",
-        );
-    }
-    first_cut(&state, presented.user_id, &presented.username).await;
+        Ok(revocation) => {
+            if revocation.owner_user_id.is_some() {
+                revocation.cut
+            } else {
+                fallback_cut
+            }
+        }
+        Err(error) => {
+            tracing::error!(
+                error = ?error,
+                user = %presented.username,
+                token_id = %presented.token_id,
+                "reserving the cut of a used {client_label} token given back failed",
+            );
+            fallback_cut
+        }
+    };
+    first_cut(&state, presented.user_id, &presented.username, &cut).await;
 }
 
 #[derive(Debug, Deserialize)]
@@ -2069,7 +2147,7 @@ pub(crate) const MOBILE_ACCOUNT_SCOPE: &str = "mobile.account";
 /// it IS a devserver (`devserver_id` = sha256 of the PAT is the
 /// tunnel-registry key). This is what gates devserver-row
 /// registration at every mint site ([`register_devserver_row`]).
-pub(crate) const TUNNEL_SCOPE: &str = "tunnel";
+pub(crate) use gateway_common::token_revocation::TUNNEL_SCOPE;
 
 /// Register the devserver row for a PAT. One shared path for every
 /// caller: the mint sites (SPA, operator, desktop authorize) and the
@@ -3189,11 +3267,11 @@ async fn admin_tokens_create(
 
 /// `POST /admin/v1/tokens/{token_id}/revoke` -- operator revoke by
 /// token id, without a browser session. Profile owns the durable side
-/// (soft-revoke, `revoked_via_admin` audit row, subject-revocation
-/// outbox); this route adds the same immediate first cut the SPA
-/// revoke performs, so the owner's live tunnels and browser sessions
-/// drop now instead of surviving until the next lease refresh and the
-/// outbox settlement. 202 like the SPA revoke; unknown token id 404s.
+/// (soft-revoke, `revoked_via_admin` audit row, and the scoped revocation
+/// outbox job) and returns the classified cut scope; this route runs the
+/// matching best-effort immediate first cut through [`first_cut`] so affected
+/// live tunnels and sessions drop now instead of waiting for outbox
+/// settlement. Returns 202 like the SPA revoke; an unknown token id 404s.
 async fn admin_tokens_revoke(
     State(state): State<AppState>,
     Path(token_id): Path<Uuid>,
@@ -3203,24 +3281,15 @@ async fn admin_tokens_revoke(
         .owner_of(token_id)
         .await?
         .ok_or(Error::NotFound)?;
-    state
+    let revocation = state
         .cfg
         .profile_client
         .admin_revoke_api_token(token_id)
         .await?;
     // Same best-effort posture as `tokens_revoke`: the durable revoke
-    // has landed, so a failed cut only delays the drop until the next
-    // validate; it must never fail the revoke.
-    let (kill, revoke) = tokio::join!(
-        state.cfg.workspace_admin.kill_owner_tunnels(uid),
-        state.cfg.workspace_admin.revoke_subject_sessions(uid),
-    );
-    if let Err(error) = kill {
-        tracing::warn!(error = ?error, user = %uid, "admin PAT first tunnel cut failed");
-    }
-    if let Err(error) = revoke {
-        tracing::warn!(error = ?error, user = %uid, "admin PAT first session cut failed");
-    }
+    // has landed, so a failed cut only delays teardown until outbox retry
+    // and must never fail the revoke.
+    first_cut(&state, uid, &uid.to_string(), &revocation.cut).await;
     Ok(StatusCode::ACCEPTED)
 }
 

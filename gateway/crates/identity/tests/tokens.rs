@@ -10,6 +10,7 @@ mod identity_config;
 #[path = "../../../tests-shared/identity_db.rs"]
 mod test_db;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,22 +32,29 @@ fn meta(ip: &str, ua: &str) -> RequestMeta {
 }
 
 use axum::body::{to_bytes, Body};
-use axum::http::{header, Method, Request, StatusCode};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use chan_tunnel_proto::gateway_assertion::devserver_id_from_token;
+use gateway_common::devserver_control_client::DevserverControlClient;
+use gateway_common::token_revocation::{TokenRevocation, TokenRevocationCut};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tower::ServiceExt;
+use url::Url;
 use uuid::Uuid;
 
 use tokio::sync::mpsc;
 use wiremock::matchers::{method as mock_method, path as mock_path};
 use wiremock::{Mock, MockServer, Request as MockRequest, Respond, ResponseTemplate};
 
-use identity::api_tokens::{GivenBack, NewToken, RequestMeta, TokenOrigin};
+use identity::api_tokens::{CreatedToken, GivenBack, NewToken, RequestMeta, TokenOrigin};
 use identity::config::Config;
 use identity::http;
 use identity::profile_client::ProfileClient;
-use identity::providers::github::GitHubProvider;
+use identity::providers::github::{GitHubEndpoints, GitHubProvider};
 use identity::token_throttle::TokenThrottle;
 
 struct TestEnv {
@@ -995,4 +1003,1000 @@ async fn failed_creation_audit_rolls_back_the_pat() {
         .unwrap();
     assert_eq!(count, 0, "an undelivered PAT must not remain valid");
     app.cleanup().await;
+}
+
+const REVOCATION_PROFILE_TOKEN: &str = "test-profile-token";
+const REVOCATION_PROFILE_ADMIN_TOKEN: &str = "test-profile-admin-token";
+const REVOCATION_IDENTITY_ADMIN_TOKEN: &str = "test-identity-admin-token";
+const REVOCATION_CONTROL_TOKEN: &str = "test-control-token";
+
+/// End-to-end single-token revocation fixture pairing real identity and
+/// in-process profile-service over one Postgres schema with wiremock
+/// devserver-control and GitHub upstreams.
+struct RevocationEnv {
+    router: Router,
+    api_tokens: identity::api_tokens::ApiTokenService,
+    pool: PgPool,
+    schema: String,
+    admin_url: String,
+    profile_url: Url,
+    control: MockServer,
+    github: MockServer,
+    stop_profile: tokio::sync::oneshot::Sender<()>,
+    profile_server: tokio::task::JoinHandle<()>,
+}
+
+impl RevocationEnv {
+    async fn new() -> Self {
+        let (url, schema, pool, store) =
+            test_db::create_schema(test_db::MigrationOrder::SessionsFirst).await;
+        sqlx::query("UPDATE feature_flags SET default_enabled = true WHERE key = 'oauth_login'")
+            .execute(&pool)
+            .await
+            .expect("enable oauth_login");
+
+        let profile_app = profile::http::app(profile::http::AppState {
+            pool: pool.clone(),
+            auth_token: REVOCATION_PROFILE_TOKEN.into(),
+            admin_token: Some(REVOCATION_PROFILE_ADMIN_TOKEN.into()),
+            wireguard: profile::wireguard::Config::default(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop_profile, stopped) = tokio::sync::oneshot::channel::<()>();
+        let profile_server = tokio::spawn(async move {
+            axum::serve(listener, profile_app)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        let profile_url: Url = format!("http://{address}").parse().unwrap();
+        let profile_client =
+            ProfileClient::new(profile_url.clone(), REVOCATION_PROFILE_TOKEN.into())
+                .expect("profile client")
+                .with_admin_token(REVOCATION_PROFILE_ADMIN_TOKEN.into())
+                .expect("profile admin token");
+
+        let control = MockServer::start().await;
+        let github = MockServer::start().await;
+        let github_endpoints = GitHubEndpoints {
+            auth: format!("{}/login/oauth/authorize", github.uri()),
+            token: format!("{}/login/oauth/access_token", github.uri()),
+            user: format!("{}/user", github.uri()),
+            emails: format!("{}/user/emails", github.uri()),
+        };
+        let provider = GitHubProvider::with_endpoints(
+            "client-id".into(),
+            "client-secret".into(),
+            github_endpoints,
+        )
+        .expect("github provider");
+
+        let api_tokens = identity::api_tokens::ApiTokenService::new(pool.clone());
+        let cfg = Arc::new(Config {
+            providers: vec![Arc::new(provider)],
+            identity_admin_token: REVOCATION_IDENTITY_ADMIN_TOKEN.into(),
+            workspace_admin: DevserverControlClient::new(
+                control.uri().parse().unwrap(),
+                REVOCATION_CONTROL_TOKEN.into(),
+            )
+            .expect("control client"),
+            ..identity_config::test_config(&url, profile_client)
+        });
+        let router = http::router(cfg, store, api_tokens.clone(), TokenThrottle::new());
+
+        Self {
+            router,
+            api_tokens,
+            pool,
+            schema,
+            admin_url: url,
+            profile_url,
+            control,
+            github,
+            stop_profile,
+            profile_server,
+        }
+    }
+
+    async fn sign_in_owner(&self, email: &str) -> (Uuid, String) {
+        let start_req = Request::builder()
+            .method(Method::GET)
+            .uri("/auth/github")
+            .body(Body::empty())
+            .unwrap();
+        let start_res = self.router.clone().oneshot(start_req).await.unwrap();
+        assert_eq!(start_res.status(), StatusCode::SEE_OTHER);
+        let location = start_res
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .expect("oauth redirect location");
+        let state = Url::parse(location)
+            .expect("valid authorize url")
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .expect("state query param");
+        let pre_cookie = extract_cookie(start_res.headers()).expect("pre-auth cookie");
+
+        Mock::given(mock_method("POST"))
+            .and(mock_path("/login/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "gh-access",
+                "token_type": "Bearer",
+                "scope": "read:user,user:email",
+            })))
+            .mount(&self.github)
+            .await;
+        Mock::given(mock_method("GET"))
+            .and(mock_path("/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 999,
+                "login": "octocat",
+                "name": "Octo Cat",
+                "email": email,
+            })))
+            .mount(&self.github)
+            .await;
+
+        let cb_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/auth/github/callback?code=fake&state={state}"))
+            .header(header::COOKIE, pre_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let cb_res = self.router.clone().oneshot(cb_req).await.unwrap();
+        assert_eq!(cb_res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            cb_res
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+        let session_cookie = extract_cookie(cb_res.headers()).expect("authenticated cookie");
+
+        let uid: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(email)
+            .fetch_one(&self.pool)
+            .await
+            .expect("created user");
+        (uid, session_cookie)
+    }
+
+    async fn insert_user(&self) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO users (id, email, username) VALUES \
+             ($1, $2, 'u' || substr(replace($1::text, '-', ''), 1, 12))",
+        )
+        .bind(id)
+        .bind(format!("{id}@example.com"))
+        .execute(&self.pool)
+        .await
+        .expect("insert user");
+        id
+    }
+
+    async fn mint(
+        &self,
+        uid: Uuid,
+        label: &str,
+        scopes: &[&str],
+        origin: TokenOrigin,
+    ) -> CreatedToken {
+        let scopes: Vec<String> = scopes.iter().map(|s| (*s).to_string()).collect();
+        self.api_tokens
+            .create(
+                NewToken {
+                    user_id: uid,
+                    label,
+                    expires_at: None,
+                    scopes: &scopes,
+                    origin,
+                },
+                &RequestMeta::default(),
+            )
+            .await
+            .expect("mint token")
+    }
+
+    async fn spa_delete_token(&self, cookie: &str, token_id: Uuid) -> StatusCode {
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/tokens/{token_id}"))
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
+        self.router.clone().oneshot(req).await.unwrap().status()
+    }
+
+    async fn admin_revoke_token(&self, token_id: Uuid) -> StatusCode {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/admin/v1/tokens/{token_id}/revoke"))
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {REVOCATION_IDENTITY_ADMIN_TOKEN}"),
+            )
+            .body(Body::empty())
+            .unwrap();
+        self.router.clone().oneshot(req).await.unwrap().status()
+    }
+
+    async fn desktop_give_back_token(&self, bearer: &str) -> StatusCode {
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri("/desktop/v1/token")
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(Body::empty())
+            .unwrap();
+        self.router.clone().oneshot(req).await.unwrap().status()
+    }
+
+    async fn profile_admin_revoke_token(
+        &self,
+        token_id: Uuid,
+    ) -> (reqwest::StatusCode, TokenRevocation) {
+        let mut url = self.profile_url.clone();
+        url.set_path(&format!("/v1/admin/tokens/{token_id}/revoke"));
+        let res = reqwest::Client::new()
+            .post(url)
+            .bearer_auth(REVOCATION_PROFILE_ADMIN_TOKEN)
+            .send()
+            .await
+            .expect("profile admin revoke request");
+        let status = res.status();
+        let body: TokenRevocation = res.json().await.expect("token revocation json");
+        (status, body)
+    }
+
+    async fn cleanup(self) {
+        let _ = self.stop_profile.send(());
+        self.profile_server.await.unwrap();
+        self.pool.close().await;
+        test_db::pg::drop_schema(&self.admin_url, &self.schema).await;
+    }
+}
+
+fn extract_cookie(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| raw.split(';').next().unwrap_or("").to_string())
+}
+
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct OutboxRow {
+    job_key: String,
+    kind: String,
+    subject_user_id: Uuid,
+    owner_user_id: Option<Uuid>,
+    devserver_id: Option<String>,
+    phase: String,
+}
+
+async fn outbox_rows(pool: &PgPool) -> Vec<OutboxRow> {
+    sqlx::query_as::<_, OutboxRow>(
+        "SELECT job_key, kind, subject_user_id, owner_user_id, devserver_id, phase \
+         FROM control_revocation_jobs \
+         ORDER BY job_key",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("query control_revocation_jobs")
+}
+
+async fn advance_settlement_due(pool: &PgPool, job_key: &str) {
+    sqlx::query(
+        "UPDATE control_revocation_jobs \
+         SET settle_not_before = now() - interval '1 second', \
+             next_attempt_at = now() \
+         WHERE job_key = $1",
+    )
+    .bind(job_key)
+    .execute(pool)
+    .await
+    .expect("advance settlement clock");
+}
+
+async fn control_count(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .expect("wiremock records requests")
+        .len()
+}
+
+async fn control_requests_since(server: &MockServer, start: usize) -> Vec<(String, Value)> {
+    server
+        .received_requests()
+        .await
+        .expect("wiremock records requests")
+        .into_iter()
+        .skip(start)
+        .map(|req| {
+            let body = if req.body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&req.body).expect("json control body")
+            };
+            (req.url.path().to_string(), body)
+        })
+        .collect()
+}
+
+fn assert_control_requests(actual: &[(String, Value)], expected: &[(String, Value)]) {
+    let normalize = |items: &[(String, Value)]| {
+        let mut pairs: Vec<(String, String)> = items
+            .iter()
+            .map(|(path, body)| (path.clone(), body.to_string()))
+            .collect();
+        pairs.sort();
+        pairs
+    };
+    assert_eq!(
+        normalize(actual),
+        normalize(expected),
+        "unexpected devserver-control calls"
+    );
+}
+
+fn session_revoke_ok() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "revoked": 1,
+        "tenant_sessions_revoked": 1,
+        "proxies_confirmed": 2,
+        "proxies_expected": 2,
+    }))
+}
+
+/// Answer the first single-tunnel kill with `204 No Content` (live tunnel
+/// evicted) and subsequent calls with `404 Not Found` (already gone on the
+/// post-settlement pass).
+async fn mount_devserver_kill_then_gone(
+    control: &MockServer,
+    owner_user_id: Uuid,
+    devserver_id: &str,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(mock_method("POST"))
+        .and(mock_path(devserver_kill_path(owner_user_id, devserver_id)))
+        .respond_with(move |_req: &MockRequest| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(204)
+            } else {
+                ResponseTemplate::new(404)
+            }
+        })
+        .mount(control)
+        .await;
+}
+
+fn devserver_kill_path(owner_user_id: Uuid, devserver_id: &str) -> String {
+    format!("/admin/v1/tunnels/{owner_user_id}/{devserver_id}/kill")
+}
+
+fn owner_kill_path(owner_user_id: Uuid) -> String {
+    format!("/admin/v1/owners/{owner_user_id}/tunnels/kill")
+}
+
+fn devserver_session_revoke_body(owner_user_id: Uuid, devserver_id: &str) -> Value {
+    json!({
+        "scope": "devserver",
+        "owner_user_id": owner_user_id,
+        "devserver_id": devserver_id,
+    })
+}
+
+fn subject_session_revoke_body(subject_user_id: Uuid) -> Value {
+    json!({
+        "scope": "subject",
+        "subject_user_id": subject_user_id,
+    })
+}
+
+#[tokio::test]
+async fn tunnel_token_revoke_via_spa_identity_admin_and_profile_admin_cuts_only_target_devserver() {
+    let env = RevocationEnv::new().await;
+    let (uid, cookie) = env.sign_in_owner("tunnel-owner@example.com").await;
+
+    let t1 = env.mint(uid, "box-1", &["tunnel"], TokenOrigin::Spa).await;
+    let t2 = env.mint(uid, "box-2", &["tunnel"], TokenOrigin::Spa).await;
+    let t3 = env.mint(uid, "box-3", &["tunnel"], TokenOrigin::Spa).await;
+    let d1 = devserver_id_from_token(&t1.secret);
+    let d2 = devserver_id_from_token(&t2.secret);
+    let d3 = devserver_id_from_token(&t3.secret);
+    assert_ne!(d1, d2);
+    assert_ne!(d2, d3);
+    assert_ne!(d1, d3);
+
+    for devserver_id in [&d1, &d2] {
+        Mock::given(mock_method("POST"))
+            .and(mock_path(devserver_kill_path(uid, devserver_id)))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&env.control)
+            .await;
+    }
+    mount_devserver_kill_then_gone(&env.control, uid, &d3).await;
+    Mock::given(mock_method("POST"))
+        .and(mock_path("/admin/v1/sessions/revoke"))
+        .respond_with(session_revoke_ok())
+        .mount(&env.control)
+        .await;
+
+    // (a) SPA DELETE /api/tokens/{t1}: cuts only d1 and reserves devserver:{uid}:{d1}.
+    let before = control_count(&env.control).await;
+    assert_eq!(
+        env.spa_delete_token(&cookie, t1.token.id).await,
+        StatusCode::ACCEPTED
+    );
+    let reqs = control_requests_since(&env.control, before).await;
+    assert_control_requests(
+        &reqs,
+        &[
+            (devserver_kill_path(uid, &d1), Value::Null),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                devserver_session_revoke_body(uid, &d1),
+            ),
+        ],
+    );
+    assert_eq!(
+        outbox_rows(&env.pool).await,
+        vec![OutboxRow {
+            job_key: format!("devserver:{uid}:{d1}"),
+            kind: "devserver".into(),
+            subject_user_id: uid,
+            owner_user_id: Some(uid),
+            devserver_id: Some(d1.clone()),
+            phase: "pending_first_cut".into(),
+        }]
+    );
+    assert!(env.api_tokens.validate_no_audit(&t1.secret).await.is_err());
+    assert!(env.api_tokens.validate_no_audit(&t2.secret).await.is_ok());
+    assert!(env.api_tokens.validate_no_audit(&t3.secret).await.is_ok());
+
+    // (b) Identity admin POST /admin/v1/tokens/{t2}/revoke: cuts only d2.
+    let before = control_count(&env.control).await;
+    assert_eq!(
+        env.admin_revoke_token(t2.token.id).await,
+        StatusCode::ACCEPTED
+    );
+    let reqs = control_requests_since(&env.control, before).await;
+    assert_control_requests(
+        &reqs,
+        &[
+            (devserver_kill_path(uid, &d2), Value::Null),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                devserver_session_revoke_body(uid, &d2),
+            ),
+        ],
+    );
+    let mut expected_rows = vec![
+        OutboxRow {
+            job_key: format!("devserver:{uid}:{d1}"),
+            kind: "devserver".into(),
+            subject_user_id: uid,
+            owner_user_id: Some(uid),
+            devserver_id: Some(d1.clone()),
+            phase: "pending_first_cut".into(),
+        },
+        OutboxRow {
+            job_key: format!("devserver:{uid}:{d2}"),
+            kind: "devserver".into(),
+            subject_user_id: uid,
+            owner_user_id: Some(uid),
+            devserver_id: Some(d2.clone()),
+            phase: "pending_first_cut".into(),
+        },
+    ];
+    expected_rows.sort_by(|a, b| a.job_key.cmp(&b.job_key));
+    assert_eq!(outbox_rows(&env.pool).await, expected_rows);
+    assert!(env.api_tokens.validate_no_audit(&t2.secret).await.is_err());
+    assert!(env.api_tokens.validate_no_audit(&t3.secret).await.is_ok());
+
+    // (c) Profile admin POST /v1/admin/tokens/{t3}/revoke + durable worker:
+    // clear already-verified d1/d2 rows so process_once exercises only d3.
+    sqlx::query("DELETE FROM control_revocation_jobs WHERE job_key IN ($1, $2)")
+        .bind(format!("devserver:{uid}:{d1}"))
+        .bind(format!("devserver:{uid}:{d2}"))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+
+    let before = control_count(&env.control).await;
+    let (status, revocation) = env.profile_admin_revoke_token(t3.token.id).await;
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+    assert_eq!(
+        revocation,
+        TokenRevocation {
+            owner_user_id: Some(uid),
+            cut: TokenRevocationCut::Devserver {
+                devserver_id: d3.clone(),
+            },
+        }
+    );
+    assert!(control_requests_since(&env.control, before)
+        .await
+        .is_empty());
+
+    let d3_key = format!("devserver:{uid}:{d3}");
+    assert_eq!(
+        outbox_rows(&env.pool).await,
+        vec![OutboxRow {
+            job_key: d3_key.clone(),
+            kind: "devserver".into(),
+            subject_user_id: uid,
+            owner_user_id: Some(uid),
+            devserver_id: Some(d3.clone()),
+            phase: "pending_first_cut".into(),
+        }]
+    );
+
+    let control_client = DevserverControlClient::new(
+        env.control.uri().parse().unwrap(),
+        REVOCATION_CONTROL_TOKEN.into(),
+    )
+    .expect("control client");
+    // First worker pass: kill_tunnel returns 204 and row enters settling.
+    assert_eq!(
+        profile::revocation::process_once(&env.pool, &control_client)
+            .await
+            .unwrap(),
+        1
+    );
+    let reqs = control_requests_since(&env.control, before).await;
+    assert_control_requests(
+        &reqs,
+        &[
+            (devserver_kill_path(uid, &d3), Value::Null),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                devserver_session_revoke_body(uid, &d3),
+            ),
+        ],
+    );
+    assert_eq!(
+        outbox_rows(&env.pool).await,
+        vec![OutboxRow {
+            job_key: d3_key.clone(),
+            kind: "devserver".into(),
+            subject_user_id: uid,
+            owner_user_id: Some(uid),
+            devserver_id: Some(d3.clone()),
+            phase: "settling".into(),
+        }]
+    );
+
+    // Post-settlement pass: kill_tunnel returns 404 (already evicted) and the
+    // worker still settles and deletes the outbox row.
+    advance_settlement_due(&env.pool, &d3_key).await;
+    let before_settle = control_count(&env.control).await;
+    assert_eq!(
+        profile::revocation::process_once(&env.pool, &control_client)
+            .await
+            .unwrap(),
+        1
+    );
+    let reqs = control_requests_since(&env.control, before_settle).await;
+    assert_control_requests(
+        &reqs,
+        &[
+            (devserver_kill_path(uid, &d3), Value::Null),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                devserver_session_revoke_body(uid, &d3),
+            ),
+        ],
+    );
+    assert!(outbox_rows(&env.pool).await.is_empty());
+    assert!(env.api_tokens.validate_no_audit(&t3.secret).await.is_err());
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn durable_cut_alone_settles_when_first_cut_fails() {
+    let env = RevocationEnv::new().await;
+    let (uid, cookie) = env.sign_in_owner("durable-fallback@example.com").await;
+
+    let t1 = env.mint(uid, "box-1", &["tunnel"], TokenOrigin::Spa).await;
+    let d1 = devserver_id_from_token(&t1.secret);
+
+    // Simulate devserver-control outage during identity's immediate first cut.
+    Mock::given(mock_method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&env.control)
+        .await;
+
+    let before = control_count(&env.control).await;
+    assert_eq!(
+        env.spa_delete_token(&cookie, t1.token.id).await,
+        StatusCode::ACCEPTED
+    );
+    let failed_reqs = control_requests_since(&env.control, before).await;
+    assert_control_requests(
+        &failed_reqs,
+        &[
+            (devserver_kill_path(uid, &d1), Value::Null),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                devserver_session_revoke_body(uid, &d1),
+            ),
+        ],
+    );
+
+    let d1_key = format!("devserver:{uid}:{d1}");
+    assert_eq!(
+        outbox_rows(&env.pool).await,
+        vec![OutboxRow {
+            job_key: d1_key.clone(),
+            kind: "devserver".into(),
+            subject_user_id: uid,
+            owner_user_id: Some(uid),
+            devserver_id: Some(d1.clone()),
+            phase: "pending_first_cut".into(),
+        }]
+    );
+
+    // Once control recovers, the durable worker completes first cut + settlement.
+    let healthy_control = MockServer::start().await;
+    mount_devserver_kill_then_gone(&healthy_control, uid, &d1).await;
+    Mock::given(mock_method("POST"))
+        .and(mock_path("/admin/v1/sessions/revoke"))
+        .respond_with(session_revoke_ok())
+        .mount(&healthy_control)
+        .await;
+    let healthy_client = DevserverControlClient::new(
+        healthy_control.uri().parse().unwrap(),
+        REVOCATION_CONTROL_TOKEN.into(),
+    )
+    .expect("healthy control client");
+
+    assert_eq!(
+        profile::revocation::process_once(&env.pool, &healthy_client)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_control_requests(
+        &control_requests_since(&healthy_control, 0).await,
+        &[
+            (devserver_kill_path(uid, &d1), Value::Null),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                devserver_session_revoke_body(uid, &d1),
+            ),
+        ],
+    );
+    assert_eq!(
+        outbox_rows(&env.pool).await,
+        vec![OutboxRow {
+            job_key: d1_key.clone(),
+            kind: "devserver".into(),
+            subject_user_id: uid,
+            owner_user_id: Some(uid),
+            devserver_id: Some(d1.clone()),
+            phase: "settling".into(),
+        }]
+    );
+
+    advance_settlement_due(&env.pool, &d1_key).await;
+    let before_settle = control_count(&healthy_control).await;
+    assert_eq!(
+        profile::revocation::process_once(&env.pool, &healthy_client)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_control_requests(
+        &control_requests_since(&healthy_control, before_settle).await,
+        &[
+            (devserver_kill_path(uid, &d1), Value::Null),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                devserver_session_revoke_body(uid, &d1),
+            ),
+        ],
+    );
+    assert!(outbox_rows(&env.pool).await.is_empty());
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn legacy_preexisting_tunnel_token_row_cuts_by_derived_devserver_id() {
+    let env = RevocationEnv::new().await;
+    let uid = env.insert_user().await;
+
+    let secret = "chan_pat_legacy_preexisting_token_secret_for_revocation_test";
+    let token_hash = URL_SAFE_NO_PAD.encode(Sha256::digest(secret.as_bytes()));
+    let expected_devserver_id = devserver_id_from_token(secret);
+
+    // Insert only the preexisting schema columns to prove revocation needs no
+    // backfill or new devserver_id column on api_tokens.
+    let token_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO api_tokens (user_id, label, token_hash, scopes) \
+         VALUES ($1, $2, $3, ARRAY['tunnel']::text[]) \
+         RETURNING id",
+    )
+    .bind(uid)
+    .bind("legacy-tunnel")
+    .bind(&token_hash)
+    .fetch_one(&env.pool)
+    .await
+    .expect("insert legacy tunnel token");
+
+    Mock::given(mock_method("POST"))
+        .and(mock_path(devserver_kill_path(uid, &expected_devserver_id)))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&env.control)
+        .await;
+    Mock::given(mock_method("POST"))
+        .and(mock_path("/admin/v1/sessions/revoke"))
+        .respond_with(session_revoke_ok())
+        .mount(&env.control)
+        .await;
+
+    let before = control_count(&env.control).await;
+    assert_eq!(env.admin_revoke_token(token_id).await, StatusCode::ACCEPTED);
+    assert_control_requests(
+        &control_requests_since(&env.control, before).await,
+        &[
+            (
+                devserver_kill_path(uid, &expected_devserver_id),
+                Value::Null,
+            ),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                devserver_session_revoke_body(uid, &expected_devserver_id),
+            ),
+        ],
+    );
+    assert_eq!(
+        outbox_rows(&env.pool).await,
+        vec![OutboxRow {
+            job_key: format!("devserver:{uid}:{expected_devserver_id}"),
+            kind: "devserver".into(),
+            subject_user_id: uid,
+            owner_user_id: Some(uid),
+            devserver_id: Some(expected_devserver_id),
+            phase: "pending_first_cut".into(),
+        }]
+    );
+    assert!(env.api_tokens.validate_no_audit(secret).await.is_err());
+
+    env.cleanup().await;
+}
+
+#[tokio::test]
+async fn sign_in_and_mixed_scope_tokens_keep_expected_cuts() {
+    let env = RevocationEnv::new().await;
+    let (uid, cookie) = env.sign_in_owner("mixed-scope@example.com").await;
+
+    Mock::given(mock_method("POST"))
+        .and(mock_path(owner_kill_path(uid)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"killed": 1})))
+        .mount(&env.control)
+        .await;
+    Mock::given(mock_method("POST"))
+        .and(mock_path("/admin/v1/sessions/revoke"))
+        .respond_with(session_revoke_ok())
+        .mount(&env.control)
+        .await;
+
+    // 1. Pure desktop.account token via SPA revoke -> owner-wide subject cut.
+    let desktop_spa = env
+        .mint(
+            uid,
+            "desktop-spa",
+            &["desktop.account"],
+            TokenOrigin::Desktop,
+        )
+        .await;
+    let before = control_count(&env.control).await;
+    assert_eq!(
+        env.spa_delete_token(&cookie, desktop_spa.token.id).await,
+        StatusCode::ACCEPTED
+    );
+    assert_control_requests(
+        &control_requests_since(&env.control, before).await,
+        &[
+            (owner_kill_path(uid), Value::Null),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                subject_session_revoke_body(uid),
+            ),
+        ],
+    );
+    assert_eq!(
+        outbox_rows(&env.pool).await,
+        vec![OutboxRow {
+            job_key: format!("subject:{uid}"),
+            kind: "subject".into(),
+            subject_user_id: uid,
+            owner_user_id: None,
+            devserver_id: None,
+            phase: "pending_first_cut".into(),
+        }]
+    );
+
+    // 2. Pure desktop.account token via identity admin revoke -> owner-wide subject cut.
+    sqlx::query("DELETE FROM control_revocation_jobs")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let desktop_admin = env
+        .mint(
+            uid,
+            "desktop-admin",
+            &["desktop.account"],
+            TokenOrigin::Desktop,
+        )
+        .await;
+    let before = control_count(&env.control).await;
+    assert_eq!(
+        env.admin_revoke_token(desktop_admin.token.id).await,
+        StatusCode::ACCEPTED
+    );
+    assert_control_requests(
+        &control_requests_since(&env.control, before).await,
+        &[
+            (owner_kill_path(uid), Value::Null),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                subject_session_revoke_body(uid),
+            ),
+        ],
+    );
+    assert_eq!(
+        outbox_rows(&env.pool).await,
+        vec![OutboxRow {
+            job_key: format!("subject:{uid}"),
+            kind: "subject".into(),
+            subject_user_id: uid,
+            owner_user_id: None,
+            devserver_id: None,
+            phase: "pending_first_cut".into(),
+        }]
+    );
+
+    // 3. Mixed ["tunnel", "desktop.connect"] token via SPA revoke -> both
+    //    subject and devserver cuts plus both outbox jobs.
+    sqlx::query("DELETE FROM control_revocation_jobs")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let mixed_spa = env
+        .mint(
+            uid,
+            "mixed-spa",
+            &["tunnel", "desktop.connect"],
+            TokenOrigin::Desktop,
+        )
+        .await;
+    let d_mixed_spa = devserver_id_from_token(&mixed_spa.secret);
+    let before = control_count(&env.control).await;
+    assert_eq!(
+        env.spa_delete_token(&cookie, mixed_spa.token.id).await,
+        StatusCode::ACCEPTED
+    );
+    assert_control_requests(
+        &control_requests_since(&env.control, before).await,
+        &[
+            (owner_kill_path(uid), Value::Null),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                subject_session_revoke_body(uid),
+            ),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                devserver_session_revoke_body(uid, &d_mixed_spa),
+            ),
+        ],
+    );
+    assert_eq!(
+        outbox_rows(&env.pool).await,
+        vec![
+            OutboxRow {
+                job_key: format!("devserver:{uid}:{d_mixed_spa}"),
+                kind: "devserver".into(),
+                subject_user_id: uid,
+                owner_user_id: Some(uid),
+                devserver_id: Some(d_mixed_spa),
+                phase: "pending_first_cut".into(),
+            },
+            OutboxRow {
+                job_key: format!("subject:{uid}"),
+                kind: "subject".into(),
+                subject_user_id: uid,
+                owner_user_id: None,
+                devserver_id: None,
+                phase: "pending_first_cut".into(),
+            },
+        ]
+    );
+
+    // 4. Used mixed ["tunnel", "desktop.connect"] token given back via
+    //    DELETE /desktop/v1/token -> 204 and both cuts + outbox jobs.
+    sqlx::query("DELETE FROM control_revocation_jobs")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let mixed_giveback = env
+        .mint(
+            uid,
+            "mixed-giveback",
+            &["tunnel", "desktop.connect"],
+            TokenOrigin::Desktop,
+        )
+        .await;
+    let d_mixed_gb = devserver_id_from_token(&mixed_giveback.secret);
+    env.api_tokens
+        .validate_no_audit(&mixed_giveback.secret)
+        .await
+        .expect("mark mixed token used");
+
+    let before = control_count(&env.control).await;
+    assert_eq!(
+        env.desktop_give_back_token(&mixed_giveback.secret).await,
+        StatusCode::NO_CONTENT
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let reqs = loop {
+        let reqs = control_requests_since(&env.control, before).await;
+        if reqs.len() >= 3 || tokio::time::Instant::now() >= deadline {
+            break reqs;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_control_requests(
+        &reqs,
+        &[
+            (owner_kill_path(uid), Value::Null),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                subject_session_revoke_body(uid),
+            ),
+            (
+                "/admin/v1/sessions/revoke".into(),
+                devserver_session_revoke_body(uid, &d_mixed_gb),
+            ),
+        ],
+    );
+    assert_eq!(
+        outbox_rows(&env.pool).await,
+        vec![
+            OutboxRow {
+                job_key: format!("devserver:{uid}:{d_mixed_gb}"),
+                kind: "devserver".into(),
+                subject_user_id: uid,
+                owner_user_id: Some(uid),
+                devserver_id: Some(d_mixed_gb),
+                phase: "pending_first_cut".into(),
+            },
+            OutboxRow {
+                job_key: format!("subject:{uid}"),
+                kind: "subject".into(),
+                subject_user_id: uid,
+                owner_user_id: None,
+                devserver_id: None,
+                phase: "pending_first_cut".into(),
+            },
+        ]
+    );
+    assert!(env
+        .api_tokens
+        .validate_no_audit(&mixed_giveback.secret)
+        .await
+        .is_err());
+
+    env.cleanup().await;
 }
