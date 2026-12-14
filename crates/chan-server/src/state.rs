@@ -223,6 +223,10 @@ pub struct AppState {
     /// ([`StateAccessError::Reopening`]) rather than that the workspace is
     /// missing.
     pub(crate) reopen_owed: std::sync::atomic::AtomicBool,
+    /// A test state's own fixture resources. Last, so they outlive every
+    /// other field of the state.
+    #[cfg(test)]
+    pub(crate) test_fixture: test_support::TestFixture,
 }
 
 /// Everything the standalone filesystem surface owns beyond the plain
@@ -463,6 +467,17 @@ pub(crate) mod test_support {
             .tenant()
     }
 
+    /// What a test state owns for its fixture: the private directory its
+    /// library keeps the registry in, and the sender of its shutdown
+    /// channel, which no test trips. Both go when the state's last owner
+    /// drops it, so the directory is removed and the receiver sees the
+    /// channel close.
+    #[derive(Default)]
+    pub struct TestFixture {
+        _registry_dir: Option<tempfile::TempDir>,
+        _shutdown_tx: Option<watch::Sender<bool>>,
+    }
+
     /// Owned workspace-less state rooted at the caller's fixture directory.
     /// Callers can override fields before wrapping it in an Arc.
     pub fn base_app_state(library: Library, workspace_root: PathBuf) -> AppState {
@@ -479,12 +494,10 @@ pub(crate) mod test_support {
         let terminal = server_config.terminal.clone();
         let (events_tx, _) = broadcast::channel::<String>(1);
         let (index_events_tx, _) = broadcast::channel::<chan_workspace::WatchEvent>(1);
-        // A never-tripped shutdown channel: tests don't run the
-        // signal watcher, so the receiver stays parked on the
-        // initial `false` value for the lifetime of the AppState.
-        // Sender is leaked so the rx isn't seen as closed.
+        // Tests don't run the signal watcher, so nothing trips this
+        // channel: the receiver stays on `false` while the state, which
+        // owns the sender, lives.
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        std::mem::forget(shutdown_tx);
         let path_locks = Arc::new(crate::path_locks::PathLocks::default());
         AppState {
             library,
@@ -535,6 +548,10 @@ pub(crate) mod test_support {
             editor_hold_in_flight: std::sync::atomic::AtomicBool::new(false),
             reopen_owed: std::sync::atomic::AtomicBool::new(false),
             standalone_files: None,
+            test_fixture: TestFixture {
+                _registry_dir: None,
+                _shutdown_tx: Some(shutdown_tx),
+            },
         }
     }
 
@@ -613,15 +630,9 @@ pub(crate) mod test_support {
         token: Option<String>,
         server_config: ServerConfig,
     ) -> Arc<AppState> {
-        // The TempDir's path is what Library::open_at uses for any
-        // later registry writes (register_workspace, ...). Letting it
-        // drop here would delete the directory and
-        // make those writes fail with ENOENT, which is a subtle
-        // footgun for any future test that uses make_test_state and
-        // mutates the registry. Leak the guard so the directory
-        // outlives the test process: cheap (`#[cfg(test)]` only,
-        // the process exits in seconds), avoids the footgun, and is
-        // simpler than threading a lifetime through AppState.
+        // The library writes its registry under this directory, so the
+        // state owns it (`TestFixture`) for as long as anything holds the
+        // state.
         let tmp = tempfile::tempdir().expect("tempdir");
         let config_path = tmp.path().join("config.toml");
         if let Some(max_bytes) = transfer_max_bytes {
@@ -632,12 +643,72 @@ pub(crate) mod test_support {
             .expect("write transfer config");
         }
         let lib = Library::open_at(config_path).expect("open library");
-        std::mem::forget(tmp);
-        Arc::new(AppState {
-            settings_disabled,
-            token,
-            ..base_app_state_under(lib, PathBuf::from("/dev/null"), server_config)
-        })
+        let mut state = base_app_state_under(lib, PathBuf::from("/dev/null"), server_config);
+        state.settings_disabled = settings_disabled;
+        state.token = token;
+        state.test_fixture._registry_dir = Some(tmp);
+        Arc::new(state)
+    }
+
+    /// A test state owns its registry directory and its shutdown sender for
+    /// as long as any owner holds it: registry writes persist and reopen,
+    /// and the receiver stays open on `false`. Once the last owner drops,
+    /// the directory is gone from disk and the receiver sees the channel
+    /// close.
+    #[test]
+    fn a_test_state_owns_its_registry_directory_and_shutdown_sender() {
+        let state = make_test_state(false);
+        let config_path = state.library.config_path();
+        let registry_dir = config_path
+            .parent()
+            .expect("registry directory")
+            .to_path_buf();
+        assert!(
+            registry_dir.starts_with(std::env::temp_dir()),
+            "fixture: the registry directory is private to the test's temp root"
+        );
+        let shutdown = state.shutdown_rx.clone();
+        let retained = state.clone();
+        drop(state);
+        assert!(
+            registry_dir.is_dir(),
+            "a retained owner keeps the registry directory"
+        );
+
+        // A registry write recreates a missing directory, so the check
+        // above, not this write, is what shows the state still owns it.
+        let workspace = tempfile::tempdir().expect("workspace root");
+        let registered = retained
+            .library
+            .register_workspace(workspace.path())
+            .expect("a retained owner writes the registry");
+        let reopened = Library::open_at(config_path).expect("reopen the registry");
+        assert!(
+            reopened
+                .list_workspaces()
+                .iter()
+                .any(|known| known.root_path == registered.root_path),
+            "a registry write persists and reopens while an owner holds the state"
+        );
+        drop(reopened);
+        assert!(
+            !*shutdown.borrow(),
+            "nothing trips a test state's shutdown channel"
+        );
+        assert!(
+            shutdown.has_changed().is_ok(),
+            "the shutdown sender lives while an owner holds the state"
+        );
+
+        drop(retained);
+        assert!(
+            !registry_dir.exists(),
+            "the last owner's drop removes the registry directory"
+        );
+        assert!(
+            shutdown.has_changed().is_err(),
+            "the shutdown receiver sees the channel close with the last owner"
+        );
     }
 
     #[test]
