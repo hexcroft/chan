@@ -37,7 +37,7 @@ RPM_TARGET ?= $(LINUX_TARGET)
 ARCHPKG_TARGET ?= $(LINUX_TARGET)
 CHAN_TARGET ?=
 # Crates whose test targets the native Windows arm compiles.
-CHAN_WINDOWS_TEST_CRATES := chan-workspace chan-server chan-library chan-winpipe chan-desktop
+CHAN_WINDOWS_TEST_CRATES := chan-workspace chan-server chan-library chan-shell chan-winpipe chan-desktop
 CHAN_SERVER_WINDOWS_TESTS := \
 	tenant_builder_tests::tenant_builders_preserve_routes_and_state \
 	routes::terminal::pty_tests::session_pty_native_windows_frame_reports_the_host_build \
@@ -837,11 +837,12 @@ casefold-test-verdict: ## Report whether the casefold tests asserted or skipped.
 ci-windows: ## Test the Windows-meaningful crates, build and smoke the NSIS package.
 	$(MAKE) build-matrix-check
 	$(MAKE) e2e-check
-	# The Rust test run covers chan-library, chan-winpipe and chan-desktop,
-	# plus the named chan-server tests that exercise Windows named-pipe
-	# paths and the ConPTY session metadata, including the native build number.
-	# The chan-library tests include the Windows ConPTY child-reaping
-	# paths, chan-desktop includes
+	# The Rust test run covers chan-library, chan-shell, chan-winpipe and
+	# chan-desktop, plus the named chan-server tests that exercise Windows
+	# named-pipe paths and the ConPTY session metadata, including the native
+	# build number. chan-shell runs with its AppImage and Unix-socket cases
+	# gated off Windows. The chan-library tests include the Windows ConPTY
+	# child-reaping paths, chan-desktop includes
 	# the registry-backed user-PATH assertion when CHAN_TEST_REAL_USER_PATH arms
 	# it, and chan-server covers the tenant builder's named-pipe control socket,
 	# the handoff named-pipe path and upgrade cases, the devserver named-pipe

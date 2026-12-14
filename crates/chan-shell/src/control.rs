@@ -703,6 +703,13 @@ mod transport {
 mod tests {
     use super::*;
 
+    // The cases gated `cfg(unix)` stay off Windows for one of two reasons:
+    // they pin the socket directory's owner and mode rule or the moved-server
+    // search, which exist only on Unix (a named pipe has no directory), or
+    // their fake server is a `UnixListener` in a private `/tmp` directory, and
+    // no named-pipe fake server exists here to drive the shared reply
+    // handling on Windows.
+
     #[test]
     fn stable_control_socket_name_excludes_pid_shaped_names() {
         // A devserver's stable socket (`chan-control-s<16 hex>`, no pid) is a
@@ -1890,9 +1897,17 @@ mod tests {
         let dir = SocketDir::new("stale", 0o700);
         #[cfg(unix)]
         let missing = dir.0.join("chan-control-cs-test-does-not-exist.sock");
+        // A pipe name unique to this process and moment, so no server holds
+        // it and no parallel run shares it.
         #[cfg(not(unix))]
-        let missing = std::env::temp_dir().join("chan-control-cs-test-does-not-exist.sock");
-        let _ = std::fs::remove_file(&missing);
+        let missing = PathBuf::from(format!(
+            r"\\.\pipe\chan-test-stale-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
         let err = send_control_request(&missing, ControlRequest::WindowList)
             .await
             .unwrap_err();
