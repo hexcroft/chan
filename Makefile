@@ -20,6 +20,16 @@ NPM_INSTALL = $(if $(filter 1,$(WEB_SKIP_INSTALL)),true,$(NPM) install)
 # `make web` or `make web-check`. Standalone entry points leave this at 0.
 WEB_ALREADY_BUILT ?= 0
 WEB_PREREQ = $(if $(filter 1,$(WEB_ALREADY_BUILT)),,web)
+# Internal orchestration knobs for compound targets (`pre-push`) that have just
+# completed `make web-deps` or `make gateway-spa`. Standalone entry points leave
+# these at 0 so each target still prepares its own inputs.
+WEB_DEPS_READY ?= 0
+WEB_DEPS_PREREQ = $(if $(filter 1,$(WEB_DEPS_READY)),,web-deps)
+GATEWAY_SPA_ALREADY_BUILT ?= 0
+GATEWAY_SPA_PREREQ = $(if $(filter 1,$(GATEWAY_SPA_ALREADY_BUILT)),,gateway-spa)
+# Only pull web-deps into gateway-spa on Linux so unsupported hosts hit
+# $(LINUX_ONLY) immediately with zero npm side effects.
+GATEWAY_SPA_WEB_DEPS_PREREQ = $(if $(filter Linux,$(UNAME_S)),$(WEB_DEPS_PREREQ),)
 AUR_ROOTFS ?= archlinux
 AUR_REV ?= HEAD
 WINDOWS_CROSS_ROOTFS ?= ubuntu
@@ -700,7 +710,15 @@ endif
 	# script's header says how it sees a socket its server already removed.
 	RUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test --all-targets
 	$(MAKE) casefold-test-verdict
-	RUSTFLAGS="-D warnings" $(CARGO) build --no-default-features
+	# Build the standalone CLI without default features (embeddings/Candle off;
+	# also builds chan-server and chan-workspace without embeddings and
+	# chan-revtunnel without client), then check the two remaining distinct
+	# feature-off crate surfaces (chan-shell without client, chan-llm without
+	# mcp/tokio). A workspace-wide `cargo build --no-default-features` keeps
+	# embeddings enabled through chan-desktop and fetch-models.
+	RUSTFLAGS="-D warnings" $(CARGO) build --locked -p chan --no-default-features
+	RUSTFLAGS="-D warnings" $(CARGO) check --locked -p chan-shell --no-default-features
+	RUSTFLAGS="-D warnings" $(CARGO) check --locked -p chan-llm --no-default-features
 ifeq ($(UNAME_S),Linux)
 	# chan-gateway and the Nix packaging driver are Linux-only (see
 	# LINUX_ONLY), so this block is the Linux arm's alone. A macOS or
@@ -709,22 +727,28 @@ ifeq ($(UNAME_S),Linux)
 	#
 	# gateway-lint compiles every gateway test target without executing it;
 	# gateway-doc renders the gateway docs the root rustdoc step never
-	# reaches; gateway-test executes the database-free subset (every
-	# library's unit tests, devserver-proxy's tests and every gateway
-	# binary's unit tests) and reports the seven Postgres-backed
-	# integration-test files as not run; gateway-build only compiles the
-	# release crates.
+	# reaches; gateway-test verifies the metadata-derived integration-test
+	# classification, executes the database-free subset (workspace lib/bins
+	# excluding devserver-proxy, standalone devserver-proxy, identity's
+	# wireguard target and admin's help_hides_tokens target) and reports
+	# every skipped Postgres-backed integration target; gateway-build only
+	# compiles the release crates.
 	$(MAKE) gateway-fmt
-	$(MAKE) gateway-lint
-	$(MAKE) gateway-doc
-	RUSTFLAGS="-D warnings" $(MAKE) gateway-test
-	RUSTFLAGS="-D warnings" $(MAKE) gateway-build
+	$(MAKE) gateway-version-pin-check
+	$(MAKE) web-deps
+	$(MAKE) gateway-spa WEB_DEPS_READY=1
+	$(MAKE) gateway-lint GATEWAY_SPA_ALREADY_BUILT=1
+	$(MAKE) gateway-doc GATEWAY_SPA_ALREADY_BUILT=1
+	RUSTFLAGS="-D warnings" $(MAKE) gateway-test GATEWAY_SPA_ALREADY_BUILT=1
+	RUSTFLAGS="-D warnings" $(MAKE) gateway-build GATEWAY_SPA_ALREADY_BUILT=1
+else
+	$(MAKE) web-deps
 endif
-	$(MAKE) web-check
-	$(MAKE) web-marketing-check
+	$(MAKE) web-check WEB_DEPS_READY=1
+	$(MAKE) web-marketing-check WEB_DEPS_READY=1
 	$(MAKE) e2e-check
-	$(MAKE) shortcuts-check
-	$(MAKE) file-classes-check
+	$(MAKE) shortcuts-check WEB_DEPS_READY=1
+	$(MAKE) file-classes-check WEB_DEPS_READY=1
 	$(MAKE) host-build-check WEB_ALREADY_BUILT=1
 
 .PHONY: host-devserver-build-check
@@ -972,10 +996,15 @@ docker-gateway-build: ## Build all five chan-gateway OCI images.
 .PHONY: ci-release
 ci-release: pre-push ## Run the local release validation target.
 
+.PHONY: web-deps
+web-deps: ## Install frontend workspace dependencies once (runs postinstall patches).
+	cd web && $(NPM_INSTALL)
+
 .PHONY: gateway-spa
-gateway-spa: ## Build the gateway identity SPA bundle (rust-embed input).
+gateway-spa: $(GATEWAY_SPA_WEB_DEPS_PREREQ) ## Build the gateway identity SPA bundle (rust-embed input).
 	$(LINUX_ONLY)
-	cd web && $(NPM) install && $(NPM) run build -w @chan/profile
+	cd web && $(NPM) run build -w @chan/profile
+	test -f gateway/crates/identity/web/dist/index.html
 
 .PHONY: gateway-fmt
 gateway-fmt: ## Check formatting in the separate gateway workspace.
@@ -983,7 +1012,7 @@ gateway-fmt: ## Check formatting in the separate gateway workspace.
 	cd gateway && $(CARGO) fmt --check
 
 .PHONY: gateway-build
-gateway-build: gateway-spa ## Build, but do not test, the gateway release crates (GATEWAY_CARGO_FLAGS adds cross/release).
+gateway-build: $(GATEWAY_SPA_PREREQ) ## Build, but do not test, the gateway release crates (GATEWAY_CARGO_FLAGS adds cross/release).
 	$(LINUX_ONLY)
 	# Depends on gateway-spa: identity embeds web/dist via rust-embed at
 	# compile time, so the bundle must exist or the derive fails to build.
@@ -1021,7 +1050,7 @@ gateway-database-roles-test: ## Opt-in, not in pre-push: run the gateway databas
 	SDME="$(SDME)" packaging/gateway/scripts/dev/sdme/database-roles-test.sh
 
 .PHONY: gateway-lint
-gateway-lint: gateway-version-pin-check gateway-spa ## Clippy all gateway targets without executing tests.
+gateway-lint: gateway-version-pin-check $(GATEWAY_SPA_PREREQ) ## Clippy all gateway targets without executing tests.
 	$(LINUX_ONLY)
 	# The gateway is a separate Cargo workspace, so the root clippy run does
 	# not reach it. Depends on gateway-spa for the same rust-embed reason as
@@ -1033,7 +1062,7 @@ gateway-lint: gateway-version-pin-check gateway-spa ## Clippy all gateway target
 	cd gateway && RUSTFLAGS="-D warnings" $(CARGO) clippy --locked --all-targets -- -D warnings
 
 .PHONY: gateway-doc
-gateway-doc: gateway-spa ## Rustdoc the separate gateway workspace with warnings denied.
+gateway-doc: $(GATEWAY_SPA_PREREQ) ## Rustdoc the separate gateway workspace with warnings denied.
 	$(LINUX_ONLY)
 	# The root rustdoc step never reaches this workspace, for the reason
 	# gateway-lint gives about clippy, and clippy sees none of what rustdoc
@@ -1046,28 +1075,29 @@ gateway-doc: gateway-spa ## Rustdoc the separate gateway workspace with warnings
 	cd gateway && RUSTFLAGS="-D warnings" RUSTDOCFLAGS="-D warnings" $(CARGO) doc --locked --no-deps --workspace
 
 .PHONY: gateway-test
-gateway-test: gateway-spa ## Execute gateway tests that do not require Postgres.
+gateway-test: $(GATEWAY_SPA_PREREQ) ## Execute gateway tests that do not require Postgres.
 	$(LINUX_ONLY)
-	@printf '%s\n' \
-		'gateway-test: EXECUTE: all gateway library unit tests' \
-		'gateway-test: EXECUTE: devserver-proxy unit, integration, and doc tests' \
-		'gateway-test: EXECUTE: unit tests of every gateway binary' \
-		'gateway-test: NOT RUN: 8 profile/identity integration-test files (full suite requires TEST_DATABASE_URL)'
-	# --locked for the reason gateway-build gives: the same stale lock would
-	# re-resolve here.
-	cd gateway && $(CARGO) test --locked --workspace --lib
-	cd gateway && $(CARGO) test --locked -p devserver-proxy
-	# --lib above never selects a binary target's unit tests: admin is a
-	# binary crate with no library target, and the identity and profile
-	# service binaries keep tests of their own beside their libraries.
-	cd gateway && $(CARGO) test --locked --workspace --bins
+	# Derive and verify the integration-test inventory from gateway/Cargo.toml
+	# before running tests: fails loudly on any new unclassified integration
+	# target or vanished DB-free/DB-backed target, and prints the exact count
+	# and names skipped locally for Postgres.
+	$(PYTHON) scripts/check-gateway-test-inventory.py --cargo "$(CARGO)"
+	# --locked for the reason gateway-build gives: a stale gateway/Cargo.lock
+	# must fail instead of silently re-resolving. Exclude devserver-proxy from
+	# the workspace lib/bins pass because the standalone `-p devserver-proxy`
+	# invocation below exercises its tighter production feature set along with
+	# its `api` integration suite and doctests, avoiding 111 duplicate runs.
+	cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked --workspace --exclude devserver-proxy --lib --bins
+	cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p devserver-proxy
+	cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p identity --test wireguard
+	cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p admin --test help_hides_tokens
 
 .PHONY: gateway-release-crates
 gateway-release-crates: ## Print the gateway release crate names on one line.
 	@echo $(GATEWAY_RELEASE_CRATES)
 
 .PHONY: web-launcher
-web-launcher: ## Build the embedded launcher bundle (web-launcher/dist).
+web-launcher: $(WEB_DEPS_PREREQ) ## Build the embedded launcher bundle (web-launcher/dist).
 	# chan-server bakes BOTH frontend bundles via rust-embed: web/dist
 	# (WebAssets) and web-launcher/dist (LauncherAssets, the devserver/library
 	# root SPA). web-launcher/dist is a gitignored build artifact, so every
@@ -1075,12 +1105,14 @@ web-launcher: ## Build the embedded launcher bundle (web-launcher/dist).
 	# this too -- wired as a prerequisite of `web`/`web-check` so the single
 	# `make web` funnel (root `chan`, desktop/Makefile, packaging/linux,
 	# packaging/freebsd, release.yml) builds both with no per-consumer edit.
-	cd web && $(NPM_INSTALL) && $(NPM) run build -w @chan/launcher
+	cd web && $(NPM) run build -w @chan/launcher
+	test -f web-launcher/dist/index.html
 	@date -u '+%Y-%m-%dT%H:%M:%SZ' > "$(LAUNCHER_BUILD_STAMP)"
 
 .PHONY: web
 web: web-launcher ## Build the embedded web bundle.
-	cd web && $(NPM_INSTALL) && $(NPM) run build -w @chan/workspace-app
+	cd web && $(NPM) run build -w @chan/workspace-app
+	test -f web/dist/index.html
 	@date -u '+%Y-%m-%dT%H:%M:%SZ' > "$(WEB_BUILD_STAMP)"
 
 .PHONY: web-lock-check
@@ -1135,39 +1167,37 @@ web-check: web-launcher ## Run frontend check, vitest, and production build.
 	# its vt/ and the widget sources lib/index.ts reaches, under the app's
 	# rules. Its tests cover the binding, input handler and viewport behavior;
 	# the workspace app's suite tests the app's adapters over the binding.
-	cd web && $(NPM) install \
-		&& $(NPM) run check -w @chan/web-shared && $(NPM) run test -w @chan/web-shared \
+	cd web && $(NPM) run check -w @chan/web-shared && $(NPM) run test -w @chan/web-shared \
 		&& $(NPM) run check -w @chan/ghostty-web-ng && $(NPM) run test -w @chan/ghostty-web-ng \
 		&& $(NPM) run check -w @chan/launcher && $(NPM) run test -w @chan/launcher \
 		&& $(NPM) run check -w @chan/workspace-app && $(NPM) run test -w @chan/workspace-app \
 		&& $(NPM) run check -w @chan/profile && $(NPM) run test -w @chan/profile \
 		&& $(NPM) run build -w @chan/workspace-app
+	test -f web/dist/index.html
 	@date -u '+%Y-%m-%dT%H:%M:%SZ' > "$(WEB_BUILD_STAMP)"
 
 .PHONY: shortcuts-check
-shortcuts-check: ## Verify chan serve's keybinding table matches shortcuts.ts.
+shortcuts-check: $(WEB_DEPS_PREREQ) ## Verify chan serve's keybinding table matches shortcuts.ts.
 	# KEYBINDINGS_TABLE is generated from shortcuts.ts and pasted into the
 	# Rust const by hand, so a chord change in the TS silently leaves `chan serve
 	# --help` lying. Diff the generator's output against the const. Lives on
 	# the web side because the generator needs node, which the Rust jobs do
 	# not guarantee.
-	cd web && $(NPM) install >/dev/null
 	python3 scripts/check-shortcuts-help.py
 
 .PHONY: file-classes-check
-file-classes-check: ## Verify the frontend path classifier mirrors chan-workspace's.
+file-classes-check: $(WEB_DEPS_PREREQ) ## Verify the frontend path classifier mirrors chan-workspace's.
 	# chan-workspace's classify_ext and classify_basename decide a file's wire
 	# kind; the workspace app classifies a bare path with the sets in
 	# state/fileTypes.ts, which every file-kind surface reads. Neither side
 	# sees the other, so compile the frontend module and diff its sets against
 	# the Rust match arms. Lives on the web side for the same reason as
 	# shortcuts-check: the generator needs node.
-	cd web && $(NPM) install >/dev/null
 	python3 scripts/check-file-classes.py
 
 .PHONY: web-marketing-check
-web-marketing-check: ## Run marketing site checks.
-	cd web && $(NPM) install && $(NPM) run check -w @chan/marketing
+web-marketing-check: $(WEB_DEPS_PREREQ) ## Run marketing site checks.
+	cd web && $(NPM) run check -w @chan/marketing
 
 .PHONY: wireguard-enrollment-test
 wireguard-enrollment-test: ## Run the Linux desktop WireGuard enrollment helper tests.

@@ -621,6 +621,9 @@ def check_make_contract(root: Path = ROOT) -> None:
     for step in (
         "$(MAKE) test-socket-sentinel-contract-check",
         'RUSTFLAGS="-D warnings" scripts/test-socket-sentinel.sh $(CARGO) test --all-targets',
+        'RUSTFLAGS="-D warnings" $(CARGO) build --locked -p chan --no-default-features',
+        'RUSTFLAGS="-D warnings" $(CARGO) check --locked -p chan-shell --no-default-features',
+        'RUSTFLAGS="-D warnings" $(CARGO) check --locked -p chan-llm --no-default-features',
     ):
         require_unconditional_step(makefile, "pre-push", step)
     require_target(
@@ -741,15 +744,14 @@ def check_make_contract(root: Path = ROOT) -> None:
     require_target(makefile, "gateway-build", ("$(CARGO) build --locked",))
     require_target(makefile, "gateway-lint", ("$(CARGO) clippy --locked",))
     require_target(makefile, "gateway-doc", ("$(CARGO) doc --locked",))
-    require_target(
-        makefile,
-        "gateway-test",
-        (
-            "$(CARGO) test --locked --workspace --lib",
-            "$(CARGO) test --locked -p devserver-proxy",
-            "$(CARGO) test --locked --workspace --bins",
-        ),
-    )
+    for step in (
+        '$(PYTHON) scripts/check-gateway-test-inventory.py --cargo "$(CARGO)"',
+        'cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked --workspace --exclude devserver-proxy --lib --bins',
+        'cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p devserver-proxy',
+        'cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p identity --test wireguard',
+        'cd gateway && RUSTFLAGS="-D warnings" $(CARGO) test --locked -p admin --test help_hides_tokens',
+    ):
+        require_unconditional_step(makefile, "gateway-test", step)
 
 
 def check_make_root(root: Path) -> int:
