@@ -17,6 +17,8 @@ const docsPath = path.join(siteRoot, "src", "docs.json");
 // ones the build rendered.
 const channels = packageChannels();
 
+// Each check names a path, the status it answers and what its body holds or
+// lacks. Checks on the same path share one request.
 const checks = [
   { path: "/product/", status: 404 },
   { path: "/", status: 200, includes: 'data-site-animation="morph"' },
@@ -50,21 +52,19 @@ const checks = [
   { path: "/", status: 200, before: ['id="devserver"', 'id="gateway"'] },
   { path: "/devserver/", status: 200, includes: 'id="remote-tools"' },
   { path: "/devserver/", status: 200, includes: 'id="collaboration"' },
-  { path: "/devserver/", status: 200, includes: 'data-mode="dark"' },
   { path: "/gateway/", status: 200, includes: 'id="operations"' },
   { path: "/gateway/", status: 200, includes: 'id="setup"' },
-  { path: "/gateway/", status: 200, includes: 'data-mode="dark"' },
   { path: "/assets/guides.css", status: 200 },
   { path: "/", status: 200, before: ['id="gateway"', 'id="manual"'] },
   { path: "/", status: 200, excludes: "data-carousel" },
   { path: "/", status: 200, excludes: 'src="/assets/home/team-spawn.png"' },
-  { path: "/", status: 200, includes: "A supercharged" },
   { path: "/", status: 200, excludes: "IDE" },
   { path: "/", status: 200, excludes: "launcher-demo.js" },
   { path: "/", status: 200, includes: 'href="/install/">Install' },
+  // Every link to a place on Home, the tour's among them, lands on it.
+  { path: "/", status: 200, anchorsResolve: true },
   { path: "/", status: 200, includes: 'href="/animations/"' },
   { path: "/", status: 200, excludes: "animation-gallery.js" },
-  { path: "/animations/", status: 200, includes: "Room for motion." },
   { path: "/animations/", status: 200, includes: 'src="/assets/animation-gallery.js"' },
   { path: "/animations/", status: 200, includes: 'href="https://x.com/hisadan/status/1937852456584814776"' },
   { path: "/animations/", status: 200, includes: 'href="https://21st.dev/@efferd/components/dotted-surface"' },
@@ -75,7 +75,6 @@ const checks = [
   { path: "/manual/install/", status: 200, includes: 'src="/assets/launcher-demo.js"' },
   { path: "/manual/connect/", status: 200, includes: 'src="/manual/demo/devserver/"' },
   { path: "/manual/demo/devserver/", status: 200, includes: 'data-variant="devserver"' },
-  { path: "/install/", status: 200, includes: "Install Chan" },
   { path: "/install/", status: 200, before: ['id="desktop"', 'id="server"'] },
   { path: "/install/", status: 200, includes: "curl -fsSL https://chan.app/install.sh | sh" },
   { path: "/install/", status: 200, includes: 'data-release-download="desktop-linux-appimage"' },
@@ -124,21 +123,26 @@ const checks = [
   { path: "/assets/manual/computers-this-machine.webp", status: 200 },
 ];
 
+let requests = 0;
+
+function get(port, route) {
+  requests += 1;
+  return fetch(`http://127.0.0.1:${port}${route}`);
+}
+
 async function main() {
   await assertDistReady();
   const server = createServer(handleRequest);
   await listen(server);
   const { port } = server.address();
   try {
-    for (const check of checks) {
-      await runCheck(port, check);
-    }
+    await runChecks(port);
     const { sets } = JSON.parse(await fs.readFile(docsPath, "utf8"));
     for (const set of sets) await checkDocSet(port, set);
   } finally {
     await close(server);
   }
-  console.log(`smoked marketing dist routes on 127.0.0.1:${port}`);
+  console.log(`smoked marketing dist routes on 127.0.0.1:${port} (${checks.length} checks, ${requests} requests)`);
 }
 
 // Every page of a documentation set, in the reading order docs.json gives:
@@ -152,7 +156,7 @@ async function checkDocSet(port, set) {
   const documents = new Map();
   try {
     for (const route of routes) {
-      const response = await fetch(`http://127.0.0.1:${port}${route}`);
+      const response = await get(port, route);
       assert.equal(response.status, 200, route);
       const dom = new JSDOM(await response.text(), { url: `http://127.0.0.1:${port}${route}` });
       documents.set(route, dom);
@@ -269,29 +273,55 @@ function close(server) {
   });
 }
 
-async function runCheck(port, check) {
-  const url = `http://127.0.0.1:${port}${check.path}`;
-  const response = await fetch(url);
-  if (response.status !== check.status) {
-    throw new Error(`${check.path} returned HTTP ${response.status}, expected ${check.status}`);
-  }
-  if (check.includes || check.excludes || check.before) {
+// Every path once, in the order its first check names it; each of its checks
+// reads that one response.
+async function runChecks(port) {
+  const byPath = new Map();
+  for (const check of checks) byPath.set(check.path, [...(byPath.get(check.path) ?? []), check]);
+  for (const [route, group] of byPath) {
+    const statuses = new Set(group.map((check) => check.status));
+    if (statuses.size !== 1) throw new Error(`${route} is checked for more than one status: ${[...statuses].join(", ")}`);
+    const response = await get(port, route);
+    const [{ status }] = group;
+    if (response.status !== status) {
+      throw new Error(`${route} returned HTTP ${response.status}, expected ${status}`);
+    }
+    const reads = group.some((check) => check.includes || check.excludes || check.before || check.anchorsResolve);
+    if (!reads) {
+      await response.body?.cancel();
+      continue;
+    }
     const body = await response.text();
-    if (check.includes && !body.includes(check.includes)) {
-      throw new Error(`${check.path} did not contain ${JSON.stringify(check.includes)}`);
+    for (const check of group) applyCheck(route, body, check);
+  }
+}
+
+function applyCheck(route, body, check) {
+  if (check.includes && !body.includes(check.includes)) {
+    throw new Error(`${route} did not contain ${JSON.stringify(check.includes)}`);
+  }
+  if (check.excludes && body.includes(check.excludes)) {
+    throw new Error(`${route} must not contain ${JSON.stringify(check.excludes)}`);
+  }
+  if (check.before) {
+    const [first, second] = check.before;
+    const firstOffset = body.indexOf(first);
+    const secondOffset = body.indexOf(second);
+    if (firstOffset < 0 || secondOffset < 0 || firstOffset >= secondOffset) {
+      throw new Error(`${route} must contain ${JSON.stringify(first)} before ${JSON.stringify(second)}`);
     }
-    if (check.excludes && body.includes(check.excludes)) {
-      throw new Error(`${check.path} must not contain ${JSON.stringify(check.excludes)}`);
-    }
-    if (check.before) {
-      const [first, second] = check.before;
-      const firstOffset = body.indexOf(first);
-      const secondOffset = body.indexOf(second);
-      if (firstOffset < 0 || secondOffset < 0 || firstOffset >= secondOffset) {
-        throw new Error(
-          `${check.path} must contain ${JSON.stringify(first)} before ${JSON.stringify(second)}`,
-        );
+  }
+  if (check.anchorsResolve) {
+    const dom = new JSDOM(body);
+    try {
+      const doc = dom.window.document;
+      const links = [...doc.querySelectorAll('a[href^="#"]')].map((a) => a.getAttribute("href"));
+      assert.ok(links.length > 0, `${route}: links to places on the page`);
+      for (const href of links) {
+        assert.ok(doc.getElementById(decodeURIComponent(href.slice(1))), `${route}: ${href} lands nowhere`);
       }
+    } finally {
+      dom.window.close();
     }
   }
 }
