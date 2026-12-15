@@ -4793,6 +4793,34 @@ mod create_and_judged_tests {
     }
 
     #[test]
+    fn a_judged_replace_keeps_a_file_swapped_in_while_its_body_streams() {
+        let (root, rooted, target) = judged_fixture();
+        let swapped = Arc::new(AtomicBool::new(false));
+
+        let result = rooted.write_atomic_stream_judged("j.txt", AtomicWriteKind::Bytes, {
+            let (target, swapped) = (target.clone(), Arc::clone(&swapped));
+            move |sink: &mut dyn AtomicWriteSink| {
+                // Another writer replaces the file while the body is still
+                // arriving: after the judgment, long before the publish
+                // point. Only a judgment taken before the body can tell.
+                let rival = target.with_file_name("rival.tmp");
+                std::fs::write(&rival, "rival")?;
+                std::fs::rename(&rival, &target)?;
+                swapped.store(true, Ordering::SeqCst);
+                sink.write_chunk(b"after")
+            }
+        });
+
+        assert!(fired(&swapped));
+        assert!(
+            matches!(result, Err(ChanError::WriteConflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "rival");
+        assert_eq!(temporaries(root.path()), Vec::<String>::new());
+    }
+
+    #[test]
     fn a_judged_replace_of_the_judged_file_lands() {
         let (root, rooted, target) = judged_fixture();
         let (_guard, hook) = at_publish(&rooted, "j.txt", || {});
