@@ -1005,7 +1005,7 @@ mod tests {
             Some(before)
         );
         if mode == "ready" {
-            std::fs::write(dir.join("result"), "ready child survived reparenting\n").unwrap();
+            publish_whole(&dir.join("result"), "ready child survived reparenting\n");
             return;
         }
         if mode == "late-arm" {
@@ -1017,14 +1017,14 @@ mod tests {
                 rustix::process::parent_process_death_signal().unwrap(),
                 None
             );
-            std::fs::write(dir.join("result"), "late arm refused\n").unwrap();
+            publish_whole(&dir.join("result"), "late arm refused\n");
             return;
         }
         assert_eq!(
             supervision.notify_ready().unwrap_err().kind(),
             ErrorKind::BrokenPipe
         );
-        std::fs::write(dir.join("result"), "reparented and refused\n").unwrap();
+        publish_whole(&dir.join("result"), "reparented and refused\n");
     }
 
     #[test]
@@ -1649,7 +1649,75 @@ mod tests {
     }
 
     fn write_e2e_state(state: &Path, phase: &str, helper_unit: &str) {
-        std::fs::write(state, format!("{phase}\nhelper_unit={helper_unit}\n")).unwrap();
+        publish_whole(state, &format!("{phase}\nhelper_unit={helper_unit}\n"));
+    }
+
+    /// Publish `contents` at `path` whole for another process that polls
+    /// it: write a sibling temp file, then rename it over `path`. A plain
+    /// write creates or truncates `path` before its bytes land, so a reader
+    /// between the two reads an empty or partial file as the answer.
+    fn publish_whole(path: &Path, contents: &str) {
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(".tmp");
+        let temp = PathBuf::from(temp);
+        std::fs::write(&temp, contents).unwrap();
+        std::fs::rename(&temp, path).unwrap();
+    }
+
+    /// A reader polling a path that is published over and over sees each
+    /// value whole: never empty, never part of one. The values differ in
+    /// length so a torn read cannot pass for either.
+    #[test]
+    fn a_polling_reader_never_sees_a_partial_publication() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = RemoveOnDrop(std::env::temp_dir().join(format!(
+            "chan-systemd-publish-{}-{}",
+            std::process::id(),
+            timestamp_nanos()
+        )));
+        std::fs::create_dir(&dir.0).unwrap();
+        let path = dir.0.join("result");
+        let short = "late arm refused\n".to_string();
+        let long = "x".repeat(64 * 1024) + "\n";
+        publish_whole(&path, &short);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = thread::spawn({
+            let (path, short, long, done) =
+                (path.clone(), short.clone(), long.clone(), done.clone());
+            move || {
+                let mut torn = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(read) = std::fs::read_to_string(&path) {
+                        if read != short && read != long {
+                            torn.push(read.len());
+                        }
+                    }
+                }
+                torn
+            }
+        });
+        for round in 0..2000 {
+            publish_whole(&path, if round % 2 == 0 { &long } else { &short });
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let torn = reader.join().unwrap();
+        assert!(
+            torn.is_empty(),
+            "the reader saw {} reads that were neither value whole (lengths {:?})",
+            torn.len(),
+            &torn[..torn.len().min(8)]
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), short);
+        let left: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![OsString::from("result")], "no temp file remains");
     }
 
     fn wait_for_state(state: &Path, expected: &str) -> std::result::Result<(), String> {
