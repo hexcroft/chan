@@ -5,6 +5,8 @@ use std::ops::Deref;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::file_identity::{self, NodeId};
+
 pub(super) const PREFIX: &str = ".chan-write-";
 const CREATE_MARKER: &str = "new-";
 const COLLISION_ATTEMPTS: usize = 128;
@@ -89,6 +91,9 @@ pub(crate) struct AtomicWriteTemp<P: Deref<Target = Dir>> {
     parent: P,
     name: Option<String>,
     file: Option<File>,
+    /// The file the exclusive create made, read from its handle: cleanup
+    /// removes the name only while it still holds this file.
+    made: NodeId,
 }
 
 impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
@@ -107,10 +112,21 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
                 OpenOptions::new().read(true).write(true).create_new(true),
             )
         })?;
+        let made = match file_identity::node_of(&file) {
+            Ok(made) => made,
+            Err(error) => {
+                drop(file);
+                if let Err(cleanup) = parent.remove_file(&name) {
+                    tracing::warn!(?name, ?cleanup, "atomic write temporary cleanup failed");
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             parent,
             name: Some(name),
             file: Some(file),
+            made,
         })
     }
 
@@ -152,7 +168,7 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
         // The stage is named by the handle that made it, read before the
         // handle closes; closing before the publication keeps close
         // notifications on the reserved name.
-        let stage = crate::no_replace::PrivateStage::created_as(Path::new(name), self.as_file());
+        let stage = crate::no_replace::PrivateStage::created_as(Path::new(name), self.as_file())?;
         drop(self.file.take());
         crate::no_replace::publish(&self.parent, stage, Path::new(leaf))?;
         self.name = None;
@@ -167,7 +183,7 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
         leaf: &OsStr,
     ) -> io::Result<crate::no_replace::Placed> {
         let name = self.name.as_ref().expect("temporary owns its name");
-        let stage = crate::no_replace::PrivateStage::created_as(Path::new(name), self.as_file());
+        let stage = crate::no_replace::PrivateStage::created_as(Path::new(name), self.as_file())?;
         drop(self.file.take());
         let placed = crate::no_replace::publish_tracked(&self.parent, stage, Path::new(leaf))?;
         self.name = None;
@@ -176,10 +192,25 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
 
     pub(crate) fn close(mut self) -> io::Result<()> {
         drop(self.file.take());
-        self.parent
-            .remove_file(self.name.as_ref().expect("temporary owns its name"))?;
-        self.name = None;
-        Ok(())
+        let name = self.name.take().expect("temporary owns its name");
+        self.remove_own(&name)
+    }
+
+    /// Remove `name` while it still holds the file this temporary made,
+    /// looked at without following a symlink. Another entry there is not
+    /// this temporary's: a publication refused it, or another writer put it
+    /// there. It is left and named in a warning.
+    fn remove_own(&self, name: &str) -> io::Result<()> {
+        match file_identity::file_at(&self.parent, OsStr::new(name))? {
+            Some(now) if now.node() == self.made => self.parent.remove_file(name),
+            _ => {
+                tracing::warn!(
+                    ?name,
+                    "atomic write temporary's name holds another entry, left in place"
+                );
+                Ok(())
+            }
+        }
     }
 }
 
@@ -187,7 +218,7 @@ impl<P: Deref<Target = Dir>> Drop for AtomicWriteTemp<P> {
     fn drop(&mut self) {
         drop(self.file.take());
         if let Some(name) = self.name.take() {
-            if let Err(error) = self.parent.remove_file(&name) {
+            if let Err(error) = self.remove_own(&name) {
                 tracing::warn!(?name, ?error, "atomic write temporary cleanup failed");
             }
         }
@@ -359,6 +390,29 @@ mod tests {
         assert_eq!(dir.read_link(&occupied).unwrap(), Path::new("foreign.md"));
         assert_eq!(dir.read("foreign.md").unwrap(), b"foreign");
         assert_eq!(dir.entries().unwrap().count(), 2);
+    }
+
+    /// Another file renamed over a temporary's name is another writer's:
+    /// neither the drop nor the close of the temporary removes it.
+    #[test]
+    #[cfg(unix)]
+    fn a_temporary_whose_name_another_file_took_leaves_that_file() {
+        for close in [false, true] {
+            let (root, dir) = fixture();
+            let temporary = AtomicWriteTemp::new(&dir, AtomicWriteDestination::Create).unwrap();
+            let name = temporary.name.clone().unwrap();
+            std::fs::write(root.path().join("theirs"), b"theirs").unwrap();
+            std::fs::rename(root.path().join("theirs"), root.path().join(&name)).unwrap();
+
+            if close {
+                temporary.close().unwrap();
+            } else {
+                drop(temporary);
+            }
+
+            assert_eq!(dir.read(&name).unwrap(), b"theirs", "close {close}");
+            assert_eq!(dir.entries().unwrap().count(), 1, "close {close}");
+        }
     }
 
     #[test]

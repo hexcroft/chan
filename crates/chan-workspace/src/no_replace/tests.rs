@@ -817,7 +817,7 @@ mod unix {
 
         let error = publish(
             &dir,
-            PrivateStage::created_as(Path::new(".stage"), &made),
+            PrivateStage::created_as(Path::new(".stage"), &made).unwrap(),
             Path::new("out.txt"),
         )
         .unwrap_err();
@@ -827,6 +827,108 @@ mod unix {
         assert_eq!(snapshot(tmp.path()), tree(&[(".stage", "another")]));
         assert_no_reserved(tmp.path());
         drop(made);
+    }
+
+    /// The file a stage's maker made is the stage, whatever its name holds
+    /// later: a name that holds another file is refused by every arm before
+    /// anything is exposed.
+    #[test]
+    fn a_stage_name_that_no_longer_holds_its_makers_file_is_refused_before_publishing() {
+        for arm in [Arm::Native, Arm::Link, Arm::Copy] {
+            let _forced = hooks::force(arm);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let stage = tmp.path().join(".stage");
+            let mut create = cap_std::fs::OpenOptions::new();
+            create.write(true).create_new(true);
+            // Held open to the end, so the other file cannot reuse its inode.
+            let mut made = dir.open_with(".stage", &create).unwrap();
+            made.write_all(b"staged").unwrap();
+            let staged = PrivateStage::created_as(Path::new(".stage"), &made).unwrap();
+            replace_by_rename(&stage, "another").unwrap();
+
+            let error = publish(&dir, staged, Path::new("out.txt")).unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{arm:?}: {error}");
+            assert_eq!(
+                snapshot(tmp.path()),
+                tree(&[(".stage", "another")]),
+                "{arm:?}"
+            );
+            drop(made);
+        }
+    }
+
+    /// The stage is moved away and a symlink to it put at its name: the
+    /// symlink leads to the very file the maker holds, so only an open that
+    /// refuses to follow it keeps the copy from reading through it.
+    #[test]
+    fn the_copy_arm_reads_nothing_through_a_symlink_to_the_moved_stage() {
+        let _forced = hooks::force(Arm::Copy);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let stage = tmp.path().join(".stage");
+        stdfs::write(&stage, "staged").unwrap();
+        // Held open to the end, so no other file can reuse its inode.
+        let made = dir.open(".stage").unwrap();
+        let moved = at(Point::Publish, {
+            let (stage, elsewhere) = (stage.clone(), tmp.path().join("elsewhere"));
+            move || {
+                stdfs::rename(&stage, elsewhere)?;
+                std::os::unix::fs::symlink("elsewhere", &stage)
+            }
+        });
+
+        let error = publish_tracked(
+            &dir,
+            PrivateStage::created_as(Path::new(".stage"), &made).unwrap(),
+            Path::new("out.txt"),
+        )
+        .unwrap_err();
+
+        assert!(moved.get());
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert_eq!(
+            snapshot(tmp.path()),
+            tree(&[(".stage", "-> elsewhere"), ("elsewhere", "staged")])
+        );
+        assert_no_reserved(tmp.path());
+        drop(made);
+    }
+
+    /// What a claimed stage is comes from one look before anything is
+    /// exposed, not from the name after another writer had a chance at it.
+    #[test]
+    fn the_copy_arm_refuses_another_file_put_at_a_claimed_stage_name() {
+        for tracked in [false, true] {
+            let _forced = hooks::force(Arm::Copy);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let stage = tmp.path().join(".stage");
+            stdfs::write(&stage, "staged").unwrap();
+            // Kept open, so the rival cannot be given the stage's inode.
+            let _held = stdfs::File::open(&stage).unwrap();
+            let rival = Rc::new(Cell::new(0));
+            let swapped = at(Point::Publish, {
+                let (stage, rival) = (stage.clone(), Rc::clone(&rival));
+                move || {
+                    rival.set(replace_by_rename(&stage, "rival")?);
+                    Ok(())
+                }
+            });
+
+            let error = publish_stage_file(&dir, tracked).unwrap_err();
+
+            assert!(swapped.get(), "tracked {tracked}");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+            assert_eq!(ino(&stage), rival.get(), "tracked {tracked}");
+            assert_eq!(
+                snapshot(tmp.path()),
+                tree(&[(".stage", "rival")]),
+                "tracked {tracked}"
+            );
+            assert_no_reserved(tmp.path());
+        }
     }
 
     #[test]

@@ -227,7 +227,7 @@ pub(crate) fn judge(parent: &Dir, leaf: &OsStr) -> Result<FileJudgment, Unjudged
 /// symlink: `ELOOP` by POSIX, `EMLINK` on FreeBSD and `EFTYPE` on the other
 /// BSDs.
 #[cfg(unix)]
-fn names_a_symlink(errno: rustix::io::Errno) -> bool {
+pub(crate) fn names_a_symlink(errno: rustix::io::Errno) -> bool {
     use rustix::io::Errno;
     #[cfg(any(
         target_os = "freebsd",
@@ -257,6 +257,23 @@ pub(crate) fn file_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<FileId>> 
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (parent, leaf);
+        Err(unsupported())
+    }
+}
+
+/// Which entry the open handle `file` is, read from the handle itself.
+pub(crate) fn node_of(file: &cap_std::fs::File) -> io::Result<NodeId> {
+    #[cfg(unix)]
+    {
+        Ok(NodeId::from_metadata(&file.metadata()?))
+    }
+    #[cfg(windows)]
+    {
+        windows::node_of(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
         Err(unsupported())
     }
 }
@@ -324,7 +341,7 @@ mod windows {
             .open(path)
     }
 
-    fn information(file: &std::fs::File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+    fn information(file: &impl AsRawHandle) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
         // SAFETY: an all-zero `BY_HANDLE_FILE_INFORMATION` is a valid value
         // of the plain-data struct the call fills.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -374,6 +391,10 @@ mod windows {
             modified: (written, 0),
             changed: (basic.ChangeTime, 0),
         }))
+    }
+
+    pub(super) fn node_of(file: &impl AsRawHandle) -> io::Result<NodeId> {
+        Ok(node(&information(file)?))
     }
 
     pub(super) fn dir_of(file: &std::fs::File) -> io::Result<Option<NodeId>> {

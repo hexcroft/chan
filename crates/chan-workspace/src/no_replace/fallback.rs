@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt as _};
 
 use super::{Ends, MoveError, Refusal};
-use crate::file_identity::{FileId, NodeId};
+use crate::file_identity::{self, FileId, NodeId};
 use crate::fs_ops::{claim_hidden, with_fresh_name};
 
 /// The errno values the classifiers below read, as one platform numbers
@@ -133,21 +133,35 @@ fn copy_exclusive(
     unlink_stage: bool,
     verify: bool,
 ) -> io::Result<FileId> {
-    // `O_NONBLOCK` so that a FIFO put at the stage name cannot hold the open
-    // forever. A symlink there is followed by the open, and then fails the
-    // identity check below like any other entry that is not the staged file.
-    let mut read = OpenOptions::new();
-    read.read(true).custom_flags(libc::O_NONBLOCK);
-    let mut source = ends.from_dir.open_with(ends.from_leaf, &read)?;
-    let source_meta = source.metadata()?;
-    if NodeId::from_metadata(&source_meta) != made || !source_meta.file_type().is_file() {
-        return Err(io::Error::new(
+    let not_the_stage = || {
+        io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
                 "staged file is no longer the file its writer made: {}",
                 ends.from_leaf.display()
             ),
-        ));
+        )
+    };
+    // One open of the single leaf, which reads nothing through a symlink at
+    // the stage name (`O_NOFOLLOW`) and which a FIFO put there cannot hold
+    // (`O_NONBLOCK`); what it opened is then checked on that same handle.
+    let opened = rustix::fs::openat(
+        ends.from_dir,
+        ends.from_leaf,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    );
+    let mut source = match opened {
+        Ok(fd) => cap_std::fs::File::from_std(std::fs::File::from(fd)),
+        Err(errno) if file_identity::names_a_symlink(errno) => return Err(not_the_stage()),
+        Err(errno) => return Err(errno.into()),
+    };
+    let source_meta = source.metadata()?;
+    if NodeId::from_metadata(&source_meta) != made || !source_meta.file_type().is_file() {
+        return Err(not_the_stage());
     }
     let staged_len = source_meta.len();
     // Owner-only until the bytes are in: the intended mode is set below,

@@ -84,7 +84,6 @@ use std::path::{Path, PathBuf};
 use cap_std::fs::Dir;
 
 use crate::file_identity;
-#[cfg(unix)]
 use crate::file_identity::NodeId;
 
 /// Run the test hook registered at a point of an operation, if any. Expands
@@ -115,9 +114,8 @@ pub(crate) use install::Placed;
 /// writer could be replacing must go to [`move_entry`] instead.
 pub(crate) struct PrivateStage<'a> {
     rel: &'a Path,
-    /// The file the stage's maker holds, when it still had the handle: the
-    /// copy arm refuses a stage name that is no longer that file.
-    #[cfg(unix)]
+    /// The file the stage's maker holds, when it still had the handle: a
+    /// stage name that is no longer that file is refused.
     made: Option<NodeId>,
     known_file: bool,
 }
@@ -127,27 +125,19 @@ impl<'a> PrivateStage<'a> {
     pub(crate) fn claimed(rel: &'a Path) -> Self {
         Self {
             rel,
-            #[cfg(unix)]
             made: None,
             known_file: false,
         }
     }
 
-    /// The stage file at `rel` that the open handle `file` created.
-    pub(crate) fn created_as(rel: &'a Path, file: &cap_std::fs::File) -> Self {
-        #[cfg(unix)]
-        let made = file
-            .metadata()
-            .ok()
-            .map(|meta| NodeId::from_metadata(&meta));
-        #[cfg(not(unix))]
-        let _ = file;
-        Self {
+    /// The stage file at `rel` that the open handle `file` created, which is
+    /// what the stage is from here on, read from the handle itself.
+    pub(crate) fn created_as(rel: &'a Path, file: &cap_std::fs::File) -> io::Result<Self> {
+        Ok(Self {
             rel,
-            #[cfg(unix)]
-            made,
+            made: Some(file_identity::node_of(file)?),
             known_file: true,
-        }
+        })
     }
 }
 
@@ -204,24 +194,31 @@ fn publish_file(
     to: &Path,
     track: bool,
 ) -> io::Result<Placed> {
-    // Read before the entry is exposed: afterwards another writer may have
-    // replaced it, and what is at the name is then no longer this call's.
-    let staged = if track {
-        file_identity::file_at(ends.from_dir, ends.from_leaf)?
-    } else {
-        None
+    // What the stage is comes from this one look, taken before the entry is
+    // exposed: afterwards another writer may have put something else at the
+    // stage name, and what is there is then no longer this call's. A stage
+    // whose maker gave its file must still be that file.
+    let not_the_stage = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "staged file is no longer the file its writer made: {}",
+                stage.rel.display()
+            ),
+        )
     };
+    let staged =
+        file_identity::file_at(ends.from_dir, ends.from_leaf)?.ok_or_else(not_the_stage)?;
+    if stage.made.is_some_and(|made| made != staged.node()) {
+        return Err(not_the_stage());
+    }
     hook!(Publish)?;
     match native_arm(ends) {
         Native::Done(result) => result?,
         Native::Unsupported => {
             #[cfg(unix)]
             {
-                let made = match stage.made {
-                    Some(made) => made,
-                    None => NodeId::from_metadata(&ends.from_dir.symlink_metadata(ends.from_leaf)?),
-                };
-                if let Some(copy) = fallback::publish_file(ends, made, true, track)? {
+                if let Some(copy) = fallback::publish_file(ends, staged.node(), true, track)? {
                     return Ok(if track {
                         Placed::file(to, copy)
                     } else {
@@ -231,14 +228,14 @@ fn publish_file(
             }
             #[cfg(not(unix))]
             {
-                let _ = stage;
                 return Err(no_arm());
             }
         }
     }
-    Ok(match staged {
-        Some(staged) => Placed::placed_file(ends.to_dir, ends.to_leaf, to, &staged),
-        None => Placed::nothing(),
+    Ok(if track {
+        Placed::placed_file(ends.to_dir, ends.to_leaf, to, &staged)
+    } else {
+        Placed::nothing()
     })
 }
 
