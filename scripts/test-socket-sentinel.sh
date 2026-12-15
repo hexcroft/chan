@@ -51,7 +51,16 @@ if ! chmod 0700 "$sentinel" ||
     echo "error: test-socket-sentinel: $sentinel is not an owner-only 0700 directory" >&2
     exit 1
 fi
-if ! touch -t 200001010000 "$sentinel" || ! touch -t 200001020000 "$ref"; then
+# Date the sentinel two minutes in the past and the reference one minute in
+# the past (both in UTC): old enough to outstrip coarse filesystem mtime
+# ticks when an entry is created or removed, yet recent enough that macOS
+# tmpclean or Linux tmpfiles never reaps the empty sentinel across midnight.
+if ! sentinel_ts=$(TZ=UTC date -d '2 minutes ago' +%Y%m%d%H%M.%S 2>/dev/null ||
+    TZ=UTC date -v-2M +%Y%m%d%H%M.%S 2>/dev/null) ||
+    ! ref_ts=$(TZ=UTC date -d '1 minute ago' +%Y%m%d%H%M.%S 2>/dev/null ||
+        TZ=UTC date -v-1M +%Y%m%d%H%M.%S 2>/dev/null) ||
+    ! TZ=UTC touch -t "$sentinel_ts" "$sentinel" ||
+    ! TZ=UTC touch -t "$ref_ts" "$ref"; then
     echo "error: test-socket-sentinel: cannot set the sentinel's timestamps" >&2
     exit 1
 fi
