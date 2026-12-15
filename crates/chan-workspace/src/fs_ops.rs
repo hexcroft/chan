@@ -1657,7 +1657,86 @@ fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         });
     }
     drop(judgment);
+    #[cfg(all(test, target_os = "linux"))]
+    judged_rename_window::open();
     tmp.replace(leaf).map_err(|error| map_cap_err(error, rel))
+}
+
+/// Test-only step in a judged publication just before its rename, so a test
+/// can look at what the process holds open there; the step runs once, on
+/// the thread that set it. Linux only, like the test that reads the
+/// process's descriptors through `/proc/self/fd`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod judged_rename_window {
+    use std::cell::RefCell;
+
+    type Step = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(step: impl FnOnce() + 'static) {
+        STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+    }
+
+    pub(super) fn open() {
+        if let Some(step) = STEP.with(|slot| slot.borrow_mut().take()) {
+            step();
+        }
+    }
+}
+
+/// A test's failure of the directory sync that follows a publication, after
+/// the file took its name: the next publication into a folder set here
+/// answers that failure instead of syncing. A fault is keyed by the folder's
+/// device and inode, so it reaches only writes into that folder, and the
+/// guard [`fail_next`](published_dir_sync_faults::fail_next) returns removes
+/// a fault no publication met. Compiled for this crate's tests and for
+/// downstream test builds that enable `test-hooks`.
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub mod published_dir_sync_faults {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static FAULTS: LazyLock<Mutex<HashSet<(u64, u64)>>> = LazyLock::new(Default::default);
+
+    /// Removes its fault if no publication met it.
+    pub struct FaultGuard((u64, u64));
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            FAULTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Fail the directory sync of the next publication into `folder`.
+    pub fn fail_next(folder: &std::path::Path) -> std::io::Result<FaultGuard> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(folder)?;
+        let key = (meta.dev(), meta.ino());
+        FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key);
+        Ok(FaultGuard(key))
+    }
+
+    /// Whether a fault was set for `dir`, which taking it clears.
+    pub(super) fn take(dir: &cap_std::fs::Dir) -> bool {
+        use cap_std::fs::MetadataExt as _;
+        let Ok(meta) = dir.dir_metadata() else {
+            return false;
+        };
+        FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(meta.dev(), meta.ino()))
+    }
 }
 
 /// How a staged write ends.
@@ -1712,6 +1791,13 @@ fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         return Ok(false);
     }
     ending.publish(tmp, parent, leaf, rel)?;
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    if published_dir_sync_faults::take(parent) {
+        return Err(ChanError::io_with_context(
+            std::io::Error::other("injected directory sync failure"),
+            "fsync dir",
+        ));
+    }
     sync_dir_handle(parent)?;
     Ok(true)
 }
@@ -1804,10 +1890,10 @@ where
 
 /// Stream `feed` into a temporary in the folder `rel` names under `dir`,
 /// sync it and publish it as `publication` says, in one call
-/// ([`publish_in_named_folder`]). A folder that is no longer the one the
+/// ([`publish_in_named_folder`]). A body whose folder is not the one the
 /// path names by then publishes nothing and is
 /// [`ChanError::WriteConflict`], naming the time of the regular file at the
-/// path now, if one is.
+/// path then, if one is.
 #[allow(clippy::too_many_arguments)]
 fn stream_and_publish_in<F>(
     dir: &cap_std::fs::Dir,
@@ -1964,8 +2050,8 @@ impl StagedStream {
         at_publish: &dyn Fn(),
     ) -> Result<bool> {
         // This early look keeps the metadata from being read in a folder
-        // the write no longer belongs to; the look that decides is the one
-        // after the fsync, in `publish_in_named_folder`.
+        // the path does not name; the look that decides is the one after
+        // the fsync, in `publish_in_named_folder`.
         let Some(named) = self.named_folder_in(dir)? else {
             return Ok(false);
         };

@@ -22127,6 +22127,78 @@ mod workspace_upload_ordering_tests {
         }
     }
 
+    /// A replace upload of a path whose first attach holds the path's lock,
+    /// from before the attach's disk read through its insert, waits parked
+    /// with its slot and publishes nothing: the attach reads the file as it
+    /// was. Once the attach lets the path go, the upload takes the lock,
+    /// judges the file, which the attach did not write, and commits.
+    #[tokio::test]
+    async fn a_replace_upload_waits_for_a_first_attach_of_its_path_and_then_commits() {
+        let fx = Fixture::new();
+        std::fs::write(fx.path("a.md"), "original\n").unwrap();
+        let workspace = fx.state.try_workspace().unwrap();
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        fx.state
+            .doc_sessions
+            .test_hold_next_read(crate::doc_sessions::RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+        let attach = tokio::spawn({
+            let state = Arc::clone(&fx.state);
+            async move {
+                state
+                    .doc_sessions
+                    .attach(&workspace, "a.md", "w1", None)
+                    .await
+                    .map(|handle| handle.session().authority_view().0)
+                    .map_err(|error| error.to_string())
+            }
+        });
+        tokio::time::timeout(HANG_GUARD, entered)
+            .await
+            .expect("the attach holds the path before its disk read")
+            .unwrap();
+        let mut upload = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
+        upload.finish(b"upload\n");
+        until("the upload never waited for the attach's lock", || {
+            fx.users("a.md") == 2
+        })
+        .await;
+        assert_eq!(
+            (
+                test_support::lane_counts(&fx.tenant),
+                std::fs::read_to_string(fx.path("a.md")).unwrap(),
+                upload.answer.is_finished(),
+            ),
+            ((1, 0), "original\n".to_string(), false),
+            "(the lane, the file, answered) while the attach holds the path"
+        );
+        let _ = release.send(());
+        let attached = tokio::time::timeout(HANG_GUARD, attach)
+            .await
+            .expect("the attach ends once released")
+            .unwrap();
+        let (status, body) = upload.answer().await;
+        assert_eq!(
+            (
+                attached,
+                status,
+                body["path"].as_str().map(str::to_string),
+                std::fs::read_to_string(fx.path("a.md")).unwrap(),
+            ),
+            (
+                Ok("original\n".to_string()),
+                StatusCode::OK,
+                Some("a.md".to_string()),
+                "upload\n".to_string(),
+            ),
+            "(the text the attach read, the upload's status and path, the file)"
+        );
+        assert_clean(&fx, &[""], "a.md", Some(true)).await;
+    }
+
     /// Two uploads parked on one locked path hold both slots and their
     /// two temporaries; further work queues and the thirty-fifth admission
     /// is refused; a classic write elsewhere completes meanwhile. Once the
@@ -22623,6 +22695,66 @@ mod workspace_upload_ordering_tests {
             "(the failure, the hook fired, refused other than as a taken name, the export \
              permit's active, committing, committed and failed after it, the retry's status, the \
              retry wrote nothing)"
+        );
+    }
+
+    /// A guarded export's create that published its file and then failed to
+    /// sync the folder that took it ends the job as a failure, never as
+    /// nothing published: the file is there, the job is ended, and a retry
+    /// under the same id is refused and writes nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_guarded_export_whose_folder_sync_fails_after_publication_stays_terminal() {
+        let fx = Fixture::new();
+        let (id, job) = fx.export("out.pdf");
+        let _fault =
+            chan_workspace::fs_ops::published_dir_sync_faults::fail_next(fx.root.path()).unwrap();
+        let mut create = Upload::start(
+            &fx.state,
+            Target::Create {
+                dir: "",
+                name: "out.pdf",
+            },
+            headers(Some(&id), None),
+        );
+        create.finish(b"%PDF-first");
+        let (status, body) = create.answer().await;
+        let published = std::fs::read(fx.path("out.pdf")).ok();
+        let terminal = permit(&job);
+        let mut retry = Upload::start(
+            &fx.state,
+            Target::Replace("out.pdf"),
+            headers(Some(&id), None),
+        );
+        retry.finish(b"%PDF-retry");
+        let (retried, retry_body) = retry.answer().await;
+        assert_clean(&fx, &[""], "out.pdf", None).await;
+        assert_eq!(
+            (
+                status,
+                body["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("injected directory sync failure")),
+                published,
+                terminal,
+                retried,
+                retry_body["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("export job retired")),
+                std::fs::read(fx.path("out.pdf")).ok(),
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                true,
+                Some(b"%PDF-first".to_vec()),
+                (false, false, false, true),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                true,
+                Some(b"%PDF-first".to_vec()),
+            ),
+            "(the create's status, failed at the folder's sync, the file after it, the export \
+             permit's active, committing, committed and failed after it, the retry's status, \
+             refused by the ended job, the file after the retry)"
         );
     }
 }

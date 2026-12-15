@@ -731,9 +731,9 @@ impl RootedFs {
     /// file as `publication` says: a
     /// [`fs_ops::Publication::CreateOnly`] write is
     /// [`ChanError::WriteConflict`] where an entry has the file's name by
-    /// its rename, which keeps that entry. Any write whose folder is no
-    /// longer the one its path names once the body is synced publishes
-    /// nothing and is `WriteConflict` too.
+    /// its rename, which keeps that entry. Any write whose folder is not
+    /// the one its path names once the body is synced publishes nothing
+    /// and is `WriteConflict` too.
     pub(crate) fn write_atomic_stream_as<F>(
         &self,
         rel: &str,
@@ -780,7 +780,7 @@ impl RootedFs {
     /// temporary beside the target, takes the name by a rename that refuses
     /// an existing destination ([`fs_ops::Publication::CreateNew`]). An
     /// entry that took the name meanwhile is kept and the write is
-    /// `PathAlreadyExists`; a folder that is no longer the one the path
+    /// `PathAlreadyExists`; a body whose folder is not the one the path
     /// names by then publishes nothing and is [`ChanError::WriteConflict`].
     /// The `judged_publish_hooks` hook of the target runs just before that
     /// last look at the folder and the rename.
@@ -1580,8 +1580,8 @@ impl RootedFs {
     /// ([`fs_ops::Publication::CreateNew`]), so a reader sees no file or the
     /// whole content, never a prefix of it. Either way an entry that took
     /// the name after the preflight, however recently, is kept untouched
-    /// and the answer is `PathAlreadyExists`; content whose folder is no
-    /// longer the one the path names when it publishes is
+    /// and the answer is `PathAlreadyExists`; content whose folder is not
+    /// the one the path names when it publishes is
     /// [`ChanError::WriteConflict`].
     pub(crate) fn create_text_new(&self, rel: &str, content: &str) -> Result<()> {
         // A capability directory can outlive a root renamed or unlinked away.
@@ -1659,6 +1659,8 @@ impl RootedFs {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(map_cap_err(error, &rel_path)),
         }
+        #[cfg(test)]
+        parents_window::open();
         if let Some(parent) = rel_path.parent() {
             if !parent.as_os_str().is_empty() {
                 dir.create_dir_all(parent)
@@ -4018,6 +4020,31 @@ mod copy_window {
     }
 }
 
+/// Test-only step in `create_dir_new` after its look at the leaf and before
+/// it makes the folders above it. A test installs a closure here to put an
+/// entry on the way, after the look found the leaf free; the closure runs
+/// once, on the thread that set it.
+#[cfg(test)]
+mod parents_window {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn set(hook: impl FnOnce() + 'static) {
+        HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn open() {
+        if let Some(hook) = HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+}
+
 /// Test-only marker at the exclusive claim in `create_text_new`. A test
 /// installs a closure here to learn whether a create reached the claim, which
 /// is how it tells a preflight that refused first from one that ran after the
@@ -4767,6 +4794,7 @@ mod create_and_judged_tests {
     }
 
     /// The path every write whose folder is swapped writes.
+    #[cfg(unix)]
     const SWAPPED: &str = "notes/a.md";
 
     /// A write of [`SWAPPED`] holding "mine", through one facade in one
@@ -5154,6 +5182,91 @@ mod create_and_judged_tests {
             };
             assert_eq!(std::fs::read_to_string(kept).unwrap(), "theirs");
         }
+    }
+
+    /// A file put where a folder above a new directory should be, after the
+    /// directory create found its leaf free and before it makes the folders,
+    /// is reported as the error that folder meets, never as a taken leaf.
+    #[test]
+    fn create_dir_new_reports_a_file_put_on_the_way_after_its_look_as_the_folders_error() {
+        let (root, rooted) = fixture();
+        let placed = Arc::new(AtomicBool::new(false));
+        parents_window::set({
+            let (placed, file) = (Arc::clone(&placed), root.path().join("a"));
+            move || {
+                std::fs::write(file, "theirs").expect("write theirs");
+                placed.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let result = rooted.create_dir_new("a/b/leaf");
+
+        assert!(fired(&placed), "the step ran");
+        assert!(
+            matches!(&result, Err(error) if !matches!(error, ChanError::PathAlreadyExists(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a")).unwrap(),
+            "theirs"
+        );
+    }
+
+    /// The descriptors this process has open on the file whose device and
+    /// inode are `node`, by every entry of `/proc/self/fd`.
+    #[cfg(target_os = "linux")]
+    fn descriptors_on(node: (u64, u64)) -> Vec<String> {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::read_dir("/proc/self/fd")
+            .expect("read /proc/self/fd")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                std::fs::metadata(entry.path()).is_ok_and(|meta| (meta.dev(), meta.ino()) == node)
+            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A judged replace has closed the handle that pins the judged file
+    /// once it reaches its rename, so the rename never meets an open handle
+    /// of the file it replaces. Every descriptor of the process is looked at
+    /// there for one open on the judged file's inode. Nothing in the test
+    /// opens that file, and its folder is this test's alone, so the
+    /// judgment's handle is the only one that can be found: the look finds
+    /// exactly that one right after the judgment, and none at the rename.
+    /// A descriptor number reused by another file meanwhile is not on that
+    /// inode and is not counted.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_judged_replace_has_closed_the_judgments_handle_when_it_renames() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (root, rooted, target) = judged_fixture();
+        let meta = std::fs::metadata(&target).unwrap();
+        let judged = (meta.dev(), meta.ino());
+        let judgment = rooted.judge_file("j.txt").unwrap();
+        let while_held = descriptors_on(judged);
+        let staged = rooted
+            .stage_atomic_stream("j.txt", AtomicWriteKind::Bytes, write_chunk("after!!"))
+            .unwrap();
+        let at_rename = std::rc::Rc::new(std::cell::RefCell::new(None));
+        fs_ops::judged_rename_window::set({
+            let at_rename = std::rc::Rc::clone(&at_rename);
+            move || *at_rename.borrow_mut() = Some(descriptors_on(judged))
+        });
+
+        rooted.commit_staged_judged(staged, judgment).unwrap();
+
+        assert_eq!(
+            (
+                while_held.len(),
+                at_rename.borrow().clone(),
+                std::fs::read_to_string(&target).unwrap()
+            ),
+            (1, Some(Vec::new()), "after!!".to_string()),
+            "(the judged file's descriptors while the judgment is held, at the rename, the file)"
+        );
+        assert_eq!(temporaries(root.path()), Vec::<String>::new());
     }
 
     /// The file every judged replace below targets: seven bytes, so each
