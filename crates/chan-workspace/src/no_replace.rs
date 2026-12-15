@@ -690,6 +690,9 @@ pub(crate) mod hooks {
         DirWindow,
         /// A directory install, before each file is placed.
         InstallFile,
+        /// A file just given its name by a rename or a link, before the look
+        /// that identifies it as the staged file.
+        Placed,
         /// A directory install that failed, before it withdraws.
         InstallFailed,
         /// A withdrawal, between the look at a placed file and taking it.

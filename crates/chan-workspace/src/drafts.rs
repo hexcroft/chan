@@ -1691,6 +1691,46 @@ mod tests {
         new_directory_replaced_before_it_settles(Arm::Native, Point::Promoted);
     }
 
+    /// Rename a file holding `text` over `target`, as an editor saves one.
+    fn replace_file(target: PathBuf, text: &'static str) -> impl FnOnce() -> std::io::Result<()> {
+        move || {
+            let sibling = target.with_extension("theirs");
+            fs::write(&sibling, text)?;
+            fs::rename(sibling, target)
+        }
+    }
+
+    /// Another file is renamed over a single-file promotion's target right
+    /// after the publication gave it its name, before the look that
+    /// identifies it: nothing proves the promoted file is there, so the
+    /// promotion is refused and the other file kept.
+    fn single_file_replaced_right_after_its_placement(arm: Arm) {
+        let case = format!("{arm:?}");
+        let _arm = hooks::force(arm);
+        let fx = Fixture::new(&NOTE);
+        let replaced = at(
+            Point::Placed,
+            replace_file(fx.at("notes/note.md"), "theirs"),
+        );
+
+        let error = fx.promote("notes/note.md").unwrap_err();
+
+        assert!(replaced.get(), "{case}: the other writer never acted");
+        assert_conflict(&error, &case);
+        assert_eq!(
+            snapshot(&fx.at("notes")),
+            tree(&[("note.md", "theirs")]),
+            "{case}"
+        );
+        fx.assert_draft_kept(&NOTE, &case);
+        fx.assert_nothing_staged(&case);
+    }
+
+    #[test]
+    fn a_single_file_promotion_refuses_a_file_replaced_right_after_its_placement() {
+        single_file_replaced_right_after_its_placement(Arm::Native);
+    }
+
     #[test]
     fn a_single_file_promotion_whose_file_is_replaced_before_it_settles_keeps_the_draft() {
         let fx = Fixture::new(&NOTE);
@@ -1922,6 +1962,47 @@ mod tests {
             );
             fx.assert_draft_kept(&NOTE_WITH_MEDIA, "nested");
             fx.assert_nothing_staged("nested");
+        }
+
+        #[test]
+        fn a_single_file_promotion_through_the_link_arm_refuses_a_file_replaced_right_after_its_link(
+        ) {
+            single_file_replaced_right_after_its_placement(Arm::Link);
+        }
+
+        /// Another file is renamed over a file the install just linked into
+        /// place, before the look that identifies it: the install fails and
+        /// takes back what it placed before, and the other file stays.
+        #[test]
+        fn a_directory_install_refuses_a_file_replaced_right_after_its_link() {
+            for (placed_before, replaced) in [(0, "draft.md"), (1, "image.png")] {
+                let case = format!("{replaced} replaced");
+                let _arm = hooks::force(Arm::Link);
+                let fx = Fixture::new(&NOTE_WITH_MEDIA);
+                let earlier: Vec<_> = (0..placed_before)
+                    .map(|_| at(Point::Placed, || Ok(())))
+                    .collect();
+                let fired = at(
+                    Point::Placed,
+                    replace_file(fx.at("notes/bundle").join(replaced), "theirs"),
+                );
+
+                let error = fx.promote("notes/bundle").unwrap_err();
+
+                assert!(
+                    fired.get() && earlier.iter().all(|fired| fired.get()),
+                    "{case}: the other writer never acted"
+                );
+                assert_conflict(&error, &case);
+                let kept = format!("bundle/{replaced}");
+                assert_eq!(
+                    snapshot(&fx.at("notes")),
+                    tree(&[(kept.as_str(), "theirs")]),
+                    "{case}"
+                );
+                fx.assert_draft_kept(&NOTE_WITH_MEDIA, &case);
+                fx.assert_nothing_staged(&case);
+            }
         }
 
         fn mkfifo(path: &Path) -> std::io::Result<()> {

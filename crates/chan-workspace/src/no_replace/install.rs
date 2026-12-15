@@ -265,13 +265,16 @@ fn place_below(
         };
         let copy = super::fallback::publish_file(&child, staged.node(), true, true)
             .map_err(|error| taken(error, rel))?;
+        // A file that is not the staged one at the look right after its link
+        // is not known to be this install's: the install cannot vouch for
+        // its tree and stops.
         let now = match copy {
-            Some(copy) => Some(copy),
-            None => looked_at_once(to_dir, leaf, staged),
+            Some(copy) => copy,
+            None => {
+                looked_at_once(to_dir, leaf, staged).ok_or_else(|| super::moved(to.join(rel)))?
+            }
         };
-        if let Some(now) = now {
-            placed.files.push((rel.clone(), now));
-        }
+        placed.files.push((rel.clone(), now));
     }
     Ok(())
 }
@@ -319,6 +322,7 @@ fn make_dirs(
 /// file, unwritten; one that is not is no longer this publication's and is
 /// never withdrawn.
 fn looked_at_once(to_dir: &Dir, to_leaf: &OsStr, staged: &FileId) -> Option<FileId> {
+    let _ = hook!(Placed);
     match file_at(to_dir, to_leaf) {
         Ok(Some(now)) if now.same_file_unwritten(staged) => Some(now),
         _ => None,
@@ -339,8 +343,14 @@ pub(crate) struct Placed {
 
 #[derive(Debug)]
 enum Top {
+    /// An untracked publication's receipt.
     Nothing,
     File(FileId),
+    /// A tracked file publication whose name, at the look right after the
+    /// placement, held something other than the staged file: what is there
+    /// is not known to be this publication's, so it is neither settled nor
+    /// withdrawn.
+    Unproven,
     Dir(PlacedDir),
 }
 
@@ -373,11 +383,15 @@ impl Placed {
     }
 
     /// The file a rename or a link just gave the name `to`, which `staged`
-    /// identified in its stage.
+    /// identified in its stage; [`Top::Unproven`] when the name no longer
+    /// holds it at the look right after.
     pub(super) fn placed_file(to_dir: &Dir, to_leaf: &OsStr, to: &Path, staged: &FileId) -> Self {
         match looked_at_once(to_dir, to_leaf, staged) {
             Some(now) => Self::file(to, now),
-            None => Self::nothing(),
+            None => Self {
+                to: to.to_path_buf(),
+                top: Top::Unproven,
+            },
         }
     }
 
@@ -391,17 +405,19 @@ impl Placed {
     /// unwritten; each of those directories is synced after what is below
     /// it, and the top last. Syncing the directory that holds the top-level
     /// name is the caller's. A mismatch is a [`super::moved`] error naming
-    /// the path, and nothing after it is synced. At most one handle per
-    /// level of the tree is open at a time.
+    /// the path, and nothing after it is synced; so is a file publication
+    /// that could not be identified right after it was placed. At most one
+    /// handle per level of the tree is open at a time.
     pub(crate) fn settle(&self, base: &Dir) -> io::Result<()> {
         let moved = || super::moved(self.to.clone());
         let (parent, leaf) = match &self.top {
             Top::Nothing => return Ok(()),
+            Top::Unproven => return Err(moved()),
             _ => split(base, &self.to).map_err(|error| gone_or(error, moved))?,
         };
         let parent = parent.as_ref().unwrap_or(base);
         match &self.top {
-            Top::Nothing => Ok(()),
+            Top::Nothing | Top::Unproven => Ok(()),
             Top::File(file) => match file_at(parent, leaf) {
                 Ok(Some(now)) if now.same_file_unwritten(file) => Ok(()),
                 Ok(_) => Err(moved()),
@@ -433,6 +449,10 @@ impl Placed {
         let Self { to, top } = self;
         let (parent, leaf) = match &top {
             Top::Nothing => return,
+            Top::Unproven => {
+                tracing::warn!(path = %to.display(), "published entry kept: it was never identified as this publication's");
+                return;
+            }
             _ => match split(base, &to) {
                 Ok(split) => split,
                 Err(error) => {
@@ -443,7 +463,7 @@ impl Placed {
         };
         let parent = parent.as_ref().unwrap_or(base);
         match top {
-            Top::Nothing => {}
+            Top::Nothing | Top::Unproven => {}
             Top::File(file) => withdraw_file(parent, leaf, &to, &file),
             Top::Dir(placed) => {
                 placed.withdraw_below(&to);
