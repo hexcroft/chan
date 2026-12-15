@@ -5524,7 +5524,8 @@ pub(crate) fn open_path(
         }
         Err(_) => None,
     };
-    let command = if let Some(stat) = stat {
+    // What an entry at `rel` opens as.
+    let open_existing = |stat: &chan_workspace::FileStat| {
         if stat.is_dir {
             WindowCommand::OpenBrowser {
                 focus,
@@ -5553,21 +5554,39 @@ pub(crate) fn open_path(
                 destination: destination.clone(),
             }
         }
+    };
+    let command = if let Some(stat) = stat {
+        open_existing(&stat)
     } else {
         // Nonexistent path: create it empty and open it, for ANY name (not
-        // just `.md`). `write_text`'s own editable-text gate bounds what may
+        // just `.md`). The create's own editable-text gate bounds what may
         // be created -- a known-text name (.txt/.py/.log/...) succeeds, a
-        // binary-class name is refused there. Note the write before it lands
-        // so the watcher can forward its Created event with this window as
-        // the writer (see files.rs::api_write_file).
-        self_writes.note_from(&rel, Some(window_id));
-        workspace
-            .write_text(&rel, "")
-            .map_err(|e| format!("create {rel}: {e}"))?;
-        WindowCommand::OpenFile {
-            focus,
-            path: rel.clone(),
-            destination: destination.clone(),
+        // binary-class name is refused there. The write is reserved before
+        // it lands so the watcher can forward its Created event with this
+        // window as the writer (see files.rs::api_write_file), and withdrawn
+        // when nothing was created.
+        let reservation = self_writes.reserve_from(&rel, Some(window_id));
+        #[cfg(all(test, unix))]
+        tests::open_path_before_create(&rel);
+        // The create is exclusive: an entry another program made since the
+        // stat is kept, never emptied, and opened as what it is.
+        match workspace.create_file(&rel, "") {
+            Ok(()) => WindowCommand::OpenFile {
+                focus,
+                path: rel.clone(),
+                destination: destination.clone(),
+            },
+            Err(chan_workspace::ChanError::PathAlreadyExists(_)) => {
+                self_writes.cancel(reservation);
+                let stat = workspace
+                    .stat(&rel)
+                    .map_err(|e| format!("cannot open {rel}: {e}"))?;
+                open_existing(&stat)
+            }
+            Err(error) => {
+                self_writes.cancel(reservation);
+                return Err(format!("create {rel}: {error}"));
+            }
         }
     };
 
@@ -9448,6 +9467,173 @@ mod tests {
             .expect("window command json");
         assert_eq!(frame["command"], "open_file");
         assert_eq!(frame["path"], "notes/foo.log");
+    }
+
+    type OpenPathStep = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static OPEN_PATH_BEFORE_CREATE: std::cell::RefCell<Option<(String, OpenPathStep)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `step` once, on this thread, in the next `open_path` that is
+    /// about to create `rel`: after its stat found nothing there and before
+    /// its create.
+    fn at_open_path_create(rel: &str, step: impl FnOnce() + 'static) {
+        OPEN_PATH_BEFORE_CREATE
+            .with(|slot| *slot.borrow_mut() = Some((rel.to_string(), Box::new(step))));
+    }
+
+    pub(super) fn open_path_before_create(rel: &str) {
+        let step = OPEN_PATH_BEFORE_CREATE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            match slot.take() {
+                Some((armed, step)) if armed == rel => Some(step),
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        });
+        if let Some(step) = step {
+            step();
+        }
+    }
+
+    /// A missing path that another program makes between `open_path`'s
+    /// stat and its create is opened as what it is, never emptied: a text
+    /// file keeps its bytes and opens in the editor, and a directory is
+    /// entered. The create's watcher note is withdrawn in each case, since
+    /// the open wrote nothing.
+    #[test]
+    fn open_path_opens_an_entry_made_after_its_stat_as_what_it_is() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (rel, entry) in [("late.md", "text"), ("late-dir.md", "directory")] {
+            let (_cfg, root, workspace) = test_workspace();
+            let self_writes = crate::self_writes::SelfWrites::new();
+            let (tx, mut rx) = broadcast::channel(4);
+            let (session_registry, _guard) = live_window("window-a");
+            let path = root.path().join(rel);
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            at_open_path_create(rel, {
+                let fired = std::rc::Rc::clone(&fired);
+                let path = path.clone();
+                move || {
+                    fired.set(true);
+                    match entry {
+                        "text" => std::fs::write(&path, "# theirs\n").expect("text"),
+                        _ => std::fs::create_dir(&path).expect("directory"),
+                    }
+                }
+            });
+
+            let opened = open_path(
+                &workspace,
+                &self_writes,
+                "window-a",
+                &path,
+                None,
+                false,
+                chan_library::MissingPath::Create,
+                &session_registry,
+                &tx,
+            );
+
+            let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
+                .expect("window command json");
+            let kept = if path.is_dir() {
+                Vec::new()
+            } else {
+                std::fs::read(&path).expect("kept file")
+            };
+            answers.push((
+                rel,
+                fired.get(),
+                opened.is_ok(),
+                frame["command"].clone(),
+                frame["path"].clone(),
+                frame["select"].clone(),
+                frame["enter"].clone(),
+                kept,
+                self_writes.origin(rel),
+            ));
+            let (command, enter, kept) = match entry {
+                "text" => ("open_file", Value::Null, b"# theirs\n".to_vec()),
+                _ => ("open_browser", Value::Bool(true), Vec::new()),
+            };
+            expected.push((
+                rel,
+                true,
+                true,
+                Value::from(command),
+                Value::from(rel),
+                Value::Null,
+                enter,
+                kept,
+                crate::self_writes::SelfWriteOrigin::Unnoted,
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the path, the step ran, opened, the command, its path, select, enter, the bytes \
+             kept, the watcher note)"
+        );
+    }
+
+    /// A create the editable-text gate refuses withdraws its watcher note,
+    /// and `MissingPath::Refuse` never reaches the create.
+    #[test]
+    fn open_path_withdraws_the_note_of_a_create_that_failed() {
+        let (_cfg, root, workspace) = test_workspace();
+        let self_writes = crate::self_writes::SelfWrites::new();
+        let (tx, mut rx) = broadcast::channel(4);
+        let (session_registry, _guard) = live_window("window-a");
+
+        let refused = open_path(
+            &workspace,
+            &self_writes,
+            "window-a",
+            &root.path().join("missing.png"),
+            None,
+            false,
+            chan_library::MissingPath::Create,
+            &session_registry,
+            &tx,
+        )
+        .expect_err("a binary-class name is not created");
+        assert!(refused.starts_with("create missing.png:"), "{refused}");
+        assert_eq!(
+            self_writes.origin("missing.png"),
+            crate::self_writes::SelfWriteOrigin::Unnoted
+        );
+
+        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+        at_open_path_create("fresh.md", {
+            let fired = std::rc::Rc::clone(&fired);
+            move || fired.set(true)
+        });
+        open_path(
+            &workspace,
+            &self_writes,
+            "window-a",
+            &root.path().join("fresh.md"),
+            None,
+            false,
+            chan_library::MissingPath::Refuse,
+            &session_registry,
+            &tx,
+        )
+        .expect_err("a missing path is refused");
+        assert!(!fired.get(), "a refused open reached the create");
+        open_path_before_create("fresh.md");
+        assert!(fired.get());
+        assert!(!root.path().join("fresh.md").exists());
+        assert_eq!(
+            self_writes.origin("fresh.md"),
+            crate::self_writes::SelfWriteOrigin::Unnoted
+        );
+        assert!(rx.try_recv().is_err(), "no window command may queue");
     }
 
     fn test_workspace() -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>) {

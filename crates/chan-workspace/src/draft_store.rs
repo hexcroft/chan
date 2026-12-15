@@ -29,24 +29,28 @@
 //! window uses a distinct draft file root. `drafts-trash` and
 //! `drafts-staging` are lowercase machine state.
 //!
-//! A workspace store's creates and promotions never leave a half-made or a
-//! half-removed draft in `Drafts/`. A new draft is built under
-//! `drafts-staging/` (its marker, then its seeded primary) and
-//! published by one rename that refuses an existing name, and a promotion
-//! retires its source into `drafts-staging/` by one rename before removing
-//! it, so the list, the preflight and name allocation, which read `Drafts/`
-//! without a lock, see a draft complete or not at all. The two directories
-//! are siblings under the canonical store root, so the rename is atomic
-//! within one filesystem (`RENAME_NOREPLACE` on Linux, `RENAME_EXCL` on
-//! macOS) or one volume (`MoveFileExW` on Windows), unless one of the names
-//! is a mount point; then the rename answers `EXDEV` or
+//! A store's creates never leave a half-made draft in `Drafts/`, and a
+//! workspace store's promotions never leave a half-removed one. A new draft
+//! is built under `drafts-staging/` (a workspace store's marker, then its
+//! seeded primary) and published by one rename that refuses an existing
+//! name, and a workspace promotion retires its source into
+//! `drafts-staging/` by one rename before removing it, so the list, the
+//! preflight and name allocation, which read `Drafts/` without a lock, see a
+//! draft complete or not at all. Nothing is ever staged inside `Drafts/`.
+//! The two directories are siblings under the canonical store root, so the
+//! rename is atomic within one filesystem (`RENAME_NOREPLACE` on Linux,
+//! `RENAME_EXCL` on macOS) or one volume (`MoveFileExW` on Windows), unless
+//! one of the names is a mount point; then the rename answers `EXDEV` or
 //! `ERROR_NOT_SAME_DEVICE` and the create fails and removes its entry,
-//! copying nothing. A filesystem without the no-replace flag takes the
-//! check-then-rename fallback of `no_replace`, where a writer outside chan
-//! that makes an empty `Drafts/<name>` between the check and the rename has
-//! it replaced rather than refused. On Windows a scanner holding a
-//! just-written file open refuses the move, and the create fails the same
-//! way, as a discard's move into `drafts-trash` can.
+//! copying nothing. A filesystem without the no-replace flag publishes the
+//! draft as `no_replace` publishes a directory there: an exclusive `mkdir`
+//! of `Drafts/<name>`, then each staged directory by an exclusive `mkdir`
+//! and each staged file by a link or an exclusive create inside it. A name
+//! another writer took first, even by an empty directory, is refused and
+//! kept, but a reader can list the new draft before its last file. On
+//! Windows a scanner holding a just-written file open refuses the move, and
+//! the create fails the same way, as a discard's move into `drafts-trash`
+//! can.
 //! The trash root is dedicated and flat: entries sit directly under it in
 //! the exact shape `trash::{list,sweep_expired,restore,purge_one}` handle,
 //! and nothing else is ever placed inside (see the layout note in
@@ -78,17 +82,20 @@ const DRAFTS_DIR_NAME: &str = "Drafts";
 /// Dedicated flat trash root for discarded drafts, sibling of `Drafts`.
 const TRASH_DIR_NAME: &str = "drafts-trash";
 
-/// Where a workspace draft is built before it is published into `Drafts/`
-/// and where a promoted draft's source is retired before it is removed.
+/// Where a draft is built before it is published into `Drafts/`, and where
+/// a workspace store's promoted draft's source is retired before it is
+/// removed.
 const STAGING_DIR_NAME: &str = "drafts-staging";
 
-/// Age past which a staging entry is swept when a workspace opens. An entry
-/// that old belongs to a create or a promotion that died with its process:
-/// the sweep runs only inside `Workspace::open`, which holds the workspace's
-/// writer lock, so no other process works in this store meanwhile, and a
-/// reopen in this process waits for the earlier handle's operations to
-/// drain. That, not the age, is why the sweep cannot meet a live operation;
-/// the hour is margin.
+/// Age past which a staging entry is swept when a store opens. An entry
+/// that old belongs to a create or a promotion that died with its process.
+/// A workspace store opens only inside `Workspace::open`, which holds the
+/// workspace's writer lock, so no other process works in the store
+/// meanwhile, and a reopen in this process waits for the earlier handle's
+/// operations to drain: that, not the age, is why its sweep cannot meet a
+/// live operation. A standalone store has no such lock, so there the age is
+/// the guard: a create stages and publishes within one call, far inside the
+/// hour.
 const STAGING_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Trash origin-label prefix for a discarded library draft. `Drafts`, not
@@ -117,7 +124,7 @@ pub struct DraftStore {
     /// first discard.
     trash_dir: PathBuf,
     /// `<root>/drafts-staging`, canonical-rooted. Materializes on the first
-    /// create or promotion of a workspace draft.
+    /// create, or a workspace store's first promotion.
     staging_dir: PathBuf,
     mode: StoreMode,
     write_serial: Mutex<()>,
@@ -201,9 +208,7 @@ impl DraftStore {
             reserved: Mutex::new(HashSet::new()),
         };
         store.sweep_expired();
-        if mode == StoreMode::Workspace {
-            drafts::sweep_staging(&store.staging_dir, STAGING_MAX_AGE);
-        }
+        drafts::sweep_staging(&store.staging_dir, STAGING_MAX_AGE);
         Ok(store)
     }
 
@@ -245,9 +250,10 @@ impl DraftStore {
     /// refuses an existing name moves it into `Drafts/`. Returns the lifetime
     /// ID a workspace store wrote; a standalone store writes none. A name
     /// that is a draft, or is being created in this process, is
-    /// `PathAlreadyExists`, and so is one taken while the draft is built. A
-    /// failure before the rename removes the entry and publishes nothing.
-    pub(crate) fn create_draft(
+    /// `PathAlreadyExists`, and so is one taken while the draft is built,
+    /// whatever took it, which is kept as it is. A failure before the rename
+    /// removes the entry and publishes nothing.
+    pub fn create_draft(
         &self,
         name: &str,
         primary_leaf: &str,
@@ -704,6 +710,89 @@ mod tests {
         assert!(!old.exists(), "an entry two hours old survived the open");
         assert!(fresh.exists(), "the open swept an entry stamped now");
         assert!(foreign.exists(), "the open swept a name it did not make");
+    }
+
+    #[test]
+    fn a_standalone_open_sweeps_staging_entries_older_than_an_hour() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("state");
+        drop(DraftStore::open(&root).unwrap());
+        let staging = root.canonicalize().unwrap().join(STAGING_DIR_NAME);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let old = staging.join(format!("untitled.{}.1.0", now - 2 * 60 * 60));
+        let fresh = staging.join(format!("untitled.{now}.1.1"));
+        let foreign = staging.join("notes");
+        for dir in [&old, &fresh, &foreign] {
+            std::fs::create_dir_all(dir.join("inner")).unwrap();
+        }
+
+        let _reopened = DraftStore::open(&root).unwrap();
+
+        assert!(!old.exists(), "an entry two hours old survived the open");
+        assert!(fresh.exists(), "the open swept an entry stamped now");
+        assert!(foreign.exists(), "the open swept a name it did not make");
+    }
+
+    /// A standalone store builds a draft under `drafts-staging/`, never
+    /// inside `Drafts/`, and a draft directory another writer makes under
+    /// the name meanwhile keeps its own files: the create is
+    /// `PathAlreadyExists` and leaves nothing staged.
+    #[test]
+    fn a_standalone_create_stages_beside_drafts_and_keeps_a_late_draft() {
+        let (_root, store) = store();
+        let staged_in = std::sync::Arc::new(Mutex::new(None));
+        let rival = store.drafts_dir().join("untitled");
+        crate::draft_hold::on_step(store.drafts_dir(), crate::draft_hold::PRIMARY_WRITTEN, {
+            let staged_in = staged_in.clone();
+            let rival = rival.clone();
+            move |entry| {
+                *staged_in.lock().unwrap() = entry.parent().map(Path::to_path_buf);
+                std::fs::create_dir_all(&rival)?;
+                std::fs::write(rival.join("draft.md"), "# rival\n")
+            }
+        });
+
+        let refused = store
+            .create_draft("untitled", "draft.md", "# staged\n")
+            .unwrap_err();
+
+        assert!(
+            matches!(refused, ChanError::PathAlreadyExists(ref name) if name == "untitled"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            staged_in.lock().unwrap().as_deref(),
+            Some(store.staging_dir.as_path())
+        );
+        assert_eq!(
+            std::fs::read_dir(&rival)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["draft.md"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(rival.join("draft.md")).unwrap(),
+            "# rival\n"
+        );
+        assert_eq!(staged(&store), Vec::<String>::new());
+        assert_eq!(
+            store
+                .create_draft("untitled-1", "draft.md", "# staged\n")
+                .unwrap(),
+            None,
+            "a standalone store writes no lifetime marker"
+        );
+        assert_eq!(
+            std::fs::read_dir(store.drafts_dir().join("untitled-1"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["draft.md"]
+        );
     }
 
     #[test]

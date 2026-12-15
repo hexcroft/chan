@@ -498,7 +498,7 @@ impl UploadControl {
         &self,
         bulk: &BulkTransferTenant,
         write: F,
-        map_err: fn(&chan_workspace::ChanError) -> Response,
+        map_err: impl FnOnce(&chan_workspace::ChanError) -> Response,
     ) -> Result<crate::bulk_transfer::BulkJob<T>, Box<Response>>
     where
         T: Send + 'static,
@@ -516,7 +516,7 @@ impl UploadControl {
         &self,
         bulk: &BulkTransferTenant,
         stage: F,
-        map_err: fn(&chan_workspace::ChanError) -> Response,
+        map_err: impl FnOnce(&chan_workspace::ChanError) -> Response,
     ) -> Result<crate::bulk_transfer::BulkJob<Staged<S, T>>, Box<Response>>
     where
         S: Send + 'static,
@@ -528,7 +528,7 @@ impl UploadControl {
 
     fn admit<X>(
         &self,
-        map_err: fn(&chan_workspace::ChanError) -> Response,
+        map_err: impl FnOnce(&chan_workspace::ChanError) -> Response,
         submit: impl FnOnce() -> Result<crate::bulk_transfer::BulkJob<X>, BulkFull>,
     ) -> Result<crate::bulk_transfer::BulkJob<X>, Box<Response>> {
         // The same mutex covers the pre-admission flag and capability install.
@@ -1173,8 +1173,18 @@ fn terminal_upload_stream_sync(
     temp.as_file()
         .sync_all()
         .map_err(|error| chan_workspace::ChanError::io_with_context(error, "fsync tmp"))?;
-    temp.persist_noclobber(&target)
-        .map_err(|error| chan_workspace::ChanError::from(error.error))?;
+    #[cfg(test)]
+    tests::before_persist(&target);
+    // The look above is an early refusal only. The rename refuses a name
+    // another writer took since, which keeps that entry and answers the
+    // taken name, as the look does; the temporary goes with the error.
+    temp.persist_noclobber(&target).map_err(|error| {
+        if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+            chan_workspace::ChanError::PathAlreadyExists(target.display().to_string())
+        } else {
+            chan_workspace::ChanError::from(error.error)
+        }
+    })?;
     // Post-commit: `persist_noclobber` already renamed the file into place, so
     // a failed directory fsync means the dirent may not survive a power loss,
     // not that the upload did not happen. Failing the response here reports
@@ -2912,5 +2922,199 @@ mod tests {
             names.iter().any(|n| n.contains("a.txt")),
             "streamed tar should contain the entries: {names:?}"
         );
+    }
+
+    type PersistStep = Box<dyn FnOnce() + Send>;
+
+    static BEFORE_PERSIST: Mutex<Vec<(PathBuf, PersistStep)>> = Mutex::new(Vec::new());
+
+    /// Run `step` once, in the next terminal upload of `target`, after the
+    /// upload's look at the name and just before its rename.
+    fn at_persist(target: &Path, step: impl FnOnce() + Send + 'static) {
+        BEFORE_PERSIST
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((target.to_path_buf(), Box::new(step)));
+    }
+
+    pub(super) fn before_persist(target: &Path) {
+        let step = {
+            let mut pending = BEFORE_PERSIST
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending
+                .iter()
+                .position(|(path, _)| path == target)
+                .map(|index| pending.swap_remove(index).1)
+        };
+        if let Some(step) = step {
+            step();
+        }
+    }
+
+    /// A multipart body naming `dir` and one file part `name` holding
+    /// `content`.
+    fn dir_and_file_body(boundary: &str, dir: &str, name: &str, content: &str) -> String {
+        format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"dir\"\r\n\r\n\
+             {dir}\r\n\
+             --{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n\
+             {content}\r\n\
+             --{boundary}--\r\n"
+        )
+    }
+
+    fn upload_request(uri: &str, boundary: &str, body: String) -> axum::http::Request<Body> {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A step that records it ran and then writes `bytes` at `path`, as a
+    /// writer outside chan would.
+    fn write_rival(
+        fired: &Arc<std::sync::atomic::AtomicBool>,
+        path: &Path,
+        bytes: &'static [u8],
+    ) -> impl FnOnce() + Send + 'static {
+        let fired = Arc::clone(fired);
+        let path = path.to_path_buf();
+        move || {
+            fired.store(true, std::sync::atomic::Ordering::SeqCst);
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
+    /// An upload into a directory of this uid's filesystem whose name
+    /// another writer takes after the upload's look and before its rename,
+    /// on the terminal tenant's `cs upload` lane and on a workspace's
+    /// `?root=filesystem` lane: 409 with the taken name, the file that took
+    /// it kept, and no temporary left.
+    #[tokio::test]
+    async fn a_filesystem_upload_that_loses_its_name_keeps_the_winner_and_answers_409() {
+        use tower::ServiceExt;
+
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for lane in ["terminal", "root=filesystem"] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("late.bin");
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            at_persist(&target, write_rival(&fired, &target, b"theirs"));
+            let boundary = "terminal-lost-race";
+            let body = dir_and_file_body(
+                boundary,
+                &dir.path().display().to_string(),
+                "late.bin",
+                "mine",
+            );
+            let response = match lane {
+                "terminal" => post_terminal_upload(boundary, body).await,
+                _ => {
+                    let cfg = tempfile::tempdir().unwrap();
+                    let root = tempfile::tempdir().unwrap();
+                    let library =
+                        chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+                    library.register_workspace(root.path()).unwrap();
+                    let workspace = library.open_workspace(root.path()).unwrap();
+                    let state = Arc::new(crate::state::test_support::workspace_app_state(
+                        library,
+                        root.path().to_path_buf(),
+                        workspace,
+                    ));
+                    crate::router(state)
+                        .oneshot(upload_request(
+                            "/api/fs/upload?root=filesystem",
+                            boundary,
+                            body,
+                        ))
+                        .await
+                        .unwrap()
+                }
+            };
+            let status = response.status();
+            let error = error_body(response).await;
+            answers.push((
+                lane,
+                fired.load(std::sync::atomic::Ordering::SeqCst),
+                status,
+                error,
+                std::fs::read(&target).unwrap(),
+                names_in(dir.path()),
+            ));
+            expected.push((
+                lane,
+                true,
+                StatusCode::CONFLICT,
+                format!("path already exists: {}", target.display()),
+                b"theirs".to_vec(),
+                vec!["late.bin".to_string()],
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the lane, the step ran, the status, the error, the file, the directory's names)"
+        );
+    }
+
+    /// The Files lane of the same route (`?app=files`), whose create
+    /// takes its name only where nothing has it: a name taken just before
+    /// the publication answers 409 with the taken name and keeps the file
+    /// that took it.
+    #[tokio::test]
+    async fn a_files_upload_that_loses_its_name_keeps_the_winner_and_answers_409() {
+        use tower::ServiceExt;
+
+        let fx = crate::routes::standalone_fs::test_fixture::files_fixture();
+        let fs_root = fx
+            .state
+            .standalone_files
+            .as_ref()
+            .unwrap()
+            .fs
+            .root()
+            .to_path_buf();
+        let target = fx.root.join("late.bin");
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _hook = chan_workspace::judged_publish_hooks::set(
+            &fs_root.join("late.bin"),
+            write_rival(&fired, &target, b"theirs"),
+        );
+        let boundary = "files-lost-race";
+        let response = crate::terminal_router(fx.state.clone())
+            .oneshot(upload_request(
+                "/api/fs/upload?app=files",
+                boundary,
+                dir_and_file_body(boundary, "", "late.bin", "mine"),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let error = error_body(response).await;
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            (status, error.as_str()),
+            (StatusCode::CONFLICT, "path already exists: late.bin")
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+        assert_eq!(names_in(&fx.root), ["home", "late.bin"]);
     }
 }

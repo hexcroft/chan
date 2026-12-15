@@ -4434,7 +4434,10 @@ fn create_file_sync(
     #[cfg(test)]
     create_race_window::open();
     if body.is_dir {
-        workspace.create_dir(&body.path)
+        // The look above is an early refusal only: the leaf is made by an
+        // exclusive mkdir, so an entry of any kind that takes the name after
+        // it is kept and the create is `PathAlreadyExists`, never adopted.
+        workspace.create_dir_new(&body.path)
     } else {
         workspace.create_file(&body.path, &body.content.unwrap_or_default())
     }
@@ -4777,16 +4780,17 @@ where
 ///
 /// `write` is the lane's writer, run on the lane with the job's cancellation
 /// signal and the channel's receiving end. `map_err` renders its error, so a
-/// lane with structured refusals of its own keeps them. `destination` names
-/// the upload in the line a stall logs.
-pub(crate) async fn stream_upload_tracked<T, W>(
+/// lane with structured refusals of its own keeps them, and may name what
+/// the lane resolved before admission. `destination` names the upload in the
+/// line a stall logs.
+pub(crate) async fn stream_upload_tracked<T, W, M>(
     bulk: &crate::bulk_transfer::BulkTransferTenant,
     events: Option<tokio::sync::broadcast::Sender<String>>,
     tracking: Option<crate::routes::transfer::TransferTracking>,
     field: Field<'_>,
     destination: String,
     write: W,
-    map_err: fn(&chan_workspace::ChanError) -> Response,
+    map_err: M,
 ) -> Response
 where
     T: Serialize + Send + 'static,
@@ -4796,11 +4800,12 @@ where
         ) -> chan_workspace::Result<T>
         + Send
         + 'static,
+    M: Fn(&chan_workspace::ChanError) -> Response,
 {
-    let fed = feed_upload(events, tracking, field, map_err, |rx, control| {
+    let fed = feed_upload(events, tracking, field, &map_err, |rx, control| {
         let writer = move |cancel: &crate::bulk_transfer::BulkCancel| write(cancel, rx);
         match control {
-            Some(control) => control.submit(bulk, writer, map_err),
+            Some(control) => control.submit(bulk, writer, &map_err),
             None => bulk
                 .submit(writer)
                 .map_err(|error| Box::new(error.into_response())),
@@ -4848,7 +4853,7 @@ async fn feed_upload<X, A>(
     events: Option<tokio::sync::broadcast::Sender<String>>,
     tracking: Option<crate::routes::transfer::TransferTracking>,
     mut field: Field<'_>,
-    map_err: fn(&chan_workspace::ChanError) -> Response,
+    map_err: impl Fn(&chan_workspace::ChanError) -> Response,
     admit: A,
 ) -> Result<FedUpload<X>, Response>
 where
@@ -5264,25 +5269,35 @@ fn workspace_upload_stream_sync(
 /// any other failure answers as it does everywhere.
 fn workspace_upload_refusal(rel: &str, error: &chan_workspace::ChanError) -> Response {
     match error {
-        chan_workspace::ChanError::WriteConflict { current_mtime_ns } => err_code(
-            StatusCode::CONFLICT,
-            format!(
-                "{rel} changed on disk while the upload was received; the file there was kept \
-                 and nothing was written"
-            ),
-            "write_conflict",
-            WriteConflictBody {
-                current_mtime: current_mtime_ns.map(|ns| ns / 1_000_000_000),
-                current_mtime_ns: current_mtime_ns.map(|ns| ns.to_string()),
-                current_authority_version: None,
-                current_authority_epoch: None,
-                disk_conflicted: false,
-                conflict_disk_mtime_ns: None,
-                conflict_disk_side: None,
-            },
-        ),
+        chan_workspace::ChanError::WriteConflict { current_mtime_ns } => {
+            upload_write_conflict(rel, *current_mtime_ns)
+        }
         _ => err_from(error),
     }
+}
+
+/// The write conflict of an upload of `rel` that published nothing because
+/// the path no longer named what the upload was judged or staged against:
+/// 409 `write_conflict`, in a sentence naming the path, with the time of the
+/// file there now. Both tenants' upload lanes answer it.
+pub(super) fn upload_write_conflict(rel: &str, current_mtime_ns: Option<i64>) -> Response {
+    err_code(
+        StatusCode::CONFLICT,
+        format!(
+            "{rel} changed on disk while the upload was received; the file there was kept and \
+             nothing was written"
+        ),
+        "write_conflict",
+        WriteConflictBody {
+            current_mtime: current_mtime_ns.map(|ns| ns / 1_000_000_000),
+            current_mtime_ns: current_mtime_ns.map(|ns| ns.to_string()),
+            current_authority_version: None,
+            current_authority_epoch: None,
+            disk_conflicted: false,
+            conflict_disk_mtime_ns: None,
+            conflict_disk_side: None,
+        },
+    )
 }
 
 /// Runs a test's step in a workspace upload's commit, on the lane worker,
@@ -8833,6 +8848,120 @@ mod write_tests {
             std::fs::read_to_string(root.path().join("note.md")).unwrap(),
             "theirs",
             "the file created inside the window survives"
+        );
+    }
+
+    /// A directory made at the name between the route's look and its
+    /// create is refused, not adopted, and what is inside it stays.
+    #[test]
+    fn create_file_sync_refuses_a_directory_made_inside_the_race_window() {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let workspace = lib.open_workspace(root.path()).unwrap();
+        let theirs = root.path().join("made");
+        create_race_window::set(move || {
+            std::fs::create_dir(&theirs).unwrap();
+            std::fs::write(theirs.join("inner.txt"), "theirs").unwrap();
+        });
+
+        let result = create_file_sync(
+            &workspace,
+            CreateBody {
+                path: "made".to_string(),
+                is_dir: true,
+                content: None,
+                tag: Default::default(),
+            },
+        );
+
+        assert!(
+            matches!(result, Err(chan_workspace::ChanError::PathAlreadyExists(ref path)) if path == "made"),
+            "a directory made after the look must be a conflict: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("made/inner.txt")).unwrap(),
+            "theirs"
+        );
+    }
+
+    /// `POST /api/fs` for a directory refuses a name that a
+    /// file or a directory has, there before the request or taken just
+    /// before the create's mkdir, with 409 and the taken name. The entry is
+    /// kept, a late directory is never adopted, and the create's watcher
+    /// note is withdrawn.
+    #[tokio::test]
+    async fn a_directory_create_refuses_a_taken_name_whatever_holds_it() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (entry, late) in [
+            ("file", false),
+            ("directory", false),
+            ("file", true),
+            ("directory", true),
+        ] {
+            let (_cfg, root, state) = super::doc_divert_tests::divert_app();
+            let path = root.path().join("made");
+            let make = {
+                let path = path.clone();
+                move || match entry {
+                    "file" => std::fs::write(&path, b"theirs").unwrap(),
+                    _ => {
+                        std::fs::create_dir(&path).unwrap();
+                        std::fs::write(path.join("inner.txt"), b"theirs").unwrap();
+                    }
+                }
+            };
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mark = {
+                let fired = Arc::clone(&fired);
+                move || {
+                    fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                    make();
+                }
+            };
+            let _hook = if late {
+                let key = state.try_workspace().unwrap().root().join("made");
+                Some(chan_workspace::judged_publish_hooks::set(&key, mark))
+            } else {
+                mark();
+                None
+            };
+            let (status, body) = super::doc_divert_tests::http(
+                &state,
+                "POST",
+                "/api/fs?w=w-create",
+                r#"{"path":"made","is_dir":true}"#,
+            )
+            .await;
+            let kept = match entry {
+                "file" => std::fs::read(&path).ok(),
+                _ => std::fs::read(path.join("inner.txt")).ok(),
+            };
+            answers.push((
+                entry,
+                late,
+                fired.load(std::sync::atomic::Ordering::SeqCst),
+                status,
+                body["error"].as_str().map(str::to_string),
+                kept,
+                state.self_writes.should_suppress("made"),
+            ));
+            expected.push((
+                entry,
+                late,
+                true,
+                StatusCode::CONFLICT,
+                Some("path already exists: made".to_string()),
+                Some(b"theirs".to_vec()),
+                false,
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the entry, taken late, the step ran, the status, the error, the entry's bytes, \
+             a watcher note left)"
         );
     }
 
