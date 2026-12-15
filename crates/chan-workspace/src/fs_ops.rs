@@ -2153,28 +2153,43 @@ pub(crate) fn map_cap_err(err: std::io::Error, rel: &Path) -> ChanError {
 }
 
 /// The mode and extended attributes of the regular file `leaf`, one name in
-/// `dir`, for a replace to take over. Both are read through one descriptor,
-/// opened without following a final symlink and without blocking on a
-/// special file (`O_NONBLOCK`), so a FIFO put at the name cannot hold the
-/// caller; the descriptor must be a regular file. Anything else at the name,
-/// or a file this process cannot open, captures nothing, as an absent file
-/// does. Platforms without extended attributes capture the mode alone.
+/// `dir`, for a replace to take over. The mode comes from a look at the name
+/// that opens nothing (`lstat` through `dir`), so a file this process cannot
+/// open for reading keeps its mode, as the rename that replaces it needs no
+/// read permission; a name that is not a regular file there, a symlink
+/// included, captures nothing, as an absent file does. The attributes come
+/// from a descriptor opened without following a final symlink and without
+/// blocking (`O_NONBLOCK`), so a FIFO put at the name after the look cannot
+/// hold the caller, and only when that descriptor is a regular file with the
+/// device and inode the look saw. An open that fails, or that finds another
+/// entry, gives no attributes and the looked-at mode. Platforms without
+/// extended attributes capture the mode alone.
 #[cfg(unix)]
 fn capture_metadata_in(dir: &cap_std::fs::Dir, leaf: &Path) -> Option<PreservedMeta> {
+    use cap_std::fs::MetadataExt as _;
     use rustix::fs::{openat, Mode, OFlags};
     use std::os::unix::fs::MetadataExt as _;
 
+    let looked = dir.symlink_metadata(leaf).ok()?;
+    if !looked.is_file() || looked.file_type().is_symlink() {
+        return None;
+    }
     #[cfg(test)]
     capture_window::open();
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = std::fs::File::from(openat(dir, leaf, flags, Mode::empty()).ok()?);
-    let meta = file.metadata().ok()?;
-    if !meta.file_type().is_file() {
-        return None;
-    }
-    let xattrs = read_xattrs_via_fd(&file, leaf);
+    let xattrs = openat(dir, leaf, flags, Mode::empty())
+        .ok()
+        .map(std::fs::File::from)
+        .filter(|file| {
+            file.metadata().is_ok_and(|opened| {
+                opened.file_type().is_file()
+                    && (opened.dev(), opened.ino()) == (looked.dev(), looked.ino())
+            })
+        })
+        .map(|file| read_xattrs_via_fd(&file, leaf))
+        .unwrap_or_default();
     Some(PreservedMeta {
-        mode: meta.mode(),
+        mode: looked.mode(),
         xattrs,
     })
 }
@@ -2184,9 +2199,9 @@ fn capture_metadata_in(_dir: &cap_std::fs::Dir, _leaf: &Path) -> Option<Preserve
     None
 }
 
-/// Test-only step in `capture_metadata_in` just before it opens the file
-/// it reads, so a test can put another entry at the name after every
-/// earlier look; the step runs once, on the thread that set it.
+/// Test-only step in `capture_metadata_in` between its look at the name and
+/// the open it reads attributes through, so a test can put another entry at
+/// the name after the look; the step runs once, on the thread that set it.
 #[cfg(all(test, unix))]
 mod capture_window {
     use std::cell::RefCell;
@@ -2931,10 +2946,100 @@ mod tests {
         );
     }
 
-    /// The mode and extended attributes a replace takes over are read
-    /// through one handle of the file, which cannot block: a regular file
-    /// gives both, and a FIFO put at the name after every earlier look is
-    /// never waited on and gives nothing.
+    /// A replace keeps the mode of a file this process cannot open for
+    /// reading: the rename that replaces it needs no read permission, and
+    /// the mode comes from a look at the name. Staged through a workspace
+    /// and streamed in one call through a standalone root alike.
+    #[cfg(unix)]
+    #[test]
+    fn a_replace_keeps_the_mode_of_a_file_this_process_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_cfg, root, workspace) = workspace_fixture();
+        let mini = crate::MiniWorkspace::open(root.path(), root.path(), 1 << 20).unwrap();
+        let mut answers = Vec::new();
+        for (name, staged) in [("staged.bin", true), ("streamed.bin", false)] {
+            let path = root.path().join(name);
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+            if std::fs::File::open(&path).is_ok() {
+                // A process that reads a mode 0200 file (root) cannot show
+                // what this pins.
+                eprintln!("skipped: this process can read a mode 0200 file");
+                return;
+            }
+            let written = if staged {
+                workspace
+                    .stage_atomic_stream(name, AtomicWriteKind::Bytes, |sink| {
+                        sink.write_chunk(b"new")
+                    })
+                    .and_then(|body| workspace.commit_staged(body))
+            } else {
+                mini.write_atomic_stream(name, AtomicWriteKind::Bytes, |sink| {
+                    sink.write_chunk(b"new")
+                })
+            };
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            answers.push((
+                name,
+                written.is_ok(),
+                format!("{mode:o}"),
+                std::fs::read_to_string(&path).unwrap(),
+            ));
+        }
+        assert_eq!(
+            answers,
+            [
+                ("staged.bin", true, "200".to_string(), "new".to_string()),
+                ("streamed.bin", true, "200".to_string(), "new".to_string()),
+            ],
+            "(the file, written, its mode after the replace, its text)"
+        );
+    }
+
+    /// The attributes a replace takes over come only from the file the
+    /// capture's look saw: another regular file renamed onto the name after
+    /// that look gives none of its attributes, and the looked-at mode is
+    /// kept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn metadata_capture_takes_no_attribute_from_a_file_swapped_in_after_its_look() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("a.txt");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        capture_window::set({
+            let (swapped, path) = (std::rc::Rc::clone(&swapped), path.clone());
+            move || {
+                let other = path.with_file_name("other.txt");
+                std::fs::write(&other, "theirs").unwrap();
+                std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o604)).unwrap();
+                xattr::set(&other, "user.chan.theirs", b"theirs")
+                    .expect("the test filesystem takes user attributes");
+                std::fs::rename(&other, &path).unwrap();
+                swapped.set(true);
+            }
+        });
+
+        let captured = capture_metadata_in(&dir, Path::new("a.txt"))
+            .map(|meta| (format!("{:o}", meta.mode & 0o777), meta.xattrs));
+
+        assert_eq!(
+            (swapped.get(), captured),
+            (true, Some(("640".to_string(), Vec::new()))),
+            "(the file was swapped in, the mode and attributes captured)"
+        );
+    }
+
+    /// The mode and extended attributes a replace takes over: a regular
+    /// file gives both, and a FIFO put at the name after the look is never
+    /// waited on, so the capture keeps the looked-at mode and no attributes.
     #[cfg(unix)]
     #[test]
     fn metadata_capture_reads_a_regular_file_and_never_blocks_on_a_fifo_swapped_in() {
@@ -2980,14 +3085,17 @@ mod tests {
                     assert!(status.success(), "mkfifo: {status}");
                     swapped.store(true, Ordering::SeqCst);
                 });
-                let _ = sent.send(capture_metadata_in(&dir, Path::new("a.txt")).map(|m| m.mode));
+                let _ = sent.send(
+                    capture_metadata_in(&dir, Path::new("a.txt"))
+                        .map(|meta| (format!("{:o}", meta.mode & 0o777), meta.xattrs.len())),
+                );
             }
         });
         match captured.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(mode) => assert_eq!(
-                (swapped.load(Ordering::SeqCst), mode),
-                (true, None),
-                "(the FIFO was swapped in, the mode captured)"
+            Ok(captured) => assert_eq!(
+                (swapped.load(Ordering::SeqCst), captured),
+                (true, Some(("640".to_string(), 0))),
+                "(the FIFO was swapped in, the mode and the number of attributes captured)"
             ),
             Err(_) => {
                 // Release the open the capture is blocked in, so its thread
