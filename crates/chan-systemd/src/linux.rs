@@ -1005,7 +1005,7 @@ mod tests {
             Some(before)
         );
         if mode == "ready" {
-            std::fs::write(dir.join("result"), "ready child survived reparenting\n").unwrap();
+            publish_whole(&dir.join("result"), "ready child survived reparenting\n");
             return;
         }
         if mode == "late-arm" {
@@ -1017,14 +1017,14 @@ mod tests {
                 rustix::process::parent_process_death_signal().unwrap(),
                 None
             );
-            std::fs::write(dir.join("result"), "late arm refused\n").unwrap();
+            publish_whole(&dir.join("result"), "late arm refused\n");
             return;
         }
         assert_eq!(
             supervision.notify_ready().unwrap_err().kind(),
             ErrorKind::BrokenPipe
         );
-        std::fs::write(dir.join("result"), "reparented and refused\n").unwrap();
+        publish_whole(&dir.join("result"), "reparented and refused\n");
     }
 
     #[test]
@@ -1649,7 +1649,134 @@ mod tests {
     }
 
     fn write_e2e_state(state: &Path, phase: &str, helper_unit: &str) {
-        std::fs::write(state, format!("{phase}\nhelper_unit={helper_unit}\n")).unwrap();
+        publish_whole(state, &format!("{phase}\nhelper_unit={helper_unit}\n"));
+    }
+
+    /// Publish `contents` at `path` whole for another process that polls
+    /// it: write a sibling temp file, then rename it over `path`. A plain
+    /// write creates or truncates `path` before its bytes land, so a reader
+    /// between the two reads an empty or partial file as the answer.
+    fn publish_whole(path: &Path, contents: &str) {
+        let mut temp = path.as_os_str().to_owned();
+        temp.push(".tmp");
+        let temp = PathBuf::from(temp);
+        std::fs::write(&temp, contents).unwrap();
+        std::fs::rename(&temp, path).unwrap();
+    }
+
+    /// A published path is replaced, never rewritten in place: a handle
+    /// opened on one value still reads it after the next is published, and
+    /// a reader polling the path while it is published over and over sees
+    /// every value whole and never finds the path missing. The values
+    /// differ in length so a torn read cannot pass for either.
+    #[test]
+    fn a_polling_reader_never_sees_a_partial_publication() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        #[derive(Default)]
+        struct Poll {
+            stop: AtomicBool,
+            saw_short: AtomicBool,
+            saw_long: AtomicBool,
+        }
+        /// Stops the reader however the writer leaves, a panic included.
+        struct StopOnDrop(Arc<Poll>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        const BOUND: Duration = Duration::from_secs(10);
+
+        let dir = std::env::temp_dir().join(format!(
+            "chan-systemd-publish-{}-{}",
+            std::process::id(),
+            timestamp_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        // Armed only once the directory is this test's own: a name that
+        // already exists fails above and is left alone.
+        let _remove = RemoveOnDrop(dir.clone());
+        let path = dir.join("result");
+        let short = "late arm refused\n".to_string();
+        let long = "x".repeat(64 * 1024) + "\n";
+
+        publish_whole(&path, &short);
+        let mut held = File::open(&path).unwrap();
+        publish_whole(&path, &long);
+        let mut held_read = String::new();
+        held.read_to_string(&mut held_read).unwrap();
+        assert_eq!(
+            held_read, short,
+            "publishing replaces the file instead of rewriting the one a reader holds open"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), long);
+
+        // The poll starts from the short value, so its seeing the long one
+        // shows the publications below reached it.
+        publish_whole(&path, &short);
+        let poll = Arc::new(Poll::default());
+        let (started_tx, started_rx) = mpsc::channel();
+        let reader = thread::spawn({
+            let (path, short, long, poll) =
+                (path.clone(), short.clone(), long.clone(), Arc::clone(&poll));
+            move || {
+                let mut started = Some(started_tx);
+                let mut bad = Vec::new();
+                while !poll.stop.load(Ordering::Relaxed) {
+                    match std::fs::read_to_string(&path) {
+                        Ok(read) if read == short => poll.saw_short.store(true, Ordering::Relaxed),
+                        Ok(read) if read == long => poll.saw_long.store(true, Ordering::Relaxed),
+                        Ok(read) => bad.push(format!("a read of {} bytes", read.len())),
+                        Err(err) => bad.push(format!("a failed read: {err}")),
+                    }
+                    if let Some(started) = started.take() {
+                        let _ = started.send(());
+                    }
+                }
+                bad
+            }
+        });
+        let stop = StopOnDrop(Arc::clone(&poll));
+        started_rx
+            .recv_timeout(BOUND)
+            .expect("the reader starts polling");
+        let deadline = Instant::now() + BOUND;
+        let mut pairs = 0;
+        while pairs < 1000
+            || !(poll.saw_short.load(Ordering::Relaxed) && poll.saw_long.load(Ordering::Relaxed))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the reader sees both values whole within the bound (short {}, long {})",
+                poll.saw_short.load(Ordering::Relaxed),
+                poll.saw_long.load(Ordering::Relaxed)
+            );
+            publish_whole(&path, &long);
+            publish_whole(&path, &short);
+            pairs += 1;
+        }
+        drop(stop);
+        let bad = reader.join().unwrap();
+        assert!(
+            bad.is_empty(),
+            "the reader saw {} reads that were not one value whole: {:?}",
+            bad.len(),
+            &bad[..bad.len().min(8)]
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), short);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![OsString::from("result")], "no temp file remains");
     }
 
     fn wait_for_state(state: &Path, expected: &str) -> std::result::Result<(), String> {
