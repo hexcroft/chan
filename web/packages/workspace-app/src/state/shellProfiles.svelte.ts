@@ -6,8 +6,8 @@
 ///
 /// Loaded once, lazily, on first use. The list changes only when the machine's
 /// installed shells or the user's config change, neither of which happens
-/// mid-session often enough to justify polling; `reloadShellProfiles()` exists
-/// for the settings pane to call after a config write.
+/// mid-session often enough to justify polling; a window loaded afterwards
+/// reads the new list.
 ///
 /// Failure is silent and non-fatal: a server that predates the endpoint 404s,
 /// which leaves the list empty and collapses the picker back to a plain "new
@@ -18,9 +18,8 @@ import type { ShellProfileView } from "../api/types";
 
 let profiles = $state<ShellProfileView[]>([]);
 let defaultProfileId = $state<string | null>(null);
-let loaded = $state(false);
+let loaded = false;
 let inflight: Promise<void> | null = null;
-let loadGeneration = 0;
 
 export function shellProfiles(): ShellProfileView[] {
   return profiles;
@@ -34,42 +33,26 @@ export function defaultShellProfileId(): string | null {
   return defaultProfileId;
 }
 
-export function shellProfilesLoaded(): boolean {
-  return loaded;
-}
-
 /// Fetch once. Concurrent callers share the in-flight promise rather than
 /// racing duplicate requests -- several panes can mount their picker at the
 /// same time.
 export function ensureShellProfiles(): Promise<void> {
   if (loaded) return Promise.resolve();
   if (inflight) return inflight;
-  const generation = ++loadGeneration;
   inflight = api
     .terminalShells()
     .then((res) => {
-      if (generation !== loadGeneration) return;
       profiles = res.profiles ?? [];
       defaultProfileId = res.default_profile ?? null;
     })
     .catch(() => {
-      if (generation !== loadGeneration) return;
       // Older server, or the endpoint is unreachable. Empty list = no picker.
       profiles = [];
       defaultProfileId = null;
     })
     .finally(() => {
-      if (generation !== loadGeneration) return;
       loaded = true;
       inflight = null;
     });
   return inflight;
-}
-
-/// Drop the cache so the next `ensureShellProfiles()` refetches. For the
-/// settings pane after a `terminal.profiles` write.
-export function reloadShellProfiles(): Promise<void> {
-  loaded = false;
-  inflight = null;
-  return ensureShellProfiles();
 }

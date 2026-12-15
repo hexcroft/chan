@@ -48,7 +48,7 @@
   import { dirImageSet, openMediaViewer } from "../state/mediaOpen";
   import { openVideoViewer } from "../state/videoViewer";
   import { exportPathToPdf } from "../state/fileActionExecutors";
-  import { uploadToEntry } from "../state/commands/browser";
+  import { uploadDestinationTitle, uploadToEntry } from "../state/commands/browser";
   import {
     copyTextToClipboard,
     draftsDir,
@@ -530,11 +530,9 @@
     });
   }
 
-  const uploadTitle = $derived(
-    entry?.is_dir
-      ? "Upload adds the selected file to this directory."
-      : "Upload replaces this file. Text-class files reject non-UTF-8 bytes.",
-  );
+  // Upload is offered for a directory alone (state/fileActions); a file is
+  // replaced from its row's Replace file... in the tree.
+  const uploadTitle = $derived(uploadDestinationTitle(entry?.path ?? ""));
   const downloadTitle = $derived(
     entry?.is_dir ? "Download this directory as a tar archive." : "Download this file.",
   );

@@ -164,14 +164,14 @@ describe("the tree's transfer rows", () => {
     expect(clicked[0].download).toBe("a.md");
   });
 
-  test("Upload on a file replaces it in place and reloads the tab showing it", async () => {
+  test("Replace file... on a file replaces it in place and reloads the tab showing it", async () => {
     resetLayout([fileTab({ id: "doc", path: "a.md", content: "old body", saved: "old body" })]);
     splitPane("pane-test", "row");
     openBrowserInActivePane();
     await settle();
     await vi.waitFor(() => expect(row("a.md")).toBeDefined());
 
-    (await menuRow("a.md", "Upload")).click();
+    (await menuRow("a.md", "Replace file...")).click();
     expect(picker().multiple, "one file replaces a file").toBe(false);
     pick(picker(), new File(["new body"], "other.md"));
 
@@ -184,7 +184,9 @@ describe("the tree's transfer rows", () => {
   test("Upload on a folder uploads into it", async () => {
     await openFilesTab();
 
-    (await menuRow("docs", "Upload")).click();
+    const upload = await menuRow("docs", "Upload");
+    expect(upload.title, "the tooltip names where the files go").toBe("Upload into docs/");
+    upload.click();
     expect(picker().multiple, "many files go into a folder").toBe(true);
     pick(picker(), new File(["fresh"], "c.md"));
 

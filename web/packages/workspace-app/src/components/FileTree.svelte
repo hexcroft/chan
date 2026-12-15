@@ -1,5 +1,12 @@
 <script module lang="ts">
-  import { copyEntryPath, registerRowActions, uploadToEntry } from "../state/commands/browser";
+  import {
+    copyEntryPath,
+    registerRowActions,
+    REPLACE_FILE_LABEL,
+    REPLACE_FILE_TITLE,
+    uploadDestinationTitle,
+    uploadToEntry,
+  } from "../state/commands/browser";
   import { classifyFileActions, fileMediaKind, type FileActionId, type FileActionSet } from "../state/fileActions";
   import { draftsDir, isDraftPath, tree } from "../state/store.svelte";
   import { windowCaps } from "../state/windowCaps";
@@ -709,6 +716,7 @@
     label: string;
     icon: IconComponent;
     chord?: string;
+    title?: string;
     onClick: () => void;
   };
 
@@ -775,11 +783,13 @@
           icon: Download,
           onClick: () => downloadEntry(path, isDir),
         };
+      // Offered for a directory alone; its tooltip names where the files go.
       case "upload":
         return {
           id,
           label,
           icon: Upload,
+          title: uploadDestinationTitle(path),
           onClick: () => uploadEntry(path, isDir),
         };
       case "newTerminal":
@@ -1657,7 +1667,7 @@
     {/if}
     {#each menuActions as row (row.id)}
       {@const RowIcon = row.icon}
-      <button role="menuitem" onclick={row.onClick}>
+      <button role="menuitem" onclick={row.onClick} title={row.title}>
         <RowIcon size={16} strokeWidth={1.75} aria-hidden="true" />
         <span class="menu-row-label">{row.label}</span>
         {#if row.chord}
@@ -1666,9 +1676,9 @@
       </button>
     {/each}
     {#if !menu.isDir && menu.path !== draftsDir() && !isDraftPath(menu.path)}
-      <button role="menuitem" onclick={() => uploadEntry(menu!.path, false)}>
+      <button role="menuitem" onclick={() => uploadEntry(menu!.path, false)} title={REPLACE_FILE_TITLE}>
         <Upload size={16} strokeWidth={1.75} aria-hidden="true" />
-        <span class="menu-row-label">{commandTitle("app.browser.uploadSelection")}</span>
+        <span class="menu-row-label">{REPLACE_FILE_LABEL}</span>
       </button>
     {/if}
     <div class="ctx-sep" role="separator"></div>

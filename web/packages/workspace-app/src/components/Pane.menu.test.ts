@@ -26,13 +26,23 @@ import { resetLayout } from "../__tests__/tabs";
 import { api } from "../api/client";
 import type { TerminalShellsResponse } from "../api/types";
 import { draftServerPath } from "../__tests__/drafts";
-import { reloadShellProfiles } from "../state/shellProfiles.svelte";
 import { searchPanel, ui } from "../state/store.svelte";
 import { cancelPaneMode, layout, paneMode, type LeafNode } from "../state/tabs.svelte";
 
 stubAppEnvironment();
 
+/// The shells the server offers. The store asks once, at the first mount,
+/// and keeps the answer for the file, so it is in place before that mount.
+const SHELLS: TerminalShellsResponse = {
+  profiles: [
+    { id: "bash", name: "Bash", program: "/bin/bash", kind: "posix", source: "discovered" },
+    { id: "zsh", name: "Zsh", program: "/usr/bin/zsh", kind: "posix", source: "user" },
+  ],
+  default_profile: "zsh",
+};
+
 beforeEach(async () => {
+  vi.spyOn(api, "terminalShells").mockResolvedValue(SHELLS);
   await mountApp();
   resetLayout([]);
   await settle();
@@ -136,6 +146,8 @@ describe("the pane's hamburger menu", () => {
       { command: "app.pane.mode" },
       { command: "app.search.toggle" },
       ...SPAWNERS,
+      { choice: "app.terminal.profile", option: "bash" },
+      { choice: "app.terminal.profile", option: "zsh" },
       ...COLOURS,
       { command: "app.pane.kill" },
     ]);
@@ -184,27 +196,6 @@ describe("the pane's hamburger menu", () => {
 });
 
 describe("New terminal's shell rows", () => {
-  const shells: TerminalShellsResponse = {
-    profiles: [
-      { id: "bash", name: "Bash", program: "/bin/bash", kind: "posix", source: "discovered" },
-      { id: "zsh", name: "Zsh", program: "/usr/bin/zsh", kind: "posix", source: "user" },
-    ],
-    default_profile: "zsh",
-  };
-
-  async function offerShells(response: TerminalShellsResponse): Promise<void> {
-    vi.spyOn(api, "terminalShells").mockResolvedValue(response);
-    await reloadShellProfiles();
-    vi.restoreAllMocks();
-  }
-
-  beforeEach(() => offerShells(shells));
-
-  afterEach(async () => {
-    ui.terminalOnly = false;
-    await offerShells({ profiles: [], default_profile: null });
-  });
-
   function underNewTerminal(labels: string[]): string[] {
     const at = labels.indexOf("New terminal");
     return labels.slice(at + 1, at + 3);
