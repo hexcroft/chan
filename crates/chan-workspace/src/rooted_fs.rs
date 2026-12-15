@@ -1959,10 +1959,6 @@ fn beside_name(stem: &str, ext: &str, n: u32) -> String {
 
 /// [`beside_name`] for a leaf name as the filesystem holds it. A name that
 /// is not UTF-8 has no extension to keep and gets the suffix at its end.
-#[cfg_attr(
-    not(unix),
-    allow(dead_code, reason = "only a withdrawal asks, and only Unix withdraws")
-)]
 pub(crate) fn beside_leaf(leaf: &std::ffi::OsStr, n: u32) -> std::ffi::OsString {
     match leaf.to_str() {
         Some(name) => {

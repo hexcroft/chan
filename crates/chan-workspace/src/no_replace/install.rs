@@ -10,14 +10,6 @@
 //! unwritten, and a directory only by `rmdir`, which refuses one that holds
 //! anything.
 
-#![cfg_attr(
-    not(unix),
-    allow(
-        dead_code,
-        reason = "the directory install, Unix-only, is the one caller that withdraws"
-    )
-)]
-
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,7 +22,10 @@ use crate::file_identity::{dir_at, file_at, FileId, NodeId};
 /// The error payload of a directory install that found one of its children's
 /// names taken; see [`super::taken_child`].
 #[derive(Debug)]
-pub(super) struct TakenChild(pub(super) PathBuf);
+pub(super) struct TakenChild(
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the install names one"))]
+    pub(super)  PathBuf,
+);
 
 impl std::fmt::Display for TakenChild {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

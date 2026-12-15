@@ -114,13 +114,13 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
         })
     }
 
-    pub(super) fn as_file(&self) -> &File {
+    pub(crate) fn as_file(&self) -> &File {
         self.file
             .as_ref()
             .expect("unpublished temporary has an open file")
     }
 
-    pub(super) fn as_file_mut(&mut self) -> &mut File {
+    pub(crate) fn as_file_mut(&mut self) -> &mut File {
         self.file
             .as_mut()
             .expect("unpublished temporary has an open file")
@@ -159,6 +159,21 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
         Ok(())
     }
 
+    /// [`publish_new`](Self::publish_new), answering what it placed, for a
+    /// caller that may have to take it back
+    /// ([`crate::no_replace::publish_tracked`]).
+    pub(crate) fn publish_new_tracked(
+        mut self,
+        leaf: &OsStr,
+    ) -> io::Result<crate::no_replace::Placed> {
+        let name = self.name.as_ref().expect("temporary owns its name");
+        let stage = crate::no_replace::PrivateStage::created_as(Path::new(name), self.as_file());
+        drop(self.file.take());
+        let placed = crate::no_replace::publish_tracked(&self.parent, stage, Path::new(leaf))?;
+        self.name = None;
+        Ok(placed)
+    }
+
     pub(crate) fn close(mut self) -> io::Result<()> {
         drop(self.file.take());
         self.parent
@@ -179,17 +194,28 @@ impl<P: Deref<Target = Dir>> Drop for AtomicWriteTemp<P> {
     }
 }
 
-pub(super) struct AtomicWriteStage {
+/// A directory made under a reserved name by an exclusive `mkdir`, for work
+/// that is built out of sight and then published from it. Dropping it removes
+/// the directory and whatever is still inside.
+pub(crate) struct AtomicWriteStage {
     dir: Option<Dir>,
+    name: String,
 }
 
 impl AtomicWriteStage {
-    pub(super) fn new(parent: &Dir) -> io::Result<Self> {
-        let ((), name) = create_named(AtomicWriteDestination::Replace, &NEXT_NAME, |name| {
+    pub(crate) fn new(parent: &Dir) -> io::Result<Self> {
+        Self::with_counter(parent, &NEXT_NAME)
+    }
+
+    fn with_counter(parent: &Dir, counter: &AtomicU64) -> io::Result<Self> {
+        let ((), name) = create_named(AtomicWriteDestination::Replace, counter, |name| {
             parent.create_dir(name)
         })?;
         match parent.open_dir(&name) {
-            Ok(dir) => Ok(Self { dir: Some(dir) }),
+            Ok(dir) => Ok(Self {
+                dir: Some(dir),
+                name,
+            }),
             Err(error) => {
                 if let Err(cleanup) = parent.remove_dir(&name) {
                     tracing::warn!(?name, ?cleanup, "atomic write stage cleanup failed");
@@ -203,6 +229,11 @@ impl AtomicWriteStage {
         self.dir
             .as_ref()
             .expect("atomic write stage is open until cleanup")
+    }
+
+    /// The stage's name in the directory it was made in.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
     pub(super) fn close(mut self) -> io::Result<()> {
@@ -505,6 +536,44 @@ mod tests {
         stage.dir().write("payload", b"bytes").unwrap();
         drop(stage);
         assert_eq!(dir.entries().unwrap().count(), 0);
+    }
+
+    /// The stage name is claimed by the exclusive `mkdir` itself, so a name
+    /// another writer holds is skipped, and the cleanup of the stage that was
+    /// made never reaches a directory it did not make.
+    #[test]
+    fn a_stage_takes_the_next_free_name_and_leaves_directories_holding_earlier_names_whole() {
+        let (_root, dir) = fixture();
+        let counter = AtomicU64::new(0);
+        let held: Vec<String> = (0..2)
+            .map(|sequence| temp_name(AtomicWriteDestination::Replace, sequence))
+            .collect();
+        for name in &held {
+            dir.create_dir(name).unwrap();
+            dir.write(Path::new(name).join("theirs.txt"), name.as_bytes())
+                .unwrap();
+        }
+
+        let stage = AtomicWriteStage::with_counter(&dir, &counter).unwrap();
+
+        assert_eq!(stage.name(), temp_name(AtomicWriteDestination::Replace, 2));
+        stage.dir().write("payload", b"bytes").unwrap();
+        drop(stage);
+        let mut left: Vec<String> = dir
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, held);
+        for name in &held {
+            assert_eq!(dir.read_dir(name).unwrap().count(), 1, "{name}");
+            assert_eq!(
+                dir.read(Path::new(name).join("theirs.txt")).unwrap(),
+                name.as_bytes(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

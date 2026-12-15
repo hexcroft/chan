@@ -159,6 +159,14 @@ pub(crate) fn publish(dir: &Dir, stage: PrivateStage<'_>, to: &Path) -> io::Resu
     publish_as(dir, &stage, to, false).map(drop)
 }
 
+/// [`publish`], answering what it exposed so that a caller publishing several
+/// entries as one operation can take the earlier ones back
+/// ([`Placed::withdraw`]) when a later one fails, or when what it published
+/// could not be made durable.
+pub(crate) fn publish_tracked(dir: &Dir, stage: PrivateStage<'_>, to: &Path) -> io::Result<Placed> {
+    publish_as(dir, &stage, to, true)
+}
+
 fn publish_as(dir: &Dir, stage: &PrivateStage<'_>, to: &Path, track: bool) -> io::Result<Placed> {
     let (from_parent, from_leaf) = split(dir, stage.rel)?;
     let (to_parent, to_leaf) = split(dir, to)?;

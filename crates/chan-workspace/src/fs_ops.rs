@@ -46,7 +46,7 @@ use crate::workspace::WorkspaceGeneration;
 mod atomic_write_temp;
 #[cfg(unix)]
 pub(crate) use atomic_write_temp::claim_hidden;
-use atomic_write_temp::AtomicWriteStage;
+pub(crate) use atomic_write_temp::AtomicWriteStage;
 pub(crate) use atomic_write_temp::{with_fresh_name, AtomicWriteDestination, AtomicWriteTemp};
 
 /// Semantic policy applied by `Workspace::write_atomic_stream`.

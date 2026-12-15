@@ -14,8 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cap_std::fs::Dir;
+
 use crate::error::{ChanError, Result};
 use crate::fs_ops;
+use crate::no_replace::{self, Placed, PrivateStage};
 use crate::trash;
 
 /// Trash original-path label prefix for a discarded draft. The trash entry
@@ -558,23 +561,194 @@ fn scan_entries(
     Ok(())
 }
 
+/// The name of a promotion's staged tree inside the stage directory made for
+/// it. The stage directory is the private name, claimed by an exclusive
+/// `mkdir`; the tree inside it is what gets published, so whatever a failure
+/// leaves behind is one directory for the stage's guard to remove.
+const STAGED_TREE: &str = "draft";
+
+/// A promotion target seen from its parent directory: the handle every
+/// publication of the promotion works under, and the target's name in it.
+struct TargetParent<'a> {
+    abs: &'a Path,
+    dir: Dir,
+    leaf: &'a std::ffi::OsStr,
+}
+
+fn target_parent(target_abs: &Path) -> Result<TargetParent<'_>> {
+    let abs = target_abs.parent().ok_or(ChanError::PathEmpty)?;
+    let leaf = target_abs.file_name().ok_or(ChanError::PathEmpty)?;
+    let dir = Dir::open_ambient_dir(abs, cap_std::ambient_authority()).map_err(|error| {
+        ChanError::io_with_context(
+            error,
+            format!("failed to open target parent {}", abs.display()),
+        )
+    })?;
+    Ok(TargetParent { abs, dir, leaf })
+}
+
+/// A draft copied into a private stage beside its promotion target.
+struct StagedDraft {
+    /// Removes the stage directory, and what is still in it, when it drops.
+    _stage: fs_ops::AtomicWriteStage,
+    /// The staged tree, relative to the target's parent.
+    tree: PathBuf,
+    abs: PathBuf,
+}
+
+fn stage_draft(scan: &DraftScan, parent: &TargetParent<'_>) -> Result<StagedDraft> {
+    let stage = fs_ops::AtomicWriteStage::new(&parent.dir).map_err(|error| {
+        ChanError::io_with_context(
+            error,
+            format!("failed to stage draft in {}", parent.abs.display()),
+        )
+    })?;
+    let tree = Path::new(stage.name()).join(STAGED_TREE);
+    let abs = parent.abs.join(&tree);
+    copy_dir_checked(&scan.src, &abs, &scan.inspection.name, scan.private_marker)?;
+    Ok(StagedDraft {
+        _stage: stage,
+        tree,
+        abs,
+    })
+}
+
+/// The workspace-relative name a refused publication found taken: `rel`
+/// itself, which was being published at `published`, or the child of it
+/// that a directory install names.
+fn taken_rel(error: &std::io::Error, published: &Path, rel: &str) -> String {
+    match no_replace::taken_child(error).and_then(|child| child.strip_prefix(published).ok()) {
+        Some(below) if !below.as_os_str().is_empty() => {
+            format!("{rel}/{}", fs_ops::rel_path_text(below))
+        }
+        _ => rel.to_string(),
+    }
+}
+
+/// The answer for a publication that failed: a name another writer took is
+/// the conflict naming it, and anything else says what could not be
+/// installed. Either way nothing was replaced and the draft stays.
+fn install_error(error: std::io::Error, published: &Path, rel: &str) -> ChanError {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        return ChanError::PathAlreadyExists(taken_rel(&error, published, rel));
+    }
+    ChanError::io_with_context(error, format!("failed to install draft at {rel}"))
+}
+
+/// Make what a promotion published durable, then retire its draft. A sync
+/// that fails takes the publication back, exactly what was placed and
+/// nothing another writer put beside or inside it, and keeps the draft: a
+/// draft is removed only once the copy that replaces it would survive a
+/// crash.
+fn finish_promotion(
+    scan: &DraftScan,
+    target_rel: &str,
+    parent: &TargetParent<'_>,
+    placed: Vec<Placed>,
+    sync: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    #[cfg(test)]
+    let sync = || promotion_sync::injected().and_then(|()| sync());
+    if let Err(error) = sync() {
+        for published in placed.into_iter().rev() {
+            published.withdraw(&parent.dir);
+        }
+        return Err(error);
+    }
+    remove_promoted_source(scan, target_rel)
+}
+
+/// Sync `root` and every directory below it, stopping at the first that
+/// fails. Each holds names a promotion just made, and a name is durable
+/// only once its directory is.
+fn sync_dirs_under(root: &Path) -> Result<()> {
+    fs_ops::sync_dir(root)?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_dirs_under(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Test-only failure of a promotion's sync barrier: the next promotion on
+/// the thread that set it fails its sync with the error given.
+#[cfg(test)]
+mod promotion_sync {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static FAILURE: RefCell<Option<std::io::Error>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn fail_next(error: std::io::Error) {
+        FAILURE.with(|slot| *slot.borrow_mut() = Some(error));
+    }
+
+    pub(super) fn injected() -> crate::error::Result<()> {
+        match FAILURE.with(|slot| slot.borrow_mut().take()) {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
+}
+
 fn promote_single_file(
     scan: DraftScan,
     target_abs: &Path,
     target_rel: &str,
 ) -> Result<DraftPromoteReport> {
-    let parent = target_abs.parent().ok_or(ChanError::PathEmpty)?;
-    ensure_existing_dir(parent, "target parent")?;
+    let parent_abs = target_abs.parent().ok_or(ChanError::PathEmpty)?;
+    ensure_existing_dir(parent_abs, "target parent")?;
+    // An early refusal. What keeps a target that appears after this look is
+    // the publication below, which refuses a taken name.
     ensure_absent(target_abs, target_rel)?;
+    let parent = target_parent(target_abs)?;
     let src_file = scan.src.join(&scan.primary);
-    copy_file_atomic(&src_file, target_abs)?;
-    remove_promoted_source(&scan, target_rel)?;
+    let placed = publish_file_copy(&src_file, &parent, target_abs, target_rel)?;
+    finish_promotion(&scan, target_rel, &parent, vec![placed], || {
+        fs_ops::sync_dir(parent.abs)
+    })?;
     Ok(DraftPromoteReport {
         name: scan.inspection.name,
         target_path: target_rel.to_string(),
         primary_path: target_rel.to_string(),
         mode: DraftPromoteMode::File,
     })
+}
+
+/// Copy the draft file `src` into a temporary this call creates beside the
+/// target, and publish it under the target's name without replacing
+/// anything there.
+fn publish_file_copy(
+    src: &Path,
+    parent: &TargetParent<'_>,
+    target_abs: &Path,
+    target_rel: &str,
+) -> Result<Placed> {
+    let copy_error = |error: std::io::Error| {
+        ChanError::io_with_context(
+            error,
+            format!(
+                "failed to copy draft file {} to {}",
+                src.display(),
+                target_abs.display()
+            ),
+        )
+    };
+    let mut source = fs::File::open(src).map_err(copy_error)?;
+    let mut tmp = fs_ops::AtomicWriteTemp::new(&parent.dir, fs_ops::AtomicWriteDestination::Create)
+        .map_err(copy_error)?;
+    std::io::copy(&mut source, tmp.as_file_mut()).map_err(copy_error)?;
+    // The draft file's permission bits, which a plain copy would carry.
+    let permissions = source.metadata().map_err(copy_error)?.permissions();
+    tmp.as_file()
+        .set_permissions(cap_std::fs::Permissions::from_std(permissions))
+        .map_err(copy_error)?;
+    tmp.as_file().sync_all().map_err(copy_error)?;
+    tmp.publish_new_tracked(parent.leaf)
+        .map_err(|error| install_error(error, Path::new(parent.leaf), target_rel))
 }
 
 fn promote_draft(
@@ -616,27 +790,18 @@ fn copy_draft_to_new_dir(
     target_abs: &Path,
     target_rel: &str,
 ) -> Result<DraftPromoteReport> {
+    // An early refusal; the publication is what refuses a late target.
     ensure_absent(target_abs, target_rel)?;
-    let stage = unique_temp_sibling(target_abs)?;
-    if let Err(e) = copy_dir_checked(
-        &scan.src,
-        &stage,
-        &scan.inspection.name,
-        scan.private_marker,
-    ) {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(e);
-    }
-    fs_ops::sync_tree(&stage)?;
-    if let Err(e) = fs::rename(&stage, target_abs) {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(ChanError::io_with_context(
-            e,
-            format!("failed to install draft at {target_rel}"),
-        ));
-    }
+    let parent = target_parent(target_abs)?;
+    let stage = stage_draft(&scan, &parent)?;
+    let to = Path::new(parent.leaf);
+    let placed = no_replace::publish_tracked(&parent.dir, PrivateStage::claimed(&stage.tree), to)
+        .map_err(|error| install_error(error, to, target_rel))?;
+    finish_promotion(&scan, target_rel, &parent, vec![placed], || {
+        fs_ops::sync_dir(parent.abs)?;
+        sync_dirs_under(target_abs)
+    })?;
     let primary_path = format!("{target_rel}/{}", fs_ops::rel_path_text(&scan.primary));
-    remove_promoted_source(&scan, target_rel)?;
     Ok(DraftPromoteReport {
         name: scan.inspection.name,
         target_path: target_rel.to_string(),
@@ -645,55 +810,55 @@ fn copy_draft_to_new_dir(
     })
 }
 
+/// Publish each top-level entry of the staged draft into the existing
+/// target, in name order, none of them over an entry that has its name. A
+/// failure takes back the entries already published, each by what was
+/// placed and never as a subtree, so a file another writer put inside a
+/// directory this promotion placed stays where it is.
 fn copy_draft_into_existing_dir(
     scan: DraftScan,
     target_abs: &Path,
     target_rel: &str,
 ) -> Result<DraftPromoteReport> {
-    copy_draft_into_existing_dir_with(scan, target_abs, target_rel, |from, to| {
-        fs::rename(from, to)
-    })
-}
-
-fn copy_draft_into_existing_dir_with(
-    scan: DraftScan,
-    target_abs: &Path,
-    target_rel: &str,
-    rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<DraftPromoteReport> {
-    let stage = unique_temp_sibling(target_abs)?;
-    if let Err(e) = copy_dir_checked(
-        &scan.src,
-        &stage,
-        &scan.inspection.name,
-        scan.private_marker,
-    ) {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(e);
-    }
-    let result = fs_ops::sync_tree(&stage)
-        .and_then(|()| move_children(&stage, target_abs, target_rel, rename));
-    if let Err(error) = result {
-        if let Err(cleanup) = fs::remove_dir_all(&stage) {
-            let message = format!(
-                "{error}; failed to remove draft stage {}: {cleanup}",
-                stage.display()
-            );
-            return Err(
-                if matches!(error, ChanError::NotFound(_))
-                    || cleanup.kind() == std::io::ErrorKind::NotFound
-                {
-                    ChanError::NotFound(message)
-                } else {
-                    ChanError::Io(message)
-                },
-            );
+    let parent = target_parent(target_abs)?;
+    let stage = stage_draft(&scan, &parent)?;
+    let mut names = fs::read_dir(&stage.abs)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    // A fixed order, so which entry a refusal names does not depend on the
+    // order the directory lists them in.
+    names.sort();
+    let mut placed = Vec::new();
+    let published = names.iter().try_for_each(|name| {
+        let child_rel = format!("{target_rel}/{}", name.to_string_lossy());
+        ensure_absent(&target_abs.join(name), &child_rel)?;
+        let to = Path::new(parent.leaf).join(name);
+        let child = no_replace::publish_tracked(
+            &parent.dir,
+            PrivateStage::claimed(&stage.tree.join(name)),
+            &to,
+        )
+        .map_err(|error| install_error(error, &to, &child_rel))?;
+        placed.push(child);
+        Ok(())
+    });
+    if let Err(error) = published {
+        for child in placed.into_iter().rev() {
+            child.withdraw(&parent.dir);
         }
         return Err(error);
     }
-    let _ = fs::remove_dir(&stage);
+    finish_promotion(&scan, target_rel, &parent, placed, || {
+        fs_ops::sync_dir(target_abs)?;
+        for name in &names {
+            let child = target_abs.join(name);
+            if fs::symlink_metadata(&child)?.is_dir() {
+                sync_dirs_under(&child)?;
+            }
+        }
+        Ok(())
+    })?;
     let primary_path = format!("{target_rel}/{}", fs_ops::rel_path_text(&scan.primary));
-    remove_promoted_source(&scan, target_rel)?;
     Ok(DraftPromoteReport {
         name: scan.inspection.name,
         target_path: target_rel.to_string(),
@@ -747,56 +912,6 @@ fn copy_dir_checked(src: &Path, dst: &Path, name: &str, private_marker: bool) ->
                 format!("refusing special file {}", src_path.display()),
             ));
         }
-    }
-    Ok(())
-}
-
-fn move_children(
-    stage: &Path,
-    target_abs: &Path,
-    target_rel: &str,
-    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
-) -> Result<()> {
-    let mut moved = Vec::new();
-    let result = (|| {
-        for entry in fs::read_dir(stage)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let dest = target_abs.join(&name);
-            ensure_absent(&dest, &format!("{target_rel}/{}", name.to_string_lossy()))?;
-            rename(&entry.path(), &dest).map_err(|e| {
-                ChanError::io_with_context(
-                    e,
-                    format!("failed to move draft entry into {}", dest.display()),
-                )
-            })?;
-            moved.push(name);
-        }
-        fs_ops::sync_tree(target_abs)?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let mut unrestored = Vec::new();
-        let mut missing = matches!(error, ChanError::NotFound(_));
-        for name in moved.iter().rev() {
-            let dest = target_abs.join(name);
-            if let Err(restore) = rename(&dest, &stage.join(name)) {
-                missing |= restore.kind() == std::io::ErrorKind::NotFound;
-                unrestored.push(format!("{}: {restore}", dest.display()));
-            }
-        }
-        if !unrestored.is_empty() {
-            let message = format!(
-                "{error}; could not restore draft entries from target: {}",
-                unrestored.join("; ")
-            );
-            return Err(if missing {
-                ChanError::NotFound(message)
-            } else {
-                ChanError::Io(message)
-            });
-        }
-        return Err(error);
     }
     Ok(())
 }
@@ -922,51 +1037,6 @@ fn staging_stamp(file_name: &str) -> Option<u64> {
     Some(secs)
 }
 
-fn copy_file_atomic(src: &Path, target: &Path) -> Result<()> {
-    let tmp = unique_temp_sibling(target)?;
-    if let Err(e) = fs::copy(src, &tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(ChanError::io_with_context(
-            e,
-            format!(
-                "failed to copy draft file {} to {}",
-                src.display(),
-                target.display()
-            ),
-        ));
-    }
-    if let Err(e) = fs_ops::sync_file(&tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
-        return Err(ChanError::io_with_context(
-            e,
-            format!("failed to install draft file at {}", target.display()),
-        ));
-    }
-    Ok(())
-}
-
-fn unique_temp_sibling(target: &Path) -> Result<PathBuf> {
-    let parent = target.parent().ok_or(ChanError::PathEmpty)?;
-    let leaf = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or(ChanError::PathEmpty)?;
-    for i in 0..1000u32 {
-        let candidate = parent.join(format!(".{leaf}.chan-draft-tmp-{}-{i}", std::process::id()));
-        if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
-            return Ok(candidate);
-        }
-    }
-    Err(ChanError::Io(format!(
-        "failed to allocate temporary sibling for {}",
-        target.display()
-    )))
-}
-
 fn ensure_existing_dir(path: &Path, label: &str) -> Result<()> {
     let meta = fs::symlink_metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -1016,97 +1086,555 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::no_replace::hooks::{self, Arm, Point};
+    use std::cell::Cell;
+    use std::rc::Rc;
     use tempfile::TempDir;
 
     #[test]
-    fn draft_merge_reports_unrestored_children_and_reverses_rollback() {
+    fn a_single_file_promotion_whose_sync_fails_takes_the_file_back_and_keeps_the_draft() {
         let root = TempDir::new().unwrap();
         let drafts = root.path().join(".Drafts");
         ensure_root(&drafts).unwrap();
         let draft = create_dir(&drafts, "untitled-1").unwrap();
-        for name in ["draft.md", "a.bin", "b.bin"] {
-            fs::write(draft.abs.join(name), name).unwrap();
-        }
-        let target = root.path().join("target");
-        fs::create_dir(&target).unwrap();
-        let scan = scan_draft(&drafts, "untitled-1").unwrap();
-        let mut calls = Vec::new();
-        let error = copy_draft_into_existing_dir_with(scan, &target, "target", |from, to| {
-            calls.push((from.to_path_buf(), to.to_path_buf()));
-            if matches!(calls.len(), 3 | 4) {
-                return Err(std::io::Error::other("injected rename failure"));
-            }
-            fs::rename(from, to)
-        })
-        .unwrap_err();
-        assert_eq!(calls.len(), 5);
-        assert_eq!(calls[3], (calls[1].1.clone(), calls[1].0.clone()));
-        assert_eq!(calls[4], (calls[0].1.clone(), calls[0].0.clone()));
-        assert!(error.to_string().contains("could not restore"));
-        assert!(error
-            .to_string()
-            .contains(&calls[1].1.display().to_string()));
-        assert!(calls[1].1.is_file());
-        assert!(!calls[0].1.exists());
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
-        for name in ["draft.md", "a.bin", "b.bin"] {
-            assert_eq!(fs::read_to_string(draft.abs.join(name)).unwrap(), name);
-        }
-    }
+        fs::write(draft.abs.join("draft.md"), "text").unwrap();
+        promotion_sync::fail_next(std::io::Error::other("injected sync failure"));
 
-    #[test]
-    fn draft_merge_rolls_back_second_child_failure_and_retries() {
-        let root = TempDir::new().unwrap();
-        let drafts = root.path().join(".Drafts");
-        ensure_root(&drafts).unwrap();
-        let draft = create_dir(&drafts, "untitled-1").unwrap();
-        for name in ["draft.md", "a.bin", "b.bin"] {
-            fs::write(draft.abs.join(name), name).unwrap();
-        }
-        let target = root.path().join("target");
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("keep.txt"), "existing content").unwrap();
-        let scan = scan_draft(&drafts, "untitled-1").unwrap();
-        preflight_draft_merge(&scan, &target, "target").unwrap();
-        let mut calls = 0;
-        let result = copy_draft_into_existing_dir_with(scan, &target, "target", |from, to| {
-            calls += 1;
-            if calls == 2 {
-                return Err(std::io::Error::other("injected second rename failure"));
-            }
-            fs::rename(from, to)
-        });
-        let landed = fs::read_dir(&target)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect::<Vec<_>>();
-        let siblings = fs::read_dir(root.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect::<Vec<_>>();
-        eprintln!("merge={result:?}; target entries={landed:?}; stage siblings={siblings:?}");
-        assert!(result.is_err());
-        assert_eq!(landed, ["keep.txt"]);
-        assert_eq!(siblings.len(), 2, "no stage remains");
-        assert_eq!(
-            fs::read_to_string(target.join("keep.txt")).unwrap(),
-            "existing content"
-        );
-        for name in ["draft.md", "a.bin", "b.bin"] {
-            assert_eq!(fs::read_to_string(draft.abs.join(name)).unwrap(), name);
-        }
-        let result = promote(
+        let error = promote(
             &drafts,
             root.path(),
             &root.path().canonicalize().unwrap(),
             "untitled-1",
-            "target",
+            "note.md",
         )
-        .unwrap();
-        assert_eq!(result.mode, DraftPromoteMode::DirectoryMerged);
-        assert!(!draft.abs.exists());
-        for name in ["draft.md", "a.bin", "b.bin"] {
-            assert_eq!(fs::read_to_string(target.join(name)).unwrap(), name);
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("injected sync failure"),
+            "{error}"
+        );
+        assert!(!root.path().join("note.md").exists());
+        assert_eq!(
+            fs::read_to_string(draft.abs.join("draft.md")).unwrap(),
+            "text"
+        );
+    }
+
+    /// Every entry under `root` at any depth, by its root-relative name with
+    /// `/` separators, as the directory lists it.
+    fn entries(root: &Path) -> Vec<(String, PathBuf, fs::FileType)> {
+        let mut out = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            for entry in fs::read_dir(&folder).unwrap() {
+                let entry = entry.unwrap();
+                let (path, kind) = (entry.path(), entry.file_type().unwrap());
+                if kind.is_dir() {
+                    pending.push(path.clone());
+                }
+                let rel = fs_ops::rel_path_text(path.strip_prefix(root).unwrap());
+                out.push((rel, path, kind));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// The tree under `root` as names and what each holds: a file's text, or
+    /// `/` for a directory.
+    fn snapshot(root: &Path) -> Vec<(String, String)> {
+        entries(root)
+            .into_iter()
+            .map(|(rel, path, kind)| {
+                let held = if kind.is_dir() {
+                    "/".to_string()
+                } else {
+                    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{rel}: {error}"))
+                };
+                (rel, held)
+            })
+            .collect()
+    }
+
+    /// A tree written out by hand in `snapshot`'s form. The directories a
+    /// name sits in are implied.
+    fn tree(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut tree = std::collections::BTreeMap::new();
+        for (rel, held) in items {
+            let mut folder = Path::new(rel).parent();
+            while let Some(dir) = folder.filter(|dir| !dir.as_os_str().is_empty()) {
+                tree.insert(fs_ops::rel_path_text(dir), "/".to_string());
+                folder = dir.parent();
+            }
+            tree.insert(rel.to_string(), held.to_string());
+        }
+        tree.into_iter().collect()
+    }
+
+    /// A drafts directory and a workspace root with an empty `notes/`, side
+    /// by side under one temporary root, and the draft `untitled-1`.
+    struct Fixture {
+        tmp: TempDir,
+        drafts: PathBuf,
+        workspace: PathBuf,
+        draft: DraftRef,
+    }
+
+    impl Fixture {
+        fn new(files: &[(&str, &str)]) -> Self {
+            let tmp = TempDir::new().unwrap();
+            let drafts = tmp.path().join("drafts");
+            let workspace = tmp.path().join("workspace");
+            ensure_root(&drafts).unwrap();
+            fs::create_dir_all(workspace.join("notes")).unwrap();
+            let draft = create_dir(&drafts, "untitled-1").unwrap();
+            for (rel, text) in files {
+                let path = draft.abs.join(rel);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            Self {
+                tmp,
+                drafts,
+                workspace,
+                draft,
+            }
+        }
+
+        fn at(&self, rel: &str) -> PathBuf {
+            self.workspace.join(rel)
+        }
+
+        fn promote(&self, target: &str) -> Result<DraftPromoteReport> {
+            promote(
+                &self.drafts,
+                &self.workspace,
+                &self.workspace.canonicalize().unwrap(),
+                "untitled-1",
+                target,
+            )
+        }
+
+        /// A promotion that failed retires nothing: the draft still holds
+        /// every file with its bytes.
+        fn assert_draft_kept(&self, files: &[(&str, &str)], case: &str) {
+            assert_eq!(snapshot(&self.draft.abs), tree(files), "{case}: draft");
+        }
+
+        /// No entry anywhere under the temporary root, the target's parent
+        /// included, has a staging name: a promotion that finished, or
+        /// failed, leaves none behind.
+        fn assert_nothing_staged(&self, case: &str) {
+            let left: Vec<String> = entries(self.tmp.path())
+                .into_iter()
+                .map(|(rel, ..)| rel)
+                .filter(|rel| {
+                    let leaf = rel.rsplit('/').next().unwrap_or(rel);
+                    leaf.starts_with(".chan-write-") || leaf.contains(".chan-draft-tmp-")
+                })
+                .collect();
+            assert!(left.is_empty(), "{case}: staged names left: {left:?}");
+        }
+    }
+
+    fn assert_taken(error: &ChanError, rel: &str, case: &str) {
+        assert!(
+            matches!(error, ChanError::PathAlreadyExists(taken) if taken == rel),
+            "{case}: want PathAlreadyExists({rel}), got {error:?}"
+        );
+    }
+
+    /// Set `hook` at `point` and answer a flag it raises when it runs: an
+    /// interference that never happened proves nothing.
+    fn at(point: Point, hook: impl FnOnce() -> std::io::Result<()> + 'static) -> Rc<Cell<bool>> {
+        let fired = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&fired);
+        hooks::at(point, move || {
+            flag.set(true);
+            hook()
+        });
+        fired
+    }
+
+    const NOTE: [(&str, &str); 1] = [("draft.md", "mine")];
+    const NOTE_WITH_IMAGE: [(&str, &str); 2] = [("draft.md", "mine"), ("image.png", "png")];
+
+    /// A file another writer puts at a single-file promotion's target after
+    /// the promotion's own look, right before the publication.
+    fn single_file_target_taken_late(arm: Arm) {
+        let case = format!("{arm:?}");
+        let _arm = hooks::force(arm);
+        let fx = Fixture::new(&NOTE);
+        let landed = at(Point::Publish, {
+            let target = fx.at("notes/note.md");
+            move || fs::write(target, "theirs")
+        });
+
+        let error = fx.promote("notes/note.md").unwrap_err();
+
+        assert!(landed.get(), "{case}: the other writer never acted");
+        assert_taken(&error, "notes/note.md", &case);
+        assert_eq!(
+            snapshot(&fx.at("notes")),
+            tree(&[("note.md", "theirs")]),
+            "{case}"
+        );
+        fx.assert_draft_kept(&NOTE, &case);
+        fx.assert_nothing_staged(&case);
+    }
+
+    #[test]
+    fn a_single_file_promotion_keeps_a_file_put_at_its_target_after_its_look_and_keeps_the_draft() {
+        single_file_target_taken_late(Arm::Native);
+    }
+
+    /// What another writer puts at a new-directory promotion's target.
+    #[derive(Clone, Copy, Debug)]
+    enum Foreign {
+        EmptyDirectory,
+        File,
+    }
+
+    fn new_directory_target_taken_late(arm: Arm, foreign: Foreign) {
+        let case = format!("{arm:?}, {foreign:?}");
+        let _arm = hooks::force(arm);
+        let fx = Fixture::new(&NOTE_WITH_IMAGE);
+        let landed = at(Point::Publish, {
+            let target = fx.at("notes/bundle");
+            move || match foreign {
+                Foreign::EmptyDirectory => fs::create_dir(target),
+                Foreign::File => fs::write(target, "theirs"),
+            }
+        });
+
+        let error = fx.promote("notes/bundle").unwrap_err();
+
+        assert!(landed.get(), "{case}: the other writer never acted");
+        assert_taken(&error, "notes/bundle", &case);
+        let kept = match foreign {
+            Foreign::EmptyDirectory => tree(&[("bundle", "/")]),
+            Foreign::File => tree(&[("bundle", "theirs")]),
+        };
+        assert_eq!(snapshot(&fx.at("notes")), kept, "{case}");
+        fx.assert_draft_kept(&NOTE_WITH_IMAGE, &case);
+        fx.assert_nothing_staged(&case);
+    }
+
+    #[test]
+    fn a_new_directory_promotion_keeps_an_empty_directory_put_at_its_target_after_its_look() {
+        new_directory_target_taken_late(Arm::Native, Foreign::EmptyDirectory);
+    }
+
+    #[test]
+    fn a_new_directory_promotion_keeps_a_file_put_at_its_target_after_its_look() {
+        new_directory_target_taken_late(Arm::Native, Foreign::File);
+    }
+
+    /// A merge into `notes/` whose second entry in name order, `image.png`,
+    /// is taken by another writer right before its publication; then the
+    /// same promotion again once that writer's file is gone.
+    fn merge_second_entry_taken_late(arm: Arm) {
+        let case = format!("{arm:?}");
+        let _arm = hooks::force(arm);
+        let fx = Fixture::new(&NOTE_WITH_IMAGE);
+        fs::write(fx.at("notes/keep.txt"), "kept").unwrap();
+        let first = at(Point::Publish, || Ok(()));
+        let second = at(Point::Publish, {
+            let taken = fx.at("notes/image.png");
+            move || fs::write(taken, "theirs")
+        });
+
+        let error = fx.promote("notes").unwrap_err();
+
+        assert!(
+            first.get() && second.get(),
+            "{case}: the other writer never acted"
+        );
+        assert_taken(&error, "notes/image.png", &case);
+        assert_eq!(
+            snapshot(&fx.at("notes")),
+            tree(&[("image.png", "theirs"), ("keep.txt", "kept")]),
+            "{case}: the first entry is withdrawn and nothing else is touched"
+        );
+        fx.assert_draft_kept(&NOTE_WITH_IMAGE, &case);
+        fx.assert_nothing_staged(&case);
+
+        fs::remove_file(fx.at("notes/image.png")).unwrap();
+        let report = fx.promote("notes").unwrap();
+
+        assert_eq!(report.mode, DraftPromoteMode::DirectoryMerged, "{case}");
+        assert_eq!(report.primary_path, "notes/draft.md", "{case}");
+        assert_eq!(
+            snapshot(&fx.at("notes")),
+            tree(&[
+                ("draft.md", "mine"),
+                ("image.png", "png"),
+                ("keep.txt", "kept")
+            ]),
+            "{case}"
+        );
+        assert!(!fx.draft.abs.exists(), "{case}: the draft is retired");
+        fx.assert_nothing_staged(&case);
+    }
+
+    #[test]
+    fn a_merge_whose_second_entry_is_taken_withdraws_the_first_keeps_the_draft_and_can_retry() {
+        merge_second_entry_taken_late(Arm::Native);
+    }
+
+    /// What another writer does inside the directory a failing merge placed
+    /// first.
+    #[derive(Clone, Copy, Debug)]
+    enum Interference {
+        Nothing,
+        AddsAFile,
+        AppendsToAPlacedFile,
+        ReplacesAPlacedFile,
+    }
+
+    /// A draft whose first entry in name order is a directory of three
+    /// files, so a merge places `assets/` before `draft.md`.
+    const NOTE_WITH_ASSETS: [(&str, &str); 4] = [
+        ("assets/a.png", "alpha"),
+        ("assets/b.png", "bravo"),
+        ("assets/c.png", "charlie"),
+        ("draft.md", "mine"),
+    ];
+
+    /// Merge into `notes/` with `draft.md` taken by another writer at its
+    /// publication, after `assets/` was placed, while the same writer acts
+    /// inside `assets/` as `interference` says. The rollback must leave
+    /// `notes/` holding what it held, the other writer's `draft.md`, and
+    /// exactly `survivors` from `assets/`.
+    fn merge_rollback_inside_a_placed_directory(
+        arm: Arm,
+        interference: Interference,
+        survivors: &[(&str, &str)],
+    ) {
+        let case = format!("{arm:?}, {interference:?}");
+        let _arm = hooks::force(arm);
+        let fx = Fixture::new(&NOTE_WITH_ASSETS);
+        fs::write(fx.at("notes/keep.txt"), "kept").unwrap();
+        let first = at(Point::Publish, || Ok(()));
+        let second = at(Point::Publish, {
+            let (taken, assets) = (fx.at("notes/draft.md"), fx.at("notes/assets"));
+            move || {
+                fs::write(taken, "theirs")?;
+                match interference {
+                    Interference::Nothing => Ok(()),
+                    Interference::AddsAFile => fs::write(assets.join("theirs.txt"), "theirs"),
+                    Interference::AppendsToAPlacedFile => {
+                        use std::io::Write as _;
+                        fs::OpenOptions::new()
+                            .append(true)
+                            .open(assets.join("a.png"))?
+                            .write_all(b" and more")
+                    }
+                    Interference::ReplacesAPlacedFile => {
+                        let sibling = assets.join("b.png.theirs");
+                        fs::write(&sibling, "theirs")?;
+                        fs::rename(sibling, assets.join("b.png"))
+                    }
+                }
+            }
+        });
+
+        let error = fx.promote("notes").unwrap_err();
+
+        assert!(
+            first.get() && second.get(),
+            "{case}: the other writer never acted"
+        );
+        assert_taken(&error, "notes/draft.md", &case);
+        let mut kept = vec![("draft.md", "theirs"), ("keep.txt", "kept")];
+        kept.extend_from_slice(survivors);
+        assert_eq!(snapshot(&fx.at("notes")), tree(&kept), "{case}");
+        fx.assert_draft_kept(&NOTE_WITH_ASSETS, &case);
+        fx.assert_nothing_staged(&case);
+    }
+
+    #[test]
+    fn a_merge_rollback_keeps_a_file_another_writer_added_inside_a_placed_directory() {
+        merge_rollback_inside_a_placed_directory(
+            Arm::Native,
+            Interference::AddsAFile,
+            &[("assets/theirs.txt", "theirs")],
+        );
+    }
+
+    #[test]
+    fn a_merge_rollback_keeps_a_placed_file_appended_to_and_withdraws_its_untouched_siblings() {
+        merge_rollback_inside_a_placed_directory(
+            Arm::Native,
+            Interference::AppendsToAPlacedFile,
+            &[("assets/a.png", "alpha and more")],
+        );
+    }
+
+    #[test]
+    fn a_merge_rollback_keeps_a_file_that_replaced_a_placed_file() {
+        merge_rollback_inside_a_placed_directory(
+            Arm::Native,
+            Interference::ReplacesAPlacedFile,
+            &[("assets/b.png", "theirs")],
+        );
+    }
+
+    #[test]
+    fn a_merge_rollback_removes_a_placed_directory_nobody_touched() {
+        merge_rollback_inside_a_placed_directory(Arm::Native, Interference::Nothing, &[]);
+    }
+
+    const NOTE_WITH_MEDIA: [(&str, &str); 3] = [
+        ("draft.md", "mine"),
+        ("image.png", "png"),
+        ("media/pasted.png", "pasted"),
+    ];
+
+    #[test]
+    fn a_new_directory_promotion_whose_sync_fails_takes_the_directory_back_and_keeps_the_draft() {
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        promotion_sync::fail_next(std::io::Error::other("injected sync failure"));
+
+        let error = fx.promote("notes/bundle").unwrap_err();
+
+        assert!(
+            error.to_string().contains("injected sync failure"),
+            "{error}"
+        );
+        assert_eq!(snapshot(&fx.at("notes")), tree(&[]));
+        fx.assert_draft_kept(&NOTE_WITH_MEDIA, "sync");
+        fx.assert_nothing_staged("sync");
+    }
+
+    #[test]
+    fn a_merge_whose_sync_fails_leaves_the_target_as_it_was_and_keeps_the_draft() {
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        fs::write(fx.at("notes/keep.txt"), "kept").unwrap();
+        promotion_sync::fail_next(std::io::Error::other("injected sync failure"));
+
+        let error = fx.promote("notes").unwrap_err();
+
+        assert!(
+            error.to_string().contains("injected sync failure"),
+            "{error}"
+        );
+        assert_eq!(snapshot(&fx.at("notes")), tree(&[("keep.txt", "kept")]));
+        fx.assert_draft_kept(&NOTE_WITH_MEDIA, "sync");
+        fx.assert_nothing_staged("sync");
+    }
+
+    /// Forces the arms without the native call, which only Unix has.
+    #[cfg(unix)]
+    mod unix {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        #[test]
+        fn without_the_native_call_a_single_file_promotion_keeps_a_file_put_at_its_target_late() {
+            for arm in [Arm::Link, Arm::Copy] {
+                single_file_target_taken_late(arm);
+            }
+        }
+
+        #[test]
+        fn a_single_file_promotion_keeps_the_draft_files_permission_bits_and_bytes() {
+            for arm in [Arm::Native, Arm::Copy] {
+                let case = format!("{arm:?}");
+                let _arm = hooks::force(arm);
+                let fx = Fixture::new(&NOTE);
+                let source = fx.draft.abs.join("draft.md");
+                fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+
+                let report = fx.promote("notes/note.md").unwrap();
+
+                assert_eq!(report.mode, DraftPromoteMode::File, "{case}");
+                let target = fx.at("notes/note.md");
+                assert_eq!(
+                    fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o7777,
+                    0o640,
+                    "{case}"
+                );
+                assert_eq!(
+                    snapshot(&fx.at("notes")),
+                    tree(&[("note.md", "mine")]),
+                    "{case}"
+                );
+                assert!(!fx.draft.abs.exists(), "{case}: the draft is retired");
+                fx.assert_nothing_staged(&case);
+            }
+        }
+
+        #[test]
+        fn a_directory_install_promotion_keeps_a_directory_or_file_put_at_its_target_late() {
+            for foreign in [Foreign::EmptyDirectory, Foreign::File] {
+                new_directory_target_taken_late(Arm::Link, foreign);
+            }
+        }
+
+        #[test]
+        fn a_directory_install_promotion_refuses_a_child_taken_while_it_runs_and_withdraws_what_it_placed(
+        ) {
+            let _arm = hooks::force(Arm::Link);
+            let fx = Fixture::new(&NOTE_WITH_IMAGE);
+            let first = at(Point::InstallFile, || Ok(()));
+            let second = at(Point::InstallFile, {
+                let child = fx.at("notes/bundle/image.png");
+                move || fs::write(child, "theirs")
+            });
+
+            let error = fx.promote("notes/bundle").unwrap_err();
+
+            assert!(first.get() && second.get(), "the other writer never acted");
+            assert_taken(&error, "notes/bundle/image.png", "child");
+            assert_eq!(
+                snapshot(&fx.at("notes")),
+                tree(&[("bundle/image.png", "theirs")]),
+                "draft.md, placed first, is withdrawn"
+            );
+            fx.assert_draft_kept(&NOTE_WITH_IMAGE, "child");
+            fx.assert_nothing_staged("child");
+        }
+
+        #[test]
+        fn a_new_directory_promotion_installs_a_nested_tree_without_the_native_call() {
+            let files = [
+                ("draft.md", "mine"),
+                ("media/deeper/raw.bin", "raw"),
+                ("media/pasted.png", "pasted"),
+            ];
+            for arm in [Arm::Link, Arm::Copy] {
+                let case = format!("{arm:?}");
+                let _arm = hooks::force(arm);
+                let fx = Fixture::new(&files);
+
+                let report = fx.promote("notes/bundle").unwrap();
+
+                assert_eq!(report.mode, DraftPromoteMode::DirectoryCreated, "{case}");
+                assert_eq!(report.primary_path, "notes/bundle/draft.md", "{case}");
+                assert_eq!(snapshot(&fx.at("notes/bundle")), tree(&files), "{case}");
+                assert!(!fx.draft.abs.exists(), "{case}: the draft is retired");
+                fx.assert_nothing_staged(&case);
+            }
+        }
+
+        #[test]
+        fn a_merge_through_the_link_arm_whose_second_entry_is_taken_withdraws_the_first() {
+            merge_second_entry_taken_late(Arm::Link);
+        }
+
+        #[test]
+        fn a_merge_rollback_through_the_link_arm_keeps_a_file_added_inside_a_placed_directory() {
+            merge_rollback_inside_a_placed_directory(
+                Arm::Link,
+                Interference::AddsAFile,
+                &[("assets/theirs.txt", "theirs")],
+            );
+        }
+
+        #[test]
+        fn a_merge_rollback_through_the_link_arm_removes_a_placed_directory_nobody_touched() {
+            merge_rollback_inside_a_placed_directory(Arm::Link, Interference::Nothing, &[]);
         }
     }
 
