@@ -1138,7 +1138,9 @@ fn terminal_upload_stream_sync(
     }
     let leaf = upload_leaf_filename(original_name)?;
     let target = abs_dir.join(&leaf);
-    if target.exists() {
+    // `exists` follows a symlink, so a dangling one reads as free; the
+    // link's own metadata says the name is taken before any body is read.
+    if target.exists() || target.symlink_metadata().is_ok() {
         return Err(chan_workspace::ChanError::PathAlreadyExists(
             target.display().to_string(),
         ));
@@ -3116,5 +3118,57 @@ mod tests {
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
         assert_eq!(names_in(&fx.root), ["home", "late.bin"]);
+    }
+
+    /// A dangling symlink at a terminal upload's name is the taken name
+    /// before any of the body is read: the upload answers 409 at once, no
+    /// temporary is made, and the link is kept.
+    #[cfg(unix)]
+    #[test]
+    fn terminal_upload_onto_a_dangling_symlink_is_refused_before_its_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink("missing-target", &link).unwrap();
+        // The body stays open and empty: an upload that reads it waits.
+        let (body, rx) = mpsc::channel(1);
+        let (sent, answered) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn({
+            let abs_dir = dir.path().to_path_buf();
+            move || {
+                let cancel = crate::bulk_transfer::test_support::uncancelled();
+                let _ = sent.send(terminal_upload_stream_sync(
+                    &abs_dir, "link.bin", rx, 8192, &cancel,
+                ));
+            }
+        });
+        let answer = answered.recv_timeout(std::time::Duration::from_secs(5));
+        let names_at_answer = names_in(dir.path());
+        // End the body, so an upload that waited for it returns.
+        drop(body);
+        worker.join().unwrap();
+        let status = answer
+            .as_ref()
+            .ok()
+            .and_then(|result| result.as_ref().err())
+            .map(|error| err_from(error).status());
+        assert_eq!(
+            (
+                answer.as_ref().is_ok_and(|result| matches!(
+                    result,
+                    Err(chan_workspace::ChanError::PathAlreadyExists(_))
+                )),
+                status,
+                names_at_answer,
+                std::fs::read_link(&link).ok(),
+            ),
+            (
+                true,
+                Some(StatusCode::CONFLICT),
+                vec!["link.bin".to_string()],
+                Some(PathBuf::from("missing-target")),
+            ),
+            "(refused as the taken name within the bound, its status, the names in the \
+             directory then, the link)"
+        );
     }
 }

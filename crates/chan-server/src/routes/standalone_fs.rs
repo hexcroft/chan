@@ -995,8 +995,9 @@ fn standalone_upload_stream_sync(
 /// Where a standalone upload lands, from its request alone: the file a
 /// replace names, or the upload's file name under `dir`. The path is
 /// returned in the canonical spelling `MiniWorkspace` acts on (`.`
-/// components dropped, NUL and `..` refused), so the watcher ticket, the
-/// answer and a refusal all name the path the write used.
+/// components dropped, NUL and `..` refused, `/` between components on
+/// every platform), so the watcher ticket, the answer and a refusal all
+/// name the path the write used.
 fn standalone_upload_target(destination: &UploadDestination) -> chan_workspace::Result<String> {
     let rel = match destination.replace_path.as_deref() {
         Some(path) => path.trim_matches('/').to_string(),
@@ -1008,8 +1009,8 @@ fn standalone_upload_target(destination: &UploadDestination) -> chan_workspace::
     let canonical = chan_workspace::fs_ops::validate_rel(&rel)?;
     canonical
         .to_str()
-        .map(str::to_string)
-        .ok_or(chan_workspace::ChanError::PathEscape)
+        .ok_or(chan_workspace::ChanError::PathEscape)?;
+    Ok(chan_workspace::fs_ops::rel_path_text(&canonical))
 }
 
 /// `POST /api/attachments?w=<id>`: the editor's paste/upload lane. The
