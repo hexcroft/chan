@@ -190,6 +190,8 @@ pub(crate) fn judge(parent: &Dir, leaf: &OsStr) -> Result<FileJudgment, Unjudged
             }
         })?;
         let handle = std::fs::File::from(fd);
+        #[cfg(test)]
+        judge_hooks::fire();
         let meta = handle.metadata().map_err(Unjudged::Io)?;
         let file_type = meta.file_type();
         if file_type.is_dir() {
@@ -220,6 +222,30 @@ pub(crate) fn judge(parent: &Dir, leaf: &OsStr) -> Result<FileJudgment, Unjudged
             io::ErrorKind::Unsupported,
             "this platform cannot judge a file: it has no file identity to compare",
         )))
+    }
+}
+
+/// Test-only: a closure the next [`judge`] on this thread runs between its
+/// open of the name and its read of the identity, where another writer's
+/// swap of the name is staged.
+#[cfg(all(test, unix))]
+pub(crate) mod judge_hooks {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static OPENED: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn after_open(hook: impl FnOnce() + 'static) {
+        OPENED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn fire() {
+        if let Some(hook) = OPENED.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
     }
 }
 
@@ -429,7 +455,7 @@ mod windows {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs as stdfs;
@@ -465,7 +491,61 @@ mod tests {
         assert!(!first.same_file_unwritten(&written));
     }
 
+    /// Another file takes the name between the judgment's open and its read
+    /// of the identity: the judgment is of the file the open found, and a
+    /// replace judged that way refuses to publish over the other file.
     #[test]
+    #[cfg(unix)]
+    fn a_judgment_is_of_the_file_its_open_found() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let swap = |text: &'static str, fired: &Rc<Cell<bool>>| {
+            let (root, fired) = (tmp.path().to_path_buf(), Rc::clone(fired));
+            move || {
+                stdfs::write(root.join("b"), text).unwrap();
+                stdfs::rename(root.join("b"), root.join("a")).unwrap();
+                fired.set(true);
+            }
+        };
+        stdfs::write(tmp.path().join("a"), "one").unwrap();
+        let opened = file_at(&dir, OsStr::new("a")).unwrap().unwrap();
+        let fired = Rc::new(Cell::new(false));
+        judge_hooks::after_open(swap("two", &fired));
+
+        let judgment = judge(&dir, OsStr::new("a")).unwrap();
+
+        assert!(fired.get());
+        // The swap unlinked the opened file, which moved only its change
+        // time.
+        assert!(judgment.id.same_file_unwritten(&opened), "{judgment:?}");
+        let now = file_at(&dir, OsStr::new("a")).unwrap().unwrap();
+        assert!(!judgment.still_holds(&now));
+        drop(judgment);
+
+        let mini = crate::MiniWorkspace::open(tmp.path(), tmp.path(), 1024).unwrap();
+        let fired = Rc::new(Cell::new(false));
+        judge_hooks::after_open(swap("three", &fired));
+        let replaced =
+            mini.write_atomic_stream_judged("a", crate::AtomicWriteKind::Bytes, |sink| {
+                sink.write_chunk(b"mine")
+            });
+
+        assert!(fired.get());
+        assert!(
+            matches!(replaced, Err(crate::ChanError::WriteConflict { .. })),
+            "{replaced:?}"
+        );
+        assert_eq!(
+            stdfs::read_to_string(tmp.path().join("a")).unwrap(),
+            "three"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn only_a_regular_file_has_a_file_identity() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = open(&tmp);

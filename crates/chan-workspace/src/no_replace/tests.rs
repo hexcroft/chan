@@ -279,6 +279,97 @@ fn a_file_moved_aside_comes_back_by_publish_inode_and_never_onto_a_taken_name() 
     assert_no_reserved(tmp.path());
 }
 
+/// A scratch directory on the filesystem `CHAN_NO_REPLACE_TEST_DIR` names,
+/// such as an sshfs mount, for a run of the unforced primitives on a real
+/// filesystem. Without the variable the test fails: a skip must not read as
+/// a pass.
+fn mount_scratch() -> tempfile::TempDir {
+    let Some(root) = std::env::var_os("CHAN_NO_REPLACE_TEST_DIR") else {
+        panic!(
+            "CHAN_NO_REPLACE_TEST_DIR is not set: name a directory on the filesystem to test, \
+             such as an sshfs mount"
+        );
+    };
+    tempfile::tempdir_in(root).unwrap()
+}
+
+/// Which arm the last operation on this thread took.
+fn arm_taken() -> &'static str {
+    match hooks::native_ran() {
+        Some(true) => "native",
+        Some(false) => "fallback",
+        None => "none",
+    }
+}
+
+/// The names `mount_*` tests refuse to take: a file, an empty directory
+/// and a full one. Answers the tree as it was made.
+fn held_names(tmp: &tempfile::TempDir) -> Vec<(String, String)> {
+    let at = |rel: &str| tmp.path().join(rel);
+    stdfs::write(at("file.txt"), "file").unwrap();
+    stdfs::create_dir(at("empty")).unwrap();
+    stdfs::create_dir(at("full")).unwrap();
+    stdfs::write(at("full/x.txt"), "x").unwrap();
+    snapshot(tmp.path())
+}
+
+#[test]
+#[ignore = "runs on the filesystem CHAN_NO_REPLACE_TEST_DIR names"]
+fn on_a_named_filesystem_a_staged_directory_is_published_without_replacing() {
+    let tmp = mount_scratch();
+    let dir = open(&tmp);
+    stdfs::create_dir_all(tmp.path().join(".stage/sub")).unwrap();
+    stdfs::write(tmp.path().join(".stage/a.txt"), "a").unwrap();
+    stdfs::write(tmp.path().join(".stage/sub/b.txt"), "b").unwrap();
+    let staged = snapshot(&tmp.path().join(".stage"));
+    let before = held_names(&tmp);
+
+    for held in ["file.txt", "empty", "full"] {
+        let error = published(&dir, Path::new(".stage"), Path::new(held)).unwrap_err();
+        println!("publish onto {held}: refused by the {} arm", arm_taken());
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::AlreadyExists,
+            "{held}: {error}"
+        );
+        assert_eq!(snapshot(tmp.path()), before, "{held}");
+    }
+    published(&dir, Path::new(".stage"), Path::new("tree")).unwrap();
+    println!("publish onto a free name: the {} arm", arm_taken());
+    assert_eq!(snapshot(&tmp.path().join("tree")), staged);
+    assert!(absent(&tmp.path().join(".stage")));
+    assert_no_reserved(tmp.path());
+}
+
+#[test]
+#[ignore = "runs on the filesystem CHAN_NO_REPLACE_TEST_DIR names"]
+fn on_a_named_filesystem_a_directory_is_moved_without_replacing() {
+    let tmp = mount_scratch();
+    let dir = open(&tmp);
+    stdfs::create_dir(tmp.path().join("src")).unwrap();
+    stdfs::write(tmp.path().join("src/inner.txt"), "inner").unwrap();
+    let before = held_names(&tmp);
+
+    for held in ["file.txt", "empty", "full"] {
+        let error = moved(&dir, Path::new("src"), Path::new(held)).unwrap_err();
+        println!("move onto {held}: refused by the {} arm", arm_taken());
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::AlreadyExists,
+            "{held}: {error}"
+        );
+        assert_eq!(snapshot(tmp.path()), before, "{held}");
+    }
+    moved(&dir, Path::new("src"), Path::new("moved")).unwrap();
+    println!("move onto a free name: the {} arm", arm_taken());
+    assert_eq!(
+        snapshot(&tmp.path().join("moved")),
+        tree(&[("inner.txt", "inner")])
+    );
+    assert!(absent(&tmp.path().join("src")));
+    assert_no_reserved(tmp.path());
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -1383,6 +1474,59 @@ mod unix {
             Interference::PutsAFileAfterTheLook,
             &[("sub", "/"), ("sub/c.txt", "theirs")],
         );
+    }
+
+    /// A placed file another writer rewrote in place, to the same length,
+    /// with its modification time set back: only the change time, which no
+    /// program can set back, tells the withdrawal it is not the file placed.
+    #[test]
+    fn a_withdrawal_keeps_a_file_rewritten_with_its_modification_time_set_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let out = tmp.path().join("out.txt");
+        stdfs::write(tmp.path().join(".stage"), "staged").unwrap();
+        let placed = publish_tracked(
+            &dir,
+            PrivateStage::claimed(Path::new(".stage")),
+            Path::new("out.txt"),
+        )
+        .unwrap();
+        let placed_meta = meta(&out);
+        let changed = |meta: &stdfs::Metadata| (meta.ctime(), meta.ctime_nsec());
+        // The change time can tick more coarsely than writes come.
+        let mut rewrites = 0;
+        loop {
+            stdfs::write(&out, "THEIRS").unwrap();
+            if changed(&meta(&out)) != changed(&placed_meta) {
+                break;
+            }
+            rewrites += 1;
+            assert!(rewrites < 500, "the change time never moved");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stdfs::File::options()
+            .write(true)
+            .open(&out)
+            .unwrap()
+            .set_modified(placed_meta.modified().unwrap())
+            .unwrap();
+        let rewritten = meta(&out);
+        assert_eq!(
+            (
+                rewritten.ino(),
+                rewritten.len(),
+                rewritten.modified().unwrap()
+            ),
+            (
+                placed_meta.ino(),
+                placed_meta.len(),
+                placed_meta.modified().unwrap()
+            )
+        );
+
+        placed.withdraw(&dir);
+
+        assert_eq!(snapshot(tmp.path()), tree(&[("out.txt", "THEIRS")]));
     }
 
     /// A source file in `notes/` and a free destination name in `out/`, so a

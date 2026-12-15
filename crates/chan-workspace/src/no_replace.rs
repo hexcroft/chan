@@ -465,7 +465,10 @@ fn native_arm(ends: &Ends<'_>) -> Native {
     if hooks::forced() != hooks::Arm::Native {
         return Native::Unsupported;
     }
-    native(ends)
+    let native = native(ends);
+    #[cfg(test)]
+    hooks::note_native(matches!(native, Native::Done(_)));
+    native
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -653,6 +656,19 @@ pub(crate) mod hooks {
     thread_local! {
         static FORCED: Cell<Arm> = const { Cell::new(Arm::Native) };
         static HOOKS: RefCell<Vec<(Point, Hook)>> = const { RefCell::new(Vec::new()) };
+        static NATIVE_RAN: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+
+    /// Note whether the platform's native call ran, or the platform or the
+    /// filesystem sent the operation to the fallback.
+    pub(crate) fn note_native(ran: bool) {
+        NATIVE_RAN.with(|cell| cell.set(Some(ran)));
+    }
+
+    /// Whether the native call ran in the last operation on this thread that
+    /// tried it; reading clears it.
+    pub(crate) fn native_ran() -> Option<bool> {
+        NATIVE_RAN.with(Cell::take)
     }
 
     /// Restores the platform's arm and drops unfired hooks when it drops, so
