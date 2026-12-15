@@ -1576,13 +1576,15 @@ impl RootedFs {
     /// its name as `NotEditableText`. An empty file is then made by an
     /// exclusive create. Content is never written over a claim: it is
     /// written and synced in a temporary beside the target, which takes the
-    /// name by a rename that refuses an existing destination
-    /// ([`fs_ops::Publication::CreateNew`]), so a reader sees no file or the
-    /// whole content, never a prefix of it. Either way an entry that took
-    /// the name after the preflight, however recently, is kept untouched
-    /// and the answer is `PathAlreadyExists`; content whose folder is not
-    /// the one the path names when it publishes is
-    /// [`ChanError::WriteConflict`].
+    /// name only where nothing has it ([`fs_ops::Publication::CreateNew`]),
+    /// so a reader sees no file or the whole content, except where the
+    /// filesystem has neither a rename that refuses an existing destination
+    /// nor hard links: there the content is copied in place into a file made
+    /// by an exclusive create, and a reader can see a prefix of it. Either
+    /// way an entry that took the name after the preflight, however
+    /// recently, is kept untouched and the answer is `PathAlreadyExists`;
+    /// content whose folder is not the one the path names when it publishes
+    /// is [`ChanError::WriteConflict`].
     pub(crate) fn create_text_new(&self, rel: &str, content: &str) -> Result<()> {
         // A capability directory can outlive a root renamed or unlinked away.
         // Never create parents or claim a name inside that unreachable

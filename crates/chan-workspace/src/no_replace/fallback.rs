@@ -514,8 +514,8 @@ static FALLBACK_LOCK: Mutex<()> = Mutex::new(());
 /// process cannot both see the destination free. The source is named with a
 /// trailing slash, which makes the kernel refuse one that is no longer a
 /// directory, and rename(2) refuses a directory moved onto a file or a
-/// non-empty directory. What a writer outside chan can still do inside the
-/// window is described in the module text.
+/// non-empty directory. What another writer can still do inside the window
+/// is described in the module text.
 fn move_dir(ends: &Ends<'_>) -> io::Result<()> {
     let _serial = FALLBACK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     if !ends

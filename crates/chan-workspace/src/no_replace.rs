@@ -2,10 +2,11 @@
 //!
 //! Checking that a destination is free and then calling rename(2) loses to a
 //! writer that creates the destination in between, because rename replaces an
-//! existing file or empty directory. Nothing here commits with a rename that
-//! can replace another writer's entry: each arm ends in a call the OS itself
-//! refuses when the destination exists, so a lost race surfaces as
-//! `ErrorKind::AlreadyExists` and the other writer's entry is kept.
+//! existing file or empty directory. Every arm here but one ends in a call
+//! the OS itself refuses when the destination exists, so a lost race surfaces
+//! as `ErrorKind::AlreadyExists` and the other writer's entry is kept. The one
+//! is the fallback's directory move, a check and a plain rename under a lock,
+//! with the limits described below.
 //!
 //! Two jobs are kept apart, because what is safe for one loses data in the
 //! other:
@@ -46,10 +47,13 @@
 //!
 //! What runs where the native call is missing depends on the job:
 //!
-//! - Publishing a file: `linkat` then `unlinkat` of the stage name. Where the
-//!   filesystem has no hard links, an exclusive create of the destination,
-//!   written in place from the stage; the stage is removed only once the
-//!   name is proved to still hold that file with exactly the bytes copied.
+//! - Publishing a file: `linkat` then `unlinkat` of the stage name; `EPERM`
+//!   while the destination name exists is a taken name, as sshfs answers
+//!   one. Where the filesystem has no hard links, an exclusive create of the
+//!   destination, written in place from the stage opened without following
+//!   a link; the stage is removed only once the destination is proved to be
+//!   the created file at the length copied, read back as the bytes copied
+//!   for a publication that records what it placed, the name looked at last.
 //! - Publishing a directory: an exclusive `mkdir` of the destination, then
 //!   each staged directory by an exclusive `mkdir` and each staged file as
 //!   above, inside it. A reader can list the directory before its last file.
@@ -62,12 +66,13 @@
 //! - Moving a directory: a directory cannot be linked, so this is a check and
 //!   a plain rename under one process-wide lock. The kernel refuses a
 //!   directory renamed onto a file or a non-empty directory, so no file is
-//!   ever replaced. Two limits remain, both for a writer outside chan acting
-//!   inside the window: an empty directory it makes at the destination is
-//!   replaced, and a source it swaps for a symlink to a directory may be
-//!   followed on a platform that resolves `name/` through the link. The lock
-//!   spans every root because a `Workspace` and a `MiniWorkspace` can cover
-//!   the same directory.
+//!   ever replaced. Two limits remain, open to any writer acting inside the
+//!   window other than another such move in this process, which is all the
+//!   lock serializes, so to another operation of chan too: an empty
+//!   directory it makes at the destination is replaced, and a source it
+//!   swaps for a symlink to a directory may be followed on a platform that
+//!   resolves `name/` through the link. The lock spans every root because a
+//!   `Workspace` and a `MiniWorkspace` can cover the same directory.
 //!
 //! # Case-only renames
 //!

@@ -29,14 +29,16 @@
 //! window uses a distinct draft file root. `drafts-trash` and
 //! `drafts-staging` are lowercase machine state.
 //!
-//! A store's creates never leave a half-made draft in `Drafts/`, and a
-//! workspace store's promotions never leave a half-removed one. A new draft
-//! is built under `drafts-staging/` (a workspace store's marker, then its
-//! seeded primary) and published by one rename that refuses an existing
-//! name, and a workspace promotion retires its source into
-//! `drafts-staging/` by one rename before removing it, so the list, the
-//! preflight and name allocation, which read `Drafts/` without a lock, see a
-//! draft complete or not at all. Nothing is ever staged inside `Drafts/`.
+//! A store's creates, where the filesystem has the no-replace rename, never
+//! leave a half-made draft in `Drafts/`, and a workspace store's promotions
+//! never leave a half-removed one. A new draft is built under
+//! `drafts-staging/` (a workspace store's marker, then its seeded primary)
+//! and published by one rename that refuses an existing name, and a
+//! workspace promotion retires its source into `drafts-staging/` by one
+//! rename before removing it, so the list and the preflight, which read
+//! `Drafts/` without a lock, see a draft complete or not at all. Name
+//! allocation reads `Drafts/` the same way and counts the name of every
+//! entry there, a draft or not. Nothing is ever staged inside `Drafts/`.
 //! The two directories are siblings under the canonical store root, so the
 //! rename is atomic within one filesystem (`RENAME_NOREPLACE` on Linux,
 //! `RENAME_EXCL` on macOS) or one volume (`MoveFileExW` on Windows), unless
@@ -47,7 +49,10 @@
 //! of `Drafts/<name>`, then each staged directory by an exclusive `mkdir`
 //! and each staged file by a link or an exclusive create inside it. A name
 //! another writer took first, even by an empty directory, is refused and
-//! kept, but a reader can list the new draft before its last file. On
+//! kept, but a reader can list the new draft before its last file, and,
+//! where the filesystem has no hard links either, read a file of it before
+//! its last byte; a crash part way, or a failed install that keeps what
+//! another writer put or changed inside, leaves part of a draft there. On
 //! Windows a scanner holding a just-written file open refuses the move, and
 //! the create fails the same way, as a discard's move into `drafts-trash`
 //! can.
@@ -244,13 +249,15 @@ impl DraftStore {
 
     /// Create a draft whole and publish it as `Drafts/<name>`: its staging
     /// entry gets the lifetime marker (a workspace store's) and then the
-    /// primary file `primary_leaf` seeded with `content`, and one rename that
-    /// refuses an existing name moves it into `Drafts/`. Returns the lifetime
-    /// ID a workspace store wrote; a standalone store writes none. A name
-    /// that is a draft, or is being created in this process, is
-    /// `PathAlreadyExists`, and so is one taken while the draft is built,
-    /// whatever took it, which is kept as it is. A failure before the rename
-    /// removes the entry and publishes nothing.
+    /// primary file `primary_leaf` seeded with `content`, and one publication
+    /// that refuses an existing name moves it into `Drafts/` (a rename, or
+    /// where the filesystem has none that refuses, an install child by
+    /// child). Returns the lifetime ID a workspace store wrote; a standalone
+    /// store writes none. A name any entry of `Drafts/` has, a draft or not,
+    /// or that is being created in this process, is `PathAlreadyExists`, and
+    /// so is one taken while the draft is built, whatever took it, which is
+    /// kept as it is. A failure before the publication removes the entry and
+    /// publishes nothing.
     pub fn create_draft(
         &self,
         name: &str,
@@ -313,10 +320,10 @@ impl DraftStore {
         Ok(id)
     }
 
-    /// Move the staging `entry` to `Drafts/<name>` in one rename that refuses
-    /// an existing destination, then sync both parents so the move survives
-    /// a crash. The staged files are closed by now, which a Windows move of
-    /// their directory needs.
+    /// Move the staging `entry` to `Drafts/<name>` by one publication that
+    /// refuses an existing destination (`no_replace::publish`), then sync
+    /// both parents, on Unix, so the move survives a crash. The staged files
+    /// are closed by now, which a Windows move of their directory needs.
     fn publish(&self, entry: &Path, name: &str) -> Result<()> {
         let _serial = self.serial();
         std::fs::create_dir_all(&self.drafts_dir).map_err(|error| {
