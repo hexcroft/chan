@@ -6,8 +6,31 @@
 // so this never touches the developer's real ~/.chan.
 
 use chan_workspace::contacts::{google::parse_google_csv, ImportOpts};
-use chan_workspace::Library;
+use chan_workspace::{ImportOutcome, ImportSummary, Library};
 use tempfile::TempDir;
+
+fn outcomes(summary: &ImportSummary) -> Vec<String> {
+    summary
+        .outcomes
+        .iter()
+        .map(|outcome| match outcome {
+            ImportOutcome::Wrote { path } => format!("wrote {path}"),
+            ImportOutcome::Overwrote { path } => format!("overwrote {path}"),
+            ImportOutcome::Skipped { path, reason } => format!("skipped {path} ({reason})"),
+            ImportOutcome::Failed { name, reason } => format!("failed {name} ({reason})"),
+        })
+        .collect()
+}
+
+/// The names in `dir`, sorted.
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
 
 const CSV: &str = "\
 Name,Given Name,Family Name,Notes,Group Membership,\
@@ -319,4 +342,80 @@ fn removing_contact_frontmatter_demotes_node_back_to_file() {
         .unwrap();
     workspace.index_file("people/x.md").unwrap();
     assert_eq!(workspace.contacts().unwrap().len(), 0);
+}
+
+#[test]
+fn a_directory_at_a_suffix_is_passed_over_for_the_next() {
+    // Anything holding a suffixed name is in the way of the second
+    // same-named contact, a directory as much as a file: the allocator
+    // passes over it and the directory is left as it was.
+    for overwrite in [false, true] {
+        let cfg = TempDir::new().unwrap();
+        let workspace_root = TempDir::new().unwrap();
+        let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(workspace_root.path()).unwrap();
+        let workspace = lib.open_workspace(workspace_root.path()).unwrap();
+        let held = workspace_root.path().join("Contacts/Jane (2).md");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("keep.txt"), "kept").unwrap();
+
+        let contacts =
+            parse_google_csv("Name,E-mail 1 - Value\nJane,a@x.com\nJane,b@x.com\n".as_bytes())
+                .unwrap();
+        let summary = workspace
+            .import_contacts("Contacts", contacts, ImportOpts { overwrite })
+            .unwrap();
+
+        assert_eq!(
+            outcomes(&summary),
+            ["wrote Contacts/Jane.md", "wrote Contacts/Jane (3).md"],
+            "overwrite {overwrite}"
+        );
+        assert!(held.is_dir(), "overwrite {overwrite}");
+        assert_eq!(names_in(&held), ["keep.txt"], "overwrite {overwrite}");
+        assert_eq!(
+            std::fs::read_to_string(held.join("keep.txt")).unwrap(),
+            "kept"
+        );
+    }
+}
+
+#[test]
+fn a_directory_at_a_natural_name_fails_an_overwrite_and_is_skipped_otherwise() {
+    // A directory at a contact's own name is not a file the import may
+    // replace: with overwrite the contact fails with the write's own
+    // refusal, without it the contact is skipped, and the directory is left
+    // as it was either way.
+    for overwrite in [false, true] {
+        let cfg = TempDir::new().unwrap();
+        let workspace_root = TempDir::new().unwrap();
+        let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(workspace_root.path()).unwrap();
+        let workspace = lib.open_workspace(workspace_root.path()).unwrap();
+        let held = workspace_root.path().join("Contacts/Jane.md");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("keep.txt"), "kept").unwrap();
+
+        let contacts =
+            parse_google_csv("Name,E-mail 1 - Value\nJane,a@x.com\n".as_bytes()).unwrap();
+        let summary = workspace
+            .import_contacts("Contacts", contacts, ImportOpts { overwrite })
+            .unwrap();
+
+        assert!(held.is_dir(), "overwrite {overwrite}");
+        assert_eq!(names_in(&held), ["keep.txt"], "overwrite {overwrite}");
+        assert_eq!(
+            std::fs::read_to_string(held.join("keep.txt")).unwrap(),
+            "kept"
+        );
+        let expected = if overwrite {
+            let refusal = workspace
+                .write_text("Contacts/Jane.md", "probe")
+                .expect_err("a directory is not written over");
+            format!("failed Jane ({refusal})")
+        } else {
+            "skipped Contacts/Jane.md (exists)".to_string()
+        };
+        assert_eq!(outcomes(&summary), [expected], "overwrite {overwrite}");
+    }
 }

@@ -7,9 +7,11 @@
 //   2. Sanitize: replace path separators, colons, control chars,
 //      and leading/trailing whitespace runs with `_`.
 //   3. Trim to MAX_BASE_BYTES while staying UTF-8 safe.
-//   4. On collision in the destination directory, append " (2)",
-//      " (3)", etc. before the `.md` extension. Caller decides
-//      whether to suffix or to overwrite.
+//   4. On collision within the batch, append " (2)", " (3)", etc.
+//      before the `.md` extension, passing over any suffix something
+//      already holds. The answer says which of the two was chosen: the
+//      caller decides whether to skip or overwrite at a natural name,
+//      and only ever creates at a suffix.
 
 use std::collections::HashSet;
 
@@ -28,14 +30,35 @@ const MAX_BASE_BYTES: usize = 120;
 /// `taken` starts empty deliberately: if a file already exists at a
 /// contact's natural slug, the allocator must still pick that exact
 /// name so the caller can apply skip/overwrite semantics on it, not
-/// silently rename around it. `on_disk` is consulted only in the
-/// `" (N)"` suffix loop, so two same-named contacts in one batch
-/// don't clobber an unrelated existing file at the suffixed path.
+/// silently rename around it. `on_disk` answers whether anything is at
+/// a path, and is consulted only in the `" (N)"` suffix loop, so two
+/// same-named contacts in one batch don't land on an unrelated entry
+/// at the suffixed path.
 pub struct SlugAllocator<'a> {
     dir: &'a str,
     on_disk: &'a dyn Fn(&str) -> bool,
     taken: HashSet<String>,
     unnamed: usize,
+}
+
+/// A workspace-relative path the allocator chose, and how it chose it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Slug {
+    /// The contact's own name. Whatever is already there is the caller's
+    /// to skip or to overwrite.
+    Natural(String),
+    /// A `" (N)"` suffix, chosen because nothing held it when the
+    /// allocator looked. It is only ever created: an entry that took it
+    /// since is not the caller's to replace.
+    Suffixed(String),
+}
+
+impl Slug {
+    pub fn into_path(self) -> String {
+        match self {
+            Self::Natural(path) | Self::Suffixed(path) => path,
+        }
+    }
 }
 
 impl<'a> SlugAllocator<'a> {
@@ -50,10 +73,9 @@ impl<'a> SlugAllocator<'a> {
         }
     }
 
-    /// Pick a filename for `c`, returning a workspace-relative path
-    /// under the allocator's `dir`, and record it as taken for the
-    /// rest of the batch.
-    pub fn slug_for(&mut self, c: &Contact) -> String {
+    /// Pick a filename for `c` under the allocator's `dir`, say how it
+    /// was picked, and record it as taken for the rest of the batch.
+    pub fn allocate(&mut self, c: &Contact) -> Slug {
         let base = base_name(c, &mut self.unnamed);
         let sanitized = sanitize(&base);
         let trimmed = trim_to_bytes(&sanitized, MAX_BASE_BYTES);
@@ -61,20 +83,26 @@ impl<'a> SlugAllocator<'a> {
         let mut candidate = join(self.dir, &format!("{trimmed}.md"));
         if !self.taken.contains(&candidate) {
             self.taken.insert(candidate.clone());
-            return candidate;
+            return Slug::Natural(candidate);
         }
         // Collision: try " (2)", " (3)", ... suffixes. Avoid both names
-        // already chosen in this batch and unrelated files already on
+        // already chosen in this batch and unrelated entries already on
         // disk at that suffix.
         let mut n = 2usize;
         loop {
             candidate = join(self.dir, &format!("{trimmed} ({n}).md"));
             if !self.taken.contains(&candidate) && !(self.on_disk)(&candidate) {
                 self.taken.insert(candidate.clone());
-                return candidate;
+                return Slug::Suffixed(candidate);
             }
             n += 1;
         }
+    }
+
+    /// [`allocate`](Self::allocate)'s path alone, for a caller that only
+    /// shows it.
+    pub fn slug_for(&mut self, c: &Contact) -> String {
+        self.allocate(c).into_path()
     }
 }
 
@@ -200,6 +228,20 @@ mod tests {
         let p2 = slugs.slug_for(&contact_named("Jane"));
         assert_eq!(p1, "Jane.md");
         assert_eq!(p2, "Jane (3).md");
+    }
+
+    #[test]
+    fn a_pick_says_whether_it_is_the_natural_name_or_a_suffix() {
+        let exists = |p: &str| p == "Jane (2).md";
+        let mut slugs = SlugAllocator::new("", &exists);
+        assert_eq!(
+            slugs.allocate(&contact_named("Jane")),
+            Slug::Natural("Jane.md".into())
+        );
+        assert_eq!(
+            slugs.allocate(&contact_named("Jane")),
+            Slug::Suffixed("Jane (3).md".into())
+        );
     }
 
     #[test]
