@@ -26,7 +26,9 @@ use crate::markdown;
 use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportSlot, ReportState};
-use crate::rooted_fs::{canonical_posix, describe_cap_file_kind, RootedFs, StagedWrite};
+use crate::rooted_fs::{
+    canonical_posix, describe_cap_file_kind, MoveRefused, PutBack, RootedFs, StagedWrite,
+};
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
 use crate::{Report, ReportScope};
@@ -182,11 +184,6 @@ pub enum EmptyRemoval {
     /// root-relative path.
     KeptBeside(String),
 }
-
-/// How many free names beside its own a file
-/// [`Workspace::remove_if_empty`] moved aside tries when another file took
-/// its name, each taken by yet another writer before the rename.
-const PUT_BACK_ATTEMPTS: usize = 16;
 
 /// Successful strict write preflight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2872,14 +2869,13 @@ impl Workspace {
             &self.root().join(&rel_path),
             empty_removal_hooks::Step::Looked,
         );
-        let folder = rel_path.parent().unwrap_or(Path::new(""));
-        let aside = match fs_ops::move_aside(folder, |to| self.fs.rename_no_replace(&rel_path, to))
-        {
+        let aside = match self.fs.move_aside(&rel_path) {
             Ok(aside) => aside,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(MoveRefused::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(ChanError::NotFound(format!("not found: {rel}")));
             }
-            Err(error) => return Err(fs_ops::map_cap_err(error, &rel_path)),
+            Err(MoveRefused::Io(error)) => return Err(fs_ops::map_cap_err(error, &rel_path)),
+            Err(refused) => return Err(refused.into_error(rel)),
         };
         #[cfg(any(test, feature = "test-hooks"))]
         empty_removal_hooks::run(
@@ -2918,7 +2914,7 @@ impl Workspace {
     /// Return a file [`Workspace::remove_if_empty`] moved aside to `rel_path`,
     /// or beside it when another file took that name meanwhile.
     fn put_back(&self, aside: &Path, rel_path: &Path, rel: &str) -> Result<EmptyRemoval> {
-        let stranded = |error: std::io::Error| {
+        let place = self.fs.put_back(aside, rel_path).map_err(|error| {
             ChanError::io_with_context(
                 error,
                 format!(
@@ -2926,51 +2922,16 @@ impl Workspace {
                     aside.display()
                 ),
             )
-        };
+        })?;
         #[cfg(any(test, feature = "test-hooks"))]
-        let returned = || {
-            empty_removal_hooks::run(
-                &self.root().join(rel_path),
-                empty_removal_hooks::Step::PutBack,
-            )
-        };
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let returned = || {};
-        match self.fs.rename_no_replace(aside, rel_path) {
-            Ok(()) => {
-                returned();
-                return Ok(EmptyRemoval::Kept);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(stranded(error)),
-        }
-        let folder = rel_path
-            .parent()
-            .map(fs_ops::rel_path_text)
-            .unwrap_or_default();
-        let leaf = rel_path
-            .file_name()
-            .and_then(|leaf| leaf.to_str())
-            .ok_or(ChanError::PathEmpty)?;
-        for _ in 0..PUT_BACK_ATTEMPTS {
-            let beside = self.fs.resolve_free_name(&folder, leaf)?;
-            match self.fs.rename_no_replace(aside, Path::new(&beside)) {
-                Ok(()) if beside == rel => {
-                    returned();
-                    return Ok(EmptyRemoval::Kept);
-                }
-                Ok(()) => {
-                    returned();
-                    return Ok(EmptyRemoval::KeptBeside(beside));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(stranded(error)),
-            }
-        }
-        Err(stranded(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "every name tried beside it was taken",
-        )))
+        empty_removal_hooks::run(
+            &self.root().join(rel_path),
+            empty_removal_hooks::Step::PutBack,
+        );
+        Ok(match place {
+            PutBack::AtName => EmptyRemoval::Kept,
+            PutBack::Beside(beside) => EmptyRemoval::KeptBeside(beside),
+        })
     }
 
     /// Walk the (still-present) target of a `remove` and collect
@@ -13571,5 +13532,138 @@ mod tests {
         );
         assert_eq!(workspace.report().unwrap().files.len(), 1);
         assert_ne!(workspace.report.get().unwrap().policy_generation(), scanned);
+    }
+
+    /// `remove_if_empty` on a filesystem without the native no-replace
+    /// rename, where the move aside detaches the file itself.
+    #[cfg(unix)]
+    mod empty_removal_without_native_rename {
+        use super::*;
+        use crate::no_replace::hooks::{self, Arm};
+        use std::cell::Cell;
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        fn private_names(dir: &Path) -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".chan-write-"))
+                .collect()
+        }
+
+        /// A program that holds the empty file open from before the removal
+        /// writes to it once it is aside: the moved inode is that program's
+        /// file, so it goes back holding the text, at its name or, when
+        /// another file took the name meanwhile, beside it.
+        #[test]
+        fn a_file_written_through_an_open_handle_while_aside_is_kept() {
+            let (_cfg, root, workspace) = fixture();
+            for name in ["kept.md", "beside.md"] {
+                workspace.write_text(name, "").unwrap();
+            }
+            let _forced = hooks::force(Arm::Link);
+            for (name, retaken) in [("kept.md", false), ("beside.md", true)] {
+                let path = root.path().join(name);
+                let inode = std::fs::metadata(&path).unwrap().ino();
+                let mut held = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                let wrote = Arc::new(AtomicBool::new(false));
+                let _hook = empty_removal_hooks::at(
+                    &workspace.root().join(name),
+                    empty_removal_hooks::Step::MovedAside,
+                    {
+                        let (wrote, path) = (Arc::clone(&wrote), path.clone());
+                        move || {
+                            held.write_all(b"agent text\n").unwrap();
+                            if retaken {
+                                std::fs::write(&path, "another program's file\n").unwrap();
+                            }
+                            wrote.store(true, Ordering::SeqCst);
+                        }
+                    },
+                );
+                let returned = Cell::new(0);
+
+                let answer = workspace
+                    .remove_if_empty(name, || returned.set(returned.get() + 1))
+                    .unwrap();
+
+                assert!(wrote.load(Ordering::SeqCst), "{name}: the writer never ran");
+                assert_eq!(returned.get(), 1, "{name}");
+                let kept_at = if retaken {
+                    assert_eq!(
+                        answer,
+                        EmptyRemoval::KeptBeside("beside copy.md".to_string())
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&path).unwrap(),
+                        "another program's file\n"
+                    );
+                    root.path().join("beside copy.md")
+                } else {
+                    assert_eq!(answer, EmptyRemoval::Kept);
+                    path
+                };
+                assert_eq!(
+                    std::fs::read_to_string(&kept_at).unwrap(),
+                    "agent text\n",
+                    "{name}"
+                );
+                assert_eq!(std::fs::metadata(&kept_at).unwrap().ino(), inode, "{name}");
+                assert_eq!(private_names(root.path()), Vec::<String>::new(), "{name}");
+            }
+            assert!(workspace.trash_list().unwrap().is_empty());
+        }
+
+        #[test]
+        fn an_empty_file_is_trashed() {
+            let (_cfg, root, workspace) = fixture();
+            workspace.write_text("empty.md", "").unwrap();
+            let _forced = hooks::force(Arm::Link);
+            let returned = Cell::new(false);
+
+            let answer = workspace
+                .remove_if_empty("empty.md", || returned.set(true))
+                .unwrap();
+
+            assert_eq!(answer, EmptyRemoval::Removed);
+            assert!(!returned.get(), "nothing went back");
+            assert!(std::fs::symlink_metadata(root.path().join("empty.md")).is_err());
+            let trashed: Vec<String> = workspace
+                .trash_list()
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.original_path)
+                .collect();
+            assert_eq!(trashed, ["empty.md"]);
+            assert_eq!(private_names(root.path()), Vec::<String>::new());
+        }
+
+        /// Without hard links either, a file moved aside could not be put
+        /// back without the risk of replacing another, so nothing is moved.
+        #[test]
+        fn without_hard_links_an_empty_file_is_refused_and_left_at_its_name() {
+            let (_cfg, root, workspace) = fixture();
+            workspace.write_text("empty.md", "").unwrap();
+            let inode = std::fs::metadata(root.path().join("empty.md"))
+                .unwrap()
+                .ino();
+            let _forced = hooks::force(Arm::Copy);
+
+            let refused = workspace.remove_if_empty("empty.md", || {});
+
+            assert!(
+                matches!(refused, Err(ChanError::NoReplaceUnsupported { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(
+                std::fs::metadata(root.path().join("empty.md"))
+                    .unwrap()
+                    .ino(),
+                inode
+            );
+            assert!(workspace.trash_list().unwrap().is_empty());
+            assert_eq!(private_names(root.path()), Vec::<String>::new());
+        }
     }
 }

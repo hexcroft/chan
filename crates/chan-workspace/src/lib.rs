@@ -37,6 +37,7 @@ pub mod draft_store;
 pub mod drafts;
 pub mod error;
 pub(crate) mod fd_budget;
+mod file_identity;
 pub mod fs_ops;
 pub mod graph;
 pub mod graph_normalize;

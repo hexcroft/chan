@@ -1,60 +1,441 @@
-//! Rename that refuses to replace an existing destination.
+//! Giving an entry a name without replacing whatever has that name.
 //!
 //! Checking that a destination is free and then calling rename(2) loses to a
 //! writer that creates the destination in between, because rename replaces an
-//! existing file or empty directory. Each arm below commits with a rename the
-//! OS itself refuses when the destination exists, so a lost race surfaces as
-//! `ErrorKind::AlreadyExists` rather than as a replaced file.
+//! existing file or empty directory. Nothing here commits with a rename that
+//! can replace another writer's entry: each arm ends in a call the OS itself
+//! refuses when the destination exists, so a lost race surfaces as
+//! `ErrorKind::AlreadyExists` and the other writer's entry is kept.
 //!
-//! - Linux: `renameat2(RENAME_NOREPLACE)`. A filesystem without the flag
-//!   answers `EINVAL`, and a kernel before 3.15 or a seccomp filter answers
-//!   `ENOSYS`; both take the fallback.
-//! - macOS: `renameatx_np(RENAME_EXCL)`. Its rename(2) page says the flag,
-//!   "on file systems that support it, will cause EEXIST to be returned if the
-//!   destination already exists", and that `ENOTSUP` means "flags has a value
-//!   that is not supported by the file system", which takes the fallback.
-//! - Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` fails when the
-//!   destination exists, file or directory. Without `MOVEFILE_COPY_ALLOWED` a
-//!   move to another volume fails as `ERROR_NOT_SAME_DEVICE` instead of
-//!   copying, which callers already read as a cross-device move. The call
-//!   takes paths, so each parent is opened through the capability handle and
-//!   named by that open handle's final path, as cap-std's own rename does.
-//! - FreeBSD and every other target: rename(2) offers no such flag (the
-//!   FreeBSD page documents only "If to exists, it is first removed"), so the
+//! Two jobs are kept apart, because what is safe for one loses data in the
+//! other:
+//!
+//! - [`publish`] names a [`PrivateStage`]: an entry this process made under a
+//!   reserved name no other writer knows. Nothing can be writing it, so it
+//!   may be linked and unlinked, or copied.
+//! - [`move_entry`] renames a live entry, one another writer may be replacing
+//!   or writing right now. It moves the entry itself, never a copy, and never
+//!   unlinks a name it has not first taken to a private one.
+//!
+//! [`publish_inode`] is the narrow third: an entry held under a private name
+//! that programs may still have open, so it keeps its inode and is never
+//! copied.
+//!
+//! # The native arm
+//!
+//! - Linux, Android: `renameat2(RENAME_NOREPLACE)`. A filesystem without the
+//!   flag answers `EINVAL`, and a kernel before 3.15 or a seccomp filter
+//!   answers `ENOSYS`; both take the fallback.
+//! - macOS, iOS: `renameatx_np(RENAME_EXCL)`. Its rename(2) page says the
+//!   flag, "on file systems that support it, will cause EEXIST to be returned
+//!   if the destination already exists", and that `ENOTSUP` means "flags has
+//!   a value that is not supported by the file system", which takes the
+//!   fallback.
+//! - Windows: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` fails when
+//!   the destination exists, file or directory. Without
+//!   `MOVEFILE_COPY_ALLOWED` a move to another volume fails as
+//!   `ERROR_NOT_SAME_DEVICE` instead of copying, which callers already read
+//!   as a cross-device move. The call takes paths, so each parent is opened
+//!   through the capability handle and named by that open handle's final
+//!   path, as cap-std's own rename does. Windows has no other arm.
+//! - FreeBSD and every other Unix: rename(2) offers no such flag (the FreeBSD
+//!   page documents only "If to exists, it is first removed"), so the
 //!   fallback is the only arm.
 //!
-//! The fallback checks and renames under one process-wide lock, so two chan
-//! operations in this process cannot both see the destination free. A writer
-//! outside chan can still create it between the check and the rename, and
-//! then wins. The lock spans every root because a `Workspace` and a
-//! `MiniWorkspace` can cover the same directory.
+//! # The fallback, on Unix
+//!
+//! What runs where the native call is missing depends on the job:
+//!
+//! - Publishing a file: `linkat` then `unlinkat` of the stage name. Where the
+//!   filesystem has no hard links, an exclusive create of the destination,
+//!   written in place from the stage.
+//! - Publishing a directory: an exclusive `mkdir` of the destination, then
+//!   each staged directory by an exclusive `mkdir` and each staged file as
+//!   above, inside it. A reader can list the directory before its last file.
+//! - Moving a regular file: the file is first renamed onto a private empty
+//!   file made for it, which the kernel refuses for a directory and which
+//!   only one of two concurrent movers can win; it is then linked to the
+//!   destination. A destination taken meanwhile leaves the file under its
+//!   private name for the caller to put back. Where the file cannot be
+//!   linked the move is refused before anything is touched.
+//! - Moving a directory: a directory cannot be linked, so this is a check and
+//!   a plain rename under one process-wide lock. The kernel refuses a
+//!   directory renamed onto a file or a non-empty directory, so no file is
+//!   ever replaced. Two limits remain, both for a writer outside chan acting
+//!   inside the window: an empty directory it makes at the destination is
+//!   replaced, and a source it swaps for a symlink to a directory may be
+//!   followed on a platform that resolves `name/` through the link. The lock
+//!   spans every root because a `Workspace` and a `MiniWorkspace` can cover
+//!   the same directory.
+//!
+//! # Case-only renames
 //!
 //! On a case-insensitive filesystem a case-only rename (`readme.md` to
 //! `README.md`) names an existing entry, the source itself. It never reaches
-//! this module: `MiniWorkspace::move_plain`'s early destination check finds
-//! the source under the new spelling and refuses it before any arm runs.
-//! Whether an arm would refuse it differs by platform and is not relied on,
-//! so a caller that allows a case-only rename must handle it before coming
-//! here. The other callers rename a fresh staging name, which is never a case
-//! alias of its destination.
+//! this module: the callers that allow one find the source under the new
+//! spelling first and keep the plain rename it means. Whether an arm here
+//! would refuse it differs by platform and is not relied on.
 
+use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::path::{Path, PathBuf};
 
 use cap_std::fs::Dir;
 
-/// Rename `from` to `to`, both relative to `dir`, failing with
-/// `ErrorKind::AlreadyExists` when `to` exists.
-pub(crate) fn rename(dir: &Dir, from: &Path, to: &Path) -> io::Result<()> {
-    #[cfg(test)]
-    if hooks::fallback_forced() {
-        return fallback(dir, from, to);
+use crate::file_identity;
+#[cfg(unix)]
+use crate::file_identity::NodeId;
+
+/// Run the test hook registered at a point of an operation, if any. Expands
+/// to `Ok(())` outside tests.
+macro_rules! hook {
+    ($point:ident) => {{
+        #[cfg(test)]
+        {
+            $crate::no_replace::hooks::fire($crate::no_replace::hooks::Point::$point)
+        }
+        #[cfg(not(test))]
+        {
+            Ok::<(), std::io::Error>(())
+        }
+    }};
+}
+
+#[cfg(unix)]
+mod fallback;
+mod install;
+
+pub(crate) use install::Placed;
+
+/// An entry this process made under a reserved name no other writer knows: a
+/// temporary file from an exclusive create, or a stage directory from an
+/// exclusive `mkdir`, and what was written inside one. Building this value is
+/// the caller's statement that the name is such an entry; a path another
+/// writer could be replacing must go to [`move_entry`] instead.
+pub(crate) struct PrivateStage<'a> {
+    rel: &'a Path,
+    /// The file the stage's maker holds, when it still had the handle: the
+    /// copy arm refuses a stage name that is no longer that file.
+    #[cfg(unix)]
+    made: Option<NodeId>,
+    known_file: bool,
+}
+
+impl<'a> PrivateStage<'a> {
+    /// The stage at `rel`, a file or a directory, read where it is.
+    pub(crate) fn claimed(rel: &'a Path) -> Self {
+        Self {
+            rel,
+            #[cfg(unix)]
+            made: None,
+            known_file: false,
+        }
     }
-    match native(dir, from, to) {
+
+    /// The stage file at `rel` that the open handle `file` created.
+    pub(crate) fn created_as(rel: &'a Path, file: &cap_std::fs::File) -> Self {
+        #[cfg(unix)]
+        let made = file
+            .metadata()
+            .ok()
+            .map(|meta| NodeId::from_metadata(&meta));
+        #[cfg(not(unix))]
+        let _ = file;
+        Self {
+            rel,
+            #[cfg(unix)]
+            made,
+            known_file: true,
+        }
+    }
+}
+
+/// Give the private `stage` the name `to`, both relative to `dir`, failing
+/// with `ErrorKind::AlreadyExists` when `to` exists. On success the stage
+/// name is gone: the entry has the new name, or a directory published without
+/// the native call was installed child by child and its stage removed. On
+/// failure the stage is left for its owner to remove.
+pub(crate) fn publish(dir: &Dir, stage: PrivateStage<'_>, to: &Path) -> io::Result<()> {
+    publish_as(dir, &stage, to, false).map(drop)
+}
+
+fn publish_as(dir: &Dir, stage: &PrivateStage<'_>, to: &Path, track: bool) -> io::Result<Placed> {
+    let (from_parent, from_leaf) = split(dir, stage.rel)?;
+    let (to_parent, to_leaf) = split(dir, to)?;
+    let from_dir = from_parent.as_ref().unwrap_or(dir);
+    let to_dir = to_parent.as_ref().unwrap_or(dir);
+    let ends = Ends {
+        from_dir,
+        from_leaf,
+        to_dir,
+        to_leaf,
+    };
+    if stage.known_file {
+        return publish_file(&ends, stage, to, track);
+    }
+    let kind = from_dir.symlink_metadata(from_leaf)?.file_type();
+    if kind.is_dir() {
+        publish_dir(dir, &ends, stage.rel, to, track)
+    } else if kind.is_file() {
+        publish_file(&ends, stage, to, track)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "staged entry is neither a file nor a directory: {}",
+                stage.rel.display()
+            ),
+        ))
+    }
+}
+
+fn publish_file(
+    ends: &Ends<'_>,
+    stage: &PrivateStage<'_>,
+    to: &Path,
+    track: bool,
+) -> io::Result<Placed> {
+    // Read before the entry is exposed: afterwards another writer may have
+    // replaced it, and what is at the name is then no longer this call's.
+    let staged = if track {
+        file_identity::file_at(ends.from_dir, ends.from_leaf)?
+    } else {
+        None
+    };
+    hook!(Publish)?;
+    match native_arm(ends) {
+        Native::Done(result) => result?,
+        Native::Unsupported => {
+            #[cfg(unix)]
+            {
+                let made = match stage.made {
+                    Some(made) => made,
+                    None => NodeId::from_metadata(&ends.from_dir.symlink_metadata(ends.from_leaf)?),
+                };
+                if let Some(copy) = fallback::publish_file(ends, made, true)? {
+                    return Ok(if track {
+                        Placed::file(to, copy)
+                    } else {
+                        Placed::nothing()
+                    });
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = stage;
+                return Err(no_arm());
+            }
+        }
+    }
+    Ok(match staged {
+        Some(staged) => Placed::placed_file(ends.to_dir, ends.to_leaf, to, &staged),
+        None => Placed::nothing(),
+    })
+}
+
+fn publish_dir(
+    dir: &Dir,
+    ends: &Ends<'_>,
+    stage: &Path,
+    to: &Path,
+    track: bool,
+) -> io::Result<Placed> {
+    let manifest = if track {
+        Some(install::scan(ends.from_dir, ends.from_leaf)?)
+    } else {
+        None
+    };
+    hook!(Publish)?;
+    match native_arm(ends) {
+        Native::Done(result) => {
+            result?;
+            Ok(manifest.map_or_else(Placed::nothing, |manifest| manifest.placed_whole(to)))
+        }
+        Native::Unsupported => {
+            #[cfg(unix)]
+            {
+                let manifest = match manifest {
+                    Some(manifest) => manifest,
+                    None => install::scan(ends.from_dir, ends.from_leaf)?,
+                };
+                install::install(dir, ends, stage, &manifest, to)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (dir, stage, manifest);
+                Err(no_arm())
+            }
+        }
+    }
+}
+
+/// Give the entry under the private name `hidden` the name `to`, keeping its
+/// inode: the native arm, or a link and an unlink. It is never copied, since
+/// a program holding the entry open keeps writing that inode. A taken `to` is
+/// `ErrorKind::AlreadyExists` and the entry stays under `hidden`; so does a
+/// filesystem with neither arm, as `ErrorKind::Unsupported`. A symlink the
+/// filesystem will not link is made again at `to` from its target, which is
+/// all a symlink is.
+pub(crate) fn publish_inode(dir: &Dir, hidden: &Path, to: &Path) -> io::Result<()> {
+    let (from_parent, from_leaf) = split(dir, hidden)?;
+    let (to_parent, to_leaf) = split(dir, to)?;
+    publish_inode_at(&Ends {
+        from_dir: from_parent.as_ref().unwrap_or(dir),
+        from_leaf,
+        to_dir: to_parent.as_ref().unwrap_or(dir),
+        to_leaf,
+    })
+}
+
+fn publish_inode_at(ends: &Ends<'_>) -> io::Result<()> {
+    match native_arm(ends) {
         Native::Done(result) => result,
-        Native::Unsupported => fallback(dir, from, to),
+        Native::Unsupported => {
+            #[cfg(unix)]
+            {
+                fallback::publish_inode(ends)
+            }
+            #[cfg(not(unix))]
+            {
+                Err(no_arm())
+            }
+        }
     }
+}
+
+/// Why [`move_entry`] or [`move_aside`] did not do what it was asked.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    /// The error of the call that stopped it. `ErrorKind::AlreadyExists` is a
+    /// taken destination and `ErrorKind::CrossesDevices` a destination on
+    /// another filesystem.
+    Io(io::Error),
+    /// The filesystem has neither a rename that refuses an existing
+    /// destination nor hard links, so the entry cannot be moved without the
+    /// risk of replacing or losing a file.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the fallback refuses"))]
+    Unsupported,
+    /// The source is not a regular file or a directory.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the fallback looks"))]
+    Special,
+}
+
+/// A move that did not complete.
+#[derive(Debug)]
+pub(crate) struct MoveError {
+    pub(crate) refusal: Refusal,
+    /// Where the source is when it is no longer under its own name: the
+    /// private name, relative to the root handle, it was taken to before the
+    /// move stopped. The caller puts it back with [`publish_inode`]. `None`
+    /// means the source was not touched.
+    pub(crate) detached: Option<PathBuf>,
+}
+
+impl MoveError {
+    fn untouched(error: io::Error) -> Self {
+        Self {
+            refusal: Refusal::Io(error),
+            detached: None,
+        }
+    }
+}
+
+/// Rename the live entry `from` to `to`, both relative to `dir`, refusing a
+/// `to` that exists. The entry itself is moved: a file another program has
+/// open keeps being that program's file under the new name.
+pub(crate) fn move_entry(dir: &Dir, from: &Path, to: &Path) -> Result<(), MoveError> {
+    let (from_parent, from_leaf) = split(dir, from).map_err(MoveError::untouched)?;
+    let (to_parent, to_leaf) = split(dir, to).map_err(MoveError::untouched)?;
+    let ends = Ends {
+        from_dir: from_parent.as_ref().unwrap_or(dir),
+        from_leaf,
+        to_dir: to_parent.as_ref().unwrap_or(dir),
+        to_leaf,
+    };
+    match native_arm(&ends) {
+        Native::Done(result) => result.map_err(MoveError::untouched),
+        Native::Unsupported => {
+            #[cfg(unix)]
+            {
+                fallback::move_entry(&ends).map_err(|error| in_folder(error, from))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(MoveError::untouched(no_arm()))
+            }
+        }
+    }
+}
+
+/// Take the live regular file `from` to a fresh private name in its own
+/// folder and answer that name, relative to `dir`. Nothing lists, copies or
+/// indexes it there; [`publish_inode`] gives it a name again.
+pub(crate) fn move_aside(dir: &Dir, from: &Path) -> Result<PathBuf, MoveError> {
+    let (from_parent, from_leaf) = split(dir, from).map_err(MoveError::untouched)?;
+    let from_dir = from_parent.as_ref().unwrap_or(dir);
+    let folder = from.parent().unwrap_or(Path::new(""));
+    let native = crate::fs_ops::with_fresh_name(|name| {
+        match native_arm(&Ends {
+            from_dir,
+            from_leaf,
+            to_dir: from_dir,
+            to_leaf: OsStr::new(name),
+        }) {
+            Native::Done(result) => result.map(|()| true),
+            Native::Unsupported => Ok(false),
+        }
+    });
+    match native {
+        Ok((true, name)) => Ok(folder.join(name)),
+        Ok((false, _)) => {
+            #[cfg(unix)]
+            {
+                fallback::detach(from_dir, from_leaf, from_dir)
+                    .map(|hidden| folder.join(hidden))
+                    .map_err(|error| in_folder(error, from))
+            }
+            #[cfg(not(unix))]
+            {
+                Err(MoveError::untouched(no_arm()))
+            }
+        }
+        Err(error) => Err(MoveError::untouched(error)),
+    }
+}
+
+/// Name a detached entry relative to the root handle: the fallback knows it
+/// by its leaf in the source's folder.
+#[cfg(unix)]
+fn in_folder(mut error: MoveError, from: &Path) -> MoveError {
+    let folder = from.parent().unwrap_or(Path::new(""));
+    error.detached = error.detached.map(|leaf| folder.join(leaf));
+    error
+}
+
+/// The child a directory publication found taken, when it was not the
+/// destination itself: `error` is then `ErrorKind::AlreadyExists` for a name
+/// inside the directory being installed.
+pub(crate) fn taken_child(error: &io::Error) -> Option<&Path> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<install::TakenChild>())
+        .map(|taken| taken.0.as_path())
+}
+
+#[cfg(not(unix))]
+fn no_arm() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no rename that refuses an existing destination on this platform or filesystem",
+    )
+}
+
+/// The two leaf names of one operation, each in its opened parent.
+struct Ends<'a> {
+    from_dir: &'a Dir,
+    from_leaf: &'a OsStr,
+    to_dir: &'a Dir,
+    to_leaf: &'a OsStr,
 }
 
 enum Native {
@@ -73,53 +454,43 @@ enum Native {
     Unsupported,
 }
 
+fn native_arm(ends: &Ends<'_>) -> Native {
+    #[cfg(all(test, unix))]
+    if hooks::forced() != hooks::Arm::Native {
+        return Native::Unsupported;
+    }
+    native(ends)
+}
+
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn native(dir: &Dir, from: &Path, to: &Path) -> Native {
+fn native(ends: &Ends<'_>) -> Native {
     use rustix::fs::{renameat_with, RenameFlags};
 
-    // Resolve each parent through the capability handle, as cap-std's own
-    // rename does, so only the leaf names reach the syscall and no path
+    // Each parent was resolved through the capability handle, as cap-std's
+    // own rename does, so only the leaf names reach the syscall and no path
     // component outside the sandbox is ever walked by the kernel.
-    let opened = (|| Ok::<_, io::Error>((split(dir, from)?, split(dir, to)?)))();
-    let ((from_parent, from_leaf), (to_parent, to_leaf)) = match opened {
-        Ok(parts) => parts,
-        Err(error) => return Native::Done(Err(error)),
-    };
-    let from_dir = from_parent.as_ref().unwrap_or(dir);
-    let to_dir = to_parent.as_ref().unwrap_or(dir);
-    match renameat_with(from_dir, from_leaf, to_dir, to_leaf, RenameFlags::NOREPLACE) {
+    match renameat_with(
+        ends.from_dir,
+        ends.from_leaf,
+        ends.to_dir,
+        ends.to_leaf,
+        RenameFlags::NOREPLACE,
+    ) {
         Ok(()) => Native::Done(Ok(())),
-        Err(errno) if no_replace_unsupported(errno) => Native::Unsupported,
+        Err(errno) if fallback::native_unsupported(&fallback::PLATFORM, errno.raw_os_error()) => {
+            Native::Unsupported
+        }
         Err(errno) => Native::Done(Err(errno.into())),
     }
 }
 
-/// Errnos that mean "this kernel or filesystem cannot refuse to replace",
-/// never "the destination exists". `EINVAL` is also what rename answers for a
-/// directory moved into itself; the fallback's plain rename then answers the
-/// same `EINVAL`, so nothing is hidden by retrying.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn no_replace_unsupported(errno: rustix::io::Errno) -> bool {
-    use rustix::io::Errno;
-    errno == Errno::INVAL
-        || errno == Errno::NOSYS
-        || errno == Errno::NOTSUP
-        || errno == Errno::OPNOTSUPP
-}
-
 /// Split a validated relative path into its opened parent (`None` for the
 /// handle itself) and its leaf name.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_vendor = "apple",
-    windows
-))]
-fn split<'p>(dir: &Dir, path: &'p Path) -> io::Result<(Option<Dir>, &'p std::ffi::OsStr)> {
+fn split<'p>(dir: &Dir, path: &'p Path) -> io::Result<(Option<Dir>, &'p OsStr)> {
     let leaf = path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("rename path has no final name: {}", path.display()),
+            format!("path has no final name: {}", path.display()),
         )
     })?;
     let parent = match path.parent() {
@@ -130,22 +501,21 @@ fn split<'p>(dir: &Dir, path: &'p Path) -> io::Result<(Option<Dir>, &'p std::ffi
 }
 
 #[cfg(windows)]
-fn native(dir: &Dir, from: &Path, to: &Path) -> Native {
+fn native(ends: &Ends<'_>) -> Native {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 
-    // Resolve each parent through the capability handle and name it by the
-    // final path of that open handle, as cap-std's own Windows rename does.
-    // A junction swapped into an intermediate component after the parent is
-    // opened is not walked from the root; what remains is the window between
-    // reading the handle's path and the move, the same one cap-std has.
+    // Each parent was resolved through the capability handle and is named by
+    // the final path of that open handle, as cap-std's own Windows rename
+    // does. A junction swapped into an intermediate component after the
+    // parent is opened is not walked from the root; what remains is the
+    // window between reading the handle's path and the move, the same one
+    // cap-std has.
     let resolved = (|| {
-        let (from_parent, from_leaf) = split(dir, from)?;
-        let (to_parent, to_leaf) = split(dir, to)?;
-        let mut from_path = handle_path(from_parent.as_ref().unwrap_or(dir))?;
-        from_path.push(from_leaf);
-        let mut to_path = handle_path(to_parent.as_ref().unwrap_or(dir))?;
-        to_path.push(to_leaf);
+        let mut from_path = handle_path(ends.from_dir)?;
+        from_path.push(ends.from_leaf);
+        let mut to_path = handle_path(ends.to_dir)?;
+        to_path.push(ends.to_leaf);
         Ok::<_, io::Error>((from_path, to_path))
     })();
     let (from_path, to_path) = match resolved {
@@ -171,7 +541,7 @@ fn native(dir: &Dir, from: &Path, to: &Path) -> Native {
 /// The final path of an open directory handle, in its `\\?\` form, which
 /// takes a pushed leaf name as is and has no `MAX_PATH` limit.
 #[cfg(windows)]
-fn handle_path(dir: &Dir) -> io::Result<std::path::PathBuf> {
+pub(crate) fn handle_path(dir: &Dir) -> io::Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -210,207 +580,109 @@ fn handle_path(dir: &Dir) -> io::Result<std::path::PathBuf> {
     target_vendor = "apple",
     windows
 )))]
-fn native(_dir: &Dir, _from: &Path, _to: &Path) -> Native {
+fn native(_ends: &Ends<'_>) -> Native {
     Native::Unsupported
 }
 
-static FALLBACK_LOCK: Mutex<()> = Mutex::new(());
-
-fn fallback(dir: &Dir, from: &Path, to: &Path) -> io::Result<()> {
-    let _serial = FALLBACK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    match dir.symlink_metadata(to) {
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("destination exists: {}", to.display()),
-            ))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    #[cfg(test)]
-    hooks::fallback_window();
-    dir.rename(from, dir, to)
-}
-
-/// Test-only controls: force the fallback arm on a platform with a native
-/// one, and run a closure inside the fallback's check-to-rename window. Both
-/// are per thread, so parallel tests cannot see each other's settings.
+/// Test-only controls, all per thread, so parallel tests cannot see each
+/// other's settings: which arm runs, and closures that run at named points
+/// inside an operation, where another writer's interference is staged.
 #[cfg(test)]
+#[cfg_attr(
+    not(unix),
+    allow(
+        dead_code,
+        reason = "only the Unix fallback has other arms and windows"
+    )
+)]
 pub(crate) mod hooks {
     use std::cell::{Cell, RefCell};
+    use std::io;
 
-    type Hook = Box<dyn FnOnce()>;
+    /// The first arm an operation is allowed to take.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Arm {
+        /// The platform's own: the native call where there is one.
+        Native,
+        /// As on a filesystem without the native call.
+        Link,
+        /// As on a filesystem without the native call or hard links.
+        Copy,
+    }
+
+    /// A place inside an operation where a test can act as another writer,
+    /// or fail the operation by answering an error.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        /// Before the call that gives a stage its name.
+        Publish,
+        /// The copy arm, with the destination created and nothing written.
+        Copy,
+        /// The copy arm failed, before it looks at the destination again.
+        CopyFailed,
+        /// A file move, with both ends looked at and nothing touched.
+        MoveChecked,
+        /// A file move, after the link probe and before the detach.
+        MoveProbed,
+        /// A file move, with the source under its private name.
+        MoveDetached,
+        /// A directory move, between its check and its rename.
+        DirWindow,
+        /// A directory install, before each file is placed.
+        InstallFile,
+        /// A directory install that failed, before it withdraws.
+        InstallFailed,
+        /// A withdrawal, between the look at a placed file and taking it.
+        WithdrawLooked,
+    }
+
+    type Hook = Box<dyn FnOnce() -> io::Result<()>>;
 
     thread_local! {
-        static FORCE_FALLBACK: Cell<bool> = const { Cell::new(false) };
-        static WINDOW: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static FORCED: Cell<Arm> = const { Cell::new(Arm::Native) };
+        static HOOKS: RefCell<Vec<(Point, Hook)>> = const { RefCell::new(Vec::new()) };
     }
 
-    pub(crate) fn force_fallback(on: bool) {
-        FORCE_FALLBACK.with(|flag| flag.set(on));
+    /// Restores the platform's arm and drops unfired hooks when it drops, so
+    /// a failed test does not leak its settings to the next test on the
+    /// thread.
+    pub(crate) struct Forced(());
+
+    impl Drop for Forced {
+        fn drop(&mut self) {
+            FORCED.with(|arm| arm.set(Arm::Native));
+            HOOKS.with(|hooks| hooks.borrow_mut().clear());
+        }
     }
 
-    pub(super) fn fallback_forced() -> bool {
-        FORCE_FALLBACK.with(Cell::get)
+    #[must_use = "the arm is forced until the guard drops"]
+    pub(crate) fn force(arm: Arm) -> Forced {
+        FORCED.with(|forced| forced.set(arm));
+        Forced(())
     }
 
-    pub(crate) fn set_fallback_window(hook: impl FnOnce() + 'static) {
-        WINDOW.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    pub(crate) fn forced() -> Arm {
+        FORCED.with(Cell::get)
     }
 
-    pub(super) fn fallback_window() {
-        if let Some(hook) = WINDOW.with(|slot| slot.borrow_mut().take()) {
-            hook();
+    /// Run `hook` once, the next time this thread reaches `point`. Hooks set
+    /// for one point run in the order they were set, one per visit.
+    pub(crate) fn at(point: Point, hook: impl FnOnce() -> io::Result<()> + 'static) {
+        HOOKS.with(|hooks| hooks.borrow_mut().push((point, Box::new(hook))));
+    }
+
+    pub(crate) fn fire(point: Point) -> io::Result<()> {
+        let hook = HOOKS.with(|hooks| {
+            let mut hooks = hooks.borrow_mut();
+            let index = hooks.iter().position(|(at, _)| *at == point)?;
+            Some(hooks.remove(index).1)
+        });
+        match hook {
+            Some(hook) => hook(),
+            None => Ok(()),
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs as stdfs;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc};
-    use std::time::Duration;
-
-    fn open(tmp: &tempfile::TempDir) -> Dir {
-        Dir::open_ambient_dir(tmp.path(), cap_std::ambient_authority()).unwrap()
-    }
-
-    fn assert_refuses_existing(forced: bool) {
-        hooks::force_fallback(forced);
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = open(&tmp);
-        stdfs::write(tmp.path().join("a.txt"), "a").unwrap();
-        stdfs::write(tmp.path().join("b.txt"), "b").unwrap();
-        stdfs::create_dir(tmp.path().join("src")).unwrap();
-        stdfs::create_dir(tmp.path().join("empty")).unwrap();
-
-        let file = rename(&dir, Path::new("a.txt"), Path::new("b.txt"));
-        let empty_dir = rename(&dir, Path::new("src"), Path::new("empty"));
-
-        assert_eq!(file.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(empty_dir.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(
-            stdfs::read_to_string(tmp.path().join("b.txt")).unwrap(),
-            "b"
-        );
-        assert_eq!(
-            stdfs::read_to_string(tmp.path().join("a.txt")).unwrap(),
-            "a"
-        );
-        assert!(tmp.path().join("src").is_dir() && tmp.path().join("empty").is_dir());
-
-        rename(&dir, Path::new("a.txt"), Path::new("src/moved.txt")).unwrap();
-        assert_eq!(
-            stdfs::read_to_string(tmp.path().join("src/moved.txt")).unwrap(),
-            "a",
-            "a free destination under a subdirectory renames"
-        );
-        hooks::force_fallback(false);
-    }
-
-    #[test]
-    fn the_native_arm_refuses_an_existing_file_or_empty_directory() {
-        assert_refuses_existing(false);
-    }
-
-    #[test]
-    fn the_fallback_arm_refuses_an_existing_file_or_empty_directory() {
-        assert_refuses_existing(true);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-    #[test]
-    fn only_capability_errnos_take_the_fallback() {
-        use rustix::io::Errno;
-        for errno in [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP] {
-            assert!(no_replace_unsupported(errno), "{errno:?}");
-        }
-        for errno in [Errno::EXIST, Errno::XDEV, Errno::NOTEMPTY, Errno::ACCESS] {
-            assert!(!no_replace_unsupported(errno), "{errno:?}");
-        }
-    }
-
-    /// The fallback's guarantee: a second chan rename to the same free
-    /// destination waits for the first and then sees it taken.
-    #[test]
-    fn the_fallback_serializes_two_chan_renames_to_one_destination() {
-        let tmp = tempfile::tempdir().unwrap();
-        stdfs::write(tmp.path().join("first.txt"), "first").unwrap();
-        stdfs::write(tmp.path().join("second.txt"), "second").unwrap();
-        let root = tmp.path().to_path_buf();
-        let second_done = Arc::new(AtomicBool::new(false));
-        let (start_tx, start_rx) = mpsc::channel::<()>();
-        let second = {
-            let second_done = Arc::clone(&second_done);
-            std::thread::spawn(move || {
-                hooks::force_fallback(true);
-                let dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
-                start_rx.recv().unwrap();
-                let result = rename(&dir, Path::new("second.txt"), Path::new("dst.txt"));
-                second_done.store(true, Ordering::SeqCst);
-                result
-            })
-        };
-
-        let finished_inside_window = Arc::new(AtomicBool::new(true));
-        {
-            let second_done = Arc::clone(&second_done);
-            let finished_inside_window = Arc::clone(&finished_inside_window);
-            hooks::set_fallback_window(move || {
-                // The first rename holds the lock here, destination checked
-                // free; the second is released into it and must wait.
-                start_tx.send(()).unwrap();
-                std::thread::sleep(Duration::from_millis(200));
-                finished_inside_window.store(second_done.load(Ordering::SeqCst), Ordering::SeqCst);
-            });
-        }
-        hooks::force_fallback(true);
-        let dir = open(&tmp);
-        let first = rename(&dir, Path::new("first.txt"), Path::new("dst.txt"));
-        hooks::force_fallback(false);
-        let second_result = second.join().unwrap();
-
-        first.unwrap();
-        assert!(
-            !finished_inside_window.load(Ordering::SeqCst),
-            "the second rename must wait while the first holds the window"
-        );
-        assert_eq!(
-            second_result.unwrap_err().kind(),
-            io::ErrorKind::AlreadyExists
-        );
-        assert_eq!(
-            stdfs::read_to_string(tmp.path().join("dst.txt")).unwrap(),
-            "first"
-        );
-        assert_eq!(
-            stdfs::read_to_string(tmp.path().join("second.txt")).unwrap(),
-            "second"
-        );
-    }
-
-    /// The fallback's documented limit, pinned so the module text cannot
-    /// drift from it: a writer outside chan that lands inside the window is
-    /// replaced. The native arms exist because of this case.
-    #[test]
-    fn the_fallback_loses_to_a_foreign_writer_inside_the_window() {
-        let tmp = tempfile::tempdir().unwrap();
-        stdfs::write(tmp.path().join("mine.txt"), "mine").unwrap();
-        let theirs = tmp.path().join("dst.txt");
-        hooks::force_fallback(true);
-        hooks::set_fallback_window(move || stdfs::write(theirs, "theirs").unwrap());
-        let dir = open(&tmp);
-
-        let result = rename(&dir, Path::new("mine.txt"), Path::new("dst.txt"));
-        hooks::force_fallback(false);
-
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(
-            stdfs::read_to_string(tmp.path().join("dst.txt")).unwrap(),
-            "mine"
-        );
-    }
-}
+mod tests;

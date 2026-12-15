@@ -1,0 +1,1557 @@
+//! The tests at the top run the platform's own call and run everywhere. The
+//! `unix` module forces the fallback arms and acts as another writer at the
+//! operations' hook points.
+
+use super::*;
+use std::fs as stdfs;
+
+fn open(tmp: &tempfile::TempDir) -> Dir {
+    Dir::open_ambient_dir(tmp.path(), cap_std::ambient_authority()).unwrap()
+}
+
+fn read(path: &Path) -> String {
+    stdfs::read_to_string(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn absent(path: &Path) -> bool {
+    matches!(stdfs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Every entry under `root` at any depth: its root-relative name with `/`
+/// separators, its type as the directory lists it (a symlink is not
+/// followed), and its path.
+fn entries(root: &Path) -> Vec<(String, stdfs::FileType, PathBuf)> {
+    let mut out = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        for entry in stdfs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if kind.is_dir() {
+                pending.push(path.clone());
+            }
+            out.push((rel, kind, path));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// The tree under `root` as names and what each holds: a file's text, `/`
+/// for a directory, `-> target` for a symlink, `special` for anything else,
+/// which is never opened. Equal snapshots are one tree as far as names and
+/// bytes go.
+fn snapshot(root: &Path) -> Vec<(String, String)> {
+    entries(root)
+        .into_iter()
+        .map(|(rel, kind, path)| {
+            let held = if kind.is_dir() {
+                "/".to_string()
+            } else if kind.is_file() {
+                read(&path)
+            } else if kind.is_symlink() {
+                format!("-> {}", stdfs::read_link(&path).unwrap().display())
+            } else {
+                "special".to_string()
+            };
+            (rel, held)
+        })
+        .collect()
+}
+
+/// A tree written out by hand, in `snapshot`'s form.
+fn tree(items: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut tree: Vec<_> = items
+        .iter()
+        .map(|(rel, held)| (rel.to_string(), held.to_string()))
+        .collect();
+    tree.sort();
+    tree
+}
+
+/// Fail when anything under `root` still has a name from the namespace the
+/// operations reserve for their private names: a finished operation, failed
+/// or not, leaves none that it does not hand to its caller.
+fn assert_no_reserved(root: &Path) {
+    let left: Vec<String> = entries(root)
+        .into_iter()
+        .map(|(rel, ..)| rel)
+        .filter(|rel| {
+            rel.rsplit('/')
+                .next()
+                .is_some_and(|leaf| leaf.starts_with(".chan-write-"))
+        })
+        .collect();
+    assert!(left.is_empty(), "private names left behind: {left:?}");
+}
+
+/// [`move_entry`] as a plain I/O result, for checks that hold for both
+/// primitives. A refused move must not have taken its source aside.
+fn moved(dir: &Dir, from: &Path, to: &Path) -> io::Result<()> {
+    move_entry(dir, from, to).map_err(|error| {
+        assert!(
+            error.detached.is_none(),
+            "a refused move left its source aside: {error:?}"
+        );
+        match error.refusal {
+            Refusal::Io(error) => error,
+            other => panic!("not an I/O refusal: {other:?}"),
+        }
+    })
+}
+
+fn published(dir: &Dir, stage: &Path, to: &Path) -> io::Result<()> {
+    publish(dir, PrivateStage::claimed(stage), to)
+}
+
+/// Ask `give` to give a file and a directory each name that is already
+/// held: by a file, an empty directory and a full one. Every attempt must be
+/// refused as taken with the tree as it was. Then a file and a directory
+/// each take a free name inside a subdirectory.
+fn refuses_every_taken_name(give: impl Fn(&Dir, &Path, &Path) -> io::Result<()>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = open(&tmp);
+    let at = |rel: &str| tmp.path().join(rel);
+    stdfs::write(at("a.txt"), "a").unwrap();
+    stdfs::write(at("b.txt"), "b").unwrap();
+    stdfs::create_dir(at("src")).unwrap();
+    stdfs::write(at("src/inner.txt"), "inner").unwrap();
+    stdfs::create_dir(at("empty")).unwrap();
+    stdfs::create_dir(at("full")).unwrap();
+    stdfs::write(at("full/x.txt"), "x").unwrap();
+    let before = snapshot(tmp.path());
+
+    for (from, to) in [
+        ("a.txt", "b.txt"),
+        ("a.txt", "empty"),
+        ("a.txt", "full"),
+        ("src", "empty"),
+        ("src", "full"),
+        ("src", "b.txt"),
+    ] {
+        let error = give(&dir, Path::new(from), Path::new(to))
+            .expect_err(&format!("{from} took the held name {to}"));
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::AlreadyExists,
+            "{from} onto {to}: {error}"
+        );
+        assert_eq!(
+            snapshot(tmp.path()),
+            before,
+            "{from} onto {to} changed the tree"
+        );
+    }
+
+    give(&dir, Path::new("a.txt"), Path::new("src/moved.txt")).unwrap();
+    give(&dir, Path::new("full"), Path::new("src/full")).unwrap();
+    assert_eq!(
+        snapshot(tmp.path()),
+        tree(&[
+            ("b.txt", "b"),
+            ("empty", "/"),
+            ("src", "/"),
+            ("src/full", "/"),
+            ("src/full/x.txt", "x"),
+            ("src/inner.txt", "inner"),
+            ("src/moved.txt", "a"),
+        ])
+    );
+    assert_no_reserved(tmp.path());
+}
+
+#[test]
+fn the_native_arm_refuses_an_existing_file_or_empty_directory() {
+    refuses_every_taken_name(moved);
+    refuses_every_taken_name(published);
+}
+
+/// A file another writer creates after every look and before the call that
+/// gives the stage its name is refused by that call itself.
+#[test]
+fn the_native_arm_keeps_a_file_that_lands_at_the_destination_first() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    // The platform's own arm, held so the hook below cannot outlive the test.
+    let _native = hooks::force(hooks::Arm::Native);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = open(&tmp);
+    let (stage, out) = (tmp.path().join(".stage"), tmp.path().join("out.txt"));
+    stdfs::write(&stage, "mine").unwrap();
+    let landed = Rc::new(Cell::new(false));
+    hooks::at(hooks::Point::Publish, {
+        let (landed, out) = (Rc::clone(&landed), out.clone());
+        move || {
+            landed.set(true);
+            stdfs::write(out, "theirs")
+        }
+    });
+
+    let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
+
+    assert!(landed.get());
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    assert_eq!(read(&out), "theirs");
+    assert_eq!(read(&stage), "mine");
+    assert_no_reserved(tmp.path());
+}
+
+#[test]
+fn a_published_stage_takes_a_free_name_and_a_refused_stage_stays_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = open(&tmp);
+    let at = |rel: &str| tmp.path().join(rel);
+
+    stdfs::write(at(".stage"), "first").unwrap();
+    published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap();
+    assert_eq!(read(&at("out.txt")), "first");
+    assert!(absent(&at(".stage")));
+
+    stdfs::write(at(".stage"), "second").unwrap();
+    let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    assert_eq!(read(&at("out.txt")), "first");
+    assert_eq!(read(&at(".stage")), "second");
+
+    stdfs::create_dir_all(at(".dstage/sub")).unwrap();
+    stdfs::write(at(".dstage/a.txt"), "a").unwrap();
+    stdfs::write(at(".dstage/sub/b.txt"), "b").unwrap();
+    let staged = snapshot(&at(".dstage"));
+    published(&dir, Path::new(".dstage"), Path::new("tree")).unwrap();
+    assert_eq!(snapshot(&at("tree")), staged);
+    assert!(absent(&at(".dstage")));
+
+    stdfs::create_dir(at(".dstage")).unwrap();
+    stdfs::write(at(".dstage/c.txt"), "c").unwrap();
+    let error = published(&dir, Path::new(".dstage"), Path::new("tree")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    assert_eq!(snapshot(&at("tree")), staged);
+    assert_eq!(snapshot(&at(".dstage")), tree(&[("c.txt", "c")]));
+    assert_no_reserved(tmp.path());
+}
+
+#[test]
+fn a_file_moved_aside_comes_back_by_publish_inode_and_never_onto_a_taken_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = open(&tmp);
+    let notes = tmp.path().join("notes");
+    stdfs::create_dir(&notes).unwrap();
+    stdfs::write(notes.join("a.txt"), "mine").unwrap();
+    let hidden_leaf = |hidden: &Path| {
+        assert_eq!(
+            hidden.parent(),
+            Some(Path::new("notes")),
+            "{}",
+            hidden.display()
+        );
+        let leaf = hidden.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(leaf.starts_with(".chan-write-new-"), "{leaf}");
+        leaf
+    };
+
+    let hidden = move_aside(&dir, Path::new("notes/a.txt")).unwrap();
+    let leaf = hidden_leaf(&hidden);
+    assert_eq!(snapshot(&notes), tree(&[(leaf.as_str(), "mine")]));
+    publish_inode(&dir, &hidden, Path::new("notes/a.txt")).unwrap();
+    assert_eq!(snapshot(&notes), tree(&[("a.txt", "mine")]));
+
+    let hidden = move_aside(&dir, Path::new("notes/a.txt")).unwrap();
+    let leaf = hidden_leaf(&hidden);
+    stdfs::write(notes.join("a.txt"), "theirs").unwrap();
+    let error = publish_inode(&dir, &hidden, Path::new("notes/a.txt")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    assert_eq!(
+        snapshot(&notes),
+        tree(&[("a.txt", "theirs"), (leaf.as_str(), "mine")])
+    );
+    publish_inode(&dir, &hidden, Path::new("notes/b.txt")).unwrap();
+    assert_eq!(
+        snapshot(&notes),
+        tree(&[("a.txt", "theirs"), ("b.txt", "mine")])
+    );
+    assert_no_reserved(tmp.path());
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use hooks::{Arm, Point};
+    use std::cell::Cell;
+    use std::io::Write as _;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Barrier};
+    use std::time::Duration;
+
+    fn meta(path: &Path) -> stdfs::Metadata {
+        stdfs::symlink_metadata(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    }
+
+    fn ino(path: &Path) -> u64 {
+        meta(path).ino()
+    }
+
+    fn nlink(path: &Path) -> u64 {
+        meta(path).nlink()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        meta(path).mode() & 0o7777
+    }
+
+    fn injected() -> io::Error {
+        io::Error::other("injected failure")
+    }
+
+    fn is_injected(error: &io::Error) -> bool {
+        error.to_string() == "injected failure"
+    }
+
+    fn open_at(root: &Path) -> Dir {
+        Dir::open_ambient_dir(root, cap_std::ambient_authority()).unwrap()
+    }
+
+    /// Set `hook` at `point` and answer a flag the hook raises when it runs:
+    /// an interference that never happened proves nothing.
+    fn at(point: Point, hook: impl FnOnce() -> io::Result<()> + 'static) -> Rc<Cell<bool>> {
+        let fired = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&fired);
+        hooks::at(point, move || {
+            flag.set(true);
+            hook()
+        });
+        fired
+    }
+
+    fn mkfifo(path: &Path) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Put another file at `path` the way an editor saves one: write a
+    /// sibling and rename it over the name. Answers the new file's inode.
+    fn replace_by_rename(path: &Path, text: &str) -> io::Result<u64> {
+        let mut sibling = path.as_os_str().to_owned();
+        sibling.push(".theirs");
+        stdfs::write(&sibling, text)?;
+        let inode = stdfs::symlink_metadata(&sibling)?.ino();
+        stdfs::rename(&sibling, path)?;
+        Ok(inode)
+    }
+
+    fn assert_taken(error: &io::Error) {
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+    }
+
+    #[test]
+    fn each_fallback_arm_refuses_an_existing_file_or_directory_of_either_kind() {
+        for arm in [Arm::Link, Arm::Copy] {
+            let _forced = hooks::force(arm);
+            refuses_every_taken_name(published);
+        }
+        let _forced = hooks::force(Arm::Link);
+        refuses_every_taken_name(moved);
+    }
+
+    #[test]
+    fn the_link_arm_keeps_a_file_that_lands_at_the_destination_first() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (stage, out) = (tmp.path().join(".stage"), tmp.path().join("out.txt"));
+        stdfs::write(&stage, "mine").unwrap();
+        let staged = ino(&stage);
+        let landed = at(Point::Publish, {
+            let out = out.clone();
+            move || stdfs::write(out, "theirs")
+        });
+
+        let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
+
+        assert!(landed.get());
+        assert_taken(&error);
+        assert_eq!(read(&out), "theirs");
+        assert_eq!(nlink(&out), 1);
+        assert_eq!(read(&stage), "mine");
+        assert_eq!((ino(&stage), nlink(&stage)), (staged, 1));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn of_two_link_arm_publishes_to_one_name_one_lands_and_the_other_keeps_its_stage() {
+        for round in 0..50 {
+            let tmp = tempfile::tempdir().unwrap();
+            let stages = [tmp.path().join(".stage-0"), tmp.path().join(".stage-1")];
+            let texts = ["zero", "one"];
+            for (stage, text) in stages.iter().zip(texts) {
+                stdfs::write(stage, text).unwrap();
+            }
+            let inodes = [ino(&stages[0]), ino(&stages[1])];
+            let barrier = Barrier::new(2);
+            let results: Vec<io::Result<()>> = std::thread::scope(|scope| {
+                let racers: Vec<_> = (0..2)
+                    .map(|i| {
+                        let (barrier, root) = (&barrier, tmp.path());
+                        scope.spawn(move || {
+                            let _forced = hooks::force(Arm::Link);
+                            let dir = open_at(root);
+                            let stage = format!(".stage-{i}");
+                            barrier.wait();
+                            published(&dir, Path::new(&stage), Path::new("dst.txt"))
+                        })
+                    })
+                    .collect();
+                racers
+                    .into_iter()
+                    .map(|racer| racer.join().unwrap())
+                    .collect()
+            });
+
+            let winners: Vec<usize> = (0..2).filter(|&i| results[i].is_ok()).collect();
+            assert_eq!(winners.len(), 1, "round {round}: {results:?}");
+            let (winner, loser) = (winners[0], 1 - winners[0]);
+            assert_taken(results[loser].as_ref().unwrap_err());
+            let dst = tmp.path().join("dst.txt");
+            assert_eq!(read(&dst), texts[winner], "round {round}");
+            assert_eq!((ino(&dst), nlink(&dst)), (inodes[winner], 1));
+            assert!(absent(&stages[winner]), "round {round}");
+            assert_eq!(read(&stages[loser]), texts[loser], "round {round}");
+            assert_eq!(
+                (ino(&stages[loser]), nlink(&stages[loser])),
+                (inodes[loser], 1)
+            );
+            assert_no_reserved(tmp.path());
+        }
+    }
+
+    #[test]
+    fn the_copy_arm_refuses_a_taken_name_and_writes_through_an_owner_only_file() {
+        let _forced = hooks::force(Arm::Copy);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (stage, out) = (tmp.path().join(".stage"), tmp.path().join("out.txt"));
+        stdfs::write(&stage, "staged").unwrap();
+        stdfs::set_permissions(&stage, stdfs::Permissions::from_mode(0o640)).unwrap();
+        let staged = ino(&stage);
+
+        stdfs::write(&out, "theirs").unwrap();
+        let theirs = (ino(&out), mode(&out));
+        let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
+        assert_taken(&error);
+        assert_eq!(read(&out), "theirs");
+        assert_eq!((ino(&out), mode(&out)), theirs);
+        assert_eq!(read(&stage), "staged");
+        stdfs::remove_file(&out).unwrap();
+
+        let seen = Rc::new(Cell::new(None));
+        let copying = at(Point::Copy, {
+            let (seen, out) = (Rc::clone(&seen), out.clone());
+            move || {
+                let meta = stdfs::symlink_metadata(out)?;
+                seen.set(Some((meta.mode() & 0o7777, meta.len())));
+                Ok(())
+            }
+        });
+        published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap();
+
+        assert!(copying.get());
+        assert_eq!(seen.get(), Some((0o600, 0)), "(mode, length) while copying");
+        assert_eq!(read(&out), "staged");
+        assert_eq!(mode(&out), 0o640);
+        assert_ne!(ino(&out), staged, "the copy arm writes a new file");
+        assert!(absent(&stage));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_failed_copy_withdraws_the_destination_it_created() {
+        let _forced = hooks::force(Arm::Copy);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (stage, out) = (tmp.path().join(".stage"), tmp.path().join("out.txt"));
+        stdfs::write(&stage, "staged").unwrap();
+        let staged = ino(&stage);
+        let created = Rc::new(Cell::new(false));
+        let failing = at(Point::Copy, {
+            let (created, out) = (Rc::clone(&created), out.clone());
+            move || {
+                created.set(stdfs::symlink_metadata(out).is_ok());
+                Err(injected())
+            }
+        });
+
+        let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
+
+        assert!(failing.get());
+        assert!(is_injected(&error), "{error}");
+        assert!(created.get(), "the destination existed while the copy ran");
+        assert!(absent(&out), "{:?}", snapshot(tmp.path()));
+        assert_eq!(read(&stage), "staged");
+        assert_eq!(ino(&stage), staged);
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_failed_copy_keeps_a_file_another_writer_put_at_the_destination() {
+        for point in [Point::Copy, Point::CopyFailed] {
+            let _forced = hooks::force(Arm::Copy);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let (stage, out) = (tmp.path().join(".stage"), tmp.path().join("out.txt"));
+            stdfs::write(&stage, "staged").unwrap();
+            let theirs = Rc::new(Cell::new(0));
+            let replace = {
+                let (theirs, out) = (Rc::clone(&theirs), out.clone());
+                move || {
+                    theirs.set(replace_by_rename(&out, "theirs")?);
+                    Ok(())
+                }
+            };
+            let fired = if point == Point::Copy {
+                vec![at(Point::Copy, move || replace().and(Err(injected())))]
+            } else {
+                vec![
+                    at(Point::Copy, || Err(injected())),
+                    at(Point::CopyFailed, replace),
+                ]
+            };
+
+            let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
+
+            assert!(fired.iter().all(|fired| fired.get()), "{point:?}");
+            assert!(is_injected(&error), "{point:?}: {error}");
+            assert_eq!(read(&out), "theirs", "{point:?}");
+            assert_eq!(ino(&out), theirs.get(), "{point:?}");
+            assert_eq!(
+                snapshot(tmp.path()),
+                tree(&[(".stage", "staged"), ("out.txt", "theirs")]),
+                "{point:?}"
+            );
+            assert_no_reserved(tmp.path());
+        }
+    }
+
+    #[test]
+    fn the_copy_arm_refuses_a_stage_name_that_now_holds_another_file() {
+        let _forced = hooks::force(Arm::Copy);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let stage = tmp.path().join(".stage");
+        let mut create = cap_std::fs::OpenOptions::new();
+        create.write(true).create_new(true);
+        // Held open to the end, so the other file cannot reuse its inode.
+        let mut made = dir.open_with(".stage", &create).unwrap();
+        made.write_all(b"staged").unwrap();
+        let swapped = at(Point::Publish, {
+            let stage = stage.clone();
+            move || {
+                stdfs::remove_file(&stage)?;
+                stdfs::write(&stage, "another")
+            }
+        });
+
+        let error = publish(
+            &dir,
+            PrivateStage::created_as(Path::new(".stage"), &made),
+            Path::new("out.txt"),
+        )
+        .unwrap_err();
+
+        assert!(swapped.get());
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert_eq!(snapshot(tmp.path()), tree(&[(".stage", "another")]));
+        assert_no_reserved(tmp.path());
+        drop(made);
+    }
+
+    #[test]
+    fn the_copy_arm_refuses_a_symlink_put_at_the_stage_name() {
+        let _forced = hooks::force(Arm::Copy);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let stage = tmp.path().join(".stage");
+        stdfs::write(&stage, "staged").unwrap();
+        let swapped = at(Point::Publish, {
+            let (stage, other) = (stage.clone(), tmp.path().join("other.txt"));
+            move || {
+                stdfs::write(other, "other")?;
+                stdfs::remove_file(&stage)?;
+                std::os::unix::fs::symlink("other.txt", &stage)
+            }
+        });
+
+        let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
+
+        assert!(swapped.get());
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert_eq!(
+            snapshot(tmp.path()),
+            tree(&[(".stage", "-> other.txt"), ("other.txt", "other")])
+        );
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn the_copy_arm_refuses_a_fifo_put_at_the_stage_name_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        stdfs::write(tmp.path().join(".stage"), "staged").unwrap();
+        let (done, answer) = mpsc::channel();
+        let root = tmp.path().to_path_buf();
+        // On its own thread, so that a publish blocked on the FIFO fails the
+        // test instead of hanging it.
+        std::thread::spawn(move || {
+            let _forced = hooks::force(Arm::Copy);
+            let dir = open_at(&root);
+            let swapped = at(Point::Publish, {
+                let stage = root.join(".stage");
+                move || {
+                    stdfs::remove_file(&stage)?;
+                    mkfifo(&stage)
+                }
+            });
+            let result = published(&dir, Path::new(".stage"), Path::new("out.txt"));
+            let _ = done.send((swapped.get(), result.map_err(|error| error.kind())));
+        });
+
+        let (swapped, result) = answer
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the copy arm blocked on a FIFO at the stage name");
+
+        assert!(swapped);
+        assert_eq!(result, Err(io::ErrorKind::InvalidData));
+        assert!(meta(&tmp.path().join(".stage")).file_type().is_fifo());
+        assert!(absent(&tmp.path().join("out.txt")));
+        assert_no_reserved(tmp.path());
+    }
+
+    /// Darwin's numbers, where `ENOTSUP` and `EOPNOTSUPP` differ.
+    const DARWIN: fallback::Errnos = fallback::Errnos {
+        inval: 22,
+        nosys: 78,
+        notsup: 45,
+        opnotsupp: 102,
+        perm: 1,
+    };
+
+    #[test]
+    fn only_errnos_that_mean_unsupported_take_the_next_arm() {
+        use fallback::{link_unsupported, native_unsupported};
+        let platform_others = [
+            libc::EEXIST,
+            libc::EXDEV,
+            libc::ENOTEMPTY,
+            libc::EACCES,
+            libc::EROFS,
+            libc::ENOSPC,
+            libc::EMLINK,
+        ];
+        let darwin_others = [17, 18, 66, 13, 30, 28, 31];
+        for (name, errnos, others) in [
+            ("platform", &fallback::PLATFORM, platform_others),
+            ("darwin", &DARWIN, darwin_others),
+        ] {
+            for raw in [errnos.inval, errnos.nosys, errnos.notsup, errnos.opnotsupp] {
+                assert!(native_unsupported(errnos, raw), "{name}: native {raw}");
+            }
+            for raw in [errnos.nosys, errnos.notsup, errnos.opnotsupp] {
+                for regular in [true, false] {
+                    assert!(
+                        link_unsupported(errnos, Some(raw), regular),
+                        "{name}: link {raw}, regular {regular}"
+                    );
+                }
+            }
+            assert!(link_unsupported(errnos, Some(errnos.perm), true), "{name}");
+            assert!(
+                !link_unsupported(errnos, Some(errnos.perm), false),
+                "{name}"
+            );
+            assert!(!native_unsupported(errnos, errnos.perm), "{name}");
+            for regular in [true, false] {
+                assert!(
+                    !link_unsupported(errnos, Some(errnos.inval), regular),
+                    "{name}: EINVAL from a link is not unsupported"
+                );
+                assert!(!link_unsupported(errnos, None, regular), "{name}");
+            }
+            for raw in others {
+                assert!(!native_unsupported(errnos, raw), "{name}: native {raw}");
+                for regular in [true, false] {
+                    assert!(
+                        !link_unsupported(errnos, Some(raw), regular),
+                        "{name}: link {raw}, regular {regular}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The files of the stage `stage_tree` builds, in the order the install
+    /// places them.
+    const STAGED: [(&str, &str); 4] = [
+        ("a.txt", "alpha"),
+        ("b.txt", "bravo"),
+        ("sub/c.txt", "charlie"),
+        ("sub/d.txt", "delta"),
+    ];
+
+    const STAGED_FILES: [&str; 4] = [STAGED[0].0, STAGED[1].0, STAGED[2].0, STAGED[3].0];
+
+    /// A stage directory with files beside a subdirectory and inside it.
+    fn stage_tree(stage: &Path) -> Vec<(String, String)> {
+        stdfs::create_dir_all(stage.join("sub")).unwrap();
+        for (rel, text) in STAGED {
+            stdfs::write(stage.join(rel), text).unwrap();
+        }
+        snapshot(stage)
+    }
+
+    #[test]
+    fn the_link_arm_installs_a_directory_and_removes_the_drained_stage() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        stdfs::create_dir(tmp.path().join("out")).unwrap();
+        let stage = tmp.path().join(".stage");
+        let staged = stage_tree(&stage);
+        stdfs::set_permissions(stage.join("sub"), stdfs::Permissions::from_mode(0o750)).unwrap();
+        let inodes: Vec<u64> = STAGED_FILES
+            .iter()
+            .map(|rel| ino(&stage.join(rel)))
+            .collect();
+
+        published(&dir, Path::new(".stage"), Path::new("out/tree")).unwrap();
+
+        let dest = tmp.path().join("out/tree");
+        assert_eq!(snapshot(&dest), staged);
+        for (rel, inode) in STAGED_FILES.iter().zip(inodes) {
+            let placed = dest.join(rel);
+            assert_eq!((ino(&placed), nlink(&placed)), (inode, 1), "{rel}");
+        }
+        assert_eq!(mode(&dest.join("sub")), 0o750);
+        assert!(absent(&stage));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_directory_install_keeps_a_directory_made_at_its_destination_first() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let stage = tmp.path().join(".stage");
+        let staged = stage_tree(&stage);
+        let dest = tmp.path().join("tree");
+        let theirs = Rc::new(Cell::new(0));
+        let made = at(Point::Publish, {
+            let (dest, theirs) = (dest.clone(), Rc::clone(&theirs));
+            move || {
+                stdfs::create_dir(&dest)?;
+                theirs.set(stdfs::symlink_metadata(&dest)?.ino());
+                Ok(())
+            }
+        });
+
+        let error = published(&dir, Path::new(".stage"), Path::new("tree")).unwrap_err();
+
+        assert!(made.get());
+        assert_taken(&error);
+        assert_eq!(
+            taken_child(&error),
+            None,
+            "the destination itself was taken"
+        );
+        assert_eq!(ino(&dest), theirs.get());
+        assert_eq!(snapshot(&dest), tree(&[]));
+        assert_eq!(snapshot(&stage), staged);
+        for rel in STAGED_FILES {
+            assert_eq!(nlink(&stage.join(rel)), 1, "{rel}");
+        }
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_directory_install_refuses_a_child_name_taken_while_it_runs_and_withdraws_what_it_placed() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        stdfs::create_dir(tmp.path().join("out")).unwrap();
+        let stage = tmp.path().join(".stage");
+        stage_tree(&stage);
+        let dest = tmp.path().join("out/tree");
+        let first = at(Point::InstallFile, || Ok(()));
+        let second = at(Point::InstallFile, {
+            let child = dest.join("b.txt");
+            move || stdfs::write(child, "theirs")
+        });
+
+        let error = published(&dir, Path::new(".stage"), Path::new("out/tree")).unwrap_err();
+
+        assert!(first.get() && second.get());
+        assert_taken(&error);
+        assert_eq!(taken_child(&error), Some(Path::new("out/tree/b.txt")));
+        assert_eq!(snapshot(&dest), tree(&[("b.txt", "theirs")]));
+        // `a.txt` was placed, which took its stage name, and then withdrawn;
+        // the stage keeps every file that was not placed.
+        assert_eq!(snapshot(&stage), unplaced(1));
+        for rel in &STAGED_FILES[1..] {
+            assert_eq!(nlink(&stage.join(rel)), 1, "{rel}");
+        }
+        assert_no_reserved(tmp.path());
+    }
+
+    /// What a stage built by `stage_tree` holds after an install that placed
+    /// its first `placed` files: placing a file takes its stage name, and the
+    /// directories stay.
+    fn unplaced(placed: usize) -> Vec<(String, String)> {
+        let mut left = vec![("sub", "/")];
+        left.extend_from_slice(&STAGED[placed..]);
+        tree(&left)
+    }
+
+    /// What another writer does to a directory install that is failing.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Interference {
+        Nothing,
+        AddsAFileInside,
+        EditsAPlacedFile,
+        ReplacesAPlacedFile,
+        PutsADirectoryAtAPlacedFile,
+        PutsADirectoryAfterTheLook,
+        PutsAFileAfterTheLook,
+    }
+
+    /// Install the stage under `arm` with its last file failing while
+    /// `interference` acts, and check what the rollback left: exactly
+    /// `survivors` under the destination (nothing at all when empty), the
+    /// stage holding the file that was never placed, and no private name.
+    fn failed_install(arm: Arm, interference: Interference, survivors: &[(&str, &str)]) {
+        let case = format!("{arm:?}, {interference:?}");
+        let _forced = hooks::force(arm);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        stdfs::create_dir(tmp.path().join("out")).unwrap();
+        let stage = tmp.path().join(".stage");
+        stage_tree(&stage);
+        let dest = tmp.path().join("out/tree");
+
+        let placing: Vec<_> = (1..STAGED_FILES.len())
+            .map(|_| at(Point::InstallFile, || Ok(())))
+            .collect();
+        let failing = at(Point::InstallFile, || Err(injected()));
+        let foreign = Rc::new(Cell::new(None));
+        let directory_at = |path: PathBuf| {
+            move || {
+                stdfs::remove_file(&path)?;
+                stdfs::create_dir(&path)?;
+                stdfs::write(path.join("child.txt"), "theirs")
+            }
+        };
+        // Withdrawal runs from the last placed file back, so the first look
+        // it takes is at `sub/c.txt`.
+        let interfered = match interference {
+            Interference::Nothing => None,
+            Interference::AddsAFileInside => Some(at(Point::InstallFailed, {
+                let theirs = dest.join("sub/theirs.txt");
+                move || stdfs::write(theirs, "theirs")
+            })),
+            Interference::EditsAPlacedFile => Some(at(Point::InstallFailed, {
+                let placed = dest.join("a.txt");
+                move || {
+                    stdfs::OpenOptions::new()
+                        .append(true)
+                        .open(placed)?
+                        .write_all(b" and more")
+                }
+            })),
+            Interference::ReplacesAPlacedFile => Some(at(Point::InstallFailed, {
+                let placed = dest.join("b.txt");
+                move || replace_by_rename(&placed, "theirs").map(drop)
+            })),
+            Interference::PutsADirectoryAtAPlacedFile => {
+                Some(at(Point::InstallFailed, directory_at(dest.join("a.txt"))))
+            }
+            Interference::PutsADirectoryAfterTheLook => Some(at(
+                Point::WithdrawLooked,
+                directory_at(dest.join("sub/c.txt")),
+            )),
+            Interference::PutsAFileAfterTheLook => Some(at(Point::WithdrawLooked, {
+                let (placed, foreign) = (dest.join("sub/c.txt"), Rc::clone(&foreign));
+                move || {
+                    foreign.set(Some(replace_by_rename(&placed, "theirs")?));
+                    Ok(())
+                }
+            })),
+        };
+
+        let error = published(&dir, Path::new(".stage"), Path::new("out/tree")).unwrap_err();
+
+        assert!(is_injected(&error), "{case}: {error}");
+        assert!(
+            placing.iter().all(|fired| fired.get()) && failing.get(),
+            "{case}"
+        );
+        if let Some(interfered) = interfered {
+            assert!(interfered.get(), "{case}: the other writer never acted");
+        }
+        if survivors.is_empty() {
+            assert!(absent(&dest), "{case}: {:?}", snapshot(&dest));
+        } else {
+            assert_eq!(snapshot(&dest), tree(survivors), "{case}");
+        }
+        if let Some(inode) = foreign.get() {
+            assert_eq!(ino(&dest.join("sub/c.txt")), inode, "{case}");
+        }
+        assert_eq!(snapshot(&stage), unplaced(STAGED.len() - 1), "{case}");
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_failed_install_withdraws_everything_it_placed_when_nothing_interferes() {
+        for arm in [Arm::Link, Arm::Copy] {
+            failed_install(arm, Interference::Nothing, &[]);
+        }
+    }
+
+    #[test]
+    fn a_failed_install_keeps_a_file_another_writer_added_inside_a_placed_directory() {
+        for arm in [Arm::Link, Arm::Copy] {
+            failed_install(
+                arm,
+                Interference::AddsAFileInside,
+                &[("sub", "/"), ("sub/theirs.txt", "theirs")],
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_install_keeps_a_placed_file_edited_in_place() {
+        for arm in [Arm::Link, Arm::Copy] {
+            failed_install(
+                arm,
+                Interference::EditsAPlacedFile,
+                &[("a.txt", "alpha and more")],
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_install_keeps_a_file_that_replaced_a_placed_file() {
+        for arm in [Arm::Link, Arm::Copy] {
+            failed_install(
+                arm,
+                Interference::ReplacesAPlacedFile,
+                &[("b.txt", "theirs")],
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_install_keeps_a_directory_put_where_a_placed_file_was() {
+        for arm in [Arm::Link, Arm::Copy] {
+            failed_install(
+                arm,
+                Interference::PutsADirectoryAtAPlacedFile,
+                &[("a.txt", "/"), ("a.txt/child.txt", "theirs")],
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_install_keeps_a_directory_swapped_in_between_its_look_and_its_take() {
+        for arm in [Arm::Link, Arm::Copy] {
+            failed_install(
+                arm,
+                Interference::PutsADirectoryAfterTheLook,
+                &[
+                    ("sub", "/"),
+                    ("sub/c.txt", "/"),
+                    ("sub/c.txt/child.txt", "theirs"),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_install_puts_back_a_file_swapped_in_between_its_look_and_its_take() {
+        failed_install(
+            Arm::Link,
+            Interference::PutsAFileAfterTheLook,
+            &[("sub", "/"), ("sub/c.txt", "theirs")],
+        );
+    }
+
+    /// A source file in `notes/` and a free destination name in `out/`, so a
+    /// move's private names land in one folder and its link probe in the
+    /// other.
+    fn two_folders(tmp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+        let (from, to) = (tmp.path().join("notes/a.txt"), tmp.path().join("out/b.txt"));
+        stdfs::create_dir(tmp.path().join("notes")).unwrap();
+        stdfs::create_dir(tmp.path().join("out")).unwrap();
+        stdfs::write(&from, "mine").unwrap();
+        (from, to)
+    }
+
+    fn move_notes(dir: &Dir) -> Result<(), MoveError> {
+        move_entry(dir, Path::new("notes/a.txt"), Path::new("out/b.txt"))
+    }
+
+    #[test]
+    fn a_file_move_without_the_native_call_keeps_the_inode_and_leaves_one_link() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, to) = two_folders(&tmp);
+        let inode = ino(&from);
+
+        move_notes(&dir).unwrap();
+
+        assert_eq!(read(&to), "mine");
+        assert_eq!((ino(&to), nlink(&to)), (inode, 1));
+        assert!(absent(&from));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_file_move_whose_destination_is_taken_after_its_look_hands_back_the_detached_source() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, to) = two_folders(&tmp);
+        let inode = ino(&from);
+        let taken = at(Point::MoveChecked, {
+            let to = to.clone();
+            move || stdfs::write(to, "theirs")
+        });
+
+        let error = move_notes(&dir).unwrap_err();
+
+        assert!(taken.get());
+        assert!(
+            matches!(&error.refusal, Refusal::Io(error) if error.kind() == io::ErrorKind::AlreadyExists),
+            "{error:?}"
+        );
+        let hidden = error.detached.expect("the source was taken aside");
+        assert_eq!(hidden.parent(), Some(Path::new("notes")));
+        assert!(hidden
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".chan-write-new-"));
+        assert!(absent(&from));
+        assert_eq!(ino(&tmp.path().join(&hidden)), inode);
+        assert_eq!(read(&to), "theirs");
+
+        publish_inode(&dir, &hidden, Path::new("notes/a.txt")).unwrap();
+
+        assert_eq!(read(&from), "mine");
+        assert_eq!((ino(&from), nlink(&from)), (inode, 1));
+        assert_eq!(read(&to), "theirs");
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_file_move_leaves_a_directory_swapped_in_after_the_probe_where_it_is() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, to) = two_folders(&tmp);
+        let swapped = at(Point::MoveProbed, {
+            let from = from.clone();
+            move || {
+                stdfs::remove_file(&from)?;
+                stdfs::create_dir(&from)?;
+                stdfs::write(from.join("child.txt"), "theirs")
+            }
+        });
+
+        let error = move_notes(&dir).unwrap_err();
+
+        assert!(swapped.get());
+        assert!(
+            matches!(&error.refusal, Refusal::Io(error) if error.kind() == io::ErrorKind::NotADirectory),
+            "{error:?}"
+        );
+        assert!(error.detached.is_none(), "{error:?}");
+        assert_eq!(
+            snapshot(&from),
+            tree(&[("child.txt", "theirs")]),
+            "the directory stays at the source"
+        );
+        assert!(absent(&to));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_file_move_leaves_a_directory_swapped_in_before_the_probe_where_it_is() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, to) = two_folders(&tmp);
+        let swapped = at(Point::MoveChecked, {
+            let from = from.clone();
+            move || {
+                stdfs::remove_file(&from)?;
+                stdfs::create_dir(&from)?;
+                stdfs::write(from.join("child.txt"), "theirs")
+            }
+        });
+
+        let error = move_notes(&dir).unwrap_err();
+
+        assert!(swapped.get());
+        // A link of a directory is refused like a link on a filesystem
+        // without links; the answer must not blame the filesystem.
+        assert!(
+            matches!(
+                &error.refusal,
+                Refusal::Io(error) if error.to_string().contains("replaced while it was being moved")
+            ),
+            "{error:?}"
+        );
+        assert!(error.detached.is_none(), "{error:?}");
+        assert_eq!(snapshot(&from), tree(&[("child.txt", "theirs")]));
+        assert!(absent(&to));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_symlink_or_fifo_swapped_in_after_the_probe_is_refused_as_special_and_handed_back() {
+        for fifo in [false, true] {
+            let _forced = hooks::force(Arm::Link);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let (from, to) = two_folders(&tmp);
+            let swapped = at(Point::MoveProbed, {
+                let from = from.clone();
+                move || {
+                    stdfs::remove_file(&from)?;
+                    if fifo {
+                        mkfifo(&from)
+                    } else {
+                        std::os::unix::fs::symlink("target.txt", &from)
+                    }
+                }
+            });
+
+            let error = move_notes(&dir).unwrap_err();
+
+            assert!(swapped.get(), "fifo {fifo}");
+            assert!(
+                matches!(error.refusal, Refusal::Special),
+                "fifo {fifo}: {error:?}"
+            );
+            let hidden = error.detached.expect("the special file was taken aside");
+            let hidden_path = tmp.path().join(&hidden);
+            let special = ino(&hidden_path);
+            assert!(absent(&from) && absent(&to), "fifo {fifo}");
+
+            publish_inode(&dir, &hidden, Path::new("notes/a.txt")).unwrap();
+
+            let back = meta(&from);
+            if fifo {
+                assert!(back.file_type().is_fifo());
+            } else {
+                assert!(back.file_type().is_symlink());
+                assert_eq!(stdfs::read_link(&from).unwrap(), Path::new("target.txt"));
+            }
+            assert_eq!(back.ino(), special, "fifo {fifo}");
+            assert!(absent(&hidden_path) && absent(&to), "fifo {fifo}");
+            assert_no_reserved(tmp.path());
+        }
+    }
+
+    #[test]
+    fn a_symlink_swapped_in_before_the_probe_is_refused_with_the_source_untouched() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, to) = two_folders(&tmp);
+        let swapped = at(Point::MoveChecked, {
+            let from = from.clone();
+            move || {
+                stdfs::remove_file(&from)?;
+                std::os::unix::fs::symlink("target.txt", &from)
+            }
+        });
+
+        let error = move_notes(&dir).unwrap_err();
+
+        assert!(swapped.get());
+        assert!(matches!(error.refusal, Refusal::Special), "{error:?}");
+        assert!(error.detached.is_none(), "{error:?}");
+        assert_eq!(stdfs::read_link(&from).unwrap(), Path::new("target.txt"));
+        assert!(absent(&to));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_file_move_whose_source_is_removed_after_the_probe_is_not_found() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, to) = two_folders(&tmp);
+        let removed = at(Point::MoveProbed, {
+            let from = from.clone();
+            move || stdfs::remove_file(from)
+        });
+
+        let error = move_notes(&dir).unwrap_err();
+
+        assert!(removed.get());
+        assert!(
+            matches!(&error.refusal, Refusal::Io(error) if error.kind() == io::ErrorKind::NotFound),
+            "{error:?}"
+        );
+        assert!(error.detached.is_none(), "{error:?}");
+        assert!(absent(&to));
+        assert_eq!(snapshot(tmp.path()), tree(&[("notes", "/"), ("out", "/")]));
+    }
+
+    #[test]
+    fn a_file_with_no_permission_bits_moves_without_the_native_call() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, to) = two_folders(&tmp);
+        stdfs::set_permissions(&from, stdfs::Permissions::from_mode(0o000)).unwrap();
+        let inode = ino(&from);
+
+        let moved = move_notes(&dir);
+
+        let landed = stdfs::symlink_metadata(&to).map(|meta| (meta.ino(), meta.mode() & 0o7777));
+        // Readable again wherever it is, so the checks below and the
+        // tempdir's removal can open it.
+        for (_, kind, path) in entries(tmp.path()) {
+            if kind.is_file() {
+                stdfs::set_permissions(path, stdfs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        moved.unwrap();
+        assert_eq!(landed.unwrap(), (inode, 0o000));
+        assert_eq!(read(&to), "mine");
+        assert!(absent(&from));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_writer_holding_the_source_open_writes_the_moved_file() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, to) = two_folders(&tmp);
+        let mut held = stdfs::OpenOptions::new().append(true).open(&from).unwrap();
+
+        move_notes(&dir).unwrap();
+        held.write_all(b" and after").unwrap();
+        drop(held);
+
+        assert_eq!(read(&to), "mine and after");
+        assert!(absent(&from));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn of_two_moves_of_one_source_exactly_one_takes_it() {
+        for round in 0..50 {
+            let tmp = tempfile::tempdir().unwrap();
+            let from = tmp.path().join("a.txt");
+            stdfs::write(&from, "mine").unwrap();
+            let inode = ino(&from);
+            let barrier = Barrier::new(2);
+            let results: Vec<Result<(), MoveError>> = std::thread::scope(|scope| {
+                let racers: Vec<_> = (0..2)
+                    .map(|i| {
+                        let (barrier, root) = (&barrier, tmp.path());
+                        scope.spawn(move || {
+                            let _forced = hooks::force(Arm::Link);
+                            let dir = open_at(root);
+                            let to = format!("dst-{i}.txt");
+                            barrier.wait();
+                            move_entry(&dir, Path::new("a.txt"), Path::new(&to))
+                        })
+                    })
+                    .collect();
+                racers
+                    .into_iter()
+                    .map(|racer| racer.join().unwrap())
+                    .collect()
+            });
+
+            let winners: Vec<usize> = (0..2).filter(|&i| results[i].is_ok()).collect();
+            assert_eq!(winners.len(), 1, "round {round}: {results:?}");
+            let (winner, loser) = (winners[0], 1 - winners[0]);
+            let error = results[loser].as_ref().unwrap_err();
+            assert!(
+                matches!(error.refusal, Refusal::Io(_)) && error.detached.is_none(),
+                "round {round}: {error:?}"
+            );
+            let dst = tmp.path().join(format!("dst-{winner}.txt"));
+            assert_eq!(read(&dst), "mine", "round {round}");
+            assert_eq!((ino(&dst), nlink(&dst)), (inode, 1), "round {round}");
+            assert!(
+                absent(&tmp.path().join(format!("dst-{loser}.txt"))),
+                "round {round}"
+            );
+            assert!(absent(&from), "round {round}");
+            assert_no_reserved(tmp.path());
+        }
+    }
+
+    #[test]
+    fn without_hard_links_a_live_file_is_neither_moved_nor_moved_aside() {
+        let _forced = hooks::force(Arm::Copy);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, _) = two_folders(&tmp);
+        let inode = ino(&from);
+        let before = snapshot(tmp.path());
+
+        let error = move_notes(&dir).unwrap_err();
+        assert!(matches!(error.refusal, Refusal::Unsupported), "{error:?}");
+        assert!(error.detached.is_none(), "{error:?}");
+        assert_eq!(snapshot(tmp.path()), before);
+        assert_eq!(ino(&from), inode);
+        assert_no_reserved(tmp.path());
+
+        let error = move_aside(&dir, Path::new("notes/a.txt")).unwrap_err();
+        assert!(matches!(error.refusal, Refusal::Unsupported), "{error:?}");
+        assert!(error.detached.is_none(), "{error:?}");
+        assert_eq!(snapshot(tmp.path()), before);
+        assert_eq!(ino(&from), inode);
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn without_hard_links_publish_inode_keeps_a_file_hidden_and_remakes_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, _) = two_folders(&tmp);
+        let inode = ino(&from);
+        let hidden = {
+            let _forced = hooks::force(Arm::Link);
+            move_aside(&dir, Path::new("notes/a.txt")).unwrap()
+        };
+        let link = tmp.path().join("notes/.aside-link");
+        std::os::unix::fs::symlink("a-target.txt", &link).unwrap();
+
+        {
+            let _forced = hooks::force(Arm::Copy);
+            let error = publish_inode(&dir, &hidden, Path::new("notes/a.txt")).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+            assert_eq!(ino(&tmp.path().join(&hidden)), inode);
+            assert_eq!(read(&tmp.path().join(&hidden)), "mine");
+            assert!(absent(&from));
+
+            publish_inode(
+                &dir,
+                Path::new("notes/.aside-link"),
+                Path::new("notes/link"),
+            )
+            .unwrap();
+            assert_eq!(
+                stdfs::read_link(tmp.path().join("notes/link")).unwrap(),
+                Path::new("a-target.txt")
+            );
+            assert!(absent(&link));
+        }
+
+        publish_inode(&dir, &hidden, Path::new("notes/a.txt")).unwrap();
+        assert_eq!(ino(&from), inode);
+        assert_no_reserved(tmp.path());
+    }
+
+    fn directory_source(tmp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+        let (from, to) = (tmp.path().join("src"), tmp.path().join("dst"));
+        stdfs::create_dir(&from).unwrap();
+        stdfs::write(from.join("inner.txt"), "inner").unwrap();
+        (from, to)
+    }
+
+    #[test]
+    fn a_directory_moves_without_the_native_call() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, to) = directory_source(&tmp);
+        let inode = ino(&from);
+
+        move_entry(&dir, Path::new("src"), Path::new("dst")).unwrap();
+
+        assert_eq!(ino(&to), inode);
+        assert_eq!(snapshot(&to), tree(&[("inner.txt", "inner")]));
+        assert!(absent(&from));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_directory_move_keeps_a_file_or_a_full_directory_made_at_its_destination_in_the_window() {
+        for full in [false, true] {
+            let _forced = hooks::force(Arm::Link);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let (from, to) = directory_source(&tmp);
+            let made = at(Point::DirWindow, {
+                let to = to.clone();
+                move || {
+                    if full {
+                        stdfs::create_dir(&to)?;
+                        stdfs::write(to.join("theirs.txt"), "theirs")
+                    } else {
+                        stdfs::write(&to, "theirs")
+                    }
+                }
+            });
+
+            let error = move_entry(&dir, Path::new("src"), Path::new("dst")).unwrap_err();
+
+            assert!(made.get(), "full {full}");
+            // The kernel's own refusal is answered as a taken destination,
+            // as the native arm answers it.
+            assert!(
+                matches!(
+                    &error.refusal,
+                    Refusal::Io(error) if error.kind() == io::ErrorKind::AlreadyExists
+                ),
+                "full {full}: {error:?}"
+            );
+            assert!(error.detached.is_none(), "full {full}: {error:?}");
+            if full {
+                assert_eq!(snapshot(&to), tree(&[("theirs.txt", "theirs")]));
+            } else {
+                assert_eq!(read(&to), "theirs");
+            }
+            assert_eq!(
+                snapshot(&from),
+                tree(&[("inner.txt", "inner")]),
+                "full {full}"
+            );
+            assert_no_reserved(tmp.path());
+        }
+    }
+
+    #[test]
+    fn a_directory_move_refuses_a_source_that_became_a_file_in_the_window() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, to) = directory_source(&tmp);
+        let swapped = at(Point::DirWindow, {
+            let from = from.clone();
+            move || {
+                stdfs::remove_dir_all(&from)?;
+                stdfs::write(&from, "theirs")
+            }
+        });
+
+        let error = move_entry(&dir, Path::new("src"), Path::new("dst")).unwrap_err();
+
+        assert!(swapped.get());
+        assert!(matches!(error.refusal, Refusal::Io(_)), "{error:?}");
+        assert!(error.detached.is_none(), "{error:?}");
+        assert_eq!(read(&from), "theirs");
+        assert!(absent(&to));
+        assert_no_reserved(tmp.path());
+    }
+
+    /// The documented limit of a directory move without the native call,
+    /// pinned so the module text cannot drift from it: an empty directory
+    /// another program makes at the destination inside the window is
+    /// replaced.
+    #[test]
+    fn a_directory_move_replaces_an_empty_directory_made_at_its_destination_in_the_window() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let (from, to) = directory_source(&tmp);
+        let inode = ino(&from);
+        let made = at(Point::DirWindow, {
+            let to = to.clone();
+            move || stdfs::create_dir(to)
+        });
+
+        move_entry(&dir, Path::new("src"), Path::new("dst")).unwrap();
+
+        assert!(made.get());
+        assert_eq!(ino(&to), inode);
+        assert_eq!(snapshot(&to), tree(&[("inner.txt", "inner")]));
+        assert!(absent(&from));
+    }
+
+    /// A second directory move to the same free destination waits for the
+    /// first and then sees it taken.
+    #[test]
+    fn two_directory_moves_to_one_destination_take_turns() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, text) in [("first", "one"), ("second", "two")] {
+            stdfs::create_dir(tmp.path().join(name)).unwrap();
+            stdfs::write(tmp.path().join(name).join("inner.txt"), text).unwrap();
+        }
+        let second_done = Arc::new(AtomicBool::new(false));
+        let (start_tx, start_rx) = mpsc::channel::<()>();
+        let second = {
+            let (root, second_done) = (tmp.path().to_path_buf(), Arc::clone(&second_done));
+            std::thread::spawn(move || {
+                let _forced = hooks::force(Arm::Link);
+                let dir = open_at(&root);
+                start_rx.recv().unwrap();
+                let result = move_entry(&dir, Path::new("second"), Path::new("dst"));
+                second_done.store(true, Ordering::SeqCst);
+                result
+            })
+        };
+
+        let _forced = hooks::force(Arm::Link);
+        let done_inside_window = Rc::new(Cell::new(None));
+        let window = at(Point::DirWindow, {
+            let done_inside_window = Rc::clone(&done_inside_window);
+            move || {
+                // This move holds the window with the destination checked
+                // free; the other is let go into it and has to wait.
+                start_tx.send(()).map_err(io::Error::other)?;
+                std::thread::sleep(Duration::from_millis(200));
+                done_inside_window.set(Some(second_done.load(Ordering::SeqCst)));
+                Ok(())
+            }
+        });
+        let dir = open(&tmp);
+        let first = move_entry(&dir, Path::new("first"), Path::new("dst"));
+        let second = second.join().unwrap();
+
+        first.unwrap();
+        assert!(window.get());
+        assert_eq!(
+            done_inside_window.get(),
+            Some(false),
+            "the second move must wait while the first holds the window"
+        );
+        let error = second.unwrap_err();
+        assert!(
+            matches!(&error.refusal, Refusal::Io(error) if error.kind() == io::ErrorKind::AlreadyExists),
+            "{error:?}"
+        );
+        assert!(error.detached.is_none(), "{error:?}");
+        assert_eq!(
+            snapshot(tmp.path()),
+            tree(&[
+                ("dst", "/"),
+                ("dst/inner.txt", "one"),
+                ("second", "/"),
+                ("second/inner.txt", "two"),
+            ])
+        );
+    }
+}

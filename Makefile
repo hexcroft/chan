@@ -92,9 +92,9 @@ CHAN_SERVER_WINDOWS_TESTS := \
 # attributes, and model download TLS and proxy handling.
 CHAN_WORKSPACE_WINDOWS_TESTS := \
 	no_replace::tests::the_native_arm_refuses_an_existing_file_or_empty_directory \
-	no_replace::tests::the_fallback_arm_refuses_an_existing_file_or_empty_directory \
-	no_replace::tests::the_fallback_serializes_two_chan_renames_to_one_destination \
-	no_replace::tests::the_fallback_loses_to_a_foreign_writer_inside_the_window \
+	no_replace::tests::the_native_arm_keeps_a_file_that_lands_at_the_destination_first \
+	no_replace::tests::a_published_stage_takes_a_free_name_and_a_refused_stage_stays_whole \
+	no_replace::tests::a_file_moved_aside_comes_back_by_publish_inode_and_never_onto_a_taken_name \
 	mini_workspace::tests::move_plain_refuses_a_file_created_inside_the_race_window \
 	mini_workspace::tests::move_plain_refuses_an_empty_directory_created_inside_the_race_window \
 	mini_workspace::tests::copy_plain_refuses_a_file_created_inside_the_race_window \

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{ChanError, Result};
 use crate::fs_ops::{self, AtomicWriteKind, AtomicWriteSink, PathClass};
-use crate::rooted_fs::{describe_cap_file_kind, ListPolicy, RootedFs};
+use crate::rooted_fs::{describe_cap_file_kind, ListPolicy, MoveRefused, RootedFs};
 use crate::workspace::{
     BoundedFileReader, DirEntry, FileStat, TextReadEvent, WorkspacePath, WritableFile,
 };
@@ -369,15 +369,12 @@ impl MiniWorkspace {
         }
         #[cfg(test)]
         race_window::open();
-        match self.fs.rename_no_replace(&from_path, &to_path) {
+        match self.fs.move_entry(&from_path, &to_path) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(ChanError::PathAlreadyExists(to.to_string()))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            Err(MoveRefused::Io(e)) if e.kind() == std::io::ErrorKind::CrossesDevices => {
                 self.move_across_devices(from, to)
             }
-            Err(e) => Err(ChanError::from(e)),
+            Err(refused) => Err(refused.into_error(to)),
         }
     }
 

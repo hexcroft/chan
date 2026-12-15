@@ -2,7 +2,7 @@ use cap_std::fs::{Dir, File, OpenOptions};
 use std::ffi::OsStr;
 use std::io;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const PREFIX: &str = ".chan-write-";
@@ -55,20 +55,31 @@ fn create_named<T>(
     ))
 }
 
-/// Move an entry aside to a fresh temporary name in `folder` (root-relative,
-/// empty for the root): `rename` moves it to the path it is given and
-/// refuses one that exists. The name carries the create marker, so the
-/// watcher reads the entry's return to a visible name as that name created,
-/// and nothing lists, copies or indexes it while it is aside. Answers the
-/// root-relative path it was moved to.
-pub(crate) fn move_aside(
-    folder: &Path,
-    mut rename: impl FnMut(&Path) -> io::Result<()>,
-) -> io::Result<PathBuf> {
-    let ((), name) = create_named(AtomicWriteDestination::Create, &NEXT_NAME, |name| {
-        rename(&folder.join(name))
-    })?;
-    Ok(folder.join(name))
+/// Call `create` with fresh names from the reserved namespace until one is
+/// free: a name it answers `ErrorKind::AlreadyExists` for is skipped. The
+/// names carry the create marker, so the watcher reads an entry's later move
+/// from one to a visible name as that name created, and nothing lists,
+/// copies or indexes an entry while it has one. Answers `create`'s value and
+/// the name it took.
+pub(crate) fn with_fresh_name<T>(
+    create: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<(T, String)> {
+    create_named(AtomicWriteDestination::Create, &NEXT_NAME, create)
+}
+
+/// Claim a fresh reserved name in `parent` with an empty file made by an
+/// exclusive create, and answer the name. The file has no permission bits,
+/// so no program can open it by name; it exists to be renamed onto or
+/// removed by the caller that claimed it.
+#[cfg(unix)]
+pub(crate) fn claim_hidden(parent: &Dir) -> io::Result<String> {
+    use cap_std::fs::OpenOptionsExt as _;
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0);
+    let (file, name) = with_fresh_name(|name| parent.open_with(name, &options))?;
+    drop(file);
+    Ok(name)
 }
 
 /// `P` is how the temporary holds its parent: borrowed for a write that
@@ -132,17 +143,18 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
         Ok(())
     }
 
-    /// Publish as `leaf` only where nothing has that name, by the rename
-    /// that refuses an existing destination (`crate::no_replace`): an entry
-    /// that took the name refuses it with `ErrorKind::AlreadyExists`, and
-    /// the temporary is removed as it drops.
+    /// Publish as `leaf` only where nothing has that name
+    /// ([`crate::no_replace::publish`]): an entry that took the name refuses
+    /// it with `ErrorKind::AlreadyExists`, and the temporary is removed as
+    /// it drops.
     pub(super) fn publish_new(mut self, leaf: &OsStr) -> io::Result<()> {
+        let name = self.name.as_ref().expect("temporary owns its name");
+        // The stage is named by the handle that made it, read before the
+        // handle closes; closing before the publication keeps close
+        // notifications on the reserved name.
+        let stage = crate::no_replace::PrivateStage::created_as(Path::new(name), self.as_file());
         drop(self.file.take());
-        crate::no_replace::rename(
-            &self.parent,
-            Path::new(self.name.as_ref().expect("temporary owns its name")),
-            Path::new(leaf),
-        )?;
+        crate::no_replace::publish(&self.parent, stage, Path::new(leaf))?;
         self.name = None;
         Ok(())
     }

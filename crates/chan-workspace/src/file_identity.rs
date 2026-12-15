@@ -1,0 +1,292 @@
+//! The identity of an entry on disk, for telling "still the file this code
+//! looked at" from "another file that has its name now".
+//!
+//! A path names whatever is there at the moment of each call, so two looks at
+//! one path can see two files. The values here are read in one call each and
+//! compared afterwards:
+//!
+//! - Unix: device and inode from `lstat`, with the modification time, the
+//!   length and the change time.
+//! - Windows: volume serial number and file index from
+//!   `GetFileInformationByHandle`, with the last write time and the size, and
+//!   the change time from `FileBasicInfo`. The handle is opened for metadata
+//!   only, sharing everything, so it blocks no other program's write, rename
+//!   or delete, and it does not follow a reparse point.
+//! - Any other target has nothing to compare, and every look answers
+//!   `ErrorKind::Unsupported`, so a caller that needs an identity refuses
+//!   rather than guesses.
+
+use std::ffi::OsStr;
+use std::io;
+
+use cap_std::fs::Dir;
+
+/// Which entry a name holds: stable while the entry lives, whatever is
+/// written to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeId {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume: u32,
+    #[cfg(windows)]
+    index: u64,
+}
+
+/// One regular file as a single look saw it: which file, and the marks that
+/// move when it is written or changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileId {
+    node: NodeId,
+    len: u64,
+    /// Modification time: seconds and nanoseconds on Unix, the `FILETIME`
+    /// value on Windows.
+    modified: (i64, i64),
+    /// Change time, which a rename, a link and a mode change move as well
+    /// as a write, and which no program can set back.
+    changed: (i64, i64),
+}
+
+impl FileId {
+    /// Whether `other` is the same file with the same length and
+    /// modification time. The change time is left out, so this holds across
+    /// a rename or a link of the file by the caller itself.
+    pub(crate) fn same_file_unwritten(&self, other: &Self) -> bool {
+        self.node == other.node && self.len == other.len && self.modified == other.modified
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code, reason = "the copy arm is Unix-only"))]
+    pub(crate) fn node(&self) -> NodeId {
+        self.node
+    }
+}
+
+#[cfg(unix)]
+impl NodeId {
+    pub(crate) fn from_metadata(meta: &cap_std::fs::Metadata) -> Self {
+        use cap_std::fs::MetadataExt as _;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl FileId {
+    /// The identity `meta` describes, or `None` when it is not a regular
+    /// file (a directory, a symlink read by `lstat`, a special file).
+    pub(crate) fn from_metadata(meta: &cap_std::fs::Metadata) -> Option<Self> {
+        use cap_std::fs::MetadataExt as _;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Some(Self {
+            node: NodeId::from_metadata(meta),
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+/// The regular file `leaf` names in `parent` now, without following a final
+/// symlink. `Ok(None)` is an entry that is not a regular file; an absent name
+/// is `ErrorKind::NotFound`.
+pub(crate) fn file_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<FileId>> {
+    #[cfg(unix)]
+    {
+        Ok(FileId::from_metadata(&parent.symlink_metadata(leaf)?))
+    }
+    #[cfg(windows)]
+    {
+        windows::file_of(&windows::open(parent, leaf)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent, leaf);
+        Err(unsupported())
+    }
+}
+
+/// The directory `leaf` names in `parent` now, without following a final
+/// symlink. `Ok(None)` is an entry that is not a directory.
+pub(crate) fn dir_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<NodeId>> {
+    #[cfg(unix)]
+    {
+        let meta = parent.symlink_metadata(leaf)?;
+        Ok(meta
+            .file_type()
+            .is_dir()
+            .then(|| NodeId::from_metadata(&meta)))
+    }
+    #[cfg(windows)]
+    {
+        windows::dir_of(&windows::open(parent, leaf)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent, leaf);
+        Err(unsupported())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this platform has no file identity to compare",
+    )
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::{FileId, NodeId};
+    use cap_std::fs::Dir;
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
+    const SHARE_ALL: u32 = 7;
+
+    /// Open `leaf` in `parent` for its metadata only. No access right is
+    /// asked for and every sharing mode is granted, so the handle refuses no
+    /// other program's open, write, rename or delete while it is held.
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` opens a link itself, not its target,
+    /// and `FILE_FLAG_BACKUP_SEMANTICS` lets a directory open, so each can
+    /// be told from a file instead of failing the open.
+    pub(super) fn open(parent: &Dir, leaf: &OsStr) -> io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let mut path = crate::no_replace::handle_path(parent)?;
+        path.push(leaf);
+        std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    fn information(file: &std::fs::File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        // SAFETY: an all-zero `BY_HANDLE_FILE_INFORMATION` is a valid value
+        // of the plain-data struct the call fills.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle stays open for the borrow of `file`, and `info`
+        // is writable for the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    fn node(info: &BY_HANDLE_FILE_INFORMATION) -> NodeId {
+        NodeId {
+            volume: info.dwVolumeSerialNumber,
+            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        }
+    }
+
+    pub(super) fn file_of(file: &std::fs::File) -> io::Result<Option<FileId>> {
+        let info = information(file)?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(None);
+        }
+        // SAFETY: an all-zero `FILE_BASIC_INFO` is a valid value of the
+        // plain-data struct the call fills.
+        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        let size = u32::try_from(std::mem::size_of::<FILE_BASIC_INFO>())
+            .expect("FILE_BASIC_INFO is a few dozen bytes");
+        // SAFETY: the handle stays open for the borrow of `file`, and `basic`
+        // is writable for `size` bytes, the size of the class asked for.
+        let read = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                std::ptr::from_mut(&mut basic).cast(),
+                size,
+            )
+        };
+        if read == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let written = (i64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+            | i64::from(info.ftLastWriteTime.dwLowDateTime);
+        Ok(Some(FileId {
+            node: node(&info),
+            len: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+            modified: (written, 0),
+            changed: (basic.ChangeTime, 0),
+        }))
+    }
+
+    pub(super) fn dir_of(file: &std::fs::File) -> io::Result<Option<NodeId>> {
+        let info = information(file)?;
+        let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        Ok((directory && !reparse).then(|| node(&info)))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs as stdfs;
+
+    fn open(tmp: &tempfile::TempDir) -> Dir {
+        Dir::open_ambient_dir(tmp.path(), cap_std::ambient_authority()).unwrap()
+    }
+
+    #[test]
+    fn a_file_is_itself_until_it_is_written_replaced_or_relinked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        stdfs::write(tmp.path().join("a"), "one").unwrap();
+        let first = file_at(&dir, OsStr::new("a")).unwrap().unwrap();
+        assert_eq!(file_at(&dir, OsStr::new("a")).unwrap(), Some(first));
+
+        // A rename keeps the file and its content marks; only the change
+        // time moves, which `same_file_unwritten` leaves out.
+        stdfs::rename(tmp.path().join("a"), tmp.path().join("b")).unwrap();
+        let renamed = file_at(&dir, OsStr::new("b")).unwrap().unwrap();
+        assert!(first.same_file_unwritten(&renamed));
+        assert_eq!(first.node(), renamed.node());
+
+        // Another file of the same length at the name is another file.
+        stdfs::write(tmp.path().join("c"), "two").unwrap();
+        let other = file_at(&dir, OsStr::new("c")).unwrap().unwrap();
+        assert!(!first.same_file_unwritten(&other));
+
+        // A longer text in place is the same node, written.
+        stdfs::write(tmp.path().join("b"), "longer").unwrap();
+        let written = file_at(&dir, OsStr::new("b")).unwrap().unwrap();
+        assert_eq!(first.node(), written.node());
+        assert!(!first.same_file_unwritten(&written));
+    }
+
+    #[test]
+    fn only_a_regular_file_has_a_file_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        stdfs::create_dir(tmp.path().join("d")).unwrap();
+        stdfs::write(tmp.path().join("f"), "x").unwrap();
+        std::os::unix::fs::symlink("f", tmp.path().join("l")).unwrap();
+
+        assert_eq!(file_at(&dir, OsStr::new("d")).unwrap(), None);
+        assert_eq!(file_at(&dir, OsStr::new("l")).unwrap(), None);
+        assert!(file_at(&dir, OsStr::new("f")).unwrap().is_some());
+        assert!(dir_at(&dir, OsStr::new("d")).unwrap().is_some());
+        assert_eq!(dir_at(&dir, OsStr::new("f")).unwrap(), None);
+        assert_eq!(dir_at(&dir, OsStr::new("l")).unwrap(), None);
+        assert_eq!(
+            file_at(&dir, OsStr::new("absent")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+}

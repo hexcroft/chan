@@ -338,7 +338,8 @@ impl DraftStore {
         let staged =
             Path::new(STAGING_DIR_NAME).join(entry.file_name().ok_or(ChanError::PathEmpty)?);
         let published = Path::new(DRAFTS_DIR_NAME).join(name);
-        crate::no_replace::rename(&root, &staged, &published).map_err(|error| {
+        let stage = crate::no_replace::PrivateStage::claimed(&staged);
+        crate::no_replace::publish(&root, stage, &published).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 ChanError::PathAlreadyExists(name.to_string())
             } else {

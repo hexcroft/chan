@@ -1222,17 +1222,137 @@ impl RootedFs {
         })
     }
 
-    /// Rename two validated root-relative paths, refusing an existing
-    /// destination at the syscall rather than by an earlier check, so a
-    /// destination created after the caller's check is never replaced. The
-    /// refusal is `ErrorKind::AlreadyExists`; see `no_replace` for each
-    /// platform's arm.
-    pub(crate) fn rename_no_replace(
+    /// Move the live entry at the validated root-relative path `from` to
+    /// `to`, refusing an existing destination at the syscall rather than by
+    /// an earlier check, so a destination created after the caller's check
+    /// is never replaced ([`crate::no_replace::move_entry`]). When the move
+    /// had already taken the source from its name before it was refused,
+    /// the source is put back first.
+    pub(crate) fn move_entry(
         &self,
         from: &std::path::Path,
         to: &std::path::Path,
-    ) -> std::io::Result<()> {
-        crate::no_replace::rename(&self.dir(), from, to)
+    ) -> std::result::Result<(), MoveRefused> {
+        crate::no_replace::move_entry(&self.dir(), from, to)
+            .map_err(|error| self.settle_move(from, error))
+    }
+
+    /// Take the live regular file at `from` to a private name in its own
+    /// folder, where nothing lists, copies or indexes it, and answer that
+    /// root-relative name ([`crate::no_replace::move_aside`]).
+    /// [`put_back`](Self::put_back) gives it a visible name again.
+    pub(crate) fn move_aside(
+        &self,
+        from: &std::path::Path,
+    ) -> std::result::Result<std::path::PathBuf, MoveRefused> {
+        crate::no_replace::move_aside(&self.dir(), from)
+            .map_err(|error| self.settle_move(from, error))
+    }
+
+    /// Put back a source a refused move left under a private name, and say
+    /// why the move was refused.
+    fn settle_move(
+        &self,
+        from: &std::path::Path,
+        error: crate::no_replace::MoveError,
+    ) -> MoveRefused {
+        use crate::no_replace::Refusal;
+
+        let crate::no_replace::MoveError { refusal, detached } = error;
+        let kept_beside = match detached {
+            None => None,
+            Some(hidden) => match self.put_back(&hidden, from) {
+                Ok(PutBack::AtName) => None,
+                Ok(PutBack::Beside(beside)) => Some(beside),
+                Err(error) => {
+                    return MoveRefused::Other(ChanError::io_with_context(
+                        error,
+                        format!(
+                            "{} was moved aside to {} and could not be put back",
+                            from.display(),
+                            hidden.display()
+                        ),
+                    ));
+                }
+            },
+        };
+        let refused = match refusal {
+            Refusal::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return MoveRefused::Taken { kept_beside };
+            }
+            Refusal::Io(error) => MoveRefused::Io(error),
+            Refusal::Unsupported => MoveRefused::Other(ChanError::NoReplaceUnsupported {
+                path: from.to_path_buf(),
+            }),
+            Refusal::Special => {
+                let at = kept_beside.as_deref().map_or(from, std::path::Path::new);
+                let kind = self
+                    .dir()
+                    .symlink_metadata(at)
+                    .map(|meta| describe_cap_file_kind(&meta.file_type()).to_string())
+                    .unwrap_or_else(|_| "special file".to_string());
+                MoveRefused::Other(ChanError::SpecialFile {
+                    kind,
+                    path: self.root_path.join(from),
+                })
+            }
+        };
+        match kept_beside {
+            None => refused,
+            // The source's own name was taken while it was aside, so it is
+            // not where the caller left it: the answer has to say where.
+            Some(beside) => MoveRefused::Other(ChanError::Io(format!(
+                "{} was not moved ({}); its name was taken meanwhile and it is kept as {beside}",
+                from.display(),
+                refused.into_error(&fs_ops::rel_path_text(from)),
+            ))),
+        }
+    }
+
+    /// Give the entry under the private name `hidden` the name `rel_path`
+    /// back, or, when another entry took that name meanwhile, the first free
+    /// `<stem> copy<ext>` name beside it. Nothing at any name is replaced,
+    /// and the entry keeps its inode
+    /// ([`crate::no_replace::publish_inode`]), so a program that has it open
+    /// keeps writing the file that gets the name. On an error the entry is
+    /// still under `hidden`.
+    pub(crate) fn put_back(
+        &self,
+        hidden: &std::path::Path,
+        rel_path: &std::path::Path,
+    ) -> std::io::Result<PutBack> {
+        use std::io::{Error, ErrorKind};
+
+        let dir = self.dir();
+        match crate::no_replace::publish_inode(&dir, hidden, rel_path) {
+            Ok(()) => return Ok(PutBack::AtName),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let rel = fs_ops::rel_path_text(rel_path);
+        let folder = rel_path
+            .parent()
+            .map(fs_ops::rel_path_text)
+            .unwrap_or_default();
+        let leaf = rel_path
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "path has no final name"))?;
+        for _ in 0..PUT_BACK_ATTEMPTS {
+            let beside = self
+                .resolve_free_name(&folder, leaf)
+                .map_err(|error| Error::other(error.to_string()))?;
+            match crate::no_replace::publish_inode(&dir, hidden, std::path::Path::new(&beside)) {
+                Ok(()) if beside == rel => return Ok(PutBack::AtName),
+                Ok(()) => return Ok(PutBack::Beside(beside)),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "every name tried beside it was taken",
+        ))
     }
 
     /// Create `rel` as a new editable text file. The preflight matches
@@ -1376,13 +1496,9 @@ impl RootedFs {
         #[cfg(test)]
         rename_window::open();
         match destination {
-            RenameDestination::Absent => match self.rename_no_replace(&from_rel, &to_rel) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Err(ChanError::PathAlreadyExists(to.to_string()))
-                }
-                Err(error) => Err(ChanError::from(error)),
-            },
+            RenameDestination::Absent => self
+                .move_entry(&from_rel, &to_rel)
+                .map_err(|refused| refused.into_error(to)),
             // The destination is the source itself: the same path, another
             // spelling, or a hard link. A no-replace rename would refuse that,
             // or not, by platform (see `no_replace`), so these cases keep the
@@ -1508,21 +1624,28 @@ impl RootedFs {
         })
     }
 
-    /// Publish a finished copy at `to_rel` with a rename that refuses an
-    /// existing destination, so a name taken after the absence check is kept
-    /// and the copy is `PathAlreadyExists` for `to`.
+    /// Publish a finished copy, the file or directory staged at `staged`
+    /// inside a stage this copy made, at `to_rel` without replacing anything
+    /// ([`crate::no_replace::publish`]): a name taken after the absence check
+    /// is kept and the copy is `PathAlreadyExists` for `to`, or for the child
+    /// of `to` a directory install found taken.
     pub(crate) fn publish_copy(
         &self,
         staged: &std::path::Path,
         to_rel: &std::path::Path,
         to: &str,
     ) -> Result<()> {
+        use crate::no_replace::{publish, taken_child, PrivateStage};
+
         #[cfg(test)]
         copy_window::open();
-        match self.rename_no_replace(staged, to_rel) {
+        match publish(&self.dir(), PrivateStage::claimed(staged), to_rel) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(ChanError::PathAlreadyExists(to.to_string()))
+                Err(ChanError::PathAlreadyExists(match taken_child(&error) {
+                    Some(child) => fs_ops::rel_path_text(child),
+                    None => to.to_string(),
+                }))
             }
             Err(error) => Err(ChanError::from(error)),
         }
@@ -1799,15 +1922,9 @@ impl RootedFs {
         if !self.path_exists_any(&candidate) {
             return Ok(candidate);
         }
-        // First collision uses " copy", then " copy 2", " copy 3", ...
         let mut n = 1u32;
         loop {
-            let suffixed = if n == 1 {
-                format!("{stem} copy{ext}")
-            } else {
-                format!("{stem} copy {n}{ext}")
-            };
-            candidate = format!("{prefix}{suffixed}");
+            candidate = format!("{prefix}{}", beside_name(&stem, &ext, n));
             if !self.path_exists_any(&candidate) {
                 return Ok(candidate);
             }
@@ -1827,6 +1944,84 @@ impl RootedFs {
             return false;
         };
         self.dir().symlink_metadata(&rel_path).is_ok()
+    }
+}
+
+/// The `n`th name tried beside a taken `<stem><ext>`: `<stem> copy<ext>`,
+/// then `<stem> copy 2<ext>`, `<stem> copy 3<ext>`, and so on.
+fn beside_name(stem: &str, ext: &str, n: u32) -> String {
+    if n == 1 {
+        format!("{stem} copy{ext}")
+    } else {
+        format!("{stem} copy {n}{ext}")
+    }
+}
+
+/// [`beside_name`] for a leaf name as the filesystem holds it. A name that
+/// is not UTF-8 has no extension to keep and gets the suffix at its end.
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only a withdrawal asks, and only Unix withdraws")
+)]
+pub(crate) fn beside_leaf(leaf: &std::ffi::OsStr, n: u32) -> std::ffi::OsString {
+    match leaf.to_str() {
+        Some(name) => {
+            let (stem, ext) = split_name_ext(name);
+            beside_name(&stem, &ext, n).into()
+        }
+        None => {
+            let mut name = leaf.to_os_string();
+            name.push(beside_name("", "", n));
+            name
+        }
+    }
+}
+
+/// How many names [`RootedFs::put_back`] tries beside a taken one. Each try
+/// asks for the first free name again, so only a writer that keeps taking
+/// that name in the instant before each try can exhaust them.
+const PUT_BACK_ATTEMPTS: usize = 16;
+
+/// Where [`RootedFs::put_back`] put an entry.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PutBack {
+    /// Under its own name.
+    AtName,
+    /// Under this root-relative name beside its own, which another entry
+    /// had taken.
+    Beside(String),
+}
+
+/// Why [`RootedFs::move_entry`] or [`RootedFs::move_aside`] moved nothing.
+/// The source is under its own name again, unless `Other` says where it is.
+#[derive(Debug)]
+pub(crate) enum MoveRefused {
+    /// The destination has an entry, which was kept.
+    Taken {
+        /// The root-relative name the source has now, when its own name was
+        /// taken while the move ran.
+        kept_beside: Option<String>,
+    },
+    /// The call that stopped the move; `ErrorKind::CrossesDevices` is a
+    /// destination on another filesystem and `ErrorKind::NotFound` a source
+    /// that was not there.
+    Io(std::io::Error),
+    Other(ChanError),
+}
+
+impl MoveRefused {
+    /// The error a caller answers, naming the destination as `to`.
+    pub(crate) fn into_error(self, to: &str) -> ChanError {
+        match self {
+            Self::Taken { kept_beside: None } => ChanError::PathAlreadyExists(to.to_string()),
+            Self::Taken {
+                kept_beside: Some(beside),
+            } => ChanError::PathAlreadyExists(format!(
+                "{to}; the source's own name was taken meanwhile and it is kept as {beside}"
+            )),
+            Self::Io(error) => ChanError::from(error),
+            Self::Other(error) => error,
+        }
     }
 }
 
@@ -3296,6 +3491,163 @@ mod mutation_tests {
             Vec::<String>::new(),
             "no copy stage remains"
         );
+    }
+
+    /// Moves on a filesystem without the native no-replace rename, where a
+    /// refused move can find its source already taken aside and has to put
+    /// it back.
+    #[cfg(unix)]
+    mod link_arm {
+        use super::*;
+        use crate::no_replace::hooks::{self, Arm, Point};
+        use std::cell::Cell;
+        use std::os::unix::fs::MetadataExt as _;
+        use std::path::Path;
+        use std::rc::Rc;
+
+        fn ino(path: &Path) -> u64 {
+            fs::symlink_metadata(path).unwrap().ino()
+        }
+
+        fn read(path: &Path) -> String {
+            fs::read_to_string(path).unwrap()
+        }
+
+        /// Names in `dir` from the namespace a move uses for a source it has
+        /// taken aside.
+        fn private_names(dir: &Path) -> Vec<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".chan-write-"))
+                .collect()
+        }
+
+        /// Set `hook` at `point` of the next move on this thread and answer a
+        /// flag the hook raises when it runs.
+        fn at(
+            point: Point,
+            hook: impl FnOnce() -> std::io::Result<()> + 'static,
+        ) -> Rc<Cell<bool>> {
+            let fired = Rc::new(Cell::new(false));
+            let flag = Rc::clone(&fired);
+            hooks::at(point, move || {
+                flag.set(true);
+                hook()
+            });
+            fired
+        }
+
+        fn fixture() -> (tempfile::TempDir, RootedFs, u64) {
+            let root = tempfile::tempdir().unwrap();
+            let rooted = RootedFs::open(root.path().to_path_buf(), 1024).unwrap();
+            fs::write(root.path().join("a.txt"), "mine").unwrap();
+            let mine = ino(&root.path().join("a.txt"));
+            (root, rooted, mine)
+        }
+
+        #[test]
+        fn a_move_whose_destination_is_taken_after_its_look_puts_the_source_back() {
+            let _forced = hooks::force(Arm::Link);
+            let (root, rooted, mine) = fixture();
+            let taken = at(Point::MoveChecked, {
+                let to = root.path().join("b.txt");
+                move || fs::write(to, "theirs")
+            });
+
+            let refused = rooted
+                .move_entry(Path::new("a.txt"), Path::new("b.txt"))
+                .unwrap_err();
+
+            assert!(taken.get());
+            assert!(
+                matches!(refused, MoveRefused::Taken { kept_beside: None }),
+                "{refused:?}"
+            );
+            assert_eq!(read(&root.path().join("a.txt")), "mine");
+            assert_eq!(ino(&root.path().join("a.txt")), mine);
+            assert_eq!(read(&root.path().join("b.txt")), "theirs");
+            assert_eq!(private_names(root.path()), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_refused_move_whose_source_name_was_taken_too_keeps_the_source_beside_it() {
+            let _forced = hooks::force(Arm::Link);
+            let (root, rooted, mine) = fixture();
+            let taken = at(Point::MoveChecked, {
+                let to = root.path().join("b.txt");
+                move || fs::write(to, "theirs")
+            });
+            let retaken = at(Point::MoveDetached, {
+                let from = root.path().join("a.txt");
+                move || fs::write(from, "squatter")
+            });
+
+            let refused = rooted
+                .move_entry(Path::new("a.txt"), Path::new("b.txt"))
+                .unwrap_err();
+
+            assert!(taken.get() && retaken.get());
+            assert!(
+                matches!(&refused, MoveRefused::Taken { kept_beside: Some(beside) } if beside == "a copy.txt"),
+                "{refused:?}"
+            );
+            assert_eq!(read(&root.path().join("a.txt")), "squatter");
+            assert_eq!(read(&root.path().join("b.txt")), "theirs");
+            assert_eq!(read(&root.path().join("a copy.txt")), "mine");
+            assert_eq!(ino(&root.path().join("a copy.txt")), mine);
+            assert_eq!(private_names(root.path()), Vec::<String>::new());
+        }
+
+        #[test]
+        fn a_symlink_swapped_in_at_the_source_is_refused_as_special_and_put_back() {
+            let _forced = hooks::force(Arm::Link);
+            let (root, rooted, _) = fixture();
+            let swapped = at(Point::MoveProbed, {
+                let from = root.path().join("a.txt");
+                move || {
+                    fs::remove_file(&from)?;
+                    std::os::unix::fs::symlink("target.txt", &from)
+                }
+            });
+
+            let refused = rooted
+                .move_entry(Path::new("a.txt"), Path::new("b.txt"))
+                .unwrap_err();
+
+            assert!(swapped.get());
+            assert!(
+                matches!(&refused, MoveRefused::Other(ChanError::SpecialFile { kind, .. }) if kind == "symlink"),
+                "{refused:?}"
+            );
+            assert_eq!(
+                fs::read_link(root.path().join("a.txt")).unwrap(),
+                Path::new("target.txt")
+            );
+            assert!(fs::symlink_metadata(root.path().join("b.txt")).is_err());
+            assert_eq!(private_names(root.path()), Vec::<String>::new());
+        }
+
+        #[test]
+        fn put_back_onto_a_taken_name_keeps_the_entry_beside_it() {
+            let _forced = hooks::force(Arm::Link);
+            let root = tempfile::tempdir().unwrap();
+            let rooted = RootedFs::open(root.path().to_path_buf(), 1024).unwrap();
+            let notes = root.path().join("notes");
+            fs::create_dir(&notes).unwrap();
+            fs::write(notes.join("a.txt"), "mine").unwrap();
+            let mine = ino(&notes.join("a.txt"));
+            let hidden = rooted.move_aside(Path::new("notes/a.txt")).unwrap();
+            fs::write(notes.join("a.txt"), "theirs").unwrap();
+
+            let placed = rooted.put_back(&hidden, Path::new("notes/a.txt")).unwrap();
+
+            assert_eq!(placed, PutBack::Beside("notes/a copy.txt".to_string()));
+            assert_eq!(read(&notes.join("a.txt")), "theirs");
+            assert_eq!(read(&notes.join("a copy.txt")), "mine");
+            assert_eq!(ino(&notes.join("a copy.txt")), mine);
+            assert_eq!(private_names(&notes), Vec::<String>::new());
+        }
     }
 }
 

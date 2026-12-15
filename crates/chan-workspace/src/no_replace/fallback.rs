@@ -1,0 +1,379 @@
+//! The arms that run where the platform or the filesystem has no rename that
+//! refuses an existing destination. Unix only: Windows always has the native
+//! call.
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::sync::{Mutex, PoisonError};
+
+use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt as _};
+
+use super::{Ends, MoveError, Refusal};
+use crate::file_identity::{FileId, NodeId};
+use crate::fs_ops::{claim_hidden, with_fresh_name};
+
+/// The errno values the classifiers below read, as one platform numbers
+/// them. A table rather than the constants themselves, so that a test on one
+/// platform can feed the classifiers another platform's numbers: Linux gives
+/// `ENOTSUP` and `EOPNOTSUPP` one value and Darwin gives them two, and a
+/// classifier that forgot one of them is only wrong on Darwin.
+pub(super) struct Errnos {
+    pub(super) inval: i32,
+    pub(super) nosys: i32,
+    pub(super) notsup: i32,
+    pub(super) opnotsupp: i32,
+    pub(super) perm: i32,
+}
+
+pub(super) const PLATFORM: Errnos = Errnos {
+    inval: libc::EINVAL,
+    nosys: libc::ENOSYS,
+    notsup: libc::ENOTSUP,
+    opnotsupp: libc::EOPNOTSUPP,
+    perm: libc::EPERM,
+};
+
+/// Whether the native rename's errno means "this kernel or filesystem cannot
+/// refuse to replace", never "the destination exists". `EINVAL` is also what
+/// rename answers for a directory moved into itself; the fallback's own
+/// rename then answers the same `EINVAL`, so nothing is hidden by going on.
+/// Read from the raw errno, not from `io::ErrorKind`, whose mapping of these
+/// values differs by platform.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "android", target_vendor = "apple")),
+    allow(dead_code, reason = "only a native arm asks")
+)]
+pub(super) fn native_unsupported(errnos: &Errnos, raw: i32) -> bool {
+    raw == errnos.inval || raw == errnos.nosys || raw == errnos.notsup || raw == errnos.opnotsupp
+}
+
+/// Whether a link's errno means the filesystem has no hard links. `EPERM` is
+/// how FAT and its relatives say so; it counts only for a regular file,
+/// because every filesystem answers it for a directory.
+pub(super) fn link_unsupported(errnos: &Errnos, raw: Option<i32>, regular_file: bool) -> bool {
+    raw.is_some_and(|raw| {
+        raw == errnos.notsup
+            || raw == errnos.opnotsupp
+            || raw == errnos.nosys
+            || (regular_file && raw == errnos.perm)
+    })
+}
+
+/// `linkat` of one leaf to another. It never follows a final symlink and
+/// refuses an existing destination with `EEXIST`.
+fn link(from_dir: &Dir, from_leaf: &OsStr, to_dir: &Dir, to_leaf: &OsStr) -> io::Result<()> {
+    #[cfg(test)]
+    if super::hooks::forced() == super::hooks::Arm::Copy {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+    }
+    from_dir.hard_link(from_leaf, to_dir, to_leaf)
+}
+
+/// Remove a private name whose entry has another name by now. A failure
+/// strands a hidden second name for the entry, which loses nothing, so it is
+/// logged and the operation that got this far still succeeds.
+fn unlink_private(dir: &Dir, leaf: &OsStr) {
+    if let Err(error) = dir.remove_file(leaf) {
+        tracing::warn!(name = ?leaf, %error, "private name left behind after its entry was published");
+    }
+}
+
+fn exists(leaf: &OsStr) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("destination exists: {}", leaf.display()),
+    )
+}
+
+/// Publish a private file without the native call: a link and an unlink of
+/// the stage name, or, where the filesystem has no hard links, an exclusive
+/// create written in place. `Ok(None)` means the staged file itself has the
+/// new name; `Ok(Some(_))` identifies the copy that has it. `made` is the
+/// file the stage name must still be for the copy to read it. The stage name
+/// is removed on success only when `unlink_stage` says so.
+pub(super) fn publish_file(
+    ends: &Ends<'_>,
+    made: NodeId,
+    unlink_stage: bool,
+) -> io::Result<Option<FileId>> {
+    match link(ends.from_dir, ends.from_leaf, ends.to_dir, ends.to_leaf) {
+        Ok(()) => {
+            if unlink_stage {
+                unlink_private(ends.from_dir, ends.from_leaf);
+            }
+            Ok(None)
+        }
+        Err(error) if link_unsupported(&PLATFORM, error.raw_os_error(), true) => {
+            copy_exclusive(ends, made, unlink_stage).map(Some)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The last arm: create the destination exclusively and write the stage into
+/// it. A reader can see a prefix of the file while this runs, and a crash
+/// leaves a partial file at the destination with the whole content still in
+/// the stage; it runs only where the filesystem has neither a no-replace
+/// rename nor hard links.
+fn copy_exclusive(ends: &Ends<'_>, made: NodeId, unlink_stage: bool) -> io::Result<FileId> {
+    // `O_NONBLOCK` so that a FIFO put at the stage name cannot hold the open
+    // forever. A symlink there is followed by the open, and then fails the
+    // identity check below like any other entry that is not the staged file.
+    let mut read = OpenOptions::new();
+    read.read(true).custom_flags(libc::O_NONBLOCK);
+    let mut source = ends.from_dir.open_with(ends.from_leaf, &read)?;
+    let source_meta = source.metadata()?;
+    if NodeId::from_metadata(&source_meta) != made || !source_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "staged file is no longer the file its writer made: {}",
+                ends.from_leaf.display()
+            ),
+        ));
+    }
+    // Owner-only until the bytes are in: the intended mode is set below,
+    // once nothing partial can be read through it.
+    let mut create = OpenOptions::new();
+    create.write(true).create_new(true).mode(0o600);
+    let mut target = ends.to_dir.open_with(ends.to_leaf, &create)?;
+    // The handle stays open to the end, so this inode cannot be reused by
+    // another file while the cleanup below compares against it.
+    let created = NodeId::from_metadata(&target.metadata()?);
+    let copied = (|| {
+        hook!(Copy)?;
+        io::copy(&mut source, &mut target)?;
+        // Before the sync, so one sync makes the bytes and the mode durable.
+        target.set_permissions(source_meta.permissions())?;
+        target.sync_all()?;
+        FileId::from_metadata(&target.metadata()?)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "copied entry is not a file"))
+    })();
+    match copied {
+        Ok(copy) => {
+            drop(source);
+            if unlink_stage {
+                unlink_private(ends.from_dir, ends.from_leaf);
+            }
+            Ok(copy)
+        }
+        Err(error) => {
+            let _ = hook!(CopyFailed);
+            // Withdraw the partial file only while the name still holds the
+            // file this call created; anything else there is another
+            // writer's. What stays open is the window between this look and
+            // the unlink, two adjacent calls.
+            let still_ours = ends
+                .to_dir
+                .symlink_metadata(ends.to_leaf)
+                .is_ok_and(|meta| NodeId::from_metadata(&meta) == created);
+            if still_ours {
+                if let Err(cleanup) = ends.to_dir.remove_file(ends.to_leaf) {
+                    tracing::warn!(name = ?ends.to_leaf, %cleanup, "partial copy left at its destination");
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// [`super::publish_inode`] without the native call: a link, then an unlink
+/// of the private name.
+pub(super) fn publish_inode(ends: &Ends<'_>) -> io::Result<()> {
+    let error = match link(ends.from_dir, ends.from_leaf, ends.to_dir, ends.to_leaf) {
+        Ok(()) => {
+            unlink_private(ends.from_dir, ends.from_leaf);
+            return Ok(());
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
+        Err(error) => error,
+    };
+    let hidden = ends.from_dir.symlink_metadata(ends.from_leaf)?.file_type();
+    if hidden.is_symlink() {
+        // `symlinkat` refuses an existing name like a link does.
+        let target = rustix::fs::readlinkat(ends.from_dir, ends.from_leaf, Vec::new())?;
+        rustix::fs::symlinkat(&*target, ends.to_dir, ends.to_leaf)?;
+        unlink_private(ends.from_dir, ends.from_leaf);
+        return Ok(());
+    }
+    if link_unsupported(&PLATFORM, error.raw_os_error(), hidden.is_file()) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this filesystem has neither a no-replace rename nor hard links",
+        ));
+    }
+    Err(error)
+}
+
+/// [`super::move_entry`] without the native call.
+pub(super) fn move_entry(ends: &Ends<'_>) -> Result<(), MoveError> {
+    let source = ends
+        .from_dir
+        .symlink_metadata(ends.from_leaf)
+        .map_err(MoveError::untouched)?
+        .file_type();
+    if source.is_dir() {
+        return move_dir(ends).map_err(MoveError::untouched);
+    }
+    if !source.is_file() {
+        return Err(MoveError {
+            refusal: Refusal::Special,
+            detached: None,
+        });
+    }
+    // An early refusal only: the link below is what refuses a destination
+    // that appears after this look.
+    match ends.to_dir.symlink_metadata(ends.to_leaf) {
+        Ok(_) => return Err(MoveError::untouched(exists(ends.to_leaf))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(MoveError::untouched(error)),
+    }
+    hook!(MoveChecked).map_err(MoveError::untouched)?;
+    let hidden = detach(ends.from_dir, ends.from_leaf, ends.to_dir)?;
+    let published =
+        hook!(MoveDetached).and_then(|()| link(ends.from_dir, &hidden, ends.to_dir, ends.to_leaf));
+    match published {
+        Ok(()) => {
+            unlink_private(ends.from_dir, &hidden);
+            Ok(())
+        }
+        // The source is under its private name and the destination is not
+        // this call's: the caller puts the source back.
+        Err(error) => Err(MoveError {
+            refusal: Refusal::Io(error),
+            detached: Some(hidden.into()),
+        }),
+    }
+}
+
+/// Take the regular file `from_leaf` to a fresh private name in `from_dir`
+/// and answer that name. Refused with nothing touched where the file cannot
+/// be linked into `link_dir`, since a link is how it gets a name again.
+///
+/// The file is renamed onto an empty file made for it. Landing on a regular
+/// file is what makes the kernel refuse a directory swapped in at the source
+/// (`ENOTDIR`), and of two calls taking one source exactly one rename finds
+/// it; the other sees `ENOENT`. The source is never opened, so a file with
+/// no permission bits moves and a FIFO put there cannot block.
+pub(super) fn detach(
+    from_dir: &Dir,
+    from_leaf: &OsStr,
+    link_dir: &Dir,
+) -> Result<OsString, MoveError> {
+    let hidden = OsString::from(claim_hidden(from_dir).map_err(MoveError::untouched)?);
+    let give_up = |refusal: Refusal| {
+        unlink_private(from_dir, &hidden);
+        MoveError {
+            refusal,
+            detached: None,
+        }
+    };
+
+    // Link the source itself to a private name, and remove that name again.
+    // A link can be refused for the one inode (a file the caller neither
+    // owns nor can write, under protected_hardlinks; a full link count; an
+    // immutable file) where a rename of it is not, and the refusal has to
+    // come now, while the source still has its name, not after the detach,
+    // where the same refusal would also stop the way back.
+    let probe = with_fresh_name(|name| link(from_dir, from_leaf, link_dir, OsStr::new(name)));
+    let probe = match probe {
+        Ok(((), name)) => name,
+        Err(error) if link_unsupported(&PLATFORM, error.raw_os_error(), true) => {
+            // `EPERM` is also what a link of a directory answers. A source
+            // that stopped being a regular file since the caller's look was
+            // replaced by another writer; that is not the filesystem's
+            // limit, and saying so would send the caller the wrong way.
+            let still_a_file = from_dir
+                .symlink_metadata(from_leaf)
+                .is_ok_and(|meta| meta.file_type().is_file());
+            return Err(give_up(if still_a_file {
+                Refusal::Unsupported
+            } else {
+                Refusal::Io(io::Error::other(format!(
+                    "the source was replaced while it was being moved: {}",
+                    from_leaf.display()
+                )))
+            }));
+        }
+        Err(error) => return Err(give_up(Refusal::Io(error))),
+    };
+    let probed = link_dir
+        .symlink_metadata(&probe)
+        .map(|meta| meta.file_type());
+    let removed = link_dir.remove_file(&probe);
+    match (probed, removed) {
+        (Ok(kind), Ok(())) if kind.is_file() => {}
+        // A symlink or a special file took the source's name before the
+        // probe, which linked it under a name nobody else knows.
+        (Ok(_), Ok(())) => return Err(give_up(Refusal::Special)),
+        (Err(error), _) | (_, Err(error)) => return Err(give_up(Refusal::Io(error))),
+    }
+    if let Err(error) = hook!(MoveProbed) {
+        return Err(give_up(Refusal::Io(error)));
+    }
+
+    if let Err(error) = from_dir.rename(from_leaf, from_dir, &hidden) {
+        return Err(give_up(Refusal::Io(error)));
+    }
+    // Whatever had the name at the rename is under the private name now. A
+    // symlink or a special file put there since the probe goes back.
+    let detached = |refusal: Refusal| MoveError {
+        refusal,
+        detached: Some(hidden.clone().into()),
+    };
+    match from_dir.symlink_metadata(&hidden) {
+        Ok(meta) if meta.file_type().is_file() => Ok(hidden),
+        Ok(_) => Err(detached(Refusal::Special)),
+        Err(error) => Err(detached(Refusal::Io(error))),
+    }
+}
+
+static FALLBACK_LOCK: Mutex<()> = Mutex::new(());
+
+/// A directory cannot be linked, so its move without the native call is a
+/// check and a plain rename under one process-wide lock: two moves in this
+/// process cannot both see the destination free. The source is named with a
+/// trailing slash, which makes the kernel refuse one that is no longer a
+/// directory, and rename(2) refuses a directory moved onto a file or a
+/// non-empty directory. What a writer outside chan can still do inside the
+/// window is described in the module text.
+fn move_dir(ends: &Ends<'_>) -> io::Result<()> {
+    let _serial = FALLBACK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if !ends
+        .from_dir
+        .symlink_metadata(ends.from_leaf)?
+        .file_type()
+        .is_dir()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!(
+                "source is no longer a directory: {}",
+                ends.from_leaf.display()
+            ),
+        ));
+    }
+    match ends.to_dir.symlink_metadata(ends.to_leaf) {
+        Ok(_) => return Err(exists(ends.to_leaf)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    hook!(DirWindow)?;
+    let mut source = ends.from_leaf.to_os_string();
+    source.push("/");
+    match rustix::fs::renameat(ends.from_dir, &*source, ends.to_dir, ends.to_leaf) {
+        Ok(()) => Ok(()),
+        // The kernel refused to put the directory over a file or a
+        // non-empty directory that took the destination inside the window:
+        // a taken destination, answered as every other arm answers one.
+        Err(errno)
+            if matches!(
+                io::Error::from(errno).kind(),
+                io::ErrorKind::NotADirectory | io::ErrorKind::DirectoryNotEmpty
+            ) && ends.to_dir.symlink_metadata(ends.to_leaf).is_ok() =>
+        {
+            Err(exists(ends.to_leaf))
+        }
+        Err(errno) => Err(errno.into()),
+    }
+}
