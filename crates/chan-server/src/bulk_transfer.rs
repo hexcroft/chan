@@ -78,16 +78,19 @@ impl JobMetrics {
 
 impl Drop for JobMetrics {
     fn drop(&mut self) {
-        if self.panicked {
-            METRIC_PANICKED.increment();
+        let total = if self.panicked {
+            &METRIC_PANICKED
         } else {
             match self.cancel.load(Ordering::SeqCst) {
-                STALLED => METRIC_STALLED.increment(),
-                CANCELLED | CLIENT_CANCELLED => METRIC_CANCELLED.increment(),
-                _ if self.running.is_some() => METRIC_FINISHED.increment(),
-                _ => METRIC_CANCELLED.increment(),
+                STALLED => &METRIC_STALLED,
+                CANCELLED | CLIENT_CANCELLED => &METRIC_CANCELLED,
+                _ if self.running.is_some() => &METRIC_FINISHED,
+                _ => &METRIC_CANCELLED,
             }
-        }
+        };
+        total.increment();
+        #[cfg(test)]
+        test_support::record_counted(&self.cancel, total);
     }
 }
 
@@ -1212,6 +1215,42 @@ pub(crate) mod test_support {
         (inner.active.len(), inner.queue.len())
     }
 
+    /// The lane total each watched job was counted in when it ended, keyed
+    /// by the address of the job's state. The process-wide totals cannot
+    /// say which job they counted while other tests run; the address is
+    /// not reused while the watching test holds the job's state.
+    static COUNTED: Mutex<Vec<(usize, Option<&'static chan_metrics::Total>)>> =
+        Mutex::new(Vec::new());
+
+    /// Watch `job`: once its metrics count it, [`counted_in`] answers the
+    /// total they counted it in.
+    pub(super) fn watch_counted(job: &BulkClientCancel) {
+        let key = Arc::as_ptr(&job.state) as usize;
+        COUNTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((key, None));
+    }
+
+    /// The total a watched job was counted in, or `None` before it was
+    /// counted; ends the watch.
+    pub(super) fn counted_in(job: &BulkClientCancel) -> Option<&'static chan_metrics::Total> {
+        let key = Arc::as_ptr(&job.state) as usize;
+        let mut counted = COUNTED.lock().unwrap_or_else(|e| e.into_inner());
+        let at = counted.iter().position(|(watched, _)| *watched == key)?;
+        counted.swap_remove(at).1
+    }
+
+    /// Called as a job's metrics count it: records the total for a watched
+    /// job.
+    pub(super) fn record_counted(state: &Arc<AtomicU8>, total: &'static chan_metrics::Total) {
+        let key = Arc::as_ptr(state) as usize;
+        let mut counted = COUNTED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = counted.iter_mut().find(|(watched, _)| *watched == key) {
+            entry.1 = Some(total);
+        }
+    }
+
     /// Bounds a missing release or body completion, not admission or setup.
     /// The response stays unpolled until its private lane is empty, so a
     /// producer that waits for its reader cannot end this wait itself.
@@ -2197,6 +2236,49 @@ mod tests {
         );
     }
 
+    /// Hold a lane worker in the delivery of a job's result, after the job
+    /// released its slot. The job's handle is dropped while the job runs, so
+    /// its delivery, on the worker, drops the value the job returns, and
+    /// that drop waits for the sender this answers. Answers once the worker
+    /// is held.
+    fn hold_a_worker_in_delivery(tenant: &BulkTransferTenant) -> mpsc::Sender<()> {
+        let (probe, dropped, release) = DropProbe::held();
+        let (running_tx, running) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let job = tenant
+            .submit(move |_| {
+                let _ = running_tx.send(());
+                let _ = wait.recv_timeout(HANG_GUARD);
+                probe
+            })
+            .expect("a slot is free");
+        running.recv_timeout(HANG_GUARD).expect("the job runs");
+        drop(job);
+        go.send(()).unwrap();
+        let name = dropped
+            .recv_timeout(HANG_GUARD)
+            .expect("the delivery drops the returned value");
+        assert!(is_worker(&name), "{name}");
+        release
+    }
+
+    /// The name of the lane total a job was counted in.
+    fn total_name(total: Option<&'static chan_metrics::Total>) -> &'static str {
+        let named: [(&'static chan_metrics::Total, &'static str); 4] = [
+            (&METRIC_FINISHED, "finished"),
+            (&METRIC_CANCELLED, "cancelled"),
+            (&METRIC_STALLED, "stalled"),
+            (&METRIC_PANICKED, "panicked"),
+        ];
+        let Some(total) = total else {
+            return "not counted";
+        };
+        named
+            .into_iter()
+            .find(|(candidate, _)| std::ptr::eq(*candidate, total))
+            .map_or("another total", |(_, name)| name)
+    }
+
     /// A parked job holds its slot: with two parked, a third job waits and
     /// the thirty-fifth is refused. A resumed job still runs, although both
     /// slots are parked and the queue is full, because it runs on its own
@@ -2313,6 +2395,70 @@ mod tests {
         counts_reach(&tenant, (0, 0));
     }
 
+    /// A parked job dropped unresumed is ended at the drop, before a worker
+    /// removes its value: while that removal runs, a client's cancel of the
+    /// job answers not found, and once it ends the job is counted as
+    /// cancelled, not finished. One job answers the cancel and the other is
+    /// only counted, since a cancel that went through would itself count a
+    /// job as cancelled.
+    #[test]
+    fn a_parked_job_dropped_unresumed_is_ended_before_its_value_is_removed() {
+        let lane = BulkTransferLane::new();
+        let tenant = lane.tenant();
+        let park_watched = |probe: DropProbe| {
+            let mut job = tenant
+                .submit_parking(move |_| Staging::<_, ()>::Park(probe))
+                .expect("within capacity");
+            let cancel = job.client_cancel();
+            test_support::watch_counted(&cancel);
+            match block_on(job.settled()) {
+                BulkOutcome::Done(Staged::Parked(parked)) => (parked, cancel),
+                _ => panic!("the job parks"),
+            }
+        };
+        let (probe, asked_dropped, release) = DropProbe::held();
+        let (asked, asked_cancel) = park_watched(probe);
+        let (probe, counted_dropped) = DropProbe::new();
+        let (counted, counted_cancel) = park_watched(probe);
+
+        drop(asked);
+        let name = asked_dropped
+            .recv_timeout(HANG_GUARD)
+            .expect("the dropped job's value is dropped");
+        assert!(is_worker(&name), "{name}");
+        // The removal is held on its worker: the job still holds its slot.
+        assert_eq!(test_support::lane_counts(&tenant), (2, 0));
+        let answered = asked_cancel.cancel();
+
+        drop(counted);
+        let name = counted_dropped
+            .recv_timeout(HANG_GUARD)
+            .expect("the dropped job's value is dropped");
+        assert!(is_worker(&name), "{name}");
+        release.send(()).unwrap();
+        // The lane's drop joins its workers, so both jobs' metrics have
+        // counted them by the time it returns.
+        let (joined_tx, joined) = mpsc::channel();
+        let dropping = std::thread::spawn(move || {
+            drop(lane);
+            let _ = joined_tx.send(());
+        });
+        joined
+            .recv_timeout(HANG_GUARD)
+            .expect("the lane's drop joins its workers");
+        dropping.join().unwrap();
+
+        assert_eq!(
+            (
+                answered,
+                total_name(test_support::counted_in(&asked_cancel)),
+                total_name(test_support::counted_in(&counted_cancel)),
+            ),
+            (ClientCancelResult::NotFound, "cancelled", "cancelled")
+        );
+        assert_eq!(test_support::lane_counts(&tenant), (0, 0));
+    }
+
     /// A client's cancel ends a parked job: it is requested, the wait on
     /// `cancelled` resolves, `abandon` says the client cancelled, and the
     /// value is dropped on a worker.
@@ -2387,25 +2533,154 @@ mod tests {
         let resumed = park(&tenant, resumed_probe);
         let dropped = park(&tenant, dropped_probe);
 
-        let dropping = std::thread::spawn(move || drop(lane));
+        let (joined_tx, joined) = mpsc::channel();
+        let dropping = std::thread::spawn(move || {
+            drop(lane);
+            let _ = joined_tx.send(());
+        });
         within(resumed.cancelled()).expect("the shutdown ends the parked wait");
+        joined
+            .recv_timeout(HANG_GUARD)
+            .expect("the lane's drop joins its workers");
         dropping.join().unwrap();
 
         let here = std::thread::current().name().unwrap_or("").to_string();
         let (ran_tx, ran_rx) = mpsc::channel();
-        let outcome = block_on(
+        let outcome = within(
             resumed
                 .resume(move |_, _| {
                     let _ = ran_tx.send(());
                 })
                 .outcome(),
         );
-        assert_eq!(outcome, BulkOutcome::Cancelled);
+        assert_eq!(
+            outcome,
+            Some(BulkOutcome::Cancelled),
+            "a resume after shutdown answers at once"
+        );
         assert!(ran_rx.try_recv().is_err(), "a resume after shutdown ran");
         assert_eq!(resumed_dropped.try_recv().as_deref(), Ok(here.as_str()));
         drop(dropped);
         assert_eq!(dropped_dropped.try_recv().as_deref(), Ok(here.as_str()));
         assert_eq!(test_support::lane_counts(&tenant), (0, 0));
+    }
+
+    /// A worker that finds both resumed work and the lane's shutdown runs
+    /// the resumed work first. A parked job dropped while one worker is in
+    /// a delivery and the other runs a job leaves its removal waiting; the
+    /// lane then shuts down, and when the workers come back the removal
+    /// still drops the value on a worker and releases the slot, instead of
+    /// leaving both to whatever drops the lane's shared state last.
+    #[test]
+    fn resumed_work_waiting_at_a_shutdown_runs_on_a_worker() {
+        let lane = BulkTransferLane::new();
+        let tenant = lane.tenant();
+        let (probe, dropped) = DropProbe::new();
+        let parked = park(&tenant, probe);
+        let release_delivery = hold_a_worker_in_delivery(&tenant);
+        let (running_tx, running) = mpsc::channel();
+        let (finish, wait) = mpsc::channel::<()>();
+        let job = tenant
+            .submit(move |_| {
+                let _ = running_tx.send(());
+                let _ = wait.recv_timeout(HANG_GUARD);
+            })
+            .expect("a slot is free");
+        running
+            .recv_timeout(HANG_GUARD)
+            .expect("the other worker runs the job");
+        assert_eq!(test_support::lane_counts(&tenant), (2, 0));
+
+        drop(parked);
+        assert_eq!(
+            tenant.shared.lock().resumed.len(),
+            1,
+            "both workers are busy, so the removal waits"
+        );
+        let mut changes = test_support::lane_changes(&tenant);
+        let (joined_tx, joined) = mpsc::channel();
+        let dropping = std::thread::spawn(move || {
+            drop(lane);
+            let _ = joined_tx.send(());
+        });
+        within(async {
+            while !tenant.shared.lock().shutdown {
+                changes
+                    .changed()
+                    .await
+                    .expect("the lane announces its shutdown");
+            }
+        })
+        .expect("the lane begins its shutdown");
+        assert_eq!(
+            tenant.shared.lock().resumed.len(),
+            1,
+            "the removal is still waiting at the shutdown"
+        );
+        assert!(dropped.try_recv().is_err(), "the value was dropped early");
+
+        release_delivery.send(()).unwrap();
+        finish.send(()).unwrap();
+        joined
+            .recv_timeout(HANG_GUARD)
+            .expect("the lane's drop joins its workers");
+        dropping.join().unwrap();
+
+        // The tenant still holds the lane's shared state, so the value was
+        // not dropped with the work left in it.
+        assert_eq!(
+            dropped.try_recv().map(|name| is_worker(&name)),
+            Ok(true),
+            "the dropped job's value is dropped on a worker before the workers leave"
+        );
+        assert_eq!(test_support::lane_counts(&tenant), (0, 0));
+        assert_eq!(job.wait(), BulkOutcome::Cancelled);
+        drop(tenant);
+    }
+
+    /// Resumed work is taken before queued work: with a resumed job and a
+    /// queued job both waiting for the one worker that comes free, the
+    /// resumed one runs first.
+    #[test]
+    fn resumed_work_is_taken_before_queued_work() {
+        let lane = BulkTransferLane::new();
+        let tenant = lane.tenant();
+        let parked = park(&tenant, ());
+        let first = hold_a_worker_in_delivery(&tenant);
+        let second = hold_a_worker_in_delivery(&tenant);
+        assert_eq!(
+            test_support::lane_counts(&tenant),
+            (1, 0),
+            "only the parked job holds a slot"
+        );
+
+        let (ran_tx, ran) = mpsc::channel();
+        let queued = tenant
+            .submit({
+                let ran_tx = ran_tx.clone();
+                move |_| {
+                    let _ = ran_tx.send("queued");
+                }
+            })
+            .expect("a slot is free");
+        assert_eq!(queued.position(), Some(1), "no worker is free to take it");
+        let resumed = parked.resume(move |(), _| {
+            let _ = ran_tx.send("resumed");
+        });
+
+        first.send(()).unwrap();
+        let order: Vec<_> = (0..2)
+            .map(|_| {
+                ran.recv_timeout(HANG_GUARD)
+                    .expect("the freed worker runs both")
+            })
+            .collect();
+        assert_eq!(order, ["resumed", "queued"]);
+
+        second.send(()).unwrap();
+        assert_eq!(within(resumed.outcome()), Some(BulkOutcome::Done(())));
+        assert_eq!(within(queued.outcome()), Some(BulkOutcome::Done(())));
+        counts_reach(&tenant, (0, 0));
     }
 
     /// Resumed and not yet claimed, a job is still cancelled: its work's
@@ -2484,10 +2759,11 @@ mod tests {
 
     #[test]
     fn bulk_work_never_reaches_the_ambient_blocking_pool() {
-        // Only the production half: this test's own assertion text mentions
-        // the pool it forbids, so scanning the whole file matches itself.
+        // Only the production half, up to the first module-level item kept
+        // for tests: this test's own assertion text mentions the pool it
+        // forbids, so scanning the whole file matches itself.
         let production = include_str!("bulk_transfer.rs")
-            .split("#[cfg(test)]")
+            .split("\n#[cfg(test)]")
             .next()
             .expect("module source has a production half");
         assert!(
