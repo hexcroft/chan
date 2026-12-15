@@ -38,11 +38,6 @@ pub fn wireguard_key_path() -> PathBuf {
         .join("wireguard.key")
 }
 
-/// Default path for the devserver's WireGuard preshared key (`<chan_home>/devserver/wireguard.psk`).
-pub fn wireguard_psk_path() -> PathBuf {
-    psk_path_for_key(&wireguard_key_path())
-}
-
 /// Sibling `.psk` file path corresponding to a `wireguard.key` path.
 pub fn psk_path_for_key(key_path: &Path) -> PathBuf {
     key_path.with_extension("psk")

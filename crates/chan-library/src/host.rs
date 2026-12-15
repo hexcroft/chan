@@ -3251,39 +3251,12 @@ impl WorkspaceHost {
         Ok(hosted)
     }
 
-    /// True when the tenant mounted at `prefix` has at least one live
-    /// terminal session bound to `window_id` (the desktop window label
-    /// the SPA forwards from its `?w=` query param).
-    ///
-    /// chan-desktop's close handler asks this before letting a
-    /// standalone terminal window really close: a window whose shells
-    /// are still alive gets hidden ("buried") instead, so the PTYs stay
-    /// reachable. Sync and cheap (one read lock + a roster snapshot);
-    /// safe to call from the Tauri event-loop thread. `false` when no
-    /// tenant is mounted at `prefix`.
-    pub fn tenant_has_window_sessions(&self, prefix: &str, window_id: &str) -> bool {
-        let Ok(prefix) = sanitize_prefix(prefix) else {
-            return false;
-        };
-        let Ok(workspaces) = self.workspaces.read() else {
-            return false;
-        };
-        let Some(runtime) = workspaces.get(&prefix) else {
-            return false;
-        };
-        runtime
-            .artifacts
-            .terminal_sessions
-            .roster()
-            .iter()
-            .any(|entry| entry.window_id.as_deref() == Some(window_id))
-    }
-
     /// True when the tenant mounted at `prefix` has at least one file
     /// transfer (upload / download) in flight for `window_id`.
     ///
-    /// chan-desktop's close handler asks this -- alongside
-    /// [`Self::tenant_has_window_sessions`] -- before letting a window close:
+    /// chan-desktop's close handler asks this, beside the window's
+    /// [`live_terminal_count`](Self::live_terminal_count), before letting a
+    /// window close:
     /// a window with a transfer running gets a hold/cancel prompt instead of
     /// closing out from under the transfer. The count is reported by the SPA
     /// over `/ws` and RAII-cleared when the socket drops, so a reloaded
@@ -3310,8 +3283,7 @@ impl WorkspaceHost {
     /// running, or `0` when nothing is mounted there. The reversible
     /// workspace-off path reads this to refuse an unmount that would kill
     /// running terminals unless the caller forces it. Sync and cheap (one read
-    /// lock + a roster snapshot), like
-    /// [`tenant_has_window_sessions`](Self::tenant_has_window_sessions).
+    /// lock + a roster snapshot).
     pub fn tenant_terminal_session_count(&self, prefix: &str) -> usize {
         let Ok(prefix) = sanitize_prefix(prefix) else {
             return 0;
@@ -4942,8 +4914,9 @@ impl WorkspaceHost {
 
     /// Raw replay-ring PTY bytes for the terminal tenant mounted at
     /// `prefix` (empty when none is mounted there). Reaches into that
-    /// tenant's terminal registry like [`tenant_has_window_sessions`](
-    /// Self::tenant_has_window_sessions). Lets a desktop read a CONTROL
+    /// tenant's terminal registry, as
+    /// [`tenant_terminal_session_count`](Self::tenant_terminal_session_count)
+    /// does. Lets a desktop read a CONTROL
     /// TERMINAL's output to scrape a token a connect script printed, in the
     /// case where that output never reaches the desktop another way.
     pub fn terminal_tenant_scrollback(&self, prefix: &str) -> Vec<u8> {
@@ -6713,12 +6686,7 @@ impl WorkspaceHost {
     }
 
     /// Publish a terminal mount failure supplied by an external lifecycle
-    /// owner, such as the devserver's bounded-attempt timeout.
-    pub fn mark_workspace_failed(&self, root: &Path, reason: String) {
-        self.mark_mount_error(root, reason);
-    }
-
-    /// [`mark_workspace_failed`](Self::mark_workspace_failed) for a caller
+    /// owner, such as the devserver's bounded-attempt timeout, for a caller
     /// that already holds the root's canonical key; touches no filesystem.
     pub fn mark_canonical_root_failed(&self, key: &Path, reason: String) {
         self.mark_mount_error_by_key(key, reason);
@@ -6771,10 +6739,6 @@ impl WorkspaceHost {
     /// Record a failed mount or removal, or a root still releasing after an
     /// interrupted operation. Notify the watch feed so the launcher clears the
     /// spinner and surfaces the reason.
-    fn mark_mount_error(&self, root: &Path, reason: String) {
-        self.mark_mount_error_by_key(&canonical_key(root), reason);
-    }
-
     fn mark_mount_error_by_key(&self, key: &Path, reason: String) {
         self.mount_state
             .lock()
@@ -9836,7 +9800,7 @@ mod tests {
             (WorkspaceStatus::Starting, None)
         );
 
-        host.mark_mount_error(root.path(), "open failed".into());
+        host.mark_mount_error_by_key(&canonical_key(root.path()), "open failed".into());
         assert_eq!(
             host.workspace_status(root.path()),
             (WorkspaceStatus::Error, Some("open failed".to_string()))

@@ -519,7 +519,7 @@ struct AppArtifacts {
     /// Live PTY registry handle. The router's state owns it too; this
     /// copy lets a host (chan-desktop's embedded server) answer
     /// "does window X still have shells?" without going through HTTP
-    /// (see `WorkspaceHost::tenant_has_window_sessions`).
+    /// (`WorkspaceHost::live_terminal_count` counts them here).
     terminal_sessions: Arc<TerminalRegistry>,
     /// The router's state, the same `Arc` the router serves from.
     state: Arc<AppState>,
