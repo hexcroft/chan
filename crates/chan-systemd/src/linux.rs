@@ -1664,56 +1664,115 @@ mod tests {
         std::fs::rename(&temp, path).unwrap();
     }
 
-    /// A reader polling a path that is published over and over sees each
-    /// value whole: never empty, never part of one. The values differ in
-    /// length so a torn read cannot pass for either.
+    /// A published path is replaced, never rewritten in place: a handle
+    /// opened on one value still reads it after the next is published, and
+    /// a reader polling the path while it is published over and over sees
+    /// every value whole and never finds the path missing. The values
+    /// differ in length so a torn read cannot pass for either.
     #[test]
     fn a_polling_reader_never_sees_a_partial_publication() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc};
+
         struct RemoveOnDrop(PathBuf);
         impl Drop for RemoveOnDrop {
             fn drop(&mut self) {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let dir = RemoveOnDrop(std::env::temp_dir().join(format!(
+        #[derive(Default)]
+        struct Poll {
+            stop: AtomicBool,
+            saw_short: AtomicBool,
+            saw_long: AtomicBool,
+        }
+        /// Stops the reader however the writer leaves, a panic included.
+        struct StopOnDrop(Arc<Poll>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.stop.store(true, Ordering::Relaxed);
+            }
+        }
+        const BOUND: Duration = Duration::from_secs(10);
+
+        let dir = std::env::temp_dir().join(format!(
             "chan-systemd-publish-{}-{}",
             std::process::id(),
             timestamp_nanos()
-        )));
-        std::fs::create_dir(&dir.0).unwrap();
-        let path = dir.0.join("result");
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        // Armed only once the directory is this test's own: a name that
+        // already exists fails above and is left alone.
+        let _remove = RemoveOnDrop(dir.clone());
+        let path = dir.join("result");
         let short = "late arm refused\n".to_string();
         let long = "x".repeat(64 * 1024) + "\n";
+
         publish_whole(&path, &short);
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut held = File::open(&path).unwrap();
+        publish_whole(&path, &long);
+        let mut held_read = String::new();
+        held.read_to_string(&mut held_read).unwrap();
+        assert_eq!(
+            held_read, short,
+            "publishing replaces the file instead of rewriting the one a reader holds open"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), long);
+
+        // The poll starts from the short value, so its seeing the long one
+        // shows the publications below reached it.
+        publish_whole(&path, &short);
+        let poll = Arc::new(Poll::default());
+        let (started_tx, started_rx) = mpsc::channel();
         let reader = thread::spawn({
-            let (path, short, long, done) =
-                (path.clone(), short.clone(), long.clone(), done.clone());
+            let (path, short, long, poll) =
+                (path.clone(), short.clone(), long.clone(), Arc::clone(&poll));
             move || {
-                let mut torn = Vec::new();
-                while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    if let Ok(read) = std::fs::read_to_string(&path) {
-                        if read != short && read != long {
-                            torn.push(read.len());
-                        }
+                let mut started = Some(started_tx);
+                let mut bad = Vec::new();
+                while !poll.stop.load(Ordering::Relaxed) {
+                    match std::fs::read_to_string(&path) {
+                        Ok(read) if read == short => poll.saw_short.store(true, Ordering::Relaxed),
+                        Ok(read) if read == long => poll.saw_long.store(true, Ordering::Relaxed),
+                        Ok(read) => bad.push(format!("a read of {} bytes", read.len())),
+                        Err(err) => bad.push(format!("a failed read: {err}")),
+                    }
+                    if let Some(started) = started.take() {
+                        let _ = started.send(());
                     }
                 }
-                torn
+                bad
             }
         });
-        for round in 0..2000 {
-            publish_whole(&path, if round % 2 == 0 { &long } else { &short });
+        let stop = StopOnDrop(Arc::clone(&poll));
+        started_rx
+            .recv_timeout(BOUND)
+            .expect("the reader starts polling");
+        let deadline = Instant::now() + BOUND;
+        let mut pairs = 0;
+        while pairs < 1000
+            || !(poll.saw_short.load(Ordering::Relaxed) && poll.saw_long.load(Ordering::Relaxed))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the reader sees both values whole within the bound (short {}, long {})",
+                poll.saw_short.load(Ordering::Relaxed),
+                poll.saw_long.load(Ordering::Relaxed)
+            );
+            publish_whole(&path, &long);
+            publish_whole(&path, &short);
+            pairs += 1;
         }
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        let torn = reader.join().unwrap();
+        drop(stop);
+        let bad = reader.join().unwrap();
         assert!(
-            torn.is_empty(),
-            "the reader saw {} reads that were neither value whole (lengths {:?})",
-            torn.len(),
-            &torn[..torn.len().min(8)]
+            bad.is_empty(),
+            "the reader saw {} reads that were not one value whole: {:?}",
+            bad.len(),
+            &bad[..bad.len().min(8)]
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), short);
-        let left: Vec<_> = std::fs::read_dir(&dir.0)
+        let left: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
