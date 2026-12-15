@@ -198,6 +198,7 @@ pub(crate) fn configured(gateway: &Gateway) -> bool {
 pub(crate) struct Prepared {
     pub(crate) protection: WireguardProtection,
     configs: Result<Vec<IngressConfig>, String>,
+    configured: bool,
     manual_no_hosts: bool,
 }
 
@@ -358,6 +359,7 @@ pub(crate) fn prepare(gateway: &Gateway) -> Prepared {
     Prepared {
         protection,
         configs,
+        configured: configured(gateway),
         manual_no_hosts,
     }
 }
@@ -523,9 +525,16 @@ struct IngressRefusal {
     hosts: Vec<HostRoute>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DesiredRoute {
+    id: String,
+    fingerprint: [u8; 32],
+}
+
 #[derive(Clone, Default)]
 struct Row {
     routes: Vec<Ingress>,
+    desired: Vec<DesiredRoute>,
     protection: WireguardProtection,
     enabled: bool,
     gateway_refusal: Option<String>,
@@ -808,12 +817,23 @@ impl Fabric {
         let mut row = Row {
             protection: prepared.protection,
             enabled: gateway.enabled,
-            configured: configured(gateway),
+            configured: prepared.configured,
             manual_no_hosts: prepared.manual_no_hosts,
             order: previous.order,
             suspended: previous.suspended,
             ..Row::default()
         };
+        if gateway.enabled {
+            if let Ok(configs) = &prepared.configs {
+                row.desired = configs
+                    .iter()
+                    .map(|config| DesiredRoute {
+                        id: config.id.clone(),
+                        fingerprint: config.fingerprint,
+                    })
+                    .collect();
+            }
+        }
         let admissible = if !gateway.enabled {
             Err("WireGuard: disconnected".into())
         } else {
@@ -897,6 +917,7 @@ impl Fabric {
         let globally_suspended = self.lifecycle.load(Ordering::Acquire) & 1 != 0;
         if let Some(row) = policy.rows.get_mut(id) {
             row.routes.clear();
+            row.desired.clear();
             row.ingress_refusals.clear();
             row.enabled = false;
             if !globally_suspended {
@@ -971,17 +992,21 @@ impl Fabric {
     }
 }
 
-/// How a reconciled WireGuard gateway configuration differs from the active
-/// routes held by [`Fabric`].
+/// How a reconciled WireGuard gateway configuration differs from the desired
+/// and active routes held by [`Fabric`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RouteChange {
-    /// Configured routes match and every active tunnel is open, or the gateway
-    /// holds no active routes and the reconciled config produces none.
+    /// Desired routes match and every started tunnel is open, or the gateway
+    /// holds no desired or active routes and the reconciled config produces
+    /// none.
     None,
-    /// Configured routes match, but at least one tunnel stopped and will restart.
+    /// Desired routes match, but at least one started tunnel stopped and will
+    /// restart.
     RestartOnly,
-    /// The gateway id is unknown, or its enabled state, config validity with
-    /// live routes, route count, ingress ids, or fingerprints changed.
+    /// The gateway id is unknown, or its enabled state, retained protection,
+    /// configured or manual-host policy, config validity with desired or active
+    /// routes, desired route count, order, ingress ids, or fingerprints
+    /// changed.
     PolicyChanged,
 }
 
@@ -991,12 +1016,18 @@ impl Fabric {
         let Some(row) = policy.rows.get(id) else {
             return RouteChange::PolicyChanged;
         };
+        if row.protection != prepared.protection
+            || row.manual_no_hosts != prepared.manual_no_hosts
+            || row.configured != prepared.configured
+        {
+            return RouteChange::PolicyChanged;
+        }
         match &prepared.configs {
             Ok(configs) if enabled => {
-                if configs.len() != row.routes.len()
+                if configs.len() != row.desired.len()
                     || configs
                         .iter()
-                        .zip(&row.routes)
+                        .zip(&row.desired)
                         .any(|(next, old)| next.id != old.id || next.fingerprint != old.fingerprint)
                 {
                     RouteChange::PolicyChanged
@@ -1007,7 +1038,7 @@ impl Fabric {
                 }
             }
             _ => {
-                if row.routes.is_empty() {
+                if row.desired.is_empty() && row.routes.is_empty() {
                     RouteChange::None
                 } else {
                     RouteChange::PolicyChanged
@@ -7118,6 +7149,7 @@ pub(crate) mod tests {
                 "gw-loopback".into(),
                 Row {
                     routes: Vec::new(),
+                    desired: Vec::new(),
                     protection: WireguardProtection {
                         hosts: vec!["localhost".into()],
                         networks: vec!["127.0.0.0/8".into(), "::1/128".into()],
@@ -7595,5 +7627,314 @@ pub(crate) mod tests {
         gate.add_permits(1);
         assert_eq!(survivor_task.await.unwrap(), Ok(()));
         assert_eq!(ingress_calls(&fabric, &p1_id), 1);
+    }
+
+    #[tokio::test]
+    async fn route_change_is_none_for_unchanged_partial_ingress_refusal_and_policy_changed_on_edit()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = enrolled_two_ingress_gateway("gw-rc-partial", dir.path());
+        let p1_id = format!("{}/p1", gw.id);
+        let p2_id = format!("{}/p2", gw.id);
+
+        let fabric = fabric().await;
+        fabric
+            .start_failures
+            .lock()
+            .unwrap()
+            .insert(p2_id.clone(), "simulated stack init failure".into());
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+
+        {
+            let policy = fabric.policy.lock().unwrap();
+            let row = &policy.rows[&gw.id];
+            assert_eq!(row.routes.len(), 1);
+            assert_eq!(row.routes[0].id, p1_id);
+            assert_eq!(row.ingress_refusals.len(), 1);
+            assert_eq!(row.ingress_refusals[0].id, p2_id);
+            assert_eq!(row.desired.len(), 2);
+            assert_eq!(row.desired[0].id, p1_id);
+            assert_eq!(row.desired[1].id, p2_id);
+        }
+
+        // Identical config with p2 refused and p1 open -> None.
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::None
+        );
+
+        // Changing a refused ingress fingerprint -> PolicyChanged.
+        let mut refused_fp_changed = gw.clone();
+        refused_fp_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses[1]
+            .endpoint = "127.0.0.1:99".into();
+        assert!(prepare(&refused_fp_changed).configs.is_ok());
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&refused_fp_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Changing a live ingress fingerprint -> PolicyChanged.
+        let mut live_fp_changed = gw.clone();
+        live_fp_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses[0]
+            .endpoint = "127.0.0.1:98".into();
+        assert!(prepare(&live_fp_changed).configs.is_ok());
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&live_fp_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Reordering desired ingresses -> PolicyChanged.
+        let mut order_changed = gw.clone();
+        order_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses
+            .reverse();
+        assert!(prepare(&order_changed).configs.is_ok());
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&order_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Changing desired ingress count -> PolicyChanged.
+        let mut count_changed = gw.clone();
+        count_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses
+            .truncate(1);
+        assert!(prepare(&count_changed).configs.is_ok());
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&count_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Disabling the gateway -> PolicyChanged.
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), false),
+            RouteChange::PolicyChanged
+        );
+
+        // Marking live p1 closed with identical desired routes -> RestartOnly.
+        fabric.mark_closed_for_test(&gw.id, &p1_id);
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::RestartOnly
+        );
+
+        // deny() clears desired routes: disabled is None and re-enable is PolicyChanged.
+        fabric.deny(&gw.id).unwrap();
+        fabric.settled().await.unwrap();
+        assert!(fabric.policy.lock().unwrap().rows[&gw.id]
+            .desired
+            .is_empty());
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), false),
+            RouteChange::None
+        );
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::PolicyChanged
+        );
+    }
+
+    #[tokio::test]
+    async fn route_change_is_none_for_unchanged_unsupported_capability_and_policy_changed_on_edit()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = enrolled_two_ingress_gateway("gw-rc-nocap", dir.path());
+
+        let fabric = Fabric::bind().await.unwrap();
+        fabric.set_capability(Err("WireGuard requires iOS 17".into()));
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+
+        {
+            let policy = fabric.policy.lock().unwrap();
+            let row = &policy.rows[&gw.id];
+            assert!(row.routes.is_empty());
+            assert_eq!(
+                row.gateway_refusal.as_deref(),
+                Some("WireGuard requires iOS 17")
+            );
+            assert_eq!(row.desired.len(), 2);
+        }
+
+        // Identical config under capability refusal -> None.
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::None
+        );
+
+        // Changing a desired ingress fingerprint -> PolicyChanged.
+        let mut fingerprint_changed = gw.clone();
+        fingerprint_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses[0]
+            .endpoint = "127.0.0.1:99".into();
+        assert!(prepare(&fingerprint_changed).configs.is_ok());
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&fingerprint_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Reordering desired ingresses -> PolicyChanged.
+        let mut order_changed = gw.clone();
+        order_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses
+            .reverse();
+        assert!(prepare(&order_changed).configs.is_ok());
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&order_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Changing desired ingress count -> PolicyChanged.
+        let mut count_changed = gw.clone();
+        count_changed
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses
+            .truncate(1);
+        assert!(prepare(&count_changed).configs.is_ok());
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&count_changed), true),
+            RouteChange::PolicyChanged
+        );
+
+        // Disabling the gateway while desired routes exist -> PolicyChanged.
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), false),
+            RouteChange::PolicyChanged
+        );
+    }
+
+    #[tokio::test]
+    async fn route_change_detects_gateway_policy_fields_when_configs_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gw = enrolled_two_ingress_gateway("gw-rc-err-policy", dir.path());
+        gw.wireguard_enrolled_key = Some("mismatched-enrolled-key".into());
+        let initial_prepared = prepare(&gw);
+        assert!(initial_prepared.configs.is_err());
+        assert!(initial_prepared.configured);
+        assert!(!initial_prepared.manual_no_hosts);
+
+        let fabric = fabric().await;
+        fabric.reconcile(&gw, initial_prepared).unwrap();
+        fabric.settled().await.unwrap();
+
+        {
+            let policy = fabric.policy.lock().unwrap();
+            let row = &policy.rows[&gw.id];
+            assert!(row.routes.is_empty());
+            assert!(row.desired.is_empty());
+            assert!(row.gateway_refusal.is_some());
+            assert!(row.configured);
+            assert!(!row.manual_no_hosts);
+        }
+
+        // Unchanged gateway with invalid configs -> None.
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&gw), true),
+            RouteChange::None
+        );
+
+        // Expanding retained protection while configs remain Err -> PolicyChanged.
+        let mut protection_expanded = gw.clone();
+        protection_expanded
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses[0]
+            .hosts
+            .push(crate::config::WireguardHost {
+                name: "*.p3.example.test".into(),
+                addresses: vec!["10.7.0.1".parse().unwrap()],
+            });
+        let expanded_prepared = prepare(&protection_expanded);
+        assert!(expanded_prepared.configs.is_err());
+        assert_eq!(
+            fabric.route_change(&gw.id, &expanded_prepared, true),
+            RouteChange::PolicyChanged
+        );
+
+        // Flipping configured from true to false with identical protection -> PolicyChanged.
+        let mut unconfigured = gw.clone();
+        unconfigured.wireguard = None;
+        unconfigured.wireguard_enrollment = None;
+        unconfigured.wireguard_public_key = None;
+        unconfigured.wireguard_enrolled_key = None;
+        let unconfigured_prepared = prepare(&unconfigured);
+        assert!(!unconfigured_prepared.configured);
+        assert_eq!(unconfigured_prepared.protection, gw.wireguard_protection);
+        assert_eq!(
+            fabric.route_change(&gw.id, &unconfigured_prepared, true),
+            RouteChange::PolicyChanged
+        );
+
+        // Flipping manual_no_hosts from false to true with configs == Err and identical
+        // protection and configured == true -> PolicyChanged.
+        let mut manual_no_hosts = gw.clone();
+        manual_no_hosts.wireguard = Some(dir.path().join("missing-manual.conf"));
+        manual_no_hosts.wireguard_hosts.clear();
+        manual_no_hosts.wireguard_enrollment = None;
+        manual_no_hosts.wireguard_public_key = None;
+        manual_no_hosts.wireguard_enrolled_key = None;
+        let manual_no_hosts_prepared = prepare(&manual_no_hosts);
+        assert!(manual_no_hosts_prepared.configs.is_err());
+        assert!(manual_no_hosts_prepared.configured);
+        assert!(manual_no_hosts_prepared.manual_no_hosts);
+        assert_eq!(manual_no_hosts_prepared.protection, gw.wireguard_protection);
+        assert_eq!(
+            fabric.route_change(&gw.id, &manual_no_hosts_prepared, true),
+            RouteChange::PolicyChanged
+        );
+
+        // After reconciling manual_no_hosts == true, adding a manual host flips
+        // manual_no_hosts back to false while configs stay Err -> PolicyChanged.
+        fabric
+            .reconcile(&manual_no_hosts, manual_no_hosts_prepared)
+            .unwrap();
+        fabric.settled().await.unwrap();
+        assert_eq!(
+            fabric.route_change(&gw.id, &prepare(&manual_no_hosts), true),
+            RouteChange::None
+        );
+        let mut manual_with_host = manual_no_hosts.clone();
+        manual_with_host
+            .wireguard_hosts
+            .push(crate::config::WireguardHost {
+                name: "*.p1.example.test".into(),
+                addresses: vec!["10.7.0.1".parse().unwrap()],
+            });
+        let manual_with_host_prepared = prepare(&manual_with_host);
+        assert!(manual_with_host_prepared.configs.is_err());
+        assert!(manual_with_host_prepared.configured);
+        assert!(!manual_with_host_prepared.manual_no_hosts);
+        assert_eq!(
+            manual_with_host_prepared.protection,
+            manual_no_hosts.wireguard_protection
+        );
+        assert_eq!(
+            fabric.route_change(&gw.id, &manual_with_host_prepared, true),
+            RouteChange::PolicyChanged
+        );
     }
 }

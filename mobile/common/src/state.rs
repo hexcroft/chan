@@ -219,6 +219,9 @@ pub struct AppState {
     pub(crate) computers_error_page: std::sync::atomic::AtomicBool,
     pub(crate) listeners_proved: std::sync::atomic::AtomicBool,
     pub(crate) listener_proof_epoch: Mutex<u64>,
+    /// Lifecycle generation for suspend/resume fencing: even in foreground,
+    /// odd while suspended.
+    pub(crate) suspend_epoch: AtomicU64,
     pub(crate) mobile_suspended: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) listener_probe_started: tokio::sync::Notify,
@@ -241,6 +244,10 @@ pub struct AppState {
     /// and before calling `emit_recovery_state`, keyed by `job_id`.
     #[cfg(test)]
     pub(crate) pre_publication_barriers: Mutex<HashMap<u64, TestBarrier>>,
+    /// Barriers held inside `emit_recovery_state` after reading `window.url()`
+    /// and before acquiring `recovery_event_lock`, keyed by gateway id.
+    #[cfg(test)]
+    pub(crate) event_lookup_barriers: Mutex<HashMap<String, TestBarrier>>,
     #[cfg(test)]
     pub(crate) reconnect_timeout_for_test: Mutex<Option<std::time::Duration>>,
     #[cfg(test)]
@@ -330,6 +337,7 @@ impl AppState {
             computers_error_page: std::sync::atomic::AtomicBool::new(false),
             listeners_proved: std::sync::atomic::AtomicBool::new(false),
             listener_proof_epoch: Mutex::new(0),
+            suspend_epoch: AtomicU64::new(0),
             mobile_suspended: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             listener_probe_started: tokio::sync::Notify::new(),
@@ -346,6 +354,8 @@ impl AppState {
             pre_wait_barriers: Mutex::new(HashMap::new()),
             #[cfg(test)]
             pre_publication_barriers: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            event_lookup_barriers: Mutex::new(HashMap::new()),
             #[cfg(test)]
             reconnect_timeout_for_test: Mutex::new(None),
             #[cfg(test)]
@@ -436,8 +446,12 @@ impl AppState {
     }
 
     pub(crate) fn cancel_recovery_jobs(&self) {
-        for (_, job) in self.recovery_jobs.lock().unwrap().drain() {
-            job.cancel.cancel();
+        {
+            let mut jobs = self.recovery_jobs.lock().unwrap();
+            let _events = self.recovery_event_lock.lock().unwrap();
+            for (_, job) in jobs.drain() {
+                job.cancel.cancel();
+            }
         }
         self.cancel_listener_recovery();
     }
@@ -449,7 +463,9 @@ impl AppState {
     }
 
     pub(crate) fn cancel_recovery_gateway(&self, id: &str) {
-        if let Some(job) = self.recovery_jobs.lock().unwrap().remove(id) {
+        let mut jobs = self.recovery_jobs.lock().unwrap();
+        if let Some(job) = jobs.remove(id) {
+            let _events = self.recovery_event_lock.lock().unwrap();
             job.cancel.cancel();
         }
     }
