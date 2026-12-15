@@ -9,6 +9,13 @@
 //! [`Placed::withdraw`] removes a file only while it is still that file,
 //! unwritten, and a directory only by `rmdir`, which refuses one that holds
 //! anything.
+//!
+//! A placed directory is held open from right after it got its name, and
+//! what is below it is reached through that handle, never through its name:
+//! another writer can rename the directory away and put another at its name,
+//! and a name-based walk would then check, sync or withdraw the other
+//! writer's directory. [`Placed::settle`] is the check and the sync a caller
+//! runs before it treats a publication as final.
 
 use std::ffi::OsStr;
 use std::io;
@@ -17,7 +24,24 @@ use std::path::{Path, PathBuf};
 use cap_std::fs::Dir;
 
 use super::{split, Ends};
-use crate::file_identity::{dir_at, file_at, FileId, NodeId};
+use crate::file_identity::{dir_at, file_at, open_dir_at, FileId, NodeId};
+
+/// The error payload of an entry a publication placed that is no longer
+/// where it was placed; see [`super::moved`].
+#[derive(Debug)]
+pub(super) struct Moved(pub(super) PathBuf);
+
+impl std::fmt::Display for Moved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a published entry was moved, replaced or changed before it was final: {}",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for Moved {}
 
 /// The error payload of a directory install that found one of its children's
 /// names taken; see [`super::taken_child`].
@@ -98,21 +122,31 @@ pub(super) fn scan(parent: &Dir, leaf: &OsStr) -> io::Result<Manifest> {
 }
 
 impl Manifest {
-    /// What one rename of the whole stage to `to` exposed. The rename moves
-    /// the stage directory's own inode; every entry inside keeps the
-    /// identity, change time included, it was read with.
-    pub(super) fn placed_whole(self, to: &Path) -> Placed {
+    /// What one rename of the whole stage to `to_leaf` in `to_dir` (`to`,
+    /// relative to the publication's base) exposed. The rename moves the
+    /// stage directory's own inode; every entry inside keeps the identity,
+    /// change time included, it was read with. The directory is opened right
+    /// after the rename, without following a link, and kept when it is the
+    /// stage's own.
+    pub(super) fn placed_whole(self, to_dir: &Dir, to_leaf: &OsStr, to: &Path) -> Placed {
+        let mut dirs = self.dirs.into_iter();
+        let Some((_, node)) = dirs.next() else {
+            return Placed::nothing();
+        };
+        // Without the handle the publication can be neither settled nor
+        // withdrawn below its top, which then refuses it as moved.
+        let handle = open_dir_at(to_dir, to_leaf, node).unwrap_or_else(|error| {
+            tracing::warn!(path = %to.display(), %error, "published directory could not be held open");
+            None
+        });
         Placed {
-            dirs: self
-                .dirs
-                .into_iter()
-                .map(|(rel, node)| (to.join(rel), node))
-                .collect(),
-            files: self
-                .files
-                .into_iter()
-                .map(|(rel, file)| (to.join(rel), file))
-                .collect(),
+            to: to.to_path_buf(),
+            top: Top::Dir(PlacedDir {
+                node,
+                handle,
+                dirs: dirs.collect(),
+                files: self.files,
+            }),
         }
     }
 }
@@ -120,19 +154,26 @@ impl Manifest {
 /// Publish a staged directory without the native call: an exclusive `mkdir`
 /// of the destination, then every staged directory by an exclusive `mkdir`
 /// with the staged one's mode, and every staged file by
-/// [`super::fallback::publish_file`], through the handle of the directory
-/// just made. Each file's stage name is removed as the file is placed, so
-/// the identity recorded for it is final: removing the name later would move
-/// the file's change time and a withdrawal would no longer know the file. A
-/// failure therefore leaves a stage without the files that were placed and
-/// withdrawn; every caller discards the stage of a publication that failed.
-/// On success what is left of the stage, its directories, is removed.
+/// [`super::fallback::publish_file`]. Nothing below the destination is
+/// reached by its name from the destination's parent: the destination is
+/// opened once, right after its `mkdir`, and every directory below it is
+/// opened from its parent's handle without following a link and checked to
+/// be the directory just made, so a directory another writer moves or
+/// replaces meanwhile never receives a staged file. Each file's stage name
+/// is removed as the file is placed, so the identity recorded for it is
+/// final: removing the name later would move the file's change time and a
+/// withdrawal would no longer know the file. A failure therefore leaves a
+/// stage without the files that were placed and withdrawn; every caller
+/// discards the stage of a publication that failed. On success what is left
+/// of the stage, its directories, is removed. `stage` is relative to
+/// `stage_dir`, and `to` to `to_base`.
 #[cfg(unix)]
 pub(super) fn install(
-    dir: &Dir,
+    stage_dir: &Dir,
     ends: &Ends<'_>,
     stage: &Path,
     manifest: &Manifest,
+    to_base: &Dir,
     to: &Path,
 ) -> io::Result<Placed> {
     use cap_std::fs::{DirBuilderExt as _, MetadataExt as _};
@@ -142,74 +183,134 @@ pub(super) fn install(
     let mut builder = cap_std::fs::DirBuilder::new();
     builder.mode(ends.from_dir.symlink_metadata(ends.from_leaf)?.mode() & 0o7777);
     ends.to_dir.create_dir_with(ends.to_leaf, &builder)?;
-    let mut placed = Placed::nothing();
-    let installed = (|| {
-        let made = dir_at(ends.to_dir, ends.to_leaf)?.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "published directory was replaced while it was installed",
-            )
-        })?;
-        placed.dirs.push((to.to_path_buf(), made));
-        let target = ends.to_dir.open_dir(ends.to_leaf)?;
-        let source = ends.from_dir.open_dir(ends.from_leaf)?;
-        let taken = |error: io::Error, rel: &Path| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                io::Error::new(io::ErrorKind::AlreadyExists, TakenChild(to.join(rel)))
-            } else {
-                error
-            }
-        };
-        for (rel, _) in manifest.dirs.iter().skip(1) {
-            let (parent, leaf) = split(&target, rel)?;
-            let parent = parent.as_ref().unwrap_or(&target);
-            // Made with the staged directory's mode, which a rename of the
-            // whole stage would have carried.
-            let mut builder = cap_std::fs::DirBuilder::new();
-            builder.mode(source.symlink_metadata(rel)?.mode() & 0o7777);
-            parent
-                .create_dir_with(leaf, &builder)
-                .map_err(|error| taken(error, rel))?;
-            if let Some(node) = dir_at(parent, leaf)? {
-                placed.dirs.push((to.join(rel), node));
-            }
+    let made = dir_at(ends.to_dir, ends.to_leaf)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "published directory was replaced while it was installed",
+        )
+    })?;
+    let mut placed = PlacedDir {
+        node: made,
+        handle: None,
+        dirs: Vec::new(),
+        files: Vec::new(),
+    };
+    let installed = match open_dir_at(ends.to_dir, ends.to_leaf, made) {
+        Ok(Some(top)) => {
+            let installed = place_below(&top, ends, manifest, to, &mut placed);
+            placed.handle = Some(top);
+            installed
         }
-        for (rel, staged) in &manifest.files {
-            hook!(InstallFile)?;
-            let (from_parent, leaf) = split(&source, rel)?;
-            let (to_parent, _) = split(&target, rel)?;
-            let to_dir = to_parent.as_ref().unwrap_or(&target);
-            let child = Ends {
-                from_dir: from_parent.as_ref().unwrap_or(&source),
-                from_leaf: leaf,
-                to_dir,
-                to_leaf: leaf,
-            };
-            let copy = super::fallback::publish_file(&child, staged.node(), true, true)
-                .map_err(|error| taken(error, rel))?;
-            let now = match copy {
-                Some(copy) => Some(copy),
-                None => looked_at_once(to_dir, leaf, staged),
-            };
-            if let Some(now) = now {
-                placed.files.push((to.join(rel), now));
-            }
-        }
-        Ok(())
-    })();
+        Ok(None) => Err(super::moved(to.to_path_buf())),
+        Err(error) => Err(error),
+    };
+    let placed = Placed {
+        to: to.to_path_buf(),
+        top: Top::Dir(placed),
+    };
     match installed {
         Ok(()) => {
-            if let Err(error) = dir.remove_dir_all(stage) {
+            if let Err(error) = stage_dir.remove_dir_all(stage) {
                 tracing::warn!(stage = %stage.display(), %error, "published stage left behind");
             }
             Ok(placed)
         }
         Err(error) => {
             let _ = hook!(InstallFailed);
-            placed.withdraw(dir);
+            placed.withdraw(to_base);
             Err(error)
         }
     }
+}
+
+/// Make every staged directory below the destination `top`, then place
+/// every staged file, recording each in `placed`.
+#[cfg(unix)]
+fn place_below(
+    top: &Dir,
+    ends: &Ends<'_>,
+    manifest: &Manifest,
+    to: &Path,
+    placed: &mut PlacedDir,
+) -> io::Result<()> {
+    let source = ends.from_dir.open_dir(ends.from_leaf)?;
+    let taken = |error: io::Error, rel: &Path| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::new(io::ErrorKind::AlreadyExists, TakenChild(to.join(rel)))
+        } else {
+            error
+        }
+    };
+    make_dirs(top, &source, Path::new(""), manifest, to, placed)
+        .map_err(|(error, rel)| taken(error, &rel))?;
+    // The folder the last file went to, reached again only when the next
+    // file goes elsewhere.
+    let mut here: Option<(&Path, Here<'_>)> = None;
+    for (rel, staged) in &manifest.files {
+        hook!(InstallFile)?;
+        let folder = parent_of(rel);
+        if here.as_ref().is_none_or(|(at, _)| *at != folder) {
+            here = reach(top, &placed.dirs, folder)?.map(|reached| (folder, reached));
+        }
+        let to_dir: &Dir = here
+            .as_ref()
+            .map(|(_, reached)| &**reached)
+            .ok_or_else(|| super::moved(to.join(folder)))?;
+        let (from_parent, leaf) = split(&source, rel)?;
+        let child = Ends {
+            from_dir: from_parent.as_ref().unwrap_or(&source),
+            from_leaf: leaf,
+            to_dir,
+            to_leaf: leaf,
+        };
+        let copy = super::fallback::publish_file(&child, staged.node(), true, true)
+            .map_err(|error| taken(error, rel))?;
+        let now = match copy {
+            Some(copy) => Some(copy),
+            None => looked_at_once(to_dir, leaf, staged),
+        };
+        if let Some(now) = now {
+            placed.files.push((rel.clone(), now));
+        }
+    }
+    Ok(())
+}
+
+/// Make the staged directories directly in the folder `here` below the
+/// destination, through its handle `here_dir`, each with the staged one's
+/// mode, and then what each holds, through the handle of the directory just
+/// made. At most one handle per level is open. An error comes with the
+/// directory it is about.
+#[cfg(unix)]
+fn make_dirs(
+    here_dir: &Dir,
+    source: &Dir,
+    here: &Path,
+    manifest: &Manifest,
+    to: &Path,
+    placed: &mut PlacedDir,
+) -> Result<(), (io::Error, PathBuf)> {
+    use cap_std::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    for (rel, _) in manifest.dirs.iter().skip(1) {
+        if parent_of(rel) != here {
+            continue;
+        }
+        let at = |error: io::Error| (error, rel.clone());
+        let leaf = leaf_of(rel).map_err(at)?;
+        let mut builder = cap_std::fs::DirBuilder::new();
+        builder.mode(source.symlink_metadata(rel).map_err(at)?.mode() & 0o7777);
+        here_dir.create_dir_with(leaf, &builder).map_err(at)?;
+        let node = dir_at(here_dir, leaf)
+            .map_err(at)?
+            .ok_or_else(|| at(super::moved(to.join(rel))))?;
+        placed.dirs.push((rel.clone(), node));
+        let made = open_dir_at(here_dir, leaf, node)
+            .map_err(at)?
+            .ok_or_else(|| at(super::moved(to.join(rel))))?;
+        make_dirs(&made, source, rel, manifest, to, placed)?;
+    }
+    Ok(())
 }
 
 /// The identity of a file just placed by a rename or a link, read in one
@@ -225,26 +326,49 @@ fn looked_at_once(to_dir: &Dir, to_leaf: &OsStr, staged: &FileId) -> Option<File
 }
 
 /// What one publication put under visible names, each with the identity it
-/// had there. Paths are relative to the root handle the publication used.
+/// had there, and, for a directory, the open handle of that directory, so
+/// that what is below it is reached through the directory itself and never
+/// through a name another writer could have given to another directory.
 #[derive(Debug)]
 pub(crate) struct Placed {
-    /// Parents before children.
+    /// Where the publication's top entry is, relative to the base handle the
+    /// publication used.
+    to: PathBuf,
+    top: Top,
+}
+
+#[derive(Debug)]
+enum Top {
+    Nothing,
+    File(FileId),
+    Dir(PlacedDir),
+}
+
+/// A directory a publication placed, and what it placed below it.
+#[derive(Debug)]
+struct PlacedDir {
+    node: NodeId,
+    /// The directory, opened without following a link right after it got its
+    /// name, and kept only when it was the directory `node`.
+    handle: Option<Dir>,
+    /// The directories below it, relative to it, parents before children.
     dirs: Vec<(PathBuf, NodeId)>,
+    /// The files below it, relative to it.
     files: Vec<(PathBuf, FileId)>,
 }
 
 impl Placed {
     pub(super) fn nothing() -> Self {
         Self {
-            dirs: Vec::new(),
-            files: Vec::new(),
+            to: PathBuf::new(),
+            top: Top::Nothing,
         }
     }
 
     pub(super) fn file(to: &Path, file: FileId) -> Self {
         Self {
-            dirs: Vec::new(),
-            files: vec![(to.to_path_buf(), file)],
+            to: to.to_path_buf(),
+            top: Top::File(file),
         }
     }
 
@@ -257,44 +381,238 @@ impl Placed {
         }
     }
 
+    /// The barrier before a caller treats this publication as final: check
+    /// that everything it placed is still where it was placed, and make the
+    /// directories it placed durable. In order: the top-level name in `base`
+    /// still holds the entry placed there; every directory placed below it,
+    /// opened from its parent's handle without following a link, starting at
+    /// the handle held for the top, is the directory made, and every file
+    /// placed, looked at through its parent's handle, is the file placed,
+    /// unwritten; each of those directories is synced after what is below
+    /// it, and the top last. Syncing the directory that holds the top-level
+    /// name is the caller's. A mismatch is a [`super::moved`] error naming
+    /// the path, and nothing after it is synced. At most one handle per
+    /// level of the tree is open at a time.
+    pub(crate) fn settle(&self, base: &Dir) -> io::Result<()> {
+        let moved = || super::moved(self.to.clone());
+        let (parent, leaf) = match &self.top {
+            Top::Nothing => return Ok(()),
+            _ => split(base, &self.to).map_err(|error| gone_or(error, moved))?,
+        };
+        let parent = parent.as_ref().unwrap_or(base);
+        match &self.top {
+            Top::Nothing => Ok(()),
+            Top::File(file) => match file_at(parent, leaf) {
+                Ok(Some(now)) if now.same_file_unwritten(file) => Ok(()),
+                Ok(_) => Err(moved()),
+                Err(error) => Err(gone_or(error, moved)),
+            },
+            Top::Dir(placed) => {
+                if !matches!(dir_at(parent, leaf), Ok(Some(now)) if now == placed.node) {
+                    return Err(moved());
+                }
+                let top = placed.handle.as_ref().ok_or_else(moved)?;
+                placed.settle_below(top, Path::new(""), &self.to)?;
+                super::sync_dir(top)
+            }
+        }
+    }
+
     /// Take back what this publication exposed and nothing else, deepest
     /// first. A file is removed only while its name still holds the file
     /// placed there, with its length, modification time and change time as
     /// they were; a directory only when it is still the directory made and
-    /// `rmdir` finds it empty. Everything else stays where it is and is
-    /// named in a warning: it is another writer's, or holds another
-    /// writer's work.
-    pub(crate) fn withdraw(self, dir: &Dir) {
-        for (rel, file) in self.files.iter().rev() {
-            withdraw_file(dir, rel, file);
-        }
-        for (rel, node) in self.dirs.iter().rev() {
-            withdraw_dir(dir, rel, node);
+    /// `rmdir` finds it empty. What is below a placed directory is reached
+    /// through the handle held for it, so a directory another writer moved
+    /// away is emptied of what this publication placed in it and is itself
+    /// left where it was moved; its name in `base` is removed only while it
+    /// still holds that directory. Everything else stays where it is and is
+    /// named in a warning: it is another writer's, or holds another writer's
+    /// work.
+    pub(crate) fn withdraw(self, base: &Dir) {
+        let Self { to, top } = self;
+        let (parent, leaf) = match &top {
+            Top::Nothing => return,
+            _ => match split(base, &to) {
+                Ok(split) => split,
+                Err(error) => {
+                    tracing::warn!(path = %to.display(), %error, "published entry kept: its folder cannot be opened");
+                    return;
+                }
+            },
+        };
+        let parent = parent.as_ref().unwrap_or(base);
+        match top {
+            Top::Nothing => {}
+            Top::File(file) => withdraw_file(parent, leaf, &to, &file),
+            Top::Dir(placed) => {
+                placed.withdraw_below(&to);
+                if !matches!(dir_at(parent, leaf), Ok(Some(now)) if now == placed.node) {
+                    tracing::warn!(path = %to.display(), "published directory kept where it is: it was moved away or replaced");
+                    return;
+                }
+                if let Err(error) = parent.remove_dir(leaf) {
+                    tracing::warn!(path = %to.display(), %error, "published directory kept: it is not empty");
+                }
+            }
         }
     }
 }
 
-fn withdraw_dir(dir: &Dir, rel: &Path, node: &NodeId) {
-    let Ok((parent, leaf)) = split(dir, rel) else {
-        return;
-    };
-    let parent = parent.as_ref().unwrap_or(dir);
+impl PlacedDir {
+    /// [`Placed::settle`] below the folder `here`, which is open as
+    /// `here_dir`.
+    fn settle_below(&self, here_dir: &Dir, here: &Path, to: &Path) -> io::Result<()> {
+        for (rel, file) in &self.files {
+            if parent_of(rel) != here {
+                continue;
+            }
+            let moved = || super::moved(to.join(rel));
+            match file_at(here_dir, leaf_of(rel)?) {
+                Ok(Some(now)) if now.same_file_unwritten(file) => {}
+                Ok(_) => return Err(moved()),
+                Err(error) => return Err(gone_or(error, moved)),
+            }
+        }
+        for (rel, node) in &self.dirs {
+            if parent_of(rel) != here {
+                continue;
+            }
+            let child = open_dir_at(here_dir, leaf_of(rel)?, *node)?
+                .ok_or_else(|| super::moved(to.join(rel)))?;
+            self.settle_below(&child, rel, to)?;
+            super::sync_dir(&child)?;
+        }
+        Ok(())
+    }
+
+    /// Withdraw what was placed below the directory, through the handle held
+    /// for it.
+    fn withdraw_below(&self, to: &Path) {
+        let Some(top) = &self.handle else {
+            if !(self.dirs.is_empty() && self.files.is_empty()) {
+                tracing::warn!(path = %to.display(), "what was published inside a directory is kept: the directory could not be held");
+            }
+            return;
+        };
+        for (rel, file) in self.files.iter().rev() {
+            let label = to.join(rel);
+            if let Some((parent, leaf)) = self.reach_parent(top, rel, &label) {
+                withdraw_file(&parent, leaf, &label, file);
+            }
+        }
+        for (rel, node) in self.dirs.iter().rev() {
+            let label = to.join(rel);
+            if let Some((parent, leaf)) = self.reach_parent(top, rel, &label) {
+                withdraw_dir(&parent, leaf, &label, node);
+            }
+        }
+    }
+
+    /// The folder that holds `rel`, reached from `top`, and `rel`'s name in
+    /// it; `None`, with a warning naming `label`, when it cannot be.
+    fn reach_parent<'a, 'p>(
+        &self,
+        top: &'a Dir,
+        rel: &'p Path,
+        label: &Path,
+    ) -> Option<(Here<'a>, &'p OsStr)> {
+        let reached = leaf_of(rel).and_then(|leaf| {
+            Ok(reach(top, &self.dirs, parent_of(rel))?.map(|parent| (parent, leaf)))
+        });
+        match reached {
+            Ok(Some(reached)) => Some(reached),
+            Ok(None) => {
+                tracing::warn!(path = %label.display(), "published entry kept: the directory that holds it was moved away or replaced");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(path = %label.display(), %error, "published entry kept: the directory that holds it cannot be opened");
+                None
+            }
+        }
+    }
+}
+
+/// A placed directory reached from the top one's handle: that handle, or a
+/// directory opened below it.
+enum Here<'a> {
+    Top(&'a Dir),
+    Below(Dir),
+}
+
+impl std::ops::Deref for Here<'_> {
+    type Target = Dir;
+
+    fn deref(&self) -> &Dir {
+        match self {
+            Self::Top(dir) => dir,
+            Self::Below(dir) => dir,
+        }
+    }
+}
+
+/// Open the placed folder `rel` below `top`, one level at a time from the
+/// handle above it, without following a link, each checked to be the
+/// directory `dirs` recorded for it. `Ok(None)` is one that no longer is.
+fn reach<'a>(top: &'a Dir, dirs: &[(PathBuf, NodeId)], rel: &Path) -> io::Result<Option<Here<'a>>> {
+    let mut here = Here::Top(top);
+    let mut so_far = PathBuf::new();
+    for part in rel.components() {
+        so_far.push(part);
+        let Some((_, node)) = dirs.iter().find(|(placed, _)| *placed == so_far) else {
+            return Ok(None);
+        };
+        match open_dir_at(&here, part.as_os_str(), *node)? {
+            Some(next) => here = Here::Below(next),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(here))
+}
+
+/// The folder a path below a placed directory is in, the empty path for the
+/// directory itself.
+fn parent_of(rel: &Path) -> &Path {
+    rel.parent().unwrap_or(Path::new(""))
+}
+
+fn leaf_of(rel: &Path) -> io::Result<&OsStr> {
+    rel.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path has no final name: {}", rel.display()),
+        )
+    })
+}
+
+/// A look at a placed entry that failed because the entry, or the folder on
+/// the way to it, is gone or is something else now: another writer moved
+/// it. Any other failure is its own.
+fn gone_or(error: io::Error, moved: impl FnOnce() -> io::Error) -> io::Error {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    ) {
+        moved()
+    } else {
+        error
+    }
+}
+
+fn withdraw_dir(parent: &Dir, leaf: &OsStr, label: &Path, node: &NodeId) {
     if !matches!(dir_at(parent, leaf), Ok(Some(now)) if now == *node) {
-        tracing::warn!(path = %rel.display(), "published directory kept: it was replaced");
+        tracing::warn!(path = %label.display(), "published directory kept: it was replaced");
         return;
     }
     if let Err(error) = parent.remove_dir(leaf) {
-        tracing::warn!(path = %rel.display(), %error, "published directory kept: it is not empty");
+        tracing::warn!(path = %label.display(), %error, "published directory kept: it is not empty");
     }
 }
 
-fn withdraw_file(dir: &Dir, rel: &Path, file: &FileId) {
-    let Ok((parent, leaf)) = split(dir, rel) else {
-        return;
-    };
-    let parent = parent.as_ref().unwrap_or(dir);
+fn withdraw_file(parent: &Dir, leaf: &OsStr, label: &Path, file: &FileId) {
     if !matches!(file_at(parent, leaf), Ok(Some(now)) if now == *file) {
-        tracing::warn!(path = %rel.display(), "published file kept: it was changed or replaced");
+        tracing::warn!(path = %label.display(), "published file kept: it was changed or replaced");
         return;
     }
     let _ = hook!(WithdrawLooked);
@@ -304,7 +622,7 @@ fn withdraw_file(dir: &Dir, rel: &Path, file: &FileId) {
     let hidden = match take_aside(parent, leaf) {
         Ok(hidden) => hidden,
         Err(error) => {
-            tracing::warn!(path = %rel.display(), %error, "published file kept: it could not be taken aside");
+            tracing::warn!(path = %label.display(), %error, "published file kept: it could not be taken aside");
             return;
         }
     };
@@ -313,7 +631,7 @@ fn withdraw_file(dir: &Dir, rel: &Path, file: &FileId) {
     // file, length and modification time.
     if matches!(file_at(parent, hidden), Ok(Some(now)) if now.same_file_unwritten(file)) {
         if let Err(error) = parent.remove_file(hidden) {
-            tracing::warn!(path = %rel.display(), ?hidden, %error, "withdrawn file left under its private name");
+            tracing::warn!(path = %label.display(), ?hidden, %error, "withdrawn file left under its private name");
         }
         return;
     }
@@ -340,13 +658,13 @@ fn withdraw_file(dir: &Dir, rel: &Path, file: &FileId) {
     match put_back {
         Some(Ok(name)) if name == leaf => {}
         Some(Ok(name)) => {
-            tracing::warn!(path = %rel.display(), kept_as = ?name, "an entry that replaced a published file was kept beside its name");
+            tracing::warn!(path = %label.display(), kept_as = ?name, "an entry that replaced a published file was kept beside its name");
         }
         Some(Err(error)) => {
-            tracing::warn!(path = %rel.display(), ?hidden, %error, "an entry that replaced a published file is left under a private name");
+            tracing::warn!(path = %label.display(), ?hidden, %error, "an entry that replaced a published file is left under a private name");
         }
         None => {
-            tracing::warn!(path = %rel.display(), ?hidden, "an entry that replaced a published file is left under a private name: every name beside it was taken");
+            tracing::warn!(path = %label.display(), ?hidden, "an entry that replaced a published file is left under a private name: every name beside it was taken");
         }
     }
 }

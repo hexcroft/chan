@@ -304,6 +304,85 @@ pub(crate) fn node_of(file: &cap_std::fs::File) -> io::Result<NodeId> {
     }
 }
 
+/// Which directory the open handle `dir` is, read from the handle itself.
+pub(crate) fn dir_node(dir: &Dir) -> io::Result<NodeId> {
+    #[cfg(unix)]
+    {
+        Ok(NodeId::from_metadata(&dir.dir_metadata()?))
+    }
+    #[cfg(windows)]
+    {
+        windows::node_of(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Err(unsupported())
+    }
+}
+
+/// Open the directory `leaf` names in `parent`, without following a final
+/// symlink and without blocking on a special file, and answer it only when
+/// the handle is the directory `node`. `Ok(None)` is a name that no longer
+/// holds that directory: nothing there, another directory, or anything
+/// else.
+pub(crate) fn open_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Result<Option<Dir>> {
+    #[cfg(unix)]
+    let dir = {
+        use rustix::fs::{openat, Mode, OFlags};
+        use rustix::io::Errno;
+        let flags = OFlags::RDONLY
+            | OFlags::DIRECTORY
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
+        match openat(parent, leaf, flags, Mode::empty()) {
+            Ok(fd) => Dir::from(fd),
+            Err(errno)
+                if errno == Errno::NOENT || errno == Errno::NOTDIR || names_a_symlink(errno) =>
+            {
+                return Ok(None)
+            }
+            Err(errno) => return Err(errno.into()),
+        }
+    };
+    // The look by name does not follow a link, and the handle is then
+    // checked to be what it saw.
+    #[cfg(not(unix))]
+    let dir = match dir_at(parent, leaf) {
+        Ok(Some(now)) if now == node => parent.open_dir(leaf)?,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok((dir_node(&dir)? == node).then_some(dir))
+}
+
+/// The directory `path` names now, resolved as an ambient open resolves it,
+/// every symlink on the way followed. `Ok(None)` is an entry that is not a
+/// directory. On Unix nothing is opened, so a FIFO at the path cannot hold
+/// the look.
+pub(crate) fn dir_at_path(path: &std::path::Path) -> io::Result<Option<NodeId>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(path)?;
+        Ok(meta.is_dir().then(|| NodeId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }))
+    }
+    #[cfg(windows)]
+    {
+        windows::dir_of(&windows::open_followed(path)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(unsupported())
+    }
+}
+
 /// The directory `leaf` names in `parent` now, without following a final
 /// symlink. `Ok(None)` is an entry that is not a directory.
 pub(crate) fn dir_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<NodeId>> {
@@ -364,6 +443,17 @@ mod windows {
             .access_mode(0)
             .share_mode(SHARE_ALL)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    /// Open `path` for its metadata only, as [`open`] does, but following a
+    /// link at it, as an ambient open of a directory does.
+    pub(super) fn open_followed(path: &std::path::Path) -> io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
     }
 

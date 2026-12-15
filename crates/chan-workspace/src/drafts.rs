@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cap_std::fs::Dir;
 
 use crate::error::{ChanError, Result};
+use crate::file_identity;
 use crate::fs_ops;
 use crate::no_replace::{self, Placed, PrivateStage};
 use crate::trash;
@@ -626,72 +627,77 @@ fn taken_rel(error: &std::io::Error, published: &Path, rel: &str) -> String {
 }
 
 /// The answer for a publication that failed: a name another writer took is
-/// the conflict naming it, and anything else says what could not be
-/// installed. Either way nothing was replaced and the draft stays.
+/// the conflict naming it, a directory the publication made that another
+/// writer moved or replaced while it was installed is a write conflict, and
+/// anything else says what could not be installed. Either way nothing was
+/// replaced and the draft stays.
 fn install_error(error: std::io::Error, published: &Path, rel: &str) -> ChanError {
     if error.kind() == std::io::ErrorKind::AlreadyExists {
         return ChanError::PathAlreadyExists(taken_rel(&error, published, rel));
     }
+    if no_replace::was_moved(&error) {
+        return ChanError::WriteConflict {
+            current_mtime_ns: None,
+        };
+    }
     ChanError::io_with_context(error, format!("failed to install draft at {rel}"))
 }
 
-/// Make what a promotion published durable, then retire its draft. A sync
-/// that fails takes the publication back, exactly what was placed and
-/// nothing another writer put beside or inside it, and keeps the draft: a
-/// draft is removed only once the copy that replaces it would survive a
-/// crash.
+/// Make what a promotion published final, then retire its draft. Each
+/// receipt is settled through `base`, the handle it was published under,
+/// which checks it is still where it was placed and syncs the directories it
+/// placed; then `base` itself is synced. A merge names in `target` the
+/// directory it published into, which must still have the target's name in
+/// its parent. Last, the target's parent path must still lead to the
+/// directory the promotion worked in, or the report would name a path that
+/// holds something else. A failure of any of these takes the publication
+/// back through `base`, exactly what was placed and nothing another writer
+/// put beside or inside it, and keeps the draft: a moved or replaced
+/// directory is a write conflict, and a failed sync is its own error. A
+/// draft is removed only once the copy that replaces it is where the report
+/// says and would survive a crash.
 fn finish_promotion(
     scan: &DraftScan,
     target_rel: &str,
     parent: &TargetParent<'_>,
+    base: &Dir,
     placed: Vec<Placed>,
-    sync: impl FnOnce() -> Result<()>,
+    target: Option<file_identity::NodeId>,
 ) -> Result<()> {
-    #[cfg(test)]
-    let sync = || promotion_sync::injected().and_then(|()| sync());
-    if let Err(error) = sync() {
-        for published in placed.into_iter().rev() {
-            published.withdraw(&parent.dir);
+    let settled = (|| {
+        #[cfg(test)]
+        no_replace::hooks::fire(no_replace::hooks::Point::Promoted)?;
+        for receipt in &placed {
+            receipt.settle(base)?;
         }
-        return Err(error);
+        no_replace::sync_dir(base)?;
+        if let Some(target) = target {
+            if !matches!(file_identity::dir_at(&parent.dir, parent.leaf), Ok(Some(now)) if now == target)
+            {
+                return Err(no_replace::moved(parent.abs.join(parent.leaf)));
+            }
+        }
+        let named = file_identity::dir_at_path(parent.abs).ok().flatten();
+        if named != Some(file_identity::dir_node(&parent.dir)?) {
+            return Err(no_replace::moved(parent.abs.to_path_buf()));
+        }
+        Ok(())
+    })();
+    if let Err(error) = settled {
+        for published in placed.into_iter().rev() {
+            published.withdraw(base);
+        }
+        if no_replace::was_moved(&error) {
+            return Err(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            });
+        }
+        return Err(ChanError::io_with_context(
+            error,
+            format!("failed to make {target_rel} durable"),
+        ));
     }
     remove_promoted_source(scan, target_rel)
-}
-
-/// Sync `root` and every directory below it, stopping at the first that
-/// fails. Each holds names a promotion just made, and a name is durable
-/// only once its directory is.
-fn sync_dirs_under(root: &Path) -> Result<()> {
-    fs_ops::sync_dir(root)?;
-    for entry in fs::read_dir(root)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            sync_dirs_under(&entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-/// Test-only failure of a promotion's sync barrier: the next promotion on
-/// the thread that set it fails its sync with the error given.
-#[cfg(test)]
-mod promotion_sync {
-    use std::cell::RefCell;
-
-    thread_local! {
-        static FAILURE: RefCell<Option<std::io::Error>> = const { RefCell::new(None) };
-    }
-
-    pub(super) fn fail_next(error: std::io::Error) {
-        FAILURE.with(|slot| *slot.borrow_mut() = Some(error));
-    }
-
-    pub(super) fn injected() -> crate::error::Result<()> {
-        match FAILURE.with(|slot| slot.borrow_mut().take()) {
-            Some(error) => Err(error.into()),
-            None => Ok(()),
-        }
-    }
 }
 
 fn promote_single_file(
@@ -707,9 +713,7 @@ fn promote_single_file(
     let parent = target_parent(target_abs)?;
     let src_file = scan.src.join(&scan.primary);
     let placed = publish_file_copy(&src_file, &parent, target_abs, target_rel)?;
-    finish_promotion(&scan, target_rel, &parent, vec![placed], || {
-        fs_ops::sync_dir(parent.abs)
-    })?;
+    finish_promotion(&scan, target_rel, &parent, &parent.dir, vec![placed], None)?;
     Ok(DraftPromoteReport {
         name: scan.inspection.name,
         target_path: target_rel.to_string(),
@@ -797,10 +801,7 @@ fn copy_draft_to_new_dir(
     let to = Path::new(parent.leaf);
     let placed = no_replace::publish_tracked(&parent.dir, PrivateStage::claimed(&stage.tree), to)
         .map_err(|error| install_error(error, to, target_rel))?;
-    finish_promotion(&scan, target_rel, &parent, vec![placed], || {
-        fs_ops::sync_dir(parent.abs)?;
-        sync_dirs_under(target_abs)
-    })?;
+    finish_promotion(&scan, target_rel, &parent, &parent.dir, vec![placed], None)?;
     let primary_path = format!("{target_rel}/{}", fs_ops::rel_path_text(&scan.primary));
     Ok(DraftPromoteReport {
         name: scan.inspection.name,
@@ -811,16 +812,32 @@ fn copy_draft_to_new_dir(
 }
 
 /// Publish each top-level entry of the staged draft into the existing
-/// target, in name order, none of them over an entry that has its name. A
-/// failure takes back the entries already published, each by what was
-/// placed and never as a subtree, so a file another writer put inside a
-/// directory this promotion placed stays where it is.
+/// target, in name order, none of them over an entry that has its name. The
+/// target is opened once, without following a link, and every entry is
+/// published through that handle, so a target another writer moves away
+/// and replaces meanwhile never receives one. A failure takes back the
+/// entries already published, each by what was placed and never as a
+/// subtree, so a file another writer put inside a directory this promotion
+/// placed stays where it is.
 fn copy_draft_into_existing_dir(
     scan: DraftScan,
     target_abs: &Path,
     target_rel: &str,
 ) -> Result<DraftPromoteReport> {
     let parent = target_parent(target_abs)?;
+    let moved = || ChanError::WriteConflict {
+        current_mtime_ns: None,
+    };
+    let target_node = file_identity::dir_at(&parent.dir, parent.leaf)
+        .map_err(|error| {
+            ChanError::io_with_context(error, format!("failed to inspect target {target_rel}"))
+        })?
+        .ok_or_else(moved)?;
+    let target = file_identity::open_dir_at(&parent.dir, parent.leaf, target_node)
+        .map_err(|error| {
+            ChanError::io_with_context(error, format!("failed to open target {target_rel}"))
+        })?
+        .ok_or_else(moved)?;
     let stage = stage_draft(&scan, &parent)?;
     let mut names = fs::read_dir(&stage.abs)?
         .map(|entry| entry.map(|entry| entry.file_name()))
@@ -831,33 +848,35 @@ fn copy_draft_into_existing_dir(
     let mut placed = Vec::new();
     let published = names.iter().try_for_each(|name| {
         let child_rel = format!("{target_rel}/{}", name.to_string_lossy());
-        ensure_absent(&target_abs.join(name), &child_rel)?;
-        let to = Path::new(parent.leaf).join(name);
-        let child = no_replace::publish_tracked(
+        // An early refusal; the publication is what refuses a late entry.
+        if target.symlink_metadata(name).is_ok() {
+            return Err(ChanError::PathAlreadyExists(child_rel));
+        }
+        let to = Path::new(name);
+        let child = no_replace::publish_tracked_into(
             &parent.dir,
             PrivateStage::claimed(&stage.tree.join(name)),
-            &to,
+            &target,
+            to,
         )
-        .map_err(|error| install_error(error, &to, &child_rel))?;
+        .map_err(|error| install_error(error, to, &child_rel))?;
         placed.push(child);
         Ok(())
     });
     if let Err(error) = published {
         for child in placed.into_iter().rev() {
-            child.withdraw(&parent.dir);
+            child.withdraw(&target);
         }
         return Err(error);
     }
-    finish_promotion(&scan, target_rel, &parent, placed, || {
-        fs_ops::sync_dir(target_abs)?;
-        for name in &names {
-            let child = target_abs.join(name);
-            if fs::symlink_metadata(&child)?.is_dir() {
-                sync_dirs_under(&child)?;
-            }
-        }
-        Ok(())
-    })?;
+    finish_promotion(
+        &scan,
+        target_rel,
+        &parent,
+        &target,
+        placed,
+        Some(target_node),
+    )?;
     let primary_path = format!("{target_rel}/{}", fs_ops::rel_path_text(&scan.primary));
     Ok(DraftPromoteReport {
         name: scan.inspection.name,
@@ -1090,35 +1109,6 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
     use tempfile::TempDir;
-
-    #[test]
-    fn a_single_file_promotion_whose_sync_fails_takes_the_file_back_and_keeps_the_draft() {
-        let root = TempDir::new().unwrap();
-        let drafts = root.path().join(".Drafts");
-        ensure_root(&drafts).unwrap();
-        let draft = create_dir(&drafts, "untitled-1").unwrap();
-        fs::write(draft.abs.join("draft.md"), "text").unwrap();
-        promotion_sync::fail_next(std::io::Error::other("injected sync failure"));
-
-        let error = promote(
-            &drafts,
-            root.path(),
-            &root.path().canonicalize().unwrap(),
-            "untitled-1",
-            "note.md",
-        )
-        .unwrap_err();
-
-        assert!(
-            error.to_string().contains("injected sync failure"),
-            "{error}"
-        );
-        assert!(!root.path().join("note.md").exists());
-        assert_eq!(
-            fs::read_to_string(draft.abs.join("draft.md")).unwrap(),
-            "text"
-        );
-    }
 
     /// Every entry under `root` at any depth, by its root-relative name with
     /// `/` separators, as the directory lists it.
@@ -1532,37 +1522,226 @@ mod tests {
         ("media/pasted.png", "pasted"),
     ];
 
-    #[test]
-    fn a_new_directory_promotion_whose_sync_fails_takes_the_directory_back_and_keeps_the_draft() {
-        let fx = Fixture::new(&NOTE_WITH_MEDIA);
-        promotion_sync::fail_next(std::io::Error::other("injected sync failure"));
+    /// A draft with a directory inside a directory.
+    const NOTE_WITH_NESTED_MEDIA: [(&str, &str); 3] = [
+        ("draft.md", "mine"),
+        ("media/deeper/raw.bin", "raw"),
+        ("media/pasted.png", "pasted"),
+    ];
 
-        let error = fx.promote("notes/bundle").unwrap_err();
+    /// A promotion of `files` to `target`, beside a `notes/keep.txt`, syncs
+    /// exactly the directories `expected` names under the workspace, in that
+    /// order. Then the same promotion with the n-th of those syncs failing,
+    /// for every n: it is taken back, `notes/` holds what it held, and the
+    /// draft is kept.
+    fn promotion_syncs(arm: Arm, files: &[(&str, &str)], target: &str, expected: &[&str]) {
+        let case = format!("{arm:?}, {target}");
+        let _arm = hooks::force(arm);
+        let fx = Fixture::new(files);
+        fs::write(fx.at("notes/keep.txt"), "kept").unwrap();
+        let before = snapshot(&fx.at("notes"));
+        let syncs = hooks::watch_syncs(None);
 
-        assert!(
-            error.to_string().contains("injected sync failure"),
-            "{error}"
-        );
-        assert_eq!(snapshot(&fx.at("notes")), tree(&[]));
-        fx.assert_draft_kept(&NOTE_WITH_MEDIA, "sync");
-        fx.assert_nothing_staged("sync");
+        fx.promote(target).unwrap();
+
+        let want: Vec<_> = expected
+            .iter()
+            .map(|rel| file_identity::dir_at_path(&fx.at(rel)).unwrap().unwrap())
+            .collect();
+        assert_eq!(syncs.synced(), want, "{case}");
+        assert!(!fx.draft.abs.exists(), "{case}: the draft is retired");
+        drop(syncs);
+
+        for fail_at in 0..expected.len() {
+            let case = format!("{case}, sync {fail_at} fails");
+            let fx = Fixture::new(files);
+            fs::write(fx.at("notes/keep.txt"), "kept").unwrap();
+            let syncs = hooks::watch_syncs(Some(fail_at));
+
+            let error = fx.promote(target).unwrap_err();
+
+            assert_eq!(syncs.synced().len(), fail_at + 1, "{case}");
+            assert!(
+                error.to_string().contains("injected sync failure"),
+                "{case}: {error}"
+            );
+            assert_eq!(snapshot(&fx.at("notes")), before, "{case}");
+            fx.assert_draft_kept(files, &case);
+            fx.assert_nothing_staged(&case);
+        }
     }
 
     #[test]
-    fn a_merge_whose_sync_fails_leaves_the_target_as_it_was_and_keeps_the_draft() {
+    fn a_single_file_promotion_syncs_its_parent_alone_and_a_failed_sync_keeps_the_draft() {
+        promotion_syncs(Arm::Native, &NOTE, "notes/note.md", &["notes"]);
+    }
+
+    #[test]
+    fn a_new_directory_promotion_syncs_children_before_parents_and_a_failed_sync_keeps_the_draft() {
+        promotion_syncs(
+            Arm::Native,
+            &NOTE_WITH_NESTED_MEDIA,
+            "notes/bundle",
+            &[
+                "notes/bundle/media/deeper",
+                "notes/bundle/media",
+                "notes/bundle",
+                "notes",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_merge_syncs_what_it_placed_then_its_target_and_a_failed_sync_keeps_the_draft() {
+        promotion_syncs(
+            Arm::Native,
+            &NOTE_WITH_NESTED_MEDIA,
+            "notes",
+            &["notes/media/deeper", "notes/media", "notes"],
+        );
+    }
+
+    fn assert_conflict(error: &ChanError, case: &str) {
+        assert!(
+            matches!(
+                error,
+                ChanError::WriteConflict {
+                    current_mtime_ns: None
+                }
+            ),
+            "{case}: want WriteConflict, got {error:?}"
+        );
+    }
+
+    /// Move `from` to `to` and make an empty directory at `from`, as
+    /// another writer replacing a directory does.
+    fn replace_directory(from: PathBuf, to: PathBuf) -> impl FnOnce() -> std::io::Result<()> {
+        move || {
+            fs::rename(&from, to)?;
+            fs::create_dir(from)
+        }
+    }
+
+    #[test]
+    fn a_single_file_promotion_whose_parent_is_replaced_before_it_settles_keeps_the_draft() {
+        let fx = Fixture::new(&NOTE);
+        let replaced = at(
+            Point::Promoted,
+            replace_directory(fx.at("notes"), fx.at("saved")),
+        );
+
+        let error = fx.promote("notes/note.md").unwrap_err();
+
+        assert!(replaced.get(), "the other writer never acted");
+        assert_conflict(&error, "parent");
+        assert_eq!(snapshot(&fx.at("notes")), tree(&[]));
+        assert_eq!(snapshot(&fx.at("saved")), tree(&[]));
+        fx.assert_draft_kept(&NOTE, "parent");
+        fx.assert_nothing_staged("parent");
+    }
+
+    /// The new directory a promotion published is moved away and replaced
+    /// before the promotion makes it durable: what the promotion placed is
+    /// taken out of the moved directory, which stays where it was moved.
+    fn new_directory_replaced_before_it_settles(arm: Arm, point: Point) {
+        let case = format!("{arm:?}, {point:?}");
+        let _arm = hooks::force(arm);
         let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        let replaced = at(
+            point,
+            replace_directory(fx.at("notes/bundle"), fx.at("notes/moved")),
+        );
+
+        let error = fx.promote("notes/bundle").unwrap_err();
+
+        assert!(replaced.get(), "{case}: the other writer never acted");
+        assert_conflict(&error, &case);
+        assert_eq!(
+            snapshot(&fx.at("notes")),
+            tree(&[("bundle", "/"), ("moved", "/")]),
+            "{case}"
+        );
+        fx.assert_draft_kept(&NOTE_WITH_MEDIA, &case);
+        fx.assert_nothing_staged(&case);
+    }
+
+    #[test]
+    fn a_new_directory_promotion_whose_directory_is_replaced_before_it_settles_keeps_the_draft() {
+        new_directory_replaced_before_it_settles(Arm::Native, Point::Promoted);
+    }
+
+    #[test]
+    fn a_single_file_promotion_whose_file_is_replaced_before_it_settles_keeps_the_draft() {
+        let fx = Fixture::new(&NOTE);
+        let replaced = at(Point::Promoted, {
+            let target = fx.at("notes/note.md");
+            move || {
+                let sibling = target.with_extension("theirs");
+                fs::write(&sibling, "theirs")?;
+                fs::rename(sibling, target)
+            }
+        });
+
+        let error = fx.promote("notes/note.md").unwrap_err();
+
+        assert!(replaced.get(), "the other writer never acted");
+        assert_conflict(&error, "file");
+        assert_eq!(snapshot(&fx.at("notes")), tree(&[("note.md", "theirs")]));
+        fx.assert_draft_kept(&NOTE, "file");
+        fx.assert_nothing_staged("file");
+    }
+
+    /// A directory the promotion placed inside the new one, holding no file
+    /// of its own, is replaced before the promotion makes it durable: only
+    /// its identity tells the settle it is not the directory placed.
+    #[test]
+    fn a_new_directory_promotion_whose_nested_directory_is_replaced_before_it_settles_keeps_the_draft(
+    ) {
+        let fx = Fixture::new(&NOTE_WITH_IMAGE);
+        fs::create_dir(fx.draft.abs.join("empty")).unwrap();
+        let replaced = at(
+            Point::Promoted,
+            replace_directory(fx.at("notes/bundle/empty"), fx.at("notes/bundle/old")),
+        );
+
+        let error = fx.promote("notes/bundle").unwrap_err();
+
+        assert!(replaced.get(), "the other writer never acted");
+        assert_conflict(&error, "nested");
+        assert_eq!(
+            snapshot(&fx.at("notes")),
+            tree(&[("bundle/empty", "/"), ("bundle/old", "/")])
+        );
+        let mut kept = NOTE_WITH_IMAGE.to_vec();
+        kept.push(("empty", "/"));
+        fx.assert_draft_kept(&kept, "nested");
+        fx.assert_nothing_staged("nested");
+    }
+
+    #[test]
+    fn a_merge_whose_target_is_replaced_while_it_publishes_withdraws_from_the_moved_target() {
+        let fx = Fixture::new(&NOTE_WITH_IMAGE);
         fs::write(fx.at("notes/keep.txt"), "kept").unwrap();
-        promotion_sync::fail_next(std::io::Error::other("injected sync failure"));
+        let first = at(Point::Publish, || Ok(()));
+        let replaced = at(Point::Publish, {
+            let (notes, saved) = (fx.at("notes"), fx.at("saved"));
+            move || {
+                replace_directory(notes.clone(), saved)()?;
+                fs::write(notes.join("theirs.txt"), "theirs")
+            }
+        });
 
         let error = fx.promote("notes").unwrap_err();
 
         assert!(
-            error.to_string().contains("injected sync failure"),
-            "{error}"
+            first.get() && replaced.get(),
+            "the other writer never acted"
         );
-        assert_eq!(snapshot(&fx.at("notes")), tree(&[("keep.txt", "kept")]));
-        fx.assert_draft_kept(&NOTE_WITH_MEDIA, "sync");
-        fx.assert_nothing_staged("sync");
+        assert_conflict(&error, "merge");
+        assert_eq!(snapshot(&fx.at("notes")), tree(&[("theirs.txt", "theirs")]));
+        assert_eq!(snapshot(&fx.at("saved")), tree(&[("keep.txt", "kept")]));
+        fx.assert_draft_kept(&NOTE_WITH_IMAGE, "merge");
+        fx.assert_nothing_staged("merge");
     }
 
     /// Forces the arms without the native call, which only Unix has.
@@ -1657,6 +1836,121 @@ mod tests {
                 assert!(!fx.draft.abs.exists(), "{case}: the draft is retired");
                 fx.assert_nothing_staged(&case);
             }
+        }
+
+        #[test]
+        fn a_directory_install_promotion_syncs_children_before_parents_and_a_failed_sync_keeps_the_draft(
+        ) {
+            for arm in [Arm::Link, Arm::Copy] {
+                promotion_syncs(
+                    arm,
+                    &NOTE_WITH_NESTED_MEDIA,
+                    "notes/bundle",
+                    &[
+                        "notes/bundle/media/deeper",
+                        "notes/bundle/media",
+                        "notes/bundle",
+                        "notes",
+                    ],
+                );
+            }
+        }
+
+        #[test]
+        fn a_directory_install_promotion_whose_root_is_replaced_while_it_installs_keeps_the_draft()
+        {
+            new_directory_replaced_before_it_settles(Arm::Link, Point::InstallFile);
+        }
+
+        /// A nested directory the install made is moved away and replaced
+        /// before the install places its files: none of them lands in the
+        /// replacement.
+        #[test]
+        fn a_directory_install_places_no_file_in_a_nested_directory_replaced_after_its_mkdir() {
+            let _arm = hooks::force(Arm::Link);
+            let fx = Fixture::new(&NOTE_WITH_MEDIA);
+            let replaced = at(
+                Point::InstallFile,
+                replace_directory(fx.at("notes/bundle/media"), fx.at("notes/bundle/old")),
+            );
+            // What the replacement holds right after the install, failed or
+            // not: a file placed there and taken back later still landed.
+            let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+            for point in [Point::InstallFailed, Point::Promoted] {
+                hooks::at(point, {
+                    let (seen, media) = (Rc::clone(&seen), fx.at("notes/bundle/media"));
+                    move || {
+                        seen.borrow_mut().push(snapshot(&media));
+                        Ok(())
+                    }
+                });
+            }
+
+            let error = fx.promote("notes/bundle").unwrap_err();
+
+            assert!(replaced.get(), "the other writer never acted");
+            let seen = seen.borrow();
+            assert!(
+                !seen.is_empty() && seen.iter().all(Vec::is_empty),
+                "the replacement held {seen:?}"
+            );
+            assert_conflict(&error, "nested");
+            assert_eq!(
+                snapshot(&fx.at("notes")),
+                tree(&[("bundle/media", "/"), ("bundle/old", "/")])
+            );
+            fx.assert_draft_kept(&NOTE_WITH_MEDIA, "nested");
+            fx.assert_nothing_staged("nested");
+        }
+
+        fn mkfifo(path: &Path) -> std::io::Result<()> {
+            use std::os::unix::ffi::OsStrExt as _;
+            let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+                .map_err(std::io::Error::other)?;
+            // SAFETY: `path` is a NUL-terminated string that outlives the call.
+            if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+
+        /// A FIFO put at the target's parent name after the publication: a
+        /// look that opened it would wait for a writer forever.
+        #[test]
+        fn a_promotion_whose_parent_is_replaced_by_a_fifo_answers_without_blocking() {
+            let fx = Fixture::new(&NOTE);
+            let (notes, saved) = (fx.at("notes"), fx.at("saved"));
+            let (drafts, workspace) = (fx.drafts.clone(), fx.workspace.clone());
+            let (done, answer) = std::sync::mpsc::channel();
+            // On its own thread, so that a promotion blocked on the FIFO
+            // fails the test instead of hanging it.
+            std::thread::spawn(move || {
+                let replaced = at(Point::Promoted, {
+                    let notes = notes.clone();
+                    move || {
+                        fs::rename(&notes, saved)?;
+                        mkfifo(&notes)
+                    }
+                });
+                let result = promote(
+                    &drafts,
+                    &workspace,
+                    &workspace.canonicalize().unwrap(),
+                    "untitled-1",
+                    "notes/note.md",
+                );
+                let _ = done.send((replaced.get(), result));
+            });
+
+            let (replaced, result) = answer
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the promotion blocked on a FIFO at its parent's name");
+
+            assert!(replaced, "the other writer never acted");
+            assert_conflict(&result.unwrap_err(), "fifo");
+            assert_eq!(snapshot(&fx.at("saved")), tree(&[]));
+            fx.assert_draft_kept(&NOTE, "fifo");
         }
 
         #[test]

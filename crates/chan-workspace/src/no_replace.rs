@@ -147,7 +147,7 @@ impl<'a> PrivateStage<'a> {
 /// the native call was installed child by child and its stage removed. On
 /// failure the stage is left for its owner to remove.
 pub(crate) fn publish(dir: &Dir, stage: PrivateStage<'_>, to: &Path) -> io::Result<()> {
-    publish_as(dir, &stage, to, false).map(drop)
+    publish_as(dir, &stage, dir, to, false).map(drop)
 }
 
 /// [`publish`], answering what it exposed so that a caller publishing several
@@ -155,14 +155,32 @@ pub(crate) fn publish(dir: &Dir, stage: PrivateStage<'_>, to: &Path) -> io::Resu
 /// ([`Placed::withdraw`]) when a later one fails, or when what it published
 /// could not be made durable.
 pub(crate) fn publish_tracked(dir: &Dir, stage: PrivateStage<'_>, to: &Path) -> io::Result<Placed> {
-    publish_as(dir, &stage, to, true)
+    publish_as(dir, &stage, dir, to, true)
 }
 
-fn publish_as(dir: &Dir, stage: &PrivateStage<'_>, to: &Path, track: bool) -> io::Result<Placed> {
-    let (from_parent, from_leaf) = split(dir, stage.rel)?;
-    let (to_parent, to_leaf) = split(dir, to)?;
-    let from_dir = from_parent.as_ref().unwrap_or(dir);
-    let to_dir = to_parent.as_ref().unwrap_or(dir);
+/// [`publish_tracked`] with the stage under one handle and the destination
+/// under another, both on one filesystem: `stage` is relative to
+/// `stage_dir`, and `to` and the receipt are relative to `to_dir`.
+pub(crate) fn publish_tracked_into(
+    stage_dir: &Dir,
+    stage: PrivateStage<'_>,
+    to_dir: &Dir,
+    to: &Path,
+) -> io::Result<Placed> {
+    publish_as(stage_dir, &stage, to_dir, to, true)
+}
+
+fn publish_as(
+    stage_dir: &Dir,
+    stage: &PrivateStage<'_>,
+    to_base: &Dir,
+    to: &Path,
+    track: bool,
+) -> io::Result<Placed> {
+    let (from_parent, from_leaf) = split(stage_dir, stage.rel)?;
+    let (to_parent, to_leaf) = split(to_base, to)?;
+    let from_dir = from_parent.as_ref().unwrap_or(stage_dir);
+    let to_dir = to_parent.as_ref().unwrap_or(to_base);
     let ends = Ends {
         from_dir,
         from_leaf,
@@ -174,7 +192,7 @@ fn publish_as(dir: &Dir, stage: &PrivateStage<'_>, to: &Path, track: bool) -> io
     }
     let kind = from_dir.symlink_metadata(from_leaf)?.file_type();
     if kind.is_dir() {
-        publish_dir(dir, &ends, stage.rel, to, track)
+        publish_dir(stage_dir, &ends, stage.rel, to_base, to, track)
     } else if kind.is_file() {
         publish_file(&ends, stage, to, track)
     } else {
@@ -240,9 +258,10 @@ fn publish_file(
 }
 
 fn publish_dir(
-    dir: &Dir,
+    stage_dir: &Dir,
     ends: &Ends<'_>,
     stage: &Path,
+    to_base: &Dir,
     to: &Path,
     track: bool,
 ) -> io::Result<Placed> {
@@ -255,7 +274,9 @@ fn publish_dir(
     match native_arm(ends) {
         Native::Done(result) => {
             result?;
-            Ok(manifest.map_or_else(Placed::nothing, |manifest| manifest.placed_whole(to)))
+            Ok(manifest.map_or_else(Placed::nothing, |manifest| {
+                manifest.placed_whole(ends.to_dir, ends.to_leaf, to)
+            }))
         }
         Native::Unsupported => {
             #[cfg(unix)]
@@ -264,11 +285,11 @@ fn publish_dir(
                     Some(manifest) => manifest,
                     None => install::scan(ends.from_dir, ends.from_leaf)?,
                 };
-                install::install(dir, ends, stage, &manifest, to)
+                install::install(stage_dir, ends, stage, &manifest, to_base, to)
             }
             #[cfg(not(unix))]
             {
-                let _ = (dir, stage, manifest);
+                let _ = (stage_dir, stage, manifest, to_base);
                 Err(no_arm())
             }
         }
@@ -416,6 +437,28 @@ fn in_folder(mut error: MoveError, from: &Path) -> MoveError {
     let folder = from.parent().unwrap_or(Path::new(""));
     error.detached = error.detached.map(|leaf| folder.join(leaf));
     error
+}
+
+/// Sync the directory `dir`, so that the names a publication made in it
+/// survive a crash.
+pub(crate) fn sync_dir(dir: &Dir) -> io::Result<()> {
+    #[cfg(test)]
+    hooks::syncing(dir)?;
+    crate::fs_ops::sync_dir_handle(dir).map_err(|error| io::Error::other(error.to_string()))
+}
+
+/// The error for an entry a publication placed that is no longer where it
+/// was placed, at `path`: another writer moved, replaced or changed it, or
+/// the directory that holds it, before the publication was final.
+pub(crate) fn moved(path: PathBuf) -> io::Error {
+    io::Error::other(install::Moved(path))
+}
+
+/// Whether `error` is a [`moved`] one.
+pub(crate) fn was_moved(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<install::Moved>())
 }
 
 /// The child a directory publication found taken, when it was not the
@@ -608,6 +651,8 @@ pub(crate) mod hooks {
     use std::cell::{Cell, RefCell};
     use std::io;
 
+    use crate::file_identity::NodeId;
+
     /// The first arm an operation is allowed to take.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Arm {
@@ -649,6 +694,9 @@ pub(crate) mod hooks {
         InstallFailed,
         /// A withdrawal, between the look at a placed file and taking it.
         WithdrawLooked,
+        /// A draft promotion, with everything published and nothing yet
+        /// checked or made durable.
+        Promoted,
     }
 
     type Hook = Box<dyn FnOnce() -> io::Result<()>>;
@@ -657,6 +705,62 @@ pub(crate) mod hooks {
         static FORCED: Cell<Arm> = const { Cell::new(Arm::Native) };
         static HOOKS: RefCell<Vec<(Point, Hook)>> = const { RefCell::new(Vec::new()) };
         static NATIVE_RAN: Cell<Option<bool>> = const { Cell::new(None) };
+        static SYNCS: RefCell<Option<SyncLog>> = const { RefCell::new(None) };
+    }
+
+    struct SyncLog {
+        synced: Vec<NodeId>,
+        fail_at: Option<usize>,
+    }
+
+    /// Records the directories synced on this thread while it lives, and
+    /// stops recording when it drops.
+    pub(crate) struct SyncWatch(());
+
+    impl SyncWatch {
+        /// Each directory synced so far, in order, the failed one included.
+        pub(crate) fn synced(&self) -> Vec<NodeId> {
+            SYNCS.with(|log| {
+                log.borrow()
+                    .as_ref()
+                    .map_or_else(Vec::new, |log| log.synced.clone())
+            })
+        }
+    }
+
+    impl Drop for SyncWatch {
+        fn drop(&mut self) {
+            SYNCS.with(|log| *log.borrow_mut() = None);
+        }
+    }
+
+    /// Record every directory [`super::sync_dir`] syncs on this thread from
+    /// now on, and fail the `fail_at`-th of them, counted from 0, with an
+    /// error instead of syncing it.
+    #[must_use = "syncs are recorded until the guard drops"]
+    pub(crate) fn watch_syncs(fail_at: Option<usize>) -> SyncWatch {
+        SYNCS.with(|log| {
+            *log.borrow_mut() = Some(SyncLog {
+                synced: Vec::new(),
+                fail_at,
+            });
+        });
+        SyncWatch(())
+    }
+
+    pub(super) fn syncing(dir: &cap_std::fs::Dir) -> io::Result<()> {
+        let node = crate::file_identity::dir_node(dir)?;
+        SYNCS.with(|log| match log.borrow_mut().as_mut() {
+            Some(log) => {
+                log.synced.push(node);
+                if log.fail_at == Some(log.synced.len() - 1) {
+                    Err(io::Error::other("injected sync failure"))
+                } else {
+                    Ok(())
+                }
+            }
+            None => Ok(()),
+        })
     }
 
     /// Note whether the platform's native call ran, or the platform or the
