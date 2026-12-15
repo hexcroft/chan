@@ -1,7 +1,7 @@
 //! The mobile process's stable CONNECT proxy and retained WireGuard policy.
 
-use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -22,6 +22,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESPONSE_HEAD: usize = 16 * 1024;
 /// The launcher's words for a tunnel whose driver has stopped.
 const STOPPED: &str = "stopped; connect the gateway again";
+/// Generic refusal for destinations routed through another gateway so remote
+/// pages do not observe sibling gateway identifiers.
+const CONFLICTING_OWNER: &str = "WireGuard: destination is routed by another gateway";
 static NATIVE_PROXY: OnceLock<url::Url> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +198,7 @@ pub(crate) fn configured(gateway: &Gateway) -> bool {
 pub(crate) struct Prepared {
     pub(crate) protection: WireguardProtection,
     configs: Result<Vec<IngressConfig>, String>,
+    manual_no_hosts: bool,
 }
 
 impl Prepared {
@@ -269,6 +273,7 @@ impl IngressConfig {
 /// Learn policy even when the private key cannot be loaded. Never derive a
 /// wildcard from discovery's gateway-wide namespace: other nodes stay public.
 pub(crate) fn prepare(gateway: &Gateway) -> Prepared {
+    let manual_no_hosts = gateway.wireguard.is_some() && gateway.wireguard_hosts.is_empty();
     let mut protection = gateway.wireguard_protection.clone();
     let configs = (|| {
         if gateway.wireguard.is_some() && gateway.wireguard_enrollment.is_some() {
@@ -353,6 +358,7 @@ pub(crate) fn prepare(gateway: &Gateway) -> Prepared {
     Prepared {
         protection,
         configs,
+        manual_no_hosts,
     }
 }
 
@@ -396,10 +402,41 @@ fn host_routes(hosts: &[crate::config::WireguardHost]) -> Vec<HostRoute> {
         .collect()
 }
 
-#[cfg(test)]
 fn next_ingress_instance() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+static NEXT_REFRESH_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CLAIM_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_refresh_id() -> u64 {
+    NEXT_REFRESH_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn next_claim_id() -> u64 {
+    NEXT_CLAIM_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Identifies a caller or recovery worker that owns retry claims on an
+/// in-flight tunnel refresh so overlapping waits release only their own claims.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct RefreshOwner(u64);
+
+impl RefreshOwner {
+    pub(crate) const GATEWAY_DIRECT: Self = Self(0);
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const INGRESS_DIRECT: Self = Self(u64::MAX);
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn for_job(job_id: u64) -> Self {
+        Self(job_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_owner(id: u64) -> Self {
+        Self(id)
+    }
 }
 
 type RefreshResult = Shared<BoxFuture<'static, Result<(), String>>>;
@@ -428,18 +465,17 @@ impl From<RefreshError> for String {
 }
 
 /// A tunnel refresh of this foreground period, shared by every recovery
-/// that waits on it. A waiter that gives up leaves it running, so the next
-/// waiter joins it instead of restarting the tunnel's handshake; an answer
-/// is kept until its gateway's refresh succeeds, and a background aborts
-/// it.
+/// that waits on it. Active callers hold per-attempt claim ids and timed-out
+/// retries hold owner claims so overlapping completions never discard another
+/// caller's answer, while unclaimed late answers are never reused.
 #[derive(Clone)]
 struct InflightRefresh {
+    refresh_id: u64,
     result: RefreshResult,
     task: tokio::task::AbortHandle,
-    /// Still running when its gateway's refresh succeeded without it. A
-    /// later answer then belongs to no recovery and is not reused; a
-    /// recovery that joins it while it runs claims it again.
-    superseded: bool,
+    partial_deadline: tokio::time::Instant,
+    active_claims: BTreeMap<u64, RefreshOwner>,
+    retry_claims: BTreeSet<RefreshOwner>,
 }
 
 impl InflightRefresh {
@@ -447,6 +483,15 @@ impl InflightRefresh {
     /// seen it yet.
     fn answer(&self) -> Option<Result<(), String>> {
         self.result.clone().now_or_never()
+    }
+
+    fn has_any_claim(&self) -> bool {
+        !self.active_claims.is_empty() || !self.retry_claims.is_empty()
+    }
+
+    fn is_claimed_by(&self, owner: RefreshOwner) -> bool {
+        self.retry_claims.contains(&owner)
+            || self.active_claims.values().any(|active| *active == owner)
     }
 }
 
@@ -456,7 +501,6 @@ struct Ingress {
     fingerprint: [u8; 32],
     route: ProxyRoute,
     refresh: Option<InflightRefresh>,
-    #[cfg(test)]
     instance: u64,
     #[cfg(test)]
     test_closed: bool,
@@ -472,15 +516,24 @@ impl Ingress {
     }
 }
 
+#[derive(Clone)]
+struct IngressRefusal {
+    id: String,
+    reason: String,
+    hosts: Vec<HostRoute>,
+}
+
 #[derive(Clone, Default)]
 struct Row {
     routes: Vec<Ingress>,
     protection: WireguardProtection,
-    refusal: Option<String>,
+    enabled: bool,
+    gateway_refusal: Option<String>,
     configured: bool,
+    manual_no_hosts: bool,
     suspended: bool,
     order: u64,
-    ingress_refusals: Vec<(String, String)>,
+    ingress_refusals: Vec<IngressRefusal>,
 }
 
 #[derive(Clone, Default)]
@@ -489,6 +542,13 @@ struct Policy {
     retained: WireguardProtection,
     retiring: Vec<(String, CancellationToken)>,
     next_order: u64,
+}
+
+#[cfg(test)]
+pub(crate) struct ScriptedRefreshStep {
+    pub(crate) started: Option<Arc<tokio::sync::Notify>>,
+    pub(crate) gate: Option<Arc<tokio::sync::Semaphore>>,
+    pub(crate) result: Result<(), String>,
 }
 
 pub(crate) struct Fabric {
@@ -515,6 +575,20 @@ pub(crate) struct Fabric {
     /// The stand-in refresh answers `Err` instead of `Ok`.
     #[cfg(test)]
     pub(crate) refresh_fails: std::sync::atomic::AtomicBool,
+    /// Per-ingress scripted stand-in steps consulted ahead of `refresh_gate`.
+    #[cfg(test)]
+    pub(crate) refresh_scripts:
+        Mutex<HashMap<String, std::collections::VecDeque<ScriptedRefreshStep>>>,
+    /// Tunnel refreshes started, keyed by full ingress id.
+    #[cfg(test)]
+    pub(crate) per_ingress_calls: Mutex<HashMap<String, u64>>,
+    /// Injected `Tunnel::start` failures keyed by full ingress id.
+    #[cfg(test)]
+    pub(crate) start_failures: Mutex<HashMap<String, String>>,
+    /// One-shot barrier paused after a wait succeeds and before policy release.
+    #[cfg(test)]
+    pub(crate) post_answer_barrier:
+        Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>>,
     /// A gateway recovery's first backoff, in place of the production one.
     #[cfg(test)]
     pub(crate) first_recovery_backoff: Mutex<Option<Duration>>,
@@ -556,6 +630,14 @@ impl Fabric {
             }),
             #[cfg(test)]
             refresh_fails: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            refresh_scripts: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            per_ingress_calls: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            start_failures: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            post_answer_barrier: Mutex::new(None),
             #[cfg(test)]
             first_recovery_backoff: Mutex::new(None),
             #[cfg(test)]
@@ -725,7 +807,9 @@ impl Fabric {
         });
         let mut row = Row {
             protection: prepared.protection,
+            enabled: gateway.enabled,
             configured: configured(gateway),
+            manual_no_hosts: prepared.manual_no_hosts,
             order: previous.order,
             suspended: previous.suspended,
             ..Row::default()
@@ -742,7 +826,7 @@ impl Fabric {
                 Ok(configs)
             }
         }) {
-            Err(reason) => row.refusal = Some(reason),
+            Err(reason) => row.gateway_refusal = Some(reason),
             Ok(configs) => {
                 let _runtime = self.runtime.enter();
                 for next in configs {
@@ -761,7 +845,15 @@ impl Fabric {
                             );
                         }
                     }
-                    match Tunnel::start(next.config) {
+                    #[cfg(test)]
+                    let start_override = self.start_failures.lock().unwrap().get(&next.id).cloned();
+                    #[cfg(not(test))]
+                    let start_override: Option<String> = None;
+                    let started = match start_override {
+                        Some(error) => Err(error),
+                        None => Tunnel::start(next.config).map_err(|error| error.to_string()),
+                    };
+                    match started {
                         Ok(tunnel) => row.routes.push(Ingress {
                             id: next.id,
                             fingerprint: next.fingerprint,
@@ -770,22 +862,26 @@ impl Fabric {
                                 hosts: next.hosts,
                             },
                             refresh: None,
-                            #[cfg(test)]
                             instance: next_ingress_instance(),
                             #[cfg(test)]
                             test_closed: false,
                         }),
                         Err(error) => {
                             let reason = format!("WireGuard: {}: {error}", next.id);
-                            row.refusal = Some(reason.clone());
-                            row.ingress_refusals.push((next.id, reason));
+                            row.ingress_refusals.push(IngressRefusal {
+                                id: next.id,
+                                reason,
+                                hosts: next.hosts,
+                            });
                         }
                     }
                 }
             }
         }
-        // Unpark once the fabric is back in the foreground and this gateway reconciles cleanly.
-        if !globally_suspended && gateway.enabled && row.refusal.is_none() {
+        // Unpark once the fabric is back in the foreground and this gateway has
+        // no whole-gateway refusal, so healthy siblings remain usable when one
+        // ingress fails to start.
+        if !globally_suspended && gateway.enabled && row.gateway_refusal.is_none() {
             row.suspended = false;
         }
         policy.rows.insert(gateway.id.clone(), row);
@@ -801,10 +897,12 @@ impl Fabric {
         let globally_suspended = self.lifecycle.load(Ordering::Acquire) & 1 != 0;
         if let Some(row) = policy.rows.get_mut(id) {
             row.routes.clear();
+            row.ingress_refusals.clear();
+            row.enabled = false;
             if !globally_suspended {
                 row.suspended = false;
             }
-            row.refusal = Some("WireGuard: disconnected".into());
+            row.gateway_refusal = Some("WireGuard: disconnected".into());
         }
         self.publish(&mut policy, id)?;
         *current = policy;
@@ -928,83 +1026,334 @@ impl Fabric {
     }
 
     /// Refresh every ingress of a gateway in parallel without discarding
-    /// live streams. `Ok` when every ingress's tunnel answered, through its
-    /// new sockets, a handshake the refresh sent or adopted, or when `wait`
-    /// ends with at least one answered and none failed; the others keep
-    /// refreshing, and a later recovery joins them. A gateway without
-    /// WireGuard answers `Ok` at once. Refused while the app is in the
-    /// background.
+    /// live streams. Delegates to [`Self::refresh_gateway_for_origin`] for
+    /// gateway-wide callers.
     pub(crate) async fn refresh_gateway(
         &self,
         id: &str,
         wait: Duration,
     ) -> Result<(), RefreshError> {
+        self.refresh_gateway_for_origin(id, None, wait, RefreshOwner::GATEWAY_DIRECT)
+            .await
+    }
+
+    /// Refresh the tunnel route for `origin` (or every ingress of the gateway
+    /// when `origin` is `None`) without discarding live streams. Non-target
+    /// live routes are warmed in the background without blocking readiness for
+    /// the requested page.
+    pub(crate) async fn refresh_gateway_for_origin(
+        &self,
+        id: &str,
+        origin: Option<&str>,
+        wait: Duration,
+        owner: RefreshOwner,
+    ) -> Result<(), RefreshError> {
         let failed = |error: &str| RefreshError::Failed(error.into());
-        #[cfg(test)]
-        {
-            self.refresh_attempts.fetch_add(1, Ordering::Relaxed);
-            if self.fail_refresh.load(Ordering::Relaxed) {
-                return Err(failed("WireGuard: test refresh failed"));
-            }
-        }
-        let refreshes = {
+        let claim_id = next_claim_id();
+
+        let plan = {
             let mut policy = self.policy.lock().unwrap();
             // `suspend` moves the lifecycle under this lock.
-            if self.lifecycle.load(Ordering::Acquire) & 1 != 0 {
+            let start_lifecycle = self.lifecycle.load(Ordering::Acquire);
+            if start_lifecycle & 1 != 0 {
                 return Err(failed(
                     "WireGuard: no tunnel refresh while the app is in the background",
                 ));
             }
-            let row = policy
-                .rows
-                .get_mut(id)
-                .ok_or_else(|| failed("WireGuard: gateway route is missing"))?;
+            let Some(row) = policy.rows.get(id) else {
+                return Err(failed("WireGuard: gateway route is missing"));
+            };
+            if !row.enabled {
+                return Err(failed(
+                    row.gateway_refusal
+                        .as_deref()
+                        .unwrap_or("WireGuard: disconnected"),
+                ));
+            }
             if !row.configured {
                 return Ok(());
             }
-            if row.routes.is_empty() {
-                return Err(failed("WireGuard: no active ingress to refresh"));
-            }
-            row.routes
-                .iter_mut()
-                .map(|ingress| self.join_refresh(ingress))
-                .collect::<Vec<_>>()
-        };
-        let total = refreshes.len();
-        let mut answers = refreshes
-            .into_iter()
-            .collect::<futures::stream::FuturesUnordered<_>>();
-        let deadline = tokio::time::sleep(wait);
-        tokio::pin!(deadline);
-        let mut answered = 0;
-        loop {
-            // Answers first: an answer ready at the deadline counts.
-            tokio::select! {
-                biased;
-                answer = futures::StreamExt::next(&mut answers) => match answer {
-                    Some(Ok(())) => answered += 1,
-                    Some(Err(error)) => return Err(RefreshError::Failed(error)),
-                    None => break,
-                },
-                () = &mut deadline => {
-                    if answered == 0 {
-                        return Err(RefreshError::TimedOut);
+
+            if let Some(target_origin) = origin {
+                let target = resolve_target_ingress(&policy, id, target_origin, true);
+                let target_idx = match &target {
+                    TargetIngress::Ingress { idx, .. }
+                    | TargetIngress::ManualDns(ManualDnsTarget::Live { idx, .. }) => Some(*idx),
+                    _ => None,
+                };
+                let Some(row) = policy.rows.get_mut(id) else {
+                    return Err(failed("WireGuard: gateway route is missing"));
+                };
+                // Warm live sibling routes before any early return so a wake
+                // on a public page or unavailable target still refreshes live
+                // gateway tunnels without blocking the page's own outcome.
+                if !row.suspended && row.gateway_refusal.is_none() {
+                    for (idx, ingress) in row.routes.iter_mut().enumerate() {
+                        if Some(idx) != target_idx && !ingress.is_closed() {
+                            self.warm_refresh(ingress, wait);
+                        }
                     }
-                    tracing::warn!(gateway = %id, answered, total, "gateway refresh answered by some ingresses; the rest keep refreshing");
-                    break;
+                }
+                let idx = match target {
+                    TargetIngress::NoRow => {
+                        return Err(failed("WireGuard: gateway route is missing"));
+                    }
+                    TargetIngress::Unprotected => return Ok(()),
+                    TargetIngress::Invalid(reason) => return Err(RefreshError::Failed(reason)),
+                    TargetIngress::ConflictingOwner => return Err(failed(CONFLICTING_OWNER)),
+                    TargetIngress::Closed | TargetIngress::ManualDns(ManualDnsTarget::Closed) => {
+                        return Err(RefreshError::Failed(format!("WireGuard: {STOPPED}")));
+                    }
+                    TargetIngress::Missing(reason)
+                    | TargetIngress::ManualDns(ManualDnsTarget::Missing(reason)) => {
+                        return Err(RefreshError::Failed(reason));
+                    }
+                    TargetIngress::Ingress { idx, .. }
+                    | TargetIngress::ManualDns(ManualDnsTarget::Live { idx, .. }) => idx,
+                };
+                self.capability().map_err(RefreshError::Failed)?;
+                if row.suspended {
+                    return Err(failed("WireGuard: waiting for foreground recovery"));
+                }
+                #[cfg(test)]
+                {
+                    self.refresh_attempts.fetch_add(1, Ordering::Relaxed);
+                    if self.fail_refresh.load(Ordering::Relaxed) {
+                        return Err(failed("WireGuard: test refresh failed"));
+                    }
+                }
+                let claimed = self.claim_refresh(&mut row.routes[idx], wait, claim_id, owner);
+                RefreshPlan::Targeted {
+                    claimed,
+                    start_lifecycle,
+                }
+            } else {
+                let Some(row) = policy.rows.get_mut(id) else {
+                    return Err(failed("WireGuard: gateway route is missing"));
+                };
+                if let Some(reason) = &row.gateway_refusal {
+                    return Err(RefreshError::Failed(reason.clone()));
+                }
+                self.capability().map_err(RefreshError::Failed)?;
+                if row.suspended {
+                    return Err(failed("WireGuard: waiting for foreground recovery"));
+                }
+                if row.routes.is_empty() {
+                    let reason = row
+                        .ingress_refusals
+                        .last()
+                        .map(|refusal| refusal.reason.clone())
+                        .unwrap_or_else(|| "WireGuard: no active ingress to refresh".into());
+                    return Err(RefreshError::Failed(reason));
+                }
+                #[cfg(test)]
+                {
+                    self.refresh_attempts.fetch_add(1, Ordering::Relaxed);
+                    if self.fail_refresh.load(Ordering::Relaxed) {
+                        return Err(failed("WireGuard: test refresh failed"));
+                    }
+                }
+                let claimed = row
+                    .routes
+                    .iter_mut()
+                    .map(|ingress| self.claim_refresh(ingress, wait, claim_id, owner))
+                    .collect();
+                RefreshPlan::GatewayWide {
+                    claimed,
+                    start_lifecycle,
+                }
+            }
+        };
+
+        let (start_lifecycle, total, claimed_pairs, wait_result) = match plan {
+            RefreshPlan::Targeted {
+                claimed,
+                start_lifecycle,
+            } => {
+                let pair = (claimed.instance, claimed.refresh_id);
+                let mut guard = ClaimGuard::new(&self.policy, id, claim_id, vec![pair]);
+                let outcome = drive_targeted_wait(claimed.result, wait)
+                    .await
+                    .map(|()| vec![pair]);
+                (
+                    start_lifecycle,
+                    1usize,
+                    guard.take_or_finish(&outcome, self, owner, start_lifecycle),
+                    outcome,
+                )
+            }
+            RefreshPlan::GatewayWide {
+                claimed,
+                start_lifecycle,
+            } => {
+                let total = claimed.len();
+                let pairs = claimed
+                    .iter()
+                    .map(|item| (item.instance, item.refresh_id))
+                    .collect::<Vec<_>>();
+                let mut guard = ClaimGuard::new(&self.policy, id, claim_id, pairs);
+                let outcome = drive_gateway_wide_wait(claimed, wait).await;
+                (
+                    start_lifecycle,
+                    total,
+                    guard.take_or_finish(&outcome, self, owner, start_lifecycle),
+                    outcome,
+                )
+            }
+        };
+
+        let answered_pairs = wait_result?;
+        let mut guard = ClaimGuard::new(&self.policy, id, claim_id, claimed_pairs);
+
+        #[cfg(test)]
+        {
+            let barrier = self.post_answer_barrier.lock().unwrap().take();
+            if let Some((reached, release)) = barrier {
+                reached.notify_one();
+                let _ = release.acquire().await;
+            }
+        }
+
+        guard.disarm();
+        {
+            let mut policy = self.policy.lock().unwrap();
+            if let Some(row) = policy.rows.get_mut(id) {
+                for &(instance, refresh_id) in &guard.claimed {
+                    let Some(ingress) = row.routes.iter_mut().find(|r| r.instance == instance)
+                    else {
+                        continue;
+                    };
+                    let Some(refresh) = &mut ingress.refresh else {
+                        continue;
+                    };
+                    if refresh.refresh_id != refresh_id {
+                        continue;
+                    }
+                    refresh.active_claims.remove(&claim_id);
+                    refresh.retry_claims.remove(&owner);
+                    clear_if_answered_and_unclaimed(ingress);
+                }
+            }
+            if self.lifecycle.load(Ordering::Acquire) != start_lifecycle {
+                return Err(failed("WireGuard: tunnel refresh superseded by suspend"));
+            }
+            if let Some(target_origin) = origin {
+                let expected_instance = guard.claimed.first().map(|(instance, _)| *instance);
+                let still_matches = match resolve_target_ingress(&policy, id, target_origin, true) {
+                    TargetIngress::Ingress { idx, instance }
+                    | TargetIngress::ManualDns(ManualDnsTarget::Live { idx, instance }) => {
+                        Some(instance) == expected_instance
+                            && policy
+                                .rows
+                                .get(id)
+                                .and_then(|row| row.routes.get(idx))
+                                .is_some_and(|ingress| !ingress.is_closed())
+                    }
+                    _ => false,
+                };
+                if !still_matches {
+                    return Err(failed("WireGuard: ingress route changed during refresh"));
+                }
+            } else {
+                let any_live_answered = policy.rows.get(id).is_some_and(|row| {
+                    answered_pairs.iter().any(|(instance, _)| {
+                        row.routes
+                            .iter()
+                            .any(|ingress| ingress.instance == *instance && !ingress.is_closed())
+                    })
+                });
+                if !any_live_answered {
+                    return Err(failed("WireGuard: ingress route changed during refresh"));
                 }
             }
         }
-        self.release_refreshes(id);
-        tracing::info!(gateway = %id, answered, total, "gateway ingress refresh authenticated");
+
+        let answered = answered_pairs.len();
+        if origin.is_none() && answered < total {
+            tracing::warn!(
+                gateway = %id,
+                answered,
+                total,
+                "gateway refresh answered by some ingresses; the rest keep refreshing"
+            );
+        }
+        tracing::info!(
+            gateway = %id,
+            answered,
+            total,
+            "gateway ingress refresh authenticated"
+        );
         Ok(())
     }
 
     /// Resolves once the gateway has a refresh answered for the next
-    /// attempt to join and none failed; at once when one already is. A
-    /// failed refresh leaves it pending, so a retry keeps its backoff. A
-    /// superseded refresh is no recovery's, and does not count.
+    /// attempt to join and none failed; at once when one already is.
     pub(crate) async fn refresh_answered(&self, id: &str) {
+        self.refresh_answered_for_origin(id, None, RefreshOwner::GATEWAY_DIRECT)
+            .await;
+    }
+
+    /// Resolves once a refresh claimed by `owner` for `origin` (or any ingress
+    /// of `id` when `origin` is `None`) has answered without error; a failed
+    /// refresh keeps waiting so retries preserve their backoff.
+    pub(crate) async fn refresh_answered_for_origin(
+        &self,
+        id: &str,
+        origin: Option<&str>,
+        owner: RefreshOwner,
+    ) {
+        if let Some(target_origin) = origin {
+            let mut expected_instance: Option<u64> = None;
+            loop {
+                let state = {
+                    let policy = self.policy.lock().unwrap();
+                    match resolve_target_ingress(&policy, id, target_origin, true) {
+                        TargetIngress::Unprotected => return,
+                        TargetIngress::Ingress { idx, instance }
+                        | TargetIngress::ManualDns(ManualDnsTarget::Live { idx, instance }) => {
+                            if let Some(prev) = expected_instance {
+                                if prev != instance {
+                                    None
+                                } else {
+                                    policy
+                                        .rows
+                                        .get(id)
+                                        .and_then(|row| row.routes.get(idx))
+                                        .and_then(|ingress| ingress.refresh.as_ref())
+                                        .filter(|refresh| refresh.is_claimed_by(owner))
+                                        .map(|refresh| (refresh.answer(), refresh.result.clone()))
+                                }
+                            } else {
+                                expected_instance = Some(instance);
+                                policy
+                                    .rows
+                                    .get(id)
+                                    .and_then(|row| row.routes.get(idx))
+                                    .and_then(|ingress| ingress.refresh.as_ref())
+                                    .filter(|refresh| refresh.is_claimed_by(owner))
+                                    .map(|refresh| (refresh.answer(), refresh.result.clone()))
+                            }
+                        }
+                        TargetIngress::NoRow
+                        | TargetIngress::Invalid(_)
+                        | TargetIngress::Closed
+                        | TargetIngress::Missing(_)
+                        | TargetIngress::ConflictingOwner
+                        | TargetIngress::ManualDns(
+                            ManualDnsTarget::Closed | ManualDnsTarget::Missing(_),
+                        ) => None,
+                    }
+                };
+                match state {
+                    Some((Some(Ok(())), _)) => return,
+                    Some((Some(Err(_)), _)) | None => return futures::future::pending().await,
+                    Some((None, result)) => {
+                        let _ = result.await;
+                    }
+                }
+            }
+        }
+
         loop {
             let refreshes = self
                 .policy
@@ -1016,7 +1365,7 @@ impl Fabric {
                     row.routes
                         .iter()
                         .filter_map(|ingress| ingress.refresh.clone())
-                        .filter(|refresh| !refresh.superseded)
+                        .filter(|refresh| refresh.is_claimed_by(owner))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -1027,7 +1376,7 @@ impl Fabric {
             if answers.iter().any(|answer| matches!(answer, Some(Err(_)))) {
                 return futures::future::pending().await;
             }
-            if answers.iter().any(Option::is_some) {
+            if answers.iter().any(|answer| matches!(answer, Some(Ok(())))) {
                 return;
             }
             if refreshes.is_empty() {
@@ -1039,23 +1388,34 @@ impl Fabric {
         }
     }
 
-    /// The ingress's refresh: the one running, or the one answered for a
-    /// recovery of this foreground period; a new one when there is none, it
-    /// failed, or its answer came after it was superseded.
-    fn join_refresh(&self, ingress: &mut Ingress) -> RefreshResult {
-        if let Some(current) = &mut ingress.refresh {
-            match current.answer() {
-                None => {
-                    current.superseded = false;
-                    return current.result.clone();
-                }
-                Some(Ok(())) if !current.superseded => return current.result.clone(),
-                Some(_) => {}
+    /// Release retry claims held by `owner` across `id`'s ingresses when a
+    /// recovery worker exits, clearing answered refreshes that have no other
+    /// remaining owners.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn release_owner_claims(&self, id: &str, owner: RefreshOwner) {
+        let mut policy = self.policy.lock().unwrap();
+        let Some(row) = policy.rows.get_mut(id) else {
+            return;
+        };
+        for ingress in &mut row.routes {
+            let Some(refresh) = &mut ingress.refresh else {
+                continue;
+            };
+            if refresh.retry_claims.remove(&owner) {
+                clear_if_answered_and_unclaimed(ingress);
             }
         }
+    }
+
+    fn spawn_inflight_refresh(
+        &self,
+        ingress: &Ingress,
+        wait: Duration,
+        claim: Option<(u64, RefreshOwner)>,
+    ) -> InflightRefresh {
         let task = self
             .runtime
-            .spawn(self.start_refresh(ingress.route.tunnel.clone()));
+            .spawn(self.start_refresh(&ingress.id, ingress.route.tunnel.clone()));
         let abort = task.abort_handle();
         let result = async move {
             task.await
@@ -1063,38 +1423,109 @@ impl Fabric {
         }
         .boxed()
         .shared();
-        ingress.refresh = Some(InflightRefresh {
-            result: result.clone(),
+        let mut active_claims = BTreeMap::new();
+        if let Some((claim_id, owner)) = claim {
+            active_claims.insert(claim_id, owner);
+        }
+        InflightRefresh {
+            refresh_id: next_refresh_id(),
+            result,
             task: abort,
-            superseded: false,
-        });
-        result
-    }
-
-    /// Once the gateway's refresh succeeded, forget its answered refreshes,
-    /// so the next recovery refreshes again, and mark the running ones
-    /// superseded: a later recovery joins them, but their answers are not
-    /// kept for it.
-    fn release_refreshes(&self, id: &str) {
-        if let Some(row) = self.policy.lock().unwrap().rows.get_mut(id) {
-            for ingress in &mut row.routes {
-                let Some(refresh) = &mut ingress.refresh else {
-                    continue;
-                };
-                if refresh.answer().is_some() {
-                    ingress.refresh = None;
-                } else {
-                    refresh.superseded = true;
-                }
-            }
+            partial_deadline: tokio::time::Instant::now() + wait,
+            active_claims,
+            retry_claims: BTreeSet::new(),
         }
     }
 
-    fn start_refresh(&self, tunnel: Tunnel) -> BoxFuture<'static, Result<(), String>> {
+    /// Start an unclaimed background refresh when none is running or answered
+    /// for this foreground period. Existing running refreshes and answered
+    /// refreshes keep their claims and deadlines untouched.
+    fn warm_refresh(&self, ingress: &mut Ingress, wait: Duration) {
+        if let Some(current) = &ingress.refresh {
+            match current.answer() {
+                None | Some(Ok(())) => return,
+                Some(Err(_)) => {}
+            }
+        }
+        ingress.refresh = Some(self.spawn_inflight_refresh(ingress, wait, None));
+    }
+
+    /// Join an in-flight refresh or a claimed kept answer, or start a fresh
+    /// refresh when there is none, it failed, or it is an unclaimed late answer.
+    fn claim_refresh(
+        &self,
+        ingress: &mut Ingress,
+        wait: Duration,
+        claim_id: u64,
+        owner: RefreshOwner,
+    ) -> ClaimedRefresh {
+        if let Some(current) = &mut ingress.refresh {
+            match current.answer() {
+                None => {
+                    current.active_claims.insert(claim_id, owner);
+                    return ClaimedRefresh {
+                        instance: ingress.instance,
+                        refresh_id: current.refresh_id,
+                        result: current.result.clone(),
+                        partial_deadline: current.partial_deadline,
+                    };
+                }
+                Some(Ok(())) if current.has_any_claim() => {
+                    current.active_claims.insert(claim_id, owner);
+                    return ClaimedRefresh {
+                        instance: ingress.instance,
+                        refresh_id: current.refresh_id,
+                        result: current.result.clone(),
+                        partial_deadline: current.partial_deadline,
+                    };
+                }
+                Some(_) => {}
+            }
+        }
+        let refresh = self.spawn_inflight_refresh(ingress, wait, Some((claim_id, owner)));
+        let claimed = ClaimedRefresh {
+            instance: ingress.instance,
+            refresh_id: refresh.refresh_id,
+            result: refresh.result.clone(),
+            partial_deadline: refresh.partial_deadline,
+        };
+        ingress.refresh = Some(refresh);
+        claimed
+    }
+
+    fn start_refresh(
+        &self,
+        ingress_id: &str,
+        tunnel: Tunnel,
+    ) -> BoxFuture<'static, Result<(), String>> {
         #[cfg(test)]
         {
             self.refresh_calls.fetch_add(1, Ordering::AcqRel);
+            *self
+                .per_ingress_calls
+                .lock()
+                .unwrap()
+                .entry(ingress_id.to_string())
+                .or_insert(0) += 1;
             if !self.real_refresh.load(Ordering::Acquire) {
+                let scripted = self
+                    .refresh_scripts
+                    .lock()
+                    .unwrap()
+                    .get_mut(ingress_id)
+                    .and_then(std::collections::VecDeque::pop_front);
+                if let Some(step) = scripted {
+                    return async move {
+                        if let Some(started) = step.started {
+                            started.notify_one();
+                        }
+                        if let Some(gate) = step.gate {
+                            let _ = gate.acquire().await;
+                        }
+                        step.result
+                    }
+                    .boxed();
+                }
                 let gate = Arc::clone(&self.refresh_gate.lock().unwrap());
                 let fails = self.refresh_fails.load(Ordering::Acquire);
                 return async move {
@@ -1107,34 +1538,28 @@ impl Fabric {
                 .boxed();
             }
         }
+        #[cfg(not(test))]
+        let _ = ingress_id;
         refresh_tunnel(tunnel).boxed()
     }
 
     pub(crate) fn require_destination(&self, id: &str, origin: &str) -> Result<(), String> {
         let policy = self.policy.lock().unwrap();
+        let target = resolve_target_ingress(&policy, id, origin, true);
+        match target {
+            TargetIngress::NoRow => {
+                return Err("WireGuard: gateway transport is no longer available".into());
+            }
+            TargetIngress::Invalid(reason) => return Err(reason),
+            TargetIngress::Unprotected | TargetIngress::ManualDns(_) => return Ok(()),
+            TargetIngress::Ingress { .. }
+            | TargetIngress::Closed
+            | TargetIngress::Missing(_)
+            | TargetIngress::ConflictingOwner => {}
+        }
         let Some(row) = policy.rows.get(id) else {
             return Err("WireGuard: gateway transport is no longer available".into());
         };
-        let url = url::Url::parse(origin).map_err(|error| error.to_string())?;
-        let host = url.host_str().ok_or("WireGuard: destination has no host")?;
-        let address = match url.host() {
-            Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
-            Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
-            _ => None,
-        };
-        let protected = row.protection.is_empty()
-            || row
-                .protection
-                .hosts
-                .iter()
-                .any(|pattern| host_matches(pattern, host))
-            || address.is_some_and(|ip| {
-                crate::wireguard_keys::cidrs(&row.protection.networks)
-                    .is_some_and(|nets| nets.iter().any(|net| protected_address(net, ip)))
-            });
-        if !row.configured || !protected {
-            return Ok(());
-        }
         self.capability()?;
         if row.suspended {
             return Err("WireGuard: waiting for foreground recovery".into());
@@ -1146,44 +1571,15 @@ impl Fabric {
         {
             return Err("WireGuard: previous connections are still closing".into());
         }
-        if row.routes.iter().any(|route| {
-            !route.is_closed()
-                && route
-                    .route
-                    .hosts
-                    .iter()
-                    .any(|mapped| host_matches(&mapped.name, host))
-        }) {
-            return Ok(());
-        }
-        if row.routes.iter().any(|route| {
-            route.is_closed()
-                && route
-                    .route
-                    .hosts
-                    .iter()
-                    .any(|mapped| host_matches(&mapped.name, host))
-        }) {
-            return Err(format!("WireGuard: {STOPPED}"));
-        }
-        if row
-            .protection
-            .hosts
-            .iter()
-            .any(|pattern| host_matches(pattern, host))
-        {
-            return Err(row
-                .refusal
-                .clone()
-                .unwrap_or_else(|| "WireGuard: no active ingress for this destination".into()));
-        }
-        match &row.refusal {
-            Some(reason) => Err(reason.clone()),
-            None if row.routes.iter().any(|route| !route.is_closed()) => Ok(()),
-            None if row.routes.iter().any(Ingress::is_closed) => {
-                Err(format!("WireGuard: {STOPPED}"))
-            }
-            None => Err("WireGuard: no active ingress".into()),
+        match target {
+            TargetIngress::Ingress { .. } => Ok(()),
+            TargetIngress::Closed => Err(format!("WireGuard: {STOPPED}")),
+            TargetIngress::Missing(reason) => Err(reason),
+            TargetIngress::ConflictingOwner => Err(CONFLICTING_OWNER.into()),
+            TargetIngress::NoRow
+            | TargetIngress::Invalid(_)
+            | TargetIngress::Unprotected
+            | TargetIngress::ManualDns(_) => unreachable!("handled above"),
         }
     }
 
@@ -1220,13 +1616,14 @@ impl Fabric {
                 .into(),
             })
             .collect();
-        ingresses.extend(row.ingress_refusals.iter().map(|(ingress, reason)| {
+        ingresses.extend(row.ingress_refusals.iter().map(|refusal| {
             chan_server::WireguardIngressStatus {
-                id: ingress
+                id: refusal
+                    .id
                     .strip_prefix(&format!("{id}/"))
-                    .unwrap_or(ingress)
+                    .unwrap_or(&refusal.id)
                     .to_string(),
-                status: reason.clone(),
+                status: refusal.reason.clone(),
             }
         }));
         let status = ingresses
@@ -1239,11 +1636,12 @@ impl Fabric {
             })
             .or_else(|| ingresses.first())
             .map(|ingress| ingress.status.clone());
-        (
-            status,
-            ingresses,
-            row.refusal.clone().filter(|_| row.configured),
-        )
+        let refusal = row
+            .gateway_refusal
+            .clone()
+            .or_else(|| row.ingress_refusals.last().map(|r| r.reason.clone()))
+            .filter(|_| row.configured);
+        (status, ingresses, refusal)
     }
 
     #[cfg(test)]
@@ -1347,11 +1745,473 @@ impl Fabric {
     }
 }
 
-// Match the proxy's explicit mapped-IPv6 alias rule; ::/0 remains IPv6-only.
-fn protected_address(network: &chan_wireguard::config::Cidr, address: IpAddr) -> bool {
-    if network.contains(address) {
-        return true;
+struct ClaimedRefresh {
+    instance: u64,
+    refresh_id: u64,
+    result: RefreshResult,
+    partial_deadline: tokio::time::Instant,
+}
+
+enum RefreshPlan {
+    Targeted {
+        claimed: ClaimedRefresh,
+        start_lifecycle: u64,
+    },
+    GatewayWide {
+        claimed: Vec<ClaimedRefresh>,
+        start_lifecycle: u64,
+    },
+}
+
+struct ClaimGuard<'a> {
+    policy: &'a Mutex<Policy>,
+    gateway_id: String,
+    claim_id: u64,
+    claimed: Vec<(u64, u64)>,
+    armed: bool,
+}
+
+impl<'a> ClaimGuard<'a> {
+    fn new(
+        policy: &'a Mutex<Policy>,
+        gateway_id: &str,
+        claim_id: u64,
+        claimed: Vec<(u64, u64)>,
+    ) -> Self {
+        Self {
+            policy,
+            gateway_id: gateway_id.to_string(),
+            claim_id,
+            claimed,
+            armed: true,
+        }
     }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Consume this guard after the wait completes: on `Ok`, hand ownership of
+    /// the claimed pairs to the post-answer phase; on `TimedOut`, convert
+    /// active claims into retry claims for `owner` when the lifecycle matches;
+    /// on `Failed`, drop only `claim_id` while leaving failed answers visible.
+    fn take_or_finish<T>(
+        &mut self,
+        outcome: &Result<T, RefreshError>,
+        fabric: &Fabric,
+        owner: RefreshOwner,
+        start_lifecycle: u64,
+    ) -> Vec<(u64, u64)> {
+        self.disarm();
+        match outcome {
+            Ok(_) => std::mem::take(&mut self.claimed),
+            Err(RefreshError::TimedOut) => {
+                let mut policy = self.policy.lock().unwrap();
+                let same_lifecycle = fabric.lifecycle.load(Ordering::Acquire) == start_lifecycle;
+                if let Some(row) = policy.rows.get_mut(&self.gateway_id) {
+                    for &(instance, refresh_id) in &self.claimed {
+                        let Some(ingress) = row.routes.iter_mut().find(|r| r.instance == instance)
+                        else {
+                            continue;
+                        };
+                        let closed = ingress.is_closed();
+                        let Some(refresh) = &mut ingress.refresh else {
+                            continue;
+                        };
+                        if refresh.refresh_id != refresh_id {
+                            continue;
+                        }
+                        refresh.active_claims.remove(&self.claim_id);
+                        if same_lifecycle && !closed {
+                            refresh.retry_claims.insert(owner);
+                        } else {
+                            clear_if_answered_and_unclaimed(ingress);
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            Err(RefreshError::Failed(_)) => {
+                let mut policy = self.policy.lock().unwrap();
+                if let Some(row) = policy.rows.get_mut(&self.gateway_id) {
+                    for &(instance, refresh_id) in &self.claimed {
+                        let Some(ingress) = row.routes.iter_mut().find(|r| r.instance == instance)
+                        else {
+                            continue;
+                        };
+                        let Some(refresh) = &mut ingress.refresh else {
+                            continue;
+                        };
+                        if refresh.refresh_id != refresh_id {
+                            continue;
+                        }
+                        refresh.active_claims.remove(&self.claim_id);
+                        refresh.retry_claims.remove(&owner);
+                        // Drop an answered Ok(()) once this owner releases its last claim so
+                        // a later gateway-wide error backoff never wakes immediately on a
+                        // stale Ok(()) sibling, while keeping Some(Err(_)) visible as non-answer.
+                        if matches!(refresh.answer(), Some(Ok(()))) && !refresh.has_any_claim() {
+                            ingress.refresh = None;
+                        }
+                    }
+                }
+                Vec::new()
+            }
+        }
+    }
+}
+
+impl Drop for ClaimGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(mut policy) = self.policy.lock() else {
+            return;
+        };
+        let Some(row) = policy.rows.get_mut(&self.gateway_id) else {
+            return;
+        };
+        for &(instance, refresh_id) in &self.claimed {
+            let Some(ingress) = row.routes.iter_mut().find(|r| r.instance == instance) else {
+                continue;
+            };
+            let Some(refresh) = &mut ingress.refresh else {
+                continue;
+            };
+            if refresh.refresh_id != refresh_id {
+                continue;
+            }
+            refresh.active_claims.remove(&self.claim_id);
+            clear_if_answered_and_unclaimed(ingress);
+        }
+    }
+}
+
+fn clear_if_answered_and_unclaimed(ingress: &mut Ingress) {
+    if ingress
+        .refresh
+        .as_ref()
+        .is_some_and(|refresh| refresh.answer().is_some() && !refresh.has_any_claim())
+    {
+        ingress.refresh = None;
+    }
+}
+
+async fn drive_targeted_wait(
+    target_result: RefreshResult,
+    wait: Duration,
+) -> Result<(), RefreshError> {
+    let call_deadline = tokio::time::Instant::now() + wait;
+    let sleep = tokio::time::sleep_until(call_deadline);
+    tokio::pin!(sleep);
+    let mut target = target_result.clone();
+    tokio::select! {
+        biased;
+        answer = &mut target => match answer {
+            Ok(()) => Ok(()),
+            Err(error) => Err(RefreshError::Failed(error)),
+        },
+        () = &mut sleep => match target_result.now_or_never() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(RefreshError::Failed(error)),
+            None => Err(RefreshError::TimedOut),
+        },
+    }
+}
+
+async fn drive_gateway_wide_wait(
+    targets: Vec<ClaimedRefresh>,
+    wait: Duration,
+) -> Result<Vec<(u64, u64)>, RefreshError> {
+    let call_deadline = tokio::time::Instant::now() + wait;
+    let mut answered = Vec::new();
+    let mut pending: HashMap<usize, (u64, u64, tokio::time::Instant)> =
+        HashMap::with_capacity(targets.len());
+    let mut futures = futures::stream::FuturesUnordered::new();
+
+    for (idx, target) in targets.into_iter().enumerate() {
+        pending.insert(
+            idx,
+            (target.instance, target.refresh_id, target.partial_deadline),
+        );
+        futures.push(async move { (idx, target.result.await) });
+    }
+
+    while !pending.is_empty() {
+        let active_deadline = if answered.is_empty() {
+            call_deadline
+        } else {
+            pending
+                .values()
+                .map(|(_, _, deadline)| *deadline)
+                .max()
+                .unwrap_or(call_deadline)
+                .min(call_deadline)
+        };
+        let sleep = tokio::time::sleep_until(active_deadline);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            next = futures::StreamExt::next(&mut futures) => match next {
+                Some((idx, Ok(()))) => {
+                    if let Some((instance, refresh_id, _)) = pending.remove(&idx) {
+                        answered.push((instance, refresh_id));
+                    }
+                }
+                Some((_, Err(error))) => return Err(RefreshError::Failed(error)),
+                None => break,
+            },
+            () = &mut sleep => {
+                // Drain every ready completion before returning partial success
+                // or timeout so a failure on the expiry tick is never masked.
+                while let Some(next) = futures::StreamExt::next(&mut futures)
+                    .now_or_never()
+                    .flatten()
+                {
+                    match next {
+                        (idx, Ok(())) => {
+                            if let Some((instance, refresh_id, _)) = pending.remove(&idx) {
+                                answered.push((instance, refresh_id));
+                            }
+                        }
+                        (_, Err(error)) => return Err(RefreshError::Failed(error)),
+                    }
+                }
+                if pending.is_empty() {
+                    break;
+                }
+                if answered.is_empty() {
+                    return Err(RefreshError::TimedOut);
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(answered)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ManualDnsTarget {
+    Live { idx: usize, instance: u64 },
+    Closed,
+    Missing(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TargetIngress {
+    NoRow,
+    Invalid(String),
+    Unprotected,
+    Ingress { idx: usize, instance: u64 },
+    Closed,
+    Missing(String),
+    ConflictingOwner,
+    ManualDns(ManualDnsTarget),
+}
+
+enum ParsedHost<'a> {
+    Ip(IpAddr),
+    Name(&'a str),
+}
+
+/// Classify `origin` against the global proxy routing table without performing
+/// host DNS under the policy lock. Mirrors `ConnectProxy::Routing::select`.
+fn resolve_target_ingress(
+    policy: &Policy,
+    id: &str,
+    origin: &str,
+    bypass_loopback: bool,
+) -> TargetIngress {
+    let Some(target_row) = policy.rows.get(id) else {
+        return TargetIngress::NoRow;
+    };
+    let url = match url::Url::parse(origin) {
+        Ok(url) => url,
+        Err(error) => return TargetIngress::Invalid(error.to_string()),
+    };
+    let host = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ParsedHost::Ip(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => ParsedHost::Ip(IpAddr::V6(ip)),
+        Some(url::Host::Domain(name)) if !name.is_empty() => ParsedHost::Name(name),
+        _ => return TargetIngress::Invalid("WireGuard: destination has no host".into()),
+    };
+    if !target_row.configured {
+        return TargetIngress::Unprotected;
+    }
+    if bypass_loopback {
+        let is_loopback = match host {
+            ParsedHost::Name(name) => name.eq_ignore_ascii_case("localhost"),
+            ParsedHost::Ip(ip) => {
+                ip == IpAddr::V4(Ipv4Addr::LOCALHOST) || ip == IpAddr::V6(Ipv6Addr::LOCALHOST)
+            }
+        };
+        if is_loopback {
+            return TargetIngress::Unprotected;
+        }
+    }
+
+    let mut ordered_rows: Vec<(&str, &Row)> = policy
+        .rows
+        .iter()
+        .map(|(gw_id, row)| (gw_id.as_str(), row))
+        .collect();
+    ordered_rows.sort_by_key(|(_, row)| row.order);
+
+    match host {
+        ParsedHost::Name(name) => {
+            let stripped = name.strip_suffix('.').unwrap_or(name);
+            if is_dns_name(stripped) {
+                for (owner_gw, row) in &ordered_rows {
+                    for (idx, ingress) in row.routes.iter().enumerate() {
+                        if ingress
+                            .route
+                            .hosts
+                            .iter()
+                            .any(|mapped| proxy_host_matches(&mapped.name, stripped))
+                        {
+                            if *owner_gw != id {
+                                return TargetIngress::ConflictingOwner;
+                            }
+                            return if ingress.is_closed() {
+                                TargetIngress::Closed
+                            } else {
+                                TargetIngress::Ingress {
+                                    idx,
+                                    instance: ingress.instance,
+                                }
+                            };
+                        }
+                    }
+                }
+            }
+            let protected_host = policy
+                .retained
+                .hosts
+                .iter()
+                .chain(target_row.protection.hosts.iter())
+                .any(|pattern| proxy_host_matches(pattern, stripped));
+            if protected_host {
+                return TargetIngress::Missing(missing_reason_for_row(target_row, Some(stripped)));
+            }
+        }
+        ParsedHost::Ip(ip) => {
+            // Pass A: exact IP family across all gateways and routes in global order.
+            for (owner_gw, row) in &ordered_rows {
+                for (idx, ingress) in row.routes.iter().enumerate() {
+                    if ingress
+                        .route
+                        .tunnel
+                        .allowed_ips()
+                        .iter()
+                        .any(|cidr| cidr.contains(ip))
+                    {
+                        if *owner_gw != id {
+                            return TargetIngress::ConflictingOwner;
+                        }
+                        return if ingress.is_closed() {
+                            TargetIngress::Closed
+                        } else {
+                            TargetIngress::Ingress {
+                                idx,
+                                instance: ingress.instance,
+                            }
+                        };
+                    }
+                }
+            }
+            // Pass B: IPv4-mapped IPv6 aliases across all gateways and routes.
+            for (owner_gw, row) in &ordered_rows {
+                for (idx, ingress) in row.routes.iter().enumerate() {
+                    if ingress
+                        .route
+                        .tunnel
+                        .allowed_ips()
+                        .iter()
+                        .any(|cidr| admitted_alias(cidr, ip).is_some())
+                    {
+                        if *owner_gw != id {
+                            return TargetIngress::ConflictingOwner;
+                        }
+                        return if ingress.is_closed() {
+                            TargetIngress::Closed
+                        } else {
+                            TargetIngress::Ingress {
+                                idx,
+                                instance: ingress.instance,
+                            }
+                        };
+                    }
+                }
+            }
+            let retained_match = crate::wireguard_keys::cidrs(&policy.retained.networks)
+                .is_some_and(|nets| nets.iter().any(|net| protected_address(net, ip)));
+            let row_match = crate::wireguard_keys::cidrs(&target_row.protection.networks)
+                .is_some_and(|nets| nets.iter().any(|net| protected_address(net, ip)));
+            if retained_match || row_match {
+                return TargetIngress::Missing(missing_reason_for_row(target_row, None));
+            }
+        }
+    }
+
+    // Fail closed for both hostnames and literal IPs when a configured row has
+    // not yet learned any protected destinations.
+    if target_row.configured && target_row.protection.is_empty() {
+        return TargetIngress::Missing(missing_reason_for_row(target_row, None));
+    }
+
+    // Manual wg-quick gateways without explicit wireguard_hosts cannot predict
+    // whether an unmapped hostname resolves into AllowedIPs without host DNS.
+    if matches!(host, ParsedHost::Name(_)) && target_row.configured && target_row.manual_no_hosts {
+        if let Some(reason) = &target_row.gateway_refusal {
+            return TargetIngress::ManualDns(ManualDnsTarget::Missing(reason.clone()));
+        }
+        if target_row.routes.len() == 1 {
+            let ingress = &target_row.routes[0];
+            return if ingress.is_closed() {
+                TargetIngress::ManualDns(ManualDnsTarget::Closed)
+            } else {
+                TargetIngress::ManualDns(ManualDnsTarget::Live {
+                    idx: 0,
+                    instance: ingress.instance,
+                })
+            };
+        }
+        let reason = target_row
+            .ingress_refusals
+            .last()
+            .map(|refusal| refusal.reason.clone())
+            .unwrap_or_else(|| "WireGuard: no active ingress for this destination".into());
+        return TargetIngress::ManualDns(ManualDnsTarget::Missing(reason));
+    }
+
+    TargetIngress::Unprotected
+}
+
+fn missing_reason_for_row(row: &Row, matched_host: Option<&str>) -> String {
+    if let Some(reason) = &row.gateway_refusal {
+        return reason.clone();
+    }
+    if let Some(host) = matched_host {
+        if let Some(refusal) = row.ingress_refusals.iter().find(|refusal| {
+            refusal
+                .hosts
+                .iter()
+                .any(|route| proxy_host_matches(&route.name, host))
+        }) {
+            return refusal.reason.clone();
+        }
+    }
+    if let Some(refusal) = row.ingress_refusals.last() {
+        return refusal.reason.clone();
+    }
+    "WireGuard: no active ingress for this destination".into()
+}
+
+// An explicit mapped-v6 range also names its IPv4 spelling; a generic IPv6
+// range such as ::/0 keeps its family meaning instead of capturing IPv4.
+fn admitted_alias(network: &chan_wireguard::config::Cidr, address: IpAddr) -> Option<IpAddr> {
     let alias = match address {
         IpAddr::V4(address) => match network.addr {
             IpAddr::V6(prefix) if network.prefix >= 96 && prefix.to_ipv4_mapped().is_some() => {
@@ -1360,18 +2220,37 @@ fn protected_address(network: &chan_wireguard::config::Cidr, address: IpAddr) ->
             _ => None,
         },
         IpAddr::V6(address) => address.to_ipv4_mapped().map(IpAddr::V4),
-    };
-    alias.is_some_and(|address| network.contains(address))
+    }?;
+    network.contains(alias).then_some(alias)
 }
 
-fn host_matches(pattern: &str, host: &str) -> bool {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let pattern = pattern.to_ascii_lowercase();
+fn protected_address(network: &chan_wireguard::config::Cidr, address: IpAddr) -> bool {
+    network.contains(address) || admitted_alias(network, address).is_some()
+}
+
+fn is_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+fn is_dns_name(host: &str) -> bool {
+    is_name(host) && host.split('.').all(|label| !label.is_empty())
+}
+
+fn proxy_host_matches(pattern: &str, name: &str) -> bool {
     match pattern.strip_prefix("*.") {
-        Some(suffix) => host
-            .strip_suffix(suffix)
-            .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1),
-        None => pattern == host,
+        Some(suffix) => {
+            let Some(head) = name.len().checked_sub(suffix.len() + 1) else {
+                return false;
+            };
+            head > 0
+                && name.as_bytes()[head] == b'.'
+                && name[head + 1..].eq_ignore_ascii_case(suffix)
+        }
+        None => name.eq_ignore_ascii_case(pattern),
     }
 }
 
@@ -1818,6 +2697,10 @@ pub(crate) mod tests {
     use super::*;
     use chan_server::GatewayRegistry;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn host_matches(pattern: &str, host: &str) -> bool {
+        proxy_host_matches(pattern, host.strip_suffix('.').unwrap_or(host))
+    }
 
     fn gateway() -> Gateway {
         serde_json::from_value(
@@ -2793,6 +3676,13 @@ pub(crate) mod tests {
         assert_eq!(calls(&fabric), 1);
 
         assert!(fabric.resume(fabric.resume_ticket()));
+        let parked = fabric
+            .refresh_gateway(&gw.id, LONG_WAIT)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(parked.contains("foreground recovery"), "{parked}");
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
         let next = spawn_refresh(&fabric, &gw.id);
         wait_until("the next foreground refreshes again", || {
             calls(&fabric) == 2
@@ -2916,13 +3806,30 @@ pub(crate) mod tests {
             .iter_mut()
             .find(|route| route.id == ingress)
             .unwrap();
-        if let Some(old) = route.refresh.take() {
-            old.task.abort();
-        }
+        let (refresh_id, partial_deadline, active_claims, retry_claims) =
+            if let Some(old) = route.refresh.take() {
+                old.task.abort();
+                (
+                    old.refresh_id,
+                    old.partial_deadline,
+                    old.active_claims,
+                    old.retry_claims,
+                )
+            } else {
+                (
+                    next_refresh_id(),
+                    tokio::time::Instant::now(),
+                    BTreeMap::new(),
+                    BTreeSet::new(),
+                )
+            };
         route.refresh = Some(InflightRefresh {
+            refresh_id,
             result,
             task: tokio::spawn(async {}).abort_handle(),
-            superseded: false,
+            partial_deadline,
+            active_claims,
+            retry_claims,
         });
     }
 
@@ -5056,5 +5963,1636 @@ pub(crate) mod tests {
         p1_task.abort();
         p2_task.abort();
         server_task.abort();
+    }
+
+    fn push_script(fabric: &Fabric, ingress_id: &str, step: ScriptedRefreshStep) {
+        fabric
+            .refresh_scripts
+            .lock()
+            .unwrap()
+            .entry(ingress_id.to_string())
+            .or_default()
+            .push_back(step);
+    }
+
+    fn ingress_calls(fabric: &Fabric, ingress_id: &str) -> u64 {
+        fabric
+            .per_ingress_calls
+            .lock()
+            .unwrap()
+            .get(ingress_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn enrolled_two_ingress_gateway(id: &str, dir: &std::path::Path) -> Gateway {
+        let key = crate::wireguard_keys::generate(dir, id).unwrap();
+        let mut gw = gateway();
+        gw.id = id.into();
+        gw.wireguard_public_key = Some(key.public_key.clone());
+        gw.wireguard_enrolled_key = Some(key.public_key.clone());
+        gw.wireguard_key_file = Some(key.path.clone());
+        let ingress = |ingress_id: &str, key_byte: u8, port: u16| crate::config::WireguardIngress {
+            id: ingress_id.into(),
+            endpoint: format!("127.0.0.1:{port}"),
+            public_key: base64::engine::general_purpose::STANDARD.encode([key_byte; 32]),
+            hosts: vec![crate::config::WireguardHost {
+                name: format!("*.{ingress_id}.example.test"),
+                addresses: vec!["10.7.0.1".parse().unwrap()],
+            }],
+        };
+        gw.wireguard_enrollment = Some(crate::config::WireguardEnrollment {
+            key_file: key.path,
+            addresses: vec!["10.7.0.2/32".into()],
+            allowed_ips: vec!["10.7.0.1/32".into()],
+            persistent_keepalive: Some(5),
+            ingresses: vec![ingress("p1", 11, 9), ingress("p2", 12, 10)],
+        });
+        let prepared = prepare(&gw);
+        gw.wireguard_protection = prepared.protection;
+        gw
+    }
+
+    fn manual_with_networks(
+        dir: &std::path::Path,
+        filename: &str,
+        id: &str,
+        addresses: &str,
+        allowed_ips: &str,
+        hosts: Vec<crate::config::WireguardHost>,
+    ) -> Gateway {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(filename);
+        let (client_secret, _) = generate_secret();
+        let (_, peer_pub) = generate_secret();
+        std::fs::write(
+            &path,
+            format!(
+                "[Interface]\nPrivateKey = {}\nAddress = {addresses}\n[Peer]\nPublicKey = {peer_pub}\nEndpoint = 127.0.0.1:9\nAllowedIPs = {allowed_ips}\n",
+                base64::engine::general_purpose::STANDARD.encode(client_secret.to_bytes()),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut gw = gateway();
+        gw.id = id.into();
+        gw.wireguard = Some(path);
+        gw.wireguard_hosts = hosts;
+        let prepared = prepare(&gw);
+        gw.wireguard_protection = prepared.protection;
+        gw
+    }
+
+    fn delayed_result(delay: Duration, result: Result<(), String>) -> RefreshResult {
+        async move {
+            tokio::time::sleep(delay).await;
+            result
+        }
+        .boxed()
+        .shared()
+    }
+
+    fn pending_result() -> RefreshResult {
+        futures::future::pending::<Result<(), String>>()
+            .boxed()
+            .shared()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn targeted_answering_ingress_returns_immediately_and_silent_times_out_at_bound() {
+        let wait = Duration::from_secs(12);
+
+        // Answering target returns as soon as its handshake completes.
+        let start = tokio::time::Instant::now();
+        let result =
+            drive_targeted_wait(delayed_result(Duration::from_millis(100), Ok(())), wait).await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+
+        // Silent target waits the full 12s bound and returns TimedOut.
+        let start = tokio::time::Instant::now();
+        let fut = drive_targeted_wait(pending_result(), wait);
+        tokio::pin!(fut);
+        assert!(tokio::time::timeout(Duration::from_secs(11), &mut fut)
+            .await
+            .is_err());
+        assert_eq!(fut.await, Err(RefreshError::TimedOut));
+        assert_eq!(start.elapsed(), wait);
+
+        // Second answering call stays pending before its 100ms answer so
+        // unconditional early success is ruled out, then returns Ok at 100ms.
+        let start = tokio::time::Instant::now();
+        let second = drive_targeted_wait(delayed_result(Duration::from_millis(100), Ok(())), wait);
+        tokio::pin!(second);
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut second)
+            .await
+            .is_err());
+        assert_eq!(second.await, Ok(()));
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+
+        // A failure on the exact expiry tick is reported as Failed, not TimedOut.
+        let expiry = tokio::time::Instant::now() + wait;
+        let at_expiry = async move {
+            tokio::time::sleep_until(expiry).await;
+            Err("target failed at expiry".to_string())
+        }
+        .boxed()
+        .shared();
+        assert_eq!(
+            drive_targeted_wait(at_expiry, wait).await,
+            Err(RefreshError::Failed("target failed at expiry".into()))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_wide_zero_answers_waits_full_bound_even_with_expired_stamps() {
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let start = tokio::time::Instant::now();
+        let expired = start - Duration::from_secs(5);
+        let wait = Duration::from_secs(12);
+        let fut = drive_gateway_wide_wait(
+            vec![
+                ClaimedRefresh {
+                    instance: 1,
+                    refresh_id: 1,
+                    result: pending_result(),
+                    partial_deadline: expired,
+                },
+                ClaimedRefresh {
+                    instance: 2,
+                    refresh_id: 2,
+                    result: pending_result(),
+                    partial_deadline: expired,
+                },
+            ],
+            wait,
+        );
+        tokio::pin!(fut);
+        assert!(tokio::time::timeout(Duration::from_secs(11), &mut fut)
+            .await
+            .is_err());
+        assert_eq!(fut.await, Err(RefreshError::TimedOut));
+        assert_eq!(start.elapsed(), wait);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_wide_newly_started_outstanding_ingress_gets_full_wait() {
+        let start = tokio::time::Instant::now();
+        let wait = Duration::from_secs(12);
+        let fut = drive_gateway_wide_wait(
+            vec![
+                ClaimedRefresh {
+                    instance: 1,
+                    refresh_id: 10,
+                    result: delayed_result(Duration::from_millis(100), Ok(())),
+                    partial_deadline: start + wait,
+                },
+                ClaimedRefresh {
+                    instance: 2,
+                    refresh_id: 20,
+                    result: pending_result(),
+                    partial_deadline: start + wait,
+                },
+            ],
+            wait,
+        );
+        tokio::pin!(fut);
+        assert!(tokio::time::timeout(Duration::from_secs(11), &mut fut)
+            .await
+            .is_err());
+        assert_eq!(fut.await, Ok(vec![(1, 10)]));
+        assert_eq!(start.elapsed(), wait);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_wide_reused_expired_p2_returns_when_second_p1_answers() {
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let start = tokio::time::Instant::now();
+        let expired = start - Duration::from_secs(1);
+        let wait = Duration::from_secs(12);
+        let fut = drive_gateway_wide_wait(
+            vec![
+                ClaimedRefresh {
+                    instance: 1,
+                    refresh_id: 10,
+                    result: delayed_result(Duration::from_millis(100), Ok(())),
+                    partial_deadline: start + wait,
+                },
+                ClaimedRefresh {
+                    instance: 2,
+                    refresh_id: 20,
+                    result: pending_result(),
+                    partial_deadline: expired,
+                },
+            ],
+            wait,
+        );
+        tokio::pin!(fut);
+        // Must stay pending until the newly started p1 actually answers.
+        assert!(tokio::time::timeout(Duration::from_millis(50), &mut fut)
+            .await
+            .is_err());
+        assert_eq!(fut.await, Ok(vec![(1, 10)]));
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_wide_last_answer_early_finishes_before_partial_deadline() {
+        let start = tokio::time::Instant::now();
+        let wait = Duration::from_secs(12);
+        let result = drive_gateway_wide_wait(
+            vec![
+                ClaimedRefresh {
+                    instance: 1,
+                    refresh_id: 10,
+                    result: delayed_result(Duration::from_millis(100), Ok(())),
+                    partial_deadline: start + wait,
+                },
+                ClaimedRefresh {
+                    instance: 2,
+                    refresh_id: 20,
+                    result: delayed_result(Duration::from_millis(250), Ok(())),
+                    partial_deadline: start + wait,
+                },
+            ],
+            wait,
+        )
+        .await;
+        assert_eq!(result, Ok(vec![(1, 10), (2, 20)]));
+        assert_eq!(start.elapsed(), Duration::from_millis(250));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gateway_wide_failure_after_first_success_and_simultaneous_with_expiry_both_fail() {
+        let wait = Duration::from_secs(12);
+
+        // Failure arriving after the first ingress already succeeded still fails the call.
+        let start = tokio::time::Instant::now();
+        let after_first = drive_gateway_wide_wait(
+            vec![
+                ClaimedRefresh {
+                    instance: 1,
+                    refresh_id: 1,
+                    result: delayed_result(Duration::from_millis(100), Ok(())),
+                    partial_deadline: start + wait,
+                },
+                ClaimedRefresh {
+                    instance: 2,
+                    refresh_id: 2,
+                    result: delayed_result(
+                        Duration::from_millis(500),
+                        Err("p2 failed after p1".into()),
+                    ),
+                    partial_deadline: start + wait,
+                },
+            ],
+            wait,
+        )
+        .await;
+        assert_eq!(
+            after_first,
+            Err(RefreshError::Failed("p2 failed after p1".into()))
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+
+        // Failure landing on the exact expiry tick must never be masked by partial success.
+        let start = tokio::time::Instant::now();
+        let expiry = start + wait;
+        let fail_at_expiry = async move {
+            tokio::time::sleep_until(expiry).await;
+            Err("p2 failed at expiry".to_string())
+        }
+        .boxed()
+        .shared();
+        let at_expiry = drive_gateway_wide_wait(
+            vec![
+                ClaimedRefresh {
+                    instance: 1,
+                    refresh_id: 3,
+                    result: delayed_result(Duration::from_millis(100), Ok(())),
+                    partial_deadline: expiry,
+                },
+                ClaimedRefresh {
+                    instance: 2,
+                    refresh_id: 4,
+                    result: fail_at_expiry,
+                    partial_deadline: expiry,
+                },
+            ],
+            wait,
+        )
+        .await;
+        assert_eq!(
+            at_expiry,
+            Err(RefreshError::Failed("p2 failed at expiry".into()))
+        );
+        assert_eq!(start.elapsed(), wait);
+
+        // Failure ready simultaneously when an expired sibling triggers immediate partial deadline.
+        let start = tokio::time::Instant::now();
+        let expired = start - Duration::from_secs(1);
+        let at_p1_tick = start + Duration::from_millis(100);
+        let fail_on_p1 = async move {
+            tokio::time::sleep_until(at_p1_tick).await;
+            Err("p2 failed on expired tick".to_string())
+        }
+        .boxed()
+        .shared();
+        let on_expired = drive_gateway_wide_wait(
+            vec![
+                ClaimedRefresh {
+                    instance: 1,
+                    refresh_id: 5,
+                    result: delayed_result(Duration::from_millis(100), Ok(())),
+                    partial_deadline: start + wait,
+                },
+                ClaimedRefresh {
+                    instance: 2,
+                    refresh_id: 6,
+                    result: fail_on_p1,
+                    partial_deadline: expired,
+                },
+            ],
+            wait,
+        )
+        .await;
+        assert_eq!(
+            on_expired,
+            Err(RefreshError::Failed("p2 failed on expired tick".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_p1_p2_and_p2_none_preserve_p2_claim_and_wake_backoff_without_second_handshake(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = enrolled_two_ingress_gateway("gw-overlap", dir.path());
+        let fabric = fabric().await;
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+
+        let p1_id = format!("{}/p1", gw.id);
+        let p2_id = format!("{}/p2", gw.id);
+        let p1_origin = "https://app.p1.example.test";
+        let p2_origin = "https://app.p2.example.test";
+        let owner_p1 = RefreshOwner::test_owner(101);
+        let owner_p2 = RefreshOwner::test_owner(202);
+        let owner_extra = RefreshOwner::test_owner(303);
+
+        // Script p1 to answer immediately on each call; hold p2 on a single handshake.
+        let p2_started = Arc::new(tokio::sync::Notify::new());
+        let p2_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: None,
+                gate: None,
+                result: Ok(()),
+            },
+        );
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: None,
+                gate: None,
+                result: Ok(()),
+            },
+        );
+        push_script(
+            &fabric,
+            &p2_id,
+            ScriptedRefreshStep {
+                started: Some(Arc::clone(&p2_started)),
+                gate: Some(Arc::clone(&p2_gate)),
+                result: Ok(()),
+            },
+        );
+
+        // 1. p2 times out into backoff, retaining owner_p2 in retry_claims.
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(
+                    &gw.id,
+                    Some(p2_origin),
+                    Duration::from_millis(60),
+                    owner_p2,
+                )
+                .await,
+            Err(RefreshError::TimedOut)
+        );
+        p2_started.notified().await;
+        assert_eq!(ingress_calls(&fabric, &p2_id), 1);
+
+        // 2. Overlapping p1 targeted call succeeds immediately without disturbing p2's claim.
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(&gw.id, Some(p1_origin), LONG_WAIT, owner_p1)
+                .await,
+            Ok(())
+        );
+        assert_eq!(ingress_calls(&fabric, &p2_id), 1);
+
+        // 3. Overlapping gateway-wide (origin: None) call succeeds partially via p1 while p2's
+        //    partial_deadline is already expired; scoped release must drop only GATEWAY_DIRECT
+        //    and preserve owner_p2's retry claim.
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(
+                    &gw.id,
+                    None,
+                    Duration::from_millis(60),
+                    RefreshOwner::GATEWAY_DIRECT,
+                )
+                .await,
+            Ok(())
+        );
+        assert_eq!(ingress_calls(&fabric, &p2_id), 1);
+
+        // Another transient owner times out on p2 then exits cleanly via release_owner_claims
+        // without disturbing owner_p2.
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(
+                    &gw.id,
+                    Some(p2_origin),
+                    Duration::from_millis(30),
+                    owner_extra,
+                )
+                .await,
+            Err(RefreshError::TimedOut)
+        );
+        fabric.release_owner_claims(&gw.id, owner_extra);
+        assert_eq!(ingress_calls(&fabric, &p2_id), 1);
+
+        // 4. p2 answers while owner_p2 is in backoff: owner_p2 wakes immediately, while
+        //    GATEWAY_DIRECT and owner_extra stay pending because their claims were released.
+        let p2_wake = fabric.refresh_answered_for_origin(&gw.id, Some(p2_origin), owner_p2);
+        p2_gate.close();
+        tokio::time::timeout(Duration::from_secs(2), p2_wake)
+            .await
+            .expect("owner_p2 backoff must wake when p2 answers");
+        assert!(tokio::time::timeout(
+            Duration::from_millis(40),
+            fabric.refresh_answered_for_origin(&gw.id, None, RefreshOwner::GATEWAY_DIRECT),
+        )
+        .await
+        .is_err());
+        assert!(tokio::time::timeout(
+            Duration::from_millis(40),
+            fabric.refresh_answered_for_origin(&gw.id, Some(p2_origin), owner_extra),
+        )
+        .await
+        .is_err());
+
+        // 5. owner_p2's retry consumes the kept answer with zero second handshake.
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(&gw.id, Some(p2_origin), LONG_WAIT, owner_p2)
+                .await,
+            Ok(())
+        );
+        assert_eq!(
+            ingress_calls(&fabric, &p2_id),
+            1,
+            "p2 must not start a second handshake after owner_p2 joins its kept answer"
+        );
+        assert!(tokio::time::timeout(
+            Duration::from_millis(40),
+            fabric.refresh_answered_for_origin(&gw.id, Some(p2_origin), owner_p2),
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn gated_old_completion_across_matching_reconcile_same_id_replacement_and_suspend_resume()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = enrolled_two_ingress_gateway("gw-gated", dir.path());
+        let fabric = fabric().await;
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+
+        let p1_id = format!("{}/p1", gw.id);
+        let p1_origin = "https://app.p1.example.test";
+        let owner_old = RefreshOwner::test_owner(1);
+        let owner_new = RefreshOwner::test_owner(2);
+
+        // Case 1: Matching reconcile preserves the ingress instance; gated old completion succeeds.
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        *fabric.post_answer_barrier.lock().unwrap() =
+            Some((Arc::clone(&reached), Arc::clone(&release)));
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: None,
+                gate: None,
+                result: Ok(()),
+            },
+        );
+        let fab_clone = Arc::clone(&fabric);
+        let gw_id = gw.id.clone();
+        let matching = tokio::spawn(async move {
+            fab_clone
+                .refresh_gateway_for_origin(&gw_id, Some(p1_origin), LONG_WAIT, owner_old)
+                .await
+        });
+        reached.notified().await;
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        release.close();
+        assert_eq!(matching.await.unwrap(), Ok(()));
+
+        // Case 2: Same-id replacement gives p1 a fresh instance; old completion is rejected and
+        // must not disturb the replacement instance's live refresh.
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        *fabric.post_answer_barrier.lock().unwrap() =
+            Some((Arc::clone(&reached), Arc::clone(&release)));
+        let new_started = Arc::new(tokio::sync::Notify::new());
+        let new_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: None,
+                gate: None,
+                result: Ok(()),
+            },
+        );
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: Some(Arc::clone(&new_started)),
+                gate: Some(Arc::clone(&new_gate)),
+                result: Ok(()),
+            },
+        );
+        let fab_clone = Arc::clone(&fabric);
+        let gw_id = gw.id.clone();
+        let replaced_old = tokio::spawn(async move {
+            fab_clone
+                .refresh_gateway_for_origin(&gw_id, Some(p1_origin), LONG_WAIT, owner_old)
+                .await
+        });
+        reached.notified().await;
+        fabric.mark_closed_for_test(&gw.id, &p1_id);
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        let fab_clone = Arc::clone(&fabric);
+        let gw_id = gw.id.clone();
+        let replaced_new = tokio::spawn(async move {
+            fab_clone
+                .refresh_gateway_for_origin(&gw_id, Some(p1_origin), LONG_WAIT, owner_new)
+                .await
+        });
+        new_started.notified().await;
+        let calls_before_old_release = ingress_calls(&fabric, &p1_id);
+        release.close();
+        let old_err = replaced_old
+            .await
+            .unwrap()
+            .expect_err("old completion must reject after same-id replacement");
+        assert!(
+            old_err.to_string().contains("changed during refresh"),
+            "{old_err}"
+        );
+        new_gate.close();
+        assert_eq!(replaced_new.await.unwrap(), Ok(()));
+        assert_eq!(ingress_calls(&fabric, &p1_id), calls_before_old_release);
+
+        // Case 3: Suspend + resume advances lifecycle; pre-suspend answer is rejected and must
+        // not touch the post-resume refresh.
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        *fabric.post_answer_barrier.lock().unwrap() =
+            Some((Arc::clone(&reached), Arc::clone(&release)));
+        let post_started = Arc::new(tokio::sync::Notify::new());
+        let post_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: None,
+                gate: None,
+                result: Ok(()),
+            },
+        );
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: Some(Arc::clone(&post_started)),
+                gate: Some(Arc::clone(&post_gate)),
+                result: Ok(()),
+            },
+        );
+        let fab_clone = Arc::clone(&fabric);
+        let gw_id = gw.id.clone();
+        let pre_suspend = tokio::spawn(async move {
+            fab_clone
+                .refresh_gateway_for_origin(&gw_id, Some(p1_origin), LONG_WAIT, owner_old)
+                .await
+        });
+        reached.notified().await;
+        fabric.suspend();
+        assert!(fabric.resume(fabric.resume_ticket()));
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        let fab_clone = Arc::clone(&fabric);
+        let gw_id = gw.id.clone();
+        let post_resume = tokio::spawn(async move {
+            fab_clone
+                .refresh_gateway_for_origin(&gw_id, Some(p1_origin), LONG_WAIT, owner_new)
+                .await
+        });
+        post_started.notified().await;
+        let calls_before_old_release = ingress_calls(&fabric, &p1_id);
+        release.close();
+        let old_err = pre_suspend
+            .await
+            .unwrap()
+            .expect_err("pre-suspend answer must reject after suspend+resume");
+        assert!(
+            old_err.to_string().contains("superseded by suspend"),
+            "{old_err}"
+        );
+        post_gate.close();
+        assert_eq!(post_resume.await.unwrap(), Ok(()));
+        assert_eq!(ingress_calls(&fabric, &p1_id), calls_before_old_release);
+    }
+
+    #[tokio::test]
+    async fn gateway_wide_reused_expired_partial_deadline_does_not_restart_long_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = enrolled_two_ingress_gateway("gw-deadline", dir.path());
+        let fabric = fabric().await;
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+
+        let p1_id = format!("{}/p1", gw.id);
+        let p2_id = format!("{}/p2", gw.id);
+        let p1_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let p2_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: None,
+                gate: Some(Arc::clone(&p1_gate)),
+                result: Ok(()),
+            },
+        );
+        push_script(
+            &fabric,
+            &p2_id,
+            ScriptedRefreshStep {
+                started: None,
+                gate: Some(Arc::clone(&p2_gate)),
+                result: Ok(()),
+            },
+        );
+
+        // First gateway-wide call holds both ingresses and expires at 300ms.
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(
+                    &gw.id,
+                    None,
+                    Duration::from_millis(300),
+                    RefreshOwner::GATEWAY_DIRECT,
+                )
+                .await,
+            Err(RefreshError::TimedOut)
+        );
+
+        // Answer p1 while p2 stays silent.
+        p1_gate.close();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            fabric.refresh_answered_for_origin(&gw.id, None, RefreshOwner::GATEWAY_DIRECT),
+        )
+        .await
+        .expect("p1 answer must wake gateway-wide backoff");
+
+        // Second gateway-wide call joins p1's kept answer and p2's expired stamp
+        // with a 10s wait and must finish well under 1s.
+        let started = std::time::Instant::now();
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(
+                    &gw.id,
+                    None,
+                    Duration::from_secs(10),
+                    RefreshOwner::GATEWAY_DIRECT,
+                )
+                .await,
+            Ok(())
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "reused expired p2 stalled for {:?}",
+            started.elapsed()
+        );
+
+        // Third gateway-wide call spawns a fresh p1 while rejoining the still-held p2:
+        // claim_refresh must preserve p2's expired partial_deadline instead of resetting
+        // it to now + 10s.
+        let p1_second_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: None,
+                gate: Some(Arc::clone(&p1_second_gate)),
+                result: Ok(()),
+            },
+        );
+        let release_p1 = Arc::clone(&p1_second_gate);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            release_p1.close();
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(
+                    &gw.id,
+                    None,
+                    Duration::from_secs(10),
+                    RefreshOwner::GATEWAY_DIRECT,
+                )
+                .await,
+            Ok(())
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "rejoining expired p2 on a fresh p1 stalled for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(ingress_calls(&fabric, &p2_id), 1);
+    }
+
+    #[tokio::test]
+    async fn post_suspend_partial_ingress_refusal_admits_p1_refuses_p2_and_warms_live_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = enrolled_two_ingress_gateway("gw-partial", dir.path());
+        let fabric = fabric().await;
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+
+        let p1_id = format!("{}/p1", gw.id);
+        let p2_id = format!("{}/p2", gw.id);
+        let p1_origin = "https://app.p1.example.test";
+        let p2_origin = "https://app.p2.example.test";
+        let public_origin = "https://public.example.net";
+        let owner = RefreshOwner::test_owner(42);
+
+        // Suspend, mark p2 closed so reconcile must restart it, inject startup failure on p2.
+        fabric.suspend();
+        fabric.mark_closed_for_test(&gw.id, &p2_id);
+        fabric
+            .start_failures
+            .lock()
+            .unwrap()
+            .insert(p2_id.clone(), "simulated stack init failure".into());
+        assert!(fabric.resume(fabric.resume_ticket()));
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+
+        // Row unparked because gateway_refusal is None; aggregate view still reports p2's error.
+        assert!(!fabric.policy.lock().unwrap().rows[&gw.id].suspended);
+        let (_, view_ingresses, view_refusal) = fabric.view(&gw.id);
+        assert!(view_refusal
+            .as_deref()
+            .is_some_and(|r| r.contains("simulated stack init failure")));
+        assert!(view_ingresses
+            .iter()
+            .any(|item| item.id == "p2" && item.status.contains("simulated stack init failure")));
+
+        // (a) Healthy p1 is admitted by require_destination and refreshes cleanly.
+        fabric.require_destination(&gw.id, p1_origin).unwrap();
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(&gw.id, Some(p1_origin), LONG_WAIT, owner)
+                .await,
+            Ok(())
+        );
+        let calls_after_p1 = ingress_calls(&fabric, &p1_id);
+        assert_eq!(calls_after_p1, 1);
+
+        // (b) Refused p2 is refused with its exact error, while healthy p1 is still warmed.
+        let p2_req_err = fabric.require_destination(&gw.id, p2_origin).unwrap_err();
+        assert!(
+            p2_req_err.contains("simulated stack init failure"),
+            "{p2_req_err}"
+        );
+        let p2_refresh_err = fabric
+            .refresh_gateway_for_origin(&gw.id, Some(p2_origin), LONG_WAIT, owner)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            p2_refresh_err.contains("simulated stack init failure"),
+            "{p2_refresh_err}"
+        );
+        assert!(
+            ingress_calls(&fabric, &p1_id) > calls_after_p1,
+            "missing target must still warm healthy sibling p1"
+        );
+
+        // Clear p1's warming answer by refreshing p1 so public-host warming starts a fresh call.
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(&gw.id, Some(p1_origin), LONG_WAIT, owner)
+                .await,
+            Ok(())
+        );
+        let calls_before_public = ingress_calls(&fabric, &p1_id);
+
+        // (c) Public host is admitted and succeeds immediately while warming healthy p1.
+        fabric.require_destination(&gw.id, public_origin).unwrap();
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(&gw.id, Some(public_origin), LONG_WAIT, owner)
+                .await,
+            Ok(())
+        );
+        assert!(
+            ingress_calls(&fabric, &p1_id) > calls_before_public,
+            "public target must still warm healthy sibling p1"
+        );
+
+        // On a second Fabric with capability = Err, public host is still admitted while p1 refuses.
+        let unsupported = Fabric::bind().await.unwrap();
+        unsupported.set_capability(Err("WireGuard requires iOS 17".into()));
+        unsupported.reconcile(&gw, prepare(&gw)).unwrap();
+        unsupported.settled().await.unwrap();
+        unsupported
+            .require_destination(&gw.id, public_origin)
+            .unwrap();
+        assert_eq!(
+            unsupported
+                .refresh_gateway_for_origin(&gw.id, Some(public_origin), LONG_WAIT, owner)
+                .await,
+            Ok(())
+        );
+        assert!(unsupported
+            .require_destination(&gw.id, p1_origin)
+            .unwrap_err()
+            .contains("iOS 17"));
+
+        // (d) Active retirement fence still refuses require_destination while
+        //     refresh_gateway_for_origin stays unaffected (recover_gateway awaits
+        //     settled_gateway instead), and whole-gateway refusal keeps the row
+        //     parked and refuses both destination and refresh.
+        let fence = fabric.hold_retirement_for_test(&gw.id);
+        assert!(fabric
+            .require_destination(&gw.id, p1_origin)
+            .unwrap_err()
+            .contains("still closing"));
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: None,
+                gate: None,
+                result: Ok(()),
+            },
+        );
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(&gw.id, Some(p1_origin), LONG_WAIT, owner)
+                .await,
+            Ok(())
+        );
+        fence.cancel();
+        fabric.require_destination(&gw.id, p1_origin).unwrap();
+
+        fabric.suspend();
+        assert!(fabric.resume(fabric.resume_ticket()));
+        let mut broken = gw.clone();
+        broken.wireguard_enrollment.as_mut().unwrap().key_file = dir.path().join("missing.key");
+        fabric.reconcile(&broken, prepare(&broken)).unwrap();
+        assert!(fabric.policy.lock().unwrap().rows[&gw.id].suspended);
+        assert!(fabric.require_destination(&gw.id, p1_origin).is_err());
+        assert!(fabric
+            .refresh_gateway_for_origin(&gw.id, Some(p1_origin), LONG_WAIT, owner)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn resolver_matches_connect_proxy_global_priority_and_manual_dns() {
+        let dir = tempfile::tempdir().unwrap();
+        let fabric_manual = fabric().await;
+
+        // (a) Manual wg-quick without wireguard_hosts (manual_no_hosts == true) targets its
+        //     manual ingress for unmapped DNS hostnames before declaring public.
+        let manual_gw = manual_with_networks(
+            dir.path(),
+            "manual-no-hosts.conf",
+            "gw-manual",
+            "10.8.0.2/32",
+            "10.8.0.0/24",
+            Vec::new(),
+        );
+        let prepared_manual = prepare(&manual_gw);
+        assert!(prepared_manual.manual_no_hosts);
+        fabric_manual
+            .reconcile(&manual_gw, prepared_manual)
+            .unwrap();
+        fabric_manual.settled().await.unwrap();
+        {
+            let policy = fabric_manual.policy.lock().unwrap();
+            assert!(matches!(
+                resolve_target_ingress(&policy, &manual_gw.id, "https://any.manual.example", true),
+                TargetIngress::ManualDns(ManualDnsTarget::Live { idx: 0, .. })
+            ));
+        }
+        let manual_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        push_script(
+            &fabric_manual,
+            &manual_gw.id,
+            ScriptedRefreshStep {
+                started: None,
+                gate: Some(Arc::clone(&manual_gate)),
+                result: Ok(()),
+            },
+        );
+        assert_eq!(
+            fabric_manual
+                .refresh_gateway_for_origin(
+                    &manual_gw.id,
+                    Some("https://any.manual.example"),
+                    Duration::from_millis(60),
+                    RefreshOwner::INGRESS_DIRECT,
+                )
+                .await,
+            Err(RefreshError::TimedOut)
+        );
+        manual_gate.close();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            fabric_manual.refresh_answered_for_origin(
+                &manual_gw.id,
+                Some("https://any.manual.example"),
+                RefreshOwner::INGRESS_DIRECT,
+            ),
+        )
+        .await
+        .expect("manual DNS backoff wakes when manual tunnel answers");
+        assert_eq!(
+            fabric_manual
+                .refresh_gateway_for_origin(
+                    &manual_gw.id,
+                    Some("https://any.manual.example"),
+                    LONG_WAIT,
+                    RefreshOwner::INGRESS_DIRECT,
+                )
+                .await,
+            Ok(())
+        );
+        fabric_manual.deny(&manual_gw.id).unwrap();
+        fabric_manual.settled().await.unwrap();
+
+        // (b) Hostless enrolled survivor has manual_no_hosts == false: retired protected host
+        //     refuses cleanly while unmapped public host stays Unprotected.
+        let mut survivor = enrolled_two_ingress_gateway("gw-survivor", dir.path());
+        survivor
+            .wireguard_enrollment
+            .as_mut()
+            .unwrap()
+            .ingresses
+            .truncate(1);
+        survivor.wireguard_enrollment.as_mut().unwrap().ingresses[0]
+            .hosts
+            .clear();
+        survivor.wireguard_protection.hosts = vec!["*.retired.example.test".into()];
+        let prepared_survivor = prepare(&survivor);
+        assert!(!prepared_survivor.manual_no_hosts);
+        fabric_manual
+            .reconcile(&survivor, prepared_survivor)
+            .unwrap();
+        fabric_manual.settled().await.unwrap();
+        {
+            let policy = fabric_manual.policy.lock().unwrap();
+            assert!(matches!(
+                resolve_target_ingress(
+                    &policy,
+                    &survivor.id,
+                    "https://app.retired.example.test",
+                    true
+                ),
+                TargetIngress::Missing(_)
+            ));
+            assert_eq!(
+                resolve_target_ingress(&policy, &survivor.id, "https://public.example.net", true),
+                TargetIngress::Unprotected
+            );
+        }
+        assert!(fabric_manual
+            .require_destination(&survivor.id, "https://app.retired.example.test")
+            .is_err());
+        fabric_manual
+            .require_destination(&survivor.id, "https://public.example.net")
+            .unwrap();
+        fabric_manual.deny(&survivor.id).unwrap();
+        fabric_manual.settled().await.unwrap();
+
+        // (c)-(h) Global cross-gateway priority, wildcard/apex, case, trailing dot, port, IPv6.
+        let fabric_global = fabric().await;
+        let gw_early = manual_with_networks(
+            dir.path(),
+            "early.conf",
+            "gw-secret-early",
+            "10.7.0.2/32, fd00::2/128",
+            "10.7.0.1/32, fd00::/64",
+            vec![
+                crate::config::WireguardHost {
+                    name: "*.shared.example.test".into(),
+                    addresses: vec!["10.7.0.1".parse().unwrap()],
+                },
+                crate::config::WireguardHost {
+                    name: "*.p1.example.test".into(),
+                    addresses: vec!["10.7.0.1".parse().unwrap()],
+                },
+            ],
+        );
+        let gw_late = manual_with_networks(
+            dir.path(),
+            "late.conf",
+            "gw-late",
+            "10.7.0.3/32",
+            "10.7.0.1/32",
+            vec![crate::config::WireguardHost {
+                name: "app.shared.example.test".into(),
+                addresses: vec!["10.7.0.1".parse().unwrap()],
+            }],
+        );
+        fabric_global
+            .reconcile(&gw_early, prepare(&gw_early))
+            .unwrap();
+        fabric_global
+            .reconcile(&gw_late, prepare(&gw_late))
+            .unwrap();
+        fabric_global.settled().await.unwrap();
+
+        {
+            let policy = fabric_global.policy.lock().unwrap();
+            // (c) Earlier wildcard shadows later exact host, and earlier IP shadows later IP.
+            assert!(matches!(
+                resolve_target_ingress(
+                    &policy,
+                    &gw_early.id,
+                    "https://app.shared.example.test",
+                    true
+                ),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+            assert_eq!(
+                resolve_target_ingress(
+                    &policy,
+                    &gw_late.id,
+                    "https://app.shared.example.test",
+                    true
+                ),
+                TargetIngress::ConflictingOwner
+            );
+            assert!(matches!(
+                resolve_target_ingress(&policy, &gw_early.id, "https://10.7.0.1", true),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+            assert_eq!(
+                resolve_target_ingress(&policy, &gw_late.id, "https://10.7.0.1", true),
+                TargetIngress::ConflictingOwner
+            );
+
+            // (d) Wildcard matches one or more labels, never apex or non-dot suffix.
+            assert!(matches!(
+                resolve_target_ingress(&policy, &gw_early.id, "https://a.p1.example.test", true),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+            assert!(matches!(
+                resolve_target_ingress(&policy, &gw_early.id, "https://a.b.p1.example.test", true),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+            assert_eq!(
+                resolve_target_ingress(&policy, &gw_early.id, "https://p1.example.test", true),
+                TargetIngress::Unprotected
+            );
+            assert_eq!(
+                resolve_target_ingress(&policy, &gw_early.id, "https://xp1.example.test", true),
+                TargetIngress::Unprotected
+            );
+
+            // (e) ASCII case insensitivity.
+            assert!(matches!(
+                resolve_target_ingress(&policy, &gw_early.id, "https://A.P1.EXAMPLE.TEST", true),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+
+            // (f) Single trailing dot mapped; double trailing dot not mapped; empty inner label
+            //     fails closed via retained host protection.
+            assert!(matches!(
+                resolve_target_ingress(&policy, &gw_early.id, "https://a.p1.example.test.", true),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+            assert_eq!(
+                resolve_target_ingress(&policy, &gw_early.id, "https://a.p1.example.test..", true),
+                TargetIngress::Unprotected
+            );
+            assert!(matches!(
+                resolve_target_ingress(&policy, &gw_early.id, "https://a..p1.example.test", true),
+                TargetIngress::Missing(_)
+            ));
+
+            // Loopback bypass parity: pin against a policy that protects localhost,
+            // 127.0.0.0/8, and ::1/128 so bypass (Unprotected) and non-bypass (Missing)
+            // are both non-vacuous.
+            let mut loopback_policy = Policy::default();
+            loopback_policy.rows.insert(
+                "gw-loopback".into(),
+                Row {
+                    routes: Vec::new(),
+                    protection: WireguardProtection {
+                        hosts: vec!["localhost".into()],
+                        networks: vec!["127.0.0.0/8".into(), "::1/128".into()],
+                    },
+                    enabled: true,
+                    gateway_refusal: None,
+                    configured: true,
+                    suspended: false,
+                    order: 0,
+                    ingress_refusals: Vec::new(),
+                    manual_no_hosts: false,
+                },
+            );
+            assert_eq!(
+                resolve_target_ingress(
+                    &loopback_policy,
+                    "gw-loopback",
+                    "https://LOCALHOST:8443",
+                    true,
+                ),
+                TargetIngress::Unprotected
+            );
+            assert_eq!(
+                resolve_target_ingress(
+                    &loopback_policy,
+                    "gw-loopback",
+                    "https://127.0.0.1:8443",
+                    true,
+                ),
+                TargetIngress::Unprotected
+            );
+            assert_eq!(
+                resolve_target_ingress(&loopback_policy, "gw-loopback", "https://[::1]:8443", true,),
+                TargetIngress::Unprotected
+            );
+            assert!(matches!(
+                resolve_target_ingress(
+                    &loopback_policy,
+                    "gw-loopback",
+                    "https://localhost.:8443",
+                    true,
+                ),
+                TargetIngress::Missing(_)
+            ));
+            assert!(matches!(
+                resolve_target_ingress(
+                    &loopback_policy,
+                    "gw-loopback",
+                    "https://127.0.0.2:8443",
+                    true,
+                ),
+                TargetIngress::Missing(_)
+            ));
+            assert!(matches!(
+                resolve_target_ingress(
+                    &loopback_policy,
+                    "gw-loopback",
+                    "https://[::ffff:127.0.0.1]:8443",
+                    true,
+                ),
+                TargetIngress::Missing(_)
+            ));
+
+            // (g) Non-default port ignored for routing.
+            assert!(matches!(
+                resolve_target_ingress(
+                    &policy,
+                    &gw_early.id,
+                    "https://a.p1.example.test:8443",
+                    true
+                ),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+
+            // (h) Bracketed IPv6 with non-default port.
+            assert!(matches!(
+                resolve_target_ingress(&policy, &gw_early.id, "https://[fd00::1]:8443", true),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+        }
+
+        // Intentional shadow refusal in require_destination and generic error without sibling ID.
+        let req_shadow_err = fabric_global
+            .require_destination(&gw_late.id, "https://app.shared.example.test")
+            .unwrap_err();
+        assert_eq!(req_shadow_err, CONFLICTING_OWNER);
+        assert!(!req_shadow_err.contains(&gw_early.id));
+        let ref_shadow_err = fabric_global
+            .refresh_gateway_for_origin(
+                &gw_late.id,
+                Some("https://app.shared.example.test"),
+                LONG_WAIT,
+                RefreshOwner::INGRESS_DIRECT,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(ref_shadow_err, CONFLICTING_OWNER);
+        assert!(!ref_shadow_err.contains(&gw_early.id));
+
+        // (i) & (j) Both mapped-v6 alias directions, exact-before-alias global priority, and
+        //           ::/0 not capturing IPv4 (mirroring chan-wireguard proxy.rs:6874-6898).
+        let fabric_alias = fabric().await;
+        let gw_mapped = manual_with_networks(
+            dir.path(),
+            "mapped.conf",
+            "gw-mapped",
+            "fd00::10/128",
+            "::ffff:10.7.0.0/120",
+            Vec::new(),
+        );
+        let gw_v4 = manual_with_networks(
+            dir.path(),
+            "v4.conf",
+            "gw-v4",
+            "10.7.0.99/32",
+            "10.7.0.2/32",
+            Vec::new(),
+        );
+        fabric_alias
+            .reconcile(&gw_mapped, prepare(&gw_mapped))
+            .unwrap();
+        fabric_alias.reconcile(&gw_v4, prepare(&gw_v4)).unwrap();
+        fabric_alias.settled().await.unwrap();
+        {
+            let policy = fabric_alias.policy.lock().unwrap();
+            // Pass A exact family beats earlier-ordered mapped-v6 alias.
+            assert!(matches!(
+                resolve_target_ingress(&policy, &gw_v4.id, "https://10.7.0.2", true),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+            assert_eq!(
+                resolve_target_ingress(&policy, &gw_mapped.id, "https://10.7.0.2", true),
+                TargetIngress::ConflictingOwner
+            );
+            // Pass A exact IPv6 matches ::ffff:10.7.0.2 directly on gw_mapped.
+            assert!(matches!(
+                resolve_target_ingress(&policy, &gw_mapped.id, "https://[::ffff:10.7.0.2]", true),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+            assert_eq!(
+                resolve_target_ingress(&policy, &gw_v4.id, "https://[::ffff:10.7.0.2]", true),
+                TargetIngress::ConflictingOwner
+            );
+        }
+
+        // Removing gw_v4 lets Pass B route IPv4 10.7.0.2 through gw_mapped's ::ffff:10.7.0.0/120.
+        fabric_alias.deny(&gw_v4.id).unwrap();
+        fabric_alias.settled().await.unwrap();
+        {
+            let policy = fabric_alias.policy.lock().unwrap();
+            assert!(matches!(
+                resolve_target_ingress(&policy, &gw_mapped.id, "https://10.7.0.2", true),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+        }
+
+        // Reverse alias direction: [::ffff:10.7.0.2] routes through an IPv4-only tunnel in Pass B.
+        let fabric_rev = fabric().await;
+        fabric_rev.reconcile(&gw_v4, prepare(&gw_v4)).unwrap();
+        fabric_rev.settled().await.unwrap();
+        {
+            let policy = fabric_rev.policy.lock().unwrap();
+            assert!(matches!(
+                resolve_target_ingress(&policy, &gw_v4.id, "https://[::ffff:10.7.0.2]", true),
+                TargetIngress::Ingress { idx: 0, .. }
+            ));
+        }
+
+        // IPv6 default route ::/0 must never capture IPv4 authorities.
+        let fabric_broad = fabric().await;
+        let gw_broad = manual_with_networks(
+            dir.path(),
+            "broad.conf",
+            "gw-broad",
+            "fd00::20/128",
+            "::/0",
+            Vec::new(),
+        );
+        fabric_broad
+            .reconcile(&gw_broad, prepare(&gw_broad))
+            .unwrap();
+        fabric_broad.settled().await.unwrap();
+        {
+            let policy = fabric_broad.policy.lock().unwrap();
+            assert_eq!(
+                resolve_target_ingress(&policy, &gw_broad.id, "https://10.7.0.2", true),
+                TargetIngress::Unprotected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_no_hosts_require_destination_admits_public_dns_without_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = manual_with_networks(
+            dir.path(),
+            "manual-nocap.conf",
+            "gw-manual-nocap",
+            "10.7.0.2/32",
+            "10.7.0.0/24",
+            Vec::new(),
+        );
+        let fabric = Fabric::bind().await.unwrap();
+        fabric.set_capability(Err("WireGuard requires iOS 17".into()));
+        let prepared = prepare(&gw);
+        assert!(prepared.manual_no_hosts);
+        fabric.reconcile(&gw, prepared).unwrap();
+        fabric.settled().await.unwrap();
+
+        fabric
+            .require_destination(&gw.id, "https://tenant.public.example")
+            .expect(
+                "manual_no_hosts DNS must stay admitted in require_destination without capability",
+            );
+        assert!(fabric
+            .require_destination(&gw.id, "https://10.7.0.1")
+            .unwrap_err()
+            .contains("iOS 17"));
+        assert!(fabric
+            .refresh_gateway_for_origin(
+                &gw.id,
+                Some("https://tenant.public.example"),
+                LONG_WAIT,
+                RefreshOwner::INGRESS_DIRECT,
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("iOS 17"));
+    }
+
+    #[tokio::test]
+    async fn manual_no_hosts_require_destination_admits_public_dns_when_tunnel_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = manual_with_networks(
+            dir.path(),
+            "manual-closed.conf",
+            "gw-manual-closed",
+            "10.7.0.2/32",
+            "10.7.0.0/24",
+            Vec::new(),
+        );
+        let fabric = fabric().await;
+        let prepared = prepare(&gw);
+        assert!(prepared.manual_no_hosts);
+        fabric.reconcile(&gw, prepared).unwrap();
+        fabric.settled().await.unwrap();
+        fabric.mark_closed_for_test(&gw.id, &gw.id);
+
+        fabric
+            .require_destination(&gw.id, "https://tenant.public.example")
+            .expect("closed manual tunnel must keep admitting unmapped DNS in require_destination");
+        assert!(fabric
+            .require_destination(&gw.id, "https://10.7.0.1")
+            .unwrap_err()
+            .contains(STOPPED));
+        assert!(fabric
+            .refresh_gateway_for_origin(
+                &gw.id,
+                Some("https://tenant.public.example"),
+                LONG_WAIT,
+                RefreshOwner::INGRESS_DIRECT,
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains(STOPPED));
+    }
+
+    #[tokio::test]
+    async fn empty_protection_refuses_literal_ip_in_require_destination() {
+        let mut gw = gateway();
+        gw.id = "gw-empty-prot".into();
+        gw.wireguard_public_key = Some("unenrolled-key".into());
+        let fabric = fabric().await;
+        let prepared = prepare(&gw);
+        assert!(prepared.protection.is_empty());
+        fabric.reconcile(&gw, prepared).unwrap();
+        fabric.settled().await.unwrap();
+
+        assert!(
+            fabric
+                .require_destination(&gw.id, "https://10.9.0.1")
+                .is_err(),
+            "configured row with empty protection must fail closed on literal IP"
+        );
+        assert!(
+            fabric
+                .require_destination(&gw.id, "https://tenant.public.example")
+                .is_err(),
+            "configured row with empty protection must fail closed on DNS host"
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_wide_failure_after_partial_answer_preserves_error_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = enrolled_two_ingress_gateway("gw-fail-backoff", dir.path());
+        let fabric = fabric().await;
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+
+        let p1_id = format!("{}/p1", gw.id);
+        let p2_id = format!("{}/p2", gw.id);
+        let owner_gw = RefreshOwner::test_owner(101);
+        let owner_p1 = RefreshOwner::test_owner(102);
+
+        let p1_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let p2_gate1 = Arc::new(tokio::sync::Semaphore::new(0));
+        let p1_started = Arc::new(tokio::sync::Notify::new());
+        let p2_started = Arc::new(tokio::sync::Notify::new());
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: Some(Arc::clone(&p1_started)),
+                gate: Some(Arc::clone(&p1_gate)),
+                result: Ok(()),
+            },
+        );
+        push_script(
+            &fabric,
+            &p2_id,
+            ScriptedRefreshStep {
+                started: Some(Arc::clone(&p2_started)),
+                gate: Some(Arc::clone(&p2_gate1)),
+                result: Err("p2 first failure".into()),
+            },
+        );
+        push_script(
+            &fabric,
+            &p2_id,
+            ScriptedRefreshStep {
+                started: None,
+                gate: None,
+                result: Err("p2 second failure".into()),
+            },
+        );
+
+        // Attempt 1 times out while both p1 and p2 are held -> owner_gw recorded in retry_claims.
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(&gw.id, None, Duration::from_millis(80), owner_gw)
+                .await,
+            Err(RefreshError::TimedOut)
+        );
+        // A separate p1 owner also joins p1 and times out so we verify owner_gw's failure
+        // does not disturb sibling claims.
+        assert_eq!(
+            fabric
+                .refresh_gateway_for_origin(
+                    &gw.id,
+                    Some("https://a.p1.example.test"),
+                    Duration::from_millis(20),
+                    owner_p1,
+                )
+                .await,
+            Err(RefreshError::TimedOut)
+        );
+
+        // Release p1 (Ok) and p2 (Err "p2 first failure").
+        p1_gate.add_permits(1);
+        p2_gate1.add_permits(1);
+        wait_until("p1 and p2 answers settle", || {
+            let policy = fabric.policy.lock().unwrap();
+            let row = &policy.rows[&gw.id];
+            row.routes[0]
+                .refresh
+                .as_ref()
+                .and_then(InflightRefresh::answer)
+                .is_some()
+                && row.routes[1]
+                    .refresh
+                    .as_ref()
+                    .and_then(InflightRefresh::answer)
+                    .is_some()
+        })
+        .await;
+
+        // Attempt 2 joins p1's Ok(()) and spawns a fresh p2 attempt which fails.
+        let err = fabric
+            .refresh_gateway_for_origin(&gw.id, None, LONG_WAIT, owner_gw)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("p2 second failure"));
+
+        // Backoff wait for owner_gw must stay pending (no 0 ms spin on stale p1 Ok(())).
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(80),
+                fabric.refresh_answered_for_origin(&gw.id, None, owner_gw),
+            )
+            .await
+            .is_err(),
+            "owner_gw must keep error backoff instead of waking immediately on stale p1"
+        );
+        // Sibling owner_p1's claim on p1 must remain intact and answer immediately.
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            fabric.refresh_answered_for_origin(&gw.id, Some("https://a.p1.example.test"), owner_p1),
+        )
+        .await
+        .expect("sibling p1 claim must survive gateway-wide failure");
+    }
+
+    #[tokio::test]
+    async fn dropped_targeted_refresh_releases_only_its_own_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = enrolled_two_ingress_gateway("gw-drop-claim", dir.path());
+        let fabric = fabric().await;
+        fabric.reconcile(&gw, prepare(&gw)).unwrap();
+        fabric.settled().await.unwrap();
+
+        let p1_id = format!("{}/p1", gw.id);
+        let p1_origin = "https://a.p1.example.test";
+        let owner_dropped = RefreshOwner::test_owner(201);
+        let owner_survivor = RefreshOwner::test_owner(202);
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        push_script(
+            &fabric,
+            &p1_id,
+            ScriptedRefreshStep {
+                started: Some(Arc::clone(&started)),
+                gate: Some(Arc::clone(&gate)),
+                result: Ok(()),
+            },
+        );
+
+        let mut dropped_task = {
+            let fabric = Arc::clone(&fabric);
+            let gw_id = gw.id.clone();
+            tokio::spawn(async move {
+                fabric
+                    .refresh_gateway_for_origin(&gw_id, Some(p1_origin), LONG_WAIT, owner_dropped)
+                    .await
+            })
+        };
+        started.notified().await;
+
+        let survivor_task = {
+            let fabric = Arc::clone(&fabric);
+            let gw_id = gw.id.clone();
+            tokio::spawn(async move {
+                fabric
+                    .refresh_gateway_for_origin(&gw_id, Some(p1_origin), LONG_WAIT, owner_survivor)
+                    .await
+            })
+        };
+        wait_until("both owners claim p1", || {
+            fabric.policy.lock().unwrap().rows[&gw.id].routes[0]
+                .refresh
+                .as_ref()
+                .is_some_and(|r| r.active_claims.len() == 2)
+        })
+        .await;
+
+        // Abort the first waiter mid-wait so ClaimGuard::drop runs.
+        dropped_task.abort();
+        let _ = (&mut dropped_task).await;
+        wait_until("dropped owner released while survivor remains", || {
+            fabric.policy.lock().unwrap().rows[&gw.id].routes[0]
+                .refresh
+                .as_ref()
+                .is_some_and(|r| {
+                    r.active_claims.len() == 1
+                        && !r.is_claimed_by(owner_dropped)
+                        && r.is_claimed_by(owner_survivor)
+                })
+        })
+        .await;
+
+        gate.add_permits(1);
+        assert_eq!(survivor_task.await.unwrap(), Ok(()));
+        assert_eq!(ingress_calls(&fabric, &p1_id), 1);
     }
 }
