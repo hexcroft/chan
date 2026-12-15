@@ -1382,6 +1382,47 @@ mod tests {
         merge_second_entry_taken_late(Arm::Native);
     }
 
+    #[test]
+    fn a_merge_publishes_its_entries_in_name_order_whatever_order_they_were_written_in() {
+        let _arm = hooks::force(Arm::Native);
+        // Written out of name order, so a listing in creation order, in
+        // reverse creation order or in hash order is not the sorted one.
+        let files = [
+            ("m.png", "m"),
+            ("a.png", "a"),
+            ("draft.md", "mine"),
+            ("z.png", "z"),
+        ];
+        let fx = Fixture::new(&files);
+        let placed_before = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let fired: Vec<_> = files
+            .iter()
+            .map(|_| {
+                at(Point::Publish, {
+                    let (placed_before, notes) = (Rc::clone(&placed_before), fx.at("notes"));
+                    move || {
+                        let mut names = fs::read_dir(&notes)?
+                            .map(|entry| {
+                                entry.map(|entry| entry.file_name().to_string_lossy().into_owned())
+                            })
+                            .collect::<std::io::Result<Vec<_>>>()?;
+                        names.sort();
+                        placed_before.borrow_mut().push(names.join(" "));
+                        Ok(())
+                    }
+                })
+            })
+            .collect();
+
+        fx.promote("notes").unwrap();
+
+        assert!(fired.iter().all(|fired| fired.get()));
+        assert_eq!(
+            *placed_before.borrow(),
+            ["", "a.png", "a.png draft.md", "a.png draft.md m.png"]
+        );
+    }
+
     /// What another writer does inside the directory a failing merge placed
     /// first.
     #[derive(Clone, Copy, Debug)]

@@ -927,6 +927,44 @@ mod unix {
     }
 
     #[test]
+    fn a_failed_install_keeps_an_empty_directory_that_replaced_one_it_made() {
+        let _forced = hooks::force(Arm::Link);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let stage = tmp.path().join(".stage");
+        stdfs::create_dir_all(stage.join("sub")).unwrap();
+        stdfs::write(stage.join("a.txt"), "a").unwrap();
+        let dest = tmp.path().join("tree");
+        // The only file fails, so the rollback has two directories to
+        // remove and no file.
+        let failing = at(Point::InstallFile, || Err(injected()));
+        let replaced = at(Point::InstallFailed, {
+            let (placed, theirs) = (dest.join("sub"), dest.join("theirs"));
+            move || {
+                // Made while the placed directory still exists, so the
+                // filesystem cannot give it the same inode number.
+                stdfs::create_dir(&theirs)?;
+                stdfs::remove_dir(&placed)?;
+                stdfs::rename(&theirs, &placed)
+            }
+        });
+
+        let error = publish(
+            &dir,
+            PrivateStage::claimed(Path::new(".stage")),
+            Path::new("tree"),
+        )
+        .unwrap_err();
+
+        assert!(failing.get() && replaced.get());
+        assert!(is_injected(&error), "{error:?}");
+        // An empty directory is all `rmdir` needs, so only the identity
+        // check keeps one that is not the directory this install made.
+        assert!(dest.join("sub").is_dir());
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
     fn a_failed_install_keeps_a_file_another_writer_added_inside_a_placed_directory() {
         for arm in [Arm::Link, Arm::Copy] {
             failed_install(
