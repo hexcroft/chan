@@ -632,6 +632,31 @@ describe("file read streaming", () => {
     expect({ version: file.authority_version, epoch: file.authority_epoch }).toEqual({ version, epoch });
   });
 
+  // The cap on editable text reaches both the meta callback and the read's
+  // result as a number; a value of any other type is not taken as a cap.
+  test.each([
+    ['"max_editable_bytes":2097152,', 2097152],
+    ["", undefined],
+    ['"max_editable_bytes":"2097152",', undefined],
+  ])("a streamed read hands the server's editable text cap on (%s)", async (fields, cap) => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          `{"type":"meta","path":"a.md","size":1,"mtime":1,${fields}"writable":true}\n{"type":"chunk","content":"x","bytes":1}\n{"type":"done"}\n`,
+        ));
+        controller.close();
+      },
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body, { status: 200 }));
+    const metas: unknown[] = [];
+
+    const file = await api.readStream("a.md", {
+      onMeta: (meta) => metas.push(meta.max_editable_bytes),
+    });
+
+    expect({ metas, file: file.max_editable_bytes }).toEqual({ metas: [cap], file: cap });
+  });
+
   // A streamed read of a path whose session holds a disk conflict names that
   // conflict's disk side as the JSON read does: the file's time (null for a
   // gone file) and the side's name, which an Overwrite names back.

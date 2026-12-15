@@ -847,6 +847,8 @@ async function readFileStream(
         path_class: event.path_class as FileResponse["path_class"],
         writable: event.writable,
         size: typeof event.size === "number" ? event.size : undefined,
+        max_editable_bytes:
+          typeof event.max_editable_bytes === "number" ? event.max_editable_bytes : undefined,
       };
       meta = nextMeta;
       opts.onMeta?.(nextMeta);
@@ -912,6 +914,7 @@ async function readFileStream(
     conflict_disk_side: meta.conflict_disk_side,
     path_class: meta.path_class,
     writable: meta.writable,
+    max_editable_bytes: meta.max_editable_bytes,
   };
 }
 
