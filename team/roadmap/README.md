@@ -119,7 +119,7 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 
 | Item | State | Next |
 | --- | --- | --- |
-| [iPad hardware keyboard shortcuts][ipadkeys] | not started | design |
+| [iPad hardware keyboard shortcuts][ipadkeys] | built | owner |
 | [program resume through OSC 7577][resume7577] | not started | design |
 | [creates and uploads that replace][filesafety] | part built | salvage |
 | [rename compares two versions][renameversions] | part built | build last |
