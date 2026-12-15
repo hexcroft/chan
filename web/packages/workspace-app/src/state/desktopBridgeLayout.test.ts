@@ -15,6 +15,8 @@ import { readFileSync } from "node:fs";
 import { KEY_VECTORS, type KeyVector } from "@chan/web-shared/keyboard-vectors";
 
 const KEY_BRIDGE = readFileSync("../../../desktop/src-tauri/src/key_bridge.js", "utf8");
+// Contract: mobile/common/src/boot.rs prepends the mobile mode prefix ahead of key_bridge.js; read the shipped Rust source to execute the exact combined script.
+const MOBILE_BOOT_RS = readFileSync("../../../mobile/common/src/boot.rs", "utf8");
 const RELOAD_BRIDGE = readFileSync(
   "../../../desktop/src-tauri/src/launcher_bridge.js",
   "utf8",
@@ -38,13 +40,28 @@ function keydown({ altGraph, ...init }: KeyInit): KeyboardEvent {
   });
 }
 
-/// Run KEY_BRIDGE_JS on a fresh host and press one key. The host records
-/// command events and IPC invokes, so a duplicate dispatch is visible.
-function pressKeyBridge(init: KeyInit, platform: boolean | string): BridgeOutcome {
+type BridgeHostOptions = {
+  mobile?: boolean;
+  pathname?: string;
+  windowKind?: string;
+  top?: object;
+  throwOnTop?: boolean;
+  script?: string;
+  evalCount?: number;
+};
+
+/// Build a fresh isolated window host with an active `__TAURI__.core.invoke`
+/// recorder (matching `withGlobalTauri: true` on desktop, iOS, and Android)
+/// and evaluate the bridge script against it.
+function runBridgeOnHost(
+  init: KeyInit,
+  userAgent: string,
+  opts: BridgeHostOptions = {},
+): BridgeOutcome & { listenerCount: number } {
   const commands: string[] = [];
   const ipc: string[] = [];
   const listeners: Array<(e: KeyboardEvent) => void> = [];
-  const host = {
+  const host: Record<string, unknown> = {
     addEventListener: (type: string, fn: (e: KeyboardEvent) => void) => {
       if (type === "keydown") listeners.push(fn);
     },
@@ -62,15 +79,42 @@ function pressKeyBridge(init: KeyInit, platform: boolean | string): BridgeOutcom
       },
     },
   };
-  new Function("window", "location", "CustomEvent", "navigator", KEY_BRIDGE)(
-    host,
-    { pathname: "/" },
-    CustomEvent,
-    { userAgent: typeof platform === "string" ? platform : platform ? MAC_UA : LINUX_UA },
-  );
+  if (opts.mobile) {
+    host.__CHAN_KEY_BRIDGE_MODE__ = "mobile";
+  }
+  if (opts.windowKind !== undefined) {
+    host.__CHAN_WINDOW_KIND__ = opts.windowKind;
+  }
+  if (opts.throwOnTop) {
+    Object.defineProperty(host, "top", {
+      get() {
+        throw new DOMException("Blocked a frame from accessing a cross-origin frame.", "SecurityError");
+      },
+    });
+  } else if (opts.top !== undefined) {
+    host.top = opts.top;
+  }
+  const script = opts.script ?? KEY_BRIDGE;
+  const count = opts.evalCount ?? 1;
+  for (let i = 0; i < count; i++) {
+    new Function("window", "location", "CustomEvent", "navigator", script)(
+      host,
+      { pathname: opts.pathname ?? "/" },
+      CustomEvent,
+      { userAgent },
+    );
+  }
   const event = keydown(init);
   for (const fn of listeners) fn(event);
-  return { commands, ipc, prevented: event.defaultPrevented };
+  return { commands, ipc, prevented: event.defaultPrevented, listenerCount: listeners.length };
+}
+
+/// Run KEY_BRIDGE_JS on a fresh host and press one key. The host records
+/// command events and IPC invokes, so a duplicate dispatch is visible.
+function pressKeyBridge(init: KeyInit, platform: boolean | string): BridgeOutcome {
+  const userAgent = typeof platform === "string" ? platform : platform ? MAC_UA : LINUX_UA;
+  const { commands, ipc, prevented } = runBridgeOnHost(init, userAgent);
+  return { commands, ipc, prevented };
 }
 
 const CMD = { metaKey: true };
@@ -684,5 +728,693 @@ describe("the connecting page's close keys follow the layout", () => {
   ])("%s", (_name, init, closesWindow) => {
     expect(press(init)).toBe(closesWindow);
     expect(closes).toEqual(closesWindow ? ["request_close_window"] : []);
+  });
+});
+
+const IPAD_DESKTOP_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+const IPAD_MOBILE_UA =
+  "Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+const ANDROID_UA =
+  "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
+
+function pressMobileBridge(
+  init: KeyInit,
+  userAgent: string,
+  opts: Omit<BridgeHostOptions, "mobile"> = {},
+): BridgeOutcome {
+  const { commands, ipc, prevented } = runBridgeOnHost(init, userAgent, { ...opts, mobile: true });
+  return { commands, ipc, prevented };
+}
+
+function extractMobileKeyBridgeScript(): string {
+  const match = MOBILE_BOOT_RS.match(
+    /const MOBILE_KEY_BRIDGE_JS:\s*&str\s*=\s*concat!\(\s*("(?:[^"\\]|\\.)*")\s*,\s*include_str!\("([^"]+)"\)\s*,?\s*\);/,
+  );
+  expect(
+    match,
+    "mobile/common/src/boot.rs must define MOBILE_KEY_BRIDGE_JS via concat! + include_str!",
+  ).not.toBeNull();
+  const prefix = JSON.parse(match![1]) as string;
+  expect(match![2], "MOBILE_KEY_BRIDGE_JS must include desktop/src-tauri/src/key_bridge.js").toBe(
+    "../../../desktop/src-tauri/src/key_bridge.js",
+  );
+  return prefix + KEY_BRIDGE;
+}
+
+describe("mobile key bridge red-at-base proofs (boot prefix linkage, IPC isolation, KeyH, idempotency, subframe)", () => {
+  test("desktop control on the same host records zoom_in and reload_window IPC", () => {
+    const zoom = runBridgeOnHost({ key: "=", code: "Equal", metaKey: true }, MAC_UA, { mobile: false });
+    expect(zoom).toMatchObject({ commands: [], ipc: ["zoom_in"], prevented: true });
+    const reload = runBridgeOnHost({ key: "r", code: "KeyR", metaKey: true }, MAC_UA, { mobile: false });
+    expect(reload).toMatchObject({ commands: [], ipc: ["reload_window"], prevented: true });
+  });
+
+  test("boot.rs MOBILE_KEY_BRIDGE_JS prefix links cleanly to key_bridge.js without manual mode flags", () => {
+    const shippedScript = extractMobileKeyBridgeScript();
+    const split = runBridgeOnHost({ key: "/", code: "Slash", metaKey: true }, IPAD_DESKTOP_UA, {
+      script: shippedScript,
+    });
+    expect(split).toMatchObject({ commands: ["app.pane.splitRight"], ipc: [], prevented: true });
+
+    const reload = runBridgeOnHost({ key: "r", code: "KeyR", metaKey: true }, IPAD_DESKTOP_UA, {
+      script: shippedScript,
+    });
+    expect(reload).toMatchObject({ commands: ["app.window.reload"], ipc: [], prevented: true });
+
+    const zoom = runBridgeOnHost({ key: "=", code: "Equal", metaKey: true }, IPAD_DESKTOP_UA, {
+      script: shippedScript,
+    });
+    expect(zoom).toMatchObject({ commands: [], ipc: [], prevented: false });
+
+    const closeWindow = runBridgeOnHost(
+      { key: "W", code: "KeyW", metaKey: true, shiftKey: true },
+      IPAD_DESKTOP_UA,
+      { script: shippedScript },
+    );
+    expect(closeWindow).toMatchObject({ commands: [], ipc: [], prevented: false });
+
+    const hideWindow = runBridgeOnHost(
+      { key: "H", code: "KeyH", metaKey: true, shiftKey: true },
+      IPAD_DESKTOP_UA,
+      { script: shippedScript },
+    );
+    expect(hideWindow).toMatchObject({ commands: [], ipc: [], prevented: true });
+  });
+
+  describe.each([
+    ["iPadOS desktop UA", IPAD_DESKTOP_UA],
+    ["iPadOS mobile UA", IPAD_MOBILE_UA],
+  ] as const)("iPadOS IPC isolation and single-webview semantics (%s)", (_label, ua) => {
+    test("Cmd+R dispatches app.window.reload with zero bridge IPC", () => {
+      expect(pressMobileBridge({ key: "r", code: "KeyR", metaKey: true }, ua)).toEqual({
+        commands: ["app.window.reload"],
+        ipc: [],
+        prevented: true,
+      });
+    });
+
+    test.each<[string, KeyInit]>([
+      ["Cmd+Opt+I (open_devtools)", { key: "i", code: "KeyI", metaKey: true, altKey: true }],
+      ["Ctrl+Alt+I (open_devtools)", { key: "i", code: "KeyI", ctrlKey: true, altKey: true }],
+      ["Cmd+= (zoom_in)", { key: "=", code: "Equal", metaKey: true }],
+      ["Cmd++ (zoom_in)", { key: "+", code: "Equal", metaKey: true, shiftKey: true }],
+      ["Cmd+- (zoom_out)", { key: "-", code: "Minus", metaKey: true }],
+      ["Cmd+0 (zoom_reset)", { key: "0", code: "Digit0", metaKey: true }],
+      ["Cmd+NumpadAdd (zoom_in)", { key: "+", code: "NumpadAdd", metaKey: true }],
+      ["Cmd+NumpadSubtract (zoom_out)", { key: "-", code: "NumpadSubtract", metaKey: true }],
+      ["Cmd+Numpad0 (zoom_reset)", { key: "0", code: "Numpad0", metaKey: true }],
+      ["Ctrl+Shift+N (open_new_window)", { key: "N", code: "KeyN", ctrlKey: true, shiftKey: true }],
+      ["Ctrl+Shift+P (toggle_launcher_panel)", { key: "P", code: "KeyP", ctrlKey: true, shiftKey: true }],
+      ["Cmd+Shift+W (app.window.close)", { key: "W", code: "KeyW", metaKey: true, shiftKey: true }],
+      ["Ctrl+Alt+W (app.window.close)", { key: "w", code: "KeyW", ctrlKey: true, altKey: true }],
+      ["Ctrl+Shift+H on mac UA (not mac hide chord)", { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true }],
+    ])("%s is a clean pass-through with zero IPC", (_name, init) => {
+      expect(pressMobileBridge(init, ua)).toEqual({ commands: [], ipc: [], prevented: false });
+    });
+
+    test("Cmd+Shift+H is absorbed in capture phase with zero IPC so SPA cannot invoke hide_window_from_close_confirm", () => {
+      expect(pressMobileBridge({ key: "H", code: "KeyH", metaKey: true, shiftKey: true }, ua)).toEqual({
+        commands: [],
+        ipc: [],
+        prevented: true,
+      });
+    });
+
+    test("Cmd+W invokes zero IPC even on a /connecting.html path", () => {
+      const outcome = pressMobileBridge(
+        { key: "w", code: "KeyW", metaKey: true },
+        ua,
+        { pathname: "/connecting.html" },
+      );
+      expect(outcome.ipc).toEqual([]);
+    });
+  });
+
+  describe("Android off-mac IPC isolation and pass-through", () => {
+    test("Ctrl+Shift+R dispatches app.window.reload with zero bridge IPC", () => {
+      expect(pressMobileBridge({ key: "R", code: "KeyR", ctrlKey: true, shiftKey: true }, ANDROID_UA)).toEqual({
+        commands: ["app.window.reload"],
+        ipc: [],
+        prevented: true,
+      });
+    });
+
+    test("Ctrl+Shift+W still closes the active tab on Android", () => {
+      expect(pressMobileBridge({ key: "W", code: "KeyW", ctrlKey: true, shiftKey: true }, ANDROID_UA)).toEqual({
+        commands: ["app.tab.close"],
+        ipc: [],
+        prevented: true,
+      });
+    });
+
+    test.each<[string, KeyInit]>([
+      ["Ctrl+Q (shell XON pass-through)", { key: "q", code: "KeyQ", ctrlKey: true }],
+      ["Ctrl+Shift+N (open_new_window)", { key: "N", code: "KeyN", ctrlKey: true, shiftKey: true }],
+      ["Ctrl+Shift+P (toggle_launcher_panel)", { key: "P", code: "KeyP", ctrlKey: true, shiftKey: true }],
+      ["Ctrl+Alt+I (open_devtools)", { key: "i", code: "KeyI", ctrlKey: true, altKey: true }],
+      ["Ctrl+= (zoom_in)", { key: "=", code: "Equal", ctrlKey: true }],
+      ["Ctrl+- (zoom_out)", { key: "-", code: "Minus", ctrlKey: true }],
+      ["Ctrl+0 (zoom_reset)", { key: "0", code: "Digit0", ctrlKey: true }],
+      ["Ctrl+NumpadAdd (zoom_in)", { key: "+", code: "NumpadAdd", ctrlKey: true }],
+      ["Ctrl+NumpadSubtract (zoom_out)", { key: "-", code: "NumpadSubtract", ctrlKey: true }],
+      ["Ctrl+Numpad0 (zoom_reset)", { key: "0", code: "Numpad0", ctrlKey: true }],
+      ["Ctrl+Alt+W (app.window.close)", { key: "w", code: "KeyW", ctrlKey: true, altKey: true }],
+      ["Meta+Shift+H on Android (not off-mac hide chord)", { key: "H", code: "KeyH", metaKey: true, shiftKey: true }],
+    ])("%s passes through with prevented: false and zero IPC", (_name, init) => {
+      expect(pressMobileBridge(init, ANDROID_UA)).toEqual({
+        commands: [],
+        ipc: [],
+        prevented: false,
+      });
+    });
+
+    test("Ctrl+Shift+H is absorbed in capture phase with zero IPC on Android", () => {
+      expect(pressMobileBridge({ key: "H", code: "KeyH", ctrlKey: true, shiftKey: true }, ANDROID_UA)).toEqual({
+        commands: [],
+        ipc: [],
+        prevented: true,
+      });
+    });
+
+    test("Ctrl+Shift+T invokes zero IPC even if __CHAN_WINDOW_KIND__ is set to control", () => {
+      const outcome = pressMobileBridge(
+        { key: "T", code: "KeyT", ctrlKey: true, shiftKey: true },
+        ANDROID_UA,
+        { windowKind: "control" },
+      );
+      expect(outcome.ipc).toEqual([]);
+    });
+  });
+
+  describe("idempotency guard prevents duplicate listener attachment", () => {
+    test("evaluating mobile bridge twice on the same window attaches one listener and fires once", () => {
+      const outcome = runBridgeOnHost({ key: "/", code: "Slash", metaKey: true }, IPAD_DESKTOP_UA, {
+        mobile: true,
+        evalCount: 2,
+      });
+      expect(outcome.listenerCount).toBe(1);
+      expect(outcome.commands).toEqual(["app.pane.splitRight"]);
+      expect(outcome.ipc).toEqual([]);
+    });
+
+    test("evaluating desktop bridge twice on the same window attaches one listener and fires once", () => {
+      const outcome = runBridgeOnHost({ key: "/", code: "Slash", metaKey: true }, MAC_UA, {
+        mobile: false,
+        evalCount: 2,
+      });
+      expect(outcome.listenerCount).toBe(1);
+      expect(outcome.commands).toEqual(["app.pane.splitRight"]);
+    });
+  });
+
+  describe("subframe guard is scoped to mobile mode only", () => {
+    test("mobile bridge does not attach inside a subframe (window !== window.top)", () => {
+      const outcome = runBridgeOnHost({ key: "/", code: "Slash", metaKey: true }, IPAD_DESKTOP_UA, {
+        mobile: true,
+        top: {},
+      });
+      expect(outcome.listenerCount).toBe(0);
+      expect(outcome.commands).toEqual([]);
+      expect(outcome.prevented).toBe(false);
+    });
+
+    test("mobile bridge catches SecurityError from cross-origin window.top and does not attach", () => {
+      const outcome = runBridgeOnHost({ key: "/", code: "Slash", metaKey: true }, ANDROID_UA, {
+        mobile: true,
+        throwOnTop: true,
+      });
+      expect(outcome.listenerCount).toBe(0);
+      expect(outcome.commands).toEqual([]);
+      expect(outcome.prevented).toBe(false);
+    });
+
+    test("desktop bridge keeps attaching inside a subframe so Windows WebView2 iframe behavior is unchanged", () => {
+      const outcome = runBridgeOnHost(
+        { key: "W", code: "KeyW", ctrlKey: true, shiftKey: true },
+        WINDOWS_UA,
+        { mobile: false, top: {} },
+      );
+      expect(outcome.listenerCount).toBe(1);
+      expect(outcome.commands).toEqual(["app.tab.close"]);
+      expect(outcome.prevented).toBe(true);
+    });
+  });
+
+  describe("real window capture propagation for mobile modal keyboard ownership and desktop isolation", () => {
+    const installed: Array<[string, EventListenerOrEventListenerObject, boolean]> = [];
+    const invokedIpc: string[] = [];
+    let hadTauri = false;
+    let prevTauri: unknown;
+
+    function installOnRealWindow(script: string, userAgent: string): void {
+      invokedIpc.splice(0);
+      const win = window as unknown as Record<string, unknown>;
+      hadTauri = "__TAURI__" in win;
+      prevTauri = win.__TAURI__;
+      win.__TAURI__ = {
+        core: {
+          invoke: (cmd: string) => {
+            invokedIpc.push(cmd);
+            return Promise.resolve();
+          },
+        },
+      };
+      const origAdd = window.addEventListener.bind(window);
+      const spy = vi.spyOn(window, "addEventListener").mockImplementation(
+        (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+          const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+          installed.push([type, listener, capture]);
+          origAdd(type, listener, options);
+        },
+      );
+      try {
+        new Function("window", "location", "CustomEvent", "navigator", script)(
+          window,
+          { pathname: "/" },
+          CustomEvent,
+          { userAgent },
+        );
+      } finally {
+        spy.mockRestore();
+      }
+      expect(installed).toHaveLength(1);
+      expect(installed[0][0]).toBe("keydown");
+      expect(installed[0][2], "bridge must register in capture phase").toBe(true);
+    }
+
+    afterEach(() => {
+      for (const [type, listener, capture] of installed.splice(0)) {
+        window.removeEventListener(type, listener, capture);
+      }
+      invokedIpc.splice(0);
+      document.body.innerHTML = "";
+      const win = window as unknown as Record<string, unknown>;
+      delete win.__CHAN_KEY_BRIDGE__;
+      delete win.__CHAN_KEY_BRIDGE_MODE__;
+      if (hadTauri) {
+        win.__TAURI__ = prevTauri;
+      } else {
+        delete win.__TAURI__;
+      }
+      vi.restoreAllMocks();
+    });
+
+    test.each<[string, string, KeyInit]>([
+      ["iPadOS Cmd+Shift+H", IPAD_DESKTOP_UA, { key: "H", code: "KeyH", metaKey: true, shiftKey: true }],
+      ["Android Ctrl+Shift+H", ANDROID_UA, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true }],
+    ])("%s stops immediate capture propagation before later window and document SPA listeners", (_label, ua, init) => {
+      installOnRealWindow(extractMobileKeyBridgeScript(), ua);
+      let laterWindowCaptureHits = 0;
+      let laterDocBubbleHits = 0;
+      const onWinCapture = () => {
+        laterWindowCaptureHits += 1;
+      };
+      const onDocBubble = () => {
+        laterDocBubbleHits += 1;
+      };
+      window.addEventListener("keydown", onWinCapture, true);
+      document.addEventListener("keydown", onDocBubble);
+      try {
+        const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+        document.body.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(true);
+        expect(laterWindowCaptureHits, "stopImmediatePropagation blocks later window capture listeners").toBe(0);
+        expect(laterDocBubbleHits, "capture phase blocks document bubble listeners").toBe(0);
+      } finally {
+        window.removeEventListener("keydown", onWinCapture, true);
+        document.removeEventListener("keydown", onDocBubble);
+      }
+    });
+
+    test.each<[string, string, KeyInit, KeyInit]>([
+      [
+        "iPadOS",
+        IPAD_DESKTOP_UA,
+        { key: "/", code: "Slash", metaKey: true },
+        { key: "H", code: "KeyH", metaKey: true, shiftKey: true },
+      ],
+      [
+        "Android",
+        ANDROID_UA,
+        { key: "W", code: "KeyW", ctrlKey: true, shiftKey: true },
+        { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true },
+      ],
+    ])(
+      "%s mobile mode yields to pane-tree even when e.target is an unrelated editor outside the panel, while absorbing Mod+Shift+H",
+      (_label, ua, yieldedChord, hideChord) => {
+        installOnRealWindow(extractMobileKeyBridgeScript(), ua);
+        const panel = document.createElement("div");
+        panel.setAttribute("data-chan-keyboard-owner", "pane-tree");
+        const editor = document.createElement("div");
+        editor.className = "cm-content";
+        editor.tabIndex = 0;
+        document.body.append(panel, editor);
+        editor.focus();
+
+        const commands: string[] = [];
+        const onCmd = (e: Event) => {
+          commands.push((e as CustomEvent<{ name: string }>).detail.name);
+        };
+        let laterCaptureHits = 0;
+        const onLaterCapture = () => {
+          laterCaptureHits += 1;
+        };
+        window.addEventListener("chan:command", onCmd);
+        window.addEventListener("keydown", onLaterCapture, true);
+        try {
+          const yielded = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...yieldedChord });
+          editor.dispatchEvent(yielded);
+          expect(commands).toEqual([]);
+          expect(invokedIpc).toEqual([]);
+          expect(yielded.defaultPrevented).toBe(false);
+          expect(laterCaptureHits, "yielded chord reaches later page capture listeners").toBe(1);
+
+          laterCaptureHits = 0;
+          const hidden = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...hideChord });
+          editor.dispatchEvent(hidden);
+          expect(commands).toEqual([]);
+          expect(invokedIpc).toEqual([]);
+          expect(hidden.defaultPrevented).toBe(true);
+          expect(laterCaptureHits, "Mod+Shift+H is absorbed before later listeners").toBe(0);
+        } finally {
+          window.removeEventListener("chan:command", onCmd);
+          window.removeEventListener("keydown", onLaterCapture, true);
+        }
+      },
+    );
+
+    test.each<[string, string, KeyInit, KeyInit]>([
+      [
+        "iPadOS",
+        IPAD_DESKTOP_UA,
+        { key: "r", code: "KeyR", metaKey: true },
+        { key: "H", code: "KeyH", metaKey: true, shiftKey: true },
+      ],
+      [
+        "Android",
+        ANDROID_UA,
+        { key: "R", code: "KeyR", ctrlKey: true, shiftKey: true },
+        { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true },
+      ],
+    ])(
+      "%s mobile mode yields reload chords when hybrid-nav is mounted while still absorbing Mod+Shift+H",
+      (_label, ua, reloadChord, hideChord) => {
+        installOnRealWindow(extractMobileKeyBridgeScript(), ua);
+        const appRoot = document.createElement("div");
+        appRoot.setAttribute("data-chan-keyboard-owner", "hybrid-nav");
+        document.body.append(appRoot);
+
+        const commands: string[] = [];
+        const onCmd = (e: Event) => {
+          commands.push((e as CustomEvent<{ name: string }>).detail.name);
+        };
+        let laterCaptureHits = 0;
+        const onLaterCapture = () => {
+          laterCaptureHits += 1;
+        };
+        window.addEventListener("chan:command", onCmd);
+        window.addEventListener("keydown", onLaterCapture, true);
+        try {
+          const reload = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...reloadChord });
+          document.body.dispatchEvent(reload);
+          expect(commands).toEqual([]);
+          expect(invokedIpc).toEqual([]);
+          expect(reload.defaultPrevented).toBe(false);
+          expect(laterCaptureHits, "reload chord yields to Hybrid Nav").toBe(1);
+
+          laterCaptureHits = 0;
+          const hidden = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...hideChord });
+          document.body.dispatchEvent(hidden);
+          expect(commands).toEqual([]);
+          expect(invokedIpc).toEqual([]);
+          expect(hidden.defaultPrevented).toBe(true);
+          expect(laterCaptureHits, "Mod+Shift+H stays absorbed during Hybrid Nav").toBe(0);
+        } finally {
+          window.removeEventListener("chan:command", onCmd);
+          window.removeEventListener("keydown", onLaterCapture, true);
+        }
+      },
+    );
+
+    test.each(["pane-tree", "hybrid-nav"] as const)(
+      "desktop mode does not yield to data-chan-keyboard-owner=%s (desktop behavior unchanged)",
+      (owner) => {
+        installOnRealWindow(KEY_BRIDGE, MAC_UA);
+        const surface = document.createElement("div");
+        surface.setAttribute("data-chan-keyboard-owner", owner);
+        const input = document.createElement("input");
+        surface.append(input);
+        document.body.append(surface);
+        const commands: string[] = [];
+        const onCmd = (e: Event) => {
+          commands.push((e as CustomEvent<{ name: string }>).detail.name);
+        };
+        window.addEventListener("chan:command", onCmd);
+        try {
+          const close = new KeyboardEvent("keydown", {
+            bubbles: true,
+            cancelable: true,
+            key: "w",
+            code: "KeyW",
+            metaKey: true,
+          });
+          input.dispatchEvent(close);
+          expect(commands).toEqual(["app.tab.close"]);
+          expect(close.defaultPrevented).toBe(true);
+
+          const reload = new KeyboardEvent("keydown", {
+            bubbles: true,
+            cancelable: true,
+            key: "r",
+            code: "KeyR",
+            metaKey: true,
+          });
+          input.dispatchEvent(reload);
+          expect(invokedIpc).toEqual(["reload_window"]);
+          expect(reload.defaultPrevented).toBe(true);
+        } finally {
+          window.removeEventListener("chan:command", onCmd);
+        }
+      },
+    );
+  });
+});
+
+describe("mobile key bridge SPA chord matrix and layout regression pins", () => {
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  function focusSurface(surface: "terminal" | "editor" | "inactive terminal"): void {
+    const root = document.createElement("div");
+    root.className = surface === "editor" ? "editor" : "terminal-tab";
+    if (surface === "terminal") root.classList.add("active");
+    const input = document.createElement("textarea");
+    root.append(input);
+    document.body.append(root);
+    input.focus();
+  }
+
+  describe.each([
+    ["iPadOS desktop UA", IPAD_DESKTOP_UA],
+    ["iPadOS mobile UA", IPAD_MOBILE_UA],
+  ] as const)("iPadOS SPA chords (%s)", (_label, ua) => {
+    test.each<[string, string, KeyInit]>([
+      ["Cmd+/", "app.pane.splitRight", { key: "/", code: "Slash", metaKey: true }],
+      ["Cmd+Shift+/", "app.pane.splitDown", { key: "?", code: "Slash", metaKey: true, shiftKey: true }],
+      ["Cmd+[", "app.pane.prev", { key: "[", code: "BracketLeft", metaKey: true }],
+      ["Cmd+]", "app.pane.next", { key: "]", code: "BracketRight", metaKey: true }],
+      ["Cmd+Shift+[", "app.tab.prev", { key: "{", code: "BracketLeft", metaKey: true, shiftKey: true }],
+      ["Cmd+Shift+]", "app.tab.next", { key: "}", code: "BracketRight", metaKey: true, shiftKey: true }],
+      ["Cmd+1", "app.tab.jump:0", { key: "1", code: "Digit1", metaKey: true }],
+      ["Cmd+9", "app.tab.jump:8", { key: "9", code: "Digit9", metaKey: true }],
+      ["Cmd+T", "app.terminal.toggle", { key: "t", code: "KeyT", metaKey: true }],
+      ["Cmd+Shift+T", "app.tab.reopenClosed", { key: "T", code: "KeyT", metaKey: true, shiftKey: true }],
+      ["Cmd+W", "app.tab.close", { key: "w", code: "KeyW", metaKey: true }],
+      ["Cmd+F (editor focus)", "app.find.open", { key: "f", code: "KeyF", metaKey: true }],
+      ["Cmd+G", "app.find.next", { key: "g", code: "KeyG", metaKey: true }],
+      ["Cmd+Shift+G", "app.find.prev", { key: "G", code: "KeyG", metaKey: true, shiftKey: true }],
+      ["Cmd+R", "app.window.reload", { key: "r", code: "KeyR", metaKey: true }],
+    ])("%s dispatches %s with zero IPC", (_name, expected, init) => {
+      focusSurface("editor");
+      expect(pressMobileBridge(init, ua)).toEqual({
+        commands: [expected],
+        ipc: [],
+        prevented: true,
+      });
+    });
+
+    test("Cmd+F releases to a focused terminal so terminal find opens, while Cmd+/ and Cmd+W still fire", () => {
+      focusSurface("terminal");
+      expect(pressMobileBridge({ key: "f", code: "KeyF", metaKey: true }, ua)).toEqual({
+        commands: [],
+        ipc: [],
+        prevented: false,
+      });
+      expect(pressMobileBridge({ key: "f", code: "KeyF", ctrlKey: true }, ua)).toEqual({
+        commands: [],
+        ipc: [],
+        prevented: false,
+      });
+      expect(pressMobileBridge({ key: "g", code: "KeyG", ctrlKey: true }, ua)).toEqual({
+        commands: [],
+        ipc: [],
+        prevented: false,
+      });
+      expect(pressMobileBridge({ key: "/", code: "Slash", metaKey: true }, ua)).toEqual({
+        commands: ["app.pane.splitRight"],
+        ipc: [],
+        prevented: true,
+      });
+      expect(pressMobileBridge({ key: "w", code: "KeyW", metaKey: true }, ua)).toEqual({
+        commands: ["app.tab.close"],
+        ipc: [],
+        prevented: true,
+      });
+    });
+
+    test("Cmd+F opens editor find on an inactive terminal or empty document", () => {
+      focusSurface("inactive terminal");
+      expect(pressMobileBridge({ key: "f", code: "KeyF", metaKey: true }, ua)).toEqual({
+        commands: ["app.find.open"],
+        ipc: [],
+        prevented: true,
+      });
+      document.body.innerHTML = "";
+      expect(pressMobileBridge({ key: "f", code: "KeyF", metaKey: true }, ua)).toEqual({
+        commands: ["app.find.open"],
+        ipc: [],
+        prevented: true,
+      });
+    });
+
+    test("non-US layouts (Dvorak, QWERTZ) and IME/Dead guards stay aligned with desktop", () => {
+      expect(pressMobileBridge({ key: "/", code: "BracketLeft", metaKey: true }, ua)).toEqual({
+        commands: ["app.pane.splitRight"],
+        ipc: [],
+        prevented: true,
+      });
+      expect(pressMobileBridge({ key: "?", code: "Minus", metaKey: true, shiftKey: true }, ua)).toEqual({
+        commands: ["app.pane.splitDown"],
+        ipc: [],
+        prevented: true,
+      });
+      expect(pressMobileBridge({ key: "/", code: "Slash", metaKey: true, isComposing: true }, ua)).toEqual({
+        commands: [],
+        ipc: [],
+        prevented: false,
+      });
+      expect(pressMobileBridge({ key: "Process", code: "Slash", metaKey: true }, ua)).toEqual({
+        commands: [],
+        ipc: [],
+        prevented: false,
+      });
+      expect(pressMobileBridge({ key: "Dead", code: "BracketLeft", metaKey: true }, ua)).toEqual({
+        commands: [],
+        ipc: [],
+        prevented: false,
+      });
+    });
+
+    test.each<[string, KeyInit]>([
+      ["Cmd+K", { key: "k", code: "KeyK", metaKey: true }],
+      ["Cmd+.", { key: ".", code: "Period", metaKey: true }],
+      ["Cmd+,", { key: ",", code: "Comma", metaKey: true }],
+      ["Cmd+Shift+A", { key: "A", code: "KeyA", metaKey: true, shiftKey: true }],
+      ["Cmd+Shift+P", { key: "P", code: "KeyP", metaKey: true, shiftKey: true }],
+      ["Cmd+Shift+S", { key: "S", code: "KeyS", metaKey: true, shiftKey: true }],
+    ])("page-owned %s stays unclaimed by the mobile bridge", (_name, init) => {
+      expect(pressMobileBridge(init, ua)).toEqual({ commands: [], ipc: [], prevented: false });
+    });
+  });
+
+  describe("Android off-mac SPA subset regression pins", () => {
+    test.each<[string, string, KeyInit]>([
+      ["Ctrl+Shift+T", "app.terminal.toggle", { key: "T", code: "KeyT", ctrlKey: true, shiftKey: true }],
+      ["Ctrl+Alt+Shift+T", "app.tab.reopenClosed", { key: "T", code: "KeyT", ctrlKey: true, altKey: true, shiftKey: true }],
+      ["Ctrl+Shift+W", "app.tab.close", { key: "W", code: "KeyW", ctrlKey: true, shiftKey: true }],
+      ["Ctrl+1", "app.tab.jump:0", { key: "1", code: "Digit1", ctrlKey: true }],
+      ["Ctrl+9", "app.tab.jump:8", { key: "9", code: "Digit9", ctrlKey: true }],
+      ["Ctrl+Shift+[", "app.tab.prev", { key: "{", code: "BracketLeft", ctrlKey: true, shiftKey: true }],
+      ["Ctrl+Shift+]", "app.tab.next", { key: "}", code: "BracketRight", ctrlKey: true, shiftKey: true }],
+      ["Ctrl+F (editor focus)", "app.find.open", { key: "f", code: "KeyF", ctrlKey: true }],
+      ["Ctrl+G (editor focus)", "app.find.next", { key: "g", code: "KeyG", ctrlKey: true }],
+      ["Ctrl+Shift+G", "app.find.prev", { key: "G", code: "KeyG", ctrlKey: true, shiftKey: true }],
+      ["Ctrl+Shift+R", "app.window.reload", { key: "R", code: "KeyR", ctrlKey: true, shiftKey: true }],
+    ])("%s dispatches %s with zero IPC", (_name, expected, init) => {
+      focusSurface("editor");
+      expect(pressMobileBridge(init, ANDROID_UA)).toEqual({
+        commands: [expected],
+        ipc: [],
+        prevented: true,
+      });
+    });
+
+    test("Ctrl+F and Ctrl+G release to a focused terminal on Android", () => {
+      focusSurface("terminal");
+      expect(pressMobileBridge({ key: "f", code: "KeyF", ctrlKey: true }, ANDROID_UA)).toEqual({
+        commands: [],
+        ipc: [],
+        prevented: false,
+      });
+      expect(pressMobileBridge({ key: "g", code: "KeyG", ctrlKey: true }, ANDROID_UA)).toEqual({
+        commands: [],
+        ipc: [],
+        prevented: false,
+      });
+    });
+
+    test.each<[string, KeyInit]>([
+      ["Ctrl+W", { key: "w", code: "KeyW", ctrlKey: true }],
+      ["Ctrl+R", { key: "r", code: "KeyR", ctrlKey: true }],
+      ["Ctrl+T", { key: "t", code: "KeyT", ctrlKey: true }],
+      ["Ctrl+[", { key: "[", code: "BracketLeft", ctrlKey: true }],
+      ["Ctrl+]", { key: "]", code: "BracketRight", ctrlKey: true }],
+      ["Ctrl+/", { key: "/", code: "Slash", ctrlKey: true }],
+      ["AltGr+W typing character", { key: "\u00e5", code: "KeyW", ctrlKey: true, altKey: true, altGraph: true }],
+    ])("unclaimed Android chord %s passes through", (_name, init) => {
+      expect(pressMobileBridge(init, ANDROID_UA)).toEqual({ commands: [], ipc: [], prevented: false });
+    });
+
+    test("AltGr with plain ASCII letter keeps Ctrl+Alt+Shift+T working on Android", () => {
+      expect(
+        pressMobileBridge(
+          { key: "T", code: "KeyT", ctrlKey: true, altKey: true, shiftKey: true, altGraph: true },
+          ANDROID_UA,
+        ),
+      ).toEqual({
+        commands: ["app.tab.reopenClosed"],
+        ipc: [],
+        prevented: true,
+      });
+    });
+  });
+
+  describe("mobile mode matches KEY_VECTORS layout parity with zero IPC", () => {
+    const cases = KEY_VECTORS.flatMap((v) => {
+      const us = usEquivalent(v);
+      if (!us) return [];
+      const platforms = v.mac ? [IPAD_DESKTOP_UA] : [ANDROID_UA, IPAD_DESKTOP_UA];
+      return platforms.map((ua) => [`${v.name} (${ua === IPAD_DESKTOP_UA ? "iPadOS" : "Android"})`, v, us, ua] as const);
+    });
+
+    test("mobile differential covers claimed chords with zero IPC", () => {
+      const claimed = cases.filter(([, , us, ua]) => {
+        const mod = ua === IPAD_DESKTOP_UA ? CMD : { ctrlKey: true };
+        const outcome = pressMobileBridge({ ...us, ...mod }, ua);
+        expect(outcome.ipc).toEqual([]);
+        return outcome.commands.length > 0;
+      });
+      expect(claimed.length).toBeGreaterThanOrEqual(8);
+    });
+
+    test.each(cases)("%s", (_name, v, us, ua) => {
+      const mod = ua === IPAD_DESKTOP_UA ? CMD : { ctrlKey: true };
+      const typed = pressMobileBridge({ ...v.event, ...mod }, ua);
+      const reference = pressMobileBridge({ ...us, ...mod }, ua);
+      expect(typed.ipc).toEqual([]);
+      expect(typed).toEqual(reference);
+    });
   });
 });

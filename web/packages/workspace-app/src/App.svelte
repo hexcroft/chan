@@ -181,7 +181,16 @@
   import { applyEditorTheme, DEFAULT_EDITOR_THEME } from "./state/editorTheme";
   import { pruneEditorBuffers } from "./state/editorBuffer";
   import { sweepTerminalSnapshots } from "./terminal/snapshotCache";
-  import { closeWindowRefusal, isManagedNativeCloseSurface, isTauriDesktop, reloadWindow, supportsNativeWindowClose, toggleLauncherPanel } from "./api/desktop";
+  import {
+    canHideNativeWindow,
+    closeWindowRefusal,
+    isManagedNativeCloseSurface,
+    isTauriDesktop,
+    isTauriMobileShell,
+    reloadWindow,
+    supportsNativeWindowClose,
+    toggleLauncherPanel,
+  } from "./api/desktop";
   import { isMenubarWindowChord } from "./state/menubarChords";
   import { activeTransferCount } from "./state/transfers.svelte";
   import {
@@ -1351,7 +1360,7 @@
     // hidden and reopens from the launcher). Desktop-only: the IPC is an
     // explicit no-op in a plain browser, so no web chord is claimed.
     // Cmd+Shift+H on macOS, Ctrl+Shift+H on Linux / Windows.
-    if (shortcutLetter(e) === "H" && isTauriDesktop()) {
+    if (shortcutLetter(e) === "H" && canHideNativeWindow()) {
       const hideChord =
         (currentOS() === "mac"
           ? e.metaKey && !e.ctrlKey && !e.altKey && e.shiftKey
@@ -1559,7 +1568,7 @@
     // the browser). The launcher's CloseRequested hides rather than destroys,
     // so re-showing is instant.
     if (leafPaneCount() <= 1) {
-      if (isTauriDesktop()) {
+      if (isTauriDesktop() && !isTauriMobileShell()) {
         // A user-initiated close of an empty window (Cmd+W / ^W / ^D) is an
         // intentional DISCARD: once the native guard allows it, delete its blob
         // before asking the host to close, so it leaves `cs window list`. Suppress
@@ -1859,7 +1868,7 @@
       // bury IPC is an explicit no-op off desktop, where the launcher entry is
       // not offered.
       case "app.window.hide":
-        flushAndHideWindow();
+        if (canHideNativeWindow()) flushAndHideWindow();
         return;
       // `app.save` is intentionally absent: autosave covers the write path.
       case "app.file.new":
@@ -2011,7 +2020,9 @@
   });
 </script>
 
-<div class="app" class:pane-mode={paneMode.active} class:window-tab-bar={windowTabBar.on} style:padding-top={windowTabBarInset} data-focus-color={focusColorForWindow()}>
+<!-- desktop/src-tauri/src/key_bridge.js reads data-chan-keyboard-owner in
+     mobile mode so hardware-keyboard chords yield while Hybrid Nav owns input. -->
+<div class="app" class:pane-mode={paneMode.active} class:window-tab-bar={windowTabBar.on} style:padding-top={windowTabBarInset} data-focus-color={focusColorForWindow()} data-chan-keyboard-owner={paneMode.active ? "hybrid-nav" : undefined}>
   <!-- The window tab bar holds the active pane's tab strip in place of every
        pane's own; fixed over the top of the window, inside the app so the
        strip it hosts reads the window's focus colour from here. -->

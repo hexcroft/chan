@@ -28,6 +28,7 @@ import { mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tes
 import { fileTab, resetLayout } from "./__tests__/tabs";
 import { resolveCloseConfirm, uiCloseConfirm } from "./state/closeConfirm.svelte";
 import { MAC_MENUBAR_WINDOW_CHORDS } from "./state/menubarChords";
+import { closePaneTree, openPaneTree } from "./state/paneTree.svelte";
 import { COVER_ROOT_ATTR, FULL_WINDOW_COVERS, launcherPanel, promptState, resolvePrompt, setCoverBlocking, uiPrompt, type FullWindowCover } from "./state/store.svelte";
 import { layout, type LeafNode } from "./state/tabs.svelte";
 import { __resetWindowLifecycle, markWindowHidden } from "./state/windowLifecycle.svelte";
@@ -67,6 +68,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   window.removeEventListener("keydown", onWindowKey);
+  closePaneTree();
   lowerCovers();
   launcherPanel.open = false;
   await unmountApp();
@@ -171,13 +173,30 @@ describe("a browser tab on macOS", () => {
 });
 
 describe("chan-desktop off macOS", () => {
-  // The bridge stays installed on this window for the rest of the file, so
-  // this block runs last.
   const invoked: string[] = [];
+  const installed: Array<[string, EventListenerOrEventListenerObject, boolean]> = [];
+  let hadTauri = false;
+  let prevTauri: unknown;
 
   beforeEach(() => {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue(LINUX_UA);
     invoked.splice(0);
+    const win = window as unknown as Record<string, unknown>;
+    hadTauri = "__TAURI__" in win;
+    prevTauri = win.__TAURI__;
+  });
+
+  afterEach(() => {
+    for (const [type, listener, capture] of installed.splice(0)) {
+      window.removeEventListener(type, listener, capture);
+    }
+    const win = window as unknown as Record<string, unknown>;
+    delete win.__CHAN_KEY_BRIDGE__;
+    if (hadTauri) {
+      win.__TAURI__ = prevTauri;
+    } else {
+      delete win.__TAURI__;
+    }
   });
 
   test("the key bridge toggles the launcher behind the reconnect cover; the page cancels the rest", async () => {
@@ -190,12 +209,24 @@ describe("chan-desktop off macOS", () => {
         },
       },
     };
-    new Function("window", "location", "CustomEvent", "navigator", bridge)(
-      window,
-      { pathname: "/" },
-      CustomEvent,
-      { userAgent: LINUX_UA },
+    const origAdd = window.addEventListener.bind(window);
+    const addSpy = vi.spyOn(window, "addEventListener").mockImplementation(
+      (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+        const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+        installed.push([type, listener, capture]);
+        origAdd(type, listener, options);
+      },
     );
+    try {
+      new Function("window", "location", "CustomEvent", "navigator", bridge)(
+        window,
+        { pathname: "/" },
+        CustomEvent,
+        { userAgent: LINUX_UA },
+      );
+    } finally {
+      addSpy.mockRestore();
+    }
     await raise("reconnect");
 
     const toggle = press({ key: "P", code: "KeyP", ctrlKey: true, shiftKey: true });
@@ -305,5 +336,98 @@ describe("an app-root dialog under the reconnect cover", () => {
       if (promptState.open) resolvePrompt(null);
       await settle();
     }
+  });
+});
+
+function pressOn(target: EventTarget, init: KeyboardEventInit): KeyboardEvent {
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  target.dispatchEvent(event);
+  return event;
+}
+
+describe("the open pane tree leaves window and browser chords alone", () => {
+  function behindTreeEditor(): HTMLElement {
+    const panel = document.querySelector<HTMLElement>(".pane-tree");
+    expect(panel, "the pane tree panel is mounted").not.toBeNull();
+    const editor = document.querySelector<HTMLElement>(".cm-content");
+    expect(editor, "a CodeMirror editor is mounted behind the pane tree").not.toBeNull();
+    expect(panel!.contains(editor), "the editor sits outside the pane tree panel").toBe(false);
+    return editor!;
+  }
+
+  test.each(MAC_MENUBAR_WINDOW_CHORDS.map((c) => [c.item, c] as const))(
+    "macOS desktop: %s keeps its default on body and editor targets while the pane tree is open",
+    async (_item, chord) => {
+      openPaneTree();
+      await settle();
+      const editor = behindTreeEditor();
+      const init: KeyboardEventInit = {
+        key: chord.option ? "\u02d9" : chord.shift ? chord.letter : chord.letter.toLowerCase(),
+        code: `Key${chord.letter}`,
+        metaKey: true,
+        shiftKey: chord.shift,
+        altKey: chord.option,
+      };
+
+      const bodyEvent = pressOn(document.body, init);
+      const editorEvent = pressOn(editor, init);
+      await settle();
+
+      expect(bodyEvent.defaultPrevented, "body target keeps menubar default").toBe(false);
+      expect(editorEvent.defaultPrevented, "behind-tree editor target keeps menubar default").toBe(false);
+      expect(reachedWindow, "the pane tree stops menubar chords from bubbling to window listeners").toEqual([]);
+    },
+  );
+
+  test("macOS desktop: Cmd+` keeps its default on body and editor targets while the pane tree is open", async () => {
+    openPaneTree();
+    await settle();
+    const editor = behindTreeEditor();
+    const init: KeyboardEventInit = { key: "`", code: "Backquote", metaKey: true };
+
+    const bodyEvent = pressOn(document.body, init);
+    const editorEvent = pressOn(editor, init);
+    await settle();
+
+    expect(bodyEvent.defaultPrevented, "body target keeps Cmd+` default").toBe(false);
+    expect(editorEvent.defaultPrevented, "behind-tree editor keeps Cmd+` default").toBe(false);
+    expect(reachedWindow).toEqual([]);
+  });
+
+  test("macOS desktop: editing chords stay cancelled behind the tree on an editor, not on body", async () => {
+    openPaneTree();
+    await settle();
+    const editor = behindTreeEditor();
+    const cmdA: KeyboardEventInit = { key: "a", code: "KeyA", metaKey: true };
+
+    const bodyEvent = pressOn(document.body, cmdA);
+    const editorEvent = pressOn(editor, cmdA);
+    await settle();
+
+    expect(bodyEvent.defaultPrevented, "body target does not cancel editing chords").toBe(false);
+    expect(editorEvent.defaultPrevented, "behind-tree editor cancels editing chords").toBe(true);
+    expect(reachedWindow).toEqual([]);
+  });
+
+  test("browser: Ctrl+R on body keeps its default while the pane tree is open, and behind-tree Cmd+P stays cancelled", async () => {
+    host.desktop = false;
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(LINUX_UA);
+    openPaneTree();
+    await settle();
+
+    const ctrlR = pressOn(document.body, { key: "r", code: "KeyR", ctrlKey: true });
+    const ctrlL = pressOn(document.body, { key: "l", code: "KeyL", ctrlKey: true });
+    await settle();
+
+    expect(ctrlR.defaultPrevented, "browser Ctrl+R on body keeps its default").toBe(false);
+    expect(ctrlL.defaultPrevented, "browser Ctrl+L on body keeps its default").toBe(false);
+
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(MAC_UA);
+    const editor = behindTreeEditor();
+    const browserCmdP = pressOn(editor, CMD_P);
+    await settle();
+
+    expect(browserCmdP.defaultPrevented, "plain macOS browser does not exempt Cmd+P behind the tree").toBe(true);
+    expect(reachedWindow).toEqual([]);
   });
 });

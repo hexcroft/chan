@@ -8,6 +8,10 @@ The mobile app remembers your computers and gateways on the device. It uses the 
 
 Where the desktop opens a native window per chan window, a phone has one WebView, `main`, showing one page at a time: the launcher's Computers screen or one remote window. Opening a window navigates `main` to it, returning to Computers clears that page, and closing a remote window discards its record and returns to the launcher. Because every page shares the WebView, native code checks each navigation of `main` against a live allow-list, handing an off-list web link to the system opener or refusing it, and the launcher's native events go out only while the launcher is showing.
 
+## Hardware keyboard shortcuts
+
+`main` injects the shared `desktop/src-tauri/src/key_bridge.js` initialization script unconditionally at construction with `window.__CHAN_KEY_BRIDGE_MODE__ = 'mobile'` so hardware keyboards on iPadOS (`Cmd` chords) and Android (`Ctrl+Shift` chords) dispatch `chan:command` workspace events without invoking desktop-only Tauri IPC commands (`toggle_launcher_panel`, `open_web_inspector`, zoom, or window hide). Reload stays on the page's `app.window.reload` path so mobile recovery runs before `reload_window`. Modal keyboard owners (`PaneTreeOverlay` and Hybrid Nav) set `data-chan-keyboard-owner` so the mobile key bridge yields while they hold input while still absorbing `Mod+Shift+H`, closing the last empty pane via `app.tab.close` stays a no-op instead of discarding the remote workspace window (explicit `app.window.close` still closes), and native window hiding is gated on host hide capability (`hide_window_from_close_confirm`, absent on mobile).
+
 ## The local launcher
 
 The app runs an embedded chan server on the phone's loopback, and the launcher is its page. It manages remote gateways and devservers and hosts nothing itself: it builds no workspace or terminal tenant, and its local workspace and window requests answer 403. The app proves it still owns its loopback listeners before the launcher first loads and at every return to the foreground, and replaces one it cannot prove on a fresh port.

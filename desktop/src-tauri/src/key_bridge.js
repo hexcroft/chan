@@ -1,5 +1,22 @@
 
+// Keyboard chord bridge injected into workspace webviews. Shared with
+// mobile/common/src/boot.rs, which prepends
+// `window.__CHAN_KEY_BRIDGE_MODE__ = 'mobile';` to keep layout resolution and
+// terminal-focus guards single-sourced while suppressing desktop-only IPCs.
 (() => {
+  const MOBILE = window.__CHAN_KEY_BRIDGE_MODE__ === 'mobile';
+  // wry on Android injects document-start scripts into subframes as well as
+  // the main frame; skip subframes in mobile mode without changing desktop
+  // Windows WebView2 iframe behavior.
+  if (MOBILE) {
+    try {
+      if (window.top && window !== window.top) return;
+    } catch (_) {
+      return;
+    }
+  }
+  if (window.__CHAN_KEY_BRIDGE__) return;
+  window.__CHAN_KEY_BRIDGE__ = true;
   function fire(e, name, detail) {
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -17,6 +34,16 @@
   // degrades to a working fallback instead of dying: swallowing it with no
   // bridge would leave Cmd+R/devtools/zoom with neither IPC nor a fallback.
   function invokeIpc(e, cmd, args) {
+    // In mobile mode the bridge emits zero Tauri IPC calls directly; reload
+    // routes through the SPA's `app.window.reload` handler (`reloadWindow()`),
+    // which flushes editor buffers and runs `mobile_recover_connection` before
+    // `reload_window`, while desktop-only IPC chords pass through untouched.
+    if (MOBILE) {
+      if (cmd === 'reload_window') {
+        fire(e, 'app.window.reload');
+      }
+      return;
+    }
     const tauri = window.__TAURI__;
     if (!(tauri && tauri.core && typeof tauri.core.invoke === 'function')) {
       return;
@@ -60,6 +87,19 @@
     if (!el || typeof el.closest !== 'function') return false;
     const root = el.closest('.terminal-tab');
     return root !== null && root.classList.contains('active');
+  }
+  // True while a page-owned modal keyboard surface (Pane Tree or Hybrid Nav)
+  // is active, so mobile yields pane/tab/reload chords regardless of where
+  // focus currently sits behind it. Desktop mode never enters this branch.
+  function mobileModalOwnsKeyboard() {
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+      return false;
+    }
+    return (
+      document.querySelector(
+        '[data-chan-keyboard-owner="pane-tree"], [data-chan-keyboard-owner="hybrid-nav"]',
+      ) !== null
+    );
   }
   // The key a chord names under the active layout, spelled as the code the
   // switches below match, so a chord follows the symbol the user typed and
@@ -133,6 +173,13 @@
     const code = key.code;
     const shift = e.shiftKey || key.shifted;
     const alt = e.altKey;
+    if (MOBILE && mobileModalOwnsKeyboard()) {
+      if (!alt && shift && code === 'KeyH' && (MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+      return;
+    }
     if (alt) {
       // Cmd+Opt+I (macOS) / Ctrl+Alt+I (Linux/Windows) → DevTools.
       // Ctrl+Alt+Shift+T reopens the last closed tab on the Linux /
@@ -152,7 +199,7 @@
         // routings do.
         if (location.pathname.endsWith('/connecting.html')) {
           invokeIpc(e, 'request_close_window');
-        } else {
+        } else if (!MOBILE) {
           fire(e, 'app.window.close');
         }
       }
@@ -321,8 +368,20 @@
             invokeIpc(e, 'request_close_window');
             return;
           }
-          if (e.metaKey) fire(e, 'app.window.close');
-          else fire(e, 'app.tab.close');
+          if (e.metaKey) {
+            if (!MOBILE) fire(e, 'app.window.close');
+          } else {
+            fire(e, 'app.tab.close');
+          }
+          return;
+        // Single-webview mobile has no window-bury command; absorb
+        // Mod+Shift+H in capture phase so the SPA's native-host handler does
+        // not invoke the desktop-only `hide_window_from_close_confirm` IPC.
+        case 'KeyH':
+          if (MOBILE && (MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
           return;
         case 'KeyG':         fire(e, 'app.find.prev');     return;
         // Reopen closed tab: Cmd+Shift+T on macOS. Off-mac Ctrl+Shift+T is

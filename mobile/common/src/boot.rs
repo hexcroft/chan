@@ -8,6 +8,14 @@ use crate::config::ConfigStore;
 use crate::embedded;
 use crate::AppState;
 
+/// Keyboard chord bridge shared with chan-desktop, prefixed for single-webview
+/// mobile mode so hardware keyboard chords dispatch SPA commands without
+/// invoking desktop-only Tauri IPC commands.
+const MOBILE_KEY_BRIDGE_JS: &str = concat!(
+    "window.__CHAN_KEY_BRIDGE_MODE__ = 'mobile';\n",
+    include_str!("../../../desktop/src-tauri/src/key_bridge.js"),
+);
+
 #[cfg(feature = "diagnostic-log")]
 const LAUNCHER_FIRST_PAINT_SCRIPT: &str = r#"(function () {
   if (location.hostname !== '127.0.0.1' || !window.PerformanceObserver ||
@@ -245,7 +253,8 @@ pub fn run(
             crate::mobile_auth::stash_mobile_app_handle(app.handle());
             let builder =
                 WebviewWindowBuilder::new(app.handle(), "main", WebviewUrl::External(build_url))
-                    .title("Chan");
+                    .title("Chan")
+                    .initialization_script(MOBILE_KEY_BRIDGE_JS);
             // Only native code chooses where "main" goes: a page's own
             // navigation off the launcher and the connected devservers is
             // cancelled, and a web, mail or phone link goes to the system
@@ -801,5 +810,62 @@ mod tests {
             boot_page_url(&state).unwrap(),
             crate::mobile_auth::mobile_launcher_url(&state).unwrap()
         );
+    }
+
+    /// Boot injects the shared key bridge onto `"main"` unconditionally at
+    /// construction, before any platform-gated builder step. The mock runtime
+    /// does not execute init scripts, so the chained constructor expression is
+    /// pinned directly on the source alongside a single builder count and zero
+    /// `cfg` gates between `.setup(` and `"main"`'s construction.
+    #[test]
+    fn boot_installs_mobile_key_bridge_unconditionally_on_main() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let prod = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        assert_eq!(
+            prod.matches("WebviewWindowBuilder::new(").count(),
+            1,
+            "boot builds exactly one WebviewWindowBuilder"
+        );
+        let setup_start = prod
+            .find(".setup(move |app| {")
+            .expect("boot registers a setup closure");
+        let setup_body = &prod[setup_start..];
+        let main_ctor = concat!(
+            "            let builder =\n",
+            "                WebviewWindowBuilder::new(app.handle(), \"main\", WebviewUrl::External(build_url))\n",
+            "                    .title(\"Chan\")\n",
+            "                    .initialization_script(MOBILE_KEY_BRIDGE_JS);\n",
+        );
+        let main_pos = setup_body
+            .find(main_ctor)
+            .expect("main WebviewWindowBuilder chains MOBILE_KEY_BRIDGE_JS directly");
+        let before_main = &setup_body[..main_pos];
+        assert!(
+            !before_main.contains("#[cfg") && !before_main.contains("#![cfg"),
+            "no cfg gate may precede main WebviewWindowBuilder construction inside setup"
+        );
+        let build_pos = setup_body
+            .find("let main = builder.build()?;")
+            .expect("main builder is built in setup");
+        assert!(main_pos < build_pos);
+    }
+
+    /// The mobile key bridge prepends the mobile mode flag ahead of the shared
+    /// desktop bridge script so layout resolution and guards never fork.
+    #[test]
+    fn mobile_key_bridge_prepends_mobile_mode_to_shared_bridge() {
+        const SHARED_KEY_BRIDGE: &str =
+            include_str!("../../../desktop/src-tauri/src/key_bridge.js");
+        assert!(
+            MOBILE_KEY_BRIDGE_JS.starts_with("window.__CHAN_KEY_BRIDGE_MODE__ = 'mobile';\n"),
+            "mobile key bridge must set __CHAN_KEY_BRIDGE_MODE__ before the shared script"
+        );
+        assert!(
+            MOBILE_KEY_BRIDGE_JS.ends_with(SHARED_KEY_BRIDGE),
+            "mobile key bridge must embed desktop/src-tauri/src/key_bridge.js verbatim"
+        );
+        assert!(MOBILE_KEY_BRIDGE_JS.contains("__CHAN_KEY_BRIDGE__"));
+        assert!(MOBILE_KEY_BRIDGE_JS.contains("window.top"));
+        assert!(MOBILE_KEY_BRIDGE_JS.contains("window.__CHAN_KEY_BRIDGE_MODE__ === 'mobile'"));
     }
 }
