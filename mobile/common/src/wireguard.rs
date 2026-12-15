@@ -424,11 +424,11 @@ fn next_claim_id() -> u64 {
 pub(crate) struct RefreshOwner(u64);
 
 impl RefreshOwner {
+    #[cfg(test)]
     pub(crate) const GATEWAY_DIRECT: Self = Self(0);
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) const INGRESS_DIRECT: Self = Self(u64::MAX);
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn for_job(job_id: u64) -> Self {
         Self(job_id)
     }
@@ -1028,6 +1028,7 @@ impl Fabric {
     /// Refresh every ingress of a gateway in parallel without discarding
     /// live streams. Delegates to [`Self::refresh_gateway_for_origin`] for
     /// gateway-wide callers.
+    #[cfg(test)]
     pub(crate) async fn refresh_gateway(
         &self,
         id: &str,
@@ -1288,6 +1289,7 @@ impl Fabric {
 
     /// Resolves once the gateway has a refresh answered for the next
     /// attempt to join and none failed; at once when one already is.
+    #[cfg(test)]
     pub(crate) async fn refresh_answered(&self, id: &str) {
         self.refresh_answered_for_origin(id, None, RefreshOwner::GATEWAY_DIRECT)
             .await;
@@ -1391,7 +1393,6 @@ impl Fabric {
     /// Release retry claims held by `owner` across `id`'s ingresses when a
     /// recovery worker exits, clearing answered refreshes that have no other
     /// remaining owners.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release_owner_claims(&self, id: &str, owner: RefreshOwner) {
         let mut policy = self.policy.lock().unwrap();
         let Some(row) = policy.rows.get_mut(id) else {

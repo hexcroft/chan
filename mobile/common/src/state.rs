@@ -205,8 +205,10 @@ pub struct AppState {
     pub(crate) resume_error: Mutex<Option<String>>,
     /// One retry worker per gateway and foreground generation.
     pub(crate) recovery_jobs: Mutex<HashMap<String, crate::mobile_auth::RecoveryJob>>,
+    pub(crate) next_recovery_job_id: AtomicU64,
     pub(crate) recovery_now:
         Mutex<HashMap<crate::mobile_auth::RecoveryScope, crate::mobile_auth::RecoveryInvocation>>,
+    pub(crate) next_recovery_invocation_id: AtomicU64,
     /// Last native reload target and time; another page can reload immediately.
     pub(crate) last_reload: Mutex<Option<(url::Url, std::time::Instant)>>,
     pub(crate) listener_recovery: Mutex<Option<(u64, tokio_util::sync::CancellationToken)>>,
@@ -227,6 +229,18 @@ pub struct AppState {
     pub(crate) recovery_runs: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub(crate) recovery_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// Barriers held inside `start_wireguard_recovery_scoped` before touching
+    /// `recovery_jobs`, keyed by target origin (`None` for `All` sweeps).
+    #[cfg(test)]
+    pub(crate) pre_registration_barriers: Mutex<HashMap<Option<String>, TestBarrier>>,
+    /// Barriers held inside `mobile_recover_connection` after foreground resume
+    /// completes and before awaiting the started worker's first attempt.
+    #[cfg(test)]
+    pub(crate) pre_wait_barriers: Mutex<HashMap<String, TestBarrier>>,
+    /// Barriers held inside `recover_gateway` after its unlocked stale check
+    /// and before calling `emit_recovery_state`, keyed by `job_id`.
+    #[cfg(test)]
+    pub(crate) pre_publication_barriers: Mutex<HashMap<u64, TestBarrier>>,
     #[cfg(test)]
     pub(crate) reconnect_timeout_for_test: Mutex<Option<std::time::Duration>>,
     #[cfg(test)]
@@ -306,7 +320,9 @@ impl AppState {
             #[cfg(test)]
             resume_error: Mutex::new(None),
             recovery_jobs: Mutex::new(HashMap::new()),
+            next_recovery_job_id: AtomicU64::new(1),
             recovery_now: Mutex::new(HashMap::new()),
+            next_recovery_invocation_id: AtomicU64::new(1),
             last_reload: Mutex::new(None),
             listener_recovery: Mutex::new(None),
             listener_recovery_lock: tokio::sync::Mutex::new(()),
@@ -324,6 +340,12 @@ impl AppState {
             recovery_runs: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             recovery_gate: Mutex::new(None),
+            #[cfg(test)]
+            pre_registration_barriers: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            pre_wait_barriers: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            pre_publication_barriers: Mutex::new(HashMap::new()),
             #[cfg(test)]
             reconnect_timeout_for_test: Mutex::new(None),
             #[cfg(test)]
@@ -626,6 +648,37 @@ pub fn native_label(record: &chan_server::WindowRecord) -> String {
 
 pub struct ControlTerminalRun {
     pub prefix: String,
+}
+
+/// Permit-storing barrier for deterministic async interleaving tests.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestBarrier {
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(test)]
+impl TestBarrier {
+    pub(crate) fn new() -> Self {
+        Self {
+            reached: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+        }
+    }
+
+    pub(crate) async fn hit(&self) {
+        self.reached.notify_one();
+        let _ = self.release.acquire().await;
+    }
+
+    pub(crate) async fn wait_reached(&self) {
+        self.reached.notified().await;
+    }
+
+    pub(crate) fn release(&self) {
+        self.release.close();
+    }
 }
 /// One buried (hidden, not closed) window: see `AppState::buried_windows`.
 #[derive(Debug, Clone)]
