@@ -220,24 +220,22 @@ impl DraftStore {
 
     /// Pick the smallest unused `untitled-N` name, the same algorithm the
     /// workspace lane uses: `untitled`, then `untitled-1`, filling gaps. A
-    /// name being created in this process counts as used. Racy against a
-    /// creator elsewhere by design; the create refuses the loser, who
+    /// name any entry of the drafts directory has counts as used, a draft or
+    /// not, and so does a name being created in this process. Racy against
+    /// a creator elsewhere by design; the create refuses the loser, who
     /// retries with a re-resolved name.
     pub fn next_untitled_name(&self) -> Result<String> {
-        let existing = self.list()?;
+        let occupied = drafts::occupied_names(&self.drafts_dir)?;
         let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-        let names: HashSet<&str> = existing
-            .iter()
-            .map(|d| d.name.as_str())
-            .chain(reserved.iter().map(String::as_str))
-            .collect();
-        if !names.contains("untitled") {
+        let taken =
+            |name: &str| occupied.contains(std::ffi::OsStr::new(name)) || reserved.contains(name);
+        if !taken("untitled") {
             return Ok("untitled".to_string());
         }
         let mut i: u32 = 1;
         loop {
             let candidate = format!("untitled-{i}");
-            if !names.contains(candidate.as_str()) {
+            if !taken(&candidate) {
                 return Ok(candidate);
             }
             i += 1;
@@ -831,6 +829,31 @@ mod tests {
         std::fs::create_dir_all(root.join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere"), root.join("Drafts")).unwrap();
         assert!(DraftStore::open(&root).is_err());
+    }
+
+    /// A name in the drafts directory held by something that is not a draft
+    /// is still taken: the next draft goes under the next name and the entry
+    /// is left as it is, though the list shows drafts only.
+    #[test]
+    fn a_name_held_by_a_file_is_not_offered_for_a_new_draft() {
+        let (_t, store) = store();
+        std::fs::create_dir_all(store.drafts_dir()).unwrap();
+        let file = store.drafts_dir().join("untitled");
+        std::fs::write(&file, "not a draft").unwrap();
+        assert!(store.list().unwrap().is_empty());
+
+        let name = store.next_untitled_name().unwrap();
+        assert_eq!(name, "untitled-1");
+        store.create_draft(&name, "draft.md", "# new\n").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not a draft");
+        let listed: Vec<_> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|draft| draft.name)
+            .collect();
+        assert_eq!(listed, ["untitled-1"]);
     }
 
     #[test]

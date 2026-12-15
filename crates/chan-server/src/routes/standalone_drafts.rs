@@ -412,6 +412,31 @@ mod tests {
         );
     }
 
+    /// A regular file holding the first untitled name is not a draft, and
+    /// its name is not offered again: the new draft takes the next name and
+    /// the file stays as it is.
+    #[tokio::test]
+    async fn a_file_named_like_a_draft_is_passed_over_by_a_new_draft() {
+        let fx = files_fixture();
+        let (_, draft_state) = super::drafts_state(&fx.state).unwrap();
+        let drafts = draft_state.store.drafts_dir().to_path_buf();
+        std::fs::create_dir_all(&drafts).unwrap();
+        std::fs::write(drafts.join("untitled"), "not a draft").unwrap();
+
+        let response = post(&fx, "/api/drafts/new", None).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["name"], "untitled-1");
+        assert_eq!(
+            std::fs::read_to_string(drafts.join("untitled")).unwrap(),
+            "not a draft"
+        );
+        assert_eq!(
+            std::fs::read_to_string(drafts.join("untitled-1/draft.md")).unwrap(),
+            NEW_DRAFT_CONTENT
+        );
+    }
+
     /// The names in `dir`, sorted; none when it does not exist.
     fn names_in(dir: &std::path::Path) -> Vec<String> {
         let mut names: Vec<String> = match std::fs::read_dir(dir) {

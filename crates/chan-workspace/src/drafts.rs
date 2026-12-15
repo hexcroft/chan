@@ -9,6 +9,7 @@
 //! root. A workspace's main walker, indexer and watcher read only its
 //! user root; sidecar drafts enter them after promotion.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -232,6 +233,26 @@ pub fn create_dir(drafts_dir: &Path, name: &str) -> Result<DraftRef> {
         name: name.to_string(),
         abs,
     })
+}
+
+/// Every name an entry has in `drafts_dir`, whatever the entry is. A name
+/// for a new draft must be none of them: the draft list leaves out what is
+/// not a directory, and an allocation that read the list would offer such a
+/// name again and again. Empty when the drafts root doesn't exist yet.
+pub(crate) fn occupied_names(drafts_dir: &Path) -> Result<HashSet<std::ffi::OsString>> {
+    let failed = |e| {
+        ChanError::io_with_context(
+            e,
+            format!("failed to read drafts dir {}", drafts_dir.display()),
+        )
+    };
+    let rd = match fs::read_dir(drafts_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(failed(e)),
+    };
+    rd.map(|entry| entry.map(|entry| entry.file_name()).map_err(failed))
+        .collect()
 }
 
 /// Enumerate drafts under `drafts_dir`. Returns directories only
