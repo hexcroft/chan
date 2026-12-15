@@ -83,6 +83,9 @@ mod wireguard_connector;
 
 /// Console-free background helpers for the desktop and in-process server.
 pub use chan_library::background_command;
+/// The settings clamp of `terminal.background_opacity`, for an embedder that
+/// announces the value it reads or stores through `ServerConfig`.
+pub use config::clamp_terminal_background_opacity;
 pub use config::ServerConfig;
 /// The bounds of `terminal.background_opacity`, for an embedder that writes
 /// the file the way `chan config set` does and clamps as the settings route

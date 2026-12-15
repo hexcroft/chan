@@ -15,8 +15,7 @@ use chan_workspace::SearchAggression;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    TerminalConfig, TERMINAL_BACKGROUND_OPACITY_MAX, TERMINAL_BACKGROUND_OPACITY_MIN,
-    TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MIN, TERMINAL_SCROLLBACK_MB_MAX,
+    TerminalConfig, TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MIN, TERMINAL_SCROLLBACK_MB_MAX,
     TERMINAL_SCROLLBACK_MB_MIN,
 };
 use crate::error::{err, Error};
@@ -538,10 +537,8 @@ fn sanitize_terminal_config(mut cfg: TerminalConfig) -> TerminalConfig {
     cfg.font_size = cfg
         .font_size
         .clamp(TERMINAL_FONT_SIZE_MIN, TERMINAL_FONT_SIZE_MAX);
-    cfg.background_opacity = cfg.background_opacity.clamp(
-        TERMINAL_BACKGROUND_OPACITY_MIN,
-        TERMINAL_BACKGROUND_OPACITY_MAX,
-    );
+    cfg.background_opacity =
+        crate::config::clamp_terminal_background_opacity(cfg.background_opacity);
     // Scrollback clamps to the Settings slider
     // bounds. A literal 0 (legacy / cleared field) snaps to the
     // default so an over-eager wipe can't strand new terminals with
@@ -641,6 +638,7 @@ fn normalize_hex_color(field: &str, value: &str) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{TERMINAL_BACKGROUND_OPACITY_MAX, TERMINAL_BACKGROUND_OPACITY_MIN};
     use crate::state::test_support::make_test_state;
     use axum::body::to_bytes;
     use serde_json::json;
