@@ -185,7 +185,7 @@ pub(super) fn install(
                 to_dir,
                 to_leaf: leaf,
             };
-            let copy = super::fallback::publish_file(&child, staged.node(), true)
+            let copy = super::fallback::publish_file(&child, staged.node(), true, true)
                 .map_err(|error| taken(error, rel))?;
             let now = match copy {
                 Some(copy) => Some(copy),

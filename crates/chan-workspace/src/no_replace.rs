@@ -48,7 +48,8 @@
 //!
 //! - Publishing a file: `linkat` then `unlinkat` of the stage name. Where the
 //!   filesystem has no hard links, an exclusive create of the destination,
-//!   written in place from the stage.
+//!   written in place from the stage; the stage is removed only once the
+//!   name is proved to still hold that file with exactly the bytes copied.
 //! - Publishing a directory: an exclusive `mkdir` of the destination, then
 //!   each staged directory by an exclusive `mkdir` and each staged file as
 //!   above, inside it. A reader can list the directory before its last file.
@@ -220,7 +221,7 @@ fn publish_file(
                     Some(made) => made,
                     None => NodeId::from_metadata(&ends.from_dir.symlink_metadata(ends.from_leaf)?),
                 };
-                if let Some(copy) = fallback::publish_file(ends, made, true)? {
+                if let Some(copy) = fallback::publish_file(ends, made, true, track)? {
                     return Ok(if track {
                         Placed::file(to, copy)
                     } else {
@@ -626,6 +627,9 @@ pub(crate) mod hooks {
         Publish,
         /// The copy arm, with the destination created and nothing written.
         Copy,
+        /// The copy arm, with the bytes written and synced and nothing yet
+        /// checked about the destination.
+        CopySynced,
         /// The copy arm failed, before it looks at the destination again.
         CopyFailed,
         /// A file move, with both ends looked at and nothing touched.

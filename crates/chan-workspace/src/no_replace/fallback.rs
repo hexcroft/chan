@@ -89,12 +89,14 @@ fn exists(leaf: &OsStr) -> io::Error {
 /// the stage name, or, where the filesystem has no hard links, an exclusive
 /// create written in place. `Ok(None)` means the staged file itself has the
 /// new name; `Ok(Some(_))` identifies the copy that has it. `made` is the
-/// file the stage name must still be for the copy to read it. The stage name
-/// is removed on success only when `unlink_stage` says so.
+/// file the stage name must still be for the copy to read it, and `verify`
+/// asks the copy to read the destination back before it counts as placed.
+/// The stage name is removed on success only when `unlink_stage` says so.
 pub(super) fn publish_file(
     ends: &Ends<'_>,
     made: NodeId,
     unlink_stage: bool,
+    verify: bool,
 ) -> io::Result<Option<FileId>> {
     match link(ends.from_dir, ends.from_leaf, ends.to_dir, ends.to_leaf) {
         Ok(()) => {
@@ -104,7 +106,7 @@ pub(super) fn publish_file(
             Ok(None)
         }
         Err(error) if link_unsupported(&PLATFORM, error.raw_os_error(), true) => {
-            copy_exclusive(ends, made, unlink_stage).map(Some)
+            copy_exclusive(ends, made, unlink_stage, verify).map(Some)
         }
         Err(error) => Err(error),
     }
@@ -115,7 +117,22 @@ pub(super) fn publish_file(
 /// leaves a partial file at the destination with the whole content still in
 /// the stage; it runs only where the filesystem has neither a no-replace
 /// rename nor hard links.
-fn copy_exclusive(ends: &Ends<'_>, made: NodeId, unlink_stage: bool) -> io::Result<FileId> {
+///
+/// Writing through the created handle says nothing about what the
+/// destination name holds: another writer can replace or remove the name,
+/// or write into the file, while the copy runs. So before the stage is
+/// removed the destination is proved to be this call's: the name still holds
+/// the created file, the file is as long as what was copied and, when
+/// `verify` asks, it reads back as the stage's bytes with no change while it
+/// is read. A failed proof keeps the stage and leaves the destination as it
+/// is: `ErrorKind::NotFound` for a name removed, `ErrorKind::AlreadyExists`
+/// for one that is not this publication's.
+fn copy_exclusive(
+    ends: &Ends<'_>,
+    made: NodeId,
+    unlink_stage: bool,
+    verify: bool,
+) -> io::Result<FileId> {
     // `O_NONBLOCK` so that a FIFO put at the stage name cannot hold the open
     // forever. A symlink there is followed by the open, and then fails the
     // identity check below like any other entry that is not the staged file.
@@ -132,48 +149,174 @@ fn copy_exclusive(ends: &Ends<'_>, made: NodeId, unlink_stage: bool) -> io::Resu
             ),
         ));
     }
+    let staged_len = source_meta.len();
     // Owner-only until the bytes are in: the intended mode is set below,
-    // once nothing partial can be read through it.
+    // once nothing partial can be read through it. Readable, so a verified
+    // copy reads back through this same handle.
     let mut create = OpenOptions::new();
-    create.write(true).create_new(true).mode(0o600);
+    create.read(true).write(true).create_new(true).mode(0o600);
     let mut target = ends.to_dir.open_with(ends.to_leaf, &create)?;
     // The handle stays open to the end, so this inode cannot be reused by
-    // another file while the cleanup below compares against it.
+    // another file while the checks below compare against it.
     let created = NodeId::from_metadata(&target.metadata()?);
+    let mut written = 0;
     let copied = (|| {
         hook!(Copy)?;
-        io::copy(&mut source, &mut target)?;
+        let digest = copy_hashed(&mut source, &mut target, &mut written)?;
+        if written != staged_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "staged file changed while it was copied: {}",
+                    ends.from_leaf.display()
+                ),
+            ));
+        }
         // Before the sync, so one sync makes the bytes and the mode durable.
         target.set_permissions(source_meta.permissions())?;
         target.sync_all()?;
-        FileId::from_metadata(&target.metadata()?)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "copied entry is not a file"))
+        hook!(CopySynced)?;
+        Ok(digest)
     })();
-    match copied {
-        Ok(copy) => {
-            drop(source);
-            if unlink_stage {
-                unlink_private(ends.from_dir, ends.from_leaf);
-            }
-            Ok(copy)
-        }
+    let digest = match copied {
+        Ok(digest) => digest,
         Err(error) => {
             let _ = hook!(CopyFailed);
-            // Withdraw the partial file only while the name still holds the
-            // file this call created; anything else there is another
-            // writer's. What stays open is the window between this look and
-            // the unlink, two adjacent calls.
-            let still_ours = ends
-                .to_dir
-                .symlink_metadata(ends.to_leaf)
-                .is_ok_and(|meta| NodeId::from_metadata(&meta) == created);
-            if still_ours {
-                if let Err(cleanup) = ends.to_dir.remove_file(ends.to_leaf) {
-                    tracing::warn!(name = ?ends.to_leaf, %cleanup, "partial copy left at its destination");
-                }
-            }
-            Err(error)
+            remove_partial(ends, created, written);
+            return Err(error);
         }
+    };
+    let copy = prove_copy(
+        ends,
+        &mut target,
+        created,
+        written,
+        verify.then_some(digest),
+    )?;
+    drop(source);
+    if unlink_stage {
+        unlink_private(ends.from_dir, ends.from_leaf);
+    }
+    Ok(copy)
+}
+
+type Sha256Sum = [u8; 32];
+
+/// Copy `from` into `to` to the end, counting in `written` each byte as it
+/// is written, so a failure part way still says how much this call wrote.
+/// Answers the SHA-256 of what was read.
+fn copy_hashed(
+    from: &mut impl io::Read,
+    to: &mut impl io::Write,
+    written: &mut u64,
+) -> io::Result<Sha256Sum> {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let read = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        hasher.update(&buf[..read]);
+        let mut chunk = &buf[..read];
+        while !chunk.is_empty() {
+            match to.write(chunk) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(wrote) => {
+                    *written += wrote as u64;
+                    chunk = &chunk[wrote..];
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// The SHA-256 of `from`, read to the end.
+fn hash_to_end(from: &mut impl io::Read) -> io::Result<Sha256Sum> {
+    copy_hashed(from, &mut io::sink(), &mut 0)
+}
+
+/// Remove the partial file a failed copy left, only while the name still
+/// holds the file this call created and the file is exactly as long as what
+/// this call wrote: anything else there is another writer's, or holds
+/// another writer's bytes. What stays open is the window between this look
+/// and the unlink, two adjacent calls.
+fn remove_partial(ends: &Ends<'_>, created: NodeId, written: u64) {
+    let still_ours = ends
+        .to_dir
+        .symlink_metadata(ends.to_leaf)
+        .map(|meta| NodeId::from_metadata(&meta) == created && meta.len() == written);
+    match still_ours {
+        Ok(true) => {
+            if let Err(cleanup) = ends.to_dir.remove_file(ends.to_leaf) {
+                tracing::warn!(name = ?ends.to_leaf, %cleanup, "partial copy left at its destination");
+            }
+        }
+        Ok(false) => {
+            tracing::warn!(name = ?ends.to_leaf, "a failed copy's destination is left: it holds another writer's entry or bytes");
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(name = ?ends.to_leaf, %error, "a failed copy's destination is left: it could not be looked at");
+        }
+    }
+}
+
+/// Prove that the destination of a finished copy is this publication's, and
+/// answer its identity: the file is `copied` bytes long, reads back as
+/// `digest` when one is given, without changing while it is read, and the
+/// name still holds it. The name is looked at last, so the window in which
+/// another writer can take it before the stage is removed is the shortest.
+fn prove_copy(
+    ends: &Ends<'_>,
+    target: &mut cap_std::fs::File,
+    created: NodeId,
+    copied: u64,
+    digest: Option<Sha256Sum>,
+) -> io::Result<FileId> {
+    use std::io::Seek as _;
+    let not_ours = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "destination {what} while it was written: {}",
+                ends.to_leaf.display()
+            ),
+        )
+    };
+    let meta = target.metadata()?;
+    let before = FileId::from_metadata(&meta)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "copied entry is not a file"))?;
+    if meta.len() != copied {
+        return Err(not_ours("was written by another writer"));
+    }
+    if let Some(digest) = digest {
+        target.seek(io::SeekFrom::Start(0))?;
+        let read = hash_to_end(target)?;
+        let after = FileId::from_metadata(&target.metadata()?);
+        if read != digest || after != Some(before) {
+            return Err(not_ours("was written by another writer"));
+        }
+    }
+    match ends.to_dir.symlink_metadata(ends.to_leaf) {
+        Ok(meta) if meta.file_type().is_file() && NodeId::from_metadata(&meta) == created => {
+            Ok(before)
+        }
+        Ok(_) => Err(not_ours("was replaced")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "destination was removed while it was written: {}",
+                ends.to_leaf.display()
+            ),
+        )),
+        Err(error) => Err(error),
     }
 }
 

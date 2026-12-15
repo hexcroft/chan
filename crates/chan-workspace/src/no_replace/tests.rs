@@ -545,6 +545,257 @@ mod unix {
         }
     }
 
+    /// Publish the file stage `.stage` to `out.txt`, as a tracked
+    /// publication or an untracked one.
+    fn publish_stage_file(dir: &Dir, tracked: bool) -> io::Result<()> {
+        let stage = PrivateStage::claimed(Path::new(".stage"));
+        if tracked {
+            publish_tracked(dir, stage, Path::new("out.txt")).map(drop)
+        } else {
+            publish(dir, stage, Path::new("out.txt"))
+        }
+    }
+
+    #[test]
+    fn the_copy_arm_refuses_a_destination_replaced_while_it_copies() {
+        for tracked in [false, true] {
+            let _forced = hooks::force(Arm::Copy);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let out = tmp.path().join("out.txt");
+            stdfs::write(tmp.path().join(".stage"), "staged").unwrap();
+            let theirs = Rc::new(Cell::new(0));
+            let replaced = at(Point::Copy, {
+                let (theirs, out) = (Rc::clone(&theirs), out.clone());
+                move || {
+                    theirs.set(replace_by_rename(&out, "theirs")?);
+                    Ok(())
+                }
+            });
+
+            let error = publish_stage_file(&dir, tracked).unwrap_err();
+
+            assert!(replaced.get(), "tracked {tracked}");
+            assert_taken(&error);
+            assert_eq!(ino(&out), theirs.get(), "tracked {tracked}");
+            assert_eq!(
+                snapshot(tmp.path()),
+                tree(&[(".stage", "staged"), ("out.txt", "theirs")]),
+                "tracked {tracked}"
+            );
+            assert_no_reserved(tmp.path());
+        }
+    }
+
+    #[test]
+    fn the_copy_arm_refuses_a_destination_removed_while_it_copies() {
+        for tracked in [false, true] {
+            let _forced = hooks::force(Arm::Copy);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            stdfs::write(tmp.path().join(".stage"), "staged").unwrap();
+            let removed = at(Point::Copy, {
+                let out = tmp.path().join("out.txt");
+                move || stdfs::remove_file(out)
+            });
+
+            let error = publish_stage_file(&dir, tracked).unwrap_err();
+
+            assert!(removed.get(), "tracked {tracked}");
+            assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+            assert_eq!(
+                snapshot(tmp.path()),
+                tree(&[(".stage", "staged")]),
+                "tracked {tracked}"
+            );
+        }
+    }
+
+    /// Only the length tells an untracked publication that another writer
+    /// wrote into the file it created: it does not read the copy back.
+    #[test]
+    fn the_copy_arm_refuses_a_destination_another_writer_wrote_into_while_it_copies() {
+        for tracked in [false, true] {
+            let _forced = hooks::force(Arm::Copy);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            stdfs::write(tmp.path().join(".stage"), "staged").unwrap();
+            let wrote = at(Point::Copy, {
+                let out = tmp.path().join("out.txt");
+                move || {
+                    stdfs::OpenOptions::new()
+                        .append(true)
+                        .open(out)?
+                        .write_all(b"theirs and more")
+                }
+            });
+
+            let error = publish_stage_file(&dir, tracked).unwrap_err();
+
+            assert!(wrote.get(), "tracked {tracked}");
+            assert_taken(&error);
+            // The copy wrote its six bytes over the start of theirs; the
+            // mixed file is left where it is, and the stage keeps its bytes.
+            assert_eq!(
+                snapshot(tmp.path()),
+                tree(&[(".stage", "staged"), ("out.txt", "staged and more")]),
+                "tracked {tracked}"
+            );
+            assert_no_reserved(tmp.path());
+        }
+    }
+
+    /// A file another writer rewrites in place, to the same length, after the
+    /// copy is synced: a verified copy reads it back and refuses it; an
+    /// untracked single publication checks the name and the length only.
+    #[test]
+    fn a_verified_copy_refuses_a_same_length_overwrite_after_its_sync() {
+        for tracked in [false, true] {
+            let _forced = hooks::force(Arm::Copy);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            stdfs::write(tmp.path().join(".stage"), "staged").unwrap();
+            let rewrote = at(Point::CopySynced, {
+                let out = tmp.path().join("out.txt");
+                move || stdfs::write(out, "THEIRS")
+            });
+
+            let published = publish_stage_file(&dir, tracked);
+
+            assert!(rewrote.get(), "tracked {tracked}");
+            if tracked {
+                assert_taken(&published.unwrap_err());
+                assert_eq!(
+                    snapshot(tmp.path()),
+                    tree(&[(".stage", "staged"), ("out.txt", "THEIRS")])
+                );
+            } else {
+                published.unwrap();
+                assert_eq!(snapshot(tmp.path()), tree(&[("out.txt", "THEIRS")]));
+            }
+            assert_no_reserved(tmp.path());
+        }
+
+        // A directory install verifies every copy, tracked or not.
+        let _forced = hooks::force(Arm::Copy);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let stage = tmp.path().join(".stage");
+        stdfs::create_dir(&stage).unwrap();
+        stdfs::write(stage.join("a.txt"), "staged").unwrap();
+        let rewrote = at(Point::CopySynced, {
+            let out = tmp.path().join("tree/a.txt");
+            move || stdfs::write(out, "THEIRS")
+        });
+
+        let error = published(&dir, Path::new(".stage"), Path::new("tree")).unwrap_err();
+
+        assert!(rewrote.get());
+        assert_taken(&error);
+        assert_eq!(taken_child(&error), Some(Path::new("tree/a.txt")));
+        assert_eq!(
+            snapshot(&tmp.path().join("tree")),
+            tree(&[("a.txt", "THEIRS")])
+        );
+        assert_eq!(snapshot(&stage), tree(&[("a.txt", "staged")]));
+        assert_no_reserved(tmp.path());
+    }
+
+    /// Another writer writes into the first file of a directory install
+    /// while it is copied, and takes the second file's name. The first file
+    /// holds the other writer's bytes, so the install never records it as
+    /// its own and never withdraws it.
+    #[test]
+    fn a_directory_install_leaves_a_file_another_writer_wrote_into_while_it_was_copied() {
+        let _forced = hooks::force(Arm::Copy);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let stage = tmp.path().join(".stage");
+        stdfs::create_dir(&stage).unwrap();
+        stdfs::write(stage.join("a.txt"), "X").unwrap();
+        stdfs::write(stage.join("b.txt"), "B").unwrap();
+        let dest = tmp.path().join("out");
+        let wrote = at(Point::Copy, {
+            let dest = dest.clone();
+            move || {
+                stdfs::write(dest.join("a.txt"), "ABCDE")?;
+                stdfs::write(dest.join("b.txt"), "rival")
+            }
+        });
+
+        let error = publish_tracked(
+            &dir,
+            PrivateStage::claimed(Path::new(".stage")),
+            Path::new("out"),
+        )
+        .unwrap_err();
+
+        assert!(wrote.get());
+        assert_taken(&error);
+        assert_eq!(taken_child(&error), Some(Path::new("out/a.txt")));
+        // The copy wrote its one byte over the start of theirs.
+        assert_eq!(
+            snapshot(&dest),
+            tree(&[("a.txt", "XBCDE"), ("b.txt", "rival")])
+        );
+        assert_eq!(snapshot(&stage), tree(&[("a.txt", "X"), ("b.txt", "B")]));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn the_copy_arm_refuses_a_stage_that_grew_while_it_was_copied() {
+        let _forced = hooks::force(Arm::Copy);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let stage = tmp.path().join(".stage");
+        stdfs::write(&stage, "staged").unwrap();
+        let grew = at(Point::Copy, {
+            let stage = stage.clone();
+            move || {
+                stdfs::OpenOptions::new()
+                    .append(true)
+                    .open(stage)?
+                    .write_all(b" and more")
+            }
+        });
+
+        let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
+
+        assert!(grew.get());
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        // The destination held only what this call wrote, so it is gone.
+        assert_eq!(snapshot(tmp.path()), tree(&[(".stage", "staged and more")]));
+        assert_no_reserved(tmp.path());
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_a_destination_another_writer_wrote_into() {
+        let _forced = hooks::force(Arm::Copy);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        stdfs::write(tmp.path().join(".stage"), "staged").unwrap();
+        let failing = at(Point::Copy, {
+            let out = tmp.path().join("out.txt");
+            move || {
+                stdfs::OpenOptions::new()
+                    .append(true)
+                    .open(out)?
+                    .write_all(b"theirs")?;
+                Err(injected())
+            }
+        });
+
+        let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
+
+        assert!(failing.get());
+        assert!(is_injected(&error), "{error}");
+        assert_eq!(
+            snapshot(tmp.path()),
+            tree(&[(".stage", "staged"), ("out.txt", "theirs")])
+        );
+        assert_no_reserved(tmp.path());
+    }
+
     #[test]
     fn the_copy_arm_refuses_a_stage_name_that_now_holds_another_file() {
         let _forced = hooks::force(Arm::Copy);
