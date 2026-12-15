@@ -41,7 +41,6 @@ pub mod fs_ops;
 pub mod graph;
 pub mod graph_normalize;
 pub mod index;
-pub mod indexer;
 pub mod library;
 pub mod lock;
 pub mod markdown;
@@ -55,7 +54,11 @@ mod report;
 pub(crate) mod rooted_fs;
 pub mod sidecar_store;
 pub mod teams;
-#[cfg(test)]
+// Its only user, the watcher's descriptor tests, builds on these targets.
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "macos", target_os = "freebsd")
+))]
 mod test_gate;
 pub mod trash;
 pub mod vcs;
@@ -96,7 +99,6 @@ pub use index::{
     BuildOptions, BuildSummary, Chunking, Hit, IndexConfig, IndexOpenOptions, IndexStats,
     Mode as SearchMode, SearchAggression, SearchBudget, SearchResult, DEFAULT_MODEL,
 };
-pub use indexer::{GraphIndexer, DEFAULT_DEBOUNCE_MS};
 pub use library::{
     settle_nothing, Library, ResetMode, ResetReport, SettleRecords, SweepReport, UnsavedText,
 };

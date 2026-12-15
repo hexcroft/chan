@@ -106,12 +106,6 @@ impl DraftLifecycle {
         self.finished = true;
         self.gate.drained.notify_all();
     }
-
-    /// A partial publish needs reconciliation before any new writer uses
-    /// this lifetime. A fresh Workspace may reopen after reset/recovery.
-    pub fn quarantine(&mut self) {
-        self.retire();
-    }
 }
 
 impl Drop for DraftLifecycle {

@@ -83,16 +83,21 @@ mod wireguard_connector;
 
 /// Console-free background helpers for the desktop and in-process server.
 pub use chan_library::background_command;
+/// The settings clamp of `terminal.background_opacity`, for an embedder that
+/// announces the value it reads or stores through `ServerConfig`.
+pub use config::clamp_terminal_background_opacity;
 pub use config::ServerConfig;
 /// The bounds of `terminal.background_opacity`, for an embedder that writes
 /// the file the way `chan config set` does and clamps as the settings route
 /// clamps.
 pub use config::{TERMINAL_BACKGROUND_OPACITY_MAX, TERMINAL_BACKGROUND_OPACITY_MIN};
 pub use config_watch::ServerConfigHook;
-// Desktop window-ops, window presence, and the title map live in chan-library.
+// Desktop window-ops, window presence, the title map and the connection
+// reading live in chan-library.
 // chan-desktop depends on chan-server and not on chan-library, so the public
 // types are reachable here; the modules are re-exported crate-wide so the
 // route layer names them through `crate::`.
+pub use chan_library::connection_reading;
 pub use chan_library::desktop_window_ops::{
     DesktopBridge, DesktopWindowOp, DesktopWindowSender, NewWindowKind, SetWorkspaceOnOutcome,
     WireguardKeyOutcome, NO_DESKTOP,
@@ -519,7 +524,7 @@ struct AppArtifacts {
     /// Live PTY registry handle. The router's state owns it too; this
     /// copy lets a host (chan-desktop's embedded server) answer
     /// "does window X still have shells?" without going through HTTP
-    /// (see `WorkspaceHost::tenant_has_window_sessions`).
+    /// (`WorkspaceHost::live_terminal_count` counts them here).
     terminal_sessions: Arc<TerminalRegistry>,
     /// The router's state, the same `Arc` the router serves from.
     state: Arc<AppState>,

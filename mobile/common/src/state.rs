@@ -603,7 +603,7 @@ impl AppState {
 pub struct DevserverWindowSnapshot {
     pub windows: Vec<chan_server::WindowRecord>,
     pub tmux_connections: Vec<chan_server::TmuxConnectionRecord>,
-    pub(crate) health: crate::connection_health::ConnectionReading,
+    pub(crate) health: chan_server::connection_reading::ConnectionReading,
     pub(crate) feed_open: bool,
 }
 
@@ -876,17 +876,17 @@ impl DevserverFeed {
 
     /// Current connection health reading for `id`, or `None` with no face to show.
     pub(crate) fn connection_health(&self, id: &str) -> Option<chan_server::ConnectionHealth> {
-        use crate::connection_health::Clock;
+        use chan_server::connection_reading::Clock;
         let snapshot = self.windows.lock().unwrap().get(id).cloned()?;
         let mut snapshot = snapshot.lock().unwrap();
-        let now = crate::connection_health::SystemClock.now();
+        let now = chan_server::connection_reading::SystemClock.now();
         snapshot.health.health(now)
     }
 
     /// The pace every devserver feed's pings follow.
     pub(crate) fn probe_pace(
         &self,
-    ) -> tokio::sync::watch::Receiver<crate::connection_health::ProbePace> {
+    ) -> tokio::sync::watch::Receiver<chan_server::connection_reading::ProbePace> {
         self.pacer.subscribe()
     }
 

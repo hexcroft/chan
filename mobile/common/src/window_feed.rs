@@ -2,17 +2,17 @@
 //!
 //! Streams window and tmux updates from a connected gateway devserver and
 //! measures round-trip reply times and missed pings through
-//! [`ConnectionReading`](crate::connection_health::ConnectionReading), feeding
+//! [`ConnectionReading`](chan_server::connection_reading::ConnectionReading), feeding
 //! the launcher's connection face and link health sparkline.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chan_server::connection_reading::{self, Clock, ConnectionReading, ProbePace, SystemClock};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::connection_health::{Clock, ConnectionReading, ProbePace, SystemClock};
 use crate::devserver::{ConnectionRows, DevserverConn};
 use crate::state::DevserverWindowSnapshot;
 use crate::AppState;
@@ -238,7 +238,7 @@ impl<'a> FeedProbe<'a> {
 
     fn record(
         &mut self,
-        event: impl FnOnce(&mut ConnectionReading, crate::connection_health::Stamp) -> bool,
+        event: impl FnOnce(&mut ConnectionReading, connection_reading::Stamp) -> bool,
     ) {
         let (changed, waits) = {
             let mut snapshot = self.snapshot.lock().unwrap();
@@ -248,7 +248,7 @@ impl<'a> FeedProbe<'a> {
         };
         self.tick_at = match (waits, self.tick_at) {
             (false, _) => None,
-            (true, None) => Some(tokio::time::Instant::now() + crate::connection_health::WAKE_TICK),
+            (true, None) => Some(tokio::time::Instant::now() + connection_reading::WAKE_TICK),
             (true, kept) => kept,
         };
         if changed {
@@ -308,7 +308,7 @@ impl<'a> FeedProbe<'a> {
 
     fn next_ping(&self) -> Option<tokio::time::Instant> {
         self.answered()
-            .then(|| self.last_ping + crate::connection_health::cadence(self.focused))
+            .then(|| self.last_ping + connection_reading::cadence(self.focused))
     }
 
     fn paced(&mut self, pace: ProbePace) -> bool {
@@ -793,12 +793,12 @@ mod tests {
     }
 
     impl Clock for FixedClock {
-        fn now(&self) -> crate::connection_health::Stamp {
+        fn now(&self) -> connection_reading::Stamp {
             let now = tokio::time::Instant::now().into_std();
             let start = self.base_mono.unwrap_or(now);
             let elapsed_ms =
                 u64::try_from(now.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX);
-            crate::connection_health::Stamp {
+            connection_reading::Stamp {
                 mono: now,
                 wall_ms: 1_700_000_000_000 + elapsed_ms,
             }
@@ -866,5 +866,237 @@ mod tests {
         assert_eq!(health.face, chan_server::ConnectionFace::Reconnecting);
         assert_eq!(health.rtt_ms, Some(55));
         assert_eq!(health.samples, vec![Some(25), Some(40), Some(55)]);
+    }
+
+    const SET: &str = r#"{"windows":[]}"#;
+    const PONG: &str = r#"{"type":"pong"}"#;
+
+    /// The devserver's pong is a `{"type":"pong"}` text frame of at most
+    /// 64 bytes, and no other text frame is one.
+    #[test]
+    fn only_a_short_pong_text_frame_is_the_feeds_pong() {
+        assert!(is_feed_pong(PONG));
+        assert!(is_feed_pong(r#"{ "type": "pong" }"#));
+        let longest = format!("{PONG:>64}");
+        assert_eq!(longest.len(), 64, "fixture: a pong padded to 64 bytes");
+        assert!(is_feed_pong(&longest), "a 64-byte pong was refused");
+        assert!(
+            !is_feed_pong(&format!(" {longest}")),
+            "a 65-byte pong was taken"
+        );
+        for text in [
+            FEED_PING_FRAME,
+            SET,
+            r#"{"type":"Pong"}"#,
+            r#"{"type":"set"}"#,
+            r#"{"kind":"pong"}"#,
+            r#""pong""#,
+            r#"{"type":"pong""#,
+            "pong",
+            "",
+        ] {
+            assert!(!is_feed_pong(text), "{text:?} was taken for a pong");
+        }
+    }
+
+    type MemWs = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
+
+    async fn ws_pair() -> (MemWs, MemWs) {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (client, server) = tokio::join!(
+            tokio_tungstenite::client_async("ws://localhost/watch", client_io),
+            tokio_tungstenite::accept_async(server_io),
+        );
+        (client.unwrap().0, server.unwrap())
+    }
+
+    /// How often [`serve_proxy`] sends a WebSocket Pong.
+    const PROXY_PONG_EVERY: Duration = Duration::from_millis(500);
+
+    /// A gateway's proxy in front of a devserver that stops answering: the
+    /// devserver answers the socket's first ping when `answers_first`, and
+    /// after that the socket carries a WebSocket Pong every
+    /// [`PROXY_PONG_EVERY`] and nothing of the devserver's but one
+    /// `{"type":"pong"}` text frame, `text_pong_after` the socket opened.
+    async fn serve_proxy(mut ws: MemWs, answers_first: bool, text_pong_after: Duration) {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let opened = tokio::time::Instant::now();
+        if answers_first {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) if text.as_str() == FEED_PING_FRAME => {}
+                _ => return,
+            }
+            for frame in [SET, PONG] {
+                if ws.send(Message::text(frame)).await.is_err() {
+                    return;
+                }
+            }
+        }
+        let mut text_pong_at = Some(opened + text_pong_after);
+        let mut every = tokio::time::interval_at(opened + PROXY_PONG_EVERY, PROXY_PONG_EVERY);
+        loop {
+            let at = every.tick().await;
+            if text_pong_at.is_some_and(|due| at >= due) {
+                text_pong_at = None;
+                if ws.send(Message::text(PONG)).await.is_err() {
+                    return;
+                }
+            }
+            if ws.send(Message::Pong(Vec::new().into())).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The feed's pump on `ws`, reading into `snapshot` with `clock`.
+    fn pump_proxied(
+        mut ws: MemWs,
+        snapshot: &Arc<Mutex<DevserverWindowSnapshot>>,
+        clock: &Arc<FixedClock>,
+        pace: watch::Receiver<ProbePace>,
+    ) -> tokio::task::JoinHandle<Result<(), String>> {
+        let snapshot = Arc::clone(snapshot);
+        let clock = Arc::clone(clock);
+        tokio::spawn(async move {
+            let mut on_face = || {};
+            let mut probe = FeedProbe::new(&snapshot, &*clock, pace, &mut on_face);
+            feed_pump(
+                &mut ws,
+                FEED_PING_INTERVAL,
+                FEED_MAX_MISSED,
+                &mut probe,
+                |_| {},
+            )
+            .await
+        })
+    }
+
+    fn health(
+        snapshot: &Mutex<DevserverWindowSnapshot>,
+        clock: &FixedClock,
+    ) -> chan_server::ConnectionHealth {
+        let now = clock.now();
+        snapshot
+            .lock()
+            .unwrap()
+            .health
+            .health(now)
+            .expect("a reading")
+    }
+
+    async fn sleep_until(start: tokio::time::Instant, secs: f64) {
+        tokio::time::sleep_until(start + Duration::from_secs_f64(secs)).await;
+    }
+
+    /// A gateway's proxy can keep a feed socket open with WebSocket Pongs
+    /// for a devserver that has stopped answering, so a Pong is no contact
+    /// and answers no ping: a fresh feed reads unknown, an answered feed
+    /// whose ping waits turns slow and then stalled, and a reopened feed
+    /// stays reconnecting, none of them with a new sample. The devserver's
+    /// text pong is contact, and times its ping.
+    #[tokio::test(start_paused = true)]
+    async fn a_proxys_websocket_pong_is_no_contact_and_a_text_pong_is() {
+        use chan_server::ConnectionFace;
+
+        // The unfocused cadence, so the second ping goes at 20 s.
+        let pacer = ProbePacer::default();
+        pacer.set_focused(false);
+        let clock = Arc::new(FixedClock {
+            base_mono: Some(tokio::time::Instant::now().into_std()),
+        });
+
+        // A fresh feed whose devserver never answers.
+        let snapshot = Arc::new(Mutex::new(DevserverWindowSnapshot::default()));
+        let (client, server) = ws_pair().await;
+        let start = tokio::time::Instant::now();
+        let wall0 = clock.now().wall_ms;
+        tokio::spawn(serve_proxy(server, false, Duration::from_secs(10)));
+        let pump = pump_proxied(client, &snapshot, &clock, pacer.subscribe());
+        sleep_until(start, 9.75).await;
+        let read = health(&snapshot, &clock);
+        assert_eq!(read.face, ConnectionFace::Unknown, "a fresh feed's Pongs");
+        assert_eq!(read.last_contact, None, "a Pong counted as contact");
+        assert!(read.samples.is_empty(), "{:?}", read.samples);
+        assert!(
+            snapshot.lock().unwrap().feed_open && !pump.is_finished(),
+            "fixture: the Pongs kept the socket open"
+        );
+        sleep_until(start, 10.25).await;
+        let read = health(&snapshot, &clock);
+        assert_eq!(read.last_contact, Some(wall0 + 10_000), "the text pong");
+        assert_eq!(read.samples, [Some(10_000)], "the text pong");
+        assert_eq!(read.face, ConnectionFace::Slow, "a 10 s first reply");
+        pump.abort();
+
+        // An answered feed: the second ping, at 20 s, waits while only
+        // Pongs come.
+        let snapshot = Arc::new(Mutex::new(DevserverWindowSnapshot::default()));
+        let (client, server) = ws_pair().await;
+        let start = tokio::time::Instant::now();
+        let wall0 = clock.now().wall_ms;
+        tokio::spawn(serve_proxy(server, true, Duration::from_secs(26)));
+        let pump = pump_proxied(client, &snapshot, &clock, pacer.subscribe());
+        sleep_until(start, 20.75).await;
+        let read = health(&snapshot, &clock);
+        assert_eq!(read.face, ConnectionFace::Healthy, "fixture: answered");
+        assert_eq!(read.samples, [Some(0)], "fixture: answered at once");
+        sleep_until(start, 21.25).await;
+        let read = health(&snapshot, &clock);
+        assert_eq!(
+            read.face,
+            ConnectionFace::Slow,
+            "a Pong answered the waiting ping"
+        );
+        assert_eq!(read.wait_since, Some(wall0 + 20_000));
+        sleep_until(start, 24.25).await;
+        let read = health(&snapshot, &clock);
+        assert_eq!(
+            read.face,
+            ConnectionFace::Stalled,
+            "a Pong held the stall off"
+        );
+        assert_eq!(read.since, wall0 + 24_000);
+        assert_eq!(read.last_contact, Some(wall0), "a Pong counted as contact");
+        assert_eq!(read.samples, [Some(0)], "a Pong left a sample");
+        sleep_until(start, 26.25).await;
+        let read = health(&snapshot, &clock);
+        assert_eq!(read.last_contact, Some(wall0 + 26_000), "the text pong");
+        assert_eq!(read.samples, [Some(0), Some(6_000)], "the text pong");
+        pump.abort();
+
+        // A reopened feed: the first socket is answered and lost, and the
+        // second gets only Pongs.
+        let snapshot = Arc::new(Mutex::new(DevserverWindowSnapshot::default()));
+        let (client, server) = ws_pair().await;
+        let start = tokio::time::Instant::now();
+        let wall0 = clock.now().wall_ms;
+        let proxy = tokio::spawn(serve_proxy(server, true, Duration::from_secs(3_600)));
+        let pump = pump_proxied(client, &snapshot, &clock, pacer.subscribe());
+        sleep_until(start, 5.0).await;
+        proxy.abort();
+        assert!(
+            pump.await.unwrap().is_err(),
+            "fixture: the first socket ended"
+        );
+        let (client, server) = ws_pair().await;
+        tokio::spawn(serve_proxy(server, false, Duration::from_secs(10)));
+        let pump = pump_proxied(client, &snapshot, &clock, pacer.subscribe());
+        sleep_until(start, 14.75).await;
+        let read = health(&snapshot, &clock);
+        assert_eq!(
+            read.face,
+            ConnectionFace::Reconnecting,
+            "a reopened feed's Pongs"
+        );
+        assert_eq!(read.last_contact, Some(wall0), "a Pong counted as contact");
+        assert_eq!(read.samples, [Some(0)], "a Pong left a sample");
+        sleep_until(start, 15.25).await;
+        let read = health(&snapshot, &clock);
+        assert_eq!(read.last_contact, Some(wall0 + 15_000), "the text pong");
+        assert_eq!(read.samples, [Some(0), Some(10_000)], "the text pong");
+        assert_eq!(read.face, ConnectionFace::Slow, "a 10 s reply");
+        pump.abort();
     }
 }

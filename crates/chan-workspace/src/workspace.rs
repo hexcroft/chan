@@ -5288,19 +5288,6 @@ impl Workspace {
         WatchHandle::start(&roots, Arc::clone(&self.scope_policy), fan)
     }
 
-    /// Start the built-in graph indexer on this workspace. Returns a
-    /// handle; drop or `stop()` to tear down. The indexer attaches
-    /// its own watcher, debounces per-path with `debounce_ms`, and
-    /// drives `index_file` / `forget_file` / `reconcile` so a consumer
-    /// does not have to write its own indexing loop. Nothing outside
-    /// chan-workspace calls it; chan-server runs its own indexer.
-    pub fn start_graph_indexer(
-        self: &Arc<Self>,
-        debounce_ms: u64,
-    ) -> Result<crate::indexer::GraphIndexer> {
-        crate::indexer::GraphIndexer::start_on(Arc::clone(self), debounce_ms)
-    }
-
     // ---- report ----
 
     /// Count a single regular file without starting a workspace scan.
@@ -6684,6 +6671,27 @@ mod tests {
         assert!(workspace.persisted_report_refresh_is_owed());
         assert_eq!(workspace.recovery_status().pending, Some(pass));
         assert_eq!(take_report_refresh_attempts(workspace.root()), 1);
+    }
+
+    /// A reconcile outside a claimed pass, the convergence a watcher loss asks
+    /// for, runs the pending open pass but must leave it pending while the
+    /// persisted-report refresh is still owed.
+    #[test]
+    fn an_unclaimed_reconcile_leaves_the_persisted_report_refresh_pending() {
+        let (_cfg, _root, lib, entry) = persisted_report_fixture();
+        let (workspace, _plan) = open_without_starting_recovery(&lib, entry);
+        assert!(workspace.recovery_status().pending.is_some());
+
+        workspace.reconcile().unwrap();
+
+        let recovery = workspace.recovery_status();
+        assert!(
+            recovery.pending.is_some(),
+            "a reconcile must not clear the persisted-report refresh obligation: {recovery:?}"
+        );
+        assert!(recovery.active.is_none());
+        assert!(!recovery.is_ready());
+        assert!(workspace.persisted_report_refresh_is_owed());
     }
 
     #[test]

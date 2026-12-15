@@ -16,6 +16,8 @@ That direction is the point of the split. Everything the host needs from the lay
 - `FdStorePark`: the systemd fd store, installed by the devserver when it runs under systemd and nowhere else.
 - `HostControl`: the slice of the host a tenant's control socket reaches back through a weak handle, so `chan close`, `cs window list`, `cs window rm`, an escaping `cs open` and `cs tunnel` work without the control socket naming the concrete host.
 
+The crate also holds `connection_reading`, client logic the desktop and the mobile app share: the reading of a devserver connection's health from the replies to a client's feed pings, which produces the `ConnectionHealth` the devserver rows carry. It owns no socket, timer or clock; each client keeps its own feed pump and the pacing of its pings, and reports to the reading what its socket did, so both clients show the same face for the same replies.
+
 ```mermaid
 flowchart TB
   Embedder["embedder: chan-desktop or chan devserver"]

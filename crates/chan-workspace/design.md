@@ -8,7 +8,7 @@ chan turns any directory into a workspace. The directory stays the user's: chan 
 
 The crate sits at the bottom of the stack. `chan-library` composes workspaces and terminals into a host, `chan-server` wraps a workspace in routes, and `chan`, `chan-desktop` and `chan-llm` drive the same handles. `chan-report`, the per-file language and line counter the report subsystem wraps, is the one crate below it. The dependency direction is a hard line: nothing library-shaped (windows, sessions, tenants) belongs here, and nothing here reimplements what a consumer owns.
 
-In scope: filesystem primitives rooted at a directory; the registry and the machine-wide indexing policy in the chan home's `config.toml`; the per-workspace index, graph, report, trash, drafts and session blobs; the watcher and a built-in graph indexer; the writer lock; and the smaller services the CLI and server need (metadata archives, contact import, a bootstrap snapshot, VCS detection). Out of scope: HTTP and the frontend (`chan-server`), agents and MCP (`chan-llm`), editor preferences, authentication and multi-user state (the gateway), and cross-workspace linking. A workspace is one directory; nothing here reaches across two.
+In scope: filesystem primitives rooted at a directory; the registry and the machine-wide indexing policy in the chan home's `config.toml`; the per-workspace index, graph, report, trash, drafts and session blobs, with the per-file index and forget operations that keep them current; the watcher; the writer lock; and the smaller services the CLI and server need (metadata archives, contact import, a bootstrap snapshot, VCS detection). Out of scope: HTTP, the frontend and the live indexer that drives those operations from the watcher (`chan-server`), agents and MCP (`chan-llm`), editor preferences, authentication and multi-user state (the gateway), and cross-workspace linking. A workspace is one directory; nothing here reaches across two.
 
 ## Architecture
 
@@ -30,7 +30,7 @@ flowchart TB
   WS --> Report
   WS --> Trash
   WS --> Watch["Watch: notify or kqueue, scope-filtered"]
-  Watch -. events .-> Indexer["the embedder's indexer (chan-server runs its own): debounced index_file, forget_file, reconcile"]
+  Watch -. events .-> Indexer["chan-server's indexer: debounced index_file, forget_file, reconcile"]
   Watch -. events .-> Report
   Indexer -. writes .-> Search
   Indexer -. writes .-> Graph
@@ -164,6 +164,8 @@ Registration follows the scope policy. On Linux and FreeBSD the supervisor walks
 
 Dispatch applies the active policy with two deviations: `.chan` and VCS internals are never configurable, and `.git/HEAD`, `.git/index` and `.hg/dirstate` are forwarded although their directories are pruned, because the indexer keys checkout-storm detection off them. Every event carries the policy generation sampled at dispatch, so a consumer can discard work tagged with a replaced policy. A `ProviderError`, or an event whose path maps into no root, means the stream is no longer trustworthy and the consumer reconciles. When the report is active, events fan into its index before the user's callback runs.
 
+Live graph and search indexing is chan-server's: its indexer is a hosted coordinator that subscribes through `Workspace::watch`, debounces per path, drives `index_file`, `forget_file`, `forget_subtree` and `reconcile`, and also claims the open-time recovery passes and runs the report jobs ([Documents, drawings and files](../chan-server/design.md#documents-drawings-and-files)). A rename event that names a single path, as FSEvents reports each end of a move, can name either end, so the consumer checks it with `parent_lists_name`, which on a case-insensitive volume also tells the old spelling of a case-only rename from the file.
+
 The standalone Files window serves the whole machine from `/`, where a recursive watch is unacceptable; its per-directory watch lives in chan-server, scoped to live subscriptions, and is the one watcher outside this crate.
 
 ## The scope policy
@@ -255,32 +257,6 @@ Wiki links keep the picker's convention: `[[Contacts/Jane]]` and `[[/Contacts/Ja
 `link_targets` backs the `[[` typeahead from the graph alone: an empty query returns the most recently edited files, and a non-empty query ranks in four tiers (basename prefix, basename substring, title substring, heading substring), with heading hits capped at half the limit so one heading-heavy file cannot drown the file matches.
 
 A contact is any Markdown file whose frontmatter carries `chan: { kind: contact }`, wherever it sits; `Contacts/` is only the importer's default destination. The graph stamps such a node `Contact` and keeps its emails and aliases as columns, so the `@` picker and the `@@alias` mention resolver query sqlite instead of re-parsing frontmatter. The importer (Google Contacts CSV) writes one note per contact through the ordinary write path, with the contact data in the body so an editor that shows frontmatter still shows a note; imported notes are user-owned the moment they land, and re-import skips or overwrites, never merges.
-
-## The built-in graph indexer
-
-`start_graph_indexer` returns a `GraphIndexer` owning a watcher subscription and one worker thread. No embedder starts it: the CLI and the desktop do not, and chan-server runs its own indexer over the same watcher, a coordinator that also runs the open-time recovery passes and the report jobs. The crate's own tests exercise this one.
-
-```mermaid
-flowchart TD
-  Notify["notify event on watcher thread"] --> Filter{"IndexScopePolicy::decision(rel)"}
-  Filter -->|"VCS control file: force-forwarded"| Send
-  Filter -->|".chan internal: always dropped"| Drop["event dropped"]
-  Filter -->|"excluded dir component: dropped"| Drop
-  Filter -->|"ordinary path"| Send["mpsc channel to indexer worker"]
-  Send --> Apply{"apply_event by WatchKind"}
-  Apply -->|"Modified / Created with path"| Sched["schedule_pending: now + debounce"]
-  Apply -->|"Removed"| Forget["forget_file immediately"]
-  Apply -->|"Renamed"| Rename["forget_file(src) now + schedule_pending(dst)"]
-  Apply -->|"ProviderError or path-less"| Recon["clear pending + Workspace::reconcile"]
-  Sched --> Deadline{"deadline matured?"}
-  Rename --> Deadline
-  Deadline -->|"newer event: push deadline forward"| Sched
-  Deadline -->|"matured"| Index["index_file"]
-```
-
-*Edits debounce per path on the trailing edge; deletions flush at once; a loss of the event stream reconciles.*
-
-Removals and the source side of a rename skip the debounce because a stale graph row pointing at a missing file is the user-visible failure. A rename reported with a single path (as FSEvents does) is checked on disk first: a file is scheduled like a create, a directory asks for a reconcile because the files under it raise no events of their own. The worker is the only thread touching the graph and the index.
 
 ## Recovery of derived state
 

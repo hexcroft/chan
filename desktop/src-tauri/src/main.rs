@@ -837,15 +837,17 @@ impl DevserverFeed {
     /// A connected devserver's connection health as its window feed reads it
     /// now, or `None` with no connection registered or no face to show.
     fn connection_health(&self, id: &str) -> Option<chan_server::ConnectionHealth> {
-        use connection_health::Clock;
+        use chan_server::connection_reading::Clock;
         let snapshot = self.windows.lock().unwrap().get(id).cloned()?;
         let mut snapshot = snapshot.lock().unwrap();
-        let now = connection_health::SystemClock.now();
+        let now = chan_server::connection_reading::SystemClock.now();
         snapshot.health.health(now)
     }
 
     /// The pace every devserver feed's pings follow.
-    fn probe_pace(&self) -> tokio::sync::watch::Receiver<connection_health::ProbePace> {
+    fn probe_pace(
+        &self,
+    ) -> tokio::sync::watch::Receiver<chan_server::connection_reading::ProbePace> {
         self.pacer.subscribe()
     }
 

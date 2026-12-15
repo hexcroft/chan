@@ -27,6 +27,16 @@ pub use chan_library::{
     TERMINAL_SCROLLBACK_MB_MIN,
 };
 
+/// `percent` held to the settings range of `terminal.background_opacity`.
+/// The file may hold any number, so every value read, written or announced
+/// goes through this.
+pub fn clamp_terminal_background_opacity(percent: u32) -> u32 {
+    percent.clamp(
+        TERMINAL_BACKGROUND_OPACITY_MIN,
+        TERMINAL_BACKGROUND_OPACITY_MAX,
+    )
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
     #[serde(default)]
@@ -192,6 +202,71 @@ impl ServerConfig {
 
     pub fn save_to(&self, path: &Path) -> Result<(), Error> {
         crate::store::save_toml(path, self)
+    }
+
+    /// The `terminal.background_opacity` stored at `path`, clamped. A missing
+    /// file holds the default; a file that fails to load is logged and read as
+    /// the default too, so a host's window still paints rather than failing
+    /// its load over a settings file.
+    pub fn read_terminal_background_opacity(path: &Path) -> u32 {
+        Self::read_terminal_background_opacity_warning_once(path, &RETIRED_TERMINAL_GHOSTTY_WARNED)
+    }
+
+    /// [`Self::read_terminal_background_opacity`] with the once-per-process
+    /// flag of the `terminal.ghostty` warning passed in, so a test owns its
+    /// flag.
+    fn read_terminal_background_opacity_warning_once(
+        path: &Path,
+        ghostty_warned: &AtomicBool,
+    ) -> u32 {
+        let percent = match Self::load_warning_once(path, ghostty_warned) {
+            Ok(config) => config.terminal.background_opacity,
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "reading terminal.background_opacity failed; using the default"
+                );
+                Self::default().terminal.background_opacity
+            }
+        };
+        clamp_terminal_background_opacity(percent)
+    }
+
+    /// Store `percent` at `path` as `chan config set` does (load, set, save)
+    /// and answer the clamped value; every other setting in the file stays.
+    /// A file that fails to load is refused rather than replaced, since a save
+    /// over it would put every default in place of the settings it holds. An
+    /// unchanged value writes nothing, so the config watch sees no event for
+    /// it. An error is [`Error::Config`] whose message names the failed step
+    /// and the file, the words a host shows beside its slider.
+    pub fn store_terminal_background_opacity(path: &Path, percent: u32) -> Result<u32, Error> {
+        Self::store_terminal_background_opacity_warning_once(
+            path,
+            percent,
+            &RETIRED_TERMINAL_GHOSTTY_WARNED,
+        )
+    }
+
+    /// [`Self::store_terminal_background_opacity`] with the once-per-process
+    /// flag of the `terminal.ghostty` warning passed in, so a test owns its
+    /// flag.
+    fn store_terminal_background_opacity_warning_once(
+        path: &Path,
+        percent: u32,
+        ghostty_warned: &AtomicBool,
+    ) -> Result<u32, Error> {
+        let percent = clamp_terminal_background_opacity(percent);
+        let mut config = Self::load_warning_once(path, ghostty_warned)
+            .map_err(|e| Error::Config(format!("loading {}: {e}", path.display())))?;
+        if config.terminal.background_opacity == percent {
+            return Ok(percent);
+        }
+        config.terminal.background_opacity = percent;
+        config
+            .save_to(path)
+            .map_err(|e| Error::Config(format!("saving {}: {e}", path.display())))?;
+        Ok(percent)
     }
 
     pub fn effective_search_aggression(
@@ -507,6 +582,254 @@ mod tests {
             let (_, with) = load_warnings(&path, &AtomicBool::new(false));
             assert_eq!(with, without, "ghostty = {value}");
         }
+    }
+
+    /// The opacity read of `path` under `warned`, with the WARN lines it
+    /// gave.
+    fn read_opacity(path: &Path, warned: &AtomicBool) -> (Vec<String>, u32) {
+        let (lines, percent) = capture_warnings(|| {
+            ServerConfig::read_terminal_background_opacity_warning_once(path, warned)
+        });
+        let warnings = lines
+            .into_iter()
+            .filter(|line| line.starts_with("WARN"))
+            .collect();
+        (warnings, percent)
+    }
+
+    /// The opacity store of `percent` at `path` under a flag of its own.
+    fn store_opacity(path: &Path, percent: u32) -> Result<u32, Error> {
+        ServerConfig::store_terminal_background_opacity_warning_once(
+            path,
+            percent,
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[test]
+    fn a_missing_file_reads_the_default_terminal_background_opacity() {
+        let tmp = TempDir::new().unwrap();
+        let (warnings, percent) =
+            read_opacity(&tmp.path().join("server.toml"), &AtomicBool::new(false));
+        assert_eq!(percent, 100);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_stored_terminal_background_opacity_reads_clamped() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("server.toml");
+        for (stored, read) in [(50, 80), (90, 90), (120, 100)] {
+            std::fs::write(
+                &path,
+                format!("[terminal]\nbackground_opacity = {stored}\n"),
+            )
+            .unwrap();
+            let (_, percent) = read_opacity(&path, &AtomicBool::new(false));
+            assert_eq!(percent, read, "stored {stored}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_file_reads_the_default_terminal_background_opacity_and_refuses_a_store() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("server.toml");
+        std::fs::write(&path, "terminal = = =\n").unwrap();
+        let (warnings, percent) = read_opacity(&path, &AtomicBool::new(false));
+        assert_eq!(percent, 100);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("reading terminal.background_opacity failed"),
+            "{warnings:?}"
+        );
+        assert!(
+            store_opacity(&path, 90).is_err(),
+            "a store never replaces a file it cannot load"
+        );
+    }
+
+    #[test]
+    fn storing_terminal_background_opacity_clamps_and_persists() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("server.toml");
+        // 120 clamps to the default, which a missing file already holds, so
+        // nothing is written.
+        assert_eq!(store_opacity(&path, 120).unwrap(), 100);
+        assert!(!path.exists(), "an unchanged value writes nothing");
+        assert_eq!(store_opacity(&path, 90).unwrap(), 90);
+        assert_eq!(read_opacity(&path, &AtomicBool::new(false)).1, 90);
+        let stored = |path: &Path| {
+            ServerConfig::load_warning_once(path, &AtomicBool::new(false))
+                .unwrap()
+                .terminal
+                .background_opacity
+        };
+        assert_eq!(
+            stored(&path),
+            90,
+            "the value lands where `chan config` reads it"
+        );
+        assert_eq!(store_opacity(&path, 10).unwrap(), 80);
+        assert_eq!(read_opacity(&path, &AtomicBool::new(false)).1, 80);
+        assert_eq!(stored(&path), 80, "the file holds the clamped value");
+    }
+
+    #[test]
+    fn a_stored_false_terminal_ghostty_warns_once_across_opacity_reads_and_a_store_drops_it() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("server.toml");
+        let body = "[search]\naggression = \"aggressive\"\n\
+                    [terminal]\nghostty = false\nbackground_opacity = 90\n";
+        std::fs::write(&path, body).unwrap();
+        let ghostty = |warnings: &[String]| {
+            warnings
+                .iter()
+                .filter(|line| line.contains("terminal.ghostty"))
+                .count()
+        };
+        let warned = AtomicBool::new(false);
+
+        let (warnings, percent) = read_opacity(&path, &warned);
+        assert_eq!(percent, 90);
+        assert_eq!(ghostty(&warnings), 1, "the first read warns: {warnings:?}");
+        let (warnings, percent) = read_opacity(&path, &warned);
+        assert_eq!(percent, 90);
+        assert_eq!(
+            ghostty(&warnings),
+            0,
+            "a second read under the same flag warns again: {warnings:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            body,
+            "a read leaves the file alone"
+        );
+
+        let (warnings, percent) = capture_warnings(|| {
+            ServerConfig::store_terminal_background_opacity_warning_once(&path, 85, &warned)
+                .unwrap()
+        });
+        assert_eq!(percent, 85);
+        assert_eq!(
+            ghostty(&warnings),
+            0,
+            "the store's load warns again: {warnings:?}"
+        );
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("ghostty"), "{saved}");
+        assert!(saved.contains("background_opacity = 85"), "{saved}");
+        assert!(saved.contains("aggression = \"aggressive\""), "{saved}");
+        let (warnings, percent) = read_opacity(&path, &AtomicBool::new(false));
+        assert_eq!(percent, 85);
+        assert!(
+            warnings.is_empty(),
+            "the saved file still warns: {warnings:?}"
+        );
+
+        // The public pair answers to the process's own flag. The flag only
+        // ever turns on, so once a public read has run, a second read and a
+        // store over the same retired key warn no more, whatever ran before.
+        std::fs::write(&path, body).unwrap();
+        assert_eq!(ServerConfig::read_terminal_background_opacity(&path), 90);
+        assert!(RETIRED_TERMINAL_GHOSTTY_WARNED.load(Ordering::Relaxed));
+        let (warnings, percents) = capture_warnings(|| {
+            (
+                ServerConfig::read_terminal_background_opacity(&path),
+                ServerConfig::store_terminal_background_opacity(&path, 85).unwrap(),
+            )
+        });
+        assert_eq!(percents, (90, 85));
+        assert_eq!(
+            ghostty(&warnings),
+            0,
+            "a public read or store after the process flag is set warns again: {warnings:?}"
+        );
+        assert_eq!(ServerConfig::read_terminal_background_opacity(&path), 85);
+    }
+
+    #[test]
+    fn a_same_value_store_leaves_the_file_bytes_and_mtime_alone() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("server.toml");
+        // A save drops the comment, so one shows in the bytes even within a
+        // single mtime tick; the mtime set in the past shows one as well.
+        let body = "# kept\n[terminal]\nbackground_opacity = 80\n";
+        std::fs::write(&path, body).unwrap();
+        let past =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        // 80 is the stored value and 10 clamps to it.
+        for percent in [80, 10] {
+            assert_eq!(store_opacity(&path, percent).unwrap(), 80);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), body, "{percent}");
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                past,
+                "{percent}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_store_refused_over_a_malformed_file_leaves_its_bytes_alone() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("server.toml");
+        let body = "[terminal]\nbackground_opacity = 90\nfont_size = = =\n";
+        std::fs::write(&path, body).unwrap();
+        let Err(Error::Config(message)) = store_opacity(&path, 85) else {
+            panic!("expected a refusal");
+        };
+        assert!(
+            message.starts_with(&format!("loading {}: config: ", path.display())),
+            "{message}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    }
+
+    #[test]
+    fn a_failed_terminal_background_opacity_save_names_the_step_and_the_file() {
+        let tmp = TempDir::new().unwrap();
+        // A file stands where the parent directory belongs: the load reads the
+        // missing file as the default and the save cannot make the directory.
+        let parent = tmp.path().join("not-a-dir");
+        std::fs::write(&parent, "").unwrap();
+        let path = parent.join("server.toml");
+        let Err(Error::Config(message)) = store_opacity(&path, 90) else {
+            panic!("expected a save failure");
+        };
+        assert!(
+            message.starts_with(&format!("saving {}: ", path.display())),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_terminal_background_opacity_store_keeps_every_other_setting() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("server.toml");
+        std::fs::write(
+            &path,
+            "[search]\naggression = \"aggressive\"\n\
+             [terminal]\nfont_size = 15\nscrollback_mb = 30\nmcp_env = true\n\
+             default_term = \"tmux-256color\"\nbackground_opacity = 90\n\
+             [transfer]\nstall_timeout_secs = 42\n\
+             [tunnel]\nmax_live = 7\n",
+        )
+        .unwrap();
+        let load =
+            |path: &Path| ServerConfig::load_warning_once(path, &AtomicBool::new(false)).unwrap();
+        let before = load(&path);
+        assert_eq!(before.terminal.font_size, 15, "the file loads as written");
+
+        assert_eq!(store_opacity(&path, 85).unwrap(), 85);
+        let mut expected = before;
+        expected.terminal.background_opacity = 85;
+        assert_eq!(load(&path), expected);
     }
 
     #[test]
