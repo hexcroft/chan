@@ -2,7 +2,7 @@
 /// whole-line change between two texts and the metric that decides whether
 /// a reset merges or asks.
 
-import { ChangeSet } from "@codemirror/state";
+import { ChangeSet, type Text } from "@codemirror/state";
 import { diff } from "@codemirror/merge";
 
 /// Distinct lines a line diff tells apart, one UTF-16 code unit each: every
@@ -61,22 +61,123 @@ export function changedLineRuns(a: readonly string[], b: readonly string[]): { f
 /// none after it.
 export function lineChange(from: string, to: string): ChangeSet {
   const a = from.split("\n");
-  const b = to.split("\n");
+  return ChangeSet.of(lineRuns(from, a, to.split("\n"), lineStarts(a)), from.length);
+}
+
+type Spec = { from: number; to: number; insert: string };
+type LineRun = Spec & { fromA: number; toA: number; fromB: number; toB: number };
+
+/// Where each line of `a` begins in the text it was split from, plus one
+/// past the end.
+function lineStarts(a: readonly string[]): number[] {
   const starts: number[] = [0];
   for (const line of a) starts.push(starts[starts.length - 1]! + line.length + 1);
-  const specs: { from: number; to: number; insert: string }[] = [];
+  return starts;
+}
+
+/// The runs of `changedLineRuns`, each with the span of `from` it replaces
+/// and the text that takes its place, as `lineChange` sends them.
+function lineRuns(from: string, a: readonly string[], b: readonly string[], starts: readonly number[]): LineRun[] {
+  const out: LineRun[] = [];
   for (const run of changedLineRuns(a, b)) {
     if (run.fromA === run.toA && run.fromB === run.toB) continue;
     if (run.toA < a.length) {
-      specs.push({ from: starts[run.fromA]!, to: starts[run.toA]!,
+      out.push({ ...run, from: starts[run.fromA]!, to: starts[run.toA]!,
         insert: b.slice(run.fromB, run.toB).map((line) => `${line}\n`).join("") });
       continue;
     }
     const added = b.slice(run.fromB);
-    specs.push({ from: run.fromA > 0 ? starts[run.fromA]! - 1 : 0, to: from.length,
+    out.push({ ...run, from: run.fromA > 0 ? starts[run.fromA]! - 1 : 0, to: from.length,
       insert: added.length === 0 ? "" : (run.fromA > 0 ? "\n" : "") + added.join("\n") });
   }
+  return out;
+}
+
+const isHigh = (unit: number): boolean => unit >= 0xd800 && unit <= 0xdbff;
+const isLow = (unit: number): boolean => unit >= 0xdc00 && unit <= 0xdfff;
+
+/// Whether a cut before index `i` of `s` falls inside a surrogate pair.
+function splitsPair(s: string, i: number): boolean {
+  return i > 0 && i < s.length && isHigh(s.charCodeAt(i - 1)) && isLow(s.charCodeAt(i));
+}
+
+/// Adds to `specs` the change of `a`, found at `at`, into `b`, less the
+/// head and tail the two share. A cut inside a surrogate pair in either
+/// text moves so the pair stays whole on its side of the cut, since a
+/// change holding half a pair is a character no editor can show or
+/// compose against.
+function pushNarrowed(specs: Spec[], at: number, a: string, b: string): void {
+  if (a === b) return;
+  const most = Math.min(a.length, b.length);
+  let head = 0;
+  while (head < most && a.charCodeAt(head) === b.charCodeAt(head)) head += 1;
+  if (splitsPair(a, head) || splitsPair(b, head)) head -= 1;
+  let tail = 0;
+  while (tail < most - head && a.charCodeAt(a.length - 1 - tail) === b.charCodeAt(b.length - 1 - tail)) tail += 1;
+  if (splitsPair(a, a.length - tail) || splitsPair(b, b.length - tail)) tail -= 1;
+  specs.push({ from: at + head, to: at + a.length - tail, insert: b.slice(head, b.length - tail) });
+}
+
+/// The change from one text to another that touches only the characters
+/// that differ, for a change sent into an editor where a person may be
+/// composing: a span replaced whole deletes and re-inserts a live preedit
+/// inside it, and the composition is lost.
+///
+/// Texts with as many lines pair their lines by index, each pair less its
+/// shared head and tail. A line diff pairs repeated lines off by one
+/// (stripping `"  \n\nab "` would delete the first line and replace the
+/// last line whole), while every edit that keeps the line count, a strip,
+/// a table cell, an in-line replacement, changes each line in place.
+/// Texts with a different number of lines take `lineChange`'s runs: a run
+/// as long on both sides is narrowed line by line, any other run over its
+/// whole span.
+///
+/// Throws a `TypeError` when either text holds a carriage return: callers
+/// normalize line breaks first, and an editor reads a `\r` as a line break
+/// that the split on `\n` here would not see.
+export function textChange(from: string, to: string): ChangeSet {
+  if (from.includes("\r") || to.includes("\r")) throw new TypeError("textChange: text holds a carriage return");
+  const a = from.split("\n");
+  const b = to.split("\n");
+  const starts = lineStarts(a);
+  const specs: Spec[] = [];
+  if (a.length === b.length) {
+    for (let i = 0; i < a.length; i += 1) pushNarrowed(specs, starts[i]!, a[i]!, b[i]!);
+    return ChangeSet.of(specs, from.length);
+  }
+  for (const run of lineRuns(from, a, b, starts)) {
+    if (run.toA - run.fromA === run.toB - run.fromB) {
+      for (let i = 0; i < run.toA - run.fromA; i += 1) {
+        pushNarrowed(specs, starts[run.fromA + i]!, a[run.fromA + i]!, b[run.fromB + i]!);
+      }
+      continue;
+    }
+    pushNarrowed(specs, run.from, from.slice(run.from, run.to), run.insert);
+  }
   return ChangeSet.of(specs, from.length);
+}
+
+/// `change` over `oldDoc` with each of its hunks narrowed by `textChange`
+/// on its own. The text a change keeps between two hunks may hold a live
+/// preedit, and a diff of the whole text would fold the two hunks and the
+/// preedit between them into one replacement.
+export function narrowPerHunk(change: ChangeSet, oldDoc: Text): ChangeSet {
+  const specs: Spec[] = [];
+  change.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+    textChange(oldDoc.sliceString(fromA, toA), inserted.toString()).iterChanges((from, to, _fb, _tb, insert) => {
+      specs.push({ from: fromA + from, to: fromA + to, insert: insert.toString() });
+    });
+  });
+  return ChangeSet.of(specs, oldDoc.length);
+}
+
+/// Whether `change` only deletes: no hunk inserts any text.
+export function deletesOnly(change: ChangeSet): boolean {
+  let inserts = false;
+  change.iterChanges((_fromA, _toA, fromB, toB) => {
+    if (toB > fromB) inserts = true;
+  });
+  return !inserts;
 }
 
 /// A text's lines for counting, as an editor shows them: the empty string

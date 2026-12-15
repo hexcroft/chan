@@ -58,6 +58,7 @@
     mayTakeFocus = () => autoFocus,
     placeholderText,
     extraExtensions = [],
+    valueSync = true,
     onCaretChange,
     onSubmit,
     surface = "editor",
@@ -91,6 +92,11 @@
     /// Mirrors the same prop on `Wysiwyg.svelte` so hosts can wire both
     /// editors identically.
     extraExtensions?: Extension[];
+    /// When false, the editor neither writes `value` on a document change
+    /// nor replaces its document from `value`: an extension in
+    /// `extraExtensions` keeps the document. `value` and `initialCaret` then
+    /// seed the state once, at mount, with nothing dispatched. Default true.
+    valueSync?: boolean;
     onCaretChange?: (from: number, to: number) => void;
     /// Chat-style send chord. When wired, plain Enter calls this
     /// (Shift+Enter still inserts a newline via CM6 default). The
@@ -279,6 +285,7 @@
     lastLanguageKey = initialKey;
     const state = EditorState.create({
       doc: value,
+      selection: valueSync ? undefined : seedSelection(value),
       extensions: [
         lineNumbers(),
         history(),
@@ -320,7 +327,7 @@
         findField,
         rightClickNoSelect(),
         EditorView.updateListener.of((u) => {
-          sync.onDocChanged(u, (s) => (value = s));
+          if (valueSync) sync.onDocChanged(u, (s) => (value = s));
           if (u.selectionSet && onCaretChange) {
             const sel = u.state.selection.main;
             onCaretChange(sel.from, sel.to);
@@ -328,14 +335,19 @@
         }),
       ],
     });
-    view = new EditorView({ state, parent: host });
+    view = new EditorView({
+      state,
+      parent: host,
+      // A seeded state already holds its caret, so the view opens on it.
+      scrollTo: valueSync ? undefined : EditorView.scrollIntoView(state.selection.main.head, { y: "center" }),
+    });
     // Drop cursor at start of doc and focus so the editor is ready to
     // type immediately after opening / switching tabs. The restore
     // pass (below) will move it again once the persisted caret is
     // available and the doc is non-empty.
-    view.dispatch({ selection: { anchor: 0 } });
+    if (valueSync) view.dispatch({ selection: { anchor: 0 } });
     if (autoFocus) view.focus();
-    maybeRestoreCaret();
+    if (valueSync) maybeRestoreCaret();
     // Unconditional deferred focus so brand-new docs (no persisted
     // caret) also re-claim focus once content has streamed in. The
     // mount-time view.focus() above runs while the doc is still
@@ -411,6 +423,14 @@
     }
   }
 
+  /// The first selection of a state seeded from `text`: `initialCaret`
+  /// clamped to the document, where a CRLF is one line break.
+  function seedSelection(text: string): { anchor: number; head: number } {
+    const lim = text.replace(/\r\n?/g, "\n").length;
+    const at = initialCaret ?? { from: 0, to: 0 };
+    return { anchor: Math.min(Math.max(0, at.from), lim), head: Math.min(Math.max(0, at.to), lim) };
+  }
+
   /// Apply `initialCaret` once we have a doc to land it in. Idempotent;
   /// subsequent calls no-op via the `caretRestored` flag.
   function maybeRestoreCaret(): void {
@@ -450,6 +470,7 @@
   });
 
   $effect(() => {
+    if (!valueSync) return;
     const before = view?.state.doc.toString();
     sync.applyExternal(view, value, { focus: autoFocus });
     // Only (re)place the caret when an EXTERNAL value change actually

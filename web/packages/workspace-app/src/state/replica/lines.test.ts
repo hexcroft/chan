@@ -1,9 +1,13 @@
 import { describe, expect, test } from "vitest";
-import { Text } from "@codemirror/state";
-import { keptLines, lineChange, lineCount, metricLines } from "./lines";
+import { ChangeSet, Text } from "@codemirror/state";
+import { deletesOnly, keptLines, lineChange, lineCount, metricLines, narrowPerHunk, textChange } from "./lines";
+
+function doc(s: string): Text {
+  return Text.of(s.split("\n"));
+}
 
 function applied(from: string, to: string): string {
-  return lineChange(from, to).apply(Text.of(from.split("\n"))).toString();
+  return lineChange(from, to).apply(doc(from)).toString();
 }
 
 // A reset asks rather than merges when fewer than half of the synced
@@ -109,5 +113,215 @@ describe("line metric", () => {
     // One run from line 100 through line 69,000 is replaced: an
     // undercount, which can only turn a merge into a question.
     expect(keptLines(s, `${two.join("\n")}\n`)).toBe(100 + 999);
+  });
+});
+
+// Half of a surrogate pair with no partner beside it.
+const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+// Every hunk of `change` over `from`, as the slice it deletes and the text
+// it inserts.
+function hunks(change: ChangeSet, from: string): { deleted: string; inserted: string }[] {
+  const out: { deleted: string; inserted: string }[] = [];
+  change.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
+    out.push({ deleted: from.slice(fromA, toA), inserted: inserted.toString() });
+  });
+  return out;
+}
+
+// The ranges the editor's strip command deletes: each line's trailing run
+// of spaces and tabs.
+function trailingWhitespaceRanges(text: string): { from: number; to: number; insert: string }[] {
+  const ranges: { from: number; to: number; insert: string }[] = [];
+  let start = 0;
+  for (const line of text.split("\n")) {
+    const match = /[ \t]+$/.exec(line);
+    if (match) ranges.push({ from: start + match.index, to: start + line.length, insert: "" });
+    start += line.length + 1;
+  }
+  return ranges;
+}
+
+// A small deterministic generator, so a failing case reproduces.
+function seeded(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Pieces that repeat lines, blank lines and trailing spaces, and pairs
+// that share their high or their low half.
+const PIECES = ["a", "b", "x", " ", "\n", "\n", "\uD83D\uDE00", "\uD83D\uDE01", "\uD83C\uDE00"];
+
+function randomText(next: () => number, most: number): string {
+  let out = "";
+  const n = Math.floor(next() * (most + 1));
+  for (let i = 0; i < n; i += 1) out += PIECES[Math.floor(next() * PIECES.length)];
+  return out;
+}
+
+describe("textChange", () => {
+  test.each([
+    ["a whitespace-only line above a blank line", "  \n\nanihb "],
+    ["a repeated line ending in a space", "x \nx\nanihb "],
+    ["a repeated marker ending in a space", "- \n-\nanihb "],
+  ])("stripping trailing whitespace below %s deletes only each line's end", (_name, from) => {
+    const to = from.replace(/[ \t]+$/gm, "");
+    const change = textChange(from, to);
+    expect(change.toJSON()).toEqual(ChangeSet.of(trailingWhitespaceRanges(from), from.length).toJSON());
+    expect(deletesOnly(change)).toBe(true);
+    expect(change.apply(doc(from)).toString()).toBe(to);
+  });
+
+  test("the strip below a whitespace-only line deletes exactly that line's spaces and the last space", () => {
+    const change = textChange("  \n\nanihb ", "\n\nanihb");
+    expect(change.toJSON()).toEqual([[2], 7, [1]]);
+  });
+
+  test("a whole line replaced by itself with a letter before it inserts only the letter", () => {
+    const change = textChange("anihb ", "Zanihb ");
+    expect(change.toJSON()).toEqual([[0, "Z"], 6]);
+    expect(change.apply(doc("anihb ")).toString()).toBe("Zanihb ");
+  });
+
+  test("an edit on one line of many touches only that line's changed characters", () => {
+    const from = "one\nhello world\nthree";
+    const to = "one\nhello there world\nthree";
+    const change = textChange(from, to);
+    expect(change.toJSON()).toEqual([10, [0, "there "], 11]);
+    expect(change.apply(doc(from)).toString()).toBe(to);
+  });
+
+  test("lines inserted between kept lines are one insertion", () => {
+    const change = textChange("a\nd\n", "a\nb\nc\nd\n");
+    expect(change.toJSON()).toEqual([2, [0, "b", "c", ""], 2]);
+    expect(change.apply(doc("a\nd\n")).toString()).toBe("a\nb\nc\nd\n");
+  });
+
+  test("a line deleted between kept lines is one deletion", () => {
+    const change = textChange("a\nb\nc\n", "a\nc\n");
+    expect(change.toJSON()).toEqual([2, [2], 2]);
+    expect(deletesOnly(change)).toBe(true);
+    expect(change.apply(doc("a\nb\nc\n")).toString()).toBe("a\nc\n");
+  });
+
+  test("a line appended at the end inserts its newline and text after the last line", () => {
+    const change = textChange("a\nb", "a\nb\nc");
+    expect(change.toJSON()).toEqual([3, [0, "", "c"]]);
+    expect(change.apply(doc("a\nb")).toString()).toBe("a\nb\nc");
+  });
+
+  test("a run with more new lines than old narrows over its whole span", () => {
+    const from = "keep\nabc\nend";
+    const to = "keep\nabXc\nnew\nend";
+    const change = textChange(from, to);
+    expect(change.toJSON()).toEqual([7, [1, "Xc", "new"], 4]);
+    expect(change.apply(doc(from)).toString()).toBe(to);
+  });
+
+  test("a run as long on both sides narrows line by line when the line count changes elsewhere", () => {
+    const from = "x\nfoo bar\ny";
+    const to = "x\nfoo baz\ny\nz";
+    const change = textChange(from, to);
+    expect(change.toJSON()).toEqual([8, [1, "z"], 2, [0, "", "z"]]);
+    expect(change.apply(doc(from)).toString()).toBe(to);
+  });
+
+  test.each([
+    ["a pair whose low half changes", "\uD83D\uDE00", "\uD83D\uDE01", [[2, "\uD83D\uDE01"]]],
+    ["a pair inserted before a pair with the same high half", "\uD83D\uDE00", "\uD83D\uDE01\uD83D\uDE00", [[0, "\uD83D\uDE01"], 2]],
+    ["a pair whose high half changes before an alike low half", "a\uD83C\uDE00b", "a\uD83D\uDE00b", [1, [2, "\uD83D\uDE00"], 1]],
+    ["a pair whose low half changes with a line added below it", "k\n\uD83D\uDE00", "k\n\uD83D\uDE01\nm", [2, [2, "\uD83D\uDE01", "m"]]],
+    ["a pair whose high half changes with a line added above it", "k\n\uD83C\uDE00", "k\nm\n\uD83D\uDE00", [2, [2, "m", "\uD83D\uDE00"]]],
+  ])("%s keeps every pair whole", (_name, from, to, json) => {
+    const change = textChange(from, to);
+    expect(change.toJSON()).toEqual(json);
+    for (const hunk of hunks(change, from)) {
+      expect(hunk.deleted).not.toMatch(LONE);
+      expect(hunk.inserted).not.toMatch(LONE);
+    }
+    expect(change.apply(doc(from)).toString()).toBe(to);
+  });
+
+  test.each([
+    ["the old text", "a\r\nb", "a\nb"],
+    ["the new text", "a\nb", "a\r\nb"],
+    ["a lone carriage return", "a\rb", "a\rb"],
+  ])("a carriage return in %s throws", (_name, from, to) => {
+    expect(() => textChange(from, to)).toThrow(TypeError);
+  });
+
+  test("equal texts give an empty change", () => {
+    expect(textChange("a\nb", "a\nb").empty).toBe(true);
+    expect(textChange("", "").empty).toBe(true);
+  });
+});
+
+describe("narrowPerHunk", () => {
+  test("a hunk on each side of kept text stays two hunks with that text kept", () => {
+    const old = doc("hello nihworld composition line");
+    const change = ChangeSet.of([{ from: 4, to: 6, insert: "ZZ" }, { from: 9, to: 11 }], old.length);
+    const narrowed = narrowPerHunk(change, old);
+    expect(narrowed.toJSON()).toEqual(change.toJSON());
+    expect(narrowed.apply(old).toString()).toBe("hellZZnihrld composition line");
+  });
+
+  test("a whole-line hunk narrows to the characters that differ", () => {
+    const old = doc("top\nanihb \nend");
+    const change = ChangeSet.of([{ from: 4, to: 11, insert: "Zanihb \n" }], old.length);
+    const narrowed = narrowPerHunk(change, old);
+    expect(narrowed.toJSON()).toEqual([4, [0, "Z"], 10]);
+    expect(narrowed.apply(old).toString()).toBe("top\nZanihb \nend");
+  });
+
+  test("hunks that only delete stay deletion-only", () => {
+    const old = doc("a  \nb \nc");
+    const change = ChangeSet.of([{ from: 1, to: 3 }, { from: 5, to: 6 }], old.length);
+    const narrowed = narrowPerHunk(change, old);
+    expect(narrowed.toJSON()).toEqual(change.toJSON());
+    expect(deletesOnly(narrowed)).toBe(true);
+  });
+
+  test("random texts and changes give the same text narrowed as whole", () => {
+    const next = seeded(0x5eed);
+    for (let round = 0; round < 400; round += 1) {
+      const a = randomText(next, 12);
+      const b = randomText(next, 12);
+      const change = textChange(a, b);
+      expect(change.length).toBe(a.length);
+      expect(change.apply(doc(a)).toString()).toBe(b);
+      for (const hunk of hunks(change, a)) {
+        expect(hunk.deleted).not.toMatch(LONE);
+        expect(hunk.inserted).not.toMatch(LONE);
+      }
+
+      const old = doc(a);
+      const specs: { from: number; to: number; insert: string }[] = [];
+      let at = 0;
+      while (at <= old.length && specs.length < 3) {
+        const from = at + Math.floor(next() * (old.length - at + 1));
+        const to = from + Math.floor(next() * (old.length - from + 1) * next());
+        specs.push({ from, to, insert: randomText(next, 4) });
+        at = to + 1;
+      }
+      const engine = ChangeSet.of(specs, old.length);
+      const narrowed = narrowPerHunk(engine, old);
+      expect(narrowed.length).toBe(old.length);
+      expect(narrowed.apply(old).toString()).toBe(engine.apply(old).toString());
+    }
+  });
+});
+
+describe("deletesOnly", () => {
+  test("is true for deletions and an empty change and false once a hunk inserts", () => {
+    expect(deletesOnly(ChangeSet.of([{ from: 0, to: 2 }, { from: 3, to: 4 }], 5))).toBe(true);
+    expect(deletesOnly(ChangeSet.empty(5))).toBe(true);
+    expect(deletesOnly(ChangeSet.of([{ from: 0, to: 2 }, { from: 3, insert: "x" }], 5))).toBe(false);
+    expect(deletesOnly(ChangeSet.of([{ from: 1, to: 2, insert: "y" }], 5))).toBe(false);
   });
 });

@@ -98,6 +98,7 @@
     shown = true,
     placeholderText,
     extraExtensions = [],
+    valueSync = true,
     surface = "editor",
     onSubmit,
     onSelectionChange,
@@ -133,6 +134,11 @@
     /// Host-provided CM6 extensions for editor variants that need one-off
     /// keymaps or event handlers while still using the full WYSIWYG stack.
     extraExtensions?: Extension[];
+    /// When false, the editor neither writes `value` on a document change
+    /// nor replaces its document from `value`: an extension in
+    /// `extraExtensions` keeps the document. `value` and `initialCaret` then
+    /// seed the state once, at mount, with nothing dispatched. Default true.
+    valueSync?: boolean;
     /// Hybrid-theme surface this editor's syntax highlight + image/diagram
     /// dark-mode follow. File tabs are the "editor" surface; the Rich Prompt
     /// composer floats over a terminal and passes "terminal" so it matches the
@@ -568,6 +574,7 @@
     if (!host) return;
     const state = EditorState.create({
       doc: value,
+      selection: valueSync ? undefined : seedSelection(value),
       extensions: [
         history(),
         keymap.of([...editorDefaultKeymap, ...historyKeymap]),
@@ -645,7 +652,7 @@
         writeSideCompartment.of(writeSideExtensions(readonly)),
         editableCompartment.of(EditorView.editable.of(!readonly)),
         EditorView.updateListener.of((u) => {
-          sync.onDocChanged(u, (s) => (value = s));
+          if (valueSync) sync.onDocChanged(u, (s) => (value = s));
           if (u.docChanged || u.selectionSet) {
             onSelectionChange?.();
           }
@@ -778,9 +785,14 @@
         ),
       ],
     });
-    view = new EditorView({ state, parent: host });
+    view = new EditorView({
+      state,
+      parent: host,
+      // A seeded state already holds its caret, so the view opens on it.
+      scrollTo: valueSync ? undefined : EditorView.scrollIntoView(state.selection.main.head, { y: "center" }),
+    });
     overlayLifetime = new EditorOverlayLifetime(view.dom, () => shown);
-    view.dispatch({ selection: { anchor: 0 } });
+    if (valueSync) view.dispatch({ selection: { anchor: 0 } });
     if (autoFocus) view.focus();
     // Force a viewport re-measure after mount. The editor frequently
     // mounts while the pane is still animating in (Hybrid Nav exit,
@@ -788,7 +800,7 @@
     // runs against a zero-size or hidden host. Without this, image
     // decorations skip rendering until the user pokes the cursor.
     view.requestMeasure();
-    maybeRestoreCaret();
+    if (valueSync) maybeRestoreCaret();
     // Unconditional deferred focus so brand-new docs (no persisted
     // caret) also re-claim focus once content has streamed in. The
     // mount-time view.focus() above runs while the doc is still
@@ -800,6 +812,14 @@
       focusNextFrame();
     }
   });
+
+  /// The first selection of a state seeded from `text`: `initialCaret`
+  /// clamped to the document, where a CRLF is one line break.
+  function seedSelection(text: string): { anchor: number; head: number } {
+    const lim = text.replace(/\r\n?/g, "\n").length;
+    const at = initialCaret ?? { from: 0, to: 0 };
+    return { anchor: Math.min(Math.max(0, at.from), lim), head: Math.min(Math.max(0, at.to), lim) };
+  }
 
   /// Apply `initialCaret` once we have a doc to land it in. Idempotent;
   /// the `caretRestored` flag prevents a later content swap (autosave
@@ -852,6 +872,7 @@
   });
 
   $effect(() => {
+    if (!valueSync) return;
     const before = view?.state.doc.toString();
     sync.applyExternal(view, value, { focus: autoFocus });
     // Only (re)place the caret when an EXTERNAL value change actually
