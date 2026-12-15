@@ -258,6 +258,28 @@ pub fn err_from(e: &chan_workspace::ChanError) -> Response {
                 serde_json::json!({}),
             );
         }
+        // A write that found another file at its path than the one it was
+        // judged against: the code a client branches on, beside the time of
+        // the file there now, as every write conflict answers.
+        C::WriteConflict { current_mtime_ns } => {
+            let mut details = serde_json::Map::new();
+            details.insert(
+                "current_mtime".into(),
+                current_mtime_ns.map(|ns| ns / 1_000_000_000).into(),
+            );
+            if let Some(ns) = current_mtime_ns {
+                details.insert("current_mtime_ns".into(), ns.to_string().into());
+            }
+            return err_code(
+                StatusCode::CONFLICT,
+                e.to_string(),
+                "write_conflict",
+                details,
+            );
+        }
+        // The filesystem cannot do the move without risking a file, so the
+        // server declines to: not a failure of the request or of the server.
+        C::NoReplaceUnsupported { .. } => (StatusCode::NOT_IMPLEMENTED, e.to_string()),
         C::WorkspaceNotRegistered(_) | C::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
         C::WorkspaceFdPressure { .. } => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
         C::WorkspaceLocked | C::PathAlreadyExists(_) => (StatusCode::CONFLICT, e.to_string()),
@@ -572,6 +594,41 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(msg.contains("notes/draft.md"));
+    }
+
+    #[tokio::test]
+    async fn err_from_maps_a_write_conflict_to_a_coded_conflict() {
+        let response = err_from(&chan_workspace::ChanError::WriteConflict {
+            current_mtime_ns: Some(1_700_000_000_123_456_789),
+        });
+        let body = body_json(response, StatusCode::CONFLICT).await;
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "error": "write conflict: file changed on disk (current mtime ns: Some(1700000000123456789))",
+                "code": "write_conflict",
+                "current_mtime": 1_700_000_000,
+                "current_mtime_ns": "1700000000123456789",
+            })
+        );
+        let gone = err_from(&chan_workspace::ChanError::WriteConflict {
+            current_mtime_ns: None,
+        });
+        let body = body_json(gone, StatusCode::CONFLICT).await;
+        assert_eq!(body["code"], "write_conflict");
+        assert!(body["current_mtime"].is_null(), "{body}");
+        assert!(body.get("current_mtime_ns").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn err_from_maps_an_unsafe_move_to_501_with_its_sentence() {
+        let error = chan_workspace::ChanError::NoReplaceUnsupported {
+            path: "notes/a.md".into(),
+        };
+        let (status, message) = status_and_error(err_from(&error)).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(message, error.to_string());
+        assert!(message.contains("notes/a.md"), "{message}");
     }
 
     #[tokio::test]

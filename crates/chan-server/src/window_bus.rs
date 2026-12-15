@@ -50,6 +50,14 @@ impl ExportCommitPermit<'_> {
         self.settled = true;
     }
 
+    /// Settle a create that published nothing because its name was taken.
+    /// The job is left exactly as it was: still open to another upload under
+    /// the same id when it is active, still retired when it was retired
+    /// meanwhile. Nothing here turns a retired job active again.
+    pub(crate) fn mark_nothing_published(&mut self) {
+        self.settled = true;
+    }
+
     pub(crate) fn mark_failed(&mut self, error: String) {
         let mut state = self.job.lock_state();
         state.failure = Some(error);
@@ -131,6 +139,19 @@ impl ExportJob {
     #[cfg(test)]
     pub(crate) fn committed(&self) -> bool {
         self.lock_state().committed
+    }
+
+    /// Whether an upload holds this job's permit now: false once every
+    /// permit taken has been settled or dropped.
+    #[cfg(test)]
+    pub(crate) fn committing(&self) -> bool {
+        self.lock_state().committing
+    }
+
+    /// Whether the job still takes an upload: not retired, not failed.
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> bool {
+        self.lock_state().active
     }
 
     pub(crate) fn failure(&self) -> Option<String> {
@@ -491,6 +512,101 @@ mod tests {
             "failed write must leave the job terminal"
         );
         assert!(job.failure().unwrap().contains("did not complete"));
+    }
+
+    /// A create that published nothing leaves its job as it was: the same
+    /// id takes another permit, which can commit.
+    #[tokio::test]
+    async fn a_job_whose_create_published_nothing_can_commit_again() {
+        let bus = WindowBus::new();
+        let (id, _reply, _progress) = bus.register_export("a.pdf".into());
+        let job = bus.export_job(&id).unwrap();
+        let mut permit = job.begin_commit("a.pdf").unwrap();
+        assert!(job.committing());
+        permit.mark_nothing_published();
+        drop(permit);
+        assert_eq!(
+            (
+                job.active(),
+                job.committing(),
+                job.committed(),
+                job.failure()
+            ),
+            (true, false, false, None),
+            "(active, committing, committed, failure) after a create that published nothing"
+        );
+        let mut retry = job.begin_commit("a.pdf").expect("the same id retries");
+        retry.mark_committed();
+        drop(retry);
+        assert!(job.committed());
+        assert!(bus.retire_export(&id).await);
+    }
+
+    /// A job retired between the two attempts stays retired: settling the
+    /// first attempt as nothing published does not reopen it, whether the
+    /// retirement came after that permit was dropped or while it was held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_job_retired_between_attempts_refuses_the_retry() {
+        let bus = Arc::new(WindowBus::new());
+        let (id, _reply, _progress) = bus.register_export("a.pdf".into());
+        let job = bus.export_job(&id).unwrap();
+        let mut permit = job.begin_commit("a.pdf").unwrap();
+        permit.mark_nothing_published();
+        drop(permit);
+        assert!(!bus.retire_export(&id).await);
+        assert!(!job.active());
+        assert!(job.begin_commit("a.pdf").is_err());
+
+        let (id, _reply, _progress) = bus.register_export("b.pdf".into());
+        let job = bus.export_job(&id).unwrap();
+        let mut permit = job.begin_commit("b.pdf").unwrap();
+        let retiring = Arc::clone(&bus);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let retired = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            retiring.retire_export(&id).await
+        });
+        started_rx.await.unwrap();
+        while job.active() {
+            tokio::task::yield_now().await;
+        }
+        permit.mark_nothing_published();
+        drop(permit);
+        assert!(!retired.await.unwrap());
+        assert_eq!(
+            (job.active(), job.committing(), job.failure()),
+            (false, false, None),
+            "(active, committing, failure) of a job retired while its create held the permit"
+        );
+        assert!(job.begin_commit("b.pdf").is_err());
+    }
+
+    /// The two other ends stay terminal: a failure marked, and a permit
+    /// dropped unsettled.
+    #[test]
+    fn a_failed_or_unsettled_commit_ends_the_job() {
+        let bus = WindowBus::new();
+        let (id, _reply, _progress) = bus.register_export("a.pdf".into());
+        let job = bus.export_job(&id).unwrap();
+        let mut permit = job.begin_commit("a.pdf").unwrap();
+        permit.mark_failed("judged replace lost".into());
+        drop(permit);
+        assert_eq!(
+            (job.active(), job.committing(), job.failure().as_deref()),
+            (false, false, Some("judged replace lost"))
+        );
+        assert!(job.begin_commit("a.pdf").is_err());
+
+        let (id, _reply, _progress) = bus.register_export("b.pdf".into());
+        let job = bus.export_job(&id).unwrap();
+        drop(job.begin_commit("b.pdf").unwrap());
+        assert_eq!(
+            (job.active(), job.committing()),
+            (false, false),
+            "an unsettled permit ends its job"
+        );
+        assert!(job.failure().unwrap().contains("did not complete"));
+        assert!(job.begin_commit("b.pdf").is_err());
     }
 
     #[test]

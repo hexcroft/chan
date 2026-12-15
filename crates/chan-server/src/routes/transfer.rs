@@ -10,7 +10,7 @@
 //! the SPA's transfer bubble builds clean `/api/fs/...` URLs. These handlers
 //! re-root that path at `/` and read or write it directly.
 //!
-//! Downloads pre-flight readability before building the tarball. Directory preflight and archives omit reserved atomic-write names, while retaining other entries, including VCS directories. Terminal uploads rely on their atomic writer as the authoritative writability check; workspace uploads use `Workspace::ensure_writable`.
+//! Downloads pre-flight readability before building the tarball. Directory preflight and archives omit reserved atomic-write names, while retaining other entries, including VCS directories. Terminal uploads rely on their atomic writer as the authoritative writability check; workspace uploads are preflighted as the workspace stages them (`Workspace::stage_create_stream` refuses any entry at a new file's name, `Workspace::stage_atomic_stream` runs `Workspace::ensure_writable` on the file a replace judged).
 //!
 //! The configured transfer ceiling governs both directions on this tenant.
 //! Single-file reads and writes are bounded by it. Archive plans refuse when
@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use crate::bulk_transfer::{
-    BulkCancel, BulkClientCancel, BulkOutcome, BulkTransferTenant, ClientCancelResult,
+    BulkCancel, BulkClientCancel, BulkFull, BulkOutcome, BulkTransferTenant, ClientCancelResult,
+    Staged, Staging,
 };
 use crate::error::{err, err_from};
 use crate::extract::{Multipart, Path as AxumPath, Query};
@@ -503,15 +504,40 @@ impl UploadControl {
         T: Send + 'static,
         F: FnOnce(&BulkCancel) -> T + Send + 'static,
     {
+        self.admit(map_err, || bulk.submit(write))
+    }
+
+    /// [`submit`](Self::submit) for a job in two phases
+    /// ([`BulkTransferTenant::submit_parking`]). The capability installed
+    /// here is the job's own, so a client's cancel reaches it while it
+    /// stages, while it is parked and once it is resumed, until its commit
+    /// claims finalization.
+    pub(crate) fn submit_parking<S, T, F>(
+        &self,
+        bulk: &BulkTransferTenant,
+        stage: F,
+        map_err: fn(&chan_workspace::ChanError) -> Response,
+    ) -> Result<crate::bulk_transfer::BulkJob<Staged<S, T>>, Box<Response>>
+    where
+        S: Send + 'static,
+        T: Send + 'static,
+        F: FnOnce(&BulkCancel) -> Staging<S, T> + Send + 'static,
+    {
+        self.admit(map_err, || bulk.submit_parking(stage))
+    }
+
+    fn admit<X>(
+        &self,
+        map_err: fn(&chan_workspace::ChanError) -> Response,
+        submit: impl FnOnce() -> Result<crate::bulk_transfer::BulkJob<X>, BulkFull>,
+    ) -> Result<crate::bulk_transfer::BulkJob<X>, Box<Response>> {
         // The same mutex covers the pre-admission flag and capability install.
         // No path takes this mutex while holding the lane lock.
         let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*phase, UploadPhase::Cancelled) {
             return Err(Box::new(map_err(&client_cancelled_body())));
         }
-        let job = bulk
-            .submit(write)
-            .map_err(|error| Box::new(error.into_response()))?;
+        let job = submit().map_err(|error| Box::new(error.into_response()))?;
         *phase = UploadPhase::Admitted(job.client_cancel());
         Ok(job)
     }

@@ -4562,6 +4562,7 @@ async fn workspace_upload_response(
                     self_writes: Arc::clone(&state.self_writes),
                     export_job,
                     source_w,
+                    path_locks: Arc::clone(state.doc_sessions.path_locks()),
                 },
                 destination,
                 field,
@@ -4782,7 +4783,7 @@ pub(crate) async fn stream_upload_tracked<T, W>(
     bulk: &crate::bulk_transfer::BulkTransferTenant,
     events: Option<tokio::sync::broadcast::Sender<String>>,
     tracking: Option<crate::routes::transfer::TransferTracking>,
-    mut field: Field<'_>,
+    field: Field<'_>,
     destination: String,
     write: W,
     map_err: fn(&chan_workspace::ChanError) -> Response,
@@ -4796,23 +4797,73 @@ where
         + Send
         + 'static,
 {
+    let fed = feed_upload(events, tracking, field, map_err, |rx, control| {
+        let writer = move |cancel: &crate::bulk_transfer::BulkCancel| write(cancel, rx);
+        match control {
+            Some(control) => control.submit(bulk, writer, map_err),
+            None => bulk
+                .submit(writer)
+                .map_err(|error| Box::new(error.into_response())),
+        }
+    })
+    .await;
+    let FedUpload {
+        admission: _admission,
+        outcome,
+        forwarded,
+    } = match fed {
+        Ok(fed) => fed,
+        Err(response) => return response,
+    };
+    render_upload(outcome, map_err, || {
+        stalled_body(&destination, forwarded, bulk.stall_timeout())
+    })
+}
+
+/// What keeps an admitted upload's transfer metric and queue reporter alive,
+/// with its job's handle. A lane that runs its job in two phases holds it
+/// through the second, so neither ends before the upload is answered.
+struct UploadAdmission<X> {
+    _job: crate::bulk_transfer::BulkJob<X>,
+    _metrics: chan_metrics::Guard<'static>,
+    _alive: tokio::sync::oneshot::Sender<Infallible>,
+}
+
+/// An admitted upload whose body was fed to its job until the job answered.
+struct FedUpload<X> {
+    admission: UploadAdmission<X>,
+    outcome: crate::bulk_transfer::BulkOutcome<X>,
+    /// The bytes handed to the job, for the words that report a stall.
+    forwarded: u64,
+}
+
+/// The admission and the feed every streaming upload lane shares: `admit`
+/// submits the lane's job with the receiving end of the body's channel (and
+/// the upload's cancel control, when the client sent one), then the
+/// multipart field is moved into that channel chunk by chunk until the job
+/// answers. `Err` is an answer already: a refusal at admission, or a queued
+/// job withdrawn because its body failed before a worker took it, which
+/// `map_err` renders.
+async fn feed_upload<X, A>(
+    events: Option<tokio::sync::broadcast::Sender<String>>,
+    tracking: Option<crate::routes::transfer::TransferTracking>,
+    mut field: Field<'_>,
+    map_err: fn(&chan_workspace::ChanError) -> Response,
+    admit: A,
+) -> Result<FedUpload<X>, Response>
+where
+    A: FnOnce(
+        mpsc::Receiver<RequestBodyMessage>,
+        Option<&crate::routes::transfer::UploadControl>,
+    ) -> Result<crate::bulk_transfer::BulkJob<X>, Box<Response>>,
+{
     let (tx, rx) = mpsc::channel(8);
     let control = tracking
         .as_ref()
         .and_then(|tracking| tracking.upload.clone());
-    let writer = move |cancel: &crate::bulk_transfer::BulkCancel| write(cancel, rx);
-    let submitted = match &control {
-        Some(control) => control.submit(bulk, writer, map_err),
-        None => bulk
-            .submit(writer)
-            .map_err(|error| Box::new(error.into_response())),
-    };
-    let mut job = match submitted {
-        Ok(job) => job,
-        Err(response) => return *response,
-    };
-    let _metrics = chan_metrics::TRANSFERS.enter();
-    let (_alive_tx, alive_rx) = tokio::sync::oneshot::channel::<Infallible>();
+    let mut job = admit(rx, control.as_deref()).map_err(|response| *response)?;
+    let metrics = chan_metrics::TRANSFERS.enter();
+    let (alive, alive_rx) = tokio::sync::oneshot::channel::<Infallible>();
     if let (Some(events), Some(tracking)) = (events, tracking) {
         crate::routes::ws::spawn_transfer_queue_reporter(
             events,
@@ -4823,7 +4874,6 @@ where
         );
     }
 
-    // The bytes handed to the job, for the words that report a stall.
     let forwarded = std::sync::atomic::AtomicU64::new(0);
     let counted = &forwarded;
     let feed = async move {
@@ -4860,18 +4910,36 @@ where
         }
     };
     tokio::pin!(feed);
-    let result = tokio::select! {
-        result = job.settled() => result,
+    let outcome = tokio::select! {
+        outcome = job.settled() => outcome,
         failure = &mut feed => {
             if let Some(error) = failure {
                 if job.withdraw_queued() {
-                    return map_err(&incomplete_body(error));
+                    return Err(map_err(&incomplete_body(error)));
                 }
             }
             job.settled().await
         },
     };
-    match result {
+    Ok(FedUpload {
+        admission: UploadAdmission {
+            _job: job,
+            _metrics: metrics,
+            _alive: alive,
+        },
+        outcome,
+        forwarded: forwarded.load(std::sync::atomic::Ordering::Relaxed),
+    })
+}
+
+/// The answer to an upload's job. `stalled` names the stall when the client
+/// stopped sending for the lane's no-progress bound.
+fn render_upload<T: Serialize>(
+    outcome: crate::bulk_transfer::BulkOutcome<chan_workspace::Result<T>>,
+    map_err: impl Fn(&chan_workspace::ChanError) -> Response,
+    stalled: impl FnOnce() -> chan_workspace::ChanError,
+) -> Response {
+    match outcome {
         crate::bulk_transfer::BulkOutcome::Done(Ok(upload)) => Json(upload).into_response(),
         crate::bulk_transfer::BulkOutcome::Done(Err(error)) => map_err(&error),
         crate::bulk_transfer::BulkOutcome::ClientCancelled => {
@@ -4887,11 +4955,7 @@ where
         ),
         // The client stopped sending for the lane's no-progress bound, which
         // ends its own request: each lane renders it as the body's timeout.
-        crate::bulk_transfer::BulkOutcome::Stalled => map_err(&stalled_body(
-            &destination,
-            forwarded.load(std::sync::atomic::Ordering::Relaxed),
-            bulk.stall_timeout(),
-        )),
+        crate::bulk_transfer::BulkOutcome::Stalled => map_err(&stalled()),
     }
 }
 
@@ -4901,10 +4965,46 @@ struct WorkspaceUploadWriter {
     self_writes: Arc<crate::self_writes::SelfWrites>,
     export_job: Option<Arc<crate::window_bus::ExportJob>>,
     source_w: Option<String>,
+    path_locks: Arc<crate::path_locks::PathLocks>,
 }
 
-/// The workspace lane on the shared upload job; the writer is
-/// `workspace_upload_stream_sync`.
+/// A workspace upload's body, staged in a temporary beside its target and
+/// not yet published, with what its commit needs.
+struct StagedUpload {
+    staged: chan_workspace::StagedWrite,
+    /// The upload's path, in the one spelling its answer, its watcher note
+    /// and its export job use.
+    rel: String,
+    /// The key of the path's lock, as every other writer of the path takes
+    /// it.
+    lock_key: String,
+    /// The file a replace was judged against before its body streamed;
+    /// `None` for a create.
+    judgment: Option<chan_workspace::FileJudgment>,
+}
+
+/// What a parked workspace upload holds between its phases. Dropping the
+/// staged body asks the workspace's filesystem: a lane worker drops it in
+/// place, and a runtime thread, where a lane that has shut down leaves it,
+/// hands it to the blocking pool.
+type ParkedUpload = super::DropOnPool<StagedUpload>;
+
+/// The workspace upload, in two phases of one lane job that keeps its slot
+/// from the first body byte until the commit ends or the staged body is
+/// removed.
+///
+/// 1. On a lane worker, the target is resolved (a replace is judged in that
+///    same lookup) and the body streamed into a temporary beside it; the job
+///    then parks with the staged body. A failure ends the job there.
+/// 2. On the runtime, the path's lock is awaited with no thread held; a
+///    cancel or a lane shutdown ends that wait and the staged body is
+///    removed.
+/// 3. On a lane worker, the job resumes with the lock held through its
+///    commit ([`commit_workspace_upload`]).
+///
+/// The admission, the feed, the queue reporter and the transfer metric are
+/// the ones [`stream_upload_tracked`] uses, held until the upload is
+/// answered.
 async fn stream_workspace_upload(
     bulk: &crate::bulk_transfer::BulkTransferTenant,
     events: Option<tokio::sync::broadcast::Sender<String>>,
@@ -4913,50 +5013,148 @@ async fn stream_workspace_upload(
     destination: UploadDestination,
     field: Field<'_>,
 ) -> Response {
-    stream_upload_tracked(
-        bulk,
-        events,
-        tracking,
-        field,
-        destination.label(),
-        move |cancel, mut rx| {
-            workspace_upload_stream_sync(
-                &writer.workspace,
-                &writer.self_writes,
-                &destination,
-                writer.source_w.as_deref(),
-                &mut rx,
-                cancel,
-                writer.export_job.as_deref(),
-            )
-        },
-        err_from,
-    )
-    .await
+    use crate::bulk_transfer::{BulkOutcome, Staged};
+
+    let label = destination.label();
+    let WorkspaceUploadWriter {
+        workspace,
+        self_writes,
+        export_job,
+        source_w,
+        path_locks,
+    } = writer;
+    let staging = Arc::clone(&workspace);
+    let fed = feed_upload(events, tracking, field, err_from, |mut rx, control| {
+        let stage = move |cancel: &crate::bulk_transfer::BulkCancel| -> crate::bulk_transfer::Staging<
+            ParkedUpload,
+            chan_workspace::Result<UploadFileResponse>,
+        > {
+            match workspace_upload_stage_sync(&staging, &destination, &mut rx, cancel) {
+                Ok(staged) => crate::bulk_transfer::Staging::Park(ParkedUpload::new(staged)),
+                Err(error) => crate::bulk_transfer::Staging::Done(Err(error)),
+            }
+        };
+        match control {
+            Some(control) => control.submit_parking(bulk, stage, err_from),
+            None => bulk
+                .submit_parking(stage)
+                .map_err(|error| Box::new(error.into_response())),
+        }
+    })
+    .await;
+    let FedUpload {
+        admission: _admission,
+        outcome,
+        forwarded,
+    } = match fed {
+        Ok(fed) => fed,
+        Err(response) => return response,
+    };
+    let stalled = || stalled_body(&label, forwarded, bulk.stall_timeout());
+    let outcome = match outcome {
+        BulkOutcome::Done(Staged::Parked(parked)) => {
+            let rel = parked.staged().rel.clone();
+            let commit = WorkspaceUploadCommit {
+                workspace,
+                self_writes,
+                export_job,
+                source_w,
+            };
+            let outcome = commit_parked_upload(parked, &path_locks, commit).await;
+            return render_upload(
+                outcome,
+                |error| workspace_upload_refusal(&rel, error),
+                stalled,
+            );
+        }
+        BulkOutcome::Done(Staged::Done(result)) => BulkOutcome::Done(result),
+        BulkOutcome::ClientCancelled => BulkOutcome::ClientCancelled,
+        BulkOutcome::Cancelled => BulkOutcome::Cancelled,
+        BulkOutcome::Stalled => BulkOutcome::Stalled,
+    };
+    render_upload(outcome, err_from, stalled)
 }
 
-fn workspace_upload_stream_sync(
+/// The second and third steps of [`stream_workspace_upload`] for a job that
+/// parked with its staged body.
+async fn commit_parked_upload(
+    parked: crate::bulk_transfer::ParkedBulkJob<ParkedUpload>,
+    path_locks: &Arc<crate::path_locks::PathLocks>,
+    commit: WorkspaceUploadCommit,
+) -> crate::bulk_transfer::BulkOutcome<chan_workspace::Result<UploadFileResponse>> {
+    let key = parked.staged().lock_key.clone();
+    let path_lock = tokio::select! {
+        path_lock = path_locks.lock(&key) => path_lock,
+        () = parked.cancelled() => return parked.abandon(),
+    };
+    // A request dropped while this waits drops the resumed job's handle,
+    // which ends a job that has not claimed finalization: the commit then
+    // removes the staged body instead of publishing it. One dropped after
+    // the claim leaves the commit to run to its end.
+    parked
+        .resume(move |staged, cancel| commit.run(staged.into_inner(), path_lock, cancel))
+        .outcome()
+        .await
+}
+
+/// What a workspace upload's commit needs besides its staged body.
+struct WorkspaceUploadCommit {
+    workspace: Arc<chan_workspace::Workspace>,
+    self_writes: Arc<crate::self_writes::SelfWrites>,
+    export_job: Option<Arc<crate::window_bus::ExportJob>>,
+    source_w: Option<String>,
+}
+
+impl WorkspaceUploadCommit {
+    /// Commit `staged` on the lane worker the resumed job runs on, holding
+    /// `path_lock` until the commit has returned, the staged body published
+    /// or removed.
+    ///
+    /// Lock order: the job's lane slot, held since it was admitted; then the
+    /// path's lock; then the leaves, the `self_writes` queue's mutex and the
+    /// export job's state through its permit. The upload takes that one path
+    /// lock and no registry mutex, session state mutex or `io_lock`, and it
+    /// awaited the path lock on the runtime, never on a lane or pool thread.
+    fn run(
+        self,
+        staged: StagedUpload,
+        path_lock: crate::path_locks::PathGuard,
+        cancel: &crate::bulk_transfer::BulkCancel,
+    ) -> chan_workspace::Result<UploadFileResponse> {
+        let _path_lock = path_lock;
+        commit_workspace_upload(
+            &self.workspace,
+            &self.self_writes,
+            self.export_job.as_deref(),
+            self.source_w.as_deref(),
+            staged,
+            cancel,
+        )
+    }
+}
+
+/// The first phase of a workspace upload, on a lane worker: resolve the
+/// target ([`workspace_upload_target`]) and stream the body into a temporary
+/// beside it, checking for a cancel at every chunk so an abandoned upload
+/// returns its slot within one chunk's work. Finalization is not claimed
+/// here: a cancel that comes while the staged body waits for its commit
+/// still wins.
+fn workspace_upload_stage_sync(
     workspace: &chan_workspace::Workspace,
-    self_writes: &crate::self_writes::SelfWrites,
     destination: &UploadDestination,
-    source_w: Option<&str>,
     rx: &mut mpsc::Receiver<RequestBodyMessage>,
     cancel: &crate::bulk_transfer::BulkCancel,
-    export_job: Option<&crate::window_bus::ExportJob>,
-) -> chan_workspace::Result<UploadFileResponse> {
-    let rel = workspace_upload_target(
+) -> chan_workspace::Result<StagedUpload> {
+    let (rel, judgment) = workspace_upload_target(
         workspace,
         &destination.dir,
         destination.replace_path.as_deref(),
         &destination.filename,
     )?;
-    let mut reservation = None;
-    let mut permit = None;
-    let result = workspace.write_atomic_stream(&rel, AtomicWriteKind::Bytes, |sink| {
-        // Checked per chunk rather than once, so an abandoned upload returns
-        // its admission slot within one chunk's work. The atomic writer's temp
-        // file is discarded on this error, so nothing is left behind and the
-        // target is untouched.
+    let lock_key = session_path(&rel)?;
+    // The writer's temporary is removed on any error here, so nothing is
+    // left behind and the target is untouched.
+    let feed = |sink: &mut dyn chan_workspace::AtomicWriteSink| {
         consume_transfer_body(rx, cancel, &rel, |chunk| {
             if cancel.is_cancelled() {
                 return Err(chan_workspace::ChanError::Io(
@@ -4964,19 +5162,63 @@ fn workspace_upload_stream_sync(
                 ));
             }
             sink.write_chunk(chunk)
-        })?;
-        cancel.begin_finalization()?;
-        if let Some(job) = export_job {
-            permit = Some(job.begin_commit(&rel)?);
-        }
-        reservation = Some(if destination.replace_path.is_some() {
-            self_writes.reserve_after_preflight(&rel)
-        } else {
-            self_writes.reserve_from(&rel, source_w)
-        });
-        Ok(())
-    });
-    match result {
+        })
+    };
+    let staged = if judgment.is_some() {
+        workspace.stage_atomic_stream(&rel, AtomicWriteKind::Bytes, feed)
+    } else {
+        workspace.stage_create_stream(&rel, AtomicWriteKind::Bytes, feed)
+    }?;
+    Ok(StagedUpload {
+        staged,
+        rel,
+        lock_key,
+        judgment,
+    })
+}
+
+/// The commit of a staged workspace upload. A cancel that won first ends it
+/// before anything else, and the staged body goes with `staged` on this
+/// thread. Then the export job's permit, the watcher note, and the
+/// publication: a create takes its name only where nothing has it, and a
+/// replace only while the path still names the file it was judged against,
+/// unwritten.
+///
+/// An export job's permit is settled as nothing published only for a create
+/// whose name was taken, so the job may retry as a replace; every other
+/// failure, a judged replace that lost among them, ends the job.
+fn commit_workspace_upload(
+    workspace: &chan_workspace::Workspace,
+    self_writes: &crate::self_writes::SelfWrites,
+    export_job: Option<&crate::window_bus::ExportJob>,
+    source_w: Option<&str>,
+    staged: StagedUpload,
+    cancel: &crate::bulk_transfer::BulkCancel,
+) -> chan_workspace::Result<UploadFileResponse> {
+    #[cfg(test)]
+    upload_commit_hold::run(workspace.root(), &staged.rel);
+    cancel.begin_finalization()?;
+    let StagedUpload {
+        staged,
+        rel,
+        judgment,
+        ..
+    } = staged;
+    let creates = judgment.is_none();
+    let mut permit = match export_job {
+        Some(job) => Some(job.begin_commit(&rel)?),
+        None => None,
+    };
+    let reservation = if creates {
+        self_writes.reserve_from(&rel, source_w)
+    } else {
+        self_writes.reserve_after_preflight(&rel)
+    };
+    let committed = match judgment {
+        Some(judgment) => workspace.commit_staged_judged(staged, judgment),
+        None => workspace.commit_staged_create_new(staged),
+    };
+    match committed {
         Ok(stat) => {
             if let Some(permit) = permit.as_mut() {
                 permit.mark_committed();
@@ -4987,33 +5229,113 @@ fn workspace_upload_stream_sync(
             })
         }
         Err(error) => {
+            self_writes.cancel(reservation);
             if let Some(permit) = permit.as_mut() {
-                permit.mark_failed(error.to_string());
-            }
-            if let Some(reservation) = reservation {
-                self_writes.cancel(reservation);
+                if creates && matches!(error, chan_workspace::ChanError::PathAlreadyExists(_)) {
+                    permit.mark_nothing_published();
+                } else {
+                    permit.mark_failed(error.to_string());
+                }
             }
             Err(error)
         }
     }
 }
 
+/// Both phases of a workspace upload on the calling thread, for tests that
+/// pin what the stage and the commit decide without a lane in between.
+#[cfg(test)]
+fn workspace_upload_stream_sync(
+    workspace: &chan_workspace::Workspace,
+    self_writes: &crate::self_writes::SelfWrites,
+    destination: &UploadDestination,
+    source_w: Option<&str>,
+    rx: &mut mpsc::Receiver<RequestBodyMessage>,
+    cancel: &crate::bulk_transfer::BulkCancel,
+    export_job: Option<&crate::window_bus::ExportJob>,
+) -> chan_workspace::Result<UploadFileResponse> {
+    let staged = workspace_upload_stage_sync(workspace, destination, rx, cancel)?;
+    commit_workspace_upload(workspace, self_writes, export_job, source_w, staged, cancel)
+}
+
+/// The answer to a workspace upload whose commit failed. A judged replace
+/// that lost, or an upload whose folder was moved or replaced while it
+/// waited, is the write conflict, in a sentence naming the upload's path;
+/// any other failure answers as it does everywhere.
+fn workspace_upload_refusal(rel: &str, error: &chan_workspace::ChanError) -> Response {
+    match error {
+        chan_workspace::ChanError::WriteConflict { current_mtime_ns } => err_code(
+            StatusCode::CONFLICT,
+            format!(
+                "{rel} changed on disk while the upload was received; the file there was kept \
+                 and nothing was written"
+            ),
+            "write_conflict",
+            WriteConflictBody {
+                current_mtime: current_mtime_ns.map(|ns| ns / 1_000_000_000),
+                current_mtime_ns: current_mtime_ns.map(|ns| ns.to_string()),
+                current_authority_version: None,
+                current_authority_epoch: None,
+                disk_conflicted: false,
+                conflict_disk_mtime_ns: None,
+                conflict_disk_side: None,
+            },
+        ),
+        _ => err_from(error),
+    }
+}
+
+/// Runs a test's step in a workspace upload's commit, on the lane worker,
+/// before the commit claims finalization, so a test can act on an upload
+/// that is resumed and not yet claimed.
+#[cfg(test)]
+pub(super) mod upload_commit_hold {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex};
+
+    type Key = (PathBuf, String);
+    type Step = Box<dyn FnOnce() + Send>;
+
+    static STEPS: LazyLock<Mutex<HashMap<Key, Step>>> = LazyLock::new(Default::default);
+
+    /// Run `step` in the next workspace upload commit of `rel` under `root`.
+    pub(crate) fn set(root: &Path, rel: &str, step: Step) {
+        STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(super::hold_key(root, rel), step);
+    }
+
+    pub(super) fn run(root: &Path, rel: &str) {
+        let step = STEPS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&super::hold_key(root, rel));
+        if let Some(step) = step {
+            step();
+        }
+    }
+}
+
+/// Where a workspace upload lands, in the one spelling its lock key, its
+/// export job, its watcher note and its answer use, and, for a replace, the
+/// file it replaces, judged in the same lookup that found it: a directory
+/// there is `not a file: <rel>`, a symlink or a special file is refused. A
+/// create is preflighted when its body is staged, where any entry at the
+/// name is `PathAlreadyExists`.
 fn workspace_upload_target(
     workspace: &chan_workspace::Workspace,
     dir: &str,
     replace_path: Option<&str>,
     original_name: &str,
-) -> chan_workspace::Result<String> {
+) -> chan_workspace::Result<(String, Option<chan_workspace::FileJudgment>)> {
     if let Some(path) = replace_path {
-        let trimmed = path.trim_matches('/');
-        chan_workspace::fs_ops::validate_rel(trimmed)?;
-        let stat = workspace.stat(trimmed)?;
-        if stat.is_dir {
-            return Err(chan_workspace::ChanError::Io(format!(
-                "not a file: {trimmed}"
-            )));
-        }
-        return Ok(trimmed.to_string());
+        let rel = chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(
+            path.trim_matches('/'),
+        )?);
+        let judgment = workspace.judge_file(&rel)?;
+        return Ok((rel, Some(judgment)));
     }
 
     let dir = normalize_dir_query(dir)?;
@@ -5026,11 +5348,10 @@ fn workspace_upload_target(
         }
     }
     let filename = upload_leaf_filename(original_name)?;
-    let rel = join_rel(&dir, &filename);
-    if create_target_exists(workspace, &rel) {
-        return Err(chan_workspace::ChanError::PathAlreadyExists(rel));
-    }
-    Ok(rel)
+    let rel = chan_workspace::fs_ops::rel_path_text(&chan_workspace::fs_ops::validate_rel(
+        &join_rel(&dir, &filename),
+    )?);
+    Ok((rel, None))
 }
 
 pub(crate) fn upload_leaf_filename(original_name: &str) -> chan_workspace::Result<String> {
@@ -7577,6 +7898,7 @@ mod write_tests {
                         self_writes: Arc::new(crate::self_writes::SelfWrites::new()),
                         export_job: None,
                         source_w: None,
+                        path_locks: Default::default(),
                     },
                     destination,
                     field,
@@ -21021,6 +21343,1076 @@ mod text_safety_tests {
             (status, on_disk.as_str()),
             (StatusCode::SERVICE_UNAVAILABLE, "base"),
             "(the write's answer, the file) once a freeze began before it was judged again"
+        );
+    }
+}
+
+/// The workspace upload, ordered with its path's other writers: a create
+/// keeps any entry that took its name, a replace keeps any file other than
+/// the one it judged, the upload waits for the path's lock on the runtime
+/// with its slot held, and a cancel, a dropped request or a lane shutdown at
+/// each step leaves no temporary, no slot, no watcher note and no unsettled
+/// export permit.
+#[cfg(test)]
+mod workspace_upload_ordering_tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::body::{to_bytes, Body, Bytes};
+    use axum::extract::{FromRequest, State};
+    use axum::http::{header, HeaderMap, Request, StatusCode};
+    use axum::response::Response;
+    use futures::StreamExt;
+    use serde_json::Value;
+    use tempfile::TempDir;
+
+    use crate::bulk_transfer::{test_support, BulkTransferLane, BulkTransferTenant};
+    use crate::extract::{Multipart, Query};
+    use crate::state::AppState;
+    use crate::window_bus::ExportJob;
+
+    /// Bounds a wait the upload ends; a green run never reaches it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+    const BOUNDARY: &str = "ordering-upload";
+    const WINDOW: &str = "w-ordering";
+
+    /// An app on a transfer lane of its own, so the lane's counts are this
+    /// test's alone and the test can shut the lane down.
+    struct Fixture {
+        _cfg: TempDir,
+        root: TempDir,
+        state: Arc<AppState>,
+        lane: Option<Arc<BulkTransferLane>>,
+        tenant: BulkTransferTenant,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let (lane, tenant) = test_support::isolated_tenant();
+            let (cfg, root, state) =
+                super::doc_divert_tests::divert_app_with_tenant(tenant.clone(), None);
+            Self {
+                _cfg: cfg,
+                root,
+                state,
+                lane: Some(lane),
+                tenant,
+            }
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.root.path().join(rel)
+        }
+
+        /// The path the workspace writes `rel` at: the key of its hooks.
+        fn target(&self, rel: &str) -> PathBuf {
+            self.state.try_workspace().unwrap().root().join(rel)
+        }
+
+        fn users(&self, key: &str) -> usize {
+            self.state.doc_sessions.path_locks().users(key)
+        }
+
+        fn export(&self, out: &str) -> (String, Arc<ExportJob>) {
+            let (id, _reply, _progress) = self.state.window_bus.register_export(out.into());
+            let job = self.state.window_bus.export_job(&id).unwrap();
+            (id, job)
+        }
+    }
+
+    enum Target<'a> {
+        Create { dir: &'a str, name: &'a str },
+        Replace(&'a str),
+    }
+
+    fn headers(export: Option<&str>, transfer: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(id) = export {
+            headers.insert("x-chan-export-job", id.parse().unwrap());
+        }
+        if let Some(transfer) = transfer {
+            headers.insert("x-chan-window-id", WINDOW.parse().unwrap());
+            headers.insert("x-chan-transfer-id", transfer.parse().unwrap());
+        }
+        headers
+    }
+
+    /// An upload through the route, its file part fed by the test.
+    struct Upload {
+        body: Option<tokio::sync::mpsc::UnboundedSender<Bytes>>,
+        answer: tokio::task::JoinHandle<Response>,
+    }
+
+    impl Upload {
+        fn start(state: &Arc<AppState>, target: Target<'_>, headers: HeaderMap) -> Self {
+            let (part, value, name) = match target {
+                Target::Create { dir, name } => ("dir", dir, name),
+                Target::Replace(path) => ("path", path, "upload.bin"),
+            };
+            let head = format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{part}\"\r\n\r\n{value}\r\n\
+                 --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"{name}\"\r\n\r\n"
+            );
+            let tail = format!("\r\n--{BOUNDARY}--\r\n");
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+            let stream =
+                futures::stream::once(async move { Ok::<_, std::io::Error>(Bytes::from(head)) })
+                    .chain(futures::stream::unfold(rx, |mut rx| async move {
+                        rx.recv().await.map(|bytes| (Ok(bytes), rx))
+                    }))
+                    .chain(futures::stream::once(async move { Ok(Bytes::from(tail)) }));
+            let request = Request::post("/api/fs/upload")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .body(Body::from_stream(stream))
+                .unwrap();
+            let state = Arc::clone(state);
+            let answer = tokio::spawn(async move {
+                let multipart = Multipart::from_request(request, &()).await.unwrap();
+                super::api_upload_file(
+                    State(state),
+                    Query(super::UploadRootQuery::default()),
+                    headers,
+                    multipart,
+                )
+                .await
+            });
+            Self {
+                body: Some(tx),
+                answer,
+            }
+        }
+
+        fn send(&self, bytes: &'static [u8]) {
+            self.body
+                .as_ref()
+                .expect("the body is open")
+                .send(Bytes::from_static(bytes))
+                .unwrap();
+        }
+
+        /// Send the body's last bytes and end it.
+        fn finish(&mut self, bytes: &'static [u8]) {
+            self.send(bytes);
+            self.body = None;
+        }
+
+        async fn response(self) -> Response {
+            tokio::time::timeout(HANG_GUARD, self.answer)
+                .await
+                .expect("the upload is answered")
+                .unwrap()
+        }
+
+        async fn answer(self) -> (StatusCode, Value) {
+            json(self.response().await).await
+        }
+
+        /// Drop the request, as a closed connection does, and wait until
+        /// its handler is gone.
+        async fn drop_request(self) {
+            self.answer.abort();
+            let ended = tokio::time::timeout(HANG_GUARD, self.answer)
+                .await
+                .expect("the dropped handler ends");
+            assert!(
+                ended.is_err_and(|error| error.is_cancelled()),
+                "the handler answered before it was dropped"
+            );
+        }
+    }
+
+    async fn json(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn cancel(state: &Arc<AppState>, transfer: &str) -> String {
+        let response = crate::routes::transfer::api_cancel_transfer(
+            State(Arc::clone(state)),
+            headers(None, Some(transfer)),
+        )
+        .await;
+        json(response).await.1["status"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Poll `ready` on the runtime until it holds, failing with `what`.
+    async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
+        while !ready() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The atomic writer's temporaries in `dir`, with their lengths.
+    fn temps(dir: &Path) -> Vec<(String, u64)> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        let name = entry.file_name().into_string().ok()?;
+                        chan_workspace::fs_ops::is_atomic_write_temp_name(&name).then(|| {
+                            let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                            (name, len)
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Wait until an upload's body is streaming into its temporary in
+    /// `dir`: the gate a test acts at while the body streams.
+    async fn streaming(dir: &Path) {
+        until("the upload's body never reached its temporary", || {
+            temps(dir).iter().any(|(_, len)| *len > 0)
+        })
+        .await;
+    }
+
+    /// What every answered upload leaves: no temporary in `dirs`, no slot
+    /// held and no job waiting on its lane, and, where `noted` says, the
+    /// watcher note of `rel` present or absent.
+    async fn assert_clean(fx: &Fixture, dirs: &[&str], rel: &str, noted: Option<bool>) {
+        for dir in dirs {
+            let dir = fx.path(dir);
+            until(&format!("a temporary stays in {}", dir.display()), || {
+                temps(&dir).is_empty()
+            })
+            .await;
+        }
+        until("the lane keeps a slot or a waiting job", || {
+            test_support::lane_counts(&fx.tenant) == (0, 0)
+        })
+        .await;
+        if let Some(noted) = noted {
+            assert_eq!(
+                fx.state.self_writes.should_suppress(rel),
+                noted,
+                "the watcher note of {rel}"
+            );
+        }
+    }
+
+    /// `(active, committing, committed, failed)` of an export job.
+    fn permit(job: &ExportJob) -> (bool, bool, bool, bool) {
+        (
+            job.active(),
+            job.committing(),
+            job.committed(),
+            job.failure().is_some(),
+        )
+    }
+
+    /// A create upload keeps a file another writer put at its name while
+    /// its body streamed, after the create's early look and before its
+    /// publication. The answer is the taken name, nothing is left behind,
+    /// and the export job's permit is settled as nothing published.
+    #[tokio::test]
+    async fn a_create_upload_keeps_a_file_written_while_its_body_streams() {
+        let fx = Fixture::new();
+        let (id, job) = fx.export("late.bin");
+        let mut upload = Upload::start(
+            &fx.state,
+            Target::Create {
+                dir: "",
+                name: "late.bin",
+            },
+            headers(Some(&id), None),
+        );
+        upload.send(b"mine-");
+        streaming(fx.root.path()).await;
+        std::fs::write(fx.path("late.bin"), b"theirs").unwrap();
+        upload.finish(b"rest");
+        let (status, body) = upload.answer().await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::CONFLICT, Some("path already exists: late.bin")),
+            "{body}"
+        );
+        assert_eq!(std::fs::read(fx.path("late.bin")).unwrap(), b"theirs");
+        assert_clean(&fx, &[""], "late.bin", Some(false)).await;
+        assert_eq!(permit(&job), (true, false, false, false));
+    }
+
+    /// Whatever kind of entry takes a create upload's name at its
+    /// publication (a directory, a read-only file, a symlink) is kept, and
+    /// each answers the taken name.
+    #[tokio::test]
+    async fn a_create_upload_keeps_any_entry_that_takes_its_name_at_publication() {
+        let mut kinds = vec!["directory", "read-only file"];
+        if cfg!(unix) {
+            kinds.push("symlink");
+        }
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for kind in kinds {
+            let fx = Fixture::new();
+            let (id, job) = fx.export("late.bin");
+            let fired = Arc::new(AtomicBool::new(false));
+            let _hook = chan_workspace::judged_publish_hooks::set(&fx.target("late.bin"), {
+                let fired = Arc::clone(&fired);
+                let path = fx.path("late.bin");
+                move || {
+                    fired.store(true, Ordering::SeqCst);
+                    match kind {
+                        "directory" => std::fs::create_dir(&path).unwrap(),
+                        "read-only file" => {
+                            std::fs::write(&path, b"theirs").unwrap();
+                            let mut mode = std::fs::metadata(&path).unwrap().permissions();
+                            mode.set_readonly(true);
+                            std::fs::set_permissions(&path, mode).unwrap();
+                        }
+                        _ => {
+                            #[cfg(unix)]
+                            std::os::unix::fs::symlink("elsewhere", &path).unwrap();
+                        }
+                    }
+                }
+            });
+            let mut upload = Upload::start(
+                &fx.state,
+                Target::Create {
+                    dir: "",
+                    name: "late.bin",
+                },
+                headers(Some(&id), None),
+            );
+            upload.finish(b"mine");
+            let (status, body) = upload.answer().await;
+            let kept = std::fs::symlink_metadata(fx.path("late.bin")).unwrap();
+            let kept = if kept.is_dir() {
+                "directory"
+            } else if kept.file_type().is_symlink() {
+                "symlink"
+            } else if kept.permissions().readonly()
+                && std::fs::read(fx.path("late.bin")).unwrap() == b"theirs"
+            {
+                "read-only file"
+            } else {
+                "something else"
+            };
+            assert_clean(&fx, &[""], "late.bin", Some(false)).await;
+            answers.push((
+                kind,
+                fired.load(Ordering::SeqCst),
+                status,
+                body["error"].as_str().map(str::to_string),
+                kept,
+                permit(&job),
+            ));
+            expected.push((
+                kind,
+                true,
+                StatusCode::CONFLICT,
+                Some("path already exists: late.bin".to_string()),
+                kind,
+                (true, false, false, false),
+            ));
+            if kind == "read-only file" {
+                let mut mode = std::fs::metadata(fx.path("late.bin"))
+                    .unwrap()
+                    .permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                mode.set_readonly(false);
+                std::fs::set_permissions(fx.path("late.bin"), mode).unwrap();
+            }
+        }
+        assert_eq!(
+            answers, expected,
+            "(the entry, the hook fired, the status, the error, the entry kept, the export \
+             permit's active, committing, committed and failed)"
+        );
+    }
+
+    /// A replace upload whose file was swapped for another, edited in
+    /// place or removed while its body streamed publishes nothing: the
+    /// write conflict naming the path, the file found there untouched, and
+    /// the export job ended.
+    #[tokio::test]
+    async fn a_replace_upload_keeps_a_file_changed_while_its_body_streams() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for change in ["swapped", "edited", "removed"] {
+            let fx = Fixture::new();
+            std::fs::write(fx.path("a.bin"), b"original").unwrap();
+            let (id, job) = fx.export("a.bin");
+            let mut upload = Upload::start(
+                &fx.state,
+                Target::Replace("a.bin"),
+                headers(Some(&id), None),
+            );
+            upload.send(b"mine-");
+            streaming(fx.root.path()).await;
+            let found: Option<&[u8]> = match change {
+                "swapped" => {
+                    std::fs::write(fx.path("theirs.bin"), b"theirs").unwrap();
+                    std::fs::rename(fx.path("theirs.bin"), fx.path("a.bin")).unwrap();
+                    Some(b"theirs")
+                }
+                "edited" => {
+                    use std::io::Write as _;
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(fx.path("a.bin"))
+                        .unwrap()
+                        .write_all(b"+edit")
+                        .unwrap();
+                    Some(b"original+edit")
+                }
+                _ => {
+                    std::fs::remove_file(fx.path("a.bin")).unwrap();
+                    None
+                }
+            };
+            upload.finish(b"rest");
+            let (status, body) = upload.answer().await;
+            assert_clean(&fx, &[""], "a.bin", Some(false)).await;
+            answers.push((
+                change,
+                status,
+                body["code"].as_str().map(str::to_string),
+                body["error"]
+                    .as_str()
+                    .is_some_and(|error| error.starts_with("a.bin ")),
+                std::fs::read(fx.path("a.bin")).ok(),
+                permit(&job),
+            ));
+            expected.push((
+                change,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_string()),
+                true,
+                found.map(<[u8]>::to_vec),
+                (false, false, false, true),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the change, the status, the code, the sentence names the path, the file, the \
+             export permit's active, committing, committed and failed)"
+        );
+    }
+
+    /// A replace upload waits behind a classic write that holds the
+    /// path's lock from its last look through its rename, then finds the
+    /// file that write published and keeps it.
+    #[tokio::test]
+    async fn a_replace_upload_waits_behind_a_classic_write_and_keeps_its_text() {
+        let fx = Fixture::new();
+        std::fs::write(fx.path("n.md"), "original\n").unwrap();
+        let workspace = fx.state.try_workspace().unwrap();
+        let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        super::after_preflight_hold::set(
+            workspace.root(),
+            "n.md",
+            Box::new(move || {
+                let _ = held_tx.send(());
+                let _ = wait.recv_timeout(HANG_GUARD);
+            }),
+        );
+        let write = tokio::spawn({
+            let state = Arc::clone(&fx.state);
+            async move {
+                super::doc_divert_tests::http(&state, "PUT", "/api/fs/n.md", "classic\n").await
+            }
+        });
+        tokio::time::timeout(HANG_GUARD, held_rx.recv())
+            .await
+            .expect("the classic write reaches its hold under the path's lock");
+        let mut upload = Upload::start(&fx.state, Target::Replace("n.md"), HeaderMap::new());
+        upload.finish(b"upload\n");
+        until("the upload never waited for the path's lock", || {
+            fx.users("n.md") == 2
+        })
+        .await;
+        assert_eq!(
+            test_support::lane_counts(&fx.tenant),
+            (1, 0),
+            "the waiting upload keeps its slot"
+        );
+        drop(release);
+        let (written, _) = tokio::time::timeout(HANG_GUARD, write)
+            .await
+            .expect("the classic write is answered")
+            .unwrap();
+        let (status, body) = upload.answer().await;
+        assert_eq!(written, StatusCode::OK);
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (StatusCode::CONFLICT, Some("write_conflict")),
+            "{body}"
+        );
+        assert!(
+            body["error"].as_str().unwrap().starts_with("n.md "),
+            "{body}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.path("n.md")).unwrap(),
+            "classic\n"
+        );
+        assert_clean(&fx, &[""], "n.md", None).await;
+    }
+
+    /// A replace upload waits, parked with its slot and publishing
+    /// nothing, while another holder has the path's lock, under the path's
+    /// spelling or a spelling of the same path, and answers with the path's
+    /// one spelling.
+    #[tokio::test]
+    async fn a_replace_upload_waits_for_the_paths_lock_under_any_spelling() {
+        let fx = Fixture::new();
+        std::fs::create_dir(fx.path("notes")).unwrap();
+        std::fs::write(fx.path("notes/a.md"), "original\n").unwrap();
+        let mut previous = "original\n";
+        for (spelling, text) in [
+            ("notes/a.md", "one\n"),
+            ("notes//a.md", "two\n"),
+            ("./notes/a.md", "three\n"),
+        ] {
+            let held = fx.state.doc_sessions.path_locks().lock("notes/a.md").await;
+            let mut upload = Upload::start(&fx.state, Target::Replace(spelling), HeaderMap::new());
+            upload.finish(text.as_bytes());
+            until(
+                &format!("{spelling} never waited for the path's lock"),
+                || fx.users("notes/a.md") == 2,
+            )
+            .await;
+            assert_eq!(
+                (
+                    test_support::lane_counts(&fx.tenant),
+                    std::fs::read_to_string(fx.path("notes/a.md")).unwrap(),
+                    upload.answer.is_finished(),
+                ),
+                ((1, 0), previous.to_string(), false),
+                "{spelling}: (the lane, the file, answered) while the lock is held"
+            );
+            drop(held);
+            let (status, body) = upload.answer().await;
+            assert_eq!(
+                (status, body["path"].as_str()),
+                (StatusCode::OK, Some("notes/a.md")),
+                "{spelling}: {body}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(fx.path("notes/a.md")).unwrap(),
+                text
+            );
+            assert_clean(&fx, &["", "notes"], "notes/a.md", Some(true)).await;
+            previous = text;
+        }
+    }
+
+    /// Two uploads parked on one locked path hold both slots and their
+    /// two temporaries; further work queues and the thirty-fifth admission
+    /// is refused; a classic write elsewhere completes meanwhile. Once the
+    /// lock goes, the first commits and the second, judged against the file
+    /// the first replaced, keeps the first's file.
+    #[tokio::test]
+    async fn two_uploads_parked_on_one_locked_path_hold_both_slots() {
+        use crate::bulk_transfer::{ACTIVE_CAPACITY, WAITING_CAPACITY};
+
+        let fx = Fixture::new();
+        std::fs::write(fx.path("a.md"), "original\n").unwrap();
+        let held = fx.state.doc_sessions.path_locks().lock("a.md").await;
+        let mut one = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
+        one.finish(b"one\n");
+        let mut two = Upload::start(&fx.state, Target::Replace("a.md"), HeaderMap::new());
+        two.finish(b"two\n");
+        until("both uploads wait for the path's lock", || {
+            fx.users("a.md") == 3
+        })
+        .await;
+        assert_eq!(
+            (
+                test_support::lane_counts(&fx.tenant),
+                temps(fx.root.path()).len()
+            ),
+            ((ACTIVE_CAPACITY, 0), 2),
+            "(the lane's held and waiting, the temporaries) with both uploads parked"
+        );
+
+        let queued: Vec<_> = (0..WAITING_CAPACITY)
+            .map(|_| fx.tenant.submit(|_| ()).expect("the queue takes it"))
+            .collect();
+        let mut refused = Upload::start(
+            &fx.state,
+            Target::Create {
+                dir: "",
+                name: "c.bin",
+            },
+            HeaderMap::new(),
+        );
+        refused.finish(b"c");
+        let refused = refused.response().await;
+        assert_eq!(
+            (
+                refused.status(),
+                refused
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+            ),
+            (StatusCode::SERVICE_UNAVAILABLE, Some("1"))
+        );
+        let (written, _) =
+            super::doc_divert_tests::http(&fx.state, "PUT", "/api/fs/b.md", "classic\n").await;
+        assert_eq!(
+            written,
+            StatusCode::OK,
+            "a classic write elsewhere completes"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fx.path("b.md")).unwrap(),
+            "classic\n"
+        );
+        assert!(!fx.path("c.bin").exists());
+        drop(queued);
+        assert_eq!(test_support::lane_counts(&fx.tenant), (ACTIVE_CAPACITY, 0));
+
+        drop(held);
+        let mut answers = Vec::new();
+        for (upload, text) in [(one, "one\n"), (two, "two\n")] {
+            let (status, body) = upload.answer().await;
+            answers.push((status, body["code"].as_str().map(str::to_string), text));
+        }
+        answers.sort_by_key(|(status, _, _)| *status);
+        let committed = answers[0].2;
+        assert_eq!(
+            answers
+                .iter()
+                .map(|(status, code, _)| (*status, code.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (StatusCode::OK, None),
+                (StatusCode::CONFLICT, Some("write_conflict".to_string()))
+            ],
+            "one upload commits and the other keeps its file"
+        );
+        assert_eq!(std::fs::read_to_string(fx.path("a.md")).unwrap(), committed);
+        assert_clean(&fx, &[""], "a.md", None).await;
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ending {
+        ClientCancel,
+        RequestDrop,
+        LaneShutdown,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Point {
+        /// The body is streaming into its temporary.
+        Staging,
+        /// The staged body waits for the path's lock another holder has.
+        Parked,
+        /// The commit runs and has not claimed finalization.
+        Resumed,
+        /// The commit claimed finalization and is about to publish.
+        Claimed,
+    }
+
+    /// What an upload ended at a point left behind.
+    #[derive(Debug, PartialEq)]
+    struct Left {
+        reached: bool,
+        cancel: Option<String>,
+        status: Option<StatusCode>,
+        code: Option<String>,
+        file: Option<Vec<u8>>,
+        /// The export job's `(active, committing, committed, failed)`.
+        permit: (bool, bool, bool, bool),
+    }
+
+    impl Left {
+        fn expected(ending: Ending, point: Point) -> Self {
+            let claimed = point == Point::Claimed;
+            let (cancel, status, code) = match ending {
+                Ending::ClientCancel if claimed => (
+                    Some("not_cancellable".to_string()),
+                    Some(StatusCode::OK),
+                    None,
+                ),
+                Ending::ClientCancel => (
+                    Some("cancel_requested".to_string()),
+                    Some(StatusCode::BAD_REQUEST),
+                    Some("upload_incomplete".to_string()),
+                ),
+                Ending::RequestDrop => (None, None, None),
+                Ending::LaneShutdown if claimed => (None, Some(StatusCode::OK), None),
+                Ending::LaneShutdown => (None, Some(StatusCode::SERVICE_UNAVAILABLE), None),
+            };
+            Self {
+                reached: true,
+                cancel,
+                status,
+                code,
+                file: claimed.then(|| b"%PDF-body".to_vec()),
+                permit: (true, false, claimed, false),
+            }
+        }
+    }
+
+    /// One guarded create upload ended by `ending` at `point`.
+    async fn end_upload(ending: Ending, point: Point) -> Left {
+        const REL: &str = "out.pdf";
+        const TRANSFER: &str = "t-ending";
+        let mut fx = Fixture::new();
+        let (id, job) = fx.export(REL);
+        let held = match point {
+            Point::Parked => Some(fx.state.doc_sessions.path_locks().lock(REL).await),
+            _ => None,
+        };
+        let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let step = move || {
+            let _ = reached_tx.send(());
+            let _ = wait.recv_timeout(HANG_GUARD);
+        };
+        let _publish_hook = match point {
+            Point::Resumed => {
+                super::upload_commit_hold::set(
+                    fx.state.try_workspace().unwrap().root(),
+                    REL,
+                    Box::new(step),
+                );
+                None
+            }
+            Point::Claimed => Some(chan_workspace::judged_publish_hooks::set(
+                &fx.target(REL),
+                step,
+            )),
+            Point::Staging | Point::Parked => None,
+        };
+        let mut upload = Upload::start(
+            &fx.state,
+            Target::Create { dir: "", name: REL },
+            headers(Some(&id), Some(TRANSFER)),
+        );
+        upload.send(b"%PDF-");
+        let reached = match point {
+            Point::Staging => {
+                streaming(fx.root.path()).await;
+                true
+            }
+            Point::Parked => {
+                upload.finish(b"body");
+                until("the upload never waited for the path's lock", || {
+                    fx.users(REL) == 2
+                })
+                .await;
+                true
+            }
+            Point::Resumed | Point::Claimed => {
+                upload.finish(b"body");
+                tokio::time::timeout(HANG_GUARD, reached_rx.recv())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            }
+        };
+
+        let mut changes = test_support::lane_changes(&fx.tenant);
+        let mut dropping = None;
+        let cancel = match ending {
+            Ending::ClientCancel => Some(cancel(&fx.state, TRANSFER).await),
+            Ending::RequestDrop => None,
+            Ending::LaneShutdown => {
+                let lane = fx.lane.take().expect("the fixture owns its lane");
+                dropping = Some(std::thread::spawn(move || drop(lane)));
+                // The shutdown has ended the job once the lane announces it.
+                tokio::time::timeout(HANG_GUARD, changes.changed())
+                    .await
+                    .expect("the lane announces its shutdown")
+                    .expect("the lane is alive");
+                None
+            }
+        };
+        let answer = if ending == Ending::RequestDrop {
+            upload.drop_request().await;
+            drop(release);
+            None
+        } else {
+            drop(release);
+            Some(upload.answer().await)
+        };
+        // A parked upload was answered while the path was still held.
+        drop(held);
+        if let Some(dropping) = dropping {
+            dropping.join().unwrap();
+        }
+        assert_clean(&fx, &[""], REL, None).await;
+        let file = std::fs::read(fx.path(REL)).ok();
+        if file.is_none() {
+            assert!(
+                !fx.state.self_writes.should_suppress(REL),
+                "a reservation was left for an upload that published nothing"
+            );
+        }
+        Left {
+            reached,
+            cancel,
+            status: answer.as_ref().map(|(status, _)| *status),
+            code: answer
+                .as_ref()
+                .and_then(|(_, body)| body["code"].as_str().map(str::to_string)),
+            file,
+            permit: permit(&job),
+        }
+    }
+
+    async fn assert_endings(ending: Ending) {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for point in [
+            Point::Staging,
+            Point::Parked,
+            Point::Resumed,
+            Point::Claimed,
+        ] {
+            answers.push((point, end_upload(ending, point).await));
+            expected.push((point, Left::expected(ending, point)));
+        }
+        assert_eq!(answers, expected, "{ending:?} at each step");
+    }
+
+    /// A client's cancel wins at every step before the commit claims
+    /// finalization, and after the claim it is not cancellable and the
+    /// upload lands.
+    #[tokio::test]
+    async fn a_client_cancel_at_each_step_of_an_upload() {
+        assert_endings(Ending::ClientCancel).await;
+    }
+
+    /// A dropped request ends the upload at every step before the
+    /// commit claims finalization, and after the claim the commit runs to
+    /// its end for nobody.
+    #[tokio::test]
+    async fn a_dropped_request_at_each_step_of_an_upload() {
+        assert_endings(Ending::RequestDrop).await;
+    }
+
+    /// A lane shutdown answers 503 at every step before the commit
+    /// claims finalization, and after the claim the shutdown waits for the
+    /// commit, which lands.
+    #[tokio::test]
+    async fn a_lane_shutdown_at_each_step_of_an_upload() {
+        assert_endings(Ending::LaneShutdown).await;
+    }
+
+    /// A guarded export's create that found its name taken at its
+    /// publication settles its permit as nothing published, and the same job
+    /// id then commits a replace of that file.
+    #[tokio::test]
+    async fn a_guarded_export_retries_a_taken_create_as_a_replace() {
+        let fx = Fixture::new();
+        let (id, job) = fx.export("out.pdf");
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook = chan_workspace::judged_publish_hooks::set(&fx.target("out.pdf"), {
+            let fired = Arc::clone(&fired);
+            let path = fx.path("out.pdf");
+            move || {
+                fired.store(true, Ordering::SeqCst);
+                std::fs::write(&path, b"theirs").unwrap();
+            }
+        });
+        let mut create = Upload::start(
+            &fx.state,
+            Target::Create {
+                dir: "",
+                name: "out.pdf",
+            },
+            headers(Some(&id), None),
+        );
+        create.finish(b"%PDF-first");
+        let (status, body) = create.answer().await;
+        drop(hook);
+        assert!(fired.load(Ordering::SeqCst), "the publish hook ran");
+        assert_eq!(
+            (status, body["error"].as_str(), permit(&job)),
+            (
+                StatusCode::CONFLICT,
+                Some("path already exists: out.pdf"),
+                (true, false, false, false)
+            ),
+            "{body}"
+        );
+
+        let mut replace = Upload::start(
+            &fx.state,
+            Target::Replace("out.pdf"),
+            headers(Some(&id), None),
+        );
+        replace.finish(b"%PDF-retry");
+        let (status, body) = replace.answer().await;
+        assert_eq!(
+            (status, body["path"].as_str()),
+            (StatusCode::OK, Some("out.pdf")),
+            "{body}"
+        );
+        assert_eq!(std::fs::read(fx.path("out.pdf")).unwrap(), b"%PDF-retry");
+        assert_eq!(permit(&job), (true, false, true, false));
+        assert!(fx.state.window_bus.retire_export(&id).await);
+        assert_clean(&fx, &[""], "out.pdf", Some(true)).await;
+    }
+
+    /// A job retired between the two attempts stays retired: the retry
+    /// that was already streaming is refused at its commit and writes
+    /// nothing.
+    #[tokio::test]
+    async fn a_guarded_export_retired_between_attempts_refuses_the_retry() {
+        let fx = Fixture::new();
+        let (id, job) = fx.export("out.pdf");
+        let hook = chan_workspace::judged_publish_hooks::set(&fx.target("out.pdf"), {
+            let path = fx.path("out.pdf");
+            move || std::fs::write(&path, b"theirs").unwrap()
+        });
+        let mut create = Upload::start(
+            &fx.state,
+            Target::Create {
+                dir: "",
+                name: "out.pdf",
+            },
+            headers(Some(&id), None),
+        );
+        create.finish(b"%PDF-first");
+        assert_eq!(create.answer().await.0, StatusCode::CONFLICT);
+        drop(hook);
+
+        let mut replace = Upload::start(
+            &fx.state,
+            Target::Replace("out.pdf"),
+            headers(Some(&id), None),
+        );
+        replace.send(b"%PDF-");
+        streaming(fx.root.path()).await;
+        assert!(
+            !fx.state.window_bus.retire_export(&id).await,
+            "nothing was committed"
+        );
+        replace.finish(b"retry");
+        let (status, body) = replace.answer().await;
+        assert_eq!(
+            (
+                status,
+                body["error"]
+                    .as_str()
+                    .is_some_and(|error| error.contains("export job retired"))
+            ),
+            (StatusCode::INTERNAL_SERVER_ERROR, true),
+            "{body}"
+        );
+        assert_eq!(std::fs::read(fx.path("out.pdf")).unwrap(), b"theirs");
+        assert_eq!(permit(&job), (false, false, false, false));
+        assert!(job.begin_commit("out.pdf").is_err());
+        assert_clean(&fx, &[""], "out.pdf", Some(false)).await;
+    }
+
+    /// Any other failure after the permit was taken ends the job: a
+    /// judged replace that lost, and a create that failed at its
+    /// publication for another reason than a taken name. A retry under the
+    /// same id is refused at its commit.
+    #[tokio::test]
+    async fn a_guarded_export_failure_after_its_permit_stays_terminal() {
+        let mut answers = Vec::new();
+        for failure in ["judged replace lost", "create failed at publication"] {
+            let fx = Fixture::new();
+            let replaces = failure == "judged replace lost";
+            if replaces {
+                std::fs::write(fx.path("out.pdf"), b"%PDF-old").unwrap();
+            }
+            let (id, job) = fx.export("out.pdf");
+            let fired = Arc::new(AtomicBool::new(false));
+            let hook = chan_workspace::judged_publish_hooks::set(&fx.target("out.pdf"), {
+                let fired = Arc::clone(&fired);
+                let root = fx.path("");
+                let path = fx.path("out.pdf");
+                move || {
+                    fired.store(true, Ordering::SeqCst);
+                    if replaces {
+                        std::fs::write(&path, b"theirs").unwrap();
+                    } else {
+                        for (name, _) in temps(&root) {
+                            std::fs::remove_file(root.join(name)).unwrap();
+                        }
+                    }
+                }
+            });
+            let target = if replaces {
+                Target::Replace("out.pdf")
+            } else {
+                Target::Create {
+                    dir: "",
+                    name: "out.pdf",
+                }
+            };
+            let mut upload = Upload::start(&fx.state, target, headers(Some(&id), None));
+            upload.finish(b"%PDF-first");
+            let (status, body) = upload.answer().await;
+            drop(hook);
+            let after_first = std::fs::read(fx.path("out.pdf")).ok();
+            let terminal = permit(&job);
+
+            let retry_target = if replaces {
+                Target::Replace("out.pdf")
+            } else {
+                Target::Create {
+                    dir: "",
+                    name: "out.pdf",
+                }
+            };
+            let mut retry = Upload::start(&fx.state, retry_target, headers(Some(&id), None));
+            retry.finish(b"%PDF-retry");
+            let (retried, _) = retry.answer().await;
+            assert_clean(&fx, &[""], "out.pdf", Some(false)).await;
+            answers.push((
+                failure,
+                fired.load(Ordering::SeqCst),
+                status != StatusCode::OK
+                    && body["error"].as_str() != Some("path already exists: out.pdf"),
+                terminal,
+                retried,
+                std::fs::read(fx.path("out.pdf")).ok() == after_first,
+            ));
+        }
+        assert_eq!(
+            answers,
+            [
+                (
+                    "judged replace lost",
+                    true,
+                    true,
+                    (false, false, false, true),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    true
+                ),
+                (
+                    "create failed at publication",
+                    true,
+                    true,
+                    (false, false, false, true),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    true
+                ),
+            ],
+            "(the failure, the hook fired, refused other than as a taken name, the export \
+             permit's active, committing, committed and failed after it, the retry's status, the \
+             retry wrote nothing)"
         );
     }
 }
