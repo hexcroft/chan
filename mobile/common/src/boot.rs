@@ -8,6 +8,14 @@ use crate::config::ConfigStore;
 use crate::embedded;
 use crate::AppState;
 
+/// Keyboard chord bridge shared with chan-desktop, prefixed for single-webview
+/// mobile mode so hardware keyboard chords dispatch SPA commands without
+/// invoking desktop-only Tauri IPC commands.
+const MOBILE_KEY_BRIDGE_JS: &str = concat!(
+    "window.__CHAN_KEY_BRIDGE_MODE__ = 'mobile';\n",
+    include_str!("../../../desktop/src-tauri/src/key_bridge.js"),
+);
+
 #[cfg(feature = "diagnostic-log")]
 const LAUNCHER_FIRST_PAINT_SCRIPT: &str = r#"(function () {
   if (location.hostname !== '127.0.0.1' || !window.PerformanceObserver ||
@@ -264,6 +272,7 @@ pub fn run(
                     )
                 })
             };
+            let builder = builder.initialization_script(MOBILE_KEY_BRIDGE_JS);
             #[cfg(feature = "diagnostic-log")]
             let builder = builder.initialization_script(LAUNCHER_FIRST_PAINT_SCRIPT);
             // iOS stacks a previous/next/Done bar on the software keyboard.
@@ -801,5 +810,65 @@ mod tests {
             boot_page_url(&state).unwrap(),
             crate::mobile_auth::mobile_launcher_url(&state).unwrap()
         );
+    }
+
+    /// Boot installs the mobile key bridge on main unconditionally, before
+    /// building the WebView, so hardware keyboard chords work in debug and
+    /// release builds on both iOS and Android without depending on diagnostic
+    /// features. The mock runtime cannot run boot, so the installation is
+    /// pinned on the source.
+    #[test]
+    fn boot_installs_mobile_key_bridge_unconditionally_on_main() {
+        const BOOT_RS: &str = include_str!("boot.rs");
+        let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
+        let main = setup.find("WebviewWindowBuilder::new(").unwrap();
+        let needle = "let builder = builder.initialization_script(MOBILE_KEY_BRIDGE_JS);";
+        let hook = setup
+            .find(needle)
+            .expect("boot installs the mobile key bridge on main");
+        let build = setup.find("let main = builder.build()?;").unwrap();
+        assert!(main < hook && hook < build);
+        let preceding = setup[..hook]
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with("//"))
+            .unwrap_or("");
+        assert!(
+            !preceding.starts_with("#[cfg"),
+            "mobile key bridge must not be gated by a cfg attribute: {preceding}"
+        );
+        let def = setup
+            .find("const MOBILE_KEY_BRIDGE_JS: &str =")
+            .expect("boot defines MOBILE_KEY_BRIDGE_JS");
+        let def_preceding = setup[..def]
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with("//"))
+            .unwrap_or("");
+        assert!(
+            !def_preceding.starts_with("#[cfg"),
+            "MOBILE_KEY_BRIDGE_JS definition must not be gated by a cfg attribute: {def_preceding}"
+        );
+    }
+
+    /// The mobile key bridge prepends the mobile mode flag ahead of the shared
+    /// desktop bridge script so layout resolution and guards never fork.
+    #[test]
+    fn mobile_key_bridge_prepends_mobile_mode_to_shared_bridge() {
+        const SHARED_KEY_BRIDGE: &str =
+            include_str!("../../../desktop/src-tauri/src/key_bridge.js");
+        assert!(
+            MOBILE_KEY_BRIDGE_JS.starts_with("window.__CHAN_KEY_BRIDGE_MODE__ = 'mobile';\n"),
+            "mobile key bridge must set __CHAN_KEY_BRIDGE_MODE__ before the shared script"
+        );
+        assert!(
+            MOBILE_KEY_BRIDGE_JS.ends_with(SHARED_KEY_BRIDGE),
+            "mobile key bridge must embed desktop/src-tauri/src/key_bridge.js verbatim"
+        );
+        assert!(MOBILE_KEY_BRIDGE_JS.contains("__CHAN_KEY_BRIDGE__"));
+        assert!(MOBILE_KEY_BRIDGE_JS.contains("window.top"));
+        assert!(MOBILE_KEY_BRIDGE_JS.contains("window.__CHAN_KEY_BRIDGE_MODE__ === 'mobile'"));
     }
 }
