@@ -87,14 +87,22 @@ CHAN_SERVER_WINDOWS_TESTS := \
 	atomic_file::tests::write_replaces_a_file_open_by_another_handle \
 	atomic_file::tests::write_onto_a_directory_preserves_its_entries_and_cleans_up
 
-# The chan-workspace tests that drive native rename races, model cache
-# publication and recovery, the open-reader replacement and published
-# attributes, and model download TLS and proxy handling.
+# The chan-workspace tests that drive native rename races, file identity
+# and the judged replace, a promotion's rollback, model cache publication
+# and recovery, the open-reader replacement and published attributes, and
+# model download TLS and proxy handling.
 CHAN_WORKSPACE_WINDOWS_TESTS := \
 	no_replace::tests::the_native_arm_refuses_an_existing_file_or_empty_directory \
 	no_replace::tests::the_native_arm_keeps_a_file_that_lands_at_the_destination_first \
 	no_replace::tests::a_published_stage_takes_a_free_name_and_a_refused_stage_stays_whole \
 	no_replace::tests::a_file_moved_aside_comes_back_by_publish_inode_and_never_onto_a_taken_name \
+	file_identity::tests::a_file_is_itself_until_it_is_written_replaced_or_relinked \
+	rooted_fs::create_and_judged_tests::a_judged_replace_of_the_judged_file_lands \
+	rooted_fs::create_and_judged_tests::a_judged_replace_keeps_a_file_swapped_in_while_its_body_streams \
+	drafts::tests::a_merge_rollback_keeps_a_file_another_writer_added_inside_a_placed_directory \
+	drafts::tests::a_merge_rollback_keeps_a_placed_file_appended_to_and_withdraws_its_untouched_siblings \
+	drafts::tests::a_merge_rollback_keeps_a_file_that_replaced_a_placed_file \
+	drafts::tests::a_merge_rollback_removes_a_placed_directory_nobody_touched \
 	mini_workspace::tests::move_plain_refuses_a_file_created_inside_the_race_window \
 	mini_workspace::tests::move_plain_refuses_an_empty_directory_created_inside_the_race_window \
 	mini_workspace::tests::copy_plain_refuses_a_file_created_inside_the_race_window \
