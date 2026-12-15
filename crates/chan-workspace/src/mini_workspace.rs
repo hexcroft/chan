@@ -171,13 +171,6 @@ impl MiniWorkspace {
         fs_ops::classify_path(self.fs.root(), rel)
     }
 
-    /// Classify through the capability handle (missing leaf is a value).
-    pub fn classify_capability(&self, rel: &str) -> Result<WorkspacePath> {
-        let rel = self.wire_rel(rel)?;
-        let rel = rel.as_str();
-        self.fs.classify_workspace_path(rel)
-    }
-
     /// Content-sniff whether `rel` is editable text.
     pub fn sniff_is_text(&self, rel: &str) -> bool {
         let Ok(rel) = self.wire_rel(rel) else {

@@ -78,15 +78,6 @@ pub trait AtomicWriteSink {
     fn limit(&self) -> u64;
 }
 
-/// True for paths inside the workspace-internal `.chan/` dir. chan-workspace
-/// never writes there now (per-workspace state lives outside the user's
-/// notes tree). The check stays as a defensive filter so a stray
-/// `.chan/` from an older install or a third-party tool never
-/// surfaces in the file tree or gets indexed.
-pub fn is_chan_internal(rel: &str) -> bool {
-    rel == ".chan" || rel.starts_with(".chan/")
-}
-
 /// True for paths whose class is editable through the UTF-8 text
 /// gate (`Workspace::read_text` / `Workspace::write_text`). This is the
 /// **editor**'s gate: every kind of textual file users can round-

@@ -7,7 +7,8 @@
 //! scheduling. Under 12-way CPU saturation any of those slip past a poll
 //! deadline and the test flakes, with the failing set shifting run to
 //! run. The affected tests:
-//!   - chan-workspace  `indexer::tests::*` (real-FSEvent indexer delivery)
+//!   - chan-workspace `watch::descriptor_tests::*` (real watcher under a
+//!     lowered descriptor limit, each in a child process)
 //!   - chan-server `indexer::tests::*` boot-walk tests
 //!   - chan-server `routes::terminal::tests::*` real-PTY shell probes
 //!
