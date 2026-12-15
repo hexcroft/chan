@@ -32,9 +32,11 @@ import type { Landed, ResetReason, SnapshotFrame, UpdateJson, UpdatesFrame } fro
 const L1 = "1".repeat(32);
 const L2 = "2".repeat(32);
 
-/// The replica's invariant: T is S with the queue applied in order, and a
-/// replica with no S holds no queue.
+/// The replica's invariants: T is S with the queue applied in order, a
+/// replica with no S holds no queue, and a question stays open only while
+/// T and theirs differ.
 function holds(r: Replica): Replica {
+  if (r.question !== null) expect(r.state.doc.eq(r.question.theirs.text)).toBe(false);
   const queue = queueOf(r);
   if (r.synced === null) {
     expect(queue).toEqual([]);
@@ -292,25 +294,58 @@ describe("receiving", () => {
     r = edit(r, { from: 4, insert: "Y" });
     const unsent = r;
     r = push(r);
-    const [u1, u2] = queueOf(r);
-    const cases: [string, Replica, UpdateJson][] = [
-      ["other changes", r, { ...echo(u1), changes: [[0, "Z"], 3] }],
-      ["another seq", r, { ...echo(u1), seq: 2 }],
-      ["not the head", r, echo(u2)],
-      ["above what was sent", unsent, echo(u1)],
-      ["no seq", r, { clientID: "c1", changes: u1.changes.toJSON() }],
-    ];
-    for (const [name, from, entry] of cases) {
-      const res = ok(receiveUpdates(from, frame(1, L1, [peer(3, { from: 3, insert: "p" }), entry])));
-      expect(res.outcome, name).toBe("mismatch");
-      expect(replicaText(res.replica), name).toBe(replicaText(from));
-      expect(res.replica.synced, name).toBe(from.synced);
-      expect(res.replica.base, name).toEqual(from.base);
-      expect(res.replica.held, name).toBe(from.held);
-      expect(queueOf(res.replica), name).toEqual(queueOf(from));
-      expect([res.replica.pendingReset, res.replica.poisoned], name).toEqual([true, true]);
-      expect(res.viewChange, name).toBeNull();
+    const u2 = queueOf(r)[1];
+    // Alone, or after a peer that appends `p`, each echo below carries the
+    // head's exact form at its position, so only the field a case changes
+    // can refuse it.
+    for (const [before, len] of [[[], 3], [[peer(3, { from: 3, insert: "p" })], 4]] as const) {
+      const head: UpdateJson = { clientID: "c1", changes: [[0, "X"], len], seq: 1 };
+      const taken = ok(receiveUpdates(r, frame(1, L1, [...before, head])));
+      expect(taken.outcome).toBe("applied");
+      expect(taken.replica.held.get("c1")?.landedUpTo).toBe(1);
+      const cases: [string, Replica, UpdateJson][] = [
+        ["other changes", r, { ...head, changes: [[0, "Z"], len] }],
+        ["another seq", r, { ...head, seq: 2 }],
+        ["no seq", r, { clientID: "c1", changes: head.changes }],
+        ["not the head", r, echo(u2)],
+        ["above what was sent", unsent, head],
+      ];
+      for (const [name, from, entry] of cases) {
+        const at = `${name}, ${len === 3 ? "alone" : "after a peer"}`;
+        const res = ok(receiveUpdates(from, frame(1, L1, [...before, entry])));
+        expect(res.outcome, at).toBe("mismatch");
+        expect(replicaText(res.replica), at).toBe(replicaText(from));
+        expect(res.replica.synced, at).toBe(from.synced);
+        expect(res.replica.base, at).toEqual(from.base);
+        expect(res.replica.held, at).toBe(from.held);
+        expect(queueOf(res.replica), at).toEqual(queueOf(from));
+        expect([res.replica.pendingReset, res.replica.poisoned], at).toEqual([true, true]);
+        expect(res.viewChange, at).toBeNull();
+      }
     }
+  });
+
+  it("refuses an echo under another held id that carries the head's seq and exact changes", () => {
+    // A queues A/1 over `a`; its copy restores as B, which queues B/1; B's
+    // copy restores as C, holding A and B, each counting 1 as sent.
+    const a = edit(attached(loaded("a", { epoch: L1, version: 1 }, "100", "A")), { from: 1, insert: "X" });
+    const b = edit(holds(restoreFromRecovery(serializeForRecovery(a), "B")), { from: 2, insert: "Y" });
+    let c = holds(restoreFromRecovery(serializeForRecovery(b), "C"));
+    expect(queueOf(c).map((u) => [u.client, u.seq])).toEqual([["A", 1], ["B", 1]]);
+    expect(c.held.get("B")?.sentUpTo).toBe(1);
+    c = ok(noteHello(ok(beginAttach(c)).replica, ["lineage"])).replica;
+    const head = echo(queueOf(c)[0]);
+    expect(ok(applyResume(c, frame(1, L1, [head]))).outcome).toBe("resumed");
+    const res = ok(applyResume(c, frame(1, L1, [{ ...head, clientID: "B" }])));
+    expect(res.outcome).toBe("mismatch");
+    expect(replicaText(res.replica)).toBe("aXY");
+    expect(res.replica.synced).toBe(c.synced);
+    expect(res.replica.base).toEqual(c.base);
+    expect(res.replica.held).toBe(c.held);
+    expect(queueOf(res.replica)).toEqual(queueOf(c));
+    expect([res.replica.pendingReset, res.replica.poisoned]).toEqual([true, true]);
+    expect([res.replica.attachingClient, res.replica.attachedClient]).toEqual(["A", null]);
+    expect(res.viewChange).toBeNull();
   });
 
   it("refuses an entry under an inherited id with nothing queued", () => {
@@ -347,11 +382,13 @@ describe("receiving", () => {
     expect(replicaText(good.replica)).toBe("Xabcdef");
   });
 
-  it("raises no watermark on a peer-only frame", () => {
+  it("raises no watermark on a peer-only frame, with a sent update not yet confirmed", () => {
     let r = push(edit(attached(loaded("abc")), { from: 0, insert: "X" }));
     r = ok(receiveUpdates(r, frame(1, L1, [echo(queueOf(r)[0])]))).replica;
+    r = push(edit(r, { from: 4, insert: "Y" }));
+    expect(r.held.get("c1")).toMatchObject({ sentUpTo: 2, landedUpTo: 1, landedEpoch: L1 });
     const held = r.held;
-    const res = ok(receiveUpdates(r, frame(2, L1, [peer(4, { from: 4, insert: "!" })])));
+    const res = ok(receiveUpdates(r, frame(2, L1, [peer(4, { from: 0, insert: "!" })])));
     expect(res.outcome).toBe("applied");
     expect(res.replica.held).toBe(held);
   });

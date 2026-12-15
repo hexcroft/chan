@@ -26,9 +26,11 @@ const L1 = "1".repeat(32);
 const L2 = "2".repeat(32);
 const L3 = "3".repeat(32);
 
-/// The replica's invariant: T is S with the queue applied in order, and a
-/// replica with no S holds no queue.
+/// The replica's invariants: T is S with the queue applied in order, a
+/// replica with no S holds no queue, and a question stays open only while
+/// T and theirs differ.
 function holds(r: Replica): Replica {
+  if (r.question !== null) expect(r.state.doc.eq(r.question.theirs.text)).toBe(false);
   const queue = queueOf(r);
   if (r.synced === null) {
     expect(queue).toEqual([]);
@@ -399,6 +401,35 @@ describe("reset table", () => {
       expect(res.replica.synced?.toString()).toBe("a\nb\nC\nd");
       expect(res.replica.nextSeq).toBe(4);
     });
+
+    it("merges the same move on both sides beside edits apart from it", () => {
+      const r = typeText(live("a\nb\nc\nd\ne\nf\ng\nh"), "b\nc\na\nd\ne\nf\ng\nH");
+      const res = answer(r, "b\nc\na\nd\nE\nf\ng\nh", 3, L1, "gap", 0);
+      expect(res.outcome).toBe("merged");
+      expect(replicaText(res.replica)).toBe("b\nc\na\nd\nE\nf\ng\nH");
+      expect(ok(buildPushBatch(res.replica)).batch?.updates.map((u) => [u.clientID, u.seq])).toEqual([["c1", 2]]);
+    });
+
+    // A clean merge here would hold the moved `a` twice, or once where all
+    // three texts hold it twice.
+    const moves: [string, { s: string; t: string; n: string }][] = [
+      ["double a moved line", { s: "a\nb\nc\nd\ne", t: "b\nc\na\nd\ne", n: "b\nc\nd\ne\na" }],
+      ["double a moved line, T and N swapped", { s: "a\nb\nc\nd\ne", t: "b\nc\nd\ne\na", n: "b\nc\na\nd\ne" }],
+      ["drop a moved line", { s: "a\nb\nc\nd\ne\na", t: "b\nc\na\nd\ne\na", n: "a\nb\nc\na\nd\ne" }],
+      ["drop a moved line, T and N swapped", { s: "a\nb\nc\nd\ne\na", t: "a\nb\nc\na\nd\ne", n: "b\nc\na\nd\ne\na" }],
+    ];
+
+    it.each(moves)("asks where a clean merge would %s", (_name, { s, t, n }) => {
+      const res = answer(typeText(live(s), t), n, 3, L1, "gap", 0);
+      expect(res.outcome).toBe("asked");
+      expect(res.viewChange).toBeNull();
+      expect(res.replica.question).toMatchObject({ why: "conflict", unknownOutcome: false, theirs: { epoch: L1, version: 3 } });
+      expect(res.replica.question?.base?.toString()).toBe(s);
+      expect(res.replica.question?.theirs.text.toString()).toBe(n);
+      expect(replicaText(res.replica)).toBe(t);
+      expect(queueOf(res.replica)).toEqual([]);
+      expect(ok(buildPushBatch(res.replica)).batch).toBeNull();
+    });
   });
 });
 
@@ -417,6 +448,16 @@ describe("receipts in the snapshot's epoch", () => {
     const res = answer(askingInL1(), "a2\nb1", 2, L2, "lineage", 0);
     expect(res.outcome).toBe("refreshed");
     expect(res.replica.question?.unknownOutcome).toBe(false);
+  });
+
+  it("restarts an id the answer does not confirm at 0 in a new epoch", () => {
+    // A lands A/1 in L1; its copy restores as B, which attaches as B and
+    // meets L2, so nothing in the answer speaks for A.
+    const a = confirm(edit(live("a", 1, "A"), { from: 1, insert: "X" }));
+    expect(a.held.get("A")).toMatchObject({ landedUpTo: 1, landedEpoch: L1 });
+    const res = answer(holds(restoreFromRecovery(serializeForRecovery(a), "B")), "aX", 5, L2, "lineage", 0);
+    expect(res.outcome).toBe("adopted");
+    expect(res.replica.held.get("A")).toMatchObject({ landedUpTo: 0, landedEpoch: L2, inherited: true });
   });
 
   it("keeps the watermark through a withdrawal back onto the same epoch", () => {

@@ -26,9 +26,11 @@ const L1 = "1".repeat(32);
 const L2 = "2".repeat(32);
 const L3 = "3".repeat(32);
 
-/// The replica's invariant: T is S with the queue applied in order, and a
-/// replica with no S holds no queue.
+/// The replica's invariants: T is S with the queue applied in order, a
+/// replica with no S holds no queue, and a question stays open only while
+/// T and theirs differ.
 function holds(r: Replica): Replica {
+  if (r.question !== null) expect(r.state.doc.eq(r.question.theirs.text)).toBe(false);
   const queue = queueOf(r);
   if (r.synced === null) {
     expect(queue).toEqual([]);
@@ -242,12 +244,14 @@ describe("Keep mine", () => {
   });
 
   it("adopts theirs with nothing queued when T already equals it", () => {
-    const r = holds(restoreFromRecovery({
+    // No operation leaves a question whose texts agree, but a stored copy
+    // is data and can hold one.
+    const r = restoreFromRecovery({
       format: 2, clientId: "c1", nextSeq: 2,
       held: { c1: { minted: 1, sentUpTo: 1, landedUpTo: 0, landedEpoch: null } },
       base: null, synced: null, token: null, queue: [], text: "aX", pendingReset: false, poisoned: false,
       question: { why: "unknown-outcome", base: "a", theirs: { epoch: L1, version: 2, text: "aX" }, unknownOutcome: true },
-    }, "c2"));
+    }, "c2");
     const res = ok(resolveQuestion(r, "mine"));
     expect(res).toMatchObject({ outcome: "adopted", viewChange: null, notChosen: "aX" });
     expect(res.replica.base).toEqual({ epoch: L1, version: 2 });

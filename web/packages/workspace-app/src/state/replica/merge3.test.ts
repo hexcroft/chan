@@ -50,6 +50,26 @@ describe("merge3", () => {
       .toEqual({ text: lines("a", "mine", "c", "D", "e", "F", "g"), conflicts: 1 });
   });
 
+  test("the same move on both sides merges beside edits apart from it", () => {
+    const base = lines("a", "b", "c", "d", "e", "f", "g", "h");
+    expect(merge3(base, lines("b", "c", "a", "d", "e", "f", "g", "H"), lines("b", "c", "a", "d", "E", "f", "g", "h")))
+      .toEqual({ text: lines("b", "c", "a", "d", "E", "f", "g", "H"), conflicts: 0 });
+  });
+
+  describe("a merge that changes how often a line occurs, where all three agree, conflicts", () => {
+    // Both sides move the one `a`, each to its own place: the deletion they
+    // share is taken once and both insertions are kept.
+    const doubling = { base: "a\nb\nc\nd\ne", one: "b\nc\na\nd\ne", other: "b\nc\nd\ne\na", text: "b\nc\na\nd\ne\na" };
+    // Each side moves a different `a` to one place: both deletions are taken
+    // and the insertion they share once.
+    const dropping = { base: "a\nb\nc\nd\ne\na", one: "b\nc\na\nd\ne\na", other: "a\nb\nc\na\nd\ne", text: "b\nc\na\nd\ne" };
+
+    test.each([["doubling", doubling], ["dropping", dropping]])("%s a moved line, with either side as mine", (_name, c) => {
+      expect(merge3(c.base, c.one, c.other)).toEqual({ text: c.text, conflicts: 1 });
+      expect(merge3(c.base, c.other, c.one)).toEqual({ text: c.text, conflicts: 1 });
+    });
+  });
+
   test("conflicts count clusters", () => {
     const base = lines("a", "b", "c", "d", "e");
     expect(merge3(base, lines("A1", "b", "c", "d", "E1"), lines("A2", "b", "c", "d", "E2")))

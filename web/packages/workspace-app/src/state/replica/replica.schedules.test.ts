@@ -1,10 +1,11 @@
 // The page half of the shared document-session schedules. Each schedule is a
 // transcript between pages, raw peers and one chan-server, written by hand
-// from the replica contract and the doc wire agreement; chan-server's
-// document-session tests run the server half of the same transcripts. The
-// first suite checks the fixture is well formed on its own: every change set
-// applies to the text it is meant for, every placeholder is first named by
-// the server, every attach hash names a text the server held. The second
+// from the document wire and the replica's rules. The fixture is a shared
+// input: chan-server's document-session tests will also run the server half
+// of the same transcripts. The first suite checks the fixture is well formed
+// on its own: every change set applies to the text it is meant for, every
+// placeholder is first named by the server, every attach hash names a text
+// the server held, and every attach is answered by hello first. The second
 // drives each schedule's page steps through the replica module.
 
 import { readFileSync } from "node:fs";
@@ -50,7 +51,7 @@ interface Schedule {
   steps: Obj[];
 }
 
-// Contract: fixtures/doc-schedules/schedules.json, the transcripts chan-server's document-session tests also run.
+// Contract: fixtures/doc-schedules/schedules.json, shared transcripts chan-server's document-session tests will also run.
 const FIXTURE = "../../../fixtures/doc-schedules/schedules.json";
 const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as { format: string; schedules: Schedule[] };
 
@@ -202,7 +203,8 @@ function checkStep(step: Obj, s: Schedule, at: string): void {
       expect(named || !("epoch" in query || "version" in query), `${at}: epoch and version go together`).toBe(true);
       if (step.raw === true) {
         expect(named, `${at}: a raw attach names a version`).toBe(true);
-        expect(typeof query.base_sha256 === "string" && /^[0-9a-f]{64}$/.test(query.base_sha256), `${at}: a raw attach's hash is missing or malformed`).toBe(false);
+        // The server takes hex in either case, so an uppercase hash is not malformed.
+        expect(typeof query.base_sha256 === "string" && /^[0-9a-f]{64}$/i.test(query.base_sha256), `${at}: a raw attach's hash is missing or malformed`).toBe(false);
       } else {
         expect(step.raw, at).toBeUndefined();
         if (named) expect(query.base_sha256, `${at}: a named version carries its hash`).toMatch(/^[0-9a-f]{64}$/);
@@ -451,6 +453,46 @@ function checkPlaceholders(s: Schedule): void {
   });
 }
 
+// Events after which no attachment is left.
+const CLOSING = ["restart", "crash", "rewind", "reap", "drop-lineage"];
+
+/// A conforming server answers an attach with hello before any other frame
+/// and sends frames only to an attached page. An error, a detach and a
+/// restore end the page's attachment; pages detach before a closing event.
+function checkAttachments(s: Schedule): void {
+  const attached = new Map<string, "hello" | "answered">();
+  s.steps.forEach((step, i) => {
+    const at = where(s, i);
+    switch (kindOf(step)) {
+      case "attach":
+        attached.set(step.page as string, "hello");
+        return;
+      case "detach":
+      case "restore":
+        attached.delete(step.page as string);
+        return;
+      case "server": {
+        const p = step.server as string;
+        const f = step.frame as Obj;
+        const state = attached.get(p);
+        expect(state, `${at}: a server frame for page ${p}, which has no attachment`).toBeDefined();
+        if (state === "hello") expect(f.type, `${at}: hello answers an attach first`).toBe("hello");
+        else expect(f.type, `${at}: hello comes only first`).not.toBe("hello");
+        if (f.type === "error") attached.delete(p);
+        else attached.set(p, "answered");
+        return;
+      }
+      case "event":
+        if (CLOSING.includes(step.event as string)) {
+          expect([...attached.keys()], `${at}: pages detach before ${String(step.event)}`).toEqual([]);
+        }
+        return;
+      default:
+        return;
+    }
+  });
+}
+
 describe("doc schedules fixture", () => {
   test("is a set of uniquely named schedules", () => {
     expect(typeof fixture.format).toBe("string");
@@ -470,6 +512,10 @@ describe("doc schedules fixture", () => {
 
   test("every placeholder is first named by the server", () => {
     for (const s of fixture.schedules) checkPlaceholders(s);
+  });
+
+  test("every attach is answered by hello first", () => {
+    for (const s of fixture.schedules) checkAttachments(s);
   });
 });
 
@@ -505,9 +551,11 @@ interface Outcome {
   outcome: string;
 }
 
-/// The replica's invariant after every operation: T is S with the queue
-/// applied in order, and a replica with no S queues nothing.
+/// The replica's invariants after every operation: T is S with the queue
+/// applied in order, a replica with no S queues nothing, and a question
+/// stays open only while T and theirs differ.
 function holds(r: Replica, at: string): void {
+  if (r.question !== null) expect(r.state.doc.eq(r.question.theirs.text), `${at}: a question with T equal to theirs`).toBe(false);
   const queue = queueOf(r);
   if (r.synced === null) {
     expect(queue, `${at}: no S, no queue`).toEqual([]);
@@ -603,6 +651,7 @@ function runSchedule(s: Schedule): void {
       }
       case "server":
         if (step.drop === "reply") {
+          page(step.server as string, at);
           b.sub(step.frame);
           skipped += 1;
           return;

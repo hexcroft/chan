@@ -8,6 +8,7 @@ import {
   buildPushBatch,
   loadReplica,
   noteHello,
+  noteServerFrame,
   queueOf,
   receiveUpdates,
   replicaText,
@@ -22,10 +23,13 @@ import { lineChange } from "./lines";
 import type { Landed, ResetReason, UpdateJson, UpdatesFrame } from "./wire";
 
 const L1 = "1".repeat(32);
+const L2 = "2".repeat(32);
 
-/// The replica's invariant: T is S with the queue applied in order, and a
-/// replica with no S holds no queue.
+/// The replica's invariants: T is S with the queue applied in order, a
+/// replica with no S holds no queue, and a question stays open only while
+/// T and theirs differ.
 function holds(r: Replica): Replica {
+  if (r.question !== null) expect(r.state.doc.eq(r.question.theirs.text)).toBe(false);
   const queue = queueOf(r);
   if (r.synced === null) {
     expect(queue).toEqual([]);
@@ -127,6 +131,40 @@ describe.each(sources)("the update built by $name", ({ make, n, t, inside, abuts
     expect(ok(buildPushBatch(res.replica)).batch).toBeNull();
   });
 
+  /// A copy of the replica restored under c2, attaching as c1.
+  const restored = (): Replica => attaching(holds(restoreFromRecovery(JSON.parse(JSON.stringify(serializeForRecovery(make()))), "c2")));
+
+  it("asks with the outcome unknown in a resume after a restore, where its id is inherited", () => {
+    const back = restored();
+    expect(back.attachingClient).toBe("c1");
+    const entry = peer(n, { from: inside, insert: "z" });
+    const res = ok(applyResume(back, frame(3, L1, [entry])));
+    expect(res.outcome).toBe("asked");
+    expect(res.replica.question).toMatchObject({ why: "combine", unknownOutcome: true, theirs: { epoch: L1, version: 4 } });
+    expect(res.replica.question?.theirs.text.toString()).toBe(apply(n, entry));
+    expect(replicaText(res.replica)).toBe(t);
+    expect([res.replica.attachedClient, res.replica.attachingClient]).toEqual(["c1", null]);
+  });
+
+  it("adopts theirs when a touching peer brings it to T, live and in a restored resume", () => {
+    const entry = { clientID: "p", changes: lineChange(n, t).toJSON() };
+    const live = ok(receiveUpdates(make(), frame(3, L1, [entry])));
+    const back = restored();
+    const resumed = ok(applyResume(back, frame(3, L1, [entry])));
+    for (const [res, outcome] of [[live, "applied"], [resumed, "resumed"]] as const) {
+      expect(res.outcome).toBe(outcome);
+      expect(res.viewChange).toBeNull();
+      expect(res.replica.question).toBeNull();
+      expect(replicaText(res.replica)).toBe(t);
+      expect(res.replica.synced?.toString()).toBe(t);
+      expect(res.replica.base).toEqual({ epoch: L1, version: 4 });
+      expect(queueOf(res.replica)).toEqual([]);
+      expect([res.replica.attachedClient, res.replica.attachingClient]).toEqual(["c1", null]);
+      expect(ok(buildPushBatch(res.replica)).batch).toBeNull();
+    }
+    expect(ok(applyResume(resumed.replica, frame(4, L1, []))).outcome).toBe("ignored");
+  });
+
   it("maps under a peer edit inside a line it keeps, and is still pushed", () => {
     const r = make();
     const entry = peer(n, { from: away, insert: "z" });
@@ -145,45 +183,104 @@ describe.each(sources)("the update built by $name", ({ make, n, t, inside, abuts
 });
 
 describe("a touch", () => {
-  it("bases the question on S at the touching entry and gives theirs the rest of the frame", () => {
-    const n = "a\nb\nX\nY";
-    const away = peer(n, { from: 5, insert: "z" });
-    const n1 = apply(n, away);
+  const n = "a\nb\nX\nY";
+  const away = peer(n, { from: 5, insert: "z" });
+  const n1 = apply(n, away);
+
+  it("commits the entries before it, asks over S there, and gives theirs the whole frame", () => {
     const touch = peer(n1, { from: 1, insert: "q" });
     const n2 = apply(n1, touch);
     const more = peer(n2, { from: n2.length, insert: "!" });
-    const res = ok(receiveUpdates(merged(), frame(3, L1, [away, touch, more])));
+    const r = merged();
+    const res = ok(receiveUpdates(r, frame(3, L1, [away, touch, more])));
     expect(res.outcome).toBe("asked");
-    expect(replicaText(res.replica)).toBe("A\nb\nX\nY");
+    expect(replicaText(res.replica)).toBe("A\nb\nXz\nY");
+    expect(res.viewChange?.apply(r.state.doc).toString()).toBe("A\nb\nXz\nY");
     expect(res.replica.question?.base?.toString()).toBe(n1);
     expect(res.replica.question?.theirs).toMatchObject({ epoch: L1, version: 6 });
     expect(res.replica.question?.theirs.text.toString()).toBe(apply(n2, more));
+    // Split at the touch, the frame asks the same question over the same T.
+    const first = ok(receiveUpdates(r, frame(3, L1, [away]))).replica;
+    const split = ok(receiveUpdates(first, frame(4, L1, [touch, more]))).replica;
+    expect(replicaText(split)).toBe(replicaText(res.replica));
+    expect(split.question?.base?.toString()).toBe(n1);
+    expect(split.question?.theirs.text.toString()).toBe(apply(n2, more));
   });
 
-  it("is a mismatch when the rest of the frame holds an own entry", () => {
+  it("adopts theirs when later entries of the frame bring it to T", () => {
+    const touch = peer(n, { from: 1, insert: "q" });
+    const back = peer(apply(n, touch), { from: 0, to: 2, insert: "A" });
+    const res = ok(receiveUpdates(merged(), frame(3, L1, [touch, back])));
+    expect(res.outcome).toBe("applied");
+    expect(res.viewChange).toBeNull();
+    expect(res.replica.question).toBeNull();
+    expect(res.replica.synced?.toString()).toBe("A\nb\nX\nY");
+    expect(res.replica.base).toEqual({ epoch: L1, version: 5 });
+    expect(queueOf(res.replica)).toEqual([]);
+  });
+
+  it("adopts theirs when T after the entries before the touch equals it, moving the view by those entries", () => {
     const r = merged();
-    const own = { clientID: "c1", changes: queueOf(r)[0].changes.toJSON(), seq: 2 };
-    const res = ok(receiveUpdates(r, frame(3, L1, [peer("a\nb\nX\nY", { from: 1, insert: "q" }), own])));
-    expect(res.outcome).toBe("mismatch");
-    expect([res.replica.pendingReset, res.replica.poisoned]).toEqual([true, true]);
+    const res = ok(receiveUpdates(r, frame(3, L1, [away, peer(n1, { from: 0, to: 1, insert: "A" })])));
+    expect(res.outcome).toBe("applied");
+    expect(res.viewChange?.apply(r.state.doc).toString()).toBe("A\nb\nXz\nY");
+    expect(res.replica.question).toBeNull();
+    expect(replicaText(res.replica)).toBe("A\nb\nXz\nY");
+    expect(res.replica.synced?.toString()).toBe("A\nb\nXz\nY");
+    expect(res.replica.base).toEqual({ epoch: L1, version: 5 });
+    expect(queueOf(res.replica)).toEqual([]);
+  });
+
+  it("adopts theirs and leaves the view alone when the frame ends at T as it stood before the frame", () => {
+    // The touch takes back the entry before it and edits the replaced line.
+    const r = merged();
+    const res = ok(receiveUpdates(r, frame(3, L1, [away, peer(n1, [{ from: 0, to: 1, insert: "A" }, { from: 5, to: 6 }])])));
+    expect(res.outcome).toBe("applied");
+    expect(res.viewChange).toBeNull();
     expect(res.replica.question).toBeNull();
     expect(replicaText(res.replica)).toBe("A\nb\nX\nY");
+    expect(res.replica.synced?.toString()).toBe("A\nb\nX\nY");
+    expect(res.replica.base).toEqual({ epoch: L1, version: 5 });
+    expect(queueOf(res.replica)).toEqual([]);
   });
 
-  it("asks in a resume after a restore, attaching and consuming the attach", () => {
-    const back = attaching(holds(restoreFromRecovery(serializeForRecovery(merged()), "c2")));
-    expect(back.attachingClient).toBe("c1");
-    const res = ok(applyResume(back, frame(3, L1, [peer("a\nb\nX\nY", { from: 0, to: 1, insert: "a!" })])));
-    expect(res.outcome).toBe("asked");
-    expect(res.replica.question?.why).toBe("combine");
-    expect([res.replica.attachedClient, res.replica.attachingClient]).toEqual(["c1", null]);
+  it("commits nothing, the entries before it included, when a later entry fails", () => {
+    const r = merged();
+    const own = { clientID: "c1", changes: queueOf(r)[0].changes.toJSON(), seq: 2 };
+    const misfit = peer("x", { from: 0, insert: "y" });
+    const toT = peer(n, { from: 0, to: 1, insert: "A" });
+    for (const entries of [[away, peer(n1, { from: 1, insert: "q" })], [toT]]) {
+      for (const bad of [own, misfit]) {
+        const res = ok(receiveUpdates(r, frame(3, L1, [...entries, bad])));
+        expect(res.outcome).toBe("mismatch");
+        expect(res.viewChange).toBeNull();
+        expect([res.replica.pendingReset, res.replica.poisoned]).toEqual([true, true]);
+        expect(res.replica.question).toBeNull();
+        expect(replicaText(res.replica)).toBe("A\nb\nX\nY");
+        expect(res.replica.synced).toBe(r.synced);
+        expect(res.replica.base).toEqual(r.base);
+        expect(res.replica.held).toBe(r.held);
+        expect(queueOf(res.replica)).toEqual(queueOf(r));
+      }
+    }
+  });
+
+  it("takes a push-stale on theirs' epoch while asking as pacing", () => {
+    const sent = ok(buildPushBatch(merged()));
+    expect(sent.batch).not.toBeNull();
+    const asked = ok(receiveUpdates(sent.replica, frame(3, L1, [peer(n, { from: 1, insert: "q" })]))).replica;
+    expect(asked.question?.why).toBe("combine");
+    const stale = ok(noteServerFrame(asked, { type: "push-stale", version: 4, epoch: L1 }));
+    expect(stale.outcome).toBe("ignored");
+    expect(stale.replica).toBe(asked);
+    expect(ok(noteServerFrame(asked, { type: "push-stale", version: 4, epoch: L2 })).outcome).toBe("resync");
   });
 
   it("is judged against built updates only: a typed update behind one maps as usual", () => {
     const r = ok(applyLocalTransaction(merged(), ChangeSet.of({ from: 5, insert: "x" }, 7))).replica;
     expect(replicaText(r)).toBe("A\nb\nXx\nY");
     expect(queueOf(r).map((u) => [u.seq, u.built])).toEqual([[2, true], [3, false]]);
-    const res = ok(receiveUpdates(r, frame(3, L1, [peer("a\nb\nX\nY", { from: 4, insert: "z" })])));
+    const res = ok(receiveUpdates(r, frame(3, L1, [peer(n, { from: 4, insert: "z" })])));
     expect(res.outcome).toBe("applied");
     expect(replicaText(res.replica)).toBe("A\nb\nzXx\nY");
   });

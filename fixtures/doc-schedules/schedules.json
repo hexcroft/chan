@@ -1,7 +1,7 @@
-{"format": "Shared protocol schedules for the document replica. Each one is a transcript between pages, raw peers and one chan-server, written by hand from the replica contract and the doc wire agreement: the web runner (web/packages/workspace-app/src/state/replica/replica.schedules.test.ts) drives the page half through the replica module, and chan-server's document-session runner drives the server half against the real registry. A schedule is {name, covers, files, ignore, steps}: covers names the contract rows and amendments it exercises; files maps each workspace path to the text on disk before the first step; ignore lists the server frame types the server runner skips when it takes a page's next frame; steps run in order, one step per line.\n\nPlaceholders stand for values the server mints: \"@L<n>\" an epoch, \"@T<n>\" an mtime_ns. A placeholder binds where it is first seen, which is always a load or a server frame, is compared wherever it appears after, and distinct names bind distinct values.\n\nload {page, client, load: {path, content, mtime_ns?, authority_version, authority_epoch?, max_editable_bytes}}: the page reads the file (GET /api/fs) and builds a replica with that client id. Absent mtime_ns and authority_epoch keys are omitted and authority_version is null when the read names no lineage. The server runner checks the read returns exactly these keys; the web runner checks the load is eligible and calls loadReplica.\n\nedit {page, edit: <ChangeSet JSON>}: a local edit of the page's current text, applied with applyLocalTransaction. The server runner skips it.\n\nattach {page, attach: Q, raw?}: the page attaches. Q is the replica's half of the query (client, epoch, version, base_sha256, snapshot, mtime_ns; path, w and h are the runner's), keys absent when absent, version and snapshot as numbers. The web runner checks beginAttach's query equals Q exactly; with raw: true Q is not what the page builds (base_sha256 missing or malformed) and the web runner calls beginAttach without comparing. The server runner attaches with Q as written. A page's emitted frames must all have been matched before it attaches.\n\nsend {page, send: F, drop?: \"before-server\"}: the page's push. The web runner checks buildPushBatch equals F exactly, dropped or not; the server runner delivers F on the page's attachment unless it is dropped before the server.\n\nserver {server: P, frame: F, drop?: \"reply\", absent?: [key], corrupt?: {path: value}}: the next frame page P receives. The server runner takes P's next emitted frame, skipping ignore types, checks every key F lists equals the frame's (other keys are not compared), checks the absent keys are missing, and after an error frame checks the socket closed. The web runner feeds F unless drop is \"reply\" (the frame was sent and the page never saw it), after applying corrupt: each key is a dot path into F (array indices as numbers, e.g. updates.0.changes) whose value is replaced, a page-only change the server runner ignores. It routes by type: hello to noteHello, updates to applyResume while the replica has no attached client and to receiveUpdates otherwise, snapshot to applyReset, error to noteError, push-ok and push-stale to noteServerFrame.\n\nfault {fault: P, frame: F}: a frame no conforming server sends (a hello without caps, an older server's snapshot, an own entry in another form, a refusal the page could only earn by a non-conforming push), fed to P as-is by the web runner with the same routing. The server runner skips it; the real frame it stands in for, if any, is listed just before it with drop \"reply\".\n\ndetach {page, detach: true}: the page's socket closed; the web runner calls noteDetached and the server runner closes the attachment.\n\nsave {page, save: slot}: the web runner stores serializeForRecovery's copy, as JSON, under the slot. The server runner skips it.\n\nrestore {page, restore: slot, client}: a new replica for the page from the slot's copy with a fresh allocator id (restoreFromRecovery), as after a crash; the server runner drops the page's attachment uncleanly. A slot can be restored into another page while the first lives on, as a second tab reading the copy.\n\nchoose {page, choose: \"mine\"|\"theirs\", notChosen?}: the person answers the page's question; the web runner calls resolveQuestion and checks notChosen when the step gives it. The server runner skips it.\n\nsync404 {page, sync404: true}: an older server's sync route answered 404; the web runner calls noteSyncRoute404 and the server runner skips it.\n\npeer {peer: C, path, send: F}: a raw client named C, attached to path, sends F; the frames it is sent are discarded. The web runner skips it.\n\nevent {event, ...}: restart, crash, reap {path}, disk-write {path, text}, store-save {slot}, rewind {slot}, drop-lineage {path}, evict-receipt {client}, run by the server runner as the wire agreement's section 8 says. Pages detach before an event that closes attachments. The web runner skips it.\n\nexpect {page, ...}: the web runner checks only the keys listed. text is T; synced is S or null; base is {epoch, version} or null; queue is [[client, seq], ...] in order; nextSeq; held maps every held id (the key set is exact) to the fields listed for it (minted, sentUpTo, landedUpTo, landedEpoch, inherited); attachedClient; pendingReset; poisoned; question is null or {why, base, unknownOutcome, theirs?} with base true (some base), false (none) or the base text; stopped; needsReattach; outcome and viewChange (ChangeSet JSON or null) are those of the last operation a step ran on the page; push: null checks buildPushBatch builds nothing. The server runner skips it.\n\nexpect {server: {path, text, version, epoch, receipts, evict_floor?}}: the server runner checks the session's text, version and epoch, and the receipts map exactly. The web runner skips it.",
+{"format": "Shared protocol schedules for the document replica. Each one is a transcript between pages, raw peers and one chan-server, written by hand from the document wire and the replica's rules, and the fixture is a shared input for both halves: the web runner (web/packages/workspace-app/src/state/replica/replica.schedules.test.ts) drives the page half through the replica module, and chan-server's document-session tests will also run the server half against the real registry. The server runner rules below say what those tests do with each step. A schedule is {name, covers, files, ignore, steps}: covers states, in the present tense, the behaviours it exercises; files maps each workspace path to the text on disk before the first step; ignore lists the server frame types the server runner skips when it takes a page's next frame; steps run in order, one step per line.\n\nPlaceholders stand for values the server mints: \"@L<n>\" an epoch, \"@T<n>\" an mtime_ns. A placeholder binds where it is first seen, which is always a load or a server frame, is compared wherever it appears after, and distinct names bind distinct values.\n\nPages and paths. A load binds its page to the load's path. A save records the page's path with the slot, and a restore binds its page to the slot's path, so a copy restored into another page attaches to the path it was saved from.\n\nload {page, client, load: {path, content, mtime_ns?, authority_version, authority_epoch?, max_editable_bytes}}: the page reads the file (GET /api/fs) and builds a replica with that client id. Absent mtime_ns and authority_epoch keys are omitted, and authority_version is null when the read names no lineage. mtime_ns is absent when the platform reports no time for the file as a non-negative nanosecond count: when a schedule's first load of a path omits it, the server runner gives that file a time before 1970 before the first step. The server runner checks the read returns exactly these keys; the web runner checks the load is eligible and calls loadReplica.\n\nedit {page, edit: <ChangeSet JSON>}: a local edit of the page's current text, applied with applyLocalTransaction. The server runner skips it.\n\nattach {page, attach: Q, raw?}: the page attaches. Q is the replica's half of the query (client, epoch, version, base_sha256, snapshot, mtime_ns; path, w and h are the runner's), keys absent when absent, version and snapshot as numbers. The web runner checks beginAttach's query equals Q exactly; with raw: true Q is not what the page builds (base_sha256 missing, or not 64 hex digits in either case) and the web runner calls beginAttach without comparing. The server runner attaches with Q as written. A page's emitted frames must all have been matched before it attaches.\n\nsend {page, send: F, drop?: \"before-server\"}: the page's push. The web runner checks buildPushBatch equals F exactly, dropped or not; the server runner delivers F on the page's attachment unless it is dropped before the server.\n\nserver {server: P, frame: F, drop?: \"reply\", absent?: [key], corrupt?: {path: value}}: the next frame page P receives. Every attach is answered by hello before any other frame, and no server frame goes to a page without an attachment. The server runner takes P's next emitted frame, skipping ignore types, checks every key F lists equals the frame's (other keys are not compared), checks the absent keys are missing, and after an error frame checks the socket closed. The web runner feeds F unless drop is \"reply\" (the frame was sent and the page never saw it), after applying corrupt: each key is a dot path into F (array indices as numbers, e.g. updates.0.changes) whose value is replaced, a page-only change the server runner ignores. It routes by type: hello to noteHello, updates to applyResume while the replica has no attached client and to receiveUpdates otherwise, snapshot to applyReset, error to noteError, push-ok and push-stale to noteServerFrame.\n\nfault {fault: P, frame: F}: a frame no conforming server sends (a hello without caps, an older server's snapshot, an own entry in another form, a refusal the page could only earn by a non-conforming push), fed to P as-is by the web runner with the same routing. The server runner skips it; the real frame it stands in for, if any, is listed just before it with drop \"reply\".\n\ndetach {page, detach: true}: the page's socket closed; the web runner calls noteDetached and the server runner closes the attachment.\n\nsave {page, save: slot}: the web runner stores serializeForRecovery's copy, as JSON, under the slot. The server runner sends nothing; it records the page's path with the slot.\n\nrestore {page, restore: slot, client}: a new replica for the page from the slot's copy with a fresh allocator id (restoreFromRecovery), as after a crash; the server runner drops the page's attachment uncleanly and binds the page to the slot's path. A slot can be restored into another page while the first lives on, as a second tab reading the copy.\n\nchoose {page, choose: \"mine\"|\"theirs\", notChosen?}: the person answers the page's question; the web runner calls resolveQuestion and checks notChosen when the step gives it. The server runner skips it.\n\nsync404 {page, sync404: true}: an older server's sync route answered 404; the web runner calls noteSyncRoute404 and the server runner skips it.\n\npeer {peer: C, path, send: F}: a raw client named C, attached to path, sends F; the frames it is sent are discarded. The web runner skips it.\n\nevent {event, ...}, run by the server runner; the web runner skips it. restart: a clean stop, then a rebuild from the store. crash: all memory state dropped with no stop-time write, then a rebuild. Both close every attachment. reap {path}: with no attachment on the path, the session object is dropped as the reaper does. disk-write {path, text}: the file is written as another program would write it, and the reconcile a watcher event would start runs. store-save {slot}: the file and the editor-session store are saved under the slot. rewind {slot}: memory state is dropped as by a crash and the slot's file and store come back, so a page can name a version above the head. drop-lineage {path}: with no session on the path, its lineage record and tail are deleted; the file stays. evict-receipt {client}: that client's receipt is evicted as the bound would evict it, raising the eviction floor. Pages detach before restart, crash, rewind, reap and drop-lineage.\n\nexpect {page, ...}: the web runner checks only the keys listed. text is T; synced is S or null; base is {epoch, version} or null; queue is [[client, seq], ...] in order; nextSeq; held maps every held id (the key set is exact) to the fields listed for it (minted, sentUpTo, landedUpTo, landedEpoch, inherited); attachedClient; pendingReset; poisoned; question is null or {why, base, unknownOutcome, theirs?} with base true (some base), false (none) or the base text; stopped; needsReattach; outcome and viewChange (ChangeSet JSON or null) are those of the last operation a step ran on the page; push: null checks buildPushBatch builds nothing. The server runner skips it.\n\nexpect {server: {path, text, version, epoch, receipts, evict_floor?}}: the server runner checks the session's text, version and epoch, and the receipts map exactly. The web runner skips it.",
  "schedules": [
   {"name": "stop-hello-without-caps-then-older-snapshot",
-   "covers": ["v4 s3 noteHello: no lineage cap stops older-server","v4 s5 row 0: stopped ignores a snapshot before the malformed check","v4 s3 applyLocalTransaction: stopped edits are unnumbered","wire s5: a replica against an older server stops"],
+   "covers": ["a hello with no lineage cap stops older-server","stopped ignores a snapshot before the malformed check","stopped edits are unnumbered","a replica against an older server stops"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -17,7 +17,7 @@
     {"expect":{"page":"p1","outcome":"plain","text":"a\nb","queue":[],"synced":null,"push":null}}
    ]},
   {"name": "stop-sync-route-404",
-   "covers": ["v4 s3 noteSyncRoute404: stops older-server","v4 s3 stopping keeps T and drops base, S and the queue","v4 s3 noteHello and noteSyncRoute404 are no-ops when stopped"],
+   "covers": ["a sync route 404 stops older-server","stopping keeps T and drops base, S and the queue","noteHello and noteSyncRoute404 are no-ops when stopped"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -36,7 +36,7 @@
     {"expect":{"page":"p1","outcome":"ignored","stopped":"older-server","text":"a\nb"}}
    ]},
   {"name": "reset-malformed-keeps-pending",
-   "covers": ["v4 s5 malformed: a named snapshot without reset is resync and pendingReset stays","v4 s3 noteError: bad-seq is a mismatch","v4 s3 beginAttach: snapshot 1 beside the identity while pendingReset","v4 s5 row 6: queue empty adopts and clears the flags"],
+   "covers": ["a named snapshot without reset is resync and pendingReset stays","a bad-seq error is a mismatch","the attach asks snapshot=1 beside the identity while pendingReset","queue empty adopts and clears the flags"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -59,7 +59,7 @@
     {"expect":{"page":"p1","outcome":"adopted","pendingReset":false,"poisoned":false,"attachedClient":"c1","base":{"epoch":"@L1","version":0}}}
    ]},
   {"name": "reset-row1-crlf-snapshot",
-   "covers": ["v4 s5 row 1: a snapshot holding CR stops crlf with T kept","v4 s3 noteHello: a stop is never overwritten","wire s7: a peer's push can carry CR"],
+   "covers": ["a snapshot holding CR stops crlf with T kept","a stop is never overwritten","a peer's push can carry CR"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -81,7 +81,7 @@
     {"expect":{"page":"p2","stopped":"crlf","text":"a\nx"}}
    ]},
   {"name": "reset-row3-text-only-keep-mine",
-   "covers": ["v4 s5 row 3: a text-only copy asks no-base with base null","v4 s6 a text-only copy restores with base and S null","v4 s5 choice: Keep mine without a base pushes T under the fresh id","v4 s7 list: text-only Keep mine with the old id's receipt at 5","v5 A1: an inherited id drops on the allocator's confirmation"],
+   "covers": ["a text-only copy asks no-base with base null","a text-only copy restores with base and S null","Keep mine without a base pushes T under the fresh id","text-only Keep mine with the old id's receipt at 5","an inherited id drops on the allocator's confirmation"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -118,7 +118,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\n12345\nX","version":6,"epoch":"@L1","receipts":{"c1":5,"c2":1}}}}
    ]},
   {"name": "fork-live-replica-lost",
-   "covers": ["addendum rule 3: a hash that differs inside the tail is lost","v4 s5 row 4: lost asks with base null","v4 s3 beginAttach: base_sha256 is the hash of S","v4 s7 added: the fork at a reused (L, v+1) for a live replica"],
+   "covers": ["a hash that differs inside the tail is lost","lost asks with base null","a named attach's base_sha256 is the hash of S","the fork at a reused (L, v+1) for a live replica"],
    "files": {"a.md":"a"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -141,7 +141,7 @@
     {"expect":{"page":"p1","outcome":"asked","text":"abc","synced":null,"base":null,"queue":[],"question":{"why":"lost","base":false,"unknownOutcome":true,"theirs":{"epoch":"@L2","version":0,"text":"abd"}}}}
    ]},
   {"name": "fork-restored-copy-lost",
-   "covers": ["addendum rule 3: a hash that differs inside the tail is lost","v4 s5 row 4: lost asks with base null","v4 s6 restore keeps base and S and attaches the head run's id","v4 s7 added: the fork at a reused (L, v+1) for a restored copy"],
+   "covers": ["a hash that differs inside the tail is lost","lost asks with base null","restore keeps base and S and attaches the head run's id","the fork at a reused (L, v+1) for a restored copy"],
    "files": {"a.md":"a"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -168,7 +168,7 @@
     {"expect":{"page":"p1","outcome":"asked","text":"Xabc","synced":null,"queue":[],"question":{"why":"lost","base":false,"unknownOutcome":true,"theirs":{"epoch":"@L2","version":0,"text":"abd"}}}}
    ]},
   {"name": "gap-trims-receipt-and-repushes",
-   "covers": ["v4 s5 row 5: an unpoisoned gap with a valid receipt trims the queue","v4 s5 row 8: N == S rebuilds with the queue and pushes","v4 s5 outcome known: above a valid gap receipt did not land","v4 s7 list: both loss directions","v4 s2 receipts: an inherited id's receipt above minted is invalid","v4 s7 list: a stale copy whose id landed more","v4 s5 row 7: an unknown outcome asks","wire s2 rule 4: a version below the tail is gap"],
+   "covers": ["an unpoisoned gap with a valid receipt trims the queue","N == S rebuilds with the queue and pushes","above a valid gap receipt did not land","a push lost in both directions","an inherited id's receipt above minted is invalid","a stale copy whose id landed more","an unknown outcome asks","a version below the tail is gap"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -206,7 +206,7 @@
     {"expect":{"page":"p1","outcome":"asked","text":"a\nb","question":{"why":"unknown-outcome","base":"a\n","unknownOutcome":true,"theirs":{"epoch":"@L1","version":515,"text":"a\nbc"}}}}
    ]},
   {"name": "reset-row6-equal-text-adopts",
-   "covers": ["v4 s5 row 6: T == N adopts and drops the queue","v4 s2 nextSeq never goes down","wire s2 rule 1: an attach naming no epoch is first"],
+   "covers": ["T == N adopts and drops the queue","nextSeq never goes down","an attach naming no epoch is first"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -219,7 +219,7 @@
     {"expect":{"page":"p1","outcome":"adopted","text":"a\nb","synced":"a\nb","base":{"epoch":"@L1","version":0},"queue":[],"nextSeq":2}}
    ]},
   {"name": "poisoned-receipt-covers-queue-asks",
-   "covers": ["v4 s4.4 a corrupted own echo is a mismatch","v4 s4.1 pendingReset ignores live frames","v4 s5 row 5 needs not poisoned","v4 s5 row 7: poisoned asks unknown-outcome","v4 s7 list: a poisoned replica whose receipt covers its queue"],
+   "covers": ["a corrupted own echo is a mismatch","pendingReset ignores live frames","a poisoned replica trims nothing on a gap receipt","poisoned asks unknown-outcome","a poisoned replica whose receipt covers its queue"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -244,7 +244,7 @@
     {"expect":{"page":"p1","outcome":"asked","text":"a\nb","pendingReset":false,"poisoned":false,"question":{"why":"unknown-outcome","base":"a\n","unknownOutcome":true,"theirs":{"epoch":"@L1","version":2,"text":"Qa\nb"}}}}
    ]},
   {"name": "corrupted-own-echo-forced-reset-adopts",
-   "covers": ["v4 s4.4 a corrupted own echo is a mismatch","v4 s7 list: a corrupted own echo","v4 s3 buildPushBatch: nothing while pendingReset","v4 s5 row 6: T == N adopts a poisoned replica"],
+   "covers": ["a corrupted own echo is a mismatch","a corrupted own echo","nothing is pushed while pendingReset","T == N adopts a poisoned replica"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -265,7 +265,7 @@
     {"expect":{"page":"p1","outcome":"adopted","text":"a\nb","synced":"a\nb","base":{"epoch":"@L1","version":1},"queue":[],"pendingReset":false,"poisoned":false,"question":null}}
    ]},
   {"name": "lineage-sent-landed-zero-equal-text-pushes",
-   "covers": ["v5 A5: sent + lineage + landed 0 + N == S rebuilds and pushes","v4 s5 outcome known: a valid landed 0 under lineage","v4 s5 row 8","wire s2 rule 2: another epoch is lineage"],
+   "covers": ["sent + lineage + landed 0 + N == S rebuilds and pushes","a valid landed 0 under lineage is a known outcome","N == S rebuilds at N with the queue and pushes","an attach naming another epoch is lineage"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -290,7 +290,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\nb","version":1,"epoch":"@L2","receipts":{"c1":1}}}}
    ]},
   {"name": "question-lineage-then-new-lineage-landed-zero",
-   "covers": ["v4 s5 row 9: lineage asks with base S","v4 s5 row 2: a refresh reads landed in N's epoch","v4 s2 settling: asking settles no epoch","v4 s7 added: L1, a question, then L2 with landed 0 (no false question)","v4 s3 beginAttach: while asking the identity is theirs"],
+   "covers": ["lineage asks with base S","a refresh reads landed in N's epoch","a question settles no epoch","L1, a question, then L2 with landed 0 (no false question)","while asking, the attach names theirs"],
    "files": {"a.md":"a\nb\nc\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -322,7 +322,7 @@
     {"expect":{"page":"p1","outcome":"refreshed","text":"A\nb\nC1\n","question":{"why":"lineage","base":"A\nb\nc\n","unknownOutcome":false,"theirs":{"epoch":"@L3","version":0,"text":"A\nb\nC2\n"}},"held":{"c1":{"landedUpTo":1,"landedEpoch":"@L1"}}}}
    ]},
   {"name": "half-kept-lines-merges",
-   "covers": ["v4 s5 row 10: exactly half kept merges","v4 s5 row 12: a clean merge rebuilds at N with one update","v4 s5 row 12: earlier numbers stay retired","v4 s7 list: the 50% boundary"],
+   "covers": ["exactly half kept merges","a clean merge rebuilds at N with one update","earlier numbers stay retired","the 50% kept-lines boundary"],
    "files": {"a.md":"a\nb\nc\nd\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -339,7 +339,7 @@
     {"expect":{"server":{"path":"a.md","text":"A\nb\nX\nY\n","version":1,"epoch":"@L1","receipts":{"c1":2}}}}
    ]},
   {"name": "under-half-kept-lines-asks",
-   "covers": ["v4 s5 row 10: one line fewer than half asks mostly-replaced","v4 s7 list: the 50% boundary"],
+   "covers": ["one line fewer than half asks mostly-replaced","the 50% kept-lines boundary"],
    "files": {"a.md":"a\nb\nc\nd\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -352,7 +352,7 @@
     {"expect":{"page":"p1","outcome":"asked","text":"A\nb\nc\nd\n","synced":null,"queue":[],"question":{"why":"mostly-replaced","base":"a\nb\nc\nd\n","unknownOutcome":false,"theirs":{"epoch":"@L1","version":0,"text":"a\nX\nY\nZ\n"}}}}
    ]},
   {"name": "metric-sentinel-stripped-on-both-sides",
-   "covers": ["v5 A3: keptLines strips the trailing sentinel of S and N","v5 A3 pin: S a/b/blank/c/d, N a/b with LF, keeps 2 of 5 and asks"],
+   "covers": ["keptLines strips the trailing sentinel of S and N","S a/b/blank/c/d, N a/b with LF, keeps 2 of 5 and asks"],
    "files": {"a.md":"a\nb\n\nc\nd"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -365,7 +365,7 @@
     {"expect":{"page":"p1","outcome":"asked","text":"A\nb\n\nc\nd","question":{"why":"mostly-replaced","base":"a\nb\n\nc\nd","unknownOutcome":false}}}
    ]},
   {"name": "metric-newline-to-empty-asks",
-   "covers": ["v5 A3 pin: LF to empty keeps 0 of 1 and asks","v4 s5 line metric: lines of the empty text is 0"],
+   "covers": ["LF to empty keeps 0 of 1 and asks","lines of the empty text is 0"],
    "files": {"a.md":"\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -378,7 +378,7 @@
     {"expect":{"page":"p1","outcome":"asked","text":"x\n","question":{"why":"mostly-replaced","base":"\n","unknownOutcome":false,"theirs":{"epoch":"@L1","version":0,"text":""}}}}
    ]},
   {"name": "first-offline-edit-conflict-keep-mine-takes-tab-text",
-   "covers": ["v4 s5 row 11: a conflicting merge asks with base S","v6 B1: Keep mine takes T over theirs, a line only theirs added included","v4 s7 list: a genuine first offline edit"],
+   "covers": ["a conflicting merge asks with base S","Keep mine takes T over theirs, a line only theirs added included","a genuine first offline edit"],
    "files": {"a.md":"a\nb\nc\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -397,7 +397,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\nB1\nc\n","version":1,"epoch":"@L1","receipts":{"c1":2}}}}
    ]},
   {"name": "first-offline-edit-merge-equal-to-theirs-adopts",
-   "covers": ["v4 s5 row 12: R == N adopts and queues nothing","v4 s5 merge: two-sided clusters that agree take the common lines"],
+   "covers": ["R == N adopts and queues nothing","two-sided clusters that agree take the common lines"],
    "files": {"a.md":"a\nb\nc\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -410,7 +410,7 @@
     {"expect":{"page":"p1","outcome":"adopted","text":"a\nB\nc\nd\n","synced":"a\nB\nc\nd\n","base":{"epoch":"@L1","version":0},"queue":[],"nextSeq":2,"question":null}}
    ]},
   {"name": "merged-update-meets-touching-peer-asks-combine",
-   "covers": ["v4 s5 row 12: a clean merge rebuilds at N with one update","review F2: an update built from two texts is never mapped under a peer that touches a line it replaces","review F2: the touch asks combine with base S and theirs the frame applied, T kept and nothing committed"],
+   "covers": ["a clean merge rebuilds at N with one update","an update built from two texts is never mapped under a peer that touches a line it replaces","the touch asks combine with base S and theirs the frame applied, T kept and nothing committed"],
    "files": {"a.md":"a\nb\nc\nd\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -427,7 +427,7 @@
     {"expect":{"server":{"path":"a.md","text":"az\nb\nX\nY\n","version":1,"epoch":"@L1","receipts":{"q1":1}}}}
    ]},
   {"name": "merged-update-maps-under-a-peer-elsewhere-and-pushes",
-   "covers": ["v4 s5 row 12: a clean merge rebuilds at N with one update","review F2: a peer inside lines the built update keeps maps it like any update","wire s3 rule 4: a push not at the head is push-stale and keeps the socket"],
+   "covers": ["a clean merge rebuilds at N with one update","a peer inside lines the built update keeps maps it like any update","a push not at the head is push-stale and keeps the socket"],
    "files": {"a.md":"a\nb\nc\nd\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -451,7 +451,7 @@
     {"expect":{"server":{"path":"a.md","text":"A\nb\nXz\nY\n","version":2,"epoch":"@L1","receipts":{"c1":2,"q1":1}}}}
    ]},
   {"name": "push-stale-then-push-ok-in-place",
-   "covers": ["v4 s3 noteServerFrame: push-ok and push-stale in the base's epoch are no-ops","wire s3 rule 4: a push not at the head is push-stale and keeps the socket","v4 s4.4 a peer entry maps the queue","v4 s4.6 a peer-only frame raises no watermark","v4 s7 list: push-ok/push-stale in place"],
+   "covers": ["push-ok and push-stale in the base's epoch are no-ops","a push not at the head is push-stale and keeps the socket","a peer entry maps the queue","a peer-only frame raises no watermark","push-ok/push-stale in place"],
    "files": {"a.md":"ab"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -474,7 +474,7 @@
     {"expect":{"server":{"path":"a.md","text":"aYbX","version":2,"epoch":"@L1","receipts":{"c1":1,"q1":1}}}}
    ]},
   {"name": "resume-interleaved-restore-reattach",
-   "covers": ["v4 s4.4 stepping a resume of peer, own and peer entries","v4 s2 runs: a push carries the head run only","v4 s2 needsReattach after a run settles","v4 s6 restore numbers new edits under the fresh id","v5 A1: an inherited id drops on the allocator's confirmation","v4 s7 list: a resume with interleaved own and peer entries","v4 s7 list: restore plus offline edit plus resume with a re-attach between runs"],
+   "covers": ["stepping a resume of peer, own and peer entries","a push carries the head run only","needsReattach after a run settles","restore numbers new edits under the fresh id","an inherited id drops on the allocator's confirmation","a resume with interleaved own and peer entries","restore plus offline edit plus resume with a re-attach between runs"],
    "files": {"a.md":"ab"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -512,7 +512,7 @@
     {"expect":{"server":{"path":"a.md","text":"ZYaXbW","version":4,"epoch":"@L1","receipts":{"c1":1,"c2":1,"q1":2}}}}
    ]},
   {"name": "resume-empty-after-offline-edit-and-restart",
-   "covers": ["v4 s4.2 updates [] at the target is resumed","wire s2: the resume is always sent, possibly empty","addendum: the head's hash is computed when a session is built","v4 s7 list: an empty resume after offline edits and after a clean restart"],
+   "covers": ["an empty updates frame at the target is resumed","the resume is always sent, possibly empty","the head's hash is computed when a session is built","an empty resume after offline edits and after a clean restart"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -544,7 +544,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\nbc","version":2,"epoch":"@L1","receipts":{"c1":2}}}}
    ]},
   {"name": "mapped-empty-update-pushed-and-restored",
-   "covers": ["v4 s3 buildPushBatch: mapped-empty updates included","v4 s6 restore keeps empty queued updates","v4 s1 an empty update stays queued through its effect","v4 s7 list: a mapped-empty update pushed and restored"],
+   "covers": ["a push includes mapped-empty updates","restore keeps empty queued updates","an empty update stays queued through its effect","a mapped-empty update pushed and restored"],
    "files": {"a.md":"abc"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -572,7 +572,7 @@
     {"expect":{"server":{"path":"a.md","text":"acX","version":3,"epoch":"@L1","receipts":{"c1":2,"q1":1}}}}
    ]},
   {"name": "two-crashes-three-runs",
-   "covers": ["v4 s2 runs in restore order, three runs after two crashes","v4 s2 needsReattach between runs","v4 s2 attachments: a push needs the head run's id attached","v5 A1: inherited ids drop on the allocator's first confirmation","v4 s7 list: two crashes (three runs)"],
+   "covers": ["runs push in restore order, three runs after two crashes","needsReattach between runs","a push needs the head run's id attached","inherited ids drop on the allocator's first confirmation","two crashes (three runs)"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -616,7 +616,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\n123","version":3,"epoch":"@L1","receipts":{"c1":1,"c2":1,"c3":1}}}}
    ]},
   {"name": "stepwise-forms-equal-on-resume",
-   "covers": ["v4 s4.4 stepping one entry at a time makes the queued form a function of the log","v4 s4.4 an own echo equal to the head's form confirms","v4 s7 list: the reviewer's stepwise history, equal forms when stepped"],
+   "covers": ["stepping one entry at a time makes the queued form a function of the log","an own echo equal to the head's form confirms","a history whose stepped and composed forms differ gives equal forms when stepped"],
    "files": {"a.md":"ab"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -643,7 +643,7 @@
     {"expect":{"page":"p1","outcome":"resumed","text":"aZX","synced":"aZX","base":{"epoch":"@L1","version":3},"queue":[],"held":{"c1":{"landedUpTo":1},"c2":{}}}}
    ]},
   {"name": "composed-form-fault-is-mismatch",
-   "covers": ["v4 s4.4 an own echo in another form is a mismatch and nothing commits","v4 s7 list: the reviewer's history, mismatch when a fault frame carries the composed form","v4 s8: commit nothing before the whole frame passes"],
+   "covers": ["an own echo in another form is a mismatch and nothing commits","the same history is a mismatch when a fault frame carries the composed form","commit nothing before the whole frame passes"],
    "files": {"a.md":"ab"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -671,7 +671,7 @@
     {"expect":{"page":"p1","outcome":"mismatch","pendingReset":true,"poisoned":true,"attachedClient":null,"text":"aXb","synced":"ab","base":{"epoch":"@L1","version":0},"queue":[["c1",1]],"push":null,"held":{"c1":{"landedUpTo":0},"c2":{}}}}
    ]},
   {"name": "question-across-second-crash",
-   "covers": ["v4 s5 entering a question drops base, S and the queue","v4 s3 applyLocalTransaction: asking edits are unnumbered","v4 s6 a restored question attaches against theirs and asks again","v4 s4.5 a peer while asking advances theirs only","v5 A5: a peer while asking returns viewChange null","v6 B1: Keep mine takes T over theirs, a peer's change included","v4 s7 list: a question saved and restored across a second crash, with a local edit, a peer and a second attach while asking"],
+   "covers": ["entering a question drops base, S and the queue","edits while asking are unnumbered","a restored question attaches against theirs and asks again","a peer while asking advances theirs only","a peer while asking returns viewChange null","Keep mine takes T over theirs, a peer's change included","a question saved and restored across a second crash, with a local edit, a peer and a second attach while asking"],
    "files": {"a.md":"a\nb\nc\nd\ne\nf\ng\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -707,7 +707,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\nB1\nc\ndx\ne\nf\ng\n","version":2,"epoch":"@L1","receipts":{"c3":1,"q1":1}}}}
    ]},
   {"name": "withdrawal-by-local-edit",
-   "covers": ["v4 s5 withdrawal: a local edit making T == theirs adopts theirs","v4 s2 nextSeq never goes down","v4 s7 list: withdrawal by a local edit"],
+   "covers": ["a local edit making T == theirs adopts theirs","nextSeq never goes down","withdrawal by a local edit"],
    "files": {"a.md":"a\nb\nc\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -728,7 +728,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\nB2\nc\nd","version":1,"epoch":"@L1","receipts":{"c1":2}}}}
    ]},
   {"name": "withdrawal-by-peer",
-   "covers": ["v4 s5 withdrawal: a theirs refresh making T == theirs adopts theirs","v4 s4.5 a live peer while asking advances theirs","v4 s7 list: withdrawal by a peer"],
+   "covers": ["a theirs refresh making T == theirs adopts theirs","a live peer while asking advances theirs","withdrawal by a peer"],
    "files": {"a.md":"a\nb\nc\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -744,7 +744,7 @@
     {"expect":{"page":"p1","outcome":"withdrawn","question":null,"text":"a\nB1\nc\n","synced":"a\nB1\nc\n","base":{"epoch":"@L1","version":1},"queue":[]}}
    ]},
   {"name": "forced-reset-across-rewind-is-lost",
-   "covers": ["v4 s5 row 4: lost precedes everything after row 3","wire s2: snapshot=1 never changes lost","v4 s8: a forced reset keeps epoch and version","v4 s7 list: a forced reset after a mismatch across a rewind"],
+   "covers": ["lost is decided before receipts, poison and merges","snapshot=1 never changes lost","a forced reset keeps epoch and version","a forced reset after a mismatch across a rewind"],
    "files": {"a.md":"a"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -771,7 +771,7 @@
     {"expect":{"page":"p1","outcome":"asked","text":"abcX","pendingReset":false,"poisoned":false,"question":{"why":"lost","base":false,"unknownOutcome":true,"theirs":{"epoch":"@L2","version":0,"text":"ab"}}}}
    ]},
   {"name": "forced-reset-across-lineage-change-asks",
-   "covers": ["wire s2: snapshot=1 never changes lineage","v4 s5 row 7: poisoned asks unknown-outcome under lineage","v4 s7 list: a forced reset after a mismatch across a changed lineage"],
+   "covers": ["snapshot=1 never changes lineage","poisoned asks unknown-outcome under lineage","a forced reset after a mismatch across a changed lineage"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -794,7 +794,7 @@
     {"expect":{"page":"p1","outcome":"asked","text":"a\nb","pendingReset":false,"poisoned":false,"question":{"why":"unknown-outcome","base":"a\n","unknownOutcome":true,"theirs":{"epoch":"@L2","version":0,"text":"z\n"}}}}
    ]},
   {"name": "gap-landed-zero-after-lineage-change",
-   "covers": ["v4 s2 settling: a lineage change resets landedUpTo","v4 s2 receipts: a gap's landed is read in the snapshot's epoch","v4 s5 row 8 after a valid landed 0 under gap","v4 s7 list: a lineage change followed by a dropped send and a gap with landed 0"],
+   "covers": ["a lineage change resets landedUpTo","a gap's landed is read in the snapshot's epoch","N == S after a valid landed 0 under gap rebuilds and pushes","a lineage change followed by a dropped send and a gap with landed 0"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -829,7 +829,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\nbc","version":514,"epoch":"@L2","receipts":{"c1":2,"q1":513}}}}
    ]},
   {"name": "withdrawal-onto-same-epoch-keeps-watermark",
-   "covers": ["v4 s2 settling: an id already in E keeps its watermark","v4 s5 withdrawal onto the epoch the replica stood on","v4 s7 added: L1, a question, then a withdrawal onto L1 (watermark kept)"],
+   "covers": ["an id already in E keeps its watermark","withdrawal onto the epoch the replica stood on","L1, a question, then a withdrawal onto L1 (watermark kept)"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -861,7 +861,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\nbd","version":2,"epoch":"@L1","receipts":{"c1":3}}}}
    ]},
   {"name": "lost-refresh-while-asking-clears-base",
-   "covers": ["v4 s5 row 2: lost clears question.base","v4 s5 choice: Keep mine without a base keeps T","v4 s3 beginAttach: while asking the identity is theirs with theirs' hash","v4 s7 added: a lost refresh while asking clears question.base"],
+   "covers": ["lost clears question.base","Keep mine without a base keeps T","while asking, the attach names theirs with theirs' hash","a lost refresh while asking clears question.base"],
    "files": {"a.md":"a\nb\nc\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -900,7 +900,7 @@
     {"expect":{"server":{"path":"a.md","text":"A\nq\nC1\n","version":1,"epoch":"@L2","receipts":{"c1":3}}}}
    ]},
   {"name": "error-superseded-detaches",
-   "covers": ["wire s2: a named attach supersedes the older attachment of its client","v4 s3 noteError: superseded detaches only","v4 s6 restore attaches under the head run's id"],
+   "covers": ["a named attach supersedes the older attachment of its client","a superseded error detaches only","restore attaches under the head run's id"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -924,7 +924,7 @@
     {"expect":{"page":"p2","queue":[],"synced":"a\nb","held":{"c1":{"inherited":true,"landedUpTo":1},"c2":{"inherited":false}}}}
    ]},
   {"name": "error-bad-seq-poisons",
-   "covers": ["v4 s3 noteError: bad-seq detaches and is a mismatch","v4 s5 row 7: poisoned asks","wire s3 rule 3"],
+   "covers": ["a bad-seq error detaches and is a mismatch","a poisoned replica asks","a seq that is missing, out of range or not increasing is bad-seq"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -944,7 +944,7 @@
     {"expect":{"page":"p1","outcome":"asked","text":"a\nb","question":{"why":"unknown-outcome","base":"a\n","unknownOutcome":true,"theirs":{"epoch":"@L1","version":0,"text":"a\n"}}}}
    ]},
   {"name": "error-behind-receipt-poisons",
-   "covers": ["v4 s3 noteError: behind-receipt detaches and is a mismatch","v4 s5 row 6: T == N adopts a poisoned replica","wire s3 rule 5"],
+   "covers": ["a behind-receipt error detaches and is a mismatch","T == N adopts a poisoned replica","a push at the head whose first seq is at or below the receipt is behind-receipt"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -966,7 +966,7 @@
     {"expect":{"page":"p1","outcome":"adopted","text":"a\nb","synced":"a\nb","base":{"epoch":"@L1","version":1},"queue":[],"pendingReset":false,"poisoned":false}}
    ]},
   {"name": "rewind-inside-common-history-resumes",
-   "covers": ["addendum rule 3: a matching hash inside the tail resumes","v4 s7 added: a rewind inside common history (hash matches, resume)"],
+   "covers": ["a matching hash inside the tail resumes","a rewind inside common history (hash matches, resume)"],
    "files": {"a.md":"a"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -987,7 +987,7 @@
     {"expect":{"page":"p1","outcome":"resumed","text":"abd","synced":"abd","base":{"epoch":"@L1","version":2}}}
    ]},
   {"name": "raw-attach-missing-and-malformed-hash",
-   "covers": ["addendum: a named attach naming epoch and version without base_sha256 is attach-failed","addendum: a malformed base_sha256 is attach-failed","v4 s3 noteError: other reasons detach only","v4 s7 added: a raw named attach with base_sha256 missing and with it malformed"],
+   "covers": ["a named attach naming epoch and version without base_sha256 is attach-failed","a malformed base_sha256 is attach-failed","other error reasons detach only","a raw named attach with base_sha256 missing and with it malformed"],
    "files": {"a.md":"a"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1010,7 +1010,7 @@
     {"expect":{"page":"p1","outcome":"resumed","attachedClient":"c1"}}
    ]},
   {"name": "pre-attach-save-restore-then-attach",
-   "covers": ["v4 s6 a pre-attach copy restores at version 0 with base null and its token","v4 s5 outcome known: landed 0 under first","v4 s5 row 8","v5 A1: the inherited id stays until the allocator confirms","v4 s7 added: a save, crash and restore before the first attach, then the attach","v4 s7 added: a pre-attach inherited-id restore answered first with landed 0"],
+   "covers": ["a pre-attach copy restores at version 0 with base null and its token","landed 0 under first is a known outcome","N == S rebuilds at N with the queue and pushes","the inherited id stays until the allocator confirms","a save, crash and restore before the first attach, then the attach","a pre-attach inherited-id restore answered first with landed 0"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1029,7 +1029,7 @@
     {"expect":{"page":"p1","queue":[],"synced":"a\nb","held":{"c1":{"inherited":true,"landedUpTo":1},"c2":{"landedUpTo":0}}}}
    ]},
   {"name": "pre-attach-restore-first-landed-one-asks",
-   "covers": ["v4 s5 outcome: a positive receipt under first leaves possibly sent updates unknown","v4 s5 row 7","v4 s8: row 5 never trims on first","v4 s7 added: a pre-attach inherited-id restore answered first with landed 1"],
+   "covers": ["a positive receipt under first leaves possibly sent updates unknown","an unknown outcome asks unknown-outcome","a positive receipt under first trims nothing from the queue","a pre-attach inherited-id restore answered first with landed 1"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1052,7 +1052,7 @@
     {"expect":{"page":"p1","outcome":"asked","text":"a\nbX","question":{"why":"unknown-outcome","base":"a\n","unknownOutcome":true,"theirs":{"epoch":"@L1","version":1,"text":"a\nb"}}}}
    ]},
   {"name": "pre-attach-inherited-id-held-until-allocator-lands",
-   "covers": ["v5 A1: an inherited id is fenced only by the allocator's confirmation","v4 s4.4 an own entry that is not the queue head is a mismatch","v4 s5 row 6: the forced snapshot adopts T == N once","v4 s7 added: a pre-attach inherited id kept held after its first epoch until the allocator lands"],
+   "covers": ["an inherited id is fenced only by the allocator's confirmation","an own entry that is not the queue head is a mismatch","the forced snapshot adopts T == N once","a pre-attach inherited id kept held after its first epoch until the allocator lands"],
    "files": {"a.md":"a\nb\nc\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1095,7 +1095,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\nB1\nc\nd","version":2,"epoch":"@L1","receipts":{"c1":2,"c2":2}}}}
    ]},
   {"name": "resume-guards-target-identity",
-   "covers": ["v4 s4 no target identity answers resync","v4 s4.2 a resume must start at the target version","v4 s4.2 a resume starting below the target is resync even when it reaches past","v4 s4.3 a live frame entirely at or below the target is ignored","v4 s4.3 a live frame starting below the target skips the taken prefix","v4 s7 added: a resume starting below the target whose entries reach past it"],
+   "covers": ["no target identity answers resync","a resume must start at the target version","a resume starting below the target is resync even when it reaches past","a live frame entirely at or below the target is ignored","a live frame starting below the target skips the taken prefix","a resume starting below the target whose entries reach past it"],
    "files": {"a.md":"a"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1132,8 +1132,8 @@
     {"fault":"p1","frame":{"type":"updates","version":1,"epoch":"@L1","updates":[{"clientID":"q1","changes":[2,[0,"c"]],"seq":2},{"clientID":"q1","changes":[3,[0,"d"]],"seq":3}]}},
     {"expect":{"page":"p1","outcome":"applied","synced":"abcd","text":"abcd","base":{"epoch":"@L1","version":3}}}
    ]},
-  {"name": "a1-delayed-push-of-inherited-id",
-   "covers": ["v5 A1: a saved epoch does not fence a delayed push; the inherited id stays held","v4 s4.4 an own entry that is not the queue head is a mismatch","v4 s5 row 9: lineage asks","v4 s5 row 6: the forced snapshot adopts T == N once","v5 A1: dropped on the allocator's first confirmation"],
+  {"name": "delayed-push-of-inherited-id",
+   "covers": ["a saved epoch does not fence a delayed push; the inherited id stays held","an own entry that is not the queue head is a mismatch","a lineage answer asks","the forced snapshot adopts T == N once","the inherited id drops on the allocator's first confirmation"],
    "files": {"a.md":"a"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1182,8 +1182,8 @@
     {"expect":{"page":"p1","text":"aXY","held":{"cB":{"landedUpTo":2,"landedEpoch":"@L2"}}}},
     {"expect":{"server":{"path":"a.md","text":"aXY","version":2,"epoch":"@L2","receipts":{"cA":2,"cB":2}}}}
    ]},
-  {"name": "a1-inherited-id-retained-over-restores",
-   "covers": ["v5 A1: an inherited id survives two further restores","v5 A1: one held id per crash until a confirmation","v5 A1: dropped on the allocator's first confirmation"],
+  {"name": "inherited-id-retained-over-restores",
+   "covers": ["an inherited id survives two further restores","one held id per crash until a confirmation","the inherited id drops on the allocator's first confirmation"],
    "files": {"a.md":"a"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1216,8 +1216,8 @@
     {"server":"p1","frame":{"type":"push-ok","version":2,"epoch":"@L1"}},
     {"expect":{"page":"p1","text":"abc","queue":[],"held":{"c4":{"landedUpTo":1,"landedEpoch":"@L1"}}}}
    ]},
-  {"name": "a2-equal-text-fork-mismatch-asks",
-   "covers": ["v5 A2: an equal-text fork inside the tail resumes and the exact own comparison catches it","v4 s4.4 own echo comparison for inherited ids","v4 s5 row 7: poisoned asks with T preserved","v5 A2: nothing is pushed automatically"],
+  {"name": "equal-text-fork-mismatch-asks",
+   "covers": ["an equal-text fork inside the tail resumes and the exact own comparison catches it","own echo comparison for inherited ids","poisoned asks with T preserved","nothing is pushed automatically"],
    "files": {"a.md":"a"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1256,8 +1256,8 @@
     {"server":"p1","frame":{"type":"snapshot","doc":"aaXa","version":3,"epoch":"@L1","reset":"gap","landed":1}},
     {"expect":{"page":"p1","outcome":"asked","text":"aXa","push":null,"question":{"why":"unknown-outcome","base":"aa","unknownOutcome":true,"theirs":{"epoch":"@L1","version":3,"text":"aaXa"}}}}
    ]},
-  {"name": "a4-crlf-peer-live-frame",
-   "covers": ["v5 A4: a peer CR in a live frame stops crlf atomically, T kept","v5 A4 pin: a valid peer entry before the CR entry commits nothing"],
+  {"name": "crlf-peer-live-frame",
+   "covers": ["a peer CR in a live frame stops crlf atomically, T kept","a valid peer entry before the CR entry commits nothing"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1271,8 +1271,8 @@
     {"server":"p1","frame":{"type":"updates","version":0,"epoch":"@L1","updates":[{"clientID":"q1","changes":[[0,"b"],2],"seq":1},{"clientID":"q1","changes":[2,[0,"\r"],1],"seq":2}]}},
     {"expect":{"page":"p1","outcome":"stopped","stopped":"crlf","text":"a\nx","synced":null,"base":null,"queue":[],"push":null,"held":{"c1":{"landedUpTo":0}}}}
    ]},
-  {"name": "a4-crlf-peer-resume",
-   "covers": ["v5 A4: a peer CR in a resume stops crlf atomically, T kept","v5 A4 pin: the own echo and valid peer entry before the CR entry commit nothing"],
+  {"name": "crlf-peer-resume",
+   "covers": ["a peer CR in a resume stops crlf atomically, T kept","the own echo and valid peer entry before the CR entry commit nothing"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1292,8 +1292,8 @@
     {"server":"p1","frame":{"type":"updates","version":0,"epoch":"@L1","updates":[{"clientID":"c1","changes":[2,[0,"x"]],"seq":1},{"clientID":"q1","changes":[[0,"b"],3],"seq":1},{"clientID":"q1","changes":[2,[0,"\r"],2],"seq":2}]}},
     {"expect":{"page":"p1","outcome":"stopped","stopped":"crlf","text":"a\nx","synced":null,"base":null,"queue":[],"held":{"c1":{"landedUpTo":0}}}}
    ]},
-  {"name": "a4-crlf-peer-while-asking",
-   "covers": ["v5 A4: a peer CR refreshing theirs stops crlf atomically, T kept","v5 A4 pin: a valid peer entry before the CR entry commits nothing"],
+  {"name": "crlf-peer-while-asking",
+   "covers": ["a peer CR refreshing theirs stops crlf atomically, T kept","a valid peer entry before the CR entry commits nothing"],
    "files": {"a.md":"a\nb\nc\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1312,7 +1312,7 @@
     {"expect":{"page":"p1","outcome":"stopped","stopped":"crlf","text":"a\nB1\nc\n","synced":null,"base":null,"queue":[],"question":null,"push":null}}
    ]},
   {"name": "keep-mine-takes-tab-text-loss-history",
-   "covers": ["v6 B1: Keep mine takes T over theirs whatever the question","v6 B1 why: a merge resolved to mine can drop a line neither side removed","v4 s5 row 11: a conflicting merge asks with base S"],
+   "covers": ["Keep mine takes T over theirs whatever the question","a merge resolved to mine can drop a line neither side removed","a conflicting merge asks with base S"],
    "files": {"a.md":"X\n\na"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1332,7 +1332,7 @@
     {"expect":{"page":"p1","text":"X\n\nam","synced":"X\n\nam","queue":[]}}
    ]},
   {"name": "keep-mine-takes-tab-text-doubling-history",
-   "covers": ["v6 B1: Keep mine takes T over theirs whatever the question","v6 B1 why: a merge resolved to mine can bring back an edit that already landed","v4 s4.4 an own entry that is not the queue head is a mismatch","v4 s2 receipts: an inherited id's receipt above minted is invalid","v4 s5 row 7: poisoned asks unknown-outcome","v4 s2 needsReattach between runs"],
+   "covers": ["Keep mine takes T over theirs whatever the question","a merge resolved to mine can bring back an edit that already landed","an own entry that is not the queue head is a mismatch","an inherited id's receipt above minted is invalid","poisoned asks unknown-outcome","needsReattach between runs"],
    "files": {"a.md":"\na"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1374,7 +1374,7 @@
     {"expect":{"page":"p1","text":"\naX","synced":"\naX","queue":[]}}
    ]},
   {"name": "crash-after-acked-push-resumes",
-   "covers": ["wire s8 event crash: every attachment closes and the session rebuilds from the store","wire s4: a crash never turns a held receipt into a missing one","addendum: the head's hash is computed when a session is built","addendum rule 3: a matching hash inside the tail resumes","v4 s4.2 updates: [] at the target answers the attach"],
+   "covers": ["a crash closes every attachment and rebuilds the session from the store","a crash never turns a held receipt into a missing one","the head's hash is computed when a session is built","a matching hash inside the tail resumes","an empty updates frame at the target answers the attach"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1403,7 +1403,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\nbc","version":2,"epoch":"@L1","receipts":{"c1":2}}}}
    ]},
   {"name": "evict-receipt-at-or-above-floor-landed-zero-asks",
-   "covers": ["wire s4: no receipt and an attach at or above the eviction floor answer landed 0","wire s4 cost: an evicted client with unanswered pushes is told 0 and asks","v4 s2 receipts: a number below the watermark is unknown","v4 s5 row 7: an unknown outcome asks","wire s8 event evict-receipt","wire s2 rule 4: a version below the tail is gap"],
+   "covers": ["no receipt and an attach at or above the eviction floor answer landed 0","an evicted client with unanswered pushes is told 0 and asks","a number below the watermark is unknown","an unknown outcome asks","evicting a receipt raises the eviction floor","a version below the tail is gap"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1431,7 +1431,7 @@
     {"expect":{"server":{"path":"a.md","text":"a\nb","version":514,"epoch":"@L1","receipts":{"q1":513},"evict_floor":1}}}
    ]},
   {"name": "evict-receipt-below-floor-landed-unknown-asks",
-   "covers": ["wire s4: an attach below the eviction floor answers landed unknown","v4 s5 row 7: an unknown outcome asks","wire s8 event evict-receipt","v4 s7 list: applied with the echo lost (receipt advanced)","wire s2 rule 4: a version below the tail is gap"],
+   "covers": ["an attach below the eviction floor answers landed unknown","an unknown outcome asks","evicting a receipt raises the eviction floor","a push applied with the echo lost advances the receipt","a version below the tail is gap"],
    "files": {"a.md":"a\n"},
    "ignore": ["cursor","cursor-gone","flush","conflict"],
    "steps": [
@@ -1461,5 +1461,229 @@
     {"server":"p1","frame":{"type":"snapshot","doc":"a\nbc","version":515,"epoch":"@L1","reset":"gap","landed":"unknown"}},
     {"expect":{"page":"p1","outcome":"asked","text":"a\nbcd","synced":null,"base":null,"queue":[],"question":{"why":"unknown-outcome","base":"a\nb","unknownOutcome":true,"theirs":{"epoch":"@L1","version":515,"text":"a\nbc"}}}},
     {"expect":{"server":{"path":"a.md","text":"a\nbc","version":515,"epoch":"@L1","receipts":{"q1":513},"evict_floor":2}}}
+   ]},
+  {"name": "load-naming-lineage-resumes",
+   "covers": ["a read while a session is loaded names its lineage, version and file time","a load naming a lineage starts with S = T = content at that base","its first attach names epoch, version and the hash of S, and resumes"],
+   "files": {"a.md":"a\n"},
+   "ignore": ["cursor","cursor-gone","flush","conflict"],
+   "steps": [
+    {"page":"p1","client":"c1","load":{"path":"a.md","content":"a\n","mtime_ns":"@T1","authority_version":null,"max_editable_bytes":2097152}},
+    {"page":"p1","attach":{"client":"c1","mtime_ns":"@T1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"a\n","version":0,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"adopted","text":"a\n","synced":"a\n","base":{"epoch":"@L1","version":0}}},
+    {"page":"p2","client":"c2","load":{"path":"a.md","content":"a\n","mtime_ns":"@T1","authority_version":0,"authority_epoch":"@L1","max_editable_bytes":2097152}},
+    {"expect":{"page":"p2","text":"a\n","synced":"a\n","base":{"epoch":"@L1","version":0},"queue":[],"question":null,"attachedClient":null}},
+    {"page":"p2","edit":[2,[0,"b"]]},
+    {"page":"p2","attach":{"client":"c2","epoch":"@L1","version":0,"base_sha256":"87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7"}},
+    {"server":"p2","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p2","frame":{"type":"updates","version":0,"epoch":"@L1","updates":[]}},
+    {"expect":{"page":"p2","outcome":"resumed","attachedClient":"c2","queue":[["c2",1]]}},
+    {"page":"p2","send":{"type":"push","version":0,"epoch":"@L1","updates":[{"clientID":"c2","changes":[2,[0,"b"]],"seq":1}]}},
+    {"server":"p2","frame":{"type":"updates","version":0,"epoch":"@L1","updates":[{"clientID":"c2","changes":[2,[0,"b"]],"seq":1}]}},
+    {"server":"p2","frame":{"type":"push-ok","version":1,"epoch":"@L1"}},
+    {"server":"p1","frame":{"type":"updates","version":0,"epoch":"@L1","updates":[{"clientID":"c2","changes":[2,[0,"b"]],"seq":1}]}},
+    {"expect":{"page":"p1","outcome":"applied","text":"a\nb","synced":"a\nb","base":{"epoch":"@L1","version":1}}},
+    {"expect":{"page":"p2","text":"a\nb","synced":"a\nb","base":{"epoch":"@L1","version":1},"queue":[]}},
+    {"expect":{"server":{"path":"a.md","text":"a\nb","version":1,"epoch":"@L1","receipts":{"c2":1}}}}
+   ]},
+  {"name": "load-without-file-time-attaches-first",
+   "covers": ["a read of a file the platform reports no time for omits mtime_ns","the first attach then carries no mtime_ns and is answered first","N == S rebuilds at N with the queue and pushes"],
+   "files": {"a.md":"a\n"},
+   "ignore": ["cursor","cursor-gone","flush","conflict"],
+   "steps": [
+    {"page":"p1","client":"c1","load":{"path":"a.md","content":"a\n","authority_version":null,"max_editable_bytes":2097152}},
+    {"page":"p1","edit":[2,[0,"b"]]},
+    {"page":"p1","attach":{"client":"c1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"a\n","version":0,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"push","text":"a\nb","synced":"a\n","base":{"epoch":"@L1","version":0},"queue":[["c1",1]]}},
+    {"page":"p1","send":{"type":"push","version":0,"epoch":"@L1","updates":[{"clientID":"c1","changes":[2,[0,"b"]],"seq":1}]}},
+    {"server":"p1","frame":{"type":"updates","version":0,"epoch":"@L1","updates":[{"clientID":"c1","changes":[2,[0,"b"]],"seq":1}]}},
+    {"server":"p1","frame":{"type":"push-ok","version":1,"epoch":"@L1"}},
+    {"expect":{"page":"p1","text":"a\nb","synced":"a\nb","base":{"epoch":"@L1","version":1},"queue":[]}},
+    {"expect":{"server":{"path":"a.md","text":"a\nb","version":1,"epoch":"@L1","receipts":{"c1":1}}}}
+   ]},
+  {"name": "moved-line-merge-would-duplicate-asks",
+   "covers": ["a merge that changes how many copies of a line S, T and N all hold equally is a conflict","both sides move the one a to different places; taking both moves would hold it twice","T is kept, theirs is N, and nothing is pushed"],
+   "files": {"a.md":"a\nb\nc\nd\ne"},
+   "ignore": ["cursor","cursor-gone","flush","conflict"],
+   "steps": [
+    {"page":"p1","client":"c1","load":{"path":"a.md","content":"a\nb\nc\nd\ne","mtime_ns":"@T1","authority_version":null,"max_editable_bytes":2097152}},
+    {"page":"p1","edit":[[2],4,[0,"a",""],3]},
+    {"event":"disk-write","path":"a.md","text":"b\nc\nd\ne\na"},
+    {"page":"p1","attach":{"client":"c1","mtime_ns":"@T1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"b\nc\nd\ne\na","version":0,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"asked","text":"b\nc\na\nd\ne","synced":null,"base":null,"queue":[],"attachedClient":"c1","push":null,"question":{"why":"conflict","base":"a\nb\nc\nd\ne","unknownOutcome":false,"theirs":{"epoch":"@L1","version":0,"text":"b\nc\nd\ne\na"}}}},
+    {"expect":{"server":{"path":"a.md","text":"b\nc\nd\ne\na","version":0,"epoch":"@L1","receipts":{}}}}
+   ]},
+  {"name": "moved-line-merge-would-duplicate-swapped-asks",
+   "covers": ["a merge that changes how many copies of a line S, T and N all hold equally is a conflict","the duplicating moves with T and N swapped ask the same","T is kept, theirs is N, and nothing is pushed"],
+   "files": {"a.md":"a\nb\nc\nd\ne"},
+   "ignore": ["cursor","cursor-gone","flush","conflict"],
+   "steps": [
+    {"page":"p1","client":"c1","load":{"path":"a.md","content":"a\nb\nc\nd\ne","mtime_ns":"@T1","authority_version":null,"max_editable_bytes":2097152}},
+    {"page":"p1","edit":[[2],7,[0,"","a"]]},
+    {"event":"disk-write","path":"a.md","text":"b\nc\na\nd\ne"},
+    {"page":"p1","attach":{"client":"c1","mtime_ns":"@T1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"b\nc\na\nd\ne","version":0,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"asked","text":"b\nc\nd\ne\na","synced":null,"base":null,"queue":[],"attachedClient":"c1","push":null,"question":{"why":"conflict","base":"a\nb\nc\nd\ne","unknownOutcome":false,"theirs":{"epoch":"@L1","version":0,"text":"b\nc\na\nd\ne"}}}},
+    {"expect":{"server":{"path":"a.md","text":"b\nc\na\nd\ne","version":0,"epoch":"@L1","receipts":{}}}}
+   ]},
+  {"name": "moved-line-merge-would-lose-asks",
+   "covers": ["a merge that changes how many copies of a line S, T and N all hold equally is a conflict","each side moves a different a to the middle; taking both moves would hold one a where all three hold two","T is kept, theirs is N, and nothing is pushed"],
+   "files": {"a.md":"a\nb\nc\nd\ne\na"},
+   "ignore": ["cursor","cursor-gone","flush","conflict"],
+   "steps": [
+    {"page":"p1","client":"c1","load":{"path":"a.md","content":"a\nb\nc\nd\ne\na","mtime_ns":"@T1","authority_version":null,"max_editable_bytes":2097152}},
+    {"page":"p1","edit":[[2],4,[0,"a",""],5]},
+    {"event":"disk-write","path":"a.md","text":"a\nb\nc\na\nd\ne"},
+    {"page":"p1","attach":{"client":"c1","mtime_ns":"@T1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"a\nb\nc\na\nd\ne","version":0,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"asked","text":"b\nc\na\nd\ne\na","synced":null,"base":null,"queue":[],"attachedClient":"c1","push":null,"question":{"why":"conflict","base":"a\nb\nc\nd\ne\na","unknownOutcome":false,"theirs":{"epoch":"@L1","version":0,"text":"a\nb\nc\na\nd\ne"}}}},
+    {"expect":{"server":{"path":"a.md","text":"a\nb\nc\na\nd\ne","version":0,"epoch":"@L1","receipts":{}}}}
+   ]},
+  {"name": "moved-line-merge-would-lose-swapped-asks",
+   "covers": ["a merge that changes how many copies of a line S, T and N all hold equally is a conflict","the losing moves with T and N swapped ask the same","T is kept, theirs is N, and nothing is pushed"],
+   "files": {"a.md":"a\nb\nc\nd\ne\na"},
+   "ignore": ["cursor","cursor-gone","flush","conflict"],
+   "steps": [
+    {"page":"p1","client":"c1","load":{"path":"a.md","content":"a\nb\nc\nd\ne\na","mtime_ns":"@T1","authority_version":null,"max_editable_bytes":2097152}},
+    {"page":"p1","edit":[6,[0,"a",""],3,[2]]},
+    {"event":"disk-write","path":"a.md","text":"b\nc\na\nd\ne\na"},
+    {"page":"p1","attach":{"client":"c1","mtime_ns":"@T1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"b\nc\na\nd\ne\na","version":0,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"asked","text":"a\nb\nc\na\nd\ne","synced":null,"base":null,"queue":[],"attachedClient":"c1","push":null,"question":{"why":"conflict","base":"a\nb\nc\nd\ne\na","unknownOutcome":false,"theirs":{"epoch":"@L1","version":0,"text":"b\nc\na\nd\ne\na"}}}},
+    {"expect":{"server":{"path":"a.md","text":"b\nc\na\nd\ne\na","version":0,"epoch":"@L1","receipts":{}}}}
+   ]},
+  {"name": "merged-update-meets-matching-peer-adopts",
+   "covers": ["a peer that touches a built update and leaves the server's text equal to T adopts it with nothing asked","the adopt changes no view and drops the queue; earlier numbers stay retired","the replica pushes again without a question"],
+   "files": {"a.md":"a\nb\nc\nd\n"},
+   "ignore": ["cursor","cursor-gone","flush","conflict"],
+   "steps": [
+    {"page":"p1","client":"c1","load":{"path":"a.md","content":"a\nb\nc\nd\n","mtime_ns":"@T1","authority_version":null,"max_editable_bytes":2097152}},
+    {"page":"p1","edit":[[1,"A"],7]},
+    {"event":"disk-write","path":"a.md","text":"a\nb\nX\nY\n"},
+    {"page":"p1","attach":{"client":"c1","mtime_ns":"@T1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"a\nb\nX\nY\n","version":0,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"merged","text":"A\nb\nX\nY\n","synced":"a\nb\nX\nY\n","base":{"epoch":"@L1","version":0},"queue":[["c1",2]],"nextSeq":3}},
+    {"peer":"q1","path":"a.md","send":{"type":"push","version":0,"epoch":"@L1","updates":[{"clientID":"q1","changes":[[1,"A"],7],"seq":1}]}},
+    {"server":"p1","frame":{"type":"updates","version":0,"epoch":"@L1","updates":[{"clientID":"q1","changes":[[1,"A"],7],"seq":1}]}},
+    {"expect":{"page":"p1","viewChange":null,"question":null,"text":"A\nb\nX\nY\n","synced":"A\nb\nX\nY\n","base":{"epoch":"@L1","version":1},"queue":[],"attachedClient":"c1","push":null}},
+    {"page":"p1","edit":[8,[0,"z"]]},
+    {"expect":{"page":"p1","outcome":"queued","queue":[["c1",3]]}},
+    {"page":"p1","send":{"type":"push","version":1,"epoch":"@L1","updates":[{"clientID":"c1","changes":[8,[0,"z"]],"seq":3}]}},
+    {"server":"p1","frame":{"type":"updates","version":1,"epoch":"@L1","updates":[{"clientID":"c1","changes":[8,[0,"z"]],"seq":3}]}},
+    {"server":"p1","frame":{"type":"push-ok","version":2,"epoch":"@L1"}},
+    {"expect":{"server":{"path":"a.md","text":"A\nb\nX\nY\nz","version":2,"epoch":"@L1","receipts":{"c1":3,"q1":1}}}}
+   ]},
+  {"name": "restored-merged-update-meets-matching-peer-adopts",
+   "covers": ["a restored built update resumed with a touching peer that leaves the server's text equal to T adopts it with nothing asked","the adopt changes no view and drops the queue"],
+   "files": {"a.md":"a\nb\nc\nd\n"},
+   "ignore": ["cursor","cursor-gone","flush","conflict"],
+   "steps": [
+    {"page":"p1","client":"c1","load":{"path":"a.md","content":"a\nb\nc\nd\n","mtime_ns":"@T1","authority_version":null,"max_editable_bytes":2097152}},
+    {"page":"p1","edit":[[1,"A"],7]},
+    {"event":"disk-write","path":"a.md","text":"a\nb\nX\nY\n"},
+    {"page":"p1","attach":{"client":"c1","mtime_ns":"@T1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"a\nb\nX\nY\n","version":0,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"merged","text":"A\nb\nX\nY\n","synced":"a\nb\nX\nY\n","base":{"epoch":"@L1","version":0},"queue":[["c1",2]],"nextSeq":3}},
+    {"page":"p1","save":"copy"},
+    {"page":"p1","detach":true},
+    {"peer":"q1","path":"a.md","send":{"type":"push","version":0,"epoch":"@L1","updates":[{"clientID":"q1","changes":[[1,"A"],7],"seq":1}]}},
+    {"page":"p1","restore":"copy","client":"c2"},
+    {"expect":{"page":"p1","text":"A\nb\nX\nY\n","synced":"a\nb\nX\nY\n","base":{"epoch":"@L1","version":0},"queue":[["c1",2]],"held":{"c1":{"inherited":true},"c2":{"inherited":false}}}},
+    {"page":"p1","attach":{"client":"c1","epoch":"@L1","version":0,"base_sha256":"2c25bf585999e847ccc75cade7d2e35ef365fbfcd9cbcc266304e4a21d4f1ff2"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"updates","version":0,"epoch":"@L1","updates":[{"clientID":"q1","changes":[[1,"A"],7],"seq":1}]}},
+    {"expect":{"page":"p1","viewChange":null,"question":null,"text":"A\nb\nX\nY\n","synced":"A\nb\nX\nY\n","base":{"epoch":"@L1","version":1},"queue":[],"attachedClient":"c1","push":null}},
+    {"expect":{"server":{"path":"a.md","text":"A\nb\nX\nY\n","version":1,"epoch":"@L1","receipts":{"q1":1}}}}
+   ]},
+  {"name": "restored-merged-update-meets-touching-peer-asks-unknown",
+   "covers": ["a restored built update resumed with a touching peer asks combine with T kept","an inherited head whose number may have been sent leaves the outcome unknown"],
+   "files": {"a.md":"a\nb\nc\nd\n"},
+   "ignore": ["cursor","cursor-gone","flush","conflict"],
+   "steps": [
+    {"page":"p1","client":"c1","load":{"path":"a.md","content":"a\nb\nc\nd\n","mtime_ns":"@T1","authority_version":null,"max_editable_bytes":2097152}},
+    {"page":"p1","edit":[[1,"A"],7]},
+    {"event":"disk-write","path":"a.md","text":"a\nb\nX\nY\n"},
+    {"page":"p1","attach":{"client":"c1","mtime_ns":"@T1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"a\nb\nX\nY\n","version":0,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"merged","text":"A\nb\nX\nY\n","synced":"a\nb\nX\nY\n","base":{"epoch":"@L1","version":0},"queue":[["c1",2]],"nextSeq":3}},
+    {"page":"p1","save":"copy"},
+    {"page":"p1","detach":true},
+    {"peer":"q1","path":"a.md","send":{"type":"push","version":0,"epoch":"@L1","updates":[{"clientID":"q1","changes":[1,[0,"z"],7],"seq":1}]}},
+    {"page":"p1","restore":"copy","client":"c2"},
+    {"expect":{"page":"p1","text":"A\nb\nX\nY\n","synced":"a\nb\nX\nY\n","base":{"epoch":"@L1","version":0},"queue":[["c1",2]],"held":{"c1":{"inherited":true},"c2":{"inherited":false}}}},
+    {"page":"p1","attach":{"client":"c1","epoch":"@L1","version":0,"base_sha256":"2c25bf585999e847ccc75cade7d2e35ef365fbfcd9cbcc266304e4a21d4f1ff2"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"updates","version":0,"epoch":"@L1","updates":[{"clientID":"q1","changes":[1,[0,"z"],7],"seq":1}]}},
+    {"expect":{"page":"p1","outcome":"asked","viewChange":null,"text":"A\nb\nX\nY\n","synced":null,"base":null,"queue":[],"attachedClient":"c1","push":null,"question":{"why":"combine","base":"a\nb\nX\nY\n","unknownOutcome":true,"theirs":{"epoch":"@L1","version":1,"text":"az\nb\nX\nY\n"}}}},
+    {"expect":{"server":{"path":"a.md","text":"az\nb\nX\nY\n","version":1,"epoch":"@L1","receipts":{"q1":1}}}}
+   ]},
+  {"name": "merged-update-meets-peer-frame-ending-equal-adopts",
+   "covers": ["a frame of a peer elsewhere and then a touching peer that leaves the server's text equal to T adopts it with nothing asked","the view takes the peer elsewhere and nothing else"],
+   "files": {"a.md":"a\nb\nc\nd\n"},
+   "ignore": ["cursor","cursor-gone","flush","conflict"],
+   "steps": [
+    {"page":"p1","client":"c1","load":{"path":"a.md","content":"a\nb\nc\nd\n","mtime_ns":"@T1","authority_version":null,"max_editable_bytes":2097152}},
+    {"page":"p1","edit":[[1,"A"],7]},
+    {"event":"disk-write","path":"a.md","text":"a\nb\nX\nY\n"},
+    {"page":"p1","attach":{"client":"c1","mtime_ns":"@T1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"a\nb\nX\nY\n","version":0,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"merged","text":"A\nb\nX\nY\n","synced":"a\nb\nX\nY\n","base":{"epoch":"@L1","version":0},"queue":[["c1",2]],"nextSeq":3}},
+    {"peer":"q1","path":"a.md","send":{"type":"push","version":0,"epoch":"@L1","updates":[{"clientID":"q1","changes":[5,[0,"z"],3],"seq":1},{"clientID":"q1","changes":[[1,"A"],8],"seq":2}]}},
+    {"server":"p1","frame":{"type":"updates","version":0,"epoch":"@L1","updates":[{"clientID":"q1","changes":[5,[0,"z"],3],"seq":1},{"clientID":"q1","changes":[[1,"A"],8],"seq":2}]}},
+    {"expect":{"page":"p1","viewChange":[5,[0,"z"],3],"question":null,"text":"A\nb\nXz\nY\n","synced":"A\nb\nXz\nY\n","base":{"epoch":"@L1","version":2},"queue":[],"attachedClient":"c1","push":null}},
+    {"expect":{"server":{"path":"a.md","text":"A\nb\nXz\nY\n","version":2,"epoch":"@L1","receipts":{"q1":2}}}}
+   ]},
+  {"name": "delayed-request-after-equal-text-rewind-doubles",
+   "covers": ["a known limit of equal-text rewinds after the allocator's confirmation: a restored store reaches the same epoch, version and hash through another history","the restored copy merges, confirms under its fresh id at a version the lost page also knew, and drops the inherited id","the lost page's delayed request then lands and applies as a peer's entry, and the X it carries is in the text twice"],
+   "files": {"a.md":"a\nb\nc"},
+   "ignore": ["cursor","cursor-gone","flush","conflict"],
+   "steps": [
+    {"page":"p1","client":"cA","load":{"path":"a.md","content":"a\nb\nc","mtime_ns":"@T1","authority_version":null,"max_editable_bytes":2097152}},
+    {"page":"p1","edit":[1,[0,"X"],4]},
+    {"page":"p1","save":"pre"},
+    {"page":"p1","attach":{"client":"cA","mtime_ns":"@T1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"a\nb\nc","version":0,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"push","text":"aX\nb\nc","synced":"a\nb\nc","base":{"epoch":"@L1","version":0},"queue":[["cA",1]]}},
+    {"peer":"q1","path":"a.md","send":{"type":"push","version":0,"epoch":"@L1","updates":[{"clientID":"q1","changes":[4,[1,"C"]],"seq":1}]}},
+    {"server":"p1","frame":{"type":"updates","version":0,"epoch":"@L1","updates":[{"clientID":"q1","changes":[4,[1,"C"]],"seq":1}]}},
+    {"event":"store-save","slot":"s1"},
+    {"peer":"q1","path":"a.md","send":{"type":"push","version":1,"epoch":"@L1","updates":[{"clientID":"q1","changes":[1,[0,"X"],4],"seq":2}]}},
+    {"server":"p1","frame":{"type":"updates","version":1,"epoch":"@L1","updates":[{"clientID":"q1","changes":[1,[0,"X"],4],"seq":2}]}},
+    {"expect":{"page":"p1","synced":"aX\nb\nC","text":"aXX\nb\nC","base":{"epoch":"@L1","version":2},"queue":[["cA",1]]}},
+    {"page":"p1","send":{"type":"push","version":2,"epoch":"@L1","updates":[{"clientID":"cA","changes":[2,[0,"X"],4],"seq":1}]},"drop":"before-server"},
+    {"page":"p1","detach":true},
+    {"event":"rewind","slot":"s1"},
+    {"page":"p1","restore":"pre","client":"cB"},
+    {"expect":{"page":"p1","text":"aX\nb\nc","synced":"a\nb\nc","base":null,"queue":[["cA",1]],"held":{"cA":{"inherited":true},"cB":{"inherited":false}}}},
+    {"page":"p1","attach":{"client":"cA","mtime_ns":"@T1"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"snapshot","doc":"a\nb\nC","version":1,"epoch":"@L1","reset":"first","landed":0}},
+    {"expect":{"page":"p1","outcome":"merged","text":"aX\nb\nC","synced":"a\nb\nC","base":{"epoch":"@L1","version":1},"queue":[["cB",1]],"needsReattach":true,"push":null}},
+    {"page":"p1","detach":true},
+    {"page":"p1","attach":{"client":"cB","epoch":"@L1","version":1,"base_sha256":"2b77b232d935086b91ff53c591e16550500a9b241a665454bddfd2554aeafe38"}},
+    {"server":"p1","frame":{"type":"hello","caps":["lineage"]}},
+    {"server":"p1","frame":{"type":"updates","version":1,"epoch":"@L1","updates":[]}},
+    {"page":"p1","send":{"type":"push","version":1,"epoch":"@L1","updates":[{"clientID":"cB","changes":[[2,"aX",""],3],"seq":1}]}},
+    {"server":"p1","frame":{"type":"updates","version":1,"epoch":"@L1","updates":[{"clientID":"cB","changes":[[2,"aX",""],3],"seq":1}]}},
+    {"server":"p1","frame":{"type":"push-ok","version":2,"epoch":"@L1"}},
+    {"expect":{"page":"p1","text":"aX\nb\nC","synced":"aX\nb\nC","base":{"epoch":"@L1","version":2},"queue":[],"held":{"cB":{"landedUpTo":1,"landedEpoch":"@L1"}}}},
+    {"expect":{"server":{"path":"a.md","text":"aX\nb\nC","version":2,"epoch":"@L1","receipts":{"cB":1,"q1":1}}}},
+    {"peer":"cA","path":"a.md","send":{"type":"push","version":2,"epoch":"@L1","updates":[{"clientID":"cA","changes":[2,[0,"X"],4],"seq":1}]}},
+    {"server":"p1","frame":{"type":"updates","version":2,"epoch":"@L1","updates":[{"clientID":"cA","changes":[2,[0,"X"],4],"seq":1}]}},
+    {"expect":{"page":"p1","outcome":"applied","question":null,"text":"aXX\nb\nC","synced":"aXX\nb\nC","base":{"epoch":"@L1","version":3},"queue":[]}},
+    {"expect":{"server":{"path":"a.md","text":"aXX\nb\nC","version":3,"epoch":"@L1","receipts":{"cA":1,"cB":1,"q1":1}}}}
    ]}
  ]}

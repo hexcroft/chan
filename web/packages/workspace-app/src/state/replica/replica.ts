@@ -562,7 +562,9 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
     }
     const cs = parseChanges(e.changes);
     if (cs === null || cs.length !== synced.length) return mismatch();
-    if (touchesBuilt(queueIn(state), cs)) return combine(r, answered, synced, entries.slice(i), { epoch: target.epoch, version });
+    if (touchesBuilt(queueIn(state), cs)) {
+      return combine(r, answered, state, synced, view, landed, entries.slice(i), { epoch: target.epoch, version }, resume);
+    }
     const tr = collabReceive(state, [{ clientID: PEER, changes: cs }]);
     view = view.compose(tr.changes);
     synced = cs.apply(synced);
@@ -595,11 +597,19 @@ function touchesBuilt(queue: readonly QueuedUpdate[], peer: ChangeSet): boolean 
 }
 
 /// A peer entry touches a built update's lines: mapping one under the other
-/// could double a line or move the peer's edit onto another, so nothing of
-/// the frame commits and the person chooses between T and theirs, S at this
-/// entry with the rest of the frame applied. A push lands only at the head,
-/// so the built update has not landed and the outcome is known.
-function combine(r: Replica, answered: Replica, synced: Text, rest: readonly UpdateJson[], at: Target): Step<ReceiveOutcome> {
+/// could double a line or move the peer's edit onto another, so stepping
+/// stops there. `state`, `synced`, `view` and `landed` are the frame's
+/// entries before it, stepped as any frame's; the rest must still fit the
+/// server's text, or nothing of the frame commits. The server's text at the
+/// end of the frame is theirs. When it equals T, before those entries or
+/// after them, nothing is left to ask and the replica adopts it. Otherwise
+/// the entries before the touch commit, as they would in a frame of their
+/// own, and the person chooses between T and theirs over S at the touch,
+/// which T descends from by the queue. A push lands only at the head, so a
+/// head this page numbered has not landed; the lost page may have sent a
+/// head numbered under an inherited id, so that outcome is unknown.
+function combine(r: Replica, answered: Replica, state: EditorState, synced: Text, view: ChangeSet,
+  landed: ReadonlyMap<string, number>, rest: readonly UpdateJson[], at: Target, resume: boolean): Step<ReceiveOutcome> {
   let text = synced;
   for (const e of rest) {
     const cs = r.held.has(e.clientID) ? null : parseChanges(e.changes);
@@ -608,8 +618,15 @@ function combine(r: Replica, answered: Replica, synced: Text, rest: readonly Upd
     }
     text = cs.apply(text);
   }
+  const outcome = resume ? "resumed" : "applied";
+  if (r.state.doc.eq(text)) return finish(r, adopt(answered, text, at.epoch, at.version, landed), null, outcome);
+  if (state.doc.eq(text)) return finish(r, adopt(answered, text, at.epoch, at.version, landed), view, outcome);
+  const head = queueIn(state)[0];
+  const h = r.held.get(head.client);
+  const unknownOutcome = r.pendingReset || r.poisoned || (h !== undefined && h.inherited && head.seq <= h.sentUpTo);
+  const held = landed.size === 0 ? r.held : settle(r.held, at.epoch, landed);
   const theirs = { epoch: at.epoch, version: at.version, text };
-  return finish(r, ask(answered, "combine", synced, theirs, r.pendingReset || r.poisoned), null, "asked");
+  return finish(r, ask({ ...answered, state, held }, "combine", synced, theirs, unknownOutcome), view, "asked");
 }
 
 /// A receipt for `c`, read in the snapshot's epoch: the prior watermark, or
@@ -722,11 +739,15 @@ export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome>
   return finish(r, rebuildOver(cur, N, epoch, version, merged.text, landed), lineChange(T, merged.text), "merged");
 }
 
-/// Push replies only pace; one from another lineage means the attachment
-/// no longer stands where the replica thinks.
+/// Push replies only pace; one from another lineage than the replica's
+/// target (theirs while asking, else the base) means the attachment no
+/// longer stands where the replica thinks. A push that a peer's entry
+/// overtook and turned into a question is answered `push-stale` in the
+/// lineage the question names.
 export function noteServerFrame(r: Replica, frame: PushOkFrame | PushStaleFrame): Step<"ignored" | "resync"> {
   if (r.stopped !== null) return finish(r, r, null, "ignored");
-  return finish(r, r, null, r.base !== null && frame.epoch === r.base.epoch ? "ignored" : "resync");
+  const target = targetOf(r);
+  return finish(r, r, null, target !== null && frame.epoch === target.epoch ? "ignored" : "resync");
 }
 
 /// Keep mine puts T over theirs, whatever the question asked. A line merge
@@ -756,10 +777,10 @@ export function markRecoveryStored(r: Replica, rev: number): Step<"stored" | "ig
 }
 
 export function serializeForRecovery(r: Replica): ReplicaCopy {
-  const held: Record<string, HeldCopy> = {};
-  for (const [id, h] of r.held) {
-    held[id] = { minted: h.minted, sentUpTo: h.sentUpTo, landedUpTo: h.landedUpTo, landedEpoch: h.landedEpoch };
-  }
+  // Defined as own keys: assigning `__proto__`, a valid client id, would
+  // set the object's prototype instead, and the id would vanish from JSON.
+  const held: Record<string, HeldCopy> = Object.fromEntries([...r.held].map(([id, h]) =>
+    [id, { minted: h.minted, sentUpTo: h.sentUpTo, landedUpTo: h.landedUpTo, landedEpoch: h.landedEpoch }]));
   const q = r.question;
   return {
     format: 2,

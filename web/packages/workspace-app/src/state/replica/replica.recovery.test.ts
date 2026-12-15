@@ -22,9 +22,11 @@ import type { Landed, ResetReason, UpdateJson, UpdatesFrame } from "./wire";
 const L1 = "1".repeat(32);
 const L2 = "2".repeat(32);
 
-/// The replica's invariant: T is S with the queue applied in order, and a
-/// replica with no S holds no queue.
+/// The replica's invariants: T is S with the queue applied in order, a
+/// replica with no S holds no queue, and a question stays open only while
+/// T and theirs differ.
 function holds(r: Replica): Replica {
+  if (r.question !== null) expect(r.state.doc.eq(r.question.theirs.text)).toBe(false);
   const queue = queueOf(r);
   if (r.synced === null) {
     expect(queue).toEqual([]);
@@ -114,6 +116,24 @@ describe("recovery copies", () => {
     const echoed = ok(receiveUpdates(attached(next), frame(2, L1, [{ clientID: "c1", changes: [4, [0, "e"]], seq: 2 }])));
     expect(echoed.outcome).toBe("applied");
     expect(echoed.replica.held.get("c1")).toMatchObject({ landedUpTo: 2, landedEpoch: L1 });
+  });
+
+  it("keep a held id spelled __proto__ through JSON, so its echo still reads as own", () => {
+    const lost = edit(attached(holds(loadReplica({
+      workspaceWindow: true, draft: false, editableText: true, content: "a",
+      authorityEpoch: L1, authorityVersion: 1, mtimeNs: "100", maxEditableBytes: 2097152,
+    }, "__proto__"))), { from: 1, insert: "X" });
+    const copy = JSON.parse(JSON.stringify(serializeForRecovery(lost)));
+    expect(Object.keys(copy.held)).toEqual(["__proto__"]);
+    const back = holds(restoreFromRecovery(copy, "B"));
+    expect([...back.held.keys()]).toEqual(["__proto__", "B"]);
+    expect(back.held.get("__proto__")).toMatchObject({ minted: 1, sentUpTo: 1, inherited: true });
+    const r = attaching(back);
+    const res = ok(applyResume(r, frame(1, L1, [{ clientID: "__proto__", changes: [1, [0, "X"]], seq: 1 }])));
+    expect(res.outcome).toBe("resumed");
+    expect(replicaText(res.replica)).toBe("aX");
+    expect(res.replica.synced?.toString()).toBe("aX");
+    expect(queueOf(res.replica)).toEqual([]);
   });
 
   it("restore a copy holding only its text as plain text that takes edits unnumbered", () => {

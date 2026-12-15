@@ -19,16 +19,24 @@ interface Hunk {
 /// form one cluster across both sides, transitively. A cluster one side
 /// alone changed takes that side's lines; one both changed takes their
 /// common lines when they agree and otherwise counts as a conflict and
-/// takes mine, so `text` is the merge with every conflict resolved to mine.
-/// Touching hunks conflict because an edit beside another's edit may
-/// depend on it, and nothing here can tell. Alike blocks can misplace an
-/// edit; no line is dropped or doubled.
+/// takes mine. Touching hunks conflict because an edit beside another's
+/// edit may depend on it, and nothing here can tell.
+///
+/// Clusters follow positions in `base`, so a line moved on both sides is a
+/// deletion in one cluster and an insertion in another, and the clusters
+/// can take it twice or not at all. A merge with no conflicting cluster
+/// that holds some line a different number of times than `base`, `mine`
+/// and `theirs`, which all agree on it, counts one conflict: neither side
+/// added or removed a copy of that line. So a merge with no conflicts
+/// never drops or doubles a line; alike blocks can still misplace an edit.
 ///
 /// The raw split keeps a final newline as an empty last line, so an edit
 /// to it merges and round-trips like any other line.
 export function merge3(base: string, mine: string, theirs: string): { text: string; conflicts: number } {
   const b = base.split("\n");
-  const hunks = [...sideHunks(b, mine.split("\n"), true), ...sideHunks(b, theirs.split("\n"), false)]
+  const m = mine.split("\n");
+  const t = theirs.split("\n");
+  const hunks = [...sideHunks(b, m, true), ...sideHunks(b, t, false)]
     .sort((x, y) => x.fromA - y.fromA);
   const out: string[] = [];
   let conflicts = 0;
@@ -53,7 +61,30 @@ export function merge3(base: string, mine: string, theirs: string): { text: stri
     push(out, taken, 0, taken.length);
   }
   push(out, b, at, b.length);
+  if (conflicts === 0 && recounted(b, m, t, out)) conflicts = 1;
   return { text: out.join("\n"), conflicts };
+}
+
+/// Whether `merged` holds some line a different number of times than
+/// `base`, `mine` and `theirs`, which hold it equally often. The merge takes
+/// every line from one of the three, so a line none of them holds cannot
+/// appear, and the lines of `base` are the ones to check.
+function recounted(base: readonly string[], mine: readonly string[], theirs: readonly string[],
+  merged: readonly string[]): boolean {
+  const inBase = counts(base);
+  const inMine = counts(mine);
+  const inTheirs = counts(theirs);
+  const inMerged = counts(merged);
+  for (const [line, n] of inBase) {
+    if (inMine.get(line) === n && inTheirs.get(line) === n && inMerged.get(line) !== n) return true;
+  }
+  return false;
+}
+
+function counts(lines: readonly string[]): Map<string, number> {
+  const n = new Map<string, number>();
+  for (const line of lines) n.set(line, (n.get(line) ?? 0) + 1);
+  return n;
 }
 
 /// One side's hunks against `base`. The distinct-line fallback of
