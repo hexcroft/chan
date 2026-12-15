@@ -141,6 +141,7 @@ enum RecoveryEventFence<'a> {
         epoch: Option<u64>,
         suspend_epoch: u64,
     },
+    SuspendEpoch(u64),
 }
 
 fn fence_is_current(state: &crate::AppState, fence: RecoveryEventFence<'_>) -> bool {
@@ -175,6 +176,12 @@ fn fence_is_current(state: &crate::AppState, fence: RecoveryEventFence<'_>) -> b
                     (Some(fabric), Some(epoch)) => fabric.resume_ticket() == epoch,
                     _ => true,
                 }
+        }
+        RecoveryEventFence::SuspendEpoch(suspend_epoch) => {
+            state
+                .suspend_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == suspend_epoch
         }
     }
 }
@@ -256,12 +263,25 @@ async fn emit_recovery_state<R: tauri::Runtime>(
         .get_webview_window("main")
         .and_then(|window| window.url().ok());
     #[cfg(test)]
-    if let RecoveryImpact::Gateway { id, .. } = impact {
-        let barrier = state.event_lookup_barriers.lock().unwrap().remove(id);
+    {
+        let barrier_key = match impact {
+            RecoveryImpact::Gateway { id, .. } => id,
+            RecoveryImpact::Listeners { .. } => "listeners",
+            RecoveryImpact::CurrentPage => "current-page",
+        };
+        let barrier = state
+            .event_lookup_barriers
+            .lock()
+            .unwrap()
+            .remove(barrier_key);
         if let Some(barrier) = barrier {
             barrier.hit().await;
         }
     }
+    // `window.url()` already finished unlocked above. Holding this lock across
+    // event delivery serializes with UI-thread `suspend_mobile` without
+    // deadlocking because `tauri-runtime-wry` posts `eval_script`
+    // asynchronously when its `tracing` feature is disabled.
     let _owner = state.recovery_event_lock.lock().unwrap();
     if let Some(fence) = fence {
         if !fence_is_current(state, fence) {
@@ -1389,7 +1409,10 @@ async fn recover_gateway<R: tauri::Runtime>(
 
 /// The foreground generation captured after a platform start notification.
 #[derive(Clone, Copy, Debug)]
-pub struct ResumeTicket(Option<u64>);
+pub struct ResumeTicket {
+    fabric: Option<u64>,
+    suspend_epoch: u64,
+}
 
 /// Whether the current foreground recovery barrier completed. Gateway
 /// attempts continue independently after the listeners and global resume.
@@ -1454,13 +1477,18 @@ pub fn foreground_resume_ticket<R: tauri::Runtime>(
     let state = app
         .try_state::<Arc<crate::AppState>>()
         .ok_or("mobile state is unavailable")?;
-    Ok(ResumeTicket(
-        state
-            .gateway_manager
-            .fabric
-            .get()
-            .map(|fabric| fabric.resume_ticket()),
-    ))
+    let suspend_epoch = state
+        .suspend_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let fabric = state
+        .gateway_manager
+        .fabric
+        .get()
+        .map(|fabric| fabric.resume_ticket());
+    Ok(ResumeTicket {
+        fabric,
+        suspend_epoch,
+    })
 }
 
 /// Release the global suspension and foreground polls after listener proof.
@@ -1472,7 +1500,13 @@ pub async fn complete_mobile_foreground_resume<R: tauri::Runtime>(
     let state = app
         .try_state::<Arc<crate::AppState>>()
         .ok_or("mobile state is unavailable")?;
-    Ok(complete_foreground_resume(app, &state, ticket.0).await)
+    Ok(complete_foreground_resume_with_epoch(
+        app,
+        &state,
+        ticket.fabric,
+        Some(ticket.suspend_epoch),
+    )
+    .await)
 }
 
 fn scope_remote_origin_changed(
@@ -1735,7 +1769,14 @@ pub(crate) async fn mobile_recover_connection<R: tauri::Runtime>(
                         .load(std::sync::atomic::Ordering::Acquire)
                         == entry_suspend_epoch
                 {
-                    retry_listeners(&app, &state, entry_ticket);
+                    retry_listeners(
+                        &app,
+                        &state,
+                        entry_ticket,
+                        entry_suspend_epoch,
+                        true,
+                        Some(&superseded_for_task),
+                    );
                 }
                 match outcome {
                     RecoveryInvocationAnswer::Result(res) => {
@@ -1952,7 +1993,15 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
 ) -> Result<(), String> {
     #[cfg(feature = "diagnostic-log")]
     let _timing = crate::timing::Span::new("listeners.proof");
-    let proof_epoch = *state.listener_proof_epoch.lock().unwrap();
+    let (proof_epoch, sampled_suspend_epoch) = {
+        let epoch = state.listener_proof_epoch.lock().unwrap();
+        (
+            *epoch,
+            state
+                .suspend_epoch
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    };
     #[cfg(test)]
     state.listener_probe_started.notify_one();
     let _owner = {
@@ -2145,7 +2194,7 @@ pub(crate) async fn restart_listeners<R: tauri::Runtime>(
         },
         None,
         replaced,
-        None,
+        Some(RecoveryEventFence::SuspendEpoch(sampled_suspend_epoch)),
     )
     .await;
     Ok(())
@@ -2173,15 +2222,37 @@ fn retry_listeners<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<crate::AppState>,
     ticket: Option<u64>,
-) {
-    let generation = ticket.unwrap_or(0);
+    expected_suspend_epoch: u64,
+    require_foreground: bool,
+    command_superseded: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    let generation = ticket.unwrap_or(expected_suspend_epoch);
     let cancel = {
+        let _events = state.recovery_event_lock.lock().unwrap();
+        if (require_foreground
+            && state
+                .mobile_suspended
+                .load(std::sync::atomic::Ordering::Acquire))
+            || state
+                .suspend_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != expected_suspend_epoch
+            || state
+                .gateway_manager
+                .fabric
+                .get()
+                .zip(ticket)
+                .is_some_and(|(fabric, ticket)| fabric.resume_ticket() != ticket)
+            || command_superseded.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return false;
+        }
         let mut slot = state.listener_recovery.lock().unwrap();
         if slot
             .as_ref()
             .is_some_and(|(old, cancel)| *old == generation && !cancel.is_cancelled())
         {
-            return;
+            return true;
         }
         if let Some((_, old)) = slot.take() {
             old.cancel();
@@ -2200,17 +2271,32 @@ fn retry_listeners<R: tauri::Runtime>(
                 _ = tokio::time::sleep(delay) => {}
             }
             if cancel.is_cancelled()
+                || (require_foreground
+                    && state
+                        .mobile_suspended
+                        .load(std::sync::atomic::Ordering::Acquire))
+                || state
+                    .suspend_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != expected_suspend_epoch
                 || state
                     .gateway_manager
                     .fabric
                     .get()
-                    .is_some_and(|fabric| fabric.resume_ticket() & !1 != generation & !1)
+                    .zip(ticket)
+                    .is_some_and(|(fabric, ticket)| fabric.resume_ticket() != ticket)
             {
                 break;
             }
             match restart_listeners(&app, &state).await {
                 Ok(()) if !cancel.is_cancelled() => {
-                    let outcome = complete_foreground_resume(&app, &state, ticket).await;
+                    let outcome = complete_foreground_resume_with_epoch(
+                        &app,
+                        &state,
+                        ticket,
+                        Some(expected_suspend_epoch),
+                    )
+                    .await;
                     if matches!(outcome, ResumeOutcome::Superseded)
                         || !state
                             .computers_error_page
@@ -2231,7 +2317,7 @@ fn retry_listeners<R: tauri::Runtime>(
                             RecoveryImpact::CurrentPage,
                             Some(&error),
                             false,
-                            None,
+                            Some(RecoveryEventFence::SuspendEpoch(expected_suspend_epoch)),
                         )
                         .await;
                     }
@@ -2240,33 +2326,47 @@ fn retry_listeners<R: tauri::Runtime>(
             }
         }
     });
+    true
 }
 
 pub(crate) fn schedule_listener_recovery<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let Some(state) = app.try_state::<Arc<crate::AppState>>() else {
         return;
     };
+    let suspend_epoch = state
+        .suspend_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let ticket = state
         .gateway_manager
         .fabric
         .get()
         .map(|fabric| fabric.resume_ticket());
-    retry_listeners(app, state.inner(), ticket);
+    retry_listeners(app, state.inner(), ticket, suspend_epoch, false, None);
 }
 
 /// Complete the foreground lifecycle transition: reconcile WireGuard gateways,
 /// release the global suspend epoch if still current, and immediately resync
 /// gateway roster and connected-devserver polls.
+#[cfg(test)]
 pub(crate) async fn complete_foreground_resume<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<crate::AppState>,
     ticket: Option<u64>,
 ) -> ResumeOutcome {
+    complete_foreground_resume_with_epoch(app, state, ticket, None).await
+}
+
+async fn complete_foreground_resume_with_epoch<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<crate::AppState>,
+    ticket: Option<u64>,
+    expected_suspend_epoch: Option<u64>,
+) -> ResumeOutcome {
     match complete_foreground_resume_inner(
         app,
         state,
         ticket,
-        None,
+        expected_suspend_epoch,
         &RecoveryScope::All,
         false,
         None,
@@ -2288,32 +2388,68 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
     from_command: bool,
     command_superseded: Option<&std::sync::atomic::AtomicBool>,
 ) -> ForegroundResumeInner {
-    let resume_suspend_epoch = state
-        .suspend_epoch
-        .load(std::sync::atomic::Ordering::Acquire);
-    let expected_before_resume = expected_suspend_epoch.unwrap_or(resume_suspend_epoch);
-    let target_suspend_epoch = resume_suspend_epoch & !1;
-    let active_suspend_epoch = expected_suspend_epoch.unwrap_or(target_suspend_epoch);
+    let expected_before_resume = expected_suspend_epoch.unwrap_or_else(|| {
+        state
+            .suspend_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    });
+    let target_suspend_epoch = expected_before_resume & !1;
+    let active_suspend_epoch = if from_command {
+        expected_before_resume
+    } else {
+        target_suspend_epoch
+    };
     let epoch = ticket.map(|ticket| ticket & !1);
-    if let Err(error) = restart_listeners(app, state).await {
-        if state
+    if (from_command
+        && state
+            .mobile_suspended
+            .load(std::sync::atomic::Ordering::Acquire))
+        || state
             .suspend_epoch
             .load(std::sync::atomic::Ordering::Acquire)
             != expected_before_resume
-            || state
-                .gateway_manager
-                .fabric
-                .get()
-                .zip(ticket)
-                .is_some_and(|(fabric, ticket)| fabric.resume_ticket() != ticket)
-        {
-            return ForegroundResumeInner::Superseded(
-                "mobile recovery was superseded by another background transition".into(),
-            );
+        || state
+            .gateway_manager
+            .fabric
+            .get()
+            .zip(ticket)
+            .is_some_and(|(fabric, ticket)| fabric.resume_ticket() != ticket)
+    {
+        return ForegroundResumeInner::Superseded(
+            "mobile recovery was superseded by another background transition".into(),
+        );
+    }
+    if let Err(error) = restart_listeners(app, state).await {
+        if !retry_listeners(
+            app,
+            state,
+            ticket,
+            expected_before_resume,
+            from_command,
+            command_superseded,
+        ) {
+            let background_transition = (from_command
+                && state
+                    .mobile_suspended
+                    .load(std::sync::atomic::Ordering::Acquire))
+                || state
+                    .suspend_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != expected_before_resume
+                || state
+                    .gateway_manager
+                    .fabric
+                    .get()
+                    .zip(ticket)
+                    .is_some_and(|(fabric, ticket)| fabric.resume_ticket() != ticket);
+            return ForegroundResumeInner::Superseded(if background_transition {
+                "mobile recovery was superseded by another background transition".into()
+            } else {
+                "mobile recovery was superseded by page navigation".into()
+            });
         }
         crate::gateway::set_roster_poll_suspended(state, true);
         state.devserver_feed.set_focused(false);
-        retry_listeners(app, state, ticket);
         emit_recovery_state(
             app,
             state,
@@ -2321,15 +2457,19 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
             RecoveryImpact::CurrentPage,
             Some(&error),
             false,
-            None,
+            Some(RecoveryEventFence::SuspendEpoch(expected_before_resume)),
         )
         .await;
         return ForegroundResumeInner::RecoveryFailed(error);
     }
-    if state
-        .suspend_epoch
-        .load(std::sync::atomic::Ordering::Acquire)
-        != expected_before_resume
+    if (from_command
+        && state
+            .mobile_suspended
+            .load(std::sync::atomic::Ordering::Acquire))
+        || state
+            .suspend_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != expected_before_resume
         || state
             .gateway_manager
             .fabric
@@ -2349,6 +2489,29 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
         }
     }
     if from_command {
+        if let RecoveryScope::Gateway { id, origin } = scope {
+            let current = verified_current_gateway_origin(app, state);
+            if current
+                .as_ref()
+                .is_none_or(|(gw, cur_origin)| gw != id || cur_origin != origin)
+            {
+                return ForegroundResumeInner::Superseded(
+                    "mobile recovery was superseded by page navigation".into(),
+                );
+            }
+        }
+        #[cfg(test)]
+        {
+            let barrier = state
+                .pre_wait_barriers
+                .lock()
+                .unwrap()
+                .remove("after-resume-page-check");
+            if let Some(barrier) = barrier {
+                barrier.hit().await;
+            }
+        }
+        let _events = state.recovery_event_lock.lock().unwrap();
         if state
             .mobile_suspended
             .load(std::sync::atomic::Ordering::Acquire)
@@ -2372,23 +2535,13 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
                 "mobile recovery was superseded by page navigation".into(),
             );
         }
-        if let RecoveryScope::Gateway { id, origin } = scope {
-            let current = verified_current_gateway_origin(app, state);
-            if current
-                .as_ref()
-                .is_none_or(|(gw, cur_origin)| gw != id || cur_origin != origin)
-            {
-                return ForegroundResumeInner::Superseded(
-                    "mobile recovery was superseded by page navigation".into(),
-                );
-            }
-        }
+        state.cancel_listener_recovery();
     } else {
         let _events = state.recovery_event_lock.lock().unwrap();
         if state
             .suspend_epoch
             .load(std::sync::atomic::Ordering::Acquire)
-            != resume_suspend_epoch
+            != expected_before_resume
             || state
                 .gateway_manager
                 .fabric
@@ -2406,8 +2559,8 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
         state
             .mobile_suspended
             .store(false, std::sync::atomic::Ordering::Release);
+        state.cancel_listener_recovery();
     }
-    state.cancel_listener_recovery();
     emit_recovery_state(
         app,
         state,
@@ -6811,7 +6964,7 @@ mod tests {
             p2_elapsed
         );
         assert!(
-            p2_elapsed < Duration::from_secs(3),
+            p2_elapsed < REFRESH_WAIT * 3,
             "silent p2 exceeded bounded wait: {:?}",
             p2_elapsed
         );
@@ -8681,5 +8834,447 @@ mod tests {
         assert_eq!(observed.len(), 1);
         assert_eq!(observed[0]["sequence"], tapped["sequence"]);
         assert_eq!(observed[0]["phase"], "connecting");
+    }
+
+    #[tokio::test]
+    async fn pre_suspend_command_after_page_check_keeps_next_listener_recovery() {
+        use std::sync::atomic::Ordering;
+
+        let p1_url = "https://app.p1.example.test/notes";
+        let (_dir, app, window, state, fabric) =
+            setup_enrolled_mobile_harness("gw-listener-fence", p1_url, false).await;
+        let after_page_check = crate::state::TestBarrier::new();
+        state
+            .pre_wait_barriers
+            .lock()
+            .unwrap()
+            .insert("after-resume-page-check".into(), after_page_check.clone());
+
+        select_remote_page(&window, &state, p1_url, "gw:listener-fence:alice:p1");
+        let cmd_a = tokio::spawn({
+            let app_handle = app.handle().clone();
+            let window = window.clone();
+            async move {
+                mobile_recover_connection(app_handle.clone(), window, app_handle.state()).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), after_page_check.wait_reached())
+            .await
+            .expect("command A paused after verified page lookup");
+
+        suspend_mobile(app.handle()).unwrap();
+        assert!(state.mobile_suspended.load(Ordering::Acquire));
+        let next_listener_cancel = CancellationToken::new();
+        *state.listener_recovery.lock().unwrap() =
+            Some((fabric.resume_ticket(), next_listener_cancel.clone()));
+
+        after_page_check.release();
+        let err_a = tokio::time::timeout(Duration::from_secs(3), cmd_a)
+            .await
+            .expect("superseded command A exits")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            err_a.contains("superseded") && err_a.contains("background transition"),
+            "{err_a}"
+        );
+        assert!(
+            !next_listener_cancel.is_cancelled(),
+            "stale command paused after page lookup must not cancel next listener recovery"
+        );
+        assert!(
+            state.listener_recovery.lock().unwrap().is_some(),
+            "next generation listener recovery slot must stay installed"
+        );
+
+        assert!(
+            !retry_listeners(app.handle(), &state, Some(0), 0, true, None),
+            "stale generation must not replace next generation listener recovery"
+        );
+        assert!(
+            !next_listener_cancel.is_cancelled(),
+            "stale retry_listeners call must not cancel next generation listener recovery"
+        );
+        state.cancel_recovery_jobs();
+    }
+
+    #[tokio::test]
+    async fn suspend_during_listener_event_lookup_suppresses_stale_delivery() {
+        use std::sync::atomic::Ordering;
+        use tauri::Listener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let home = mobile_launcher_url(&state).unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let window = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        app.manage(Arc::clone(&state));
+
+        let mut tap_rx = tap_recovery_events(&state);
+        let heard = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&heard);
+        app.listen("mobile-recovery-state", move |event| {
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+
+        // Part 1: ListenersReady emitted after an embedded restart.
+        state
+            .embedded()
+            .unwrap()
+            .fail_next_probe_for_test(std::io::ErrorKind::TimedOut);
+        let listeners_barrier = crate::state::TestBarrier::new();
+        state
+            .event_lookup_barriers
+            .lock()
+            .unwrap()
+            .insert("listeners".into(), listeners_barrier.clone());
+
+        let restart_task = tokio::spawn({
+            let app_handle = app.handle().clone();
+            let state = Arc::clone(&state);
+            async move { restart_listeners(&app_handle, &state).await }
+        });
+        tokio::time::timeout(Duration::from_secs(3), listeners_barrier.wait_reached())
+            .await
+            .expect("ListenersReady emitter paused after window.url() lookup");
+
+        while tap_rx.try_recv().is_ok() {}
+        heard.lock().unwrap().clear();
+        let seq_before = state.recovery_event_sequence.load(Ordering::Acquire);
+
+        suspend_mobile(app.handle()).unwrap();
+        listeners_barrier.release();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), restart_task)
+                .await
+                .expect("restart_listeners finishes after release")
+                .unwrap(),
+            Ok(())
+        );
+        assert_eq!(
+            state.recovery_event_sequence.load(Ordering::Acquire),
+            seq_before,
+            "suspended ListenersReady must not advance sequence"
+        );
+        assert!(
+            tap_rx.try_recv().is_err(),
+            "suspended ListenersReady must not reach tap"
+        );
+        assert!(
+            heard.lock().unwrap().is_empty(),
+            "suspended ListenersReady must not reach listener: {:?}",
+            heard.lock().unwrap()
+        );
+
+        // Part 2: Retrying emitted on listener proof failure during foreground resume.
+        let remote = "https://proxy.example.test/page?lib=lib-example";
+        window.navigate(remote.parse().unwrap()).unwrap();
+        let ticket = foreground_resume_ticket(app.handle()).unwrap();
+        state
+            .embedded()
+            .unwrap()
+            .fail_next_probe_for_test(std::io::ErrorKind::TimedOut);
+        state.last_listener_restart.lock().unwrap().1 = Some(std::time::Instant::now());
+        let retrying_barrier = crate::state::TestBarrier::new();
+        state
+            .event_lookup_barriers
+            .lock()
+            .unwrap()
+            .insert("current-page".into(), retrying_barrier.clone());
+
+        let resume_task = tokio::spawn({
+            let app_handle = app.handle().clone();
+            async move { complete_mobile_foreground_resume(&app_handle, ticket).await }
+        });
+        tokio::time::timeout(Duration::from_secs(3), retrying_barrier.wait_reached())
+            .await
+            .expect("Retrying emitter paused after window.url() lookup");
+
+        while tap_rx.try_recv().is_ok() {}
+        heard.lock().unwrap().clear();
+        let seq_before_retry = state.recovery_event_sequence.load(Ordering::Acquire);
+
+        suspend_mobile(app.handle()).unwrap();
+        retrying_barrier.release();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), resume_task)
+                .await
+                .expect("foreground resume finishes after release")
+                .unwrap(),
+            Ok(ResumeOutcome::RecoveryFailed(_))
+        ));
+        assert_eq!(
+            state.recovery_event_sequence.load(Ordering::Acquire),
+            seq_before_retry,
+            "suspended listener Retrying must not advance sequence"
+        );
+        assert!(
+            tap_rx.try_recv().is_err(),
+            "suspended listener Retrying must not reach tap"
+        );
+        assert!(
+            heard.lock().unwrap().is_empty(),
+            "suspended listener Retrying must not reach listener: {:?}",
+            heard.lock().unwrap()
+        );
+        state.cancel_recovery_jobs();
+    }
+
+    #[tokio::test]
+    async fn suspend_and_cancel_serialize_with_in_flight_recovery_event_delivery() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use tauri::Listener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let home = mobile_launcher_url(&state).unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let _window = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        app.manage(Arc::clone(&state));
+
+        type ListenerGate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+        let gate: Arc<std::sync::Mutex<Option<ListenerGate>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let gate_for_listener = Arc::clone(&gate);
+        app.listen("mobile-recovery-state", move |_event| {
+            if let Some((entered_tx, release_rx)) = gate_for_listener.lock().unwrap().take() {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }
+        });
+
+        // Part 1: suspend_mobile blocks behind an emitter holding recovery_event_lock.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *gate.lock().unwrap() = Some((entered_tx, release_rx));
+        let epoch_before = state.suspend_epoch.load(Ordering::Acquire);
+
+        let emitter = std::thread::spawn({
+            let app_handle = app.handle().clone();
+            let state = Arc::clone(&state);
+            move || {
+                futures::executor::block_on(emit_recovery_state(
+                    &app_handle,
+                    &state,
+                    RecoveryPhase::Connecting,
+                    RecoveryImpact::CurrentPage,
+                    None,
+                    false,
+                    Some(RecoveryEventFence::SuspendEpoch(epoch_before)),
+                ));
+            }
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("emitter entered listener inside recovery_event_lock");
+
+        let suspend_done = Arc::new(AtomicBool::new(false));
+        let (suspend_done_tx, suspend_done_rx) = mpsc::channel();
+        let suspender = std::thread::spawn({
+            let app_handle = app.handle().clone();
+            let suspend_done = Arc::clone(&suspend_done);
+            move || {
+                suspend_mobile(&app_handle).unwrap();
+                suspend_done.store(true, Ordering::Release);
+                let _ = suspend_done_tx.send(());
+            }
+        });
+
+        assert!(
+            matches!(
+                suspend_done_rx.recv_timeout(Duration::from_millis(80)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "suspend_mobile must wait for in-flight recovery event delivery"
+        );
+        assert!(!suspend_done.load(Ordering::Acquire));
+        assert!(
+            !state.mobile_suspended.load(Ordering::Acquire),
+            "suspend_mobile must not flip mobile_suspended while emitter holds recovery_event_lock"
+        );
+        assert_eq!(state.suspend_epoch.load(Ordering::Acquire), epoch_before);
+
+        release_tx.send(()).unwrap();
+        emitter.join().unwrap();
+        suspend_done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("suspend_mobile completes once emitter releases recovery_event_lock");
+        suspender.join().unwrap();
+        assert!(suspend_done.load(Ordering::Acquire));
+        assert!(state.mobile_suspended.load(Ordering::Acquire));
+        assert_ne!(state.suspend_epoch.load(Ordering::Acquire), epoch_before);
+
+        // Part 2: cancel_recovery_gateway also blocks behind an in-flight emitter.
+        let (_first_tx, first_rx) = watch::channel(None);
+        let job_cancel = CancellationToken::new();
+        state.recovery_jobs.lock().unwrap().insert(
+            "gw-serialize".into(),
+            RecoveryJob {
+                job_id: 1,
+                generation: 0,
+                suspend_epoch: state.suspend_epoch.load(Ordering::Acquire),
+                target_origin: None,
+                cancel: job_cancel.clone(),
+                first: first_rx,
+                finished: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        let (entered2_tx, entered2_rx) = mpsc::channel();
+        let (release2_tx, release2_rx) = mpsc::channel();
+        *gate.lock().unwrap() = Some((entered2_tx, release2_rx));
+        let cur_epoch = state.suspend_epoch.load(Ordering::Acquire);
+
+        let emitter2 = std::thread::spawn({
+            let app_handle = app.handle().clone();
+            let state = Arc::clone(&state);
+            move || {
+                futures::executor::block_on(emit_recovery_state(
+                    &app_handle,
+                    &state,
+                    RecoveryPhase::Retrying,
+                    RecoveryImpact::CurrentPage,
+                    Some("retry"),
+                    false,
+                    Some(RecoveryEventFence::SuspendEpoch(cur_epoch)),
+                ));
+            }
+        });
+        entered2_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("second emitter entered listener inside recovery_event_lock");
+
+        let cancel_done = Arc::new(AtomicBool::new(false));
+        let (cancel_done_tx, cancel_done_rx) = mpsc::channel();
+        let canceller = std::thread::spawn({
+            let state = Arc::clone(&state);
+            let cancel_done = Arc::clone(&cancel_done);
+            move || {
+                state.cancel_recovery_gateway("gw-serialize");
+                cancel_done.store(true, Ordering::Release);
+                let _ = cancel_done_tx.send(());
+            }
+        });
+
+        assert!(
+            matches!(
+                cancel_done_rx.recv_timeout(Duration::from_millis(80)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "cancel_recovery_gateway must wait for in-flight recovery event delivery"
+        );
+        assert!(!cancel_done.load(Ordering::Acquire));
+        assert!(
+            !job_cancel.is_cancelled(),
+            "cancel_recovery_gateway must not cancel job while emitter holds recovery_event_lock"
+        );
+
+        release2_tx.send(()).unwrap();
+        emitter2.join().unwrap();
+        cancel_done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cancel_recovery_gateway completes once emitter releases recovery_event_lock");
+        canceller.join().unwrap();
+        assert!(cancel_done.load(Ordering::Acquire));
+        assert!(job_cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn foreground_resume_ticket_without_fabric_is_superseded_by_suspend_before_poll() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state
+            .embedded
+            .set(embedded)
+            .map_err(|_| "installed")
+            .unwrap();
+        let home = mobile_launcher_url(&state).unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        let _window = crate::runtime_capability::tests::window_at(&app, "main", home.as_str());
+        app.manage(Arc::clone(&state));
+        assert!(state.gateway_manager.fabric.get().is_none());
+
+        suspend_mobile(app.handle()).unwrap();
+        let stale_ticket = foreground_resume_ticket(app.handle()).unwrap();
+
+        // A later suspend before polling supersedes the minted ticket even without a fabric.
+        suspend_mobile(app.handle()).unwrap();
+        let suspended_epoch = state.suspend_epoch.load(Ordering::Acquire);
+        let next_cancel = CancellationToken::new();
+        *state.listener_recovery.lock().unwrap() = Some((suspended_epoch, next_cancel.clone()));
+
+        assert_eq!(
+            complete_mobile_foreground_resume(app.handle(), stale_ticket)
+                .await
+                .unwrap(),
+            ResumeOutcome::Superseded
+        );
+        assert!(state.mobile_suspended.load(Ordering::Acquire));
+        assert_eq!(state.suspend_epoch.load(Ordering::Acquire), suspended_epoch);
+        assert!(!next_cancel.is_cancelled());
+
+        let fresh_ticket = foreground_resume_ticket(app.handle()).unwrap();
+        assert_eq!(
+            complete_mobile_foreground_resume(app.handle(), fresh_ticket)
+                .await
+                .unwrap(),
+            ResumeOutcome::Complete
+        );
+        assert!(!state.mobile_suspended.load(Ordering::Acquire));
+        assert_eq!(
+            state.suspend_epoch.load(Ordering::Acquire),
+            suspended_epoch & !1
+        );
+        assert!(next_cancel.is_cancelled());
+
+        let fg_ticket = foreground_resume_ticket(app.handle()).unwrap();
+        suspend_mobile(app.handle()).unwrap();
+        let later_suspended_epoch = state.suspend_epoch.load(Ordering::Acquire);
+        assert_eq!(
+            complete_mobile_foreground_resume(app.handle(), fg_ticket)
+                .await
+                .unwrap(),
+            ResumeOutcome::Superseded
+        );
+        assert!(state.mobile_suspended.load(Ordering::Acquire));
+        assert_eq!(
+            state.suspend_epoch.load(Ordering::Acquire),
+            later_suspended_epoch
+        );
     }
 }

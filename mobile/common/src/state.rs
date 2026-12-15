@@ -245,7 +245,8 @@ pub struct AppState {
     #[cfg(test)]
     pub(crate) pre_publication_barriers: Mutex<HashMap<u64, TestBarrier>>,
     /// Barriers held inside `emit_recovery_state` after reading `window.url()`
-    /// and before acquiring `recovery_event_lock`, keyed by gateway id.
+    /// and before acquiring `recovery_event_lock`, keyed by gateway id,
+    /// `"listeners"`, or `"current-page"`.
     #[cfg(test)]
     pub(crate) event_lookup_barriers: Mutex<HashMap<String, TestBarrier>>,
     #[cfg(test)]
