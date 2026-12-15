@@ -517,6 +517,18 @@ describe("doc schedules fixture", () => {
   test("every attach is answered by hello first", () => {
     for (const s of fixture.schedules) checkAttachments(s);
   });
+
+  test("a raw attach's hash is malformed only where the server would refuse it", () => {
+    // The server reads hex in either case, so an uppercase hash is well formed.
+    const raw = (hash: string): Schedule => ({
+      name: "raw-attach", covers: ["a raw attach"], files: { "a.md": "a" }, ignore: DEFAULT_IGNORE,
+      steps: [{ page: "p1", attach: { client: "c1", epoch: "@L1", version: 0, base_sha256: hash }, raw: true }],
+    });
+    expect(() => checkShape(raw(sha256("a")))).toThrow(/malformed/);
+    expect(() => checkShape(raw(sha256("a").toUpperCase()))).toThrow(/malformed/);
+    expect(() => checkShape(raw("G".repeat(64)))).not.toThrow();
+    expect(() => checkShape(raw("Z".repeat(64)))).not.toThrow();
+  });
 });
 
 // -------------------------------------------------------------- replica
@@ -552,10 +564,15 @@ interface Outcome {
 }
 
 /// The replica's invariants after every operation: T is S with the queue
-/// applied in order, a replica with no S queues nothing, and a question
-/// stays open only while T and theirs differ.
+/// applied in order, a replica with no S queues nothing, a question stays
+/// open only while T and theirs differ as text, and every text holds the
+/// lines it spells.
 function holds(r: Replica, at: string): void {
-  if (r.question !== null) expect(r.state.doc.eq(r.question.theirs.text), `${at}: a question with T equal to theirs`).toBe(false);
+  const texts = [r.state.doc, r.synced, r.question?.theirs.text].filter((t): t is Text => t != null);
+  for (const t of texts) expect(t.lines, `${at}: a text holds the lines it spells`).toBe(t.toString().split("\n").length);
+  if (r.question !== null) {
+    expect(r.state.doc.toString(), `${at}: a question with T equal to theirs`).not.toBe(r.question.theirs.text.toString());
+  }
   const queue = queueOf(r);
   if (r.synced === null) {
     expect(queue, `${at}: no S, no queue`).toEqual([]);

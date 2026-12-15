@@ -25,11 +25,21 @@ import type { Landed, ResetReason, UpdateJson, UpdatesFrame } from "./wire";
 const L1 = "1".repeat(32);
 const L2 = "2".repeat(32);
 
+/// A text's lines are the ones its string spells: no line holds an LF.
+function spelled(t: Text): void {
+  expect(t.lines).toBe(t.toString().split("\n").length);
+}
+
 /// The replica's invariants: T is S with the queue applied in order, a
-/// replica with no S holds no queue, and a question stays open only while
-/// T and theirs differ.
+/// replica with no S holds no queue, a question stays open only while T and
+/// theirs differ as text, and every text holds the lines it spells.
 function holds(r: Replica): Replica {
-  if (r.question !== null) expect(r.state.doc.eq(r.question.theirs.text)).toBe(false);
+  spelled(r.state.doc);
+  if (r.synced !== null) spelled(r.synced);
+  if (r.question !== null) {
+    spelled(r.question.theirs.text);
+    expect(r.state.doc.toString()).not.toBe(r.question.theirs.text.toString());
+  }
   const queue = queueOf(r);
   if (r.synced === null) {
     expect(queue).toEqual([]);
@@ -234,7 +244,8 @@ describe("a touch", () => {
   it("adopts theirs and leaves the view alone when the frame ends at T as it stood before the frame", () => {
     // The touch takes back the entry before it and edits the replaced line.
     const r = merged();
-    const res = ok(receiveUpdates(r, frame(3, L1, [away, peer(n1, [{ from: 0, to: 1, insert: "A" }, { from: 5, to: 6 }])])));
+    const touch = peer(n1, [{ from: 0, to: 1, insert: "A" }, { from: 5, to: 6 }]);
+    const res = ok(receiveUpdates(r, frame(3, L1, [away, touch])));
     expect(res.outcome).toBe("applied");
     expect(res.viewChange).toBeNull();
     expect(res.replica.question).toBeNull();
@@ -242,6 +253,15 @@ describe("a touch", () => {
     expect(res.replica.synced?.toString()).toBe("A\nb\nX\nY");
     expect(res.replica.base).toEqual({ epoch: L1, version: 5 });
     expect(queueOf(res.replica)).toEqual([]);
+    // Split at the touch, the first frame moves T, and the second finds the
+    // moved T unequal to its end and asks, keeping it.
+    const first = ok(receiveUpdates(r, frame(3, L1, [away]))).replica;
+    expect(replicaText(first)).toBe("A\nb\nXz\nY");
+    const split = ok(receiveUpdates(first, frame(4, L1, [touch])));
+    expect(split.outcome).toBe("asked");
+    expect(split.replica.question?.why).toBe("combine");
+    expect(replicaText(split.replica)).toBe("A\nb\nXz\nY");
+    expect(split.replica.question?.theirs.text.toString()).toBe("A\nb\nX\nY");
   });
 
   it("commits nothing, the entries before it included, when a later entry fails", () => {
@@ -309,5 +329,35 @@ describe("merged pushes for one line", () => {
     expect(res.outcome).toBe("asked");
     expect(replicaText(res.replica)).toBe("a[t]X\nm\nbq");
     expect(res.replica.question?.theirs.text.toString()).toBe("a[Zt]\nm\nbq");
+  });
+});
+
+describe("a peer line holding an LF over a built update", () => {
+  // One line holding an LF counts as the lines it spells, so a peer that
+  // brings theirs to T in that shape adopts as the same lines would.
+  it("adopts theirs when the frame spells T", () => {
+    const r = merged();
+    const res = ok(receiveUpdates(r, frame(3, L1, [{ clientID: "p", changes: [[1, "A"], 6] }, { clientID: "p", changes: [[7, "A\nb\nX\nY"]] }])));
+    expect(res.outcome).toBe("applied");
+    expect(res.replica.question).toBeNull();
+    expect(res.replica.synced?.toString()).toBe("A\nb\nX\nY");
+    expect(res.replica.base).toEqual({ epoch: L1, version: 5 });
+    expect(queueOf(res.replica)).toEqual([]);
+  });
+
+  it("steps a touching frame exactly as the same lines sent one per line", () => {
+    const r = merged();
+    const pairs: [unknown, unknown][] = [
+      [[[7, "A\nb\nX\nY"]], [[7, "A", "b", "X", "Y"]]],
+      [[[1, "q\nr"], 6], [[1, "q", "r"], 6]],
+      [[[0, "z\n"], 7], [[0, "z", ""], 7]],
+    ];
+    for (const [raw, lines] of pairs) {
+      const a = ok(receiveUpdates(r, frame(3, L1, [{ clientID: "p", changes: raw }])));
+      const b = ok(receiveUpdates(r, frame(3, L1, [{ clientID: "p", changes: lines }])));
+      expect(a.outcome).toBe(b.outcome);
+      expect(a.viewChange?.toJSON()).toEqual(b.viewChange?.toJSON());
+      expect(serializeForRecovery(a.replica)).toEqual(serializeForRecovery(b.replica));
+    }
   });
 });

@@ -460,6 +460,21 @@ function parseChanges(json: unknown): ChangeSet | null {
   }
 }
 
+/// A peer's change with each inserted line split at its LFs. The wire
+/// carries an insert as a list of lines, and a peer can send one line that
+/// holds an LF: kept whole, it builds a text whose lines differ from the
+/// ones its string spells, and two equal texts then compare unequal. An own
+/// entry is never split, since it must equal the queued form exactly.
+function parsePeerChanges(json: unknown): ChangeSet | null {
+  return parseChanges(Array.isArray(json) ? json.map(splitInsertedLines) : json);
+}
+
+function splitInsertedLines(section: unknown): unknown {
+  if (!Array.isArray(section)) return section;
+  const [deleted, ...lines] = section;
+  return [deleted, ...lines.flatMap((line) => (typeof line === "string" ? line.split("\n") : [line]))];
+}
+
 function insertsCR(json: unknown): boolean {
   const cs = parseChanges(json);
   if (cs === null) return false;
@@ -528,7 +543,7 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
     // so whether an edit landed is unknown.
     let text = q.theirs.text;
     for (const e of entries) {
-      const cs = r.held.has(e.clientID) ? null : parseChanges(e.changes);
+      const cs = r.held.has(e.clientID) ? null : parsePeerChanges(e.changes);
       if (cs === null || cs.length !== text.length) {
         const unknown: Replica = { ...r, question: { ...q, unknownOutcome: true }, pendingReset: true };
         return finish(r, unknown, null, "mismatch");
@@ -560,7 +575,7 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
       landed.set(head.client, head.seq);
       continue;
     }
-    const cs = parseChanges(e.changes);
+    const cs = parsePeerChanges(e.changes);
     if (cs === null || cs.length !== synced.length) return mismatch();
     if (touchesBuilt(queueIn(state), cs)) {
       return combine(r, answered, state, synced, view, landed, entries.slice(i), { epoch: target.epoch, version }, resume);
@@ -612,7 +627,7 @@ function combine(r: Replica, answered: Replica, state: EditorState, synced: Text
   landed: ReadonlyMap<string, number>, rest: readonly UpdateJson[], at: Target, resume: boolean): Step<ReceiveOutcome> {
   let text = synced;
   for (const e of rest) {
-    const cs = r.held.has(e.clientID) ? null : parseChanges(e.changes);
+    const cs = r.held.has(e.clientID) ? null : parsePeerChanges(e.changes);
     if (cs === null || cs.length !== text.length) {
       return finish(r, { ...r, pendingReset: true, poisoned: true }, null, "mismatch");
     }
@@ -809,6 +824,8 @@ export function serializeForRecovery(r: Replica): ReplicaCopy {
 /// copy held is inherited and counts its queued numbers as sent, since the
 /// lost page may have pushed them. A question or a copy with no synced text
 /// comes back as a plain state over its text, so T is never replaced by S.
+/// A question whose text already equals theirs ends there, as it would at
+/// the next edit: nothing is left to ask.
 export function restoreFromRecovery(copy: ReplicaCopy, freshClientId: string): Replica {
   const held = new Map<string, Held>();
   for (const [id, h] of Object.entries(copy.held)) {
@@ -839,7 +856,8 @@ export function restoreFromRecovery(copy: ReplicaCopy, freshClientId: string): R
   };
   if (copy.synced === null || q !== null) {
     if (copy.text === null) throw new TypeError("replica copy holds no text to restore");
-    return { ...common, state: plainState(textOf(copy.text)), base: null, synced: null };
+    const plain: Replica = { ...common, state: plainState(textOf(copy.text)), base: null, synced: null };
+    return withdrawIfEqual(plain) ?? plain;
   }
   const synced = textOf(copy.synced);
   const queue = copy.queue.map((u) => ({

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ChangeSet, type ChangeSpec } from "@codemirror/state";
+import { ChangeSet, Text, type ChangeSpec } from "@codemirror/state";
 import {
   applyLocalTransaction,
   applyReset,
@@ -26,11 +26,21 @@ const L1 = "1".repeat(32);
 const L2 = "2".repeat(32);
 const L3 = "3".repeat(32);
 
+/// A text's lines are the ones its string spells: no line holds an LF.
+function spelled(t: Text): void {
+  expect(t.lines).toBe(t.toString().split("\n").length);
+}
+
 /// The replica's invariants: T is S with the queue applied in order, a
-/// replica with no S holds no queue, and a question stays open only while
-/// T and theirs differ.
+/// replica with no S holds no queue, a question stays open only while T and
+/// theirs differ as text, and every text holds the lines it spells.
 function holds(r: Replica): Replica {
-  if (r.question !== null) expect(r.state.doc.eq(r.question.theirs.text)).toBe(false);
+  spelled(r.state.doc);
+  if (r.synced !== null) spelled(r.synced);
+  if (r.question !== null) {
+    spelled(r.question.theirs.text);
+    expect(r.state.doc.toString()).not.toBe(r.question.theirs.text.toString());
+  }
   const queue = queueOf(r);
   if (r.synced === null) {
     expect(queue).toEqual([]);
@@ -166,6 +176,72 @@ describe("refreshes while asking", () => {
   });
 });
 
+describe("a peer insert whose line holds an LF", () => {
+  // The wire carries an insert as a list of lines, and a peer or an older
+  // server can send one line holding an LF. It counts as the lines it spells.
+  const lf = (changes: unknown): UpdateJson => ({ clientID: "p", changes });
+
+  /// Asking on `lineage`: S `A\nb`, T `A\nb\nX\nY`, theirs `A\nb\nZ` at (L2, 4).
+  function askingOverZ(): Replica {
+    const r = typeText(live("A\nb"), "A\nb\nX\nY").replica;
+    const res = answer(r, "A\nb\nZ", 4, L2, "lineage", 0);
+    expect(res.outcome).toBe("asked");
+    return res.replica;
+  }
+
+  it("withdraws the question once theirs spells T", () => {
+    const res = ok(receiveUpdates(askingOverZ(), frame(4, L2, [lf([4, [1, "X\nY"]])])));
+    expect(res.outcome).toBe("withdrawn");
+    expect(res.viewChange).toBeNull();
+    expect(res.replica.question).toBeNull();
+    expect(res.replica.synced?.toString()).toBe("A\nb\nX\nY");
+    expect(res.replica.base).toEqual({ epoch: L2, version: 5 });
+  });
+
+  it("steps a frame exactly as the same lines sent one per line", () => {
+    const cases: [Replica, number, string, unknown, unknown][] = [
+      [askingOverZ(), 4, L2, [4, [1, "X\nY"]], [4, [1, "X", "Y"]]],
+      [askingOverZ(), 4, L2, [4, [1, "X\nY\nW"]], [4, [1, "X", "Y", "W"]]],
+      [askingOverZ(), 4, L2, [4, [1, "X", "Y\nW"]], [4, [1, "X", "Y", "W"]]],
+      [live("A\nb\nZ"), 1, L1, [4, [1, "X\nY"]], [4, [1, "X", "Y"]]],
+      [live("A\nb\nZ"), 1, L1, [[0, "Q\n"], 5], [[0, "Q", ""], 5]],
+    ];
+    for (const [r, version, epoch, raw, lines] of cases) {
+      const a = ok(receiveUpdates(r, frame(version, epoch, [lf(raw)])));
+      const b = ok(receiveUpdates(r, frame(version, epoch, [lf(lines)])));
+      expect(a.outcome).toBe(b.outcome);
+      expect(a.viewChange?.toJSON()).toEqual(b.viewChange?.toJSON());
+      expect(serializeForRecovery(a.replica)).toEqual(serializeForRecovery(b.replica));
+    }
+  });
+
+  it("is withdrawn on restore when a stored question's text already equals theirs", () => {
+    const copy = serializeForRecovery(asking());
+    const stored = JSON.parse(JSON.stringify({ ...copy, text: copy.question?.theirs.text }));
+    const back = holds(restoreFromRecovery(stored, "c2"));
+    expect(back.question).toBeNull();
+    expect(replicaText(back)).toBe("b");
+    expect(back.synced?.toString()).toBe("b");
+    expect(back.base).toEqual({ epoch: L2, version: 4 });
+    expect(queueOf(back)).toEqual([]);
+    const res = ok(applyResume(attaching(back), frame(4, L2, [])));
+    expect(res.outcome).toBe("resumed");
+    expect(res.replica.question).toBeNull();
+    // An unknown-outcome question with a base, stored under another id.
+    const other = holds(restoreFromRecovery({
+      format: 2, clientId: "c1", nextSeq: 2,
+      held: { c1: { minted: 1, sentUpTo: 1, landedUpTo: 0, landedEpoch: null } },
+      base: null, synced: null, token: null, queue: [], text: "aX", pendingReset: false, poisoned: false,
+      question: { why: "unknown-outcome", base: "a", theirs: { epoch: L1, version: 2, text: "aX" }, unknownOutcome: true },
+    }, "c2"));
+    expect(other.question).toBeNull();
+    expect(other.base).toEqual({ epoch: L1, version: 2 });
+    expect(other.synced?.toString()).toBe("aX");
+    expect(queueOf(other)).toEqual([]);
+    expect(other.nextSeq).toBe(1);
+  });
+});
+
 describe("Keep mine", () => {
   /// A question over S `A\nx\nb` with T `A\nx\nB`, then a refresh to
   /// `a\nx\nb`: the server's own change to the first line.
@@ -244,19 +320,14 @@ describe("Keep mine", () => {
   });
 
   it("adopts theirs with nothing queued when T already equals it", () => {
-    // No operation leaves a question whose texts agree, but a stored copy
-    // is data and can hold one.
-    const r = restoreFromRecovery({
-      format: 2, clientId: "c1", nextSeq: 2,
-      held: { c1: { minted: 1, sentUpTo: 1, landedUpTo: 0, landedEpoch: null } },
-      base: null, synced: null, token: null, queue: [], text: "aX", pendingReset: false, poisoned: false,
-      question: { why: "unknown-outcome", base: "a", theirs: { epoch: L1, version: 2, text: "aX" }, unknownOutcome: true },
-    }, "c2");
-    const res = ok(resolveQuestion(r, "mine"));
+    // No operation leaves a question whose texts agree, a restore included,
+    // but a replica is data and can hold one.
+    const r = asking();
+    const q = r.question!;
+    const res = ok(resolveQuestion({ ...r, question: { ...q, theirs: { ...q.theirs, text: r.state.doc } } }, "mine"));
     expect(res).toMatchObject({ outcome: "adopted", viewChange: null, notChosen: "aX" });
-    expect(res.replica.base).toEqual({ epoch: L1, version: 2 });
+    expect(res.replica.base).toEqual({ epoch: L2, version: 4 });
     expect(queueOf(res.replica)).toEqual([]);
-    expect(res.replica.nextSeq).toBe(1);
   });
 
   it("keeps T without a base and pushes under the fresh id", () => {

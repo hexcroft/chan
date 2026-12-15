@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ChangeSet, type ChangeSpec } from "@codemirror/state";
+import { ChangeSet, Text, type ChangeSpec } from "@codemirror/state";
 import {
   applyLocalTransaction,
   applyReset,
@@ -32,11 +32,21 @@ import type { Landed, ResetReason, SnapshotFrame, UpdateJson, UpdatesFrame } fro
 const L1 = "1".repeat(32);
 const L2 = "2".repeat(32);
 
+/// A text's lines are the ones its string spells: no line holds an LF.
+function spelled(t: Text): void {
+  expect(t.lines).toBe(t.toString().split("\n").length);
+}
+
 /// The replica's invariants: T is S with the queue applied in order, a
-/// replica with no S holds no queue, and a question stays open only while
-/// T and theirs differ.
+/// replica with no S holds no queue, a question stays open only while T and
+/// theirs differ as text, and every text holds the lines it spells.
 function holds(r: Replica): Replica {
-  if (r.question !== null) expect(r.state.doc.eq(r.question.theirs.text)).toBe(false);
+  spelled(r.state.doc);
+  if (r.synced !== null) spelled(r.synced);
+  if (r.question !== null) {
+    spelled(r.question.theirs.text);
+    expect(r.state.doc.toString()).not.toBe(r.question.theirs.text.toString());
+  }
   const queue = queueOf(r);
   if (r.synced === null) {
     expect(queue).toEqual([]);
