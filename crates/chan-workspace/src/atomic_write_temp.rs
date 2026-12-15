@@ -225,6 +225,7 @@ impl AtomicWriteStage {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn dir(&self) -> &Dir {
         self.dir
             .as_ref()
@@ -234,13 +235,6 @@ impl AtomicWriteStage {
     /// The stage's name in the directory it was made in.
     pub(crate) fn name(&self) -> &str {
         &self.name
-    }
-
-    pub(super) fn close(mut self) -> io::Result<()> {
-        self.dir
-            .take()
-            .expect("atomic write stage is open until cleanup")
-            .remove_open_dir_all()
     }
 }
 

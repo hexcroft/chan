@@ -2349,6 +2349,52 @@ impl Workspace {
             .commit_staged(staged, fs_ops::Publication::CreateOnly)
     }
 
+    /// [`stage_atomic_stream`](Self::stage_atomic_stream) for a file that
+    /// must not exist yet, to be published by
+    /// [`commit_staged_create_new`](Self::commit_staged_create_new). Any
+    /// entry at the path (a file, a read-only file, a directory, a symlink,
+    /// a special file) is [`ChanError::PathAlreadyExists`] before the body
+    /// streams, and the body is held to the budget of a new file.
+    pub fn stage_create_stream<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<StagedWrite>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.fs.stage_create_stream(rel, kind, feed)
+    }
+
+    /// [`commit_staged`](Self::commit_staged) for a write that creates a
+    /// file: it takes its name only where nothing has it, by a rename that
+    /// refuses an existing destination, and reads no mode or attribute from
+    /// what is there. An entry of any kind that took the path after the
+    /// staging is kept and the write is [`ChanError::PathAlreadyExists`]; a
+    /// folder moved or replaced since the staging is
+    /// [`ChanError::WriteConflict`], as for `commit_staged`.
+    pub fn commit_staged_create_new(&self, staged: StagedWrite) -> Result<FileStat> {
+        self.fs
+            .commit_staged(staged, fs_ops::Publication::CreateNew)
+    }
+
+    /// [`commit_staged`](Self::commit_staged) for a replace judged by
+    /// [`judge_file`](Self::judge_file) before its body streamed: the body
+    /// replaces the file only while the path still names the judged file,
+    /// unwritten (the same file, the same length and modification time),
+    /// looked at once more after the body is synced. A file renamed in,
+    /// written, removed, or replaced by a symlink or a directory since the
+    /// judgment is kept, and the write is [`ChanError::WriteConflict`]
+    /// naming the time of the regular file at the path now, if one is.
+    pub fn commit_staged_judged(
+        &self,
+        staged: StagedWrite,
+        judgment: crate::FileJudgment,
+    ) -> Result<FileStat> {
+        self.fs.commit_staged_judged(staged, judgment)
+    }
+
     /// Whether the folder `staged` was made in is the folder its path names
     /// now, as [`commit_staged`](Self::commit_staged) judges it, by a look
     /// that makes no folder: a caller that would make the path's folders
@@ -2372,6 +2418,51 @@ impl Workspace {
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
         self.fs.write_atomic_stream(rel, kind, feed)
+    }
+
+    /// Create one workspace file from caller-fed chunks, only where nothing
+    /// has its name: an entry already at the path is
+    /// [`ChanError::PathAlreadyExists`] before the body streams, and the
+    /// complete, synced body takes the name by a rename that refuses an
+    /// existing destination, so an entry that appeared meanwhile is kept
+    /// and the answer is `PathAlreadyExists` too. Budget and UTF-8 policy
+    /// are a new file's.
+    pub fn create_atomic_stream<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<FileStat>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.fs.create_atomic_stream(rel, kind, feed)
+    }
+
+    /// Judge the regular file at `rel` for a replace that publishes after
+    /// its body streams ([`FileJudgment`](crate::FileJudgment)). A symlink or a special file is
+    /// [`ChanError::SpecialFile`], a directory is the error
+    /// `not a file: <rel>`, a missing file is [`ChanError::NotFound`]; a
+    /// file this process cannot open is refused too.
+    pub fn judge_file(&self, rel: &str) -> Result<crate::FileJudgment> {
+        self.fs.judge_file(rel)
+    }
+
+    /// [`write_atomic_stream`](Self::write_atomic_stream), judged: the file
+    /// is judged before the body streams and replaced only while it is still
+    /// that file, unwritten ([`commit_staged_judged`](Self::commit_staged_judged));
+    /// anything else at the path by then is kept and the write is
+    /// [`ChanError::WriteConflict`].
+    pub fn write_atomic_stream_judged<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<FileStat>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.fs.write_atomic_stream_judged(rel, kind, feed)
     }
 
     /// Open one regular file for synchronous reads of at most [`BINARY_STREAM_CHUNK_SIZE`] bytes on the caller's thread.
@@ -2494,9 +2585,12 @@ impl Workspace {
     }
 
     /// Create `rel` as a new text file with `content`. Editable-text gate
-    /// applies. Refuses with `PathAlreadyExists` when anything exists at the
-    /// path by the time of the exclusive create, including an entry that
-    /// appeared after the caller's own existence check.
+    /// applies. Refuses with `PathAlreadyExists` when anything has the name
+    /// by the time the file takes it, including an entry that appeared after
+    /// the caller's own existence check, and leaves that entry untouched:
+    /// an empty file is made by an exclusive create, and content is written
+    /// beside the target and published by a rename that refuses an existing
+    /// destination, so no reader sees a part of it.
     pub fn create_file(&self, rel: &str, content: &str) -> Result<()> {
         self.fs.create_text_new(rel, content)
     }
@@ -2569,9 +2663,12 @@ impl Workspace {
 
     /// Atomically publish raw bytes only if the destination is absent.
     ///
-    /// Returns `PathAlreadyExists` on collision without replacing the entry.
+    /// Returns `PathAlreadyExists` on collision without replacing the entry,
+    /// including an entry that took the name while the bytes were written.
     /// Applies the path sandbox, transfer ceiling, and editable-text UTF-8
-    /// gate. Filesystems without hard-link support return an I/O error.
+    /// gate. Works on a filesystem without the no-replace rename or hard
+    /// links too, where the bytes are copied into an exclusively created
+    /// file and a reader can see them while they are copied.
     pub fn create_bytes(&self, rel: &str, content: &[u8]) -> Result<()> {
         self.fs.create_bytes(rel, content)
     }
@@ -2758,6 +2855,17 @@ impl Workspace {
     /// Create directory `rel` inside the sandbox.
     pub fn create_dir(&self, rel: &str) -> Result<()> {
         self.fs.create_dir(rel)
+    }
+
+    /// Create directory `rel`, which must not exist yet, with the folders
+    /// above it as needed. An entry of any kind at `rel`, there before the
+    /// call or made meanwhile, is kept and the answer is
+    /// [`ChanError::PathAlreadyExists`]; only the leaf is made by an
+    /// exclusive `mkdir`, so a directory another writer made is never
+    /// adopted. A folder on the way that cannot be made, because a file has
+    /// its name for instance, is that error, never `PathAlreadyExists`.
+    pub fn create_dir_new(&self, rel: &str) -> Result<()> {
+        self.fs.create_dir_new(rel)
     }
 
     /// Soft-delete a file or directory: move it into the per-workspace
@@ -3304,8 +3412,11 @@ impl Workspace {
     /// separate index. Path collisions are handled per `opts`:
     /// either skipped or overwritten.
     ///
-    /// All writes go through `write_text`, so the path sandbox,
-    /// editable-text gate, and atomic-rename rules apply per file.
+    /// A note that is absent when it is looked for is created through
+    /// `create_file`, so a file that takes its name before the create is
+    /// kept and the contact is skipped; an existing note is overwritten
+    /// through `write_text`. Both apply the path sandbox, the
+    /// editable-text gate and the atomic-rename rules per file.
     /// One bad contact does not abort the batch; per-file errors
     /// land in the returned `ImportSummary` as `Failed`.
     pub fn import_contacts(
@@ -13665,5 +13776,114 @@ mod tests {
             assert!(workspace.trash_list().unwrap().is_empty());
             assert_eq!(private_names(root.path()), Vec::<String>::new());
         }
+    }
+}
+
+/// The exclusive directory create, the streamed and staged creates and the
+/// judged replace, through the workspace facade.
+#[cfg(test)]
+mod create_new_facade_tests {
+    use super::*;
+
+    fn workspace() -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>) {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let library = crate::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        (cfg, root, workspace)
+    }
+
+    fn assert_taken<T: std::fmt::Debug>(result: &Result<T>, rel: &str) {
+        assert!(
+            matches!(result, Err(ChanError::PathAlreadyExists(path)) if path == rel),
+            "{rel}: {result:?}"
+        );
+    }
+
+    #[test]
+    fn create_dir_new_makes_only_a_free_leaf() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("file"), "theirs").unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+
+        assert_taken(&workspace.create_dir_new("file"), "file");
+        assert_taken(&workspace.create_dir_new("dir"), "dir");
+        let through_file = workspace.create_dir_new("file/sub");
+        assert!(
+            through_file.is_err() && !matches!(through_file, Err(ChanError::PathAlreadyExists(_))),
+            "{through_file:?}"
+        );
+        let late = root.path().join("late");
+        let fired = Arc::new(AtomicBool::new(false));
+        let _hook = crate::judged_publish_hooks::set(&workspace.root().join("late"), {
+            let (late, fired) = (late.clone(), Arc::clone(&fired));
+            move || {
+                fired.store(true, Ordering::SeqCst);
+                std::fs::create_dir(&late).expect("make directory");
+                std::fs::write(late.join("inner"), "theirs").expect("write inner");
+            }
+        });
+        let raced = workspace.create_dir_new("late");
+        workspace.create_dir_new("a/b/c").unwrap();
+
+        assert!(fired.load(Ordering::SeqCst));
+        assert_taken(&raced, "late");
+        assert_eq!(
+            std::fs::read_to_string(late.join("inner")).unwrap(),
+            "theirs"
+        );
+        assert!(root.path().join("a/b/c").is_dir());
+    }
+
+    #[test]
+    fn creates_and_judged_replaces_take_their_publication_through_the_facade() {
+        let (_cfg, root, workspace) = workspace();
+        let staged = workspace
+            .stage_create_stream("staged.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"mine")
+            })
+            .unwrap();
+        let target = root.path().join("staged.md");
+        let fired = Arc::new(AtomicBool::new(false));
+        let _hook = crate::judged_publish_hooks::set(&workspace.root().join("staged.md"), {
+            let (target, fired) = (target.clone(), Arc::clone(&fired));
+            move || {
+                fired.store(true, Ordering::SeqCst);
+                std::fs::write(target, "theirs").expect("write theirs");
+            }
+        });
+        assert_taken(&workspace.commit_staged_create_new(staged), "staged.md");
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "theirs");
+
+        workspace
+            .create_atomic_stream("streamed.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"first")
+            })
+            .unwrap();
+        assert_taken(
+            &workspace.create_atomic_stream("streamed.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"again")
+            }),
+            "streamed.md",
+        );
+
+        let judgment = workspace.judge_file("streamed.md").unwrap();
+        let staged = workspace
+            .stage_atomic_stream("streamed.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"second")
+            })
+            .unwrap();
+        workspace.commit_staged_judged(staged, judgment).unwrap();
+        workspace
+            .write_atomic_stream_judged("streamed.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"third")
+            })
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("streamed.md")).unwrap(),
+            "third"
+        );
     }
 }

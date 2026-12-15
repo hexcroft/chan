@@ -15,6 +15,10 @@
 //! - Any other target has nothing to compare, and every look answers
 //!   `ErrorKind::Unsupported`, so a caller that needs an identity refuses
 //!   rather than guesses.
+//!
+//! A [`FileJudgment`] is the one look a replace takes before its body
+//! streams. It keeps the handle it read the identity from, so the identity
+//! cannot pass to another file while the replace waits to publish.
 
 use std::ffi::OsStr;
 use std::io;
@@ -90,6 +94,152 @@ impl FileId {
             changed: (meta.ctime(), meta.ctime_nsec()),
         })
     }
+
+    /// [`from_metadata`](Self::from_metadata) for the `std` metadata of an
+    /// open descriptor, the stat of the handle itself.
+    fn from_std_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Some(Self {
+            node: NodeId {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            },
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+/// A regular file as one open of its name saw it, held open.
+///
+/// A replace that streams its body before it publishes takes this first and
+/// publishes only while the name still holds this file, unwritten: the same
+/// device or volume and inode or file index, the same length and the same
+/// modification time. The handle the identity was read from is kept for as
+/// long as the judgment lives, so the inode or file index cannot be freed and
+/// given to another file in between; that is why a judgment is neither
+/// `Clone` nor `Copy`, and why it should be dropped as soon as it has been
+/// used.
+///
+/// - Unix: the name is opened once, without following a final symlink and
+///   without blocking on a special file (`O_PATH` on Linux and Android,
+///   `O_RDONLY | O_NONBLOCK` elsewhere), and the identity is that
+///   descriptor's `fstat`. A file the process cannot open cannot be judged.
+/// - Windows: the name is opened for metadata only, sharing everything and
+///   without following a reparse point, so holding it blocks no other
+///   program's write, rename or delete.
+/// - Any other target cannot judge a file: time and length alone cannot
+///   tell a file from a replacement of equal length and time.
+#[derive(Debug)]
+pub struct FileJudgment {
+    id: FileId,
+    _handle: std::fs::File,
+}
+
+impl FileJudgment {
+    /// The file's length when it was judged.
+    pub fn size(&self) -> u64 {
+        self.id.len
+    }
+
+    /// Whether `current`, a later look at the name, is the judged file,
+    /// unwritten.
+    pub(crate) fn still_holds(&self, current: &FileId) -> bool {
+        self.id.same_file_unwritten(current)
+    }
+}
+
+/// Why the entry at a name is not a file a judgment can be made of.
+#[derive(Debug)]
+pub(crate) enum Unjudged {
+    /// A directory.
+    Directory,
+    /// Anything else that is not a regular file, by the name
+    /// [`crate::fs_ops::describe_file_kind`] gives its kind.
+    Special(&'static str),
+    /// The look failed: `ErrorKind::NotFound` is a name with no entry.
+    Io(io::Error),
+}
+
+/// Judge the regular file `leaf` names in `parent` now ([`FileJudgment`]).
+pub(crate) fn judge(parent: &Dir, leaf: &OsStr) -> Result<FileJudgment, Unjudged> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags};
+
+        // `O_PATH` opens no file, so it neither blocks nor needs a read
+        // permission, and with `O_NOFOLLOW` it opens a final symlink itself,
+        // which its stat then names. Elsewhere `O_NOFOLLOW` refuses a final
+        // symlink and `O_NONBLOCK` keeps a FIFO with no writer from holding
+        // the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = openat(parent, leaf, flags, Mode::empty()).map_err(|errno| {
+            if names_a_symlink(errno) {
+                Unjudged::Special("symlink")
+            } else if errno == rustix::io::Errno::ISDIR {
+                Unjudged::Directory
+            } else {
+                Unjudged::Io(errno.into())
+            }
+        })?;
+        let handle = std::fs::File::from(fd);
+        let meta = handle.metadata().map_err(Unjudged::Io)?;
+        let file_type = meta.file_type();
+        if file_type.is_dir() {
+            return Err(Unjudged::Directory);
+        }
+        match FileId::from_std_metadata(&meta) {
+            Some(id) => Ok(FileJudgment {
+                id,
+                _handle: handle,
+            }),
+            None => Err(Unjudged::Special(crate::fs_ops::describe_file_kind(
+                &file_type,
+            ))),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let (handle, id) = windows::judge(parent, leaf)?;
+        Ok(FileJudgment {
+            id,
+            _handle: handle,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent, leaf);
+        Err(Unjudged::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this platform cannot judge a file: it has no file identity to compare",
+        )))
+    }
+}
+
+/// Whether an open with `O_NOFOLLOW` was refused because the name is a
+/// symlink: `ELOOP` by POSIX, `EMLINK` on FreeBSD and `EFTYPE` on the other
+/// BSDs.
+#[cfg(unix)]
+fn names_a_symlink(errno: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_vendor = "apple"
+    ))]
+    if errno == Errno::FTYPE {
+        return true;
+    }
+    errno == Errno::LOOP || errno == Errno::MLINK
 }
 
 /// The regular file `leaf` names in `parent` now, without following a final
@@ -231,6 +381,30 @@ mod windows {
         let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
         Ok((directory && !reparse).then(|| node(&info)))
+    }
+
+    /// Open `leaf` in `parent` as [`open`] does and read the identity of the
+    /// regular file it is from that one handle, which the caller keeps.
+    pub(super) fn judge(
+        parent: &Dir,
+        leaf: &OsStr,
+    ) -> Result<(std::fs::File, FileId), super::Unjudged> {
+        use super::Unjudged;
+
+        let file = open(parent, leaf).map_err(Unjudged::Io)?;
+        let info = information(&file).map_err(Unjudged::Io)?;
+        // A reparse point is a link of some kind, a directory junction
+        // included, and is never written through.
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Unjudged::Special("symlink"));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(Unjudged::Directory);
+        }
+        match file_of(&file).map_err(Unjudged::Io)? {
+            Some(id) => Ok((file, id)),
+            None => Err(Unjudged::Special("unknown")),
+        }
     }
 }
 

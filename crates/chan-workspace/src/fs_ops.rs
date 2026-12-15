@@ -39,6 +39,7 @@ use walkdir::{DirEntry, WalkDir};
 pub use chan_report::rel_path_text;
 
 use crate::error::{ChanError, Result};
+use crate::file_identity::FileJudgment;
 use crate::vcs::is_vcs_control_path;
 use crate::workspace::WorkspaceGeneration;
 
@@ -1546,7 +1547,10 @@ fn utf8_sequence_width(first: u8) -> Option<usize> {
     }
 }
 
-/// Publish complete bytes without replacing any existing destination entry.
+/// Publish complete bytes without replacing any existing destination entry,
+/// as [`create_stream_in`] publishes them, with nothing run at the publish
+/// point.
+#[cfg(test)]
 pub(crate) fn atomic_create_in(
     dir: &cap_std::fs::Dir,
     rel: &Path,
@@ -1554,44 +1558,15 @@ pub(crate) fn atomic_create_in(
     limit: u64,
     validate_utf8: bool,
 ) -> Result<()> {
-    let parent = rel.parent().filter(|p| !p.as_os_str().is_empty());
-    let parent_dir;
-    let target_dir = match parent {
-        Some(parent) => {
-            dir.create_dir_all(parent)
-                .map_err(|e| map_cap_err(e, rel))?;
-            parent_dir = dir.open_dir(parent).map_err(|e| map_cap_err(e, rel))?;
-            &parent_dir
-        }
-        None => dir,
-    };
-    let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?;
-    // A private same-filesystem stage gives the shared atomic writer a name
-    // we can hard-link through directory capabilities. hard_link refuses an
-    // occupied destination atomically, including symlinks and directories.
-    let stage = AtomicWriteStage::new(target_dir)?;
-    atomic_write_stream_in(
-        stage.dir(),
-        Path::new("payload"),
-        AtomicWriteDestination::Create,
+    create_stream_in(
+        dir,
+        rel,
         AtomicWriteKind::Bytes,
         limit,
         validate_utf8,
-        Publication::Replace,
+        &|| {},
         |sink| sink.write_chunk(content),
-    )?;
-    stage
-        .dir()
-        .hard_link("payload", target_dir, leaf)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                ChanError::PathAlreadyExists(rel.to_string_lossy().into_owned())
-            } else {
-                map_cap_err(e, rel)
-            }
-        })?;
-    stage.close()?;
-    sync_dir_handle(target_dir)
+    )
 }
 
 /// How a write's temporary takes its target's name.
@@ -1604,35 +1579,120 @@ pub(crate) enum Publication {
     /// caller's look is kept, and the write is [`ChanError::WriteConflict`]
     /// naming that file's time.
     CreateOnly,
+    /// Only where nothing has the name, as [`CreateOnly`](Self::CreateOnly)
+    /// publishes, for a write that creates a new entry: whatever has the
+    /// name by then, of any kind, is kept and the write is
+    /// [`ChanError::PathAlreadyExists`] naming the path.
+    CreateNew,
 }
 
 impl Publication {
-    /// Rename `tmp`, made in `parent`, to `leaf` there.
+    /// Whether the publication replaces a file whose mode and extended
+    /// attributes the new content takes over. A create replaces nothing:
+    /// whatever is at the name when it is looked at belongs to another
+    /// writer, and nothing is read from it.
+    fn replaces(self) -> bool {
+        self == Self::Replace
+    }
+
+    /// Rename `tmp`, made in `parent`, to `leaf` there. A create runs
+    /// `at_publish` just before its rename.
     fn publish<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         self,
         tmp: AtomicWriteTemp<P>,
         parent: &cap_std::fs::Dir,
         leaf: &std::ffi::OsStr,
         rel: &Path,
+        at_publish: &dyn Fn(),
     ) -> Result<()> {
         let published = match self {
             Self::Replace => tmp.replace(leaf),
-            Self::CreateOnly => tmp.publish_new(leaf),
+            Self::CreateOnly | Self::CreateNew => {
+                at_publish();
+                tmp.publish_new(leaf)
+            }
         };
         match published {
             Ok(()) => Ok(()),
-            Err(error)
-                if self == Self::CreateOnly
-                    && error.kind() == std::io::ErrorKind::AlreadyExists =>
-            {
-                let current_mtime_ns = parent
-                    .symlink_metadata(leaf)
-                    .ok()
-                    .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
-                    .and_then(|meta| crate::rooted_fs::file_stat_from_cap(&meta).mtime_ns);
-                Err(ChanError::WriteConflict { current_mtime_ns })
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match self {
+                Self::CreateOnly => Err(ChanError::WriteConflict {
+                    current_mtime_ns: current_file_mtime_ns(parent, leaf),
+                }),
+                Self::CreateNew => Err(ChanError::PathAlreadyExists(rel_path_text(rel))),
+                Self::Replace => Err(map_cap_err(error, rel)),
+            },
             Err(error) => Err(map_cap_err(error, rel)),
+        }
+    }
+}
+
+/// The modification time of the regular file `leaf` names in `parent` now,
+/// for a conflict to name; `None` for no entry or another kind of entry.
+fn current_file_mtime_ns(parent: &cap_std::fs::Dir, leaf: &std::ffi::OsStr) -> Option<i64> {
+    parent
+        .symlink_metadata(leaf)
+        .ok()
+        .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
+        .and_then(|meta| crate::rooted_fs::file_stat_from_cap(&meta).mtime_ns)
+}
+
+/// Rename `tmp`, made in `parent`, over `leaf` only while `leaf` still names
+/// the file `judgment` saw, unwritten. `at_publish` runs just before that
+/// last look. The judgment, and with it the handle that pins the judged
+/// file, is dropped before the rename, so the rename never meets an open
+/// handle of the file it replaces. Anything else at the name (another file,
+/// the same file written, a removed name, a symlink, a directory) keeps the
+/// name and the write is [`ChanError::WriteConflict`] naming the time of the
+/// regular file at the name, if one is; the temporary is removed.
+fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
+    tmp: AtomicWriteTemp<P>,
+    judgment: FileJudgment,
+    parent: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+    rel: &Path,
+    at_publish: &dyn Fn(),
+) -> Result<()> {
+    at_publish();
+    let current = match crate::file_identity::file_at(parent, leaf) {
+        Ok(current) => current,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(map_cap_err(error, rel)),
+    };
+    if !current.is_some_and(|current| judgment.still_holds(&current)) {
+        drop(tmp);
+        return Err(ChanError::WriteConflict {
+            current_mtime_ns: current_file_mtime_ns(parent, leaf),
+        });
+    }
+    drop(judgment);
+    tmp.replace(leaf).map_err(|error| map_cap_err(error, rel))
+}
+
+/// How a staged write ends.
+enum Ending {
+    Publish(Publication),
+    Judged(FileJudgment),
+}
+
+impl Ending {
+    fn replaces(&self) -> bool {
+        match self {
+            Self::Publish(publication) => publication.replaces(),
+            Self::Judged(_) => true,
+        }
+    }
+
+    fn publish<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
+        self,
+        tmp: AtomicWriteTemp<P>,
+        parent: &cap_std::fs::Dir,
+        leaf: &std::ffi::OsStr,
+        rel: &Path,
+        at_publish: &dyn Fn(),
+    ) -> Result<()> {
+        match self {
+            Self::Publish(publication) => publication.publish(tmp, parent, leaf, rel, at_publish),
+            Self::Judged(judgment) => publish_judged(tmp, judgment, parent, leaf, rel, at_publish),
         }
     }
 }
@@ -1651,13 +1711,76 @@ pub(crate) fn atomic_write_stream_in<F>(
 where
     F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
 {
+    stream_and_publish_in(
+        dir,
+        rel,
+        destination,
+        kind,
+        limit,
+        validate_utf8,
+        publication,
+        &|| {},
+        feed,
+    )
+}
+
+/// Create `rel` under `dir` from `feed`, as [`atomic_write_stream_in`]
+/// writes, published [`Publication::CreateNew`]: the body is complete and
+/// synced in a temporary beside the target before the name is taken, and an
+/// entry that has the name by then is kept and the write is
+/// [`ChanError::PathAlreadyExists`]. `at_publish` runs just before the
+/// publication.
+pub(crate) fn create_stream_in<F>(
+    dir: &cap_std::fs::Dir,
+    rel: &Path,
+    kind: AtomicWriteKind,
+    limit: u64,
+    validate_utf8: bool,
+    at_publish: &dyn Fn(),
+    feed: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+{
+    stream_and_publish_in(
+        dir,
+        rel,
+        AtomicWriteDestination::Create,
+        kind,
+        limit,
+        validate_utf8,
+        Publication::CreateNew,
+        at_publish,
+        feed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_and_publish_in<F>(
+    dir: &cap_std::fs::Dir,
+    rel: &Path,
+    destination: AtomicWriteDestination,
+    kind: AtomicWriteKind,
+    limit: u64,
+    validate_utf8: bool,
+    publication: Publication,
+    at_publish: &dyn Fn(),
+    feed: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+{
     if let Some(parent) = rel.parent() {
         if !parent.as_os_str().is_empty() {
             dir.create_dir_all(parent)
                 .map_err(|e| map_cap_err(e, rel))?;
         }
     }
-    let preserved = capture_metadata_in(dir, rel);
+    let preserved = if publication.replaces() {
+        capture_metadata_in(dir, rel)
+    } else {
+        None
+    };
     // Holding the parent keeps publication on the temporary's filesystem.
     let parent = rel.parent().filter(|p| !p.as_os_str().is_empty());
     let parent_dir;
@@ -1682,7 +1805,7 @@ where
         .sync_all()
         .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
     let tmp = sink.take_temp();
-    publication.publish(tmp, target_dir, leaf, rel)?;
+    publication.publish(tmp, target_dir, leaf, rel, at_publish)?;
     sync_dir_handle(target_dir)?;
     Ok(())
 }
@@ -1750,24 +1873,54 @@ impl StagedStream {
     /// `Ok(false)`; the dropped temporary is removed where it is. The
     /// target's mode and extended attributes are read here, from the file
     /// the commit replaces, so a change to them while the body streamed is
-    /// kept. A [`Publication::CreateOnly`] commit takes the name only where
-    /// nothing has it.
+    /// kept. A [`Publication::CreateOnly`] or [`Publication::CreateNew`]
+    /// commit takes the name only where nothing has it, reads nothing from
+    /// what is there, and runs `at_publish` just before its rename.
     pub(crate) fn commit_in(
         self,
         dir: &cap_std::fs::Dir,
         publication: Publication,
+        at_publish: &dyn Fn(),
+    ) -> Result<bool> {
+        self.commit_as(dir, Ending::Publish(publication), at_publish)
+    }
+
+    /// [`commit_in`](Self::commit_in) for a replace judged before its body
+    /// streamed: the temporary replaces the target only while the target is
+    /// still the file `judgment` saw, unwritten, which is looked at after the
+    /// temporary's fsync and after `at_publish` runs. A folder no longer
+    /// named answers `Ok(false)` as there; a target that is not the judged
+    /// file is [`ChanError::WriteConflict`], with the temporary removed.
+    pub(crate) fn commit_judged_in(
+        self,
+        dir: &cap_std::fs::Dir,
+        judgment: FileJudgment,
+        at_publish: &dyn Fn(),
+    ) -> Result<bool> {
+        self.commit_as(dir, Ending::Judged(judgment), at_publish)
+    }
+
+    fn commit_as(
+        self,
+        dir: &cap_std::fs::Dir,
+        ending: Ending,
+        at_publish: &dyn Fn(),
     ) -> Result<bool> {
         let Some(named) = self.named_folder_in(dir)? else {
             return Ok(false);
         };
         let Self { tmp, rel, leaf } = self;
-        let preserved = capture_metadata_in(&named, Path::new(&leaf));
+        let preserved = if ending.replaces() {
+            capture_metadata_in(&named, Path::new(&leaf))
+        } else {
+            None
+        };
         apply_metadata_in(tmp.as_file(), &rel, preserved);
         tmp.as_file()
             .sync_all()
             .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
         let parent = tmp.parent().try_clone().map_err(|e| map_cap_err(e, &rel))?;
-        publication.publish(tmp, &parent, &leaf, &rel)?;
+        ending.publish(tmp, &parent, &leaf, &rel, at_publish)?;
         sync_dir_handle(&parent)?;
         Ok(true)
     }
@@ -2601,7 +2754,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            staged.commit_in(&dir, Publication::Replace).unwrap(),
+            staged
+                .commit_in(&dir, Publication::Replace, &|| {})
+                .unwrap(),
             "the write commits"
         );
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;

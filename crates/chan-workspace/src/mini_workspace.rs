@@ -273,24 +273,66 @@ impl MiniWorkspace {
         self.fs.write_atomic_stream(rel, kind, feed)
     }
 
+    /// Streamed create from caller-fed chunks: the file takes its name only
+    /// where nothing has it, so an entry at the path, there before the body
+    /// or put there while it streamed, is kept and the answer is
+    /// `PathAlreadyExists`. See `Workspace::create_atomic_stream`.
+    pub fn create_atomic_stream<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<FileStat>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        let rel = self.wire_rel(rel)?;
+        let rel = rel.as_str();
+        self.fs.create_atomic_stream(rel, kind, feed)
+    }
+
+    /// Judge the regular file at `rel` for a replace that publishes after
+    /// its body streams. See `Workspace::judge_file`.
+    pub fn judge_file(&self, rel: &str) -> Result<crate::FileJudgment> {
+        let rel = self.wire_rel(rel)?;
+        let rel = rel.as_str();
+        self.fs.judge_file(rel)
+    }
+
+    /// Streamed replace, judged before the body streams and published only
+    /// while the path still names the judged file, unwritten; anything else
+    /// there by then is kept and the answer is `WriteConflict`. See
+    /// `Workspace::write_atomic_stream_judged`.
+    pub fn write_atomic_stream_judged<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<FileStat>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        let rel = self.wire_rel(rel)?;
+        let rel = rel.as_str();
+        self.fs.write_atomic_stream_judged(rel, kind, feed)
+    }
+
     /// Create a file that must not exist yet, with optional text content.
-    /// The exclusive create is the existence check, so an entry that appears
-    /// at the path at any point before it is a conflict, never overwritten.
+    /// The file takes its name only where nothing has it, so an entry that
+    /// appears at the path at any point before then is a conflict, never
+    /// overwritten.
     pub fn create_file(&self, rel: &str, content: &str) -> Result<()> {
         self.wire_rel(rel)?;
         self.fs.create_text_new(rel, content)
     }
 
-    /// Create a directory chain; the leaf must not exist yet.
+    /// Create a directory and the folders above it; the leaf must not exist
+    /// yet. Only the leaf is made by an exclusive `mkdir`, so an entry that
+    /// appears at the path at any point before it is `PathAlreadyExists`,
+    /// never adopted.
     pub fn create_dir(&self, rel: &str) -> Result<()> {
-        self.wire_rel(rel)?;
-        if !matches!(
-            self.fs.classify_workspace_path(rel)?,
-            WorkspacePath::Missing
-        ) {
-            return Err(ChanError::PathAlreadyExists(rel.to_string()));
-        }
-        self.fs.create_dir(rel)
+        let rel = self.wire_rel(rel)?;
+        self.fs.create_dir_new(&rel)
     }
 
     /// Permanently delete a regular file or an EMPTY directory. There is
@@ -1409,5 +1451,87 @@ mod tests {
             .map(|e| e.name)
             .collect();
         assert!(names.contains(&"home".to_string()));
+    }
+
+    #[test]
+    fn create_dir_makes_only_a_free_leaf() {
+        let fx = fixture();
+        stdfs::write(fx.root.join("file"), "theirs").unwrap();
+        stdfs::create_dir(fx.root.join("dir")).unwrap();
+
+        for rel in ["file", "dir"] {
+            let result = fx.mini.create_dir(rel);
+            assert!(
+                matches!(&result, Err(ChanError::PathAlreadyExists(path)) if path == rel),
+                "{rel}: {result:?}"
+            );
+        }
+        let through_file = fx.mini.create_dir("file/sub");
+        assert!(
+            through_file.is_err() && !matches!(through_file, Err(ChanError::PathAlreadyExists(_))),
+            "{through_file:?}"
+        );
+        let late = fx.root.join("late");
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _hook = crate::judged_publish_hooks::set(&fx.mini.root().join("late"), {
+            let late = late.clone();
+            let fired = std::sync::Arc::clone(&fired);
+            move || {
+                fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                stdfs::create_dir(&late).expect("make directory");
+                stdfs::write(late.join("inner"), "theirs").expect("write inner");
+            }
+        });
+        let raced = fx.mini.create_dir("late");
+        fx.mini.create_dir("a/b/c").unwrap();
+
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            matches!(&raced, Err(ChanError::PathAlreadyExists(path)) if path == "late"),
+            "{raced:?}"
+        );
+        assert_eq!(stdfs::read_to_string(late.join("inner")).unwrap(), "theirs");
+        assert!(fx.root.join("a/b/c").is_dir());
+        assert_eq!(
+            stdfs::read_to_string(fx.root.join("file")).unwrap(),
+            "theirs"
+        );
+    }
+
+    #[test]
+    fn streamed_creates_and_judged_replaces_go_through_the_wire_dialect() {
+        let fx = fixture();
+        fx.mini
+            .create_atomic_stream("new.bin", AtomicWriteKind::Bytes, |sink| {
+                sink.write_chunk(b"first")
+            })
+            .unwrap();
+        let again = fx
+            .mini
+            .create_atomic_stream("new.bin", AtomicWriteKind::Bytes, |sink| {
+                sink.write_chunk(b"again")
+            });
+        assert!(
+            matches!(&again, Err(ChanError::PathAlreadyExists(path)) if path == "new.bin"),
+            "{again:?}"
+        );
+        assert_eq!(fx.mini.judge_file("new.bin").unwrap().size(), 5);
+        fx.mini
+            .write_atomic_stream_judged("new.bin", AtomicWriteKind::Bytes, |sink| {
+                sink.write_chunk(b"second")
+            })
+            .unwrap();
+        assert_eq!(stdfs::read(fx.root.join("new.bin")).unwrap(), b"second");
+        assert!(matches!(
+            fx.mini.judge_file("/new.bin"),
+            Err(ChanError::PathEscape)
+        ));
+        assert!(matches!(
+            fx.mini
+                .create_atomic_stream("/x.bin", AtomicWriteKind::Bytes, |sink| {
+                    sink.write_chunk(b"x")
+                }),
+            Err(ChanError::PathEscape)
+        ));
     }
 }
