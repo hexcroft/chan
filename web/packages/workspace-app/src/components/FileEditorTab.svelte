@@ -22,6 +22,8 @@
   import JsonPretty from "../editor/JsonPretty.svelte";
   import CsvTable from "../editor/CsvTable.svelte";
   import { openExternalUrl } from "../editor/external_links";
+  import type { MentionClickArgs } from "../editor/widgets/mention";
+  import type { WikiLinkClickArgs } from "../editor/widgets/wikilink";
   import {
     internalLinkAtPoint,
     openLinkPreview,
@@ -190,6 +192,7 @@
     openTabMenu,
   } from "../state/tabMenu.svelte";
   import { mayFocus } from "../state/keyboardOwner.svelte";
+  import { registerFocusProbe, replicaFlagOn, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
   // The Editor right-click menu carries no Open Inspector entry (the
   // pane chrome context menu has it) and no window-reload entry
   // (Cmd+R). Its reload row is different: it force-adopts the on-disk
@@ -218,6 +221,22 @@
     focused?: boolean;
   } = $props();
   let editorTabEl: HTMLDivElement | undefined = $state();
+
+  // The hub that holds this tab's text, where one does. Its editors mirror
+  // the hub and keep no value sync of their own, so a legacy editor and a
+  // hub's are never the same mount: a change of hub, either way, remounts
+  // the editor through `editorKey`, a string, which a reseed of the same hub
+  // leaves as it is.
+  const doc = $derived(tabDocFor(tab.id));
+  const hub = $derived(doc === undefined || doc === "legacy" ? undefined : doc);
+  const editorKey = $derived(hub?.key ?? "legacy");
+  // With the flag on when this body is made, a tab whose first load has not
+  // installed yet mounts no editor: the editor mounts once, over the text
+  // the install leaves, as a hub's or a legacy one, with no empty mount
+  // before it to write a caret at 0 or to be replaced. Read once, so the
+  // flag turned on later leaves a mounted body as it is.
+  const gateOn = replicaFlagOn();
+  const gated = $derived(gateOn && tab.loading && doc === undefined);
 
   // On a phone or tablet the style toolbar rides the keyboard: it docks in
   // the bar over it while the text has focus, where the system's own bar is
@@ -360,6 +379,48 @@
     else sourceRef?.focus();
   }
 
+  // Whether this tab's editor holds the focus, asked as the tab's hub
+  // changes and before the editor is replaced, since a view being destroyed
+  // has already given the focus up. Undefined while no editor is mounted.
+  // The find bar and the inspector sit beside the editor in this body, and
+  // focus in them is not the editor's.
+  function editorHoldsFocus(): boolean | undefined {
+    return untrack(() => {
+      const editor = editorTabEl?.querySelector(".cm-editor");
+      return editor ? editor.contains(document.activeElement) : undefined;
+    });
+  }
+  const tabId = $derived(tab.id);
+  $effect(() => {
+    const id = tabId;
+    const unregister = registerFocusProbe(id, editorHoldsFocus);
+    return () => {
+      unregister();
+      // An answer no mount of this body took is no other body's to take.
+      takeFocusHandoff(id);
+    };
+  });
+
+  /// What one editor mount starts from, read once as it mounts, untracked:
+  /// a hub's text, the caret, and whether the editor it replaces held the
+  /// focus. Read again later, the focus answer would be gone and the caret
+  /// would be wherever typing has since moved it.
+  function mountSeed(): { text: string; caret: { from: number; to: number } | null; handoff: boolean | undefined } {
+    return untrack(() => ({
+      text: hub?.text() ?? "",
+      caret: commandHeld && tab.caretCommand ? { ...tab.caretCommand } : (tab.caret ?? null),
+      handoff: takeFocusHandoff(tab.id),
+    }));
+  }
+
+  /// Whether a mounted editor may take the focus: where the editor it
+  /// replaced was found holding it or not, that answer, so a remount leaves
+  /// the focus in the find bar, or out of an editor the person had left;
+  /// otherwise the pane's.
+  function mountMayFocus(handoff: boolean | undefined): boolean {
+    return handoff !== undefined ? handoff && editorMayFocus() : focused && editorMayFocus();
+  }
+
   let findWasOpen = false;
   $effect(() => {
     const open = tab.find?.open === true;
@@ -392,15 +453,38 @@
   // re-firing while typing. The microtask defers past the open stack and reads
   // `tab.mode` untracked, mirroring the focus effect above, so a later mode
   // toggle (which remaps the caret itself) does not replay a stale command.
+  //
+  // While the first-load gate holds there is no editor to drive, so the
+  // command is left for the editor that mounts once the gate opens, which
+  // starts at it (`mountSeed`). The gate is read untracked: its opening must
+  // not run the command again here.
+  let commandHeld = false;
   $effect(() => {
     const cmd = tab.caretCommand;
     if (!cmd) return;
+    if (untrack(() => gated)) {
+      commandHeld = true;
+      return;
+    }
     queueMicrotask(() => {
       if (tab.mode === "wysiwyg") wysiwygRef?.resetCaret(cmd.from, cmd.to);
       else sourceRef?.resetCaret(cmd.from, cmd.to);
       // One-shot: clear so a later remount of this kept-alive tab (a move /
       // detach to another pane) does not replay a stale command and yank the
       // caret. Reassigning to undefined just re-runs this effect to a no-op.
+      clearTabCaretCommand(tab);
+    });
+  });
+  // The mount the gate let through has read the held command by the time
+  // this runs, as it mounted; the command is spent then, so a pane swap,
+  // which moves the tab object as it is, does not replay it at the next
+  // mount. Spent too where the gate opens on no editor (an error, a table),
+  // as a command with no editor to drive is.
+  $effect(() => {
+    if (gated) return;
+    untrack(() => {
+      if (!commandHeld) return;
+      commandHeld = false;
       clearTabCaretCommand(tab);
     });
   });
@@ -546,8 +630,10 @@
     if (taken === "applied") {
       writeEditorBuffer(tab.path, tab.content, tab.path);
     } else {
-      // The person's choice of the entry's text, an edit of theirs.
-      setTabContentByPerson(tab, offered.content);
+      // The person's choice of the entry's text, an edit of theirs. A hub
+      // turns it down while a view composes over the text it would replace:
+      // nothing changed, and the offer stays up to be taken again.
+      if (setTabContentByPerson(tab, offered.content) === "refused") return;
       sceneSession?.endAppStateClaim();
     }
     recoveryOffer = null;
@@ -775,6 +861,18 @@
     docExtCache = { key, ext };
     return ext;
   });
+  /// A hub editor's bundle, one per (hub, mode), as above: a new array would
+  /// have the mounted editor reconfigure its compartment, a dispatch into a
+  /// view that may be composing or holding input CodeMirror has not read.
+  let hubExtCache: { key: string; ext: Extension[] } | null = null;
+  const hubExtensions = $derived.by((): Extension[] => {
+    if (!hub) return outlineTracking;
+    const key = `${hub.key}:${tab.mode}`;
+    if (hubExtCache?.key === key) return hubExtCache.ext;
+    const ext = [...outlineTracking, hub.extension()];
+    hubExtCache = { key, ext };
+    return ext;
+  });
 
   // Bumped on every selection / doc change in the WYSIWYG editor so
   // the StyleToolbar's active-mark / current-block derivations re-run.
@@ -782,6 +880,30 @@
   // lives in a child component; we own the signal so any
   // sibling (status bar, outline) can hook into it later.
   let selVer = $state(0);
+
+  /// Navigation: click on a wikilink pill opens the target in the active
+  /// pane. `args.target` is the raw link target (a `[[note]]` stem carries
+  /// no extension), so resolve it through the same `.md`/`.txt`/bare probe
+  /// the pill used before opening -- otherwise an extension-less stem 404s
+  /// and flashes a false "document not found" for a file that's on disk.
+  function openWikiTarget(args: WikiLinkClickArgs): void {
+    void openLinkTarget(args.target);
+  }
+
+  function openTagLens(name: string): void {
+    openGraphForTag(`#${name}`, name);
+  }
+
+  /// Mention widget resolved the contact via api.contacts and (in read-only
+  /// contexts) already opened the preview popover. We get here on commit
+  /// (Cmd/Ctrl+Enter from the popover) or on a writable plain click. A
+  /// resolved contact opens its file; a standalone `@@name` with no contact
+  /// file routes to the mention lens (focused graph around the `@@Name`
+  /// meta-node), mirroring how a tag pill opens the tag lens.
+  function openMention(args: MentionClickArgs): void {
+    if (args.path) void openInActivePane(args.path);
+    else openGraphForMention(`@@${args.name}`, args.name);
+  }
 
   function jumpTo(h: Heading): void {
     if (tab.mode === "wysiwyg") wysiwygRef?.scrollToLine(h.line);
@@ -2018,43 +2140,51 @@
         onkeydowncapture={onSlideShortcutKeydown}
         role="presentation"
       >
-        <Wysiwyg
-          bind:this={wysiwygRef}
-          bind:value={() => tab.content, (content) => setTabContent(tab, content)}
-          autoFocus={focused && editorMayFocus()}
-          mayTakeFocus={() => focused && editorMayFocus()}
-          shown={active}
-          readonly={readOnly}
-          extraExtensions={docExtensions}
-          highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
-          initialCaret={tab.caret ?? null}
-          onCaretChange={(from, to) => setTabCaret(tab, from, to)}
-          onSelectionChange={() => (selVer = selVer + 1)}
-          currentPath={tab.path}
-          onWikiClick={(args) => {
-            // Navigation: click on a wikilink pill opens the
-            // target in the active pane. `args.target` is the raw
-            // link target (a `[[note]]` stem carries no extension),
-            // so resolve it through the same `.md`/`.txt`/bare probe
-            // the pill used before opening -- otherwise an
-            // extension-less stem 404s and flashes a false
-            // "document not found" for a file that's on disk.
-            void openLinkTarget(args.target);
-          }}
-          onTagClick={(name) => openGraphForTag(`#${name}`, name)}
-          onMentionClick={(args) => {
-            // Mention widget resolved the contact via api.contacts
-            // and (in read-only contexts) already opened the preview
-            // popover. We get here on commit (Cmd/Ctrl+Enter from
-            // the popover) or on a writable plain click. A resolved
-            // contact opens its file; a standalone `@@name` with no
-            // contact file routes to the mention lens (focused graph
-            // around the `@@Name` meta-node), mirroring how a tag
-            // pill opens the tag lens.
-            if (args.path) void openInActivePane(args.path);
-            else openGraphForMention(`@@${args.name}`, args.name);
-          }}
-        />
+        {#key editorKey}
+          {#if !gated}
+            {@const seed = mountSeed()}
+            {#if hub}
+              <!-- A hub's view: seeded once from the hub's text and the
+                   caret, with nothing dispatched at mount; the hub then
+                   keeps its document and writes the tab's text and caret. -->
+              <Wysiwyg
+                bind:this={wysiwygRef}
+                value={seed.text}
+                valueSync={false}
+                autoFocus={mountMayFocus(seed.handoff)}
+                mayTakeFocus={() => mountMayFocus(seed.handoff)}
+                shown={active}
+                readonly={readOnly}
+                extraExtensions={hubExtensions}
+                highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
+                initialCaret={seed.caret}
+                onSelectionChange={() => (selVer = selVer + 1)}
+                currentPath={tab.path}
+                onWikiClick={openWikiTarget}
+                onTagClick={openTagLens}
+                onMentionClick={openMention}
+              />
+            {:else}
+              <Wysiwyg
+                bind:this={wysiwygRef}
+                bind:value={() => tab.content, (content) => setTabContent(tab, content)}
+                autoFocus={mountMayFocus(seed.handoff)}
+                mayTakeFocus={() => mountMayFocus(seed.handoff)}
+                shown={active}
+                readonly={readOnly}
+                extraExtensions={docExtensions}
+                highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
+                initialCaret={seed.caret}
+                onCaretChange={(from, to) => setTabCaret(tab, from, to)}
+                onSelectionChange={() => (selVer = selVer + 1)}
+                currentPath={tab.path}
+                onWikiClick={openWikiTarget}
+                onTagClick={openTagLens}
+                onMentionClick={openMention}
+              />
+            {/if}
+          {/if}
+        {/key}
         {#if floatingToolbar}
           <!-- Parity with the team-work toolbar: separator +
                rendered/source toggle next to the formatting
@@ -2092,11 +2222,16 @@
     {:else if tab.mode === "table"}
       <!-- Tabular renderer (CSV / TSV). Cell commits flow back
            through the bound value prop; the autosave debouncer
-           picks them up like any other text edit. No body menu, so a
-           cell and its edit input keep the browser's own. -->
+           picks them up like any other text edit. A hub's tab takes
+           a commit as the person's write, which the hub queues once:
+           table mode has no view of it. No body menu, so a cell and
+           its edit input keep the browser's own. -->
       <div class="editor-host" role="presentation">
         <CsvTable
-          bind:value={() => tab.content, (content) => setTabContent(tab, content)}
+          bind:value={
+            () => tab.content,
+            (content) => (hub ? setTabContentByPerson(tab, content) : setTabContent(tab, content))
+          }
           delimiter={csvDelimiter(tab.path)}
           readonly={readOnly}
         />
@@ -2132,19 +2267,41 @@
         onkeydowncapture={onSlideShortcutKeydown}
         role="presentation"
       >
-        <Source
-          bind:this={sourceRef}
-          bind:value={() => tab.content, (content) => setTabContent(tab, content)}
-          autoFocus={focused && editorMayFocus()}
-          mayTakeFocus={() => focused && editorMayFocus()}
-          path={tab.path}
-          readonly={readOnly}
-          extraExtensions={docExtensions}
-          syntaxHighlight={tab.syntaxHighlight}
-          highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
-          initialCaret={tab.caret ?? null}
-          onCaretChange={(from, to) => setTabCaret(tab, from, to)}
-        />
+        {#key editorKey}
+          {#if !gated}
+            {@const seed = mountSeed()}
+            {#if hub}
+              <!-- A hub's view, as in Wysiwyg above. -->
+              <Source
+                bind:this={sourceRef}
+                value={seed.text}
+                valueSync={false}
+                autoFocus={mountMayFocus(seed.handoff)}
+                mayTakeFocus={() => mountMayFocus(seed.handoff)}
+                path={tab.path}
+                readonly={readOnly}
+                extraExtensions={hubExtensions}
+                syntaxHighlight={tab.syntaxHighlight}
+                highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
+                initialCaret={seed.caret}
+              />
+            {:else}
+              <Source
+                bind:this={sourceRef}
+                bind:value={() => tab.content, (content) => setTabContent(tab, content)}
+                autoFocus={mountMayFocus(seed.handoff)}
+                mayTakeFocus={() => mountMayFocus(seed.handoff)}
+                path={tab.path}
+                readonly={readOnly}
+                extraExtensions={docExtensions}
+                syntaxHighlight={tab.syntaxHighlight}
+                highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
+                initialCaret={seed.caret}
+                onCaretChange={(from, to) => setTabCaret(tab, from, to)}
+              />
+            {/if}
+          {/if}
+        {/key}
         {#if floatingToolbar}
           <!-- Also mount the StyleToolbar in source mode so the
                rendered/source toggle stays reachable from inside

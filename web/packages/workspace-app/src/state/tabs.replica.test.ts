@@ -1,0 +1,443 @@
+// @vitest-environment jsdom
+//
+// The tab module's routes for a tab a hub holds: the person's whole-text
+// writes and the strip a save writes back go through the hub, a conflict's
+// answer and a sibling's save reseed it or let it go, a hub tab never
+// becomes a board, a save as a new draft lets it go, and it takes no live
+// session.
+
+import { EditorState, Text } from "@codemirror/state";
+import { EditorView } from "@codemirror/view";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+vi.mock("./caretIndex");
+
+import { closeTabsAndForgetKeptDrafts, fileTab, readTab, resetLayout } from "../__tests__/tabs";
+import { draftPath } from "../__tests__/drafts";
+import { api } from "../api/client";
+import { setSocketFactory } from "../api/transport";
+import type { FileResponse } from "../api/types";
+import { sourceCaretForRenderedCaret } from "../editor/caret_mapping";
+import { acquireDocSession, isDocSyncEligible, resetDocSyncForTests } from "./docSync.svelte";
+import { resetDraftsForTests } from "./drafts.svelte";
+import { editorToolsPrefs } from "./editorTools.svelte";
+import { setNotifyHandler } from "./notify.svelte";
+import type { Mirror } from "./replica/mirror";
+import { queueOf } from "./replica/replica";
+import { resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
+import {
+  cancelPaneMode,
+  clearRecentlyClosedTabsForTest,
+  conflictDialog,
+  dismissConflict,
+  overwriteConflictedTab,
+  refreshTabFromDisk,
+  reloadConflictedTab,
+  saveGoneDraftAsNewDraft,
+  saveTab,
+  setMode,
+  setTabContentByPerson,
+  toggleActiveFileTabMode,
+  type FileTab,
+} from "./tabs.svelte";
+
+// jsdom has no layout; CodeMirror measures text at each frame.
+Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+
+const CAP = 2097152;
+const TAB = "hub-tab";
+const SIB = "sibling-tab";
+const PATH = "notes/a.md";
+
+let views: EditorView[] = [];
+let notes: string[] = [];
+
+/// A document socket that is never answered: an acquired session dials it
+/// and waits.
+class QuietSocket {
+  readyState = 0;
+  onopen: (() => void) | null = null;
+  onmessage: ((e: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(readonly url: string) {}
+  send(): void {}
+  close(): void {
+    this.readyState = 3;
+  }
+}
+
+beforeEach(() => {
+  localStorage.setItem("chan.replica", "1");
+  notes = [];
+  setNotifyHandler((msg) => notes.push(msg));
+});
+
+afterEach(async () => {
+  for (const view of views.splice(0)) view.destroy();
+  document.body.innerHTML = "";
+  cancelPaneMode();
+  dismissConflict();
+  resetDocSyncForTests();
+  setSocketFactory(null);
+  vi.restoreAllMocks();
+  resetTabDocsForTests();
+  localStorage.clear();
+  editorToolsPrefs.stripTrailingWhitespaceOnSave = false;
+  setNotifyHandler(() => {});
+  clearRecentlyClosedTabsForTest();
+  await closeTabsAndForgetKeptDrafts();
+  resetDraftsForTests();
+});
+
+function answer(path: string, content: string, extra: Partial<FileResponse> = {}): FileResponse {
+  return { path, content, mtime: 2, mtime_ns: "2000", authority_version: null, writable: true, max_editable_bytes: CAP, ...extra };
+}
+
+function blank(id: string, path = PATH, over: Partial<FileTab> = {}): FileTab {
+  return fileTab({ id, path, content: "", saved: "", mode: "source", ...over });
+}
+
+async function load(id: string, content: string, extra: Partial<FileResponse> = {}) {
+  vi.spyOn(api, "readStream").mockResolvedValue(answer(readTab(id)!.path, content, extra));
+  return refreshTabFromDisk(id);
+}
+
+function hubOf(id: string): Mirror {
+  const doc = tabDocFor(id);
+  if (doc === undefined || doc === "legacy") throw new Error(`tab ${id} holds no hub: ${String(doc)}`);
+  return doc;
+}
+
+async function install(id: string, text: string, extra: Partial<FileResponse> = {}): Promise<Mirror> {
+  expect(await load(id, text, extra)).toBe("installed");
+  return hubOf(id);
+}
+
+function queue(hub: Mirror) {
+  return queueOf(hub.replica()).map(({ client, seq }) => ({ client, seq }));
+}
+
+/// An editor view on the hub whose composition the test sets.
+function openView(hub: Mirror): { view: EditorView; ime: { composing: boolean } } {
+  const parent = document.createElement("div");
+  document.body.append(parent);
+  const view = new EditorView({ state: EditorState.create({ doc: hub.text(), extensions: [hub.extension()] }), parent });
+  const ime = { composing: false };
+  Object.defineProperty(view, "composing", { configurable: true, get: () => ime.composing });
+  views.push(view);
+  return { view, ime };
+}
+
+/// What the tab holds of its file.
+function base(t: FileTab) {
+  return { content: t.content, saved: t.saved, token: t.savedMtimeNs ?? null, version: t.authorityVersion ?? null,
+    epoch: t.authorityEpoch ?? null };
+}
+
+describe("the person's whole-text write", () => {
+  test("is taken by the hub with its line ends made LF, as an edit of only what differs", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "a\nc");
+
+    expect(setTabContentByPerson(readTab(TAB)!, "a\r\nb\r\nc")).toBe("applied");
+
+    const q = queueOf(hub.replica());
+    expect({ text: hub.text(), content: readTab(TAB)!.content, queued: q.length }).toEqual({ text: "a\nb\nc", content: "a\nb\nc", queued: 1 });
+    expect(q[0]!.changes.toJSON()).toEqual([2, [0, "b", ""], 1]);
+  });
+
+  test("a lone carriage return is a line end too", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "a\nc");
+
+    expect(setTabContentByPerson(readTab(TAB)!, "a\rb\rc")).toBe("applied");
+
+    expect(hub.text()).toBe("a\nb\nc");
+  });
+
+  test("is refused while a view composes, when it inserts, and nothing changes", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "abc");
+    openView(hub).ime.composing = true;
+
+    expect(setTabContentByPerson(readTab(TAB)!, "xyz")).toBe("refused");
+
+    expect({ text: hub.text(), content: readTab(TAB)!.content, queue: queue(hub) }).toEqual({ text: "abc", content: "abc", queue: [] });
+  });
+
+  // A guard: a tab with no hub takes the text as it always has, line ends
+  // and all.
+  test("on a legacy tab writes the text as given and answers applied", async () => {
+    resetLayout([blank(TAB)]);
+    await load(TAB, "a\r\nc");
+
+    expect(setTabContentByPerson(readTab(TAB)!, "a\r\nb\r\nc")).toBe("applied");
+
+    expect({ doc: tabDocFor(TAB), content: readTab(TAB)!.content }).toEqual({ doc: "legacy", content: "a\r\nb\r\nc" });
+  });
+});
+
+describe("the strip a save writes back", () => {
+  test("goes through the hub as one queued deletion, and the hub, the tab and the write hold exactly the stripped text", async () => {
+    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "a\nb");
+    expect(setTabContentByPerson(readTab(TAB)!, "a  \n\tb\t")).toBe("applied");
+    const before = queueOf(hub.replica());
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+
+    await saveTab(readTab(TAB)!);
+
+    const after = queueOf(hub.replica());
+    const t = readTab(TAB)!;
+    expect(write.mock.calls[0]![1]).toBe("a\n\tb");
+    expect({ text: hub.text(), content: t.content, saved: t.saved, token: t.savedMtimeNs, queued: after.length - before.length })
+      .toEqual({ text: "a\n\tb", content: "a\n\tb", saved: "a\n\tb", token: "3000", queued: 1 });
+    expect(after.slice(0, before.length)).toEqual(before);
+    // The queued strip is the deletions of the line ends' whitespace alone.
+    const strip = after[before.length]!.changes;
+    expect(strip.toJSON()).toEqual([1, [2], 3, [1]]);
+    expect(strip.apply(Text.of(["a  ", "\tb\t"])).toString()).toBe("a\n\tb");
+  });
+});
+
+describe("a conflict's answer over a hub tab", () => {
+  /// A hub tab the server's session holds in disk conflict, its dialog open.
+  async function conflicted(): Promise<Mirror> {
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "mine", {
+      mtime_ns: "100", authority_version: 3, authority_epoch: "object-1", disk_conflicted: true,
+      conflict_disk_mtime_ns: "200", conflict_disk_side: "side@200",
+    });
+    Object.assign(conflictDialog, {
+      open: true, kind: "classic", tabId: TAB, path: PATH, currentMtime: 1, currentMtimeNs: "100",
+      currentAuthorityVersion: 3, currentAuthorityEpoch: "object-1", diskConflicted: true,
+    });
+    return hub;
+  }
+
+  const server = (content: string, extra: Partial<FileResponse> = {}) =>
+    answer(PATH, content, { mtime_ns: "2000000000", authority_version: 4, authority_epoch: "object-2", disk_conflicted: false, ...extra });
+
+  test.each([
+    ["Reload", () => reloadConflictedTab()],
+    ["Overwrite", () => overwriteConflictedTab()],
+  ])("%s while a view composes ends the conflict and its banner, and the tab keeps its text, base and hub", async (choice, press) => {
+    const hub = await conflicted();
+    openView(hub).ime.composing = true;
+    const kept = base(readTab(TAB)!);
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(server("theirs"));
+
+    await press();
+
+    const t = readTab(TAB)!;
+    expect({ conflicted: t.diskConflicted, dialog: conflictDialog.open, base: base(t), changed: t.externalChange, doc: tabDocFor(TAB),
+      text: hub.text(), queue: queue(hub) }).toEqual({
+      conflicted: false, dialog: false, base: kept, changed: true, doc: hub, text: "mine", queue: [],
+    });
+    expect(notes).toContain(`${choice} of ${PATH} was not applied: the tab was being edited. The tab keeps its text.`);
+  });
+
+  test("Reload with no view composing reseeds the same hub with the answer's text and tokens", async () => {
+    const hub = await conflicted();
+    expect(setTabContentByPerson(readTab(TAB)!, "mine typed")).toBe("applied");
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(server("theirs"));
+
+    await reloadConflictedTab();
+
+    expect({ doc: tabDocFor(TAB), text: hub.text(), queue: queue(hub), base: base(readTab(TAB)!), conflicted: readTab(TAB)!.diskConflicted })
+      .toEqual({ doc: hub, text: "theirs", queue: [], conflicted: false,
+        base: { content: "theirs", saved: "theirs", token: "2000000000", version: 4, epoch: "object-2" } });
+    expect(hub.replica().base).toEqual({ epoch: "object-2", version: 4 });
+  });
+
+  test.each([
+    ["holds a carriage return", "the\r\ndisk", {}],
+    ["is over the answer's cap", "x".repeat(17), { max_editable_bytes: 16 }],
+  ])("an answer whose text %s retires the hub, and the tab takes that text as it is", async (_why, text, extra) => {
+    const hub = await conflicted();
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(server(text, extra));
+
+    await reloadConflictedTab();
+
+    expect({ doc: tabDocFor(TAB), retired: hub.retired, content: readTab(TAB)!.content, saved: readTab(TAB)!.saved })
+      .toEqual({ doc: "legacy", retired: true, content: text, saved: text });
+  });
+
+  test("an answer that names no cap is judged by the hub's own", async () => {
+    const hub = await conflicted();
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(server("theirs", { max_editable_bytes: undefined }));
+
+    await reloadConflictedTab();
+
+    expect({ doc: tabDocFor(TAB), text: hub.text(), budget: hub.budget }).toEqual({ doc: hub, text: "theirs", budget: CAP });
+  });
+
+  test.each([
+    ["no entry", async () => {}],
+    ["a legacy entry", async () => {
+      await load(TAB, "mine\r\n", { mtime_ns: "100", authority_version: 3, authority_epoch: "object-1", disk_conflicted: true,
+        conflict_disk_mtime_ns: "200", conflict_disk_side: "side@200" });
+    }],
+  ])("a tab with %s takes the answer on the legacy path and gets no hub", async (_what, prepare) => {
+    resetLayout([blank(TAB, PATH, { content: "mine", saved: "mine", savedMtimeNs: "100", authorityVersion: 3, authorityEpoch: "object-1",
+      diskConflicted: true, diskConflictMtimeNs: "200", diskConflictSide: "side@200" })]);
+    await prepare();
+    const before = tabDocFor(TAB);
+    Object.assign(conflictDialog, {
+      open: true, kind: "classic", tabId: TAB, path: PATH, currentMtime: 1, currentMtimeNs: "100",
+      currentAuthorityVersion: 3, currentAuthorityEpoch: "object-1", diskConflicted: true,
+    });
+    vi.spyOn(api, "resolveSessionConflict").mockResolvedValue(server("theirs"));
+
+    await reloadConflictedTab();
+
+    expect({ doc: tabDocFor(TAB), content: readTab(TAB)!.content }).toEqual({ doc: before, content: "theirs" });
+  });
+});
+
+describe("a save mirrored to another tab of the same path", () => {
+  /// A legacy tab with `text` unsaved, and a clean sibling: a hub tab where
+  /// `hub` is set.
+  async function pair(text: string, hub: boolean, extra: Partial<FileResponse> = {}): Promise<Mirror | undefined> {
+    resetLayout([blank(TAB, PATH, { content: text, saved: "old", savedMtimeNs: "1" }), blank(SIB)]);
+    if (hub) return install(SIB, "old", extra);
+    return undefined;
+  }
+
+  function saveOrigin() {
+    vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+    return saveTab(readTab(TAB)!);
+  }
+
+  test("reseeds a hub sibling with the saved text", async () => {
+    const hub = (await pair("new", true))!;
+
+    await saveOrigin();
+
+    expect({ doc: tabDocFor(SIB), text: hub.text(), content: readTab(SIB)!.content, saved: readTab(SIB)!.saved })
+      .toEqual({ doc: hub, text: "new", content: "new", saved: "new" });
+  });
+
+  test.each([
+    ["is over the sibling hub's budget", "x".repeat(17), { max_editable_bytes: 16 }],
+    ["holds a carriage return", "a\r\nb", {}],
+  ])("a saved text that %s retires the sibling's hub, and the sibling takes the text as it is", async (_why, text, extra) => {
+    const hub = (await pair(text, true, extra))!;
+
+    await saveOrigin();
+
+    expect({ doc: tabDocFor(SIB), retired: hub.retired, content: readTab(SIB)!.content, saved: readTab(SIB)!.saved })
+      .toEqual({ doc: "legacy", retired: true, content: text, saved: text });
+  });
+
+  test("skips a sibling whose view composes, as it skips one with unsaved text", async () => {
+    const hub = (await pair("new", true))!;
+    openView(hub).ime.composing = true;
+
+    await saveOrigin();
+
+    expect({ doc: tabDocFor(SIB), text: hub.text(), content: readTab(SIB)!.content, saved: readTab(SIB)!.saved })
+      .toEqual({ doc: hub, text: "old", content: "old", saved: "old" });
+  });
+
+  test("gives a legacy sibling the text and no hub", async () => {
+    await pair("new", false);
+
+    await saveOrigin();
+
+    expect({ origin: tabDocFor(TAB), sibling: tabDocFor(SIB), content: readTab(SIB)!.content }).toEqual({ origin: undefined, sibling: undefined, content: "new" });
+  });
+});
+
+describe("a hub tab never becomes a board", () => {
+  /// A hub tab in source mode, renamed to a drawing's path.
+  async function renamedHub(): Promise<Mirror> {
+    resetLayout([blank(TAB, "boards/a.json")]);
+    const hub = await install(TAB, "{}");
+    readTab(TAB)!.path = "boards/a.excalidraw";
+    return hub;
+  }
+
+  test("setMode refuses canvas for it", async () => {
+    await renamedHub();
+
+    setMode(readTab(TAB)!, "canvas");
+
+    expect(readTab(TAB)!.mode).toBe("source");
+  });
+
+  test("the mode toggle leaves it in source", async () => {
+    const hub = await renamedHub();
+
+    toggleActiveFileTabMode();
+
+    expect({ mode: readTab(TAB)!.mode, doc: tabDocFor(TAB) }).toEqual({ mode: "source", doc: hub });
+  });
+
+  // A guard: a legacy tab on a drawing's path toggles to its board.
+  test("a legacy tab on a drawing's path toggles to canvas", async () => {
+    resetLayout([blank(TAB, "boards/a.excalidraw", { content: "{}", saved: "{}" })]);
+
+    toggleActiveFileTabMode();
+    expect(readTab(TAB)!.mode).toBe("canvas");
+    setMode(readTab(TAB)!, "source");
+    setMode(readTab(TAB)!, "canvas");
+    expect(readTab(TAB)!.mode).toBe("canvas");
+  });
+
+  test("a Wysiwyg tab renamed to a drawing's path leaves Wysiwyg with its caret mapped past an image", async () => {
+    localStorage.removeItem("chan.replica");
+    const text = "![x](p.png)tail";
+    resetLayout([fileTab({ id: TAB, path: "boards/a.excalidraw", mode: "wysiwyg", content: text, saved: text, caret: { from: 11, to: 11 } })]);
+
+    toggleActiveFileTabMode();
+
+    const mapped = sourceCaretForRenderedCaret(text, { from: 11, to: 11 });
+    expect(mapped).not.toEqual({ from: 11, to: 11 });
+    expect({ mode: readTab(TAB)!.mode, caret: readTab(TAB)!.caret }).toEqual({ mode: "source", caret: mapped });
+  });
+});
+
+describe("a save as a new draft", () => {
+  test("retires the tab's hub, and the tab is legacy on the draft with its text", async () => {
+    const gone = draftPath("untitled-9");
+    const fresh = draftPath("untitled-10");
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "# Draft\n\nwords\n");
+    Object.assign(readTab(TAB)!, { path: gone, fileMissing: { path: gone, fragment: null } });
+    vi.spyOn(api, "createDraft").mockResolvedValue({ path: fresh, name: "untitled-10" });
+    vi.spyOn(api, "write").mockResolvedValue({ mtime: 12, mtime_ns: "12" });
+    vi.spyOn(api, "listDrafts").mockResolvedValue({ drafts: [], warnings: [] });
+
+    expect(await saveGoneDraftAsNewDraft(TAB)).toBe(true);
+
+    expect({ doc: tabDocFor(TAB), retired: hub.retired, path: readTab(TAB)!.path, content: readTab(TAB)!.content })
+      .toEqual({ doc: "legacy", retired: true, path: fresh, content: "# Draft\n\nwords\n" });
+  });
+});
+
+describe("a hub tab takes no live session", () => {
+  beforeEach(() => {
+    localStorage.setItem("chan.docsync", "1");
+    setSocketFactory((url) => new QuietSocket(url) as unknown as WebSocket);
+  });
+
+  test("its eligibility for one is false", async () => {
+    resetLayout([blank(TAB), blank(SIB, "notes/b.md")]);
+    await install(TAB, "text");
+    await load(SIB, "a\r\nb");
+
+    expect({ hub: isDocSyncEligible(readTab(TAB)!), legacy: isDocSyncEligible(readTab(SIB)!) }).toEqual({ hub: false, legacy: true });
+  });
+
+  test("acquiring one for it answers none", async () => {
+    resetLayout([blank(TAB), blank(SIB, "notes/b.md")]);
+    await install(TAB, "text");
+    await load(SIB, "a\r\nb");
+
+    expect({ hub: acquireDocSession(readTab(TAB)!), legacy: acquireDocSession(readTab(SIB)!) !== null }).toEqual({ hub: null, legacy: true });
+  });
+});

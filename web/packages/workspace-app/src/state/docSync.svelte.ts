@@ -88,6 +88,7 @@ import { isEditableText, isExcalidraw } from "./fileTypes";
 import { linesHeld } from "./linesHeld";
 import { changedLineRuns, lineChange } from "./replica/lines";
 import { readStorageFlag } from "./storage";
+import { hubFor } from "./tabDocs.svelte";
 import { windowCaps } from "./windowCaps";
 import {
   liveFileTabById,
@@ -227,6 +228,9 @@ export function docSyncEnabled(): boolean {
 /// tab under Hybrid Nav's draft is asked untracked too
 /// (`draftHoldsClosedFileTab`).
 export function isDocSyncEligible(tab: FileTab): boolean {
+  // A hub's tab saves classically and sends nothing live. Read first, so the
+  // acquire effect follows the tab's entry.
+  if (hubFor(tab.id) !== undefined) return false;
   if (!docSyncEnabled()) return false;
   if (tab.loading || tab.fileMissing) return false;
   // A refused text stays with the classic save until a write of it lands.
@@ -3667,6 +3671,8 @@ export class DocSession {
 /// is over the size gate; the caller then simply has no session and the
 /// classic paths run.
 export function acquireDocSession(tab: FileTab): DocSession | null {
+  // A hub's tab takes no session, whoever asks for one.
+  if (hubFor(tab.id) !== undefined) return null;
   if (!docSyncEnabled()) return null;
   // A tab the layout closed takes no session, whoever asks for one.
   if (draftHoldsClosedFileTab(tab.id)) return null;
