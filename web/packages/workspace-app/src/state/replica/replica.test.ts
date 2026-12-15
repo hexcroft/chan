@@ -386,8 +386,43 @@ describe("receiving", () => {
       expect(res.outcome).toBe("stopped");
       expect(res.replica.stopped).toBe("crlf");
       expect(replicaText(res.replica)).toBe("aX");
-      expect(res.replica.question).toBeNull();
+      expect([res.replica.question, res.replica.base, res.replica.synced]).toEqual([null, null, null]);
+      expect(serializeForRecovery(res.replica)).toMatchObject({ text: "aX", queue: [], question: null });
     });
+  });
+});
+
+describe("attach answers", () => {
+  it("are consumed once: a later resume is ignored and a snapshot while attached resyncs", () => {
+    const r = attached(loaded("abc"));
+    expect([r.attachingClient, r.attachedClient]).toEqual([null, "c1"]);
+    expect(ok(applyResume(r, frame(1, L1, []))).outcome).toBe("ignored");
+    const fanned = ok(applyReset(r, snap("abc", 1, L1, "gap", 0)));
+    expect(fanned.outcome).toBe("resync");
+    expect(fanned.replica).toBe(r);
+    const detached = ok(noteDetached(r)).replica;
+    const unattached = ok(applyReset(detached, snap("abc", 1, L1, "gap", 0)));
+    expect(unattached.outcome).toBe("ignored");
+    expect(unattached.replica).toBe(detached);
+    expect(ok(applyReset(r, { type: "snapshot", doc: "abc", version: 1, epoch: L1 } as SnapshotFrame)).outcome).toBe("resync");
+  });
+
+  it("are consumed by every snapshot row", () => {
+    const pending = ok(beginAttach(edit(attached(loaded("a\nb")), { from: 0, insert: "X" }))).replica;
+    const answers: [SnapshotFrame, string][] = [
+      [snap("a\r\nb", 2, L1, "gap", 0), "stopped"],
+      [snap("Xa\nb", 2, L1, "gap", 0), "adopted"],
+      [snap("a\nc", 2, L2, "lineage", 0), "asked"],
+    ];
+    for (const [f, outcome] of answers) {
+      const res = ok(applyReset(pending, f));
+      expect(res.outcome).toBe(outcome);
+      expect([res.replica.attachingClient, res.replica.attachedClient]).toEqual([null, "c1"]);
+    }
+    const refreshed = ok(applyReset(ok(beginAttach(asking())).replica, snap("bc", 5, L2, "gap", 0)));
+    expect(refreshed.outcome).toBe("refreshed");
+    expect([refreshed.replica.attachingClient, refreshed.replica.attachedClient]).toEqual([null, "c1"]);
+    expect(ok(applyReset(refreshed.replica, snap("bc", 5, L2, "gap", 0))).outcome).toBe("resync");
   });
 });
 

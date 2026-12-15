@@ -90,9 +90,11 @@ export interface QueuedCopy {
   client: string;
   seq: number;
   changes: unknown;
+  /// An update built from two texts, which a restore keeps fenced.
+  built?: true;
 }
 
-export type AskWhyCopy = "no-base" | "lost" | "unknown-outcome" | "lineage" | "mostly-replaced" | "conflict";
+export type AskWhyCopy = "no-base" | "lost" | "unknown-outcome" | "lineage" | "mostly-replaced" | "conflict" | "combine";
 
 export interface QuestionCopy {
   why: AskWhyCopy;

@@ -101,6 +101,8 @@ export interface Replica {
   readonly stopped: StopReason | null;
   /// Grows on every change a recovery copy records.
   readonly revision: number;
+  /// The last revision stored. A restored replica starts at -1: the copy it
+  /// came from names the lost page's allocator, not this one.
   readonly storedRevision: number;
 }
 
@@ -108,6 +110,10 @@ export interface QueuedUpdate {
   readonly client: string;
   readonly seq: number;
   readonly changes: ChangeSet;
+  /// Built from two texts (a merge, or Keep mine) rather than typed: it says
+  /// only which whole lines differ, so it is never rebased under a peer that
+  /// touches those lines.
+  readonly built: boolean;
 }
 
 /// The queue's leading updates under one id, the only ones a push carries.
@@ -122,7 +128,7 @@ export interface Step<O extends string> {
   readonly outcome: O;
 }
 
-export type ReceiveOutcome = "resumed" | "applied" | "ignored" | "resync" | "mismatch" | "refreshed" | "withdrawn" | "stopped";
+export type ReceiveOutcome = "resumed" | "applied" | "ignored" | "resync" | "mismatch" | "refreshed" | "withdrawn" | "stopped" | "asked";
 export type ResetOutcome = "ignored" | "resync" | "stopped" | "adopted" | "push" | "merged" | "asked" | "refreshed" | "withdrawn";
 export type LocalOutcome = "queued" | "plain" | "withdrawn" | "none";
 export type ErrorOutcome = "detached" | "mismatch";
@@ -132,10 +138,11 @@ export type ResolveOutcome = "adopted" | "push" | "ignored";
 const OWN = "own";
 const PEER = "peer";
 
-/// The `{client, seq}` of a queued update. With no `map`, it rides every
-/// rebase unchanged, and as a shared effect it keeps an update queued even
-/// when mapping empties its changes, so its number is still pushed.
-const queuedId = StateEffect.define<{ readonly client: string; readonly seq: number }>();
+/// The `{client, seq}` of a queued update, and `built` on one built from two
+/// texts. With no `map`, it rides every rebase unchanged, and as a shared
+/// effect it keeps an update queued even when mapping empties its changes,
+/// so its number is still pushed.
+const queuedId = StateEffect.define<{ readonly client: string; readonly seq: number; readonly built?: true }>();
 
 const FRESH: Held = { minted: 0, sentUpTo: 0, landedUpTo: 0, landedEpoch: null, inherited: false };
 const NO_LANDED: ReadonlyMap<string, number> = new Map();
@@ -158,7 +165,8 @@ function liveState(doc: Text, version: number, queue: readonly QueuedUpdate[]): 
     }),
   });
   for (const u of queue) {
-    state = state.update({ changes: u.changes, effects: queuedId.of({ client: u.client, seq: u.seq }) }).state;
+    const id = u.built ? { client: u.client, seq: u.seq, built: true as const } : { client: u.client, seq: u.seq };
+    state = state.update({ changes: u.changes, effects: queuedId.of(id) }).state;
   }
   return state;
 }
@@ -166,7 +174,7 @@ function liveState(doc: Text, version: number, queue: readonly QueuedUpdate[]): 
 function queueIn(state: EditorState): QueuedUpdate[] {
   return sendableUpdates(state).map((u) => {
     for (const e of u.effects ?? []) {
-      if (e.is(queuedId)) return { client: e.value.client, seq: e.value.seq, changes: u.changes };
+      if (e.is(queuedId)) return { client: e.value.client, seq: e.value.seq, changes: u.changes, built: e.value.built === true };
     }
     throw new Error("replica: a queued update carries no id");
   });
@@ -344,7 +352,7 @@ function rebuild(r: Replica, text: Text, epoch: string, version: number, queue: 
 function rebuildMerged(r: Replica, text: Text, epoch: string, version: number, merged: string,
   landed: ReadonlyMap<string, number>): Replica {
   const seq = r.nextSeq;
-  const update = { client: r.clientId, seq, changes: lineChange(text.toString(), merged) };
+  const update = { client: r.clientId, seq, changes: lineChange(text.toString(), merged), built: true };
   return rebuild({ ...r, nextSeq: seq + 1, held: withHeld(r.held, r.clientId, { minted: seq }) },
     text, epoch, version, [update], landed);
 }
@@ -507,7 +515,8 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
   if (entries.some((e) => !r.held.has(e.clientID) && insertsCR(e.changes))) {
     return finish(r, stop(r, "crlf"), null, "stopped");
   }
-  const answered: Replica = resume ? { ...r, attachedClient: r.attachingClient } : r;
+  // An accepted resume answers the attach once; a later answer finds none.
+  const answered: Replica = resume ? { ...r, attachedClient: r.attachingClient, attachingClient: null } : r;
   if (entries.length === 0) return finish(r, answered, null, "resumed");
   const version = target.version + entries.length;
 
@@ -535,7 +544,8 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
   let state = r.state;
   let view = ChangeSet.empty(state.doc.length);
   const landed = new Map<string, number>();
-  for (const e of entries) {
+  for (let i = 0; i < entries.length; i += 1) {
+    const e = entries[i];
     const held = r.held.get(e.clientID);
     if (held !== undefined) {
       const queue = queueIn(state);
@@ -550,6 +560,7 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
     }
     const cs = parseChanges(e.changes);
     if (cs === null || cs.length !== synced.length) return mismatch();
+    if (touchesBuilt(queueIn(state), cs)) return combine(r, answered, synced, entries.slice(i), { epoch: target.epoch, version });
     const tr = collabReceive(state, [{ clientID: PEER, changes: cs }]);
     view = view.compose(tr.changes);
     synced = cs.apply(synced);
@@ -558,6 +569,45 @@ function step(r: Replica, entries: readonly UpdateJson[], target: Target, resume
   const held = landed.size === 0 ? r.held : settle(r.held, target.epoch, landed);
   const next = dropInherited({ ...answered, state, synced, base: { epoch: target.epoch, version }, held });
   return finish(r, next, view, resume ? "resumed" : "applied");
+}
+
+/// Whether `peer`, a change to the text the queue starts from, touches an
+/// update built from two texts: it changes a range that overlaps or abuts a
+/// range the built update replaces. A change strictly inside lines the built
+/// update keeps commutes with it, each to its own lines, so collab's mapping
+/// loses and doubles nothing. One at a replaced line, or at either end of a
+/// run, could belong on either side. A built update behind another queued
+/// update is not in the peer's coordinates, so any peer touches it.
+function touchesBuilt(queue: readonly QueuedUpdate[], peer: ChangeSet): boolean {
+  return queue.some((u, i) => {
+    if (!u.built) return false;
+    if (i > 0) return true;
+    let touches = false;
+    u.changes.iterChangedRanges((builtFrom, builtTo) => {
+      peer.iterChangedRanges((peerFrom, peerTo) => {
+        if (peerFrom <= builtTo && builtFrom <= peerTo) touches = true;
+      });
+    });
+    return touches;
+  });
+}
+
+/// A peer entry touches a built update's lines: mapping one under the other
+/// could double a line or move the peer's edit onto another, so nothing of
+/// the frame commits and the person chooses between T and theirs, S at this
+/// entry with the rest of the frame applied. A push lands only at the head,
+/// so the built update has not landed and the outcome is known.
+function combine(r: Replica, answered: Replica, synced: Text, rest: readonly UpdateJson[], at: Target): Step<ReceiveOutcome> {
+  let text = synced;
+  for (const e of rest) {
+    const cs = r.held.has(e.clientID) ? null : parseChanges(e.changes);
+    if (cs === null || cs.length !== text.length) {
+      return finish(r, { ...r, pendingReset: true, poisoned: true }, null, "mismatch");
+    }
+    text = cs.apply(text);
+  }
+  const theirs = { epoch: at.epoch, version: at.version, text };
+  return finish(r, ask(answered, "combine", synced, theirs, r.pendingReset || r.poisoned), null, "asked");
 }
 
 /// A receipt for `c`, read in the snapshot's epoch: the prior watermark, or
@@ -575,8 +625,11 @@ function readReceipt(r: Replica, c: string, epoch: string, landed: Landed): numb
 ///
 ///  0. stopped: ignored, nothing changes.
 ///  -. malformed: resync, a requested reset stays requested.
-///     Every later rule attaches `c` and clears `pendingReset` and
-///     `poisoned`, carrying them into `unknownOutcome` where it asks.
+///  -. no attach pending: resync while attached (a snapshot sent mid-session
+///     answers nothing), else ignored.
+///     Every later rule attaches `c`, consumes the attach and clears
+///     `pendingReset` and `poisoned`, carrying them into `unknownOutcome`
+///     where it asks.
 ///  1. N holds a carriage return: stop.
 ///  2. asking: theirs becomes N (and `lost` clears the merge base, which a
 ///     rewound server would turn against confirmed text); the question may
@@ -598,9 +651,9 @@ export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome>
   const snap = readNamedReset(frame);
   if (snap === null) return finish(r, r, null, "resync");
   const c = r.attachingClient;
-  if (c === null) return finish(r, r, null, "ignored");
+  if (c === null) return finish(r, r, null, r.attachedClient !== null ? "resync" : "ignored");
   const carried = r.pendingReset || r.poisoned;
-  const at: Replica = { ...r, attachedClient: c, pendingReset: false, poisoned: false };
+  const at: Replica = { ...r, attachedClient: c, attachingClient: null, pendingReset: false, poisoned: false };
 
   if (snap.doc.includes("\r")) return finish(r, stop(at, "crlf"), null, "stopped");
 
@@ -714,7 +767,9 @@ export function serializeForRecovery(r: Replica): ReplicaCopy {
     base: r.base === null ? null : { epoch: r.base.epoch, version: r.base.version },
     synced: r.synced === null ? null : r.synced.toString(),
     token: r.token,
-    queue: queueOf(r).map((u) => ({ client: u.client, seq: u.seq, changes: u.changes.toJSON() })),
+    queue: queueOf(r).map((u) => (u.built
+      ? { client: u.client, seq: u.seq, changes: u.changes.toJSON(), built: true as const }
+      : { client: u.client, seq: u.seq, changes: u.changes.toJSON() })),
     text: r.synced === null ? replicaText(r) : null,
     pendingReset: r.pendingReset,
     poisoned: r.poisoned,
@@ -756,14 +811,17 @@ export function restoreFromRecovery(copy: ReplicaCopy, freshClientId: string): R
     },
     stopped: null,
     revision: 0,
-    storedRevision: 0,
+    // No copy exists under the fresh id yet, so the replica reads unstored.
+    storedRevision: -1,
   };
   if (copy.synced === null || q !== null) {
     if (copy.text === null) throw new TypeError("replica copy holds no text to restore");
     return { ...common, state: plainState(textOf(copy.text)), base: null, synced: null };
   }
   const synced = textOf(copy.synced);
-  const queue = copy.queue.map((u) => ({ client: u.client, seq: u.seq, changes: ChangeSet.fromJSON(u.changes) }));
+  const queue = copy.queue.map((u) => ({
+    client: u.client, seq: u.seq, changes: ChangeSet.fromJSON(u.changes), built: u.built === true,
+  }));
   return {
     ...common,
     state: liveState(synced, copy.base?.version ?? 0, queue),

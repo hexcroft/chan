@@ -7,6 +7,7 @@ import {
   beginAttach,
   buildPushBatch,
   loadReplica,
+  markRecoveryStored,
   noteHello,
   queueOf,
   receiveUpdates,
@@ -165,6 +166,17 @@ describe("recovery copies", () => {
     expect(replicaText(back)).toBe("aXY");
     expect([back.base, back.synced]).toEqual([null, null]);
     expect(back.question?.theirs.text.toString()).toBe("b");
+  });
+
+  it("restore unstored, since no copy names the fresh allocator yet", () => {
+    const r = attached(loaded("abc", { epoch: L1, version: 1 }));
+    expect([r.revision, r.storedRevision]).toEqual([0, 0]);
+    const back = restore(r, "c2");
+    expect(back.storedRevision).toBeLessThan(back.revision);
+    expect(ok(markRecoveryStored(back, back.revision + 1)).outcome).toBe("ignored");
+    const stored = ok(markRecoveryStored(back, back.revision));
+    expect(stored.outcome).toBe("stored");
+    expect(stored.replica.storedRevision).toBe(stored.replica.revision);
   });
 
   it("restore a copy saved before the first attach at version 0 with its token", () => {

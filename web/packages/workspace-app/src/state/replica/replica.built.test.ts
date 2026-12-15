@@ -1,0 +1,216 @@
+import { describe, expect, it } from "vitest";
+import { ChangeSet, Text, type ChangeSpec } from "@codemirror/state";
+import {
+  applyLocalTransaction,
+  applyReset,
+  applyResume,
+  beginAttach,
+  buildPushBatch,
+  loadReplica,
+  noteHello,
+  queueOf,
+  receiveUpdates,
+  replicaText,
+  resolveQuestion,
+  restoreFromRecovery,
+  serializeForRecovery,
+  type Replica,
+  type ResetOutcome,
+  type Step,
+} from "./replica";
+import { lineChange } from "./lines";
+import type { Landed, ResetReason, UpdateJson, UpdatesFrame } from "./wire";
+
+const L1 = "1".repeat(32);
+
+/// The replica's invariant: T is S with the queue applied in order, and a
+/// replica with no S holds no queue.
+function holds(r: Replica): Replica {
+  const queue = queueOf(r);
+  if (r.synced === null) {
+    expect(queue).toEqual([]);
+    return r;
+  }
+  let t = r.synced;
+  for (const u of queue) t = u.changes.apply(t);
+  expect(t.toString()).toBe(replicaText(r));
+  return r;
+}
+
+function ok<S extends { replica: Replica }>(step: S): S {
+  holds(step.replica);
+  return step;
+}
+
+function loaded(content: string): Replica {
+  return holds(loadReplica({
+    workspaceWindow: true, draft: false, editableText: true, content,
+    authorityEpoch: L1, authorityVersion: 1, mtimeNs: "100", maxEditableBytes: 2097152,
+  }, "c1"));
+}
+
+function frame(version: number, epoch: string, updates: UpdateJson[]): UpdatesFrame {
+  return { type: "updates", version, epoch, updates };
+}
+
+function attaching(r: Replica): Replica {
+  return ok(noteHello(ok(beginAttach(r)).replica, ["lineage"])).replica;
+}
+
+function live(content: string): Replica {
+  return ok(applyResume(attaching(loaded(content)), frame(1, L1, []))).replica;
+}
+
+function answer(r: Replica, doc: string, version: number, reset: ResetReason, landed: Landed): Step<ResetOutcome> {
+  return ok(applyReset(attaching(r), { type: "snapshot", doc, version, epoch: L1, reset, landed }));
+}
+
+function typeText(r: Replica, text: string): Replica {
+  return ok(applyLocalTransaction(r, lineChange(replicaText(r), text))).replica;
+}
+
+function peer(text: string, spec: ChangeSpec, id = "p"): UpdateJson {
+  return { clientID: id, changes: ChangeSet.of(spec, text.length).toJSON() };
+}
+
+function apply(text: string, entry: UpdateJson): string {
+  return ChangeSet.fromJSON(entry.changes).apply(Text.of(text.split("\n"))).toString();
+}
+
+/// Row 12 over S `a\nb\nc\nd` with T `A\nb\nc\nd`, against N `a\nb\nX\nY`
+/// at (L1, 3): the merge `A\nb\nX\nY` is queued as c1/2, built, replacing
+/// N's first line, range 0 to 2.
+function merged(): Replica {
+  const res = answer(typeText(live("a\nb\nc\nd"), "A\nb\nc\nd"), "a\nb\nX\nY", 3, "gap", 0);
+  expect(res.outcome).toBe("merged");
+  return res.replica;
+}
+
+/// Keep mine over S `a\nb\nc\nd\ne` with T `A\nb\nC\nd\ne`, against theirs
+/// `a2\nb\nc\nd\nE` at (L1, 3): mine `A\nb\nC\nd\nE` is queued as c1/2,
+/// built, replacing theirs' lines 0 and 2, ranges 0 to 3 and 5 to 7.
+function keptMine(): Replica {
+  const q = answer(typeText(live("a\nb\nc\nd\ne"), "A\nb\nC\nd\ne"), "a2\nb\nc\nd\nE", 3, "gap", 0);
+  expect(q.replica.question?.why).toBe("conflict");
+  const res = ok(resolveQuestion(q.replica, "mine"));
+  expect(res.outcome).toBe("push");
+  return res.replica;
+}
+
+const sources = [
+  { name: "a row 12 merge", make: merged, n: "a\nb\nX\nY", t: "A\nb\nX\nY", inside: 1, abuts: 2, away: 5, mapped: "A\nb\nXz\nY" },
+  { name: "Keep mine", make: keptMine, n: "a2\nb\nc\nd\nE", t: "A\nb\nC\nd\nE", inside: 1, abuts: 3, away: 8, mapped: "A\nb\nC\ndz\nE" },
+];
+
+describe.each(sources)("the update built by $name", ({ make, n, t, inside, abuts, away, mapped }) => {
+  it("is queued and stored as built", () => {
+    const r = make();
+    expect(queueOf(r).map((u) => [u.client, u.seq, u.built])).toEqual([["c1", 2, true]]);
+    expect(serializeForRecovery(r).queue).toEqual([{ client: "c1", seq: 2, changes: lineChange(n, t).toJSON(), built: true }]);
+    const back = holds(restoreFromRecovery(JSON.parse(JSON.stringify(serializeForRecovery(r))), "c2"));
+    expect(queueOf(back).map((u) => [u.client, u.seq, u.built])).toEqual([["c1", 2, true]]);
+  });
+
+  it.each([["inside", inside], ["abutting", abuts]])("asks to combine under a peer edit %s a replaced line", (_where, at) => {
+    const r = make();
+    const entry = peer(n, { from: at, insert: "z" });
+    const res = ok(receiveUpdates(r, frame(3, L1, [entry])));
+    expect(res.outcome).toBe("asked");
+    expect(res.viewChange).toBeNull();
+    expect(replicaText(res.replica)).toBe(t);
+    expect([res.replica.base, res.replica.synced]).toEqual([null, null]);
+    expect(res.replica.question).toMatchObject({ why: "combine", unknownOutcome: false, theirs: { epoch: L1, version: 4 } });
+    expect(res.replica.question?.base?.toString()).toBe(n);
+    expect(res.replica.question?.theirs.text.toString()).toBe(apply(n, entry));
+    expect(res.replica.held).toBe(r.held);
+    expect(res.replica.attachedClient).toBe("c1");
+    expect(ok(buildPushBatch(res.replica)).batch).toBeNull();
+  });
+
+  it("maps under a peer edit inside a line it keeps, and is still pushed", () => {
+    const r = make();
+    const entry = peer(n, { from: away, insert: "z" });
+    const res = ok(receiveUpdates(r, frame(3, L1, [entry])));
+    expect(res.outcome).toBe("applied");
+    expect(replicaText(res.replica)).toBe(mapped);
+    expect(res.replica.synced?.toString()).toBe(apply(n, entry));
+    const queue = queueOf(res.replica);
+    expect(queue.map((u) => [u.client, u.seq, u.built])).toEqual([["c1", 2, true]]);
+    const sent = ok(buildPushBatch(res.replica));
+    expect(sent.batch).toMatchObject({ version: 4, epoch: L1, updates: [{ clientID: "c1", seq: 2, changes: queue[0].changes.toJSON() }] });
+    const landed = ok(receiveUpdates(sent.replica, frame(4, L1, sent.batch!.updates)));
+    expect(landed.outcome).toBe("applied");
+    expect(landed.replica.synced?.toString()).toBe(mapped);
+  });
+});
+
+describe("a touch", () => {
+  it("bases the question on S at the touching entry and gives theirs the rest of the frame", () => {
+    const n = "a\nb\nX\nY";
+    const away = peer(n, { from: 5, insert: "z" });
+    const n1 = apply(n, away);
+    const touch = peer(n1, { from: 1, insert: "q" });
+    const n2 = apply(n1, touch);
+    const more = peer(n2, { from: n2.length, insert: "!" });
+    const res = ok(receiveUpdates(merged(), frame(3, L1, [away, touch, more])));
+    expect(res.outcome).toBe("asked");
+    expect(replicaText(res.replica)).toBe("A\nb\nX\nY");
+    expect(res.replica.question?.base?.toString()).toBe(n1);
+    expect(res.replica.question?.theirs).toMatchObject({ epoch: L1, version: 6 });
+    expect(res.replica.question?.theirs.text.toString()).toBe(apply(n2, more));
+  });
+
+  it("is a mismatch when the rest of the frame holds an own entry", () => {
+    const r = merged();
+    const own = { clientID: "c1", changes: queueOf(r)[0].changes.toJSON(), seq: 2 };
+    const res = ok(receiveUpdates(r, frame(3, L1, [peer("a\nb\nX\nY", { from: 1, insert: "q" }), own])));
+    expect(res.outcome).toBe("mismatch");
+    expect([res.replica.pendingReset, res.replica.poisoned]).toEqual([true, true]);
+    expect(res.replica.question).toBeNull();
+    expect(replicaText(res.replica)).toBe("A\nb\nX\nY");
+  });
+
+  it("asks in a resume after a restore, attaching and consuming the attach", () => {
+    const back = attaching(holds(restoreFromRecovery(serializeForRecovery(merged()), "c2")));
+    expect(back.attachingClient).toBe("c1");
+    const res = ok(applyResume(back, frame(3, L1, [peer("a\nb\nX\nY", { from: 0, to: 1, insert: "a!" })])));
+    expect(res.outcome).toBe("asked");
+    expect(res.replica.question?.why).toBe("combine");
+    expect([res.replica.attachedClient, res.replica.attachingClient]).toEqual(["c1", null]);
+  });
+
+  it("is judged against built updates only: a typed update behind one maps as usual", () => {
+    const r = ok(applyLocalTransaction(merged(), ChangeSet.of({ from: 5, insert: "x" }, 7))).replica;
+    expect(replicaText(r)).toBe("A\nb\nXx\nY");
+    expect(queueOf(r).map((u) => [u.seq, u.built])).toEqual([[2, true], [3, false]]);
+    const res = ok(receiveUpdates(r, frame(3, L1, [peer("a\nb\nX\nY", { from: 4, insert: "z" })])));
+    expect(res.outcome).toBe("applied");
+    expect(replicaText(res.replica)).toBe("A\nb\nzXx\nY");
+  });
+});
+
+describe("merged pushes for one line", () => {
+  /// S `a[t]\nm\nb`, T appends X to the first line, and a gap at v2 where
+  /// a peer appended q to the last: row 12 merges to `a[t]X\nm\nbq`.
+  function mergedX(): Replica {
+    const r = ok(applyLocalTransaction(loaded("a[t]\nm\nb"), ChangeSet.of({ from: 4, insert: "X" }, 8))).replica;
+    const res = answer(r, "a[t]\nm\nbq", 2, "gap", 0);
+    expect(res.outcome).toBe("merged");
+    return res.replica;
+  }
+
+  it("ask rather than double a line another replica's merge replaced", () => {
+    const theirs = { clientID: "c9", seq: 1, changes: lineChange("a[t]\nm\nbq", "a[t]Y\nm\nbq").toJSON() };
+    const res = ok(receiveUpdates(mergedX(), frame(2, L1, [theirs])));
+    expect(res.outcome).toBe("asked");
+    expect(replicaText(res.replica)).toBe("a[t]X\nm\nbq");
+    expect(res.replica.question?.theirs.text.toString()).toBe("a[t]Y\nm\nbq");
+  });
+
+  it("ask rather than move a peer's edit inside the replaced line", () => {
+    const res = ok(receiveUpdates(mergedX(), frame(2, L1, [peer("a[t]\nm\nbq", { from: 2, insert: "Z" })])));
+    expect(res.outcome).toBe("asked");
+    expect(replicaText(res.replica)).toBe("a[t]X\nm\nbq");
+    expect(res.replica.question?.theirs.text.toString()).toBe("a[Zt]\nm\nbq");
+  });
+});
