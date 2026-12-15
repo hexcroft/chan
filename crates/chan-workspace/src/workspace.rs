@@ -2407,7 +2407,10 @@ impl Workspace {
     /// Atomically replace one workspace file from caller-fed chunks.
     ///
     /// The target is untouched unless `feed` returns success and every chunk
-    /// satisfies the selected budget and UTF-8 policy.
+    /// satisfies the selected budget and UTF-8 policy. The body publishes
+    /// only into the folder the path names once it is synced: a folder moved
+    /// or replaced meanwhile is [`ChanError::WriteConflict`], and nothing is
+    /// written in either folder.
     pub fn write_atomic_stream<F>(
         &self,
         rel: &str,
@@ -2425,8 +2428,10 @@ impl Workspace {
     /// [`ChanError::PathAlreadyExists`] before the body streams, and the
     /// complete, synced body takes the name by a rename that refuses an
     /// existing destination, so an entry that appeared meanwhile is kept
-    /// and the answer is `PathAlreadyExists` too. Budget and UTF-8 policy
-    /// are a new file's.
+    /// and the answer is `PathAlreadyExists` too. A folder moved or replaced
+    /// while the body streamed publishes nothing and is
+    /// [`ChanError::WriteConflict`]. Budget and UTF-8 policy are a new
+    /// file's.
     pub fn create_atomic_stream<F>(
         &self,
         rel: &str,

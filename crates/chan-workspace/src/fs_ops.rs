@@ -1595,28 +1595,23 @@ impl Publication {
         self == Self::Replace
     }
 
-    /// Rename `tmp`, made in `parent`, to `leaf` there. A create runs
-    /// `at_publish` just before its rename.
+    /// Rename `tmp`, made in `parent`, to `leaf` there.
     fn publish<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         self,
         tmp: AtomicWriteTemp<P>,
         parent: &cap_std::fs::Dir,
         leaf: &std::ffi::OsStr,
         rel: &Path,
-        at_publish: &dyn Fn(),
     ) -> Result<()> {
         let published = match self {
             Self::Replace => tmp.replace(leaf),
-            Self::CreateOnly | Self::CreateNew => {
-                at_publish();
-                tmp.publish_new(leaf)
-            }
+            Self::CreateOnly | Self::CreateNew => tmp.publish_new(leaf),
         };
         match published {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match self {
                 Self::CreateOnly => Err(ChanError::WriteConflict {
-                    current_mtime_ns: current_file_mtime_ns(parent, leaf),
+                    current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
                 }),
                 Self::CreateNew => Err(ChanError::PathAlreadyExists(rel_path_text(rel))),
                 Self::Replace => Err(map_cap_err(error, rel)),
@@ -1626,33 +1621,30 @@ impl Publication {
     }
 }
 
-/// The modification time of the regular file `leaf` names in `parent` now,
+/// The modification time of the regular file `name` names under `dir` now,
 /// for a conflict to name; `None` for no entry or another kind of entry.
-fn current_file_mtime_ns(parent: &cap_std::fs::Dir, leaf: &std::ffi::OsStr) -> Option<i64> {
-    parent
-        .symlink_metadata(leaf)
+fn current_file_mtime_ns(dir: &cap_std::fs::Dir, name: &Path) -> Option<i64> {
+    dir.symlink_metadata(name)
         .ok()
         .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
         .and_then(|meta| crate::rooted_fs::file_stat_from_cap(&meta).mtime_ns)
 }
 
 /// Rename `tmp`, made in `parent`, over `leaf` only while `leaf` still names
-/// the file `judgment` saw, unwritten. `at_publish` runs just before that
-/// last look. The judgment, and with it the handle that pins the judged
-/// file, is dropped before the rename, so the rename never meets an open
-/// handle of the file it replaces. Anything else at the name (another file,
-/// the same file written, a removed name, a symlink, a directory) keeps the
-/// name and the write is [`ChanError::WriteConflict`] naming the time of the
-/// regular file at the name, if one is; the temporary is removed.
+/// the file `judgment` saw, unwritten, by a last look made here. The
+/// judgment, and with it the handle that pins the judged file, is dropped
+/// before the rename, so the rename never meets an open handle of the file
+/// it replaces. Anything else at the name (another file, the same file
+/// written, a removed name, a symlink, a directory) keeps the name and the
+/// write is [`ChanError::WriteConflict`] naming the time of the regular file
+/// at the name, if one is; the temporary is removed.
 fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     tmp: AtomicWriteTemp<P>,
     judgment: FileJudgment,
     parent: &cap_std::fs::Dir,
     leaf: &std::ffi::OsStr,
     rel: &Path,
-    at_publish: &dyn Fn(),
 ) -> Result<()> {
-    at_publish();
     let current = match crate::file_identity::file_at(parent, leaf) {
         Ok(current) => current,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -1661,7 +1653,7 @@ fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     if !current.is_some_and(|current| judgment.still_holds(&current)) {
         drop(tmp);
         return Err(ChanError::WriteConflict {
-            current_mtime_ns: current_file_mtime_ns(parent, leaf),
+            current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
         });
     }
     drop(judgment);
@@ -1688,13 +1680,68 @@ impl Ending {
         parent: &cap_std::fs::Dir,
         leaf: &std::ffi::OsStr,
         rel: &Path,
-        at_publish: &dyn Fn(),
     ) -> Result<()> {
         match self {
-            Self::Publish(publication) => publication.publish(tmp, parent, leaf, rel, at_publish),
-            Self::Judged(judgment) => publish_judged(tmp, judgment, parent, leaf, rel, at_publish),
+            Self::Publish(publication) => publication.publish(tmp, parent, leaf, rel),
+            Self::Judged(judgment) => publish_judged(tmp, judgment, parent, leaf, rel),
         }
     }
+}
+
+/// The end every publication shares, once its temporary is synced:
+/// `at_publish` runs, then the folder `rel` names under `dir` must be the
+/// folder the temporary was made in, and only then does `ending` judge the
+/// leaf or take the name in `parent` (that folder's handle), which is
+/// synced after. A path that by then names another folder, none, or an
+/// entry that is not a folder publishes nothing and answers `Ok(false)`:
+/// the temporary is removed through the handle it was made under, and
+/// nothing else in either folder is touched. What stays open is the step
+/// between this look and the rename.
+fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
+    tmp: AtomicWriteTemp<P>,
+    dir: &cap_std::fs::Dir,
+    parent: &cap_std::fs::Dir,
+    rel: &Path,
+    leaf: &std::ffi::OsStr,
+    ending: Ending,
+    at_publish: &dyn Fn(),
+) -> Result<bool> {
+    at_publish();
+    if named_folder(dir, rel, tmp.parent())?.is_none() {
+        drop(tmp);
+        return Ok(false);
+    }
+    ending.publish(tmp, parent, leaf, rel)?;
+    sync_dir_handle(parent)?;
+    Ok(true)
+}
+
+/// The folder `rel`'s path names under `dir` now, when it is `made_in`, the
+/// folder a temporary was made in. A folder on the way that is gone, or is
+/// a file now, names none.
+fn named_folder(
+    dir: &cap_std::fs::Dir,
+    rel: &Path,
+    made_in: &cap_std::fs::Dir,
+) -> Result<Option<cap_std::fs::Dir>> {
+    let named = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => dir.open_dir(parent),
+        None => dir.try_clone(),
+    };
+    let named = match named {
+        Ok(named) => named,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(map_cap_err(error, rel)),
+    };
+    let same = same_dir(made_in, &named).map_err(|e| map_cap_err(e, rel))?;
+    Ok(same.then_some(named))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1728,8 +1775,8 @@ where
 /// writes, published [`Publication::CreateNew`]: the body is complete and
 /// synced in a temporary beside the target before the name is taken, and an
 /// entry that has the name by then is kept and the write is
-/// [`ChanError::PathAlreadyExists`]. `at_publish` runs just before the
-/// publication.
+/// [`ChanError::PathAlreadyExists`]. `at_publish` runs just before the last
+/// look at the folder the path names and the publication.
 pub(crate) fn create_stream_in<F>(
     dir: &cap_std::fs::Dir,
     rel: &Path,
@@ -1755,6 +1802,12 @@ where
     )
 }
 
+/// Stream `feed` into a temporary in the folder `rel` names under `dir`,
+/// sync it and publish it as `publication` says, in one call
+/// ([`publish_in_named_folder`]). A folder that is no longer the one the
+/// path names by then publishes nothing and is
+/// [`ChanError::WriteConflict`], naming the time of the regular file at the
+/// path now, if one is.
 #[allow(clippy::too_many_arguments)]
 fn stream_and_publish_in<F>(
     dir: &cap_std::fs::Dir,
@@ -1805,9 +1858,13 @@ where
         .sync_all()
         .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
     let tmp = sink.take_temp();
-    publication.publish(tmp, target_dir, leaf, rel, at_publish)?;
-    sync_dir_handle(target_dir)?;
-    Ok(())
+    let ending = Ending::Publish(publication);
+    if publish_in_named_folder(tmp, dir, target_dir, rel, leaf, ending, at_publish)? {
+        return Ok(());
+    }
+    Err(ChanError::WriteConflict {
+        current_mtime_ns: current_file_mtime_ns(dir, rel),
+    })
 }
 
 /// A streamed write held in its temporary beside its target, not yet
@@ -1864,18 +1921,18 @@ where
 impl StagedStream {
     /// Publish the staged temporary over its target, as
     /// [`atomic_write_stream_in`] ends (its metadata, fsync, the rename and
-    /// the directory's fsync), when the folder it was made in is the folder
-    /// the target's path names under `dir` now: the folder a caller judged
-    /// the write in, under its lock, just before. A folder moved or replaced
-    /// since the body was staged (renamed aside with another put at its
-    /// path, moved out of the root, removed, a file put in its place)
-    /// publishes nothing and answers
-    /// `Ok(false)`; the dropped temporary is removed where it is. The
-    /// target's mode and extended attributes are read here, from the file
-    /// the commit replaces, so a change to them while the body streamed is
-    /// kept. A [`Publication::CreateOnly`] or [`Publication::CreateNew`]
-    /// commit takes the name only where nothing has it, reads nothing from
-    /// what is there, and runs `at_publish` just before its rename.
+    /// the directory's fsync), only into the folder it was made in, and only
+    /// while that is the folder the target's path names under `dir`: looked
+    /// at before the metadata is read, and again after the fsync and after
+    /// `at_publish` runs, just before the publication. A folder moved or
+    /// replaced since the body was staged (renamed aside with another put at
+    /// its path, moved out of the root, removed, a file put in its place)
+    /// publishes nothing and answers `Ok(false)`; the dropped temporary is
+    /// removed where it is. The target's mode and extended attributes are
+    /// read here, from the file the commit replaces, so a change to them
+    /// while the body streamed is kept. A [`Publication::CreateOnly`] or
+    /// [`Publication::CreateNew`] commit takes the name only where nothing
+    /// has it and reads nothing from what is there.
     pub(crate) fn commit_in(
         self,
         dir: &cap_std::fs::Dir,
@@ -1906,6 +1963,9 @@ impl StagedStream {
         ending: Ending,
         at_publish: &dyn Fn(),
     ) -> Result<bool> {
+        // This early look keeps the metadata from being read in a folder
+        // the write no longer belongs to; the look that decides is the one
+        // after the fsync, in `publish_in_named_folder`.
         let Some(named) = self.named_folder_in(dir)? else {
             return Ok(false);
         };
@@ -1920,9 +1980,7 @@ impl StagedStream {
             .sync_all()
             .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
         let parent = tmp.parent().try_clone().map_err(|e| map_cap_err(e, &rel))?;
-        ending.publish(tmp, &parent, &leaf, &rel, at_publish)?;
-        sync_dir_handle(&parent)?;
-        Ok(true)
+        publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, at_publish)
     }
 }
 
@@ -1935,27 +1993,9 @@ impl StagedStream {
     }
 
     /// The folder the target's path names under `dir` now, when it is the
-    /// folder the temporary was made in. A folder on the way that is gone,
-    /// or is a file now, names none.
+    /// folder the temporary was made in ([`named_folder`]).
     fn named_folder_in(&self, dir: &cap_std::fs::Dir) -> Result<Option<cap_std::fs::Dir>> {
-        let named = match self.rel.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(parent) => dir.open_dir(parent),
-            None => dir.try_clone(),
-        };
-        let named = match named {
-            Ok(named) => named,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None)
-            }
-            Err(error) => return Err(map_cap_err(error, &self.rel)),
-        };
-        let same = same_dir(self.tmp.parent(), &named).map_err(|e| map_cap_err(e, &self.rel))?;
-        Ok(same.then_some(named))
+        named_folder(dir, &self.rel, self.tmp.parent())
     }
 }
 

@@ -3257,6 +3257,99 @@ mod tests {
         assert_eq!(temps(&fx.root), Vec::<(String, u64)>::new());
     }
 
+    /// A Files create upload, replace upload and attachment whose folder is
+    /// renamed aside at the publication, with a new folder and another
+    /// writer's file put at the path, publish nothing: the write conflict,
+    /// the other writer's file kept, nothing gained by the moved folder, no
+    /// temporary left and the watcher ticket withdrawn.
+    /// A folder with open handles inside cannot be renamed on Windows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_files_write_whose_folder_is_swapped_at_publication_publishes_nothing() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for write in ["create upload", "replace upload", "attachment"] {
+            let fx = files_fixture();
+            let files = fx.state.standalone_files.clone().unwrap();
+            let (notes, saved) = (fx.root.join("notes"), fx.root.join("saved"));
+            std::fs::create_dir(&notes).unwrap();
+            let replaces = write == "replace upload";
+            if replaces {
+                std::fs::write(notes.join("a.bin"), b"original").unwrap();
+            }
+            let fired = fired_flag();
+            let _hook = chan_workspace::judged_publish_hooks::set(
+                &publish_key(&fx, "notes/a.bin"),
+                marked(&fired, {
+                    let (notes, saved) = (notes.clone(), saved.clone());
+                    move || {
+                        std::fs::rename(&notes, saved).unwrap();
+                        std::fs::create_dir(&notes).unwrap();
+                        std::fs::write(notes.join("a.bin"), b"new occupant").unwrap();
+                    }
+                }),
+            );
+            let request = match write {
+                "create upload" => multipart_request(
+                    "/api/fs/upload?app=files&w=w-swap",
+                    &[("dir", None, "notes"), ("file", Some("a.bin"), "mine")],
+                ),
+                "replace upload" => multipart_request(
+                    "/api/fs/upload?app=files&w=w-swap",
+                    &[
+                        ("path", None, "notes/a.bin"),
+                        ("file", Some("upload.bin"), "mine"),
+                    ],
+                ),
+                _ => multipart_request(
+                    "/api/attachments?w=w-swap",
+                    &[("file", Some("a.bin"), "mine"), ("dir", None, "notes")],
+                ),
+            };
+            let (status, body) = status_and_json(router(&fx).oneshot(request).await.unwrap()).await;
+            let mut moved: Vec<String> = std::fs::read_dir(&saved)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            moved.sort();
+            answers.push((
+                write,
+                has_fired(&fired),
+                status,
+                body["code"].as_str().map(str::to_string),
+                std::fs::read(notes.join("a.bin")).ok(),
+                moved,
+                std::fs::read(saved.join("a.bin")).ok(),
+                temps(&notes),
+                files.mutations.suppress_raw(&super::WatchEvent::file(
+                    super::WatchKind::Modified,
+                    "notes/a.bin",
+                    super::generation(),
+                )),
+            ));
+            expected.push((
+                write,
+                true,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_string()),
+                Some(b"new occupant".to_vec()),
+                if replaces {
+                    vec!["a.bin".to_string()]
+                } else {
+                    Vec::new()
+                },
+                replaces.then(|| b"original".to_vec()),
+                Vec::new(),
+                false,
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the write, the hook fired, the status, the code, the file at the path, the moved \
+             folder's names, the moved file, the temporaries at the path, the watcher ticket)"
+        );
+    }
+
     /// Every failure a Files write can meet has a status of its own: a
     /// taken name and a lost conditional write are conflicts, a move the
     /// filesystem cannot do safely is 501, and none falls through to 500.

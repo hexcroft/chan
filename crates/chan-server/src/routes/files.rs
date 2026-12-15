@@ -21937,6 +21937,87 @@ mod workspace_upload_ordering_tests {
         );
     }
 
+    /// A create and a replace upload whose folder is renamed aside at the
+    /// publication, with a new folder and another writer's file put at the
+    /// path, publish nothing: the write conflict, the other writer's file
+    /// kept, nothing gained by the moved folder, no temporary and no
+    /// watcher note left, and the export job ended as a failure.
+    /// A folder with open handles inside cannot be renamed on Windows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_whose_folder_is_swapped_at_its_publication_publishes_nothing() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for replaces in [false, true] {
+            let fx = Fixture::new();
+            std::fs::create_dir(fx.path("notes")).unwrap();
+            if replaces {
+                std::fs::write(fx.path("notes/a.bin"), b"original").unwrap();
+            }
+            let (id, job) = fx.export("notes/a.bin");
+            let fired = Arc::new(AtomicBool::new(false));
+            let _hook = chan_workspace::judged_publish_hooks::set(&fx.target("notes/a.bin"), {
+                let fired = Arc::clone(&fired);
+                let (notes, saved) = (fx.path("notes"), fx.path("saved"));
+                move || {
+                    fired.store(true, Ordering::SeqCst);
+                    std::fs::rename(&notes, saved).unwrap();
+                    std::fs::create_dir(&notes).unwrap();
+                    std::fs::write(notes.join("a.bin"), b"new occupant").unwrap();
+                }
+            });
+            let target = if replaces {
+                Target::Replace("notes/a.bin")
+            } else {
+                Target::Create {
+                    dir: "notes",
+                    name: "a.bin",
+                }
+            };
+            let mut upload = Upload::start(&fx.state, target, headers(Some(&id), None));
+            upload.finish(b"mine");
+            let (status, body) = upload.answer().await;
+            assert_clean(&fx, &["notes", "saved"], "notes/a.bin", None).await;
+            let mut moved: Vec<String> = std::fs::read_dir(fx.path("saved"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            moved.sort();
+            answers.push((
+                replaces,
+                fired.load(Ordering::SeqCst),
+                status,
+                body["code"].as_str().map(str::to_string),
+                std::fs::read(fx.path("notes/a.bin")).ok(),
+                moved,
+                std::fs::read(fx.path("saved/a.bin")).ok(),
+                fx.state.self_writes.should_suppress("notes/a.bin"),
+                permit(&job),
+            ));
+            expected.push((
+                replaces,
+                true,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_string()),
+                Some(b"new occupant".to_vec()),
+                if replaces {
+                    vec!["a.bin".to_string()]
+                } else {
+                    Vec::new()
+                },
+                replaces.then(|| b"original".to_vec()),
+                false,
+                (false, false, false, true),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(replaces, the hook fired, the status, the code, the file at the path, the moved \
+             folder's names, the moved file, the watcher note, the export permit's active, \
+             committing, committed and failed)"
+        );
+    }
+
     /// A replace upload waits behind a classic write that holds the
     /// path's lock from its last look through its rename, then finds the
     /// file that write published and keeps it.

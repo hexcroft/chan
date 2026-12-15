@@ -602,15 +602,16 @@ impl RootedFs {
     /// Publish a write [`stage_atomic_stream`](Self::stage_atomic_stream)
     /// staged, and stat the file it became, as
     /// [`write_atomic_stream`](Self::write_atomic_stream) ends, only into the
-    /// folder its path names now. A folder moved or replaced since the body
-    /// was staged publishes nothing, neither where the folder went nor at the
-    /// path: the write conflict, naming the time of the file at the path now,
-    /// since the path no longer names the file the body was staged beside. A
+    /// folder its path names when it publishes, looked at after the body is
+    /// synced and after the `judged_publish_hooks` hook of the target runs.
+    /// A folder moved or replaced since the body was staged publishes
+    /// nothing, neither where the folder went nor at the path: the write
+    /// conflict, naming the time of the file at the path now, since the path
+    /// no longer names the file the body was staged beside. A
     /// [`fs_ops::Publication::CreateOnly`] commit is that conflict too where
     /// an entry has the file's name by its rename; a
     /// [`fs_ops::Publication::CreateNew`] commit is `PathAlreadyExists`
-    /// there. Either create runs the `judged_publish_hooks` hook of the
-    /// target just before that rename.
+    /// there.
     pub(crate) fn commit_staged(
         &self,
         staged: StagedWrite,
@@ -728,7 +729,9 @@ impl RootedFs {
     /// file as `publication` says: a
     /// [`fs_ops::Publication::CreateOnly`] write is
     /// [`ChanError::WriteConflict`] where an entry has the file's name by
-    /// its rename, which keeps that entry.
+    /// its rename, which keeps that entry. Any write whose folder is no
+    /// longer the one its path names once the body is synced publishes
+    /// nothing and is `WriteConflict` too.
     pub(crate) fn write_atomic_stream_as<F>(
         &self,
         rel: &str,
@@ -775,8 +778,10 @@ impl RootedFs {
     /// temporary beside the target, takes the name by a rename that refuses
     /// an existing destination ([`fs_ops::Publication::CreateNew`]). An
     /// entry that took the name meanwhile is kept and the write is
-    /// `PathAlreadyExists`. The `judged_publish_hooks` hook of the target
-    /// runs just before that rename.
+    /// `PathAlreadyExists`; a folder that is no longer the one the path
+    /// names by then publishes nothing and is [`ChanError::WriteConflict`].
+    /// The `judged_publish_hooks` hook of the target runs just before that
+    /// last look at the folder and the rename.
     pub(crate) fn create_atomic_stream<F>(
         &self,
         rel: &str,
@@ -854,9 +859,10 @@ impl RootedFs {
         error
     }
 
-    /// What a write of `rel` runs at its publish point: the test hook set
-    /// for the target's path in `judged_publish_hooks`, and nothing outside
-    /// tests.
+    /// What a write of `rel` runs at its publish point, after its body is
+    /// synced and before its last look at the folder its path names: the
+    /// test hook set for the target's path in `judged_publish_hooks`, and
+    /// nothing outside tests.
     fn publish_point<'a>(&'a self, rel: &'a str) -> impl Fn() + 'a {
         move || {
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1573,7 +1579,9 @@ impl RootedFs {
     /// ([`fs_ops::Publication::CreateNew`]), so a reader sees no file or the
     /// whole content, never a prefix of it. Either way an entry that took
     /// the name after the preflight, however recently, is kept untouched
-    /// and the answer is `PathAlreadyExists`.
+    /// and the answer is `PathAlreadyExists`; content whose folder is no
+    /// longer the one the path names when it publishes is
+    /// [`ChanError::WriteConflict`].
     pub(crate) fn create_text_new(&self, rel: &str, content: &str) -> Result<()> {
         if !self.editable_text_gate(rel) {
             return Err(ChanError::NotEditableText(rel.to_string()));
@@ -2604,12 +2612,13 @@ pub mod list_entry_faults {
     }
 }
 
-/// A test's step at the publish point of a write that must not take what
-/// another writer put at its path: just before a judged replace looks at
-/// its target for the last time, just before a create renames its
-/// temporary onto the name, and just before an exclusive directory create
-/// makes its leaf. A test puts an entry at the path there, or changes the
-/// file, to play a program that acts after every earlier look.
+/// A test's step at the publish point of a write: once a staged or streamed
+/// write's body is synced, just before its last look at the folder its path
+/// names, which comes just before a judged replace looks at its target for
+/// the last time and before a create or a replace renames its temporary onto
+/// the name; and just before an exclusive directory create makes its leaf.
+/// A test puts an entry at the path there, changes the file, or moves its
+/// folder, to play a program that acts after every earlier look.
 /// Distinct from [`crate::workspace::cas_write_hooks`], which runs inside a
 /// compare-and-swap text write.
 ///
@@ -2641,8 +2650,8 @@ pub mod judged_publish_hooks {
         }
     }
 
-    /// Run `hook` once at the publish point of the next judged replace,
-    /// create or exclusive directory create at `path`.
+    /// Run `hook` once at the publish point of the next staged or streamed
+    /// write, or exclusive directory create, at `path`.
     pub fn set(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
         HOOKS
             .lock()
@@ -4689,6 +4698,306 @@ mod create_and_judged_tests {
             temporaries(&root.path().join("moved")),
             Vec::<String>::new()
         );
+    }
+
+    /// The path every write whose folder is swapped writes.
+    const SWAPPED: &str = "notes/a.md";
+
+    /// A write of [`SWAPPED`] holding "mine", through one facade in one
+    /// form.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Form {
+        WorkspaceStagedCreate,
+        WorkspaceStagedCreateOnly,
+        WorkspaceStagedReplace,
+        WorkspaceStagedJudged,
+        WorkspaceStreamedCreate,
+        WorkspaceTextCreate,
+        WorkspaceJudged,
+        WorkspaceReplace,
+        MiniStreamedCreate,
+        MiniTextCreate,
+        MiniJudged,
+        MiniReplace,
+    }
+
+    /// The facade a [`Form`] writes through.
+    #[cfg(unix)]
+    enum Facade {
+        Workspace {
+            _cfg: tempfile::TempDir,
+            workspace: Arc<crate::Workspace>,
+        },
+        Mini(crate::MiniWorkspace),
+    }
+
+    #[cfg(unix)]
+    impl Facade {
+        fn root(&self) -> &Path {
+            match self {
+                Self::Workspace { workspace, .. } => workspace.root(),
+                Self::Mini(mini) => mini.root(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Form {
+        /// Every form whose publish point runs the path's hook.
+        const AT_PUBLISH: [Self; 10] = [
+            Self::WorkspaceStagedCreate,
+            Self::WorkspaceStagedCreateOnly,
+            Self::WorkspaceStagedReplace,
+            Self::WorkspaceStagedJudged,
+            Self::WorkspaceStreamedCreate,
+            Self::WorkspaceTextCreate,
+            Self::WorkspaceJudged,
+            Self::MiniStreamedCreate,
+            Self::MiniTextCreate,
+            Self::MiniJudged,
+        ];
+
+        /// Every form that streams its body and publishes in one call.
+        const ONE_PHASE: [Self; 4] = [
+            Self::WorkspaceStreamedCreate,
+            Self::WorkspaceReplace,
+            Self::MiniStreamedCreate,
+            Self::MiniReplace,
+        ];
+
+        /// Whether the form replaces a file already at the path.
+        fn replaces(self) -> bool {
+            matches!(
+                self,
+                Self::WorkspaceStagedReplace
+                    | Self::WorkspaceStagedJudged
+                    | Self::WorkspaceJudged
+                    | Self::WorkspaceReplace
+                    | Self::MiniJudged
+                    | Self::MiniReplace
+            )
+        }
+
+        fn facade(self, root: &Path) -> Facade {
+            if matches!(
+                self,
+                Self::MiniStreamedCreate
+                    | Self::MiniTextCreate
+                    | Self::MiniJudged
+                    | Self::MiniReplace
+            ) {
+                return Facade::Mini(
+                    crate::MiniWorkspace::open(root, root, 1 << 20).expect("open mini workspace"),
+                );
+            }
+            let cfg = tempfile::tempdir().expect("config dir");
+            let library =
+                crate::Library::open_at(cfg.path().join("config.toml")).expect("open library");
+            library
+                .register_workspace(root)
+                .expect("register workspace");
+            let workspace = library.open_workspace(root).expect("open workspace");
+            Facade::Workspace {
+                _cfg: cfg,
+                workspace,
+            }
+        }
+
+        fn write<F>(self, facade: &Facade, feed: F) -> Result<()>
+        where
+            F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+        {
+            const BYTES: AtomicWriteKind = AtomicWriteKind::Bytes;
+            match (self, facade) {
+                (Self::WorkspaceStagedCreate, Facade::Workspace { workspace, .. }) => {
+                    let staged = workspace.stage_create_stream(SWAPPED, BYTES, feed)?;
+                    workspace.commit_staged_create_new(staged).map(drop)
+                }
+                (Self::WorkspaceStagedCreateOnly, Facade::Workspace { workspace, .. }) => {
+                    let staged = workspace.stage_atomic_stream(SWAPPED, BYTES, feed)?;
+                    workspace.commit_staged_create_only(staged).map(drop)
+                }
+                (Self::WorkspaceStagedReplace, Facade::Workspace { workspace, .. }) => {
+                    let staged = workspace.stage_atomic_stream(SWAPPED, BYTES, feed)?;
+                    workspace.commit_staged(staged).map(drop)
+                }
+                (Self::WorkspaceStagedJudged, Facade::Workspace { workspace, .. }) => {
+                    let judgment = workspace.judge_file(SWAPPED)?;
+                    let staged = workspace.stage_atomic_stream(SWAPPED, BYTES, feed)?;
+                    workspace.commit_staged_judged(staged, judgment).map(drop)
+                }
+                (Self::WorkspaceStreamedCreate, Facade::Workspace { workspace, .. }) => workspace
+                    .create_atomic_stream(SWAPPED, BYTES, feed)
+                    .map(drop),
+                (Self::WorkspaceTextCreate, Facade::Workspace { workspace, .. }) => {
+                    workspace.create_file(SWAPPED, "mine")
+                }
+                (Self::WorkspaceJudged, Facade::Workspace { workspace, .. }) => workspace
+                    .write_atomic_stream_judged(SWAPPED, BYTES, feed)
+                    .map(drop),
+                (Self::WorkspaceReplace, Facade::Workspace { workspace, .. }) => workspace
+                    .write_atomic_stream(SWAPPED, BYTES, feed)
+                    .map(drop),
+                (Self::MiniStreamedCreate, Facade::Mini(mini)) => {
+                    mini.create_atomic_stream(SWAPPED, BYTES, feed).map(drop)
+                }
+                (Self::MiniTextCreate, Facade::Mini(mini)) => mini.create_file(SWAPPED, "mine"),
+                (Self::MiniJudged, Facade::Mini(mini)) => mini
+                    .write_atomic_stream_judged(SWAPPED, BYTES, feed)
+                    .map(drop),
+                (Self::MiniReplace, Facade::Mini(mini)) => {
+                    mini.write_atomic_stream(SWAPPED, BYTES, feed).map(drop)
+                }
+                (form, _) => panic!("{form:?} goes through the other facade"),
+            }
+        }
+    }
+
+    /// A root holding `notes`, with "old" at [`SWAPPED`] for a form that
+    /// replaces it.
+    #[cfg(unix)]
+    fn swap_fixture(form: Form) -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(root.path().join("notes")).expect("make notes");
+        if form.replaces() {
+            std::fs::write(root.path().join(SWAPPED), "old").expect("write old");
+        }
+        root
+    }
+
+    /// Another writer renames `notes` to `saved`, makes a new `notes` and
+    /// puts a file of its own at [`SWAPPED`].
+    #[cfg(unix)]
+    fn swap_folder(root: &Path) {
+        std::fs::rename(root.join("notes"), root.join("saved")).expect("move notes aside");
+        std::fs::create_dir(root.join("notes")).expect("make a new notes");
+        std::fs::write(root.join(SWAPPED), "new occupant").expect("write theirs");
+    }
+
+    /// What a write whose folder was swapped left: `(the form, the swap
+    /// ran, the answer, the file at the path, the names in the moved
+    /// folder, the bytes of the file moved with it, the temporaries in the
+    /// path's folder)`.
+    #[cfg(unix)]
+    type SwapOutcome = (
+        Form,
+        bool,
+        String,
+        String,
+        Vec<String>,
+        Option<String>,
+        Vec<String>,
+    );
+
+    #[cfg(unix)]
+    fn swap_outcome(form: Form, swapped: bool, root: &Path, result: Result<()>) -> SwapOutcome {
+        let mut moved: Vec<String> = std::fs::read_dir(root.join("saved"))
+            .map(|entries| {
+                entries
+                    .map(|entry| {
+                        entry
+                            .expect("entry")
+                            .file_name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        moved.sort();
+        (
+            form,
+            swapped,
+            match result {
+                Err(ChanError::WriteConflict { .. }) => "write conflict".to_string(),
+                other => format!("{other:?}"),
+            },
+            std::fs::read_to_string(root.join(SWAPPED)).expect("read the path"),
+            moved,
+            std::fs::read_to_string(root.join("saved/a.md")).ok(),
+            temporaries(&root.join("notes")),
+        )
+    }
+
+    /// What every write whose folder was swapped must leave: the write
+    /// conflict, the other writer's file at the path, nothing gained by
+    /// the moved folder, and no temporary at the path.
+    #[cfg(unix)]
+    fn swap_kept(form: Form) -> SwapOutcome {
+        (
+            form,
+            true,
+            "write conflict".to_string(),
+            "new occupant".to_string(),
+            if form.replaces() {
+                vec!["a.md".to_string()]
+            } else {
+                Vec::new()
+            },
+            form.replaces().then(|| "old".to_string()),
+            Vec::new(),
+        )
+    }
+
+    /// A write publishes only into the folder its path names once the
+    /// body is synced and the publish point has run: a folder renamed
+    /// aside there, with a new folder and another writer's file put at the
+    /// path, publishes nothing, staged or in one call, created, replaced or
+    /// judged, through either facade.
+    /// A folder with open handles inside cannot be renamed on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_whose_folder_is_swapped_at_its_publish_point_publishes_nothing() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for form in Form::AT_PUBLISH {
+            let root = swap_fixture(form);
+            let facade = form.facade(root.path());
+            let swapped = Arc::new(AtomicBool::new(false));
+            let _guard = judged_publish_hooks::set(&facade.root().join(SWAPPED), {
+                let (swapped, root) = (Arc::clone(&swapped), root.path().to_path_buf());
+                move || {
+                    swapped.store(true, Ordering::SeqCst);
+                    swap_folder(&root);
+                }
+            });
+
+            let result = form.write(&facade, write_chunk("mine"));
+
+            answers.push(swap_outcome(form, fired(&swapped), root.path(), result));
+            expected.push(swap_kept(form));
+        }
+        assert_eq!(answers, expected);
+    }
+
+    /// A write that streams and publishes in one call publishes only into
+    /// the folder its path names once its body is in: a folder swapped
+    /// while the body streams publishes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_one_phase_write_whose_folder_is_swapped_while_its_body_streams_publishes_nothing() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for form in Form::ONE_PHASE {
+            let root = swap_fixture(form);
+            let facade = form.facade(root.path());
+            let swapped = Arc::new(AtomicBool::new(false));
+
+            let result = form.write(&facade, {
+                let (swapped, root) = (Arc::clone(&swapped), root.path().to_path_buf());
+                move |sink: &mut dyn AtomicWriteSink| {
+                    sink.write_chunk(b"mine")?;
+                    swap_folder(&root);
+                    swapped.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+
+            answers.push(swap_outcome(form, fired(&swapped), root.path(), result));
+            expected.push(swap_kept(form));
+        }
+        assert_eq!(answers, expected);
     }
 
     /// A create reads no mode from what has its name: an entry there when
