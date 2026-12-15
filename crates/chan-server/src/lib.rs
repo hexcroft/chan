@@ -92,10 +92,12 @@ pub use config::ServerConfig;
 /// clamps.
 pub use config::{TERMINAL_BACKGROUND_OPACITY_MAX, TERMINAL_BACKGROUND_OPACITY_MIN};
 pub use config_watch::ServerConfigHook;
-// Desktop window-ops, window presence, and the title map live in chan-library.
+// Desktop window-ops, window presence, the title map and the connection
+// reading live in chan-library.
 // chan-desktop depends on chan-server and not on chan-library, so the public
 // types are reachable here; the modules are re-exported crate-wide so the
 // route layer names them through `crate::`.
+pub use chan_library::connection_reading;
 pub use chan_library::desktop_window_ops::{
     DesktopBridge, DesktopWindowOp, DesktopWindowSender, NewWindowKind, SetWorkspaceOnOutcome,
     WireguardKeyOutcome, NO_DESKTOP,

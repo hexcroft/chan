@@ -15,6 +15,7 @@
 mod background_process;
 pub mod client_sessions;
 pub mod config;
+pub mod connection_reading;
 pub mod desktop_window_ops;
 pub mod devserver_registry;
 pub mod error;

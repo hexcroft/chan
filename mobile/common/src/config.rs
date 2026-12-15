@@ -5899,15 +5899,16 @@ mod tests {
     }
 
     fn answered_snapshot() -> Arc<Mutex<crate::state::DevserverWindowSnapshot>> {
-        use crate::connection_health::{Clock, SystemClock};
+        use chan_server::connection_reading::{Clock, Stamp, SystemClock};
         let mut snapshot = crate::state::DevserverWindowSnapshot::default();
         let now = SystemClock.now();
         snapshot.health.opened(now);
         snapshot.health.ping_sent(now);
         snapshot.health.set_arrived(now);
-        snapshot
-            .health
-            .pong(now.plus(std::time::Duration::from_millis(30)));
+        snapshot.health.pong(Stamp {
+            mono: now.mono + std::time::Duration::from_millis(30),
+            wall_ms: now.wall_ms + 30,
+        });
         Arc::new(Mutex::new(snapshot))
     }
 
