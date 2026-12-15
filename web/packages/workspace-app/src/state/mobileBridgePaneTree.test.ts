@@ -25,7 +25,7 @@ vi.mock("../api/desktop", async (importOriginal) => ({
 import { mountApp, settle, stubAppEnvironment, unmountApp } from "../__tests__/app";
 import { fileTab, resetLayout } from "../__tests__/tabs";
 import { closePaneTree } from "./paneTree.svelte";
-import { layout, type LeafNode } from "./tabs.svelte";
+import { cancelPaneMode, layout, paneMode, type LeafNode } from "./tabs.svelte";
 
 stubAppEnvironment();
 
@@ -101,6 +101,7 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
   });
 
   afterEach(async () => {
+    cancelPaneMode();
     closePaneTree();
     await unmountApp();
     for (const [type, listener, capture] of installedListeners.splice(0)) {
@@ -217,5 +218,193 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     expect(after).toHaveLength(1);
     expect(after[0].tabs).toHaveLength(1);
     expect(invokedIpc).toEqual([]);
+  });
+
+  test("iPadOS: refocused .cm-content editor behind an open pane tree yields Cmd+/ and suppresses Cmd+Shift+H, then Escape restores Cmd+/", async () => {
+    installMobileBridge(IPAD_DESKTOP_UA);
+    await mountApp();
+    resetLayout([
+      fileTab({ id: "tab-a", path: "A.md", content: "alpha", saved: "alpha" }),
+      fileTab({ id: "tab-b", path: "B.md", content: "beta", saved: "beta" }),
+    ]);
+    await settle();
+    await vi.waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+    const initial = layoutSnapshot();
+    expect(initial).toHaveLength(1);
+    expect(initial[0].tabs).toEqual(["tab-a", "tab-b"]);
+    invokedIpc.splice(0);
+
+    dispatchKey(document.body, { key: "A", code: "KeyA", metaKey: true, shiftKey: true });
+    await settle();
+    const panel = document.querySelector(".pane-tree");
+    expect(panel, "pane tree is open").not.toBeNull();
+
+    // Simulate reopening/refocusing the editor behind the still-open pane tree.
+    const cmContent = document.querySelector<HTMLElement>(".cm-content")!;
+    cmContent.tabIndex = 0;
+    cmContent.focus();
+    expect(document.activeElement?.closest(".cm-content"), "focus moved into editor behind pane tree").not.toBeNull();
+    expect(panel!.contains(document.activeElement), "focus is outside pane tree").toBe(false);
+    expect(document.querySelector(".pane-tree"), "pane tree remains open").not.toBeNull();
+
+    dispatchKey(cmContent, { key: "/", code: "Slash", metaKey: true });
+    dispatchKey(cmContent, { key: "w", code: "KeyW", metaKey: true });
+    dispatchKey(cmContent, { key: "r", code: "KeyR", metaKey: true });
+    const hideEvent = dispatchKey(cmContent, { key: "H", code: "KeyH", metaKey: true, shiftKey: true });
+    await settle();
+
+    expect(layoutSnapshot(), "Cmd+/ and Cmd+W on refocused editor behind open pane tree must not act").toEqual(initial);
+    expect(desktopMocks.reloadWindow, "Cmd+R on refocused editor behind open pane tree must not reload").not.toHaveBeenCalled();
+    expect(document.querySelector(".pane-tree"), "pane tree stays open").not.toBeNull();
+    expect(hideEvent.defaultPrevented, "Cmd+Shift+H stays absorbed").toBe(true);
+    expect(desktopMocks.hideWindowFromCloseConfirm).not.toHaveBeenCalled();
+    expect(invokedIpc).toEqual([]);
+
+    dispatchKey(cmContent, { key: "Escape", code: "Escape" });
+    await settle();
+    expect(document.querySelector(".pane-tree"), "Escape from refocused editor closes pane tree").toBeNull();
+
+    dispatchKey(document.body, { key: "/", code: "Slash", metaKey: true });
+    await settle();
+    expect(leafPanes().length, "Cmd+/ splits again after dismissing the pane tree").toBe(2);
+    expect(invokedIpc).toEqual([]);
+  });
+
+  test("Android: refocused .cm-content editor behind an open pane tree yields Ctrl+Shift+W and suppresses Ctrl+Shift+H, then Escape restores Ctrl+Shift+W", async () => {
+    installMobileBridge(ANDROID_UA);
+    await mountApp();
+    resetLayout([
+      fileTab({ id: "tab-a", path: "A.md", content: "alpha", saved: "alpha" }),
+      fileTab({ id: "tab-b", path: "B.md", content: "beta", saved: "beta" }),
+    ]);
+    await settle();
+    await vi.waitFor(() => expect(document.querySelector(".cm-content")).not.toBeNull());
+    const initial = layoutSnapshot();
+    expect(initial).toHaveLength(1);
+    expect(initial[0].tabs).toEqual(["tab-a", "tab-b"]);
+    invokedIpc.splice(0);
+
+    dispatchKey(document.body, { key: "A", code: "KeyA", ctrlKey: true, shiftKey: true });
+    await settle();
+    const panel = document.querySelector(".pane-tree");
+    expect(panel, "pane tree is open on Android").not.toBeNull();
+
+    // Simulate reopening/refocusing the editor behind the still-open pane tree.
+    const cmContent = document.querySelector<HTMLElement>(".cm-content")!;
+    cmContent.tabIndex = 0;
+    cmContent.focus();
+    expect(document.activeElement?.closest(".cm-content"), "focus moved into editor behind pane tree").not.toBeNull();
+    expect(panel!.contains(document.activeElement), "focus is outside pane tree").toBe(false);
+    expect(document.querySelector(".pane-tree"), "pane tree remains open").not.toBeNull();
+
+    dispatchKey(cmContent, { key: "W", code: "KeyW", ctrlKey: true, shiftKey: true });
+    dispatchKey(cmContent, { key: "R", code: "KeyR", ctrlKey: true, shiftKey: true });
+    const hideEvent = dispatchKey(cmContent, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true });
+    await settle();
+
+    expect(layoutSnapshot(), "Ctrl+Shift+W on refocused editor behind open pane tree must not close tab").toEqual(initial);
+    expect(desktopMocks.reloadWindow, "Ctrl+Shift+R on refocused editor behind open pane tree must not reload").not.toHaveBeenCalled();
+    expect(document.querySelector(".pane-tree"), "pane tree stays open").not.toBeNull();
+    expect(hideEvent.defaultPrevented, "Ctrl+Shift+H stays absorbed").toBe(true);
+    expect(desktopMocks.hideWindowFromCloseConfirm).not.toHaveBeenCalled();
+    expect(invokedIpc).toEqual([]);
+
+    dispatchKey(cmContent, { key: "Escape", code: "Escape" });
+    await settle();
+    expect(document.querySelector(".pane-tree"), "Escape from refocused editor closes pane tree").toBeNull();
+
+    dispatchKey(document.body, { key: "W", code: "KeyW", ctrlKey: true, shiftKey: true });
+    await settle();
+    const after = layoutSnapshot();
+    expect(after).toHaveLength(1);
+    expect(after[0].tabs).toHaveLength(1);
+    expect(invokedIpc).toEqual([]);
+  });
+
+  function draftLeafCount(): number {
+    if (!paneMode.draft) return 0;
+    return Object.values(paneMode.draft.nodes).filter((n) => n.kind === "leaf").length;
+  }
+
+  test("iPadOS: Hybrid Nav keeps Cmd+R from reloading, suppresses Cmd+Shift+H, and restores Cmd+R after Escape", async () => {
+    installMobileBridge(IPAD_DESKTOP_UA);
+    await mountApp();
+    resetLayout([
+      fileTab({ id: "tab-a", path: "A.md", content: "alpha", saved: "alpha" }),
+      fileTab({ id: "tab-b", path: "B.md", content: "beta", saved: "beta" }),
+    ]);
+    await settle();
+    invokedIpc.splice(0);
+
+    dispatchKey(document.body, { key: ".", code: "Period", metaKey: true });
+    await settle();
+    expect(paneMode.active, "Cmd+. entered Hybrid Nav").toBe(true);
+
+    dispatchKey(document.body, { key: "/", code: "Slash" });
+    await settle();
+    expect(draftLeafCount(), "Hybrid Nav staged a split").toBe(2);
+
+    dispatchKey(document.body, { key: "r", code: "KeyR", metaKey: true });
+    await settle();
+    expect(desktopMocks.reloadWindow, "Cmd+R must not reload while Hybrid Nav is active").not.toHaveBeenCalled();
+    expect(invokedIpc, "zero reload/recovery IPC while Hybrid Nav is active").toEqual([]);
+    expect(paneMode.active, "Hybrid Nav stays active").toBe(true);
+    expect(draftLeafCount(), "staged draft survives Cmd+R").toBe(2);
+
+    const hideEvent = dispatchKey(document.body, { key: "H", code: "KeyH", metaKey: true, shiftKey: true });
+    await settle();
+    expect(hideEvent.defaultPrevented, "Cmd+Shift+H stays absorbed during Hybrid Nav").toBe(true);
+    expect(desktopMocks.hideWindowFromCloseConfirm).not.toHaveBeenCalled();
+    expect(invokedIpc).toEqual([]);
+    expect(paneMode.active).toBe(true);
+
+    dispatchKey(document.body, { key: "Escape", code: "Escape" });
+    await settle();
+    expect(paneMode.active, "Escape exits Hybrid Nav").toBe(false);
+
+    dispatchKey(document.body, { key: "r", code: "KeyR", metaKey: true });
+    await settle();
+    expect(desktopMocks.reloadWindow, "Cmd+R reaches reloadWindow after exiting Hybrid Nav").toHaveBeenCalledTimes(1);
+  });
+
+  test("Android: Hybrid Nav keeps Ctrl+Shift+R from reloading, suppresses Ctrl+Shift+H, and restores Ctrl+Shift+R after Escape", async () => {
+    installMobileBridge(ANDROID_UA);
+    await mountApp();
+    resetLayout([
+      fileTab({ id: "tab-a", path: "A.md", content: "alpha", saved: "alpha" }),
+      fileTab({ id: "tab-b", path: "B.md", content: "beta", saved: "beta" }),
+    ]);
+    await settle();
+    invokedIpc.splice(0);
+
+    dispatchKey(document.body, { key: ".", code: "Period", ctrlKey: true });
+    await settle();
+    expect(paneMode.active, "Ctrl+. entered Hybrid Nav").toBe(true);
+
+    dispatchKey(document.body, { key: "/", code: "Slash" });
+    await settle();
+    expect(draftLeafCount(), "Hybrid Nav staged a split").toBe(2);
+
+    dispatchKey(document.body, { key: "R", code: "KeyR", ctrlKey: true, shiftKey: true });
+    await settle();
+    expect(desktopMocks.reloadWindow, "Ctrl+Shift+R must not reload while Hybrid Nav is active").not.toHaveBeenCalled();
+    expect(invokedIpc, "zero reload/recovery IPC while Hybrid Nav is active").toEqual([]);
+    expect(paneMode.active, "Hybrid Nav stays active").toBe(true);
+    expect(draftLeafCount(), "staged draft survives Ctrl+Shift+R").toBe(2);
+
+    const hideEvent = dispatchKey(document.body, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true });
+    await settle();
+    expect(hideEvent.defaultPrevented, "Ctrl+Shift+H stays absorbed during Hybrid Nav").toBe(true);
+    expect(desktopMocks.hideWindowFromCloseConfirm).not.toHaveBeenCalled();
+    expect(invokedIpc).toEqual([]);
+    expect(paneMode.active).toBe(true);
+
+    dispatchKey(document.body, { key: "Escape", code: "Escape" });
+    await settle();
+    expect(paneMode.active, "Escape exits Hybrid Nav").toBe(false);
+
+    dispatchKey(document.body, { key: "R", code: "KeyR", ctrlKey: true, shiftKey: true });
+    await settle();
+    expect(desktopMocks.reloadWindow, "Ctrl+Shift+R reaches reloadWindow after exiting Hybrid Nav").toHaveBeenCalledTimes(1);
   });
 });

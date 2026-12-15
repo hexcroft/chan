@@ -961,16 +961,25 @@ describe("mobile key bridge red-at-base proofs (boot prefix linkage, IPC isolati
     });
   });
 
-  describe("real window capture propagation for mobile KeyH and desktop pane-tree isolation", () => {
+  describe("real window capture propagation for mobile modal keyboard ownership and desktop isolation", () => {
     const installed: Array<[string, EventListenerOrEventListenerObject, boolean]> = [];
+    const invokedIpc: string[] = [];
     let hadTauri = false;
     let prevTauri: unknown;
 
     function installOnRealWindow(script: string, userAgent: string): void {
+      invokedIpc.splice(0);
       const win = window as unknown as Record<string, unknown>;
       hadTauri = "__TAURI__" in win;
       prevTauri = win.__TAURI__;
-      win.__TAURI__ = { core: { invoke: () => Promise.resolve() } };
+      win.__TAURI__ = {
+        core: {
+          invoke: (cmd: string) => {
+            invokedIpc.push(cmd);
+            return Promise.resolve();
+          },
+        },
+      };
       const origAdd = window.addEventListener.bind(window);
       const spy = vi.spyOn(window, "addEventListener").mockImplementation(
         (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
@@ -998,6 +1007,7 @@ describe("mobile key bridge red-at-base proofs (boot prefix linkage, IPC isolati
       for (const [type, listener, capture] of installed.splice(0)) {
         window.removeEventListener(type, listener, capture);
       }
+      invokedIpc.splice(0);
       document.body.innerHTML = "";
       const win = window as unknown as Record<string, unknown>;
       delete win.__CHAN_KEY_BRIDGE__;
@@ -1037,27 +1047,157 @@ describe("mobile key bridge red-at-base proofs (boot prefix linkage, IPC isolati
       }
     });
 
-    test("desktop mode does not yield to the pane-tree attribute (desktop behavior unchanged)", () => {
-      installOnRealWindow(KEY_BRIDGE, MAC_UA);
-      const panel = document.createElement("div");
-      panel.setAttribute("data-chan-keyboard-owner", "pane-tree");
-      const input = document.createElement("input");
-      panel.append(input);
-      document.body.append(panel);
-      const commands: string[] = [];
-      const onCmd = (e: Event) => {
-        commands.push((e as CustomEvent<{ name: string }>).detail.name);
-      };
-      window.addEventListener("chan:command", onCmd);
-      try {
-        const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "w", code: "KeyW", metaKey: true });
-        input.dispatchEvent(event);
-        expect(commands).toEqual(["app.tab.close"]);
-        expect(event.defaultPrevented).toBe(true);
-      } finally {
-        window.removeEventListener("chan:command", onCmd);
-      }
-    });
+    test.each<[string, string, KeyInit, KeyInit]>([
+      [
+        "iPadOS",
+        IPAD_DESKTOP_UA,
+        { key: "/", code: "Slash", metaKey: true },
+        { key: "H", code: "KeyH", metaKey: true, shiftKey: true },
+      ],
+      [
+        "Android",
+        ANDROID_UA,
+        { key: "W", code: "KeyW", ctrlKey: true, shiftKey: true },
+        { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true },
+      ],
+    ])(
+      "%s mobile mode yields to pane-tree even when e.target is an unrelated editor outside the panel, while absorbing Mod+Shift+H",
+      (_label, ua, yieldedChord, hideChord) => {
+        installOnRealWindow(extractMobileKeyBridgeScript(), ua);
+        const panel = document.createElement("div");
+        panel.setAttribute("data-chan-keyboard-owner", "pane-tree");
+        const editor = document.createElement("div");
+        editor.className = "cm-content";
+        editor.tabIndex = 0;
+        document.body.append(panel, editor);
+        editor.focus();
+
+        const commands: string[] = [];
+        const onCmd = (e: Event) => {
+          commands.push((e as CustomEvent<{ name: string }>).detail.name);
+        };
+        let laterCaptureHits = 0;
+        const onLaterCapture = () => {
+          laterCaptureHits += 1;
+        };
+        window.addEventListener("chan:command", onCmd);
+        window.addEventListener("keydown", onLaterCapture, true);
+        try {
+          const yielded = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...yieldedChord });
+          editor.dispatchEvent(yielded);
+          expect(commands).toEqual([]);
+          expect(invokedIpc).toEqual([]);
+          expect(yielded.defaultPrevented).toBe(false);
+          expect(laterCaptureHits, "yielded chord reaches later page capture listeners").toBe(1);
+
+          laterCaptureHits = 0;
+          const hidden = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...hideChord });
+          editor.dispatchEvent(hidden);
+          expect(commands).toEqual([]);
+          expect(invokedIpc).toEqual([]);
+          expect(hidden.defaultPrevented).toBe(true);
+          expect(laterCaptureHits, "Mod+Shift+H is absorbed before later listeners").toBe(0);
+        } finally {
+          window.removeEventListener("chan:command", onCmd);
+          window.removeEventListener("keydown", onLaterCapture, true);
+        }
+      },
+    );
+
+    test.each<[string, string, KeyInit, KeyInit]>([
+      [
+        "iPadOS",
+        IPAD_DESKTOP_UA,
+        { key: "r", code: "KeyR", metaKey: true },
+        { key: "H", code: "KeyH", metaKey: true, shiftKey: true },
+      ],
+      [
+        "Android",
+        ANDROID_UA,
+        { key: "R", code: "KeyR", ctrlKey: true, shiftKey: true },
+        { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true },
+      ],
+    ])(
+      "%s mobile mode yields reload chords when hybrid-nav is mounted while still absorbing Mod+Shift+H",
+      (_label, ua, reloadChord, hideChord) => {
+        installOnRealWindow(extractMobileKeyBridgeScript(), ua);
+        const appRoot = document.createElement("div");
+        appRoot.setAttribute("data-chan-keyboard-owner", "hybrid-nav");
+        document.body.append(appRoot);
+
+        const commands: string[] = [];
+        const onCmd = (e: Event) => {
+          commands.push((e as CustomEvent<{ name: string }>).detail.name);
+        };
+        let laterCaptureHits = 0;
+        const onLaterCapture = () => {
+          laterCaptureHits += 1;
+        };
+        window.addEventListener("chan:command", onCmd);
+        window.addEventListener("keydown", onLaterCapture, true);
+        try {
+          const reload = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...reloadChord });
+          document.body.dispatchEvent(reload);
+          expect(commands).toEqual([]);
+          expect(invokedIpc).toEqual([]);
+          expect(reload.defaultPrevented).toBe(false);
+          expect(laterCaptureHits, "reload chord yields to Hybrid Nav").toBe(1);
+
+          laterCaptureHits = 0;
+          const hidden = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...hideChord });
+          document.body.dispatchEvent(hidden);
+          expect(commands).toEqual([]);
+          expect(invokedIpc).toEqual([]);
+          expect(hidden.defaultPrevented).toBe(true);
+          expect(laterCaptureHits, "Mod+Shift+H stays absorbed during Hybrid Nav").toBe(0);
+        } finally {
+          window.removeEventListener("chan:command", onCmd);
+          window.removeEventListener("keydown", onLaterCapture, true);
+        }
+      },
+    );
+
+    test.each(["pane-tree", "hybrid-nav"] as const)(
+      "desktop mode does not yield to data-chan-keyboard-owner=%s (desktop behavior unchanged)",
+      (owner) => {
+        installOnRealWindow(KEY_BRIDGE, MAC_UA);
+        const surface = document.createElement("div");
+        surface.setAttribute("data-chan-keyboard-owner", owner);
+        const input = document.createElement("input");
+        surface.append(input);
+        document.body.append(surface);
+        const commands: string[] = [];
+        const onCmd = (e: Event) => {
+          commands.push((e as CustomEvent<{ name: string }>).detail.name);
+        };
+        window.addEventListener("chan:command", onCmd);
+        try {
+          const close = new KeyboardEvent("keydown", {
+            bubbles: true,
+            cancelable: true,
+            key: "w",
+            code: "KeyW",
+            metaKey: true,
+          });
+          input.dispatchEvent(close);
+          expect(commands).toEqual(["app.tab.close"]);
+          expect(close.defaultPrevented).toBe(true);
+
+          const reload = new KeyboardEvent("keydown", {
+            bubbles: true,
+            cancelable: true,
+            key: "r",
+            code: "KeyR",
+            metaKey: true,
+          });
+          input.dispatchEvent(reload);
+          expect(invokedIpc).toEqual(["reload_window"]);
+          expect(reload.defaultPrevented).toBe(true);
+        } finally {
+          window.removeEventListener("chan:command", onCmd);
+        }
+      },
+    );
   });
 });
 

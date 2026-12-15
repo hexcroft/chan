@@ -214,7 +214,8 @@
     const inside = target instanceof Node && (panel?.contains(target) ?? false);
     const page =
       target === document.body || target === document.documentElement || target === document || target === window;
-    if (!inside && !page) {
+    const behindTree = !inside && !page && !keyboardOwnedAbovePanes() && !modalDialogOpen() && !appInputBlocked();
+    if (!inside && !page && !behindTree) {
       escape.capture(e);
       return;
     }
@@ -240,6 +241,8 @@
     } else if (target !== input && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
       // A character typed with the filter unfocused goes into the filter.
       input?.focus();
+    } else if (!inside && (e.metaKey || e.ctrlKey || e.altKey)) {
+      e.preventDefault();
     }
   }
 

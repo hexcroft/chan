@@ -88,30 +88,17 @@
     const root = el.closest('.terminal-tab');
     return root !== null && root.classList.contains('active');
   }
-  // True while the workspace pane tree overlay owns this keydown. Mirrors
-  // PaneTreeOverlay.svelte's capture predicate (panel subtree or page-level
-  // focus-repair target) via its explicit structural attribute so mobile
-  // yields pane/tab/reload chords instead of acting behind the tree.
-  function paneTreeOwnsEvent(e) {
+  // True while a page-owned modal keyboard surface (Pane Tree or Hybrid Nav)
+  // is active, so mobile yields pane/tab/reload chords regardless of where
+  // focus currently sits behind it. Desktop mode never enters this branch.
+  function mobileModalOwnsKeyboard() {
     if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
       return false;
     }
-    const panel = document.querySelector('[data-chan-keyboard-owner="pane-tree"]');
-    if (!panel) return false;
-    const target = e.target;
-    if (
-      target &&
-      typeof target.nodeType === 'number' &&
-      typeof panel.contains === 'function' &&
-      panel.contains(target)
-    ) {
-      return true;
-    }
     return (
-      target === document.body ||
-      target === document.documentElement ||
-      target === document ||
-      target === window
+      document.querySelector(
+        '[data-chan-keyboard-owner="pane-tree"], [data-chan-keyboard-owner="hybrid-nav"]',
+      ) !== null
     );
   }
   // The key a chord names under the active layout, spelled as the code the
@@ -186,7 +173,7 @@
     const code = key.code;
     const shift = e.shiftKey || key.shifted;
     const alt = e.altKey;
-    if (MOBILE && paneTreeOwnsEvent(e)) {
+    if (MOBILE && mobileModalOwnsKeyboard()) {
       if (!alt && shift && code === 'KeyH' && (MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) {
         e.preventDefault();
         e.stopImmediatePropagation();

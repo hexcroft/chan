@@ -42,7 +42,8 @@ import {
 } from "../tabs.svelte";
 import { flushAndCloseWindow, flushAndHideWindow } from "../closeConfirm.svelte";
 import "../windowReload";
-import { isTauriDesktop, openNewWindow, openWebInspector, reloadWindow } from "../../api/desktop";
+import { canHideNativeWindow, isTauriDesktop, openNewWindow, openWebInspector, reloadWindow } from "../../api/desktop";
+import { peekHostVocabulary } from "../../api/nativeVocabulary";
 import { showTransfers, transfers } from "../transfers.svelte";
 import { uploadRequestCount } from "../uploadRequest.svelte";
 
@@ -265,9 +266,12 @@ registerCommands([
     order: 3,
     requirement: "any",
     keywords: ["hide", "window", "bury", "minimize"],
-    available: () => isTauriDesktop(),
-    unavailableReason: desktopOnlyReason,
-    run: () => flushAndHideWindow(),
+    available: () => canHideNativeWindow(isTauriDesktop(), peekHostVocabulary()),
+    unavailableReason: () =>
+      canHideNativeWindow(isTauriDesktop(), peekHostVocabulary()) ? null : "Needs the desktop app",
+    run: () => {
+      if (canHideNativeWindow(isTauriDesktop(), peekHostVocabulary())) flushAndHideWindow();
+    },
   },
   {
     // Shares the SHORTCUTS id so the launcher row renders its chord read
