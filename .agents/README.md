@@ -16,7 +16,7 @@ The invariants behind that design (the workspace boundary, the single binary wit
 4. [playbook.md](playbook.md) - the operational rules for working alongside other agents, with their reasons.
 5. [skills/](skills/) - executable workflows (test server, release, gate, archive-round) plus vendored general skill profiles.
 
-Subsystem guides: [desktop.md](desktop.md) (chan-desktop), [gateway.md](gateway.md) (the self-hosted gateway workspace), [orchestration/](orchestration/README.md) (the cs control surface and Team Work). The development process itself (rounds, roles, the roadmap and release trees) is [`../team/README.md`](../team/README.md).
+Subsystem guides: [desktop.md](desktop.md) (chan-desktop), [gateway.md](gateway.md) (the self-hosted gateway workspace), [orchestration/](orchestration/README.md) (the cs control surface, Team Work, and the multi-agent round runbook in [orchestration/rounds.md](orchestration/rounds.md)). The development process itself (rounds, roles, the roadmap and release trees) is [`../team/README.md`](../team/README.md).
 
 ## Layout
 

@@ -16,9 +16,9 @@ A chan-launched terminal gets `$CHAN_CONTROL_SOCKET`, the socket `cs` speaks a t
 
 `cs terminal survey` raises a blocking overlay in the window that owns the target tab and parks the CLI on the reply: the chosen option (up to four), a follow-up marker ("answer coming later", which is not an answer), or a dismissal. A timeout exits 124. Surveys to one target open one at a time. In a team only the lead surveys the host; workers route decisions through the lead and never raise a survey.
 
-## Teams
+## Teams and rounds
 
-`cs terminal team new|load` provisions a whole agent team into named tabs from one config, with its coordination artifacts inside the workspace. See [teams.md](teams.md).
+`cs terminal team new|load` provisions a whole agent team into named tabs from one config, with its coordination artifacts inside the workspace. See [teams.md](teams.md) for the provisioning contract and [rounds.md](rounds.md) for the multi-agent round runbook (roles, Wave 0 checks, CLI-calibrated recycling, `systemd-run` survivability, `scripts/round/`, and cross-model review routing).
 
 ## Observability
 
