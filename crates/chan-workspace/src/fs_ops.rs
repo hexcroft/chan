@@ -1829,11 +1829,6 @@ where
                 .map_err(|e| map_cap_err(e, rel))?;
         }
     }
-    let preserved = if publication.replaces() {
-        capture_metadata_in(dir, rel)
-    } else {
-        None
-    };
     // Holding the parent keeps publication on the temporary's filesystem.
     let parent = rel.parent().filter(|p| !p.as_os_str().is_empty());
     let parent_dir;
@@ -1845,6 +1840,11 @@ where
         None => dir,
     };
     let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?;
+    let preserved = if publication.replaces() {
+        capture_metadata_in(target_dir, Path::new(leaf))
+    } else {
+        None
+    };
     let tmp = AtomicWriteTemp::new(target_dir, destination).map_err(|e| map_cap_err(e, rel))?;
     let mut sink = AtomicStreamSink::new(tmp, kind, limit, validate_utf8);
     feed(&mut sink)?;
@@ -2066,22 +2066,60 @@ pub(crate) fn map_cap_err(err: std::io::Error, rel: &Path) -> ChanError {
     ChanError::from(err)
 }
 
+/// The mode and extended attributes of the regular file `leaf`, one name in
+/// `dir`, for a replace to take over. Both are read through one descriptor,
+/// opened without following a final symlink and without blocking on a
+/// special file (`O_NONBLOCK`), so a FIFO put at the name cannot hold the
+/// caller; the descriptor must be a regular file. Anything else at the name,
+/// or a file this process cannot open, captures nothing, as an absent file
+/// does. Platforms without extended attributes capture the mode alone.
 #[cfg(unix)]
-fn capture_metadata_in(dir: &cap_std::fs::Dir, rel: &Path) -> Option<PreservedMeta> {
-    use cap_std::fs::MetadataExt;
-    let meta = dir.symlink_metadata(rel).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
+fn capture_metadata_in(dir: &cap_std::fs::Dir, leaf: &Path) -> Option<PreservedMeta> {
+    use rustix::fs::{openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt as _;
+
+    #[cfg(test)]
+    capture_window::open();
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = std::fs::File::from(openat(dir, leaf, flags, Mode::empty()).ok()?);
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
         return None;
     }
-    let mode = meta.mode();
-    // Read xattrs through the sandboxed fd (see `read_xattrs_via_fd`); platforms without xattr support capture none.
-    let xattrs = read_xattrs_via_fd(dir, rel);
-    Some(PreservedMeta { mode, xattrs })
+    let xattrs = read_xattrs_via_fd(&file, leaf);
+    Some(PreservedMeta {
+        mode: meta.mode(),
+        xattrs,
+    })
 }
 
 #[cfg(not(unix))]
-fn capture_metadata_in(_dir: &cap_std::fs::Dir, _rel: &Path) -> Option<PreservedMeta> {
+fn capture_metadata_in(_dir: &cap_std::fs::Dir, _leaf: &Path) -> Option<PreservedMeta> {
     None
+}
+
+/// Test-only step in `capture_metadata_in` just before it opens the file
+/// it reads, so a test can put another entry at the name after every
+/// earlier look; the step runs once, on the thread that set it.
+#[cfg(all(test, unix))]
+mod capture_window {
+    use std::cell::RefCell;
+
+    type Step = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn set(step: impl FnOnce() + 'static) {
+        STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+    }
+
+    pub(super) fn open() {
+        if let Some(step) = STEP.with(|slot| slot.borrow_mut().take()) {
+            step();
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -2104,16 +2142,8 @@ fn apply_metadata_in(_file: &cap_std::fs::File, _rel: &Path, _preserved: Option<
     target_os = "freebsd",
     target_os = "netbsd"
 ))]
-fn read_xattrs_via_fd(dir: &cap_std::fs::Dir, rel: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+fn read_xattrs_via_fd(file: &std::fs::File, rel: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     use xattr::FileExt;
-    // Open through cap-std (sandbox-validated), then dup into a
-    // std::fs::File so we can call xattr's FileExt. xattr's FileExt
-    // is implemented on std::fs::File only; the dup keeps the
-    // operation fd-bound (no abs-path round-trip) while satisfying
-    // the trait impl.
-    let Some(file) = open_std_file_through_dir(dir, rel) else {
-        return Vec::new();
-    };
     let names = match file.list_xattr() {
         Ok(it) => it,
         Err(e) => {
@@ -2158,22 +2188,6 @@ fn write_xattrs_via_fd(
     }
 }
 
-/// Open `rel` through the cap-std `Dir` and dup the fd into a
-/// `std::fs::File`. Used as a bridge to crates (like `xattr`) that
-/// expect `std::fs::File` for their `FileExt` impls.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "netbsd"
-))]
-fn open_std_file_through_dir(dir: &cap_std::fs::Dir, rel: &Path) -> Option<std::fs::File> {
-    use std::os::fd::AsFd;
-    let cap_file = dir.open(rel).ok()?;
-    let owned = cap_file.as_fd().try_clone_to_owned().ok()?;
-    Some(std::fs::File::from(owned))
-}
-
 #[cfg(all(
     unix,
     not(any(
@@ -2183,7 +2197,7 @@ fn open_std_file_through_dir(dir: &cap_std::fs::Dir, rel: &Path) -> Option<std::
         target_os = "netbsd"
     ))
 ))]
-fn read_xattrs_via_fd(_dir: &cap_std::fs::Dir, _rel: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+fn read_xattrs_via_fd(_file: &std::fs::File, _rel: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     Vec::new()
 }
 
@@ -2829,6 +2843,76 @@ mod tests {
             Some(&b"hello"[..]),
             "xattr lost on overwrite"
         );
+    }
+
+    /// The mode and extended attributes a replace takes over are read
+    /// through one handle of the file, which cannot block: a regular file
+    /// gives both, and a FIFO put at the name after every earlier look is
+    /// never waited on and gives nothing.
+    #[cfg(unix)]
+    #[test]
+    fn metadata_capture_reads_a_regular_file_and_never_blocks_on_a_fifo_swapped_in() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("a.txt");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let xattr_set = xattr::set(&path, "user.chan.test", b"kept").is_ok();
+        let regular =
+            capture_metadata_in(&dir, Path::new("a.txt")).expect("a regular file's metadata");
+        assert_eq!(format!("{:o}", regular.mode & 0o777), "640");
+        // tmpfs or a sandbox may refuse user.* attributes; the mode still
+        // shows the capture read the file.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if xattr_set {
+            assert!(
+                regular
+                    .xattrs
+                    .iter()
+                    .any(|(name, value)| name == "user.chan.test" && value == b"kept"),
+                "the attribute was not captured"
+            );
+        }
+
+        let swapped = Arc::new(AtomicBool::new(false));
+        let (sent, captured) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let (path, swapped) = (path.clone(), Arc::clone(&swapped));
+            move || {
+                capture_window::set(move || {
+                    std::fs::remove_file(&path).expect("remove the file");
+                    let status = std::process::Command::new("mkfifo")
+                        .arg(&path)
+                        .status()
+                        .expect("mkfifo");
+                    assert!(status.success(), "mkfifo: {status}");
+                    swapped.store(true, Ordering::SeqCst);
+                });
+                let _ = sent.send(capture_metadata_in(&dir, Path::new("a.txt")).map(|m| m.mode));
+            }
+        });
+        match captured.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(mode) => assert_eq!(
+                (swapped.load(Ordering::SeqCst), mode),
+                (true, None),
+                "(the FIFO was swapped in, the mode captured)"
+            ),
+            Err(_) => {
+                // Release the open the capture is blocked in, so its thread
+                // ends.
+                let _release = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path);
+                panic!("capturing metadata blocked on a FIFO swapped in before its open");
+            }
+        }
     }
 
     #[test]
