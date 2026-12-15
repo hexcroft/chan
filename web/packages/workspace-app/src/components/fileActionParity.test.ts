@@ -392,19 +392,21 @@ describe("plain-directory parity", () => {
 });
 
 describe("ordinary-file replacement (tree-only)", () => {
-  test("the file menu has a replacement Upload row; the inspector does not", async () => {
+  test("the file menu has a Replace file... row; the inspector does not", async () => {
     const tree = await mountTreeMenu("a.md");
-    expect(treeMenuLabels(tree)).toContain("Upload");
+    expect(treeMenuLabels(tree)).toContain("Replace file...");
+    expect(treeMenuLabels(tree)).not.toContain("Upload");
 
     const inspector = mountInspector("a.md", { onReveal: () => {} });
     await tick();
     await openInspectorDropdown(inspector);
     expect(inspectorActionLabels(inspector)).not.toContain("Upload");
+    expect(inspectorActionLabels(inspector)).not.toContain("Replace file...");
   });
 
   test("invoking it raises the picker that replaces the file", async () => {
     const tree = await mountTreeMenu("a.md");
-    await clickRow(tree, "Upload");
+    await clickRow(tree, "Replace file...");
 
     expect(raiseReplacePicker).toHaveBeenCalledExactlyOnceWith("a.md");
     expect(raiseUploadPicker).not.toHaveBeenCalled();
@@ -414,6 +416,7 @@ describe("ordinary-file replacement (tree-only)", () => {
     // The fileOps contract refuses writes under the drafts directory,
     // so neither the drafts dir nor a draft file shows the row.
     const draftFile = await mountTreeMenu(".Drafts/draft.md");
+    expect(treeMenuLabels(draftFile)).not.toContain("Replace file...");
     expect(treeMenuLabels(draftFile)).not.toContain("Upload");
   });
 });

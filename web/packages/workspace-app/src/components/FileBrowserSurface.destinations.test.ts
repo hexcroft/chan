@@ -379,13 +379,13 @@ test.each(["menu", "launcher"] as const)("%s Paste retains its selection when fo
   expect(commandSurfaceId()).toBe("fb-tab-other-files");
 });
 
-test.each(["notes/sub", "notes/a.md"])("entry Upload keeps its own destination for %s", async (path) => {
+test.each(["notes/sub", "notes/a.md"])("a row's Upload or Replace file... keeps its own destination for %s", async (path) => {
   const surface = await surfaceFor(CASES[0]!);
   const upload = vi.spyOn(fileOps, "uploadFilesTo").mockResolvedValue(undefined);
   const replace = vi.spyOn(fileOps, "replaceFileAt").mockResolvedValue(undefined);
   entry(surface.target, path)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
   await settle();
-  button(".ctx button", "Upload").click();
+  button(".ctx button", path === "notes/sub" ? "Upload" : "Replace file...").click();
   const picker = pick();
   if (path === "notes/sub") {
     expect(picker.multiple).toBe(true);

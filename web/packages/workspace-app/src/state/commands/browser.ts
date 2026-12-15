@@ -126,11 +126,24 @@ export function copyEntryPath(path: string): Promise<void> {
 
 /// Raise the picker that uploads into a directory, or the one that replaces
 /// a file with the file picked. Every Upload, a row's, a Details panel's and
-/// the command's, raises it here, so each is the desktop's own picker where
-/// there is one.
+/// the command's, and a file row's Replace file..., raises it here, so each
+/// is the desktop's own picker where there is one.
 export function uploadToEntry(path: string, isDir: boolean): void {
   if (isDir) raiseUploadPicker(path);
   else raiseReplacePicker(path);
+}
+
+/// The words of a file row's action that replaces the file with the one
+/// picked. Upload, the command's title, stays the words for a directory,
+/// where it adds the files picked.
+export const REPLACE_FILE_LABEL = "Replace file...";
+export const REPLACE_FILE_TITLE =
+  "Replaces this file with the one you pick. Text-class files reject non-UTF-8 bytes.";
+
+/// A directory's Upload tooltip: where the files picked go.
+export function uploadDestinationTitle(dir: string): string {
+  if (dir === "") return "Upload into the workspace root";
+  return dir.endsWith("/") ? `Upload into ${dir}` : `Upload into ${dir}/`;
 }
 
 function copySelectionPath(): void {

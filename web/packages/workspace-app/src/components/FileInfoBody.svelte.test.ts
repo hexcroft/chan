@@ -286,6 +286,7 @@ describe("the actions section", () => {
     expect(pill(target).textContent?.trim()).toBe("Open");
     expect(target.querySelector(".action-menu"), "the menu starts closed").toBeNull();
     expect(openMenu(target)).toEqual(["Upload", "Download", "New terminal here", "New graph here"]);
+    expect(target.querySelector<HTMLButtonElement>(".action-menu-item")?.title).toBe("Upload into docs/");
     expect(caret(target)?.getAttribute("aria-expanded")).toBe("true");
     expect(caret(target)?.getAttribute("aria-haspopup")).toBe("menu");
     expect(target.querySelector(".action-menu")?.getAttribute("role")).toBe("menu");

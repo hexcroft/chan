@@ -139,6 +139,11 @@ function wordsOf(source: Words | "---"): string {
 }
 
 const HEADING: Words = { own: "From selection", because: "a heading over the rows, not an action" };
+/// A file's own row that replaces it with the file picked.
+const REPLACE_FILE: Words = {
+  own: "Replace file...",
+  because: "no command replaces a file; the command's Upload adds into a folder",
+};
 /// The rows every entry's menu ends with in a Files tab.
 const TAIL: (Words | "---")[] = [
   "---",
@@ -223,7 +228,7 @@ describe("the menu's words", () => {
         { command: "app.browser.newTerminal" },
         { command: "app.browser.exportPdf" },
         { command: "app.browser.newGraph" },
-        { command: "app.browser.uploadSelection" },
+        REPLACE_FILE,
         ...TAIL,
       ].map(wordsOf),
     );
@@ -237,7 +242,7 @@ describe("the menu's words", () => {
         { command: "app.browser.downloadSelection" },
         { command: "app.browser.newTerminal" },
         { command: "app.browser.newGraph" },
-        { command: "app.browser.uploadSelection" },
+        REPLACE_FILE,
         ...TAIL,
       ].map(wordsOf),
     );
