@@ -372,6 +372,7 @@
     <div
       bind:this={panel}
       class="pane-tree"
+      data-chan-keyboard-owner="pane-tree"
       role="dialog"
       aria-modal="false"
       aria-label="Panes and tabs"

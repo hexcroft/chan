@@ -171,13 +171,30 @@ describe("a browser tab on macOS", () => {
 });
 
 describe("chan-desktop off macOS", () => {
-  // The bridge stays installed on this window for the rest of the file, so
-  // this block runs last.
   const invoked: string[] = [];
+  const installed: Array<[string, EventListenerOrEventListenerObject, boolean]> = [];
+  let hadTauri = false;
+  let prevTauri: unknown;
 
   beforeEach(() => {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue(LINUX_UA);
     invoked.splice(0);
+    const win = window as unknown as Record<string, unknown>;
+    hadTauri = "__TAURI__" in win;
+    prevTauri = win.__TAURI__;
+  });
+
+  afterEach(() => {
+    for (const [type, listener, capture] of installed.splice(0)) {
+      window.removeEventListener(type, listener, capture);
+    }
+    const win = window as unknown as Record<string, unknown>;
+    delete win.__CHAN_KEY_BRIDGE__;
+    if (hadTauri) {
+      win.__TAURI__ = prevTauri;
+    } else {
+      delete win.__TAURI__;
+    }
   });
 
   test("the key bridge toggles the launcher behind the reconnect cover; the page cancels the rest", async () => {
@@ -190,12 +207,24 @@ describe("chan-desktop off macOS", () => {
         },
       },
     };
-    new Function("window", "location", "CustomEvent", "navigator", bridge)(
-      window,
-      { pathname: "/" },
-      CustomEvent,
-      { userAgent: LINUX_UA },
+    const origAdd = window.addEventListener.bind(window);
+    const addSpy = vi.spyOn(window, "addEventListener").mockImplementation(
+      (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+        const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+        installed.push([type, listener, capture]);
+        origAdd(type, listener, options);
+      },
     );
+    try {
+      new Function("window", "location", "CustomEvent", "navigator", bridge)(
+        window,
+        { pathname: "/" },
+        CustomEvent,
+        { userAgent: LINUX_UA },
+      );
+    } finally {
+      addSpy.mockRestore();
+    }
     await raise("reconnect");
 
     const toggle = press({ key: "P", code: "KeyP", ctrlKey: true, shiftKey: true });

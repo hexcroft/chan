@@ -812,6 +812,51 @@ mod tests {
         );
     }
 
+    /// Return the first enclosing or directly attached `#[cfg...` attribute
+    /// gating byte offset `target` inside `section`, if any.
+    fn enclosing_cfg_attribute(section: &str, target: usize) -> Option<String> {
+        let mut block_cfgs: Vec<Option<String>> = Vec::new();
+        let mut pending_cfg: Option<String> = None;
+        let mut offset = 0usize;
+        for line in section.split_inclusive('\n') {
+            let line_end = offset + line.len();
+            let trimmed = line.trim();
+            if target >= offset && target < line_end {
+                if let Some(cfg) = pending_cfg {
+                    return Some(cfg);
+                }
+                return block_cfgs.iter().rev().find_map(Clone::clone);
+            }
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                offset = line_end;
+                continue;
+            }
+            if trimmed.starts_with("#[cfg") {
+                pending_cfg = Some(trimmed.to_string());
+            }
+            let code = trimmed.split("//").next().unwrap_or("");
+            let mut saw_brace = false;
+            for ch in code.chars() {
+                match ch {
+                    '{' => {
+                        block_cfgs.push(pending_cfg.take());
+                        saw_brace = true;
+                    }
+                    '}' => {
+                        let _ = block_cfgs.pop();
+                        saw_brace = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !trimmed.starts_with("#[cfg") && !saw_brace && code.ends_with(';') {
+                pending_cfg = None;
+            }
+            offset = line_end;
+        }
+        None
+    }
+
     /// Boot installs the mobile key bridge on main unconditionally, before
     /// building the WebView, so hardware keyboard chords work in debug and
     /// release builds on both iOS and Android without depending on diagnostic
@@ -821,35 +866,30 @@ mod tests {
     fn boot_installs_mobile_key_bridge_unconditionally_on_main() {
         const BOOT_RS: &str = include_str!("boot.rs");
         let setup = BOOT_RS.split_once("#[cfg(test)]").unwrap().0;
-        let main = setup.find("WebviewWindowBuilder::new(").unwrap();
+        let main = setup
+            .find("WebviewWindowBuilder::new(app.handle(), \"main\",")
+            .expect("boot constructs the \"main\" WebviewWindowBuilder");
+        let build = setup[main..]
+            .find("let main = builder.build()?;")
+            .map(|rel| main + rel)
+            .expect("boot builds main after constructing it");
+        let main_section = &setup[main..build];
         let needle = "let builder = builder.initialization_script(MOBILE_KEY_BRIDGE_JS);";
-        let hook = setup
+        let hook_rel = main_section
             .find(needle)
             .expect("boot installs the mobile key bridge on main");
-        let build = setup.find("let main = builder.build()?;").unwrap();
-        assert!(main < hook && hook < build);
-        let preceding = setup[..hook]
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with("//"))
-            .unwrap_or("");
         assert!(
-            !preceding.starts_with("#[cfg"),
-            "mobile key bridge must not be gated by a cfg attribute: {preceding}"
+            enclosing_cfg_attribute(main_section, hook_rel).is_none(),
+            "mobile key bridge registration on main must not be gated by any direct or enclosing cfg attribute: {:?}",
+            enclosing_cfg_attribute(main_section, hook_rel),
         );
         let def = setup
             .find("const MOBILE_KEY_BRIDGE_JS: &str =")
             .expect("boot defines MOBILE_KEY_BRIDGE_JS");
-        let def_preceding = setup[..def]
-            .lines()
-            .rev()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with("//"))
-            .unwrap_or("");
         assert!(
-            !def_preceding.starts_with("#[cfg"),
-            "MOBILE_KEY_BRIDGE_JS definition must not be gated by a cfg attribute: {def_preceding}"
+            enclosing_cfg_attribute(setup, def).is_none(),
+            "MOBILE_KEY_BRIDGE_JS definition must not be gated by any direct or enclosing cfg attribute: {:?}",
+            enclosing_cfg_attribute(setup, def),
         );
     }
 

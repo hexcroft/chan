@@ -40,13 +40,28 @@ function keydown({ altGraph, ...init }: KeyInit): KeyboardEvent {
   });
 }
 
-/// Run KEY_BRIDGE_JS on a fresh host and press one key. The host records
-/// command events and IPC invokes, so a duplicate dispatch is visible.
-function pressKeyBridge(init: KeyInit, platform: boolean | string): BridgeOutcome {
+type BridgeHostOptions = {
+  mobile?: boolean;
+  pathname?: string;
+  windowKind?: string;
+  top?: object;
+  throwOnTop?: boolean;
+  script?: string;
+  evalCount?: number;
+};
+
+/// Build a fresh isolated window host with an active `__TAURI__.core.invoke`
+/// recorder (matching `withGlobalTauri: true` on desktop, iOS, and Android)
+/// and evaluate the bridge script against it.
+function runBridgeOnHost(
+  init: KeyInit,
+  userAgent: string,
+  opts: BridgeHostOptions = {},
+): BridgeOutcome & { listenerCount: number } {
   const commands: string[] = [];
   const ipc: string[] = [];
   const listeners: Array<(e: KeyboardEvent) => void> = [];
-  const host = {
+  const host: Record<string, unknown> = {
     addEventListener: (type: string, fn: (e: KeyboardEvent) => void) => {
       if (type === "keydown") listeners.push(fn);
     },
@@ -64,15 +79,42 @@ function pressKeyBridge(init: KeyInit, platform: boolean | string): BridgeOutcom
       },
     },
   };
-  new Function("window", "location", "CustomEvent", "navigator", KEY_BRIDGE)(
-    host,
-    { pathname: "/" },
-    CustomEvent,
-    { userAgent: typeof platform === "string" ? platform : platform ? MAC_UA : LINUX_UA },
-  );
+  if (opts.mobile) {
+    host.__CHAN_KEY_BRIDGE_MODE__ = "mobile";
+  }
+  if (opts.windowKind !== undefined) {
+    host.__CHAN_WINDOW_KIND__ = opts.windowKind;
+  }
+  if (opts.throwOnTop) {
+    Object.defineProperty(host, "top", {
+      get() {
+        throw new DOMException("Blocked a frame from accessing a cross-origin frame.", "SecurityError");
+      },
+    });
+  } else if (opts.top !== undefined) {
+    host.top = opts.top;
+  }
+  const script = opts.script ?? KEY_BRIDGE;
+  const count = opts.evalCount ?? 1;
+  for (let i = 0; i < count; i++) {
+    new Function("window", "location", "CustomEvent", "navigator", script)(
+      host,
+      { pathname: opts.pathname ?? "/" },
+      CustomEvent,
+      { userAgent },
+    );
+  }
   const event = keydown(init);
   for (const fn of listeners) fn(event);
-  return { commands, ipc, prevented: event.defaultPrevented };
+  return { commands, ipc, prevented: event.defaultPrevented, listenerCount: listeners.length };
+}
+
+/// Run KEY_BRIDGE_JS on a fresh host and press one key. The host records
+/// command events and IPC invokes, so a duplicate dispatch is visible.
+function pressKeyBridge(init: KeyInit, platform: boolean | string): BridgeOutcome {
+  const userAgent = typeof platform === "string" ? platform : platform ? MAC_UA : LINUX_UA;
+  const { commands, ipc, prevented } = runBridgeOnHost(init, userAgent);
+  return { commands, ipc, prevented };
 }
 
 const CMD = { metaKey: true };
@@ -696,75 +738,6 @@ const IPAD_MOBILE_UA =
 const ANDROID_UA =
   "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
 
-type BridgeHostOptions = {
-  mobile?: boolean;
-  pathname?: string;
-  windowKind?: string;
-  top?: object;
-  throwOnTop?: boolean;
-  script?: string;
-  evalCount?: number;
-};
-
-/// Build a fresh isolated window host with an active `__TAURI__.core.invoke`
-/// recorder (matching `withGlobalTauri: true` on desktop, iOS, and Android)
-/// and evaluate the bridge script against it.
-function runBridgeOnHost(
-  init: KeyInit,
-  userAgent: string,
-  opts: BridgeHostOptions = {},
-): BridgeOutcome & { listenerCount: number } {
-  const commands: string[] = [];
-  const ipc: string[] = [];
-  const listeners: Array<(e: KeyboardEvent) => void> = [];
-  const host: Record<string, unknown> = {
-    addEventListener: (type: string, fn: (e: KeyboardEvent) => void) => {
-      if (type === "keydown") listeners.push(fn);
-    },
-    dispatchEvent: (e: CustomEvent<{ name: string; index?: number }>) => {
-      const { name, index } = e.detail;
-      commands.push(index === undefined ? name : `${name}:${index}`);
-      return true;
-    },
-    __TAURI__: {
-      core: {
-        invoke: (cmd: string) => {
-          ipc.push(cmd);
-          return Promise.resolve();
-        },
-      },
-    },
-  };
-  if (opts.mobile) {
-    host.__CHAN_KEY_BRIDGE_MODE__ = "mobile";
-  }
-  if (opts.windowKind !== undefined) {
-    host.__CHAN_WINDOW_KIND__ = opts.windowKind;
-  }
-  if (opts.throwOnTop) {
-    Object.defineProperty(host, "top", {
-      get() {
-        throw new DOMException("Blocked a frame from accessing a cross-origin frame.", "SecurityError");
-      },
-    });
-  } else if (opts.top !== undefined) {
-    host.top = opts.top;
-  }
-  const script = opts.script ?? KEY_BRIDGE;
-  const count = opts.evalCount ?? 1;
-  for (let i = 0; i < count; i++) {
-    new Function("window", "location", "CustomEvent", "navigator", script)(
-      host,
-      { pathname: opts.pathname ?? "/" },
-      CustomEvent,
-      { userAgent },
-    );
-  }
-  const event = keydown(init);
-  for (const fn of listeners) fn(event);
-  return { commands, ipc, prevented: event.defaultPrevented, listenerCount: listeners.length };
-}
-
 function pressMobileBridge(
   init: KeyInit,
   userAgent: string,
@@ -985,6 +958,105 @@ describe("mobile key bridge red-at-base proofs (boot prefix linkage, IPC isolati
       expect(outcome.listenerCount).toBe(1);
       expect(outcome.commands).toEqual(["app.tab.close"]);
       expect(outcome.prevented).toBe(true);
+    });
+  });
+
+  describe("real window capture propagation for mobile KeyH and desktop pane-tree isolation", () => {
+    const installed: Array<[string, EventListenerOrEventListenerObject, boolean]> = [];
+    let hadTauri = false;
+    let prevTauri: unknown;
+
+    function installOnRealWindow(script: string, userAgent: string): void {
+      const win = window as unknown as Record<string, unknown>;
+      hadTauri = "__TAURI__" in win;
+      prevTauri = win.__TAURI__;
+      win.__TAURI__ = { core: { invoke: () => Promise.resolve() } };
+      const origAdd = window.addEventListener.bind(window);
+      const spy = vi.spyOn(window, "addEventListener").mockImplementation(
+        (type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+          const capture = typeof options === "boolean" ? options : Boolean(options?.capture);
+          installed.push([type, listener, capture]);
+          origAdd(type, listener, options);
+        },
+      );
+      try {
+        new Function("window", "location", "CustomEvent", "navigator", script)(
+          window,
+          { pathname: "/" },
+          CustomEvent,
+          { userAgent },
+        );
+      } finally {
+        spy.mockRestore();
+      }
+      expect(installed).toHaveLength(1);
+      expect(installed[0][0]).toBe("keydown");
+      expect(installed[0][2], "bridge must register in capture phase").toBe(true);
+    }
+
+    afterEach(() => {
+      for (const [type, listener, capture] of installed.splice(0)) {
+        window.removeEventListener(type, listener, capture);
+      }
+      document.body.innerHTML = "";
+      const win = window as unknown as Record<string, unknown>;
+      delete win.__CHAN_KEY_BRIDGE__;
+      delete win.__CHAN_KEY_BRIDGE_MODE__;
+      if (hadTauri) {
+        win.__TAURI__ = prevTauri;
+      } else {
+        delete win.__TAURI__;
+      }
+      vi.restoreAllMocks();
+    });
+
+    test.each<[string, string, KeyInit]>([
+      ["iPadOS Cmd+Shift+H", IPAD_DESKTOP_UA, { key: "H", code: "KeyH", metaKey: true, shiftKey: true }],
+      ["Android Ctrl+Shift+H", ANDROID_UA, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true }],
+    ])("%s stops immediate capture propagation before later window and document SPA listeners", (_label, ua, init) => {
+      installOnRealWindow(extractMobileKeyBridgeScript(), ua);
+      let laterWindowCaptureHits = 0;
+      let laterDocBubbleHits = 0;
+      const onWinCapture = () => {
+        laterWindowCaptureHits += 1;
+      };
+      const onDocBubble = () => {
+        laterDocBubbleHits += 1;
+      };
+      window.addEventListener("keydown", onWinCapture, true);
+      document.addEventListener("keydown", onDocBubble);
+      try {
+        const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+        document.body.dispatchEvent(event);
+        expect(event.defaultPrevented).toBe(true);
+        expect(laterWindowCaptureHits, "stopImmediatePropagation blocks later window capture listeners").toBe(0);
+        expect(laterDocBubbleHits, "capture phase blocks document bubble listeners").toBe(0);
+      } finally {
+        window.removeEventListener("keydown", onWinCapture, true);
+        document.removeEventListener("keydown", onDocBubble);
+      }
+    });
+
+    test("desktop mode does not yield to the pane-tree attribute (desktop behavior unchanged)", () => {
+      installOnRealWindow(KEY_BRIDGE, MAC_UA);
+      const panel = document.createElement("div");
+      panel.setAttribute("data-chan-keyboard-owner", "pane-tree");
+      const input = document.createElement("input");
+      panel.append(input);
+      document.body.append(panel);
+      const commands: string[] = [];
+      const onCmd = (e: Event) => {
+        commands.push((e as CustomEvent<{ name: string }>).detail.name);
+      };
+      window.addEventListener("chan:command", onCmd);
+      try {
+        const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "w", code: "KeyW", metaKey: true });
+        input.dispatchEvent(event);
+        expect(commands).toEqual(["app.tab.close"]);
+        expect(event.defaultPrevented).toBe(true);
+      } finally {
+        window.removeEventListener("chan:command", onCmd);
+      }
     });
   });
 });
