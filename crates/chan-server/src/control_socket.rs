@@ -3526,6 +3526,20 @@ where
         events_tx,
         window_bus,
     } = runtime;
+    // The job, the page and the upload that commits the output hold it in
+    // the one spelling the upload route resolves a path to
+    // (`fs_ops::validate_rel`, then `rel_path_text`): `./notes/out.pdf` and
+    // `notes//out.pdf` are both `notes/out.pdf`, and the job's commit
+    // compares that spelling. An output that does not resolve is refused
+    // before a job is made.
+    let out = match chan_workspace::fs_ops::validate_rel(out.trim_matches('/')) {
+        Ok(rel) => chan_workspace::fs_ops::rel_path_text(&rel),
+        Err(error) => {
+            return ControlResponse::Error {
+                message: error.to_string(),
+            }
+        }
+    };
     let (request_id, mut rx, mut progress) = window_bus.register_export(out.clone());
     let _handler_guard = ExportHandlerGuard {
         window_id,
@@ -6777,6 +6791,243 @@ mod tests {
         match round_trip.await.unwrap() {
             ControlResponse::Export { out_path, .. } => assert_eq!(out_path, "notes/doc.pdf"),
             other => panic!("expected Export, got {other:?}"),
+        }
+    }
+
+    /// A served workspace whose window bus takes guarded export uploads.
+    fn export_app() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<crate::state::AppState>,
+    ) {
+        let cfg = private_tempdir().expect("config dir");
+        let root = private_tempdir().expect("workspace root");
+        let lib =
+            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
+        lib.register_workspace(root.path())
+            .expect("register workspace");
+        let workspace = lib.open_workspace(root.path()).expect("open workspace");
+        let state = Arc::new(crate::state::test_support::workspace_app_state(
+            lib,
+            root.path().to_path_buf(),
+            workspace,
+        ));
+        (cfg, root, state)
+    }
+
+    /// An upload of `body` under the export job `job`, as the export page
+    /// sends it: `part` is `("dir", <folder>)` for a create of `name`
+    /// there, or `("path", <file>)` for a replace of that file.
+    async fn guarded_upload(
+        state: &Arc<crate::state::AppState>,
+        job: &str,
+        part: (&str, &str),
+        name: &str,
+        body: &str,
+    ) -> (axum::http::StatusCode, Value) {
+        use tower::ServiceExt as _;
+
+        let boundary = "guarded-export-upload";
+        let (field, value) = part;
+        let payload = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"{name}\"\r\n\r\n{body}\r\n--{boundary}--\r\n"
+        );
+        let request = axum::http::Request::post("/api/fs/upload")
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header("x-chan-export-job", job)
+            .body(axum::body::Body::from(payload))
+            .unwrap();
+        let response = crate::router(Arc::clone(state))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// A guarded export whose output is typed `./notes/out.pdf` or
+    /// `notes//out.pdf` registers, dispatches and commits it in one
+    /// spelling, `notes/out.pdf`: the page's create commits, and a create
+    /// whose name another writer takes just before its publication settles
+    /// as nothing published, after which its replace under the same export
+    /// id commits. An upload of another path under the job is refused and
+    /// writes nothing.
+    #[tokio::test]
+    async fn a_guarded_export_registers_and_commits_its_output_in_one_spelling() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for spelling in ["./notes/out.pdf", "notes//out.pdf"] {
+            for late in [false, true] {
+                let (_cfg, root, state) = export_app();
+                std::fs::create_dir(root.path().join("notes")).unwrap();
+                let (registry, _guard) = live_window("w-export");
+                let (events_tx, mut events) = broadcast::channel(8);
+                let task = tokio::spawn({
+                    let bus = Arc::clone(&state.window_bus);
+                    async move {
+                        export_round_trip(
+                            "w-export",
+                            "notes/doc.md".into(),
+                            "pdf".into(),
+                            spelling.into(),
+                            &registry,
+                            &events_tx,
+                            &bus,
+                        )
+                        .await
+                    }
+                });
+                let frame = recv_command(&mut events, "export-job").await;
+                let id = frame["id"].as_str().unwrap().to_string();
+                let out = frame["out"].as_str().unwrap().to_string();
+                let job = state.window_bus.export_job(&id).unwrap();
+                // The page uploads into the output's folder under its leaf.
+                let (dir, leaf) = out.rsplit_once('/').unwrap_or(("", out.as_str()));
+                let (other, refusal) =
+                    guarded_upload(&state, &id, ("dir", dir), "other.pdf", "%PDF-other").await;
+                let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let _hook = late.then(|| {
+                    let target = state.try_workspace().unwrap().root().join("notes/out.pdf");
+                    let (fired, path) = (Arc::clone(&fired), root.path().join("notes/out.pdf"));
+                    chan_workspace::judged_publish_hooks::set(&target, move || {
+                        fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                        std::fs::write(path, "theirs").unwrap();
+                    })
+                });
+                let (created, body) =
+                    guarded_upload(&state, &id, ("dir", dir), leaf, "%PDF-first").await;
+                let after_create = (
+                    job.active(),
+                    job.committing(),
+                    job.committed(),
+                    job.failure().is_some(),
+                );
+                let replaced = if created == axum::http::StatusCode::CONFLICT {
+                    Some(
+                        guarded_upload(&state, &id, ("path", &out), "upload.bin", "%PDF-retry")
+                            .await
+                            .0,
+                    )
+                } else {
+                    None
+                };
+                assert!(state
+                    .window_bus
+                    .complete(&id, serde_json::json!({ "ok": true, "out": out })));
+                let response = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                    .await
+                    .expect("the export is answered")
+                    .unwrap();
+                answers.push((
+                    spelling,
+                    late,
+                    out.clone(),
+                    (
+                        other,
+                        refusal["error"]
+                            .as_str()
+                            .is_some_and(|error| error.contains("upload path differs")),
+                    ),
+                    fired.load(std::sync::atomic::Ordering::SeqCst),
+                    created,
+                    body["error"].as_str().map(str::to_string),
+                    after_create,
+                    replaced,
+                    std::fs::read_to_string(root.path().join("notes/out.pdf")).ok(),
+                    root.path().join("notes/other.pdf").exists(),
+                    match response {
+                        ControlResponse::Export { out_path, .. } => Some(out_path),
+                        _ => None,
+                    },
+                ));
+                let canonical = "notes/out.pdf".to_string();
+                expected.push(if late {
+                    (
+                        spelling,
+                        late,
+                        canonical.clone(),
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, true),
+                        true,
+                        axum::http::StatusCode::CONFLICT,
+                        Some("path already exists: notes/out.pdf".to_string()),
+                        (true, false, false, false),
+                        Some(axum::http::StatusCode::OK),
+                        Some("%PDF-retry".to_string()),
+                        false,
+                        Some(canonical),
+                    )
+                } else {
+                    (
+                        spelling,
+                        late,
+                        canonical.clone(),
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, true),
+                        false,
+                        axum::http::StatusCode::OK,
+                        None,
+                        (true, false, true, false),
+                        None,
+                        Some("%PDF-first".to_string()),
+                        false,
+                        Some(canonical),
+                    )
+                });
+            }
+        }
+        assert_eq!(
+            answers, expected,
+            "(the spelling, taken late, the dispatched output, another path's status and refused \
+             as another path, the hook fired, the create's status, its error, the job's active, \
+             committing, committed and failed after it, the replace's status, the file, another \
+             path written, the answered output)"
+        );
+    }
+
+    /// An export output that does not resolve to a path in the workspace is
+    /// refused with the resolution's own message before a job is made or a
+    /// page is asked to export.
+    #[tokio::test]
+    async fn an_export_output_that_does_not_resolve_is_refused_before_dispatch() {
+        for (out, error) in [
+            ("../out.pdf", chan_workspace::ChanError::PathEscape),
+            ("notes/\0.pdf", chan_workspace::ChanError::PathEscape),
+            ("/./", chan_workspace::ChanError::PathEmpty),
+        ] {
+            let (events_tx, mut events) = broadcast::channel(4);
+            let bus = Arc::new(crate::window_bus::WindowBus::new());
+            let (registry, _guard) = live_window("w-refused");
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                export_round_trip(
+                    "w-refused",
+                    "notes/doc.md".into(),
+                    "pdf".into(),
+                    out.into(),
+                    &registry,
+                    &events_tx,
+                    &bus,
+                ),
+            )
+            .await;
+            assert!(
+                matches!(
+                    &response,
+                    Ok(ControlResponse::Error { message }) if *message == error.to_string()
+                ),
+                "{out:?}: {response:?}"
+            );
+            assert!(events.try_recv().is_err(), "{out:?}: a page was asked");
         }
     }
 
