@@ -9581,6 +9581,118 @@ mod tests {
         );
     }
 
+    /// An entry whose name is not text, made by another program between
+    /// `open_path`'s stat and its create, is opened as what it is: a
+    /// directory `images` is entered and a binary `late.png` is revealed in
+    /// its folder, as the existing-file arm reveals one. A binary name still
+    /// free there is refused and nothing is made. The create's watcher note
+    /// is withdrawn in each case.
+    #[test]
+    fn open_path_opens_a_non_text_entry_made_after_its_stat_and_refuses_a_free_binary_name() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (rel, entry) in [
+            ("images", "directory"),
+            ("late.png", "binary"),
+            ("still.png", "nothing"),
+        ] {
+            let (_cfg, root, workspace) = test_workspace();
+            let self_writes = crate::self_writes::SelfWrites::new();
+            let (tx, mut rx) = broadcast::channel(4);
+            let (session_registry, _guard) = live_window("window-a");
+            let path = root.path().join(rel);
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            at_open_path_create(rel, {
+                let fired = std::rc::Rc::clone(&fired);
+                let path = path.clone();
+                move || {
+                    fired.set(true);
+                    match entry {
+                        "directory" => std::fs::create_dir(&path).expect("directory"),
+                        "binary" => std::fs::write(&path, [0u8, 1, 2, 3]).expect("binary"),
+                        _ => {}
+                    }
+                }
+            });
+
+            let opened = open_path(
+                &workspace,
+                &self_writes,
+                "window-a",
+                &path,
+                None,
+                false,
+                chan_library::MissingPath::Create,
+                &session_registry,
+                &tx,
+            );
+
+            let frame: Value = rx
+                .try_recv()
+                .map(|frame| serde_json::from_str(&frame).expect("window command json"))
+                .unwrap_or(Value::Null);
+            answers.push((
+                rel,
+                fired.get(),
+                opened.map(drop).map_err(|error| {
+                    error == format!("create {rel}: path is not editable text: {rel}")
+                }),
+                frame["command"].clone(),
+                frame["path"].clone(),
+                frame["select"].clone(),
+                frame["enter"].clone(),
+                std::fs::symlink_metadata(&path)
+                    .ok()
+                    .map(|meta| meta.is_dir()),
+                std::fs::read(&path).ok(),
+                self_writes.origin(rel),
+            ));
+            expected.push(match entry {
+                "directory" => (
+                    rel,
+                    true,
+                    Ok(()),
+                    Value::from("open_browser"),
+                    Value::from("images"),
+                    Value::Null,
+                    Value::Bool(true),
+                    Some(true),
+                    None,
+                    crate::self_writes::SelfWriteOrigin::Unnoted,
+                ),
+                "binary" => (
+                    rel,
+                    true,
+                    Ok(()),
+                    Value::from("open_browser"),
+                    Value::from(""),
+                    Value::from("late.png"),
+                    Value::Null,
+                    Some(false),
+                    Some(vec![0, 1, 2, 3]),
+                    crate::self_writes::SelfWriteOrigin::Unnoted,
+                ),
+                _ => (
+                    rel,
+                    true,
+                    Err(true),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    None,
+                    None,
+                    crate::self_writes::SelfWriteOrigin::Unnoted,
+                ),
+            });
+        }
+        assert_eq!(
+            answers, expected,
+            "(the path, the step ran, opened or refused as not text, the command, its path, \
+             select, enter, the entry is a directory, the bytes kept, the watcher note)"
+        );
+    }
+
     /// A create the editable-text gate refuses withdraws its watcher note,
     /// and `MissingPath::Refuse` never reaches the create.
     #[test]

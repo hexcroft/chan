@@ -429,15 +429,20 @@ impl RootedFs {
     /// the root is checked first, then any entry at `rel` (a regular file,
     /// a read-only one, a directory, a symlink, a special file) is
     /// `PathAlreadyExists(rel)`, since a create replaces nothing and the
-    /// kind of what took the name is no reason to answer otherwise. A free
-    /// name has its folders made and probed as there.
-    pub(crate) fn ensure_creatable(&self, rel: &str) -> Result<()> {
+    /// kind of what took the name is no reason to answer otherwise. Only a
+    /// free name is then held to the editable-text gate of a `kind` write,
+    /// so a taken name is reported as taken whatever it holds, and a free
+    /// name that passes has its folders made and probed as there.
+    pub(crate) fn ensure_creatable(&self, rel: &str, kind: AtomicWriteKind) -> Result<()> {
         self.ensure_root_available()?;
         let rel_path = self.rel(rel)?;
         match self.dir().symlink_metadata(&rel_path) {
             Ok(_) => return Err(ChanError::PathAlreadyExists(rel.to_string())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(map_cap_err(error, &rel_path)),
+        }
+        if kind == AtomicWriteKind::Text && !self.editable_text_gate(rel) {
+            return Err(ChanError::NotEditableText(rel.to_string()));
         }
         self.prepare_folder(&rel_path)
     }
@@ -550,10 +555,7 @@ impl RootedFs {
     where
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
-        if kind == AtomicWriteKind::Text && !self.editable_text_gate(rel) {
-            return Err(ChanError::NotEditableText(rel.to_string()));
-        }
-        self.ensure_creatable(rel)?;
+        self.ensure_creatable(rel, kind)?;
         self.stage_stream(
             rel,
             kind,
@@ -791,10 +793,7 @@ impl RootedFs {
     where
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
-        if kind == AtomicWriteKind::Text && !self.editable_text_gate(rel) {
-            return Err(ChanError::NotEditableText(rel.to_string()));
-        }
-        self.ensure_creatable(rel)?;
+        self.ensure_creatable(rel, kind)?;
         let policy = self.write_policy(rel, kind, None);
         let (dir, rel_path) = self.resolve_io(rel)?;
         fs_ops::create_stream_in(
@@ -1571,11 +1570,13 @@ impl RootedFs {
     /// Create `rel` as a new editable text file. The preflight matches
     /// [`ensure_writable`](Self::ensure_writable): the root is checked (and a
     /// remount adopted) before anything is created, and a path that resolves
-    /// outside the root is `SymlinkEscape`; an entry already at the path is
-    /// `PathAlreadyExists`. An empty file is then made by an exclusive
-    /// create. Content is never written over a claim: it is written and
-    /// synced in a temporary beside the target, which takes the name by a
-    /// rename that refuses an existing destination
+    /// outside the root is `SymlinkEscape`; an entry already at the path,
+    /// whatever it holds, is `PathAlreadyExists`, before the editable-text
+    /// gate is asked of a free name, which refuses one that is not text by
+    /// its name as `NotEditableText`. An empty file is then made by an
+    /// exclusive create. Content is never written over a claim: it is
+    /// written and synced in a temporary beside the target, which takes the
+    /// name by a rename that refuses an existing destination
     /// ([`fs_ops::Publication::CreateNew`]), so a reader sees no file or the
     /// whole content, never a prefix of it. Either way an entry that took
     /// the name after the preflight, however recently, is kept untouched
@@ -1583,9 +1584,6 @@ impl RootedFs {
     /// longer the one the path names when it publishes is
     /// [`ChanError::WriteConflict`].
     pub(crate) fn create_text_new(&self, rel: &str, content: &str) -> Result<()> {
-        if !self.editable_text_gate(rel) {
-            return Err(ChanError::NotEditableText(rel.to_string()));
-        }
         // A capability directory can outlive a root renamed or unlinked away.
         // Never create parents or claim a name inside that unreachable
         // directory, and let a remount be adopted before the handle is used.
@@ -1597,6 +1595,9 @@ impl RootedFs {
             Ok(_) => return Err(ChanError::PathAlreadyExists(rel.to_string())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(map_cap_err(error, &rel_path)),
+        }
+        if !self.editable_text_gate(rel) {
+            return Err(ChanError::NotEditableText(rel.to_string()));
         }
         if let Some(parent) = rel_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -4666,6 +4667,71 @@ mod create_and_judged_tests {
             "streamed"
         );
         assert_eq!(temporaries(&root.path().join("dir")), Vec::<String>::new());
+    }
+
+    /// A text create finds the entry that has its name before it asks the
+    /// editable-text gate: a directory `images` or a binary file `late.png`
+    /// there is the taken name, never "not editable text", through every
+    /// create entry point of either facade. A free name that is not text by
+    /// its name is still not editable text, and nothing is made for it, not
+    /// even its folder.
+    #[test]
+    fn a_text_create_finds_a_taken_name_before_the_text_gate() {
+        let (root, rooted) = fixture();
+        std::fs::create_dir(root.path().join("images")).unwrap();
+        std::fs::write(root.path().join("late.png"), b"\x00\x00").unwrap();
+        let mini = crate::MiniWorkspace::open(root.path(), root.path(), 1 << 20)
+            .expect("open mini workspace");
+        let text = AtomicWriteKind::Text;
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (rel, answer) in [
+            ("images", "Err(PathAlreadyExists(\"images\"))"),
+            ("late.png", "Err(PathAlreadyExists(\"late.png\"))"),
+            ("free.png", "Err(NotEditableText(\"free.png\"))"),
+            ("sub/free.png", "Err(NotEditableText(\"sub/free.png\"))"),
+        ] {
+            for (entry, result) in [
+                ("create_text_new", rooted.create_text_new(rel, "")),
+                (
+                    "create_text_new, content",
+                    rooted.create_text_new(rel, "text"),
+                ),
+                (
+                    "create_atomic_stream",
+                    rooted
+                        .create_atomic_stream(rel, text, write_chunk("text"))
+                        .map(drop),
+                ),
+                (
+                    "stage_create_stream",
+                    rooted
+                        .stage_create_stream(rel, text, write_chunk("text"))
+                        .map(drop),
+                ),
+                ("mini create_file", mini.create_file(rel, "text")),
+                (
+                    "mini create_atomic_stream",
+                    mini.create_atomic_stream(rel, text, write_chunk("text"))
+                        .map(drop),
+                ),
+            ] {
+                answers.push((rel, entry, format!("{result:?}")));
+                expected.push((rel, entry, answer.to_string()));
+            }
+        }
+        assert_eq!(answers, expected);
+        assert!(root.path().join("images").is_dir());
+        assert_eq!(
+            std::fs::read(root.path().join("late.png")).unwrap(),
+            b"\x00\x00"
+        );
+        assert!(std::fs::symlink_metadata(root.path().join("free.png")).is_err());
+        assert!(
+            std::fs::symlink_metadata(root.path().join("sub")).is_err(),
+            "a refused create makes no folder"
+        );
+        assert_eq!(temporaries(root.path()), Vec::<String>::new());
     }
 
     /// A folder with open handles inside cannot be renamed on Windows.
