@@ -1,6 +1,6 @@
 # A tab's unconfirmed edits live in an editor mount and are rebuilt from text
 
-Status: accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"); not started. Four steps, each reviewed on its own: the replica as a module, the views that mirror it, the attach and the pump, and the question a reset asks. The module can start beside the server items; the rest follows [a lost answer to a live push is settled by inference](a-lost-answer-to-a-live-push-is-settled-by-inference.md). Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
+Status: part built on `main` (Step 1 headless replica module and 68 cross-language schedules merged at `8413ca4b5`; Steps 2-4 in progress). Accepted for v0.139.0 on 2026-12-06 with the harmonised editing design, which the owner set as the plan that day ("let's carry on from this session and start building what fable has suggested"). Four steps, each reviewed on its own: the replica as a module, the views that mirror it, the attach and the pump, and the question a reset asks. The module can start beside the server items; the rest follows [a lost answer to a live push is settled by inference](a-lost-answer-to-a-live-push-is-settled-by-inference.md). Moved to v0.140.0 by the owner on 2026-12-09, after the v0.138.0 GA, its state unchanged ("everything else moves to v0.140").
 
 ## What is there now
 
@@ -35,3 +35,9 @@ Every editable text tab is a replica from its load to its close, and no mount ho
 5. Each asking case asks; Keep my edits doubles nothing when every edit had already landed.
 6. Against an older server a replica stops with its text kept and offers to save a copy.
 7. Each rule has a test shown red with the rule removed.
+
+## Built so far
+
+- Step 1 merged at `8413ca4b5`: pure headless replica module (`web/packages/workspace-app/src/state/replica/{replica,wire,merge3,lines,sha256}.ts`) with zero Svelte or socket dependencies, plus 68 shared cross-language schedules (`fixtures/doc-schedules/schedules.json`). Commit `24c73a95f` simplifies "Keep my edits" to publish the tab's text over `theirs` (keeping `theirs` in the 7-day device recovery copy; Row 12 automatic clean 3-way merge unchanged) and stays isolated pending owner confirmation of the row wording. Step 2 (mirrored views) is next.
+
+Next: build.

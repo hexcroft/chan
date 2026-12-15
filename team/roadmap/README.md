@@ -126,7 +126,7 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 | [a push acked before it is durable][durableack] | not started | measure |
 | [version and id end with the object][lineage] | not started | build |
 | [lost answers settled by inference][settlement] | not started | build |
-| [edits live in an editor mount][replica] | not started | build, spike |
+| [edits live in an editor mount][replica] | part built | build |
 | [one recovery copy per file][recoverycopy] | not started | measure |
 | [a late classic save doubles][latesave] | not started | build |
 | [closes do not ask the page][closeask] | not started | read |
