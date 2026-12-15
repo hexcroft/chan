@@ -70,7 +70,9 @@ export interface Held {
 
 export interface Question {
   readonly why: AskWhy;
-  /// The merge base Keep mine merges from, or null where no base is safe.
+  /// S when the question was asked, or null where the replica knows no text
+  /// the server still holds (no synced text, or a `lost` answer). It words
+  /// the question; no choice reads it.
   readonly base: Text | null;
   readonly theirs: { readonly epoch: string; readonly version: number; readonly text: Text };
   /// Whether some local edit may or may not have landed.
@@ -347,12 +349,12 @@ function rebuild(r: Replica, text: Text, epoch: string, version: number, queue: 
   });
 }
 
-/// Rebuilds at `text` with one fresh update to `merged` under the allocator;
-/// every number queued before stays retired.
-function rebuildMerged(r: Replica, text: Text, epoch: string, version: number, merged: string,
+/// Rebuilds at `text` with one fresh update to `target` under the allocator,
+/// built from the two texts; every number queued before stays retired.
+function rebuildOver(r: Replica, text: Text, epoch: string, version: number, target: string,
   landed: ReadonlyMap<string, number>): Replica {
   const seq = r.nextSeq;
-  const update = { client: r.clientId, seq, changes: lineChange(text.toString(), merged), built: true };
+  const update = { client: r.clientId, seq, changes: lineChange(text.toString(), target), built: true };
   return rebuild({ ...r, nextSeq: seq + 1, held: withHeld(r.held, r.clientId, { minted: seq }) },
     text, epoch, version, [update], landed);
 }
@@ -631,8 +633,8 @@ function readReceipt(r: Replica, c: string, epoch: string, landed: Landed): numb
 ///     `pendingReset` and `poisoned`, carrying them into `unknownOutcome`
 ///     where it asks.
 ///  1. N holds a carriage return: stop.
-///  2. asking: theirs becomes N (and `lost` clears the merge base, which a
-///     rewound server would turn against confirmed text); the question may
+///  2. asking: theirs becomes N (and `lost` clears the base, which names a
+///     text the rewound server no longer holds); the question may
 ///     withdraw.
 ///  3. no synced text: adopt N if T equals it, else ask with no base.
 ///  4. `lost`: adopt N if T equals it, else ask with no base.
@@ -717,7 +719,7 @@ export function applyReset(r: Replica, frame: SnapshotFrame): Step<ResetOutcome>
   const merged = merge3(s, T, snap.doc);
   if (merged.conflicts > 0) return asked(cur, "conflict", S, carried);
   if (merged.text === snap.doc) return adopted(cur);
-  return finish(r, rebuildMerged(cur, N, epoch, version, merged.text, landed), lineChange(T, merged.text), "merged");
+  return finish(r, rebuildOver(cur, N, epoch, version, merged.text, landed), lineChange(T, merged.text), "merged");
 }
 
 /// Push replies only pace; one from another lineage means the attachment
@@ -727,9 +729,12 @@ export function noteServerFrame(r: Replica, frame: PushOkFrame | PushStaleFrame)
   return finish(r, r, null, r.base !== null && frame.epoch === r.base.epoch ? "ignored" : "resync");
 }
 
-/// Keep mine merges from the question's base, taking mine only where the
-/// two sides conflict, so a change only theirs made is kept; with no base
-/// it is T. Either choice settles on theirs.
+/// Keep mine puts T over theirs, whatever the question asked. A line merge
+/// with conflicts resolved to mine can split one server edit into a part it
+/// keeps and a part it overrules, dropping text neither side removed, and
+/// can bring back an edit that already landed; T over theirs does neither.
+/// Theirs' text comes back as `notChosen`. Use the current text adopts
+/// theirs and hands back T. Either choice settles on theirs.
 export function resolveQuestion(r: Replica, choice: "mine" | "theirs"): Step<ResolveOutcome> & { notChosen: string | null } {
   const q = r.question;
   if (q === null) return { ...finish(r, r, null, "ignored"), notChosen: null };
@@ -739,11 +744,8 @@ export function resolveQuestion(r: Replica, choice: "mine" | "theirs"): Step<Res
   if (choice === "theirs") {
     return { ...finish(r, adopt(r, text, epoch, version, NO_LANDED), lineChange(T, theirs), "adopted"), notChosen: T };
   }
-  const R = q.base === null ? T : merge3(q.base.toString(), T, theirs).text;
-  if (R === theirs) {
-    return { ...finish(r, adopt(r, text, epoch, version, NO_LANDED), lineChange(T, theirs), "adopted"), notChosen: theirs };
-  }
-  return { ...finish(r, rebuildMerged(r, text, epoch, version, R, NO_LANDED), lineChange(T, R), "push"), notChosen: theirs };
+  if (T === theirs) return { ...finish(r, adopt(r, text, epoch, version, NO_LANDED), null, "adopted"), notChosen: theirs };
+  return { ...finish(r, rebuildOver(r, text, epoch, version, T, NO_LANDED), null, "push"), notChosen: theirs };
 }
 
 /// A store finished for revision `rev`. A revision the replica has not

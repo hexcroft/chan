@@ -175,41 +175,84 @@ describe("Keep mine", () => {
       : answer(q, "a\nx\nb", 4, L2, "gap", 0).replica;
   }
 
-  it("does not take a change the server made after a rewind once lost clears the base", () => {
+  /// Keep mine's one queued update: T over theirs, built from the two texts.
+  function pushesT(res: { replica: Replica }, theirs: string, t: string): void {
+    expect(replicaText(res.replica)).toBe(t);
+    expect(res.replica.synced?.toString()).toBe(theirs);
+    expect(queueOf(res.replica).map((u) => [u.changes.toJSON(), u.built])).toEqual([[lineChange(theirs, t).toJSON(), true]]);
+  }
+
+  it("puts T over theirs with or without a base", () => {
     const lost = refreshed("lost");
     expect(lost.question?.base).toBeNull();
-    const res = ok(resolveQuestion(lost, "mine"));
-    expect(res.outcome).toBe("push");
-    expect(replicaText(res.replica)).toBe("A\nx\nB");
-    expect(res.replica.base).toEqual({ epoch: L3, version: 0 });
-
-    const kept = ok(resolveQuestion(refreshed("gap"), "mine"));
-    expect(replicaText(kept.replica)).toBe("a\nx\nB");
+    const gap = refreshed("gap");
+    expect(gap.question?.base?.toString()).toBe("A\nx\nb");
+    for (const [r, epoch] of [[lost, L3], [gap, L2]] as const) {
+      const res = ok(resolveQuestion(r, "mine"));
+      expect(res).toMatchObject({ outcome: "push", viewChange: null, notChosen: "a\nx\nb" });
+      expect(res.replica.base?.epoch).toBe(epoch);
+      pushesT(res, "a\nx\nb", "A\nx\nB");
+    }
   });
 
-  it("keeps theirs-only clusters and takes mine where the two conflict", () => {
+  it("puts T over theirs where the two conflict, changes only theirs made included", () => {
     const r = typeText(live("a\nb\nc\nd\ne"), "A\nb\nC\nd\ne").replica;
     const q = answer(r, "a2\nb\nc\nd\nE", 3, L1, "gap", 0);
     expect(q.replica.question?.why).toBe("conflict");
     const res = ok(resolveQuestion(q.replica, "mine"));
-    expect(res.outcome).toBe("push");
-    expect(res.notChosen).toBe("a2\nb\nc\nd\nE");
-    expect(replicaText(res.replica)).toBe("A\nb\nC\nd\nE");
-    expect(res.viewChange?.apply(q.replica.state.doc).toString()).toBe("A\nb\nC\nd\nE");
-    expect(res.replica.synced?.toString()).toBe("a2\nb\nc\nd\nE");
-    expect(ok(buildPushBatch(res.replica)).batch).toMatchObject({ version: 3, epoch: L1, updates: [{ clientID: "c1", seq: 2 }] });
+    expect(res).toMatchObject({ outcome: "push", viewChange: null, notChosen: "a2\nb\nc\nd\nE" });
+    pushesT(res, "a2\nb\nc\nd\nE", "A\nb\nC\nd\ne");
+    expect(ok(buildPushBatch(res.replica)).batch).toEqual({
+      type: "push", version: 3, epoch: L1,
+      updates: [{ clientID: "c1", seq: 2, changes: lineChange("a2\nb\nc\nd\nE", "A\nb\nC\nd\ne").toJSON() }],
+    });
   });
 
-  it("adopts theirs when every edit already landed, doubling nothing", () => {
+  it("keeps a line T never touched where a merge would split the server's edit", () => {
+    const r = edit(live("X\n\na"), { from: 4, insert: "m" }).replica;
+    const q = answer(r, "\nqX\na", 5, L1, "gap", 0);
+    expect(q.outcome).toBe("asked");
+    const res = ok(resolveQuestion(q.replica, "mine"));
+    expect(res).toMatchObject({ outcome: "push", notChosen: "\nqX\na" });
+    pushesT(res, "\nqX\na", "X\n\nam");
+  });
+
+  it("pushes T once when its edit already landed, never doubling it", () => {
     let r = typeText(live("a\nb\nc"), "aX\nb\nc").replica;
     r = ok(buildPushBatch(r)).replica;
     const q = answer(r, "aX\nb\nC", 3, L1, "gap", "unknown");
     expect(q.replica.question?.why).toBe("unknown-outcome");
     const res = ok(resolveQuestion(q.replica, "mine"));
-    expect(res.outcome).toBe("adopted");
-    expect(replicaText(res.replica)).toBe("aX\nb\nC");
+    expect(res).toMatchObject({ outcome: "push", notChosen: "aX\nb\nC" });
+    pushesT(res, "aX\nb\nC", "aX\nb\nc");
+  });
+
+  it("pushes T once after a crash whose lost page landed the edit", () => {
+    const lost = edit(live("\na"), { from: 2, insert: "X" }).replica;
+    const back = holds(restoreFromRecovery(serializeForRecovery(lost), "c2"));
+    // The lost page landed c1/1 to 3 (`P\naX\n`); 3 is above what the copy minted.
+    const q = answer(back, "P\naX\n", 4, L1, "gap", 3);
+    expect(q.replica.question?.why).toBe("unknown-outcome");
+    const res = ok(resolveQuestion(q.replica, "mine"));
+    pushesT(res, "P\naX\n", "\naX");
+    const again = ok(applyResume(attaching(res.replica), frame(4, L1, [])));
+    expect(ok(buildPushBatch(again.replica)).batch?.updates).toEqual([
+      { clientID: "c2", seq: 1, changes: lineChange("P\naX\n", "\naX").toJSON() },
+    ]);
+  });
+
+  it("adopts theirs with nothing queued when T already equals it", () => {
+    const r = holds(restoreFromRecovery({
+      format: 2, clientId: "c1", nextSeq: 2,
+      held: { c1: { minted: 1, sentUpTo: 1, landedUpTo: 0, landedEpoch: null } },
+      base: null, synced: null, token: null, queue: [], text: "aX", pendingReset: false, poisoned: false,
+      question: { why: "unknown-outcome", base: "a", theirs: { epoch: L1, version: 2, text: "aX" }, unknownOutcome: true },
+    }, "c2"));
+    const res = ok(resolveQuestion(r, "mine"));
+    expect(res).toMatchObject({ outcome: "adopted", viewChange: null, notChosen: "aX" });
+    expect(res.replica.base).toEqual({ epoch: L1, version: 2 });
     expect(queueOf(res.replica)).toEqual([]);
-    expect(res.notChosen).toBe("aX\nb\nC");
+    expect(res.replica.nextSeq).toBe(1);
   });
 
   it("keeps T without a base and pushes under the fresh id", () => {

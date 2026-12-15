@@ -87,8 +87,8 @@ function merged(): Replica {
 }
 
 /// Keep mine over S `a\nb\nc\nd\ne` with T `A\nb\nC\nd\ne`, against theirs
-/// `a2\nb\nc\nd\nE` at (L1, 3): mine `A\nb\nC\nd\nE` is queued as c1/2,
-/// built, replacing theirs' lines 0 and 2, ranges 0 to 3 and 5 to 7.
+/// `a2\nb\nc\nd\nE` at (L1, 3): T over theirs is queued as c1/2, built,
+/// replacing theirs' lines 0, 2 and 4, ranges 0 to 3, 5 to 7 and 8 to 11.
 function keptMine(): Replica {
   const q = answer(typeText(live("a\nb\nc\nd\ne"), "A\nb\nC\nd\ne"), "a2\nb\nc\nd\nE", 3, "gap", 0);
   expect(q.replica.question?.why).toBe("conflict");
@@ -99,7 +99,7 @@ function keptMine(): Replica {
 
 const sources = [
   { name: "a row 12 merge", make: merged, n: "a\nb\nX\nY", t: "A\nb\nX\nY", inside: 1, abuts: 2, away: 5, mapped: "A\nb\nXz\nY" },
-  { name: "Keep mine", make: keptMine, n: "a2\nb\nc\nd\nE", t: "A\nb\nC\nd\nE", inside: 1, abuts: 3, away: 8, mapped: "A\nb\nC\ndz\nE" },
+  { name: "Keep mine", make: keptMine, n: "a2\nb\nc\nd\nE", t: "A\nb\nC\nd\ne", inside: 1, abuts: 3, away: 4, mapped: "A\nbz\nC\nd\ne" },
 ];
 
 describe.each(sources)("the update built by $name", ({ make, n, t, inside, abuts, away, mapped }) => {
