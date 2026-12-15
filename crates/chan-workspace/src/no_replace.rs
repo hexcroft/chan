@@ -629,6 +629,9 @@ pub(crate) mod hooks {
         CopySynced,
         /// The copy arm failed, before it looks at the destination again.
         CopyFailed,
+        /// Each hard link the fallback makes, before it is made. An error
+        /// answered here is the link's own answer.
+        Link,
         /// A file move, with both ends looked at and nothing touched.
         MoveChecked,
         /// A file move, after the link probe and before the detach.

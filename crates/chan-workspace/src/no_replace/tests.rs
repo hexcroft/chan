@@ -1765,6 +1765,127 @@ mod unix {
         assert_no_reserved(tmp.path());
     }
 
+    /// Make the next hard link the fallback attempts answer `EPERM`, as
+    /// sshfs answers a link onto a taken name, once `before` has run.
+    fn link_answers_eperm(before: impl FnOnce() -> io::Result<()> + 'static) -> Rc<Cell<bool>> {
+        at(Point::Link, move || {
+            before()?;
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        })
+    }
+
+    /// `EPERM` from a link is a taken name when the name exists; with the
+    /// name free it is a filesystem without hard links, and the copy arm
+    /// publishes.
+    #[test]
+    fn a_published_file_whose_link_is_refused_with_eperm_over_a_taken_name_is_taken() {
+        for taken in [false, true] {
+            let _forced = hooks::force(Arm::Link);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            stdfs::write(tmp.path().join(".stage"), "staged").unwrap();
+            let refused = link_answers_eperm({
+                let out = tmp.path().join("out.txt");
+                move || {
+                    if taken {
+                        stdfs::write(out, "theirs")?;
+                    }
+                    Ok(())
+                }
+            });
+
+            let result = published(&dir, Path::new(".stage"), Path::new("out.txt"));
+
+            assert!(refused.get(), "taken {taken}");
+            if taken {
+                assert_taken(&result.unwrap_err());
+                assert_eq!(
+                    snapshot(tmp.path()),
+                    tree(&[(".stage", "staged"), ("out.txt", "theirs")])
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(snapshot(tmp.path()), tree(&[("out.txt", "staged")]));
+            }
+            assert_no_reserved(tmp.path());
+        }
+    }
+
+    #[test]
+    fn publish_inode_answers_a_link_refused_with_eperm_over_a_taken_name_as_taken() {
+        for taken in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let (from, _) = two_folders(&tmp);
+            let inode = ino(&from);
+            let _forced = hooks::force(Arm::Link);
+            let hidden = move_aside(&dir, Path::new("notes/a.txt")).unwrap();
+            let refused = link_answers_eperm({
+                let from = from.clone();
+                move || {
+                    if taken {
+                        stdfs::write(from, "theirs")?;
+                    }
+                    Ok(())
+                }
+            });
+
+            let error = publish_inode(&dir, &hidden, Path::new("notes/a.txt")).unwrap_err();
+
+            assert!(refused.get(), "taken {taken}");
+            if taken {
+                assert_taken(&error);
+                assert_eq!(read(&from), "theirs");
+            } else {
+                assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{error}");
+                assert!(absent(&from));
+            }
+            assert_eq!(read(&tmp.path().join(&hidden)), "mine", "taken {taken}");
+            assert_eq!(ino(&tmp.path().join(&hidden)), inode, "taken {taken}");
+        }
+    }
+
+    #[test]
+    fn a_file_move_whose_link_is_refused_with_eperm_over_a_taken_name_is_taken() {
+        for taken in [false, true] {
+            let _forced = hooks::force(Arm::Link);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let (from, to) = two_folders(&tmp);
+            let inode = ino(&from);
+            // The detach's link probe of the source links as usual.
+            let probed = at(Point::Link, || Ok(()));
+            let refused = link_answers_eperm({
+                let to = to.clone();
+                move || {
+                    if taken {
+                        stdfs::write(to, "theirs")?;
+                    }
+                    Ok(())
+                }
+            });
+
+            let error = move_notes(&dir).unwrap_err();
+
+            assert!(probed.get() && refused.get(), "taken {taken}");
+            match &error.refusal {
+                Refusal::Io(error) if taken => assert_taken(error),
+                Refusal::Io(error) => assert_eq!(error.raw_os_error(), Some(libc::EPERM)),
+                other => panic!("taken {taken}: {other:?}"),
+            }
+            let hidden = error.detached.expect("the source was taken aside");
+            assert_eq!(ino(&tmp.path().join(&hidden)), inode, "taken {taken}");
+            if taken {
+                assert_eq!(read(&to), "theirs");
+            } else {
+                assert!(absent(&to));
+            }
+            publish_inode(&dir, &hidden, Path::new("notes/a.txt")).unwrap();
+            assert_eq!((ino(&from), read(&from)), (inode, "mine".to_string()));
+            assert_no_reserved(tmp.path());
+        }
+    }
+
     fn directory_source(tmp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
         let (from, to) = (tmp.path().join("src"), tmp.path().join("dst"));
         stdfs::create_dir(&from).unwrap();

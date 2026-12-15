@@ -66,6 +66,7 @@ fn link(from_dir: &Dir, from_leaf: &OsStr, to_dir: &Dir, to_leaf: &OsStr) -> io:
     if super::hooks::forced() == super::hooks::Arm::Copy {
         return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
     }
+    hook!(Link)?;
     from_dir.hard_link(from_leaf, to_dir, to_leaf)
 }
 
@@ -83,6 +84,14 @@ fn exists(leaf: &OsStr) -> io::Error {
         io::ErrorKind::AlreadyExists,
         format!("destination exists: {}", leaf.display()),
     )
+}
+
+/// Whether a link's `error` is a taken destination answered as `EPERM`.
+/// sshfs answers a link onto an existing name that way, since SFTP v3 has no
+/// status for it, and `EPERM` is also how a filesystem without hard links
+/// refuses every link; a destination name that exists tells the two apart.
+fn eperm_over_taken(error: &io::Error, to_dir: &Dir, to_leaf: &OsStr) -> bool {
+    error.raw_os_error() == Some(PLATFORM.perm) && to_dir.symlink_metadata(to_leaf).is_ok()
 }
 
 /// Publish a private file without the native call: a link and an unlink of
@@ -104,6 +113,9 @@ pub(super) fn publish_file(
                 unlink_private(ends.from_dir, ends.from_leaf);
             }
             Ok(None)
+        }
+        Err(error) if eperm_over_taken(&error, ends.to_dir, ends.to_leaf) => {
+            Err(exists(ends.to_leaf))
         }
         Err(error) if link_unsupported(&PLATFORM, error.raw_os_error(), true) => {
             copy_exclusive(ends, made, unlink_stage, verify).map(Some)
@@ -343,6 +355,9 @@ pub(super) fn publish_inode(ends: &Ends<'_>) -> io::Result<()> {
             return Ok(());
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
+        Err(error) if eperm_over_taken(&error, ends.to_dir, ends.to_leaf) => {
+            return Err(exists(ends.to_leaf))
+        }
         Err(error) => error,
     };
     let hidden = ends.from_dir.symlink_metadata(ends.from_leaf)?.file_type();
@@ -397,7 +412,11 @@ pub(super) fn move_entry(ends: &Ends<'_>) -> Result<(), MoveError> {
         // The source is under its private name and the destination is not
         // this call's: the caller puts the source back.
         Err(error) => Err(MoveError {
-            refusal: Refusal::Io(error),
+            refusal: Refusal::Io(if eperm_over_taken(&error, ends.to_dir, ends.to_leaf) {
+                exists(ends.to_leaf)
+            } else {
+                error
+            }),
             detached: Some(hidden.into()),
         }),
     }
@@ -458,6 +477,9 @@ pub(super) fn detach(
         .symlink_metadata(&probe)
         .map(|meta| meta.file_type());
     let removed = link_dir.remove_file(&probe);
+    if let Err(error) = &removed {
+        tracing::warn!(?probe, %error, "a link probe could not be removed: the moved file keeps a second name under it");
+    }
     match (probed, removed) {
         (Ok(kind), Ok(())) if kind.is_file() => {}
         // A symlink or a special file took the source's name before the
