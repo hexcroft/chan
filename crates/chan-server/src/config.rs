@@ -726,13 +726,23 @@ mod tests {
             "the saved file still warns: {warnings:?}"
         );
 
-        // The public pair answers to the process's own flag.
+        // The public pair answers to the process's own flag. The flag only
+        // ever turns on, so once a public read has run, a second read and a
+        // store over the same retired key warn no more, whatever ran before.
         std::fs::write(&path, body).unwrap();
         assert_eq!(ServerConfig::read_terminal_background_opacity(&path), 90);
         assert!(RETIRED_TERMINAL_GHOSTTY_WARNED.load(Ordering::Relaxed));
+        let (warnings, percents) = capture_warnings(|| {
+            (
+                ServerConfig::read_terminal_background_opacity(&path),
+                ServerConfig::store_terminal_background_opacity(&path, 85).unwrap(),
+            )
+        });
+        assert_eq!(percents, (90, 85));
         assert_eq!(
-            ServerConfig::store_terminal_background_opacity(&path, 85).unwrap(),
-            85
+            ghostty(&warnings),
+            0,
+            "a public read or store after the process flag is set warns again: {warnings:?}"
         );
         assert_eq!(ServerConfig::read_terminal_background_opacity(&path), 85);
     }
