@@ -43,7 +43,6 @@ import {
 import { flushAndCloseWindow, flushAndHideWindow } from "../closeConfirm.svelte";
 import "../windowReload";
 import { canHideNativeWindow, isTauriDesktop, openNewWindow, openWebInspector, reloadWindow } from "../../api/desktop";
-import { peekHostVocabulary } from "../../api/nativeVocabulary";
 import { showTransfers, transfers } from "../transfers.svelte";
 import { uploadRequestCount } from "../uploadRequest.svelte";
 
@@ -266,11 +265,10 @@ registerCommands([
     order: 3,
     requirement: "any",
     keywords: ["hide", "window", "bury", "minimize"],
-    available: () => canHideNativeWindow(isTauriDesktop(), peekHostVocabulary()),
-    unavailableReason: () =>
-      canHideNativeWindow(isTauriDesktop(), peekHostVocabulary()) ? null : "Needs the desktop app",
+    available: () => canHideNativeWindow(),
+    unavailableReason: () => (canHideNativeWindow() ? null : "Needs the desktop app"),
     run: () => {
-      if (canHideNativeWindow(isTauriDesktop(), peekHostVocabulary())) flushAndHideWindow();
+      if (canHideNativeWindow()) flushAndHideWindow();
     },
   },
   {

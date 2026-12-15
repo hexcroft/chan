@@ -13,8 +13,8 @@
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { hideWindowFromCloseConfirm } from "./api/desktop";
-import { resetHostVocabularyForTests } from "./api/nativeVocabulary";
+import { canHideNativeWindow, hideWindowFromCloseConfirm, isTauriMobileShell } from "./api/desktop";
+import { hostVocabulary, resetHostVocabularyForTests } from "./api/nativeVocabulary";
 import { hostCommand, mountApp, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { fileTab, resetLayout } from "./__tests__/tabs";
 import { allCommands, commandContext } from "./state/commands";
@@ -25,6 +25,7 @@ import {
   __testSetSessionLoad,
   clearRemoteApplyEmptyWindow,
 } from "./state/store.svelte";
+import { layout, type LeafNode } from "./state/tabs.svelte";
 import { __resetWindowLifecycle } from "./state/windowLifecycle.svelte";
 
 stubAppEnvironment();
@@ -34,6 +35,8 @@ const MAC_DESKTOP_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko)";
 const IPAD_DESKTOP_UA =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
+const IPAD_MOBILE_UA =
+  "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
 const ANDROID_UA =
   "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
 
@@ -50,6 +53,7 @@ async function drain(turns = 8): Promise<void> {
 describe("mobile workspace chords over real desktop IPC wrappers", () => {
   const installedListeners: Array<[string, EventListenerOrEventListenerObject, boolean]> = [];
   const invokedIpc: string[] = [];
+  let savedHostState = false;
   let hadTauri = false;
   let prevTauri: unknown;
   let hadInternals = false;
@@ -59,27 +63,45 @@ describe("mobile workspace chords over real desktop IPC wrappers", () => {
     userAgent: string;
     label: string;
     mobileBridge: boolean;
+    tauri?: boolean;
+    vocabularyCommands?: string[];
   }): void {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue(opts.userAgent);
     const win = window as unknown as Record<string, unknown>;
-    hadTauri = "__TAURI__" in win;
-    prevTauri = win.__TAURI__;
-    hadInternals = "__TAURI_INTERNALS__" in win;
-    prevInternals = win.__TAURI_INTERNALS__;
-    win.__TAURI__ = {
-      core: {
-        invoke: (cmd: string) => {
-          invokedIpc.push(cmd);
-          return Promise.resolve(null);
+    if (!savedHostState) {
+      savedHostState = true;
+      hadTauri = "__TAURI__" in win;
+      prevTauri = win.__TAURI__;
+      hadInternals = "__TAURI_INTERNALS__" in win;
+      prevInternals = win.__TAURI_INTERNALS__;
+    }
+    for (const [type, listener, capture] of installedListeners.splice(0)) {
+      window.removeEventListener(type, listener, capture);
+    }
+    delete win.__CHAN_KEY_BRIDGE__;
+    delete win.__CHAN_KEY_BRIDGE_MODE__;
+    if (opts.tauri === false) {
+      delete win.__TAURI__;
+      delete win.__TAURI_INTERNALS__;
+    } else {
+      win.__TAURI__ = {
+        core: {
+          invoke: (cmd: string) => {
+            invokedIpc.push(cmd);
+            if (cmd === "native_vocabulary" && opts.vocabularyCommands) {
+              return Promise.resolve({ commands: opts.vocabularyCommands });
+            }
+            return Promise.resolve(null);
+          },
         },
-      },
-    };
-    win.__TAURI_INTERNALS__ = {
-      metadata: {
-        currentWindow: { label: opts.label },
-        currentWebview: { label: opts.label },
-      },
-    };
+      };
+      win.__TAURI_INTERNALS__ = {
+        metadata: {
+          currentWindow: { label: opts.label },
+          currentWebview: { label: opts.label },
+        },
+      };
+    }
     if (opts.mobileBridge) {
       const origAdd = window.addEventListener.bind(window);
       const addSpy = vi.spyOn(window, "addEventListener").mockImplementation(
@@ -131,15 +153,18 @@ describe("mobile workspace chords over real desktop IPC wrappers", () => {
     const win = window as unknown as Record<string, unknown>;
     delete win.__CHAN_KEY_BRIDGE__;
     delete win.__CHAN_KEY_BRIDGE_MODE__;
-    if (hadTauri) {
-      win.__TAURI__ = prevTauri;
-    } else {
-      delete win.__TAURI__;
-    }
-    if (hadInternals) {
-      win.__TAURI_INTERNALS__ = prevInternals;
-    } else {
-      delete win.__TAURI_INTERNALS__;
+    if (savedHostState) {
+      if (hadTauri) {
+        win.__TAURI__ = prevTauri;
+      } else {
+        delete win.__TAURI__;
+      }
+      if (hadInternals) {
+        win.__TAURI_INTERNALS__ = prevInternals;
+      } else {
+        delete win.__TAURI_INTERNALS__;
+      }
+      savedHostState = false;
     }
     vi.restoreAllMocks();
   });
@@ -179,6 +204,32 @@ describe("mobile workspace chords over real desktop IPC wrappers", () => {
         invokedIpc.filter((cmd) => cmd === "close_window_refusal" || cmd === "request_close_window"),
         "Ctrl+Shift+W on an empty mobile pane must not trigger window close IPC",
       ).toEqual([]);
+    });
+
+    test("iPadOS (mobile-mode UA): Cmd+/ splits, Cmd+W on empty pane is a no-op, and hide stays unavailable", async () => {
+      setupHost({ userAgent: IPAD_MOBILE_UA, label: "main", mobileBridge: true });
+      await mountApp();
+      resetLayout([]);
+      await settle();
+      invokedIpc.splice(0);
+
+      dispatchKey(document.body, { key: "/", code: "Slash", metaKey: true });
+      await settle();
+      const splitCount = Object.values(layout.nodes).filter((n): n is LeafNode => n.kind === "leaf").length;
+      expect(splitCount, "Cmd+/ splits panes on iPad mobile-mode UA").toBe(2);
+
+      resetLayout([]);
+      await settle();
+      invokedIpc.splice(0);
+      dispatchKey(document.body, { key: "w", code: "KeyW", metaKey: true });
+      await drain();
+      expect(
+        invokedIpc.filter((cmd) => cmd === "close_window_refusal" || cmd === "request_close_window"),
+        "Cmd+W on empty pane does not close on iPad mobile-mode UA",
+      ).toEqual([]);
+
+      const hide = allCommands().find((command) => command.id === "app.window.hide");
+      expect(hide?.available(commandContext())).toBe(false);
     });
 
     test("desktop control: app.tab.close on an empty single pane still checks refusal and closes the window", async () => {
@@ -238,6 +289,67 @@ describe("mobile workspace chords over real desktop IPC wrappers", () => {
 
       dispatchKey(document.body, { key: "j", code: "KeyJ", metaKey: true });
       await vi.waitFor(() => expect(invokedIpc).toContain("hide_window_from_close_confirm"));
+    });
+  });
+
+  describe("mobile shell detection and hide capability", () => {
+    test("plain iPad and phone browsers without Tauri read false for isTauriMobileShell and canHideNativeWindow", () => {
+      setupHost({ userAgent: IPAD_MOBILE_UA, label: "main", mobileBridge: false, tauri: false });
+      expect(isTauriMobileShell(), "plain iPad browser is not a Tauri mobile shell").toBe(false);
+      expect(canHideNativeWindow(), "plain iPad browser cannot hide native window").toBe(false);
+
+      vi.spyOn(navigator, "userAgent", "get").mockReturnValue(ANDROID_UA);
+      expect(isTauriMobileShell(), "plain Android browser is not a Tauri mobile shell").toBe(false);
+      expect(canHideNativeWindow(), "plain Android browser cannot hide native window").toBe(false);
+    });
+
+    test("each isTauriMobileShell signal is pinned independently under Tauri", () => {
+      setupHost({ userAgent: MAC_DESKTOP_UA, label: "main", mobileBridge: false });
+      expect(isTauriMobileShell(), "main webview label alone detects Tauri mobile shell").toBe(true);
+      expect(canHideNativeWindow(), "main label alone disables native hide without vocabulary").toBe(false);
+
+      setupHost({ userAgent: MAC_DESKTOP_UA, label: "local::test", mobileBridge: true });
+      expect(isTauriMobileShell(), "mobile key-bridge global alone detects Tauri mobile shell").toBe(true);
+      expect(canHideNativeWindow(), "bridge global alone disables native hide without vocabulary").toBe(false);
+
+      setupHost({ userAgent: IPAD_MOBILE_UA, label: "local::test", mobileBridge: false });
+      expect(isTauriMobileShell(), "iPad mobile-mode UA alone detects Tauri mobile shell").toBe(true);
+
+      setupHost({ userAgent: MAC_DESKTOP_UA, label: "local::test", mobileBridge: false });
+      expect(isTauriMobileShell(), "desktop Tauri window is not a mobile shell").toBe(false);
+      expect(canHideNativeWindow(), "desktop Tauri window allows native hide before vocabulary loads").toBe(true);
+    });
+
+    test("zero-arg canHideNativeWindow and hideWindowFromCloseConfirm obey cached host vocabulary", async () => {
+      setupHost({
+        userAgent: MAC_DESKTOP_UA,
+        label: "local::test",
+        mobileBridge: false,
+        vocabularyCommands: ["reload_window"],
+      });
+      await hostVocabulary();
+      invokedIpc.splice(0);
+
+      expect(canHideNativeWindow(), "vocabulary without hide disables canHideNativeWindow").toBe(false);
+      expect(await hideWindowFromCloseConfirm()).toBeNull();
+      expect(
+        invokedIpc.filter((cmd) => cmd === "hide_window_from_close_confirm"),
+        "hideWindowFromCloseConfirm skips hide IPC when vocabulary lacks it",
+      ).toEqual([]);
+
+      resetHostVocabularyForTests();
+      setupHost({
+        userAgent: MAC_DESKTOP_UA,
+        label: "local::test",
+        mobileBridge: false,
+        vocabularyCommands: ["hide_window_from_close_confirm"],
+      });
+      await hostVocabulary();
+      invokedIpc.splice(0);
+
+      expect(canHideNativeWindow(), "vocabulary with hide enables canHideNativeWindow").toBe(true);
+      expect(await hideWindowFromCloseConfirm()).toBeNull();
+      expect(invokedIpc).toEqual(["hide_window_from_close_confirm"]);
     });
   });
 });

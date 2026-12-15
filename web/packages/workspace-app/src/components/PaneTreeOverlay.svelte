@@ -7,12 +7,15 @@
   // does, and Escape closes.
   //
   // It is a non-modal popup with the command launcher's keyboard model: while
-  // open it takes every key aimed at it or at the page body from the window's
-  // capture phase, so no app chord fires behind it and no key reaches a
-  // surface under it. Its own chord is answered here as well, from the
+  // open it takes every key aimed at it, the page body, or a surface behind it
+  // (unless a higher keyboard owner, modal dialog, or full-window cover holds
+  // input) from the window's capture phase, so no app chord fires behind it.
+  // Modified chords targeting a surface behind the tree are cancelled, except
+  // Cmd+` and macOS desktop menubar chords, while body targets keep their
+  // browser and OS defaults. Its own chord is answered here as well, from the
   // window's bubble phase, after the app's key handler on the document: that
-  // handler stops the keys Hybrid Nav, a cover or a modal dialog takes, so
-  // the chord never opens the tree over them.
+  // handler stops the keys Hybrid Nav, a cover or a modal dialog takes, so the
+  // chord never opens the tree over them.
 
   import { onMount, tick, untrack } from "svelte";
   import { deckPendingReturnFocus } from "@chan/web-shared/CommandDeck.svelte";
@@ -65,8 +68,10 @@
     tree,
     workspaceDisplayName,
   } from "../state/store.svelte";
+  import { isTauriDesktop } from "../api/desktop";
   import { handKeyboardToOwner, keyboardOwnedAbovePanes, mayFocus, owner } from "../state/keyboardOwner.svelte";
-  import { chordFor } from "../state/shortcuts";
+  import { isMenubarWindowChord } from "../state/menubarChords";
+  import { chordFor, currentOS } from "../state/shortcuts";
   import { programSummary, programVisual } from "../state/programStatus";
   import { isExcalidraw } from "../state/fileTypes";
   import { privateText } from "@chan/web-shared/privacy";
@@ -200,8 +205,9 @@
     if (!activatePaneTreeTab(row.paneId, row.tab.id)) handedOff = false;
   }
 
-  // An Escape aimed outside the open tree (focus taken by something under
-  // it) still closes it, before that surface sees the key.
+  // When a higher keyboard owner, modal dialog, or cover holds input above
+  // panes, behindTree is false and an Escape aimed outside the tree still
+  // closes it before that surface acts.
   const escape = menuEscape({
     open: () => paneTree.open,
     inside: (target) => target instanceof Node && (panel?.contains(target) ?? false),
@@ -241,8 +247,10 @@
     } else if (target !== input && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
       // A character typed with the filter unfocused goes into the filter.
       input?.focus();
-    } else if (!inside && (e.metaKey || e.ctrlKey || e.altKey)) {
-      e.preventDefault();
+    } else if (behindTree && (e.metaKey || e.ctrlKey || e.altKey)) {
+      if (e.code !== "Backquote" && !isMenubarWindowChord(e, isTauriDesktop() && currentOS() === "mac")) {
+        e.preventDefault();
+      }
     }
   }
 
@@ -372,6 +380,8 @@
         closePaneTree();
       }}
     ></button>
+    <!-- desktop/src-tauri/src/key_bridge.js reads data-chan-keyboard-owner in
+         mobile mode so hardware-keyboard chords yield while the tree owns input. -->
     <div
       bind:this={panel}
       class="pane-tree"

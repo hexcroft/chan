@@ -191,7 +191,6 @@
     supportsNativeWindowClose,
     toggleLauncherPanel,
   } from "./api/desktop";
-  import { peekHostVocabulary } from "./api/nativeVocabulary";
   import { isMenubarWindowChord } from "./state/menubarChords";
   import { activeTransferCount } from "./state/transfers.svelte";
   import {
@@ -1361,7 +1360,7 @@
     // hidden and reopens from the launcher). Desktop-only: the IPC is an
     // explicit no-op in a plain browser, so no web chord is claimed.
     // Cmd+Shift+H on macOS, Ctrl+Shift+H on Linux / Windows.
-    if (shortcutLetter(e) === "H" && canHideNativeWindow(isTauriDesktop(), peekHostVocabulary())) {
+    if (shortcutLetter(e) === "H" && canHideNativeWindow()) {
       const hideChord =
         (currentOS() === "mac"
           ? e.metaKey && !e.ctrlKey && !e.altKey && e.shiftKey
@@ -1869,7 +1868,7 @@
       // bury IPC is an explicit no-op off desktop, where the launcher entry is
       // not offered.
       case "app.window.hide":
-        if (canHideNativeWindow(isTauriDesktop(), peekHostVocabulary())) flushAndHideWindow();
+        if (canHideNativeWindow()) flushAndHideWindow();
         return;
       // `app.save` is intentionally absent: autosave covers the write path.
       case "app.file.new":
@@ -2021,6 +2020,8 @@
   });
 </script>
 
+<!-- desktop/src-tauri/src/key_bridge.js reads data-chan-keyboard-owner in
+     mobile mode so hardware-keyboard chords yield while Hybrid Nav owns input. -->
 <div class="app" class:pane-mode={paneMode.active} class:window-tab-bar={windowTabBar.on} style:padding-top={windowTabBarInset} data-focus-color={focusColorForWindow()} data-chan-keyboard-owner={paneMode.active ? "hybrid-nav" : undefined}>
   <!-- The window tab bar holds the active pane's tab strip in place of every
        pane's own; fixed over the top of the window, inside the app so the

@@ -406,20 +406,20 @@ export function isTauriMobileApp(): boolean {
   return isTauriDesktop() && isMobileUserAgent();
 }
 
-/// Whether the page is running inside the chan-mobile shell (main webview
-/// label, mobile/iPad user agent, or the injected mobile key bridge mode).
+/// Whether the page is running inside the chan-mobile shell (Tauri runtime
+/// with the main webview label, mobile/iPad user agent, or the injected
+/// mobile key bridge mode). Plain mobile browsers read false.
 export function isTauriMobileShell(): boolean {
+  if (!isTauriDesktop()) return false;
   const w = window as unknown as { __CHAN_KEY_BRIDGE_MODE__?: unknown };
   return isTauriMobileMainWebview() || isMobileUserAgent() || w.__CHAN_KEY_BRIDGE_MODE__ === "mobile";
 }
 
 /// Whether the native host supports burying (hiding) a workspace window.
 /// Desktop-only: chan-mobile has no `hide_window_from_close_confirm` IPC.
-export function canHideNativeWindow(
-  desktop = isTauriDesktop(),
-  vocabulary?: ReadonlySet<string> | null,
-): boolean {
-  if (!desktop) return false;
+export function canHideNativeWindow(): boolean {
+  if (!isTauriDesktop()) return false;
+  const vocabulary = peekHostVocabulary();
   if (vocabulary) return vocabulary.has("hide_window_from_close_confirm");
   return !isTauriMobileShell();
 }

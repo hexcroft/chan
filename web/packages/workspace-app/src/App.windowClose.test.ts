@@ -35,6 +35,7 @@ const host = vi.hoisted(() => ({ desktop: true }));
 vi.mock("./api/desktop", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./api/desktop")>()),
   isTauriDesktop: () => host.desktop,
+  canHideNativeWindow: () => host.desktop,
   requestCloseWindow: vi.fn(async () => ({ ok: true as const })),
   hideWindowFromCloseConfirm: vi.fn(async () => {}),
   closeWindowRefusal: vi.fn(async (): Promise<string | null> => null),
