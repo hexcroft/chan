@@ -7106,6 +7106,19 @@ export function setTabContentByPerson(tab: FileTab, content: string): "applied" 
   return "applied";
 }
 
+/// The person's strip of the tab's trailing whitespace (Remove trailing
+/// whitespace). A tab a hub holds takes it as the person's change of exactly
+/// the runs the strip deletes, built over the hub's text, so a live preedit
+/// beside them stays: a whole-text write would be a diff the hub can refuse
+/// whole while a view composes. "refused" means the strip would delete a
+/// character of a live preedit, and nothing changed. A legacy tab takes the
+/// stripped text as the person's whole-text write.
+export function stripTabTrailingWhitespace(tab: FileTab): "applied" | "refused" {
+  const hub = hubFor(tab.id);
+  if (hub !== undefined) return hub.personChange(trailingWhitespaceChange(hub.text()));
+  return setTabContentByPerson(tab, stripTrailingWhitespaceText(tab.content));
+}
+
 // The hub registry writes a tab through these, and finds it by id first.
 configureTabDocs({
   liveTab: (id) => liveFileTabById(id) ?? undefined,
@@ -8428,18 +8441,13 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   const path = live.path;
   const sourceContent = live.content;
   const stripOnSave = editorToolsPrefs.stripTrailingWhitespaceOnSave;
-  // A hub's tab takes the strip before the write, as the person's change of
-  // exactly the runs the strip deletes, so the write sends the text the tab
-  // then holds: the stripped text, or, where the hub refuses the change (it
-  // would delete a character of a live preedit), the text as it is. A legacy
-  // tab sends the stripped text and takes it once the write lands.
+  // The write sends the stripped text. A hub's tab keeps the strip staged
+  // until the write lands (`stripOver`): a write that fails changes nothing
+  // in the hub or the tab. A legacy tab takes the stripped text once the
+  // write lands.
   const stripHub = stripOnSave ? hubFor(live.id) : undefined;
-  if (stripHub !== undefined) stripHub.personChange(trailingWhitespaceChange(stripHub.text()));
-  const content = stripHub !== undefined
-    ? live.content
-    : stripOnSave
-      ? stripTrailingWhitespaceText(sourceContent)
-      : sourceContent;
+  const stripOver = stripHub?.text();
+  const content = stripOnSave ? stripTrailingWhitespaceText(stripOver ?? sourceContent) : sourceContent;
   const expectedMtimeNs = live.savedMtimeNs ?? null;
   const expectedMtime = live.savedMtime;
   const authorityVersion = live.authorityVersion ?? null;
@@ -8567,6 +8575,17 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
       done.content = content;
     }
     done.saved = content;
+    // The staged strip, the person's change of exactly the runs it deletes,
+    // lands while the hub still holds the text it was built over: through the
+    // view that owns the caret, in its history, or, while a view is busy,
+    // held for that view like any change from elsewhere, out of its history.
+    // A hub whose text moved on, or that refuses the strip (it would delete a
+    // character of a live preedit, or the hub has retired), keeps its text,
+    // which then differs from the stripped text the file holds: the tab reads
+    // dirty, and its next save strips again.
+    if (stripHub !== undefined && stripOver !== undefined && stripHub.text() === stripOver) {
+      stripHub.personChange(trailingWhitespaceChange(stripOver));
+    }
     done.savedMtime = r.mtime ?? null;
     done.savedMtimeNs = r.mtime_ns ?? null;
     done.authorityVersion = r.authority_version ?? null;

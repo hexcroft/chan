@@ -108,6 +108,7 @@ import { configureTabDocs, resetTabDocsForTests, retireTabDoc, tabDocFor, takeFo
 import {
   cancelPaneMode,
   clearRecentlyClosedTabsForTest,
+  closeFind,
   closeTab,
   commitPaneMode,
   enterPaneMode,
@@ -734,6 +735,65 @@ describe("Find over a hub view", () => {
       sibling.destroy();
       delete (view as { composing?: boolean }).composing;
     }
+  });
+
+  // Find waits only for a busy view: with none, a step moves the index and
+  // the caret in the same task as the click.
+  test("with no view busy, a click on next match and then on previous match moves the index and the caret at once", async () => {
+    const target = await mountLayout();
+    const id = await open(PATH, { mode: "source" });
+    await frames();
+    const view = hubView(id);
+    openFind(id);
+    await settle();
+    setFindQuery(live(id).find!, "the");
+    await vi.waitFor(() => expect(view.contentDOM.querySelectorAll(".find-match")).toHaveLength(2));
+
+    const steps = ["next match", "previous match"].map((label) => {
+      target.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click();
+      const { anchor, head } = view.state.selection.main;
+      return { current: live(id).find!.currentIndex, anchor, head };
+    });
+
+    expect({ matches: live(id).find!.matches, steps }).toEqual({
+      matches: [{ from: 16, to: 19 }, { from: 38, to: 41 }],
+      steps: [{ current: 1, anchor: 38, head: 38 }, { current: 0, anchor: 16, head: 16 }],
+    });
+  });
+
+  // A bar closed while a view is busy clears its highlights once the view
+  // can take the dispatch, unless Find is open on the tab again by then:
+  // the new bar's highlights stay. The view composes with no text change, so
+  // each bar waits on its own timer, and the closed bar's last wait ends
+  // after the new bar has painted.
+  test("Find closed while a view composes and opened again before the composition ends keeps the highlights the new bar paints", async () => {
+    await mountLayout();
+    const id = await open(PATH, { mode: "source" });
+    await frames();
+    const view = hubView(id);
+    openFind(id);
+    await settle();
+    setFindQuery(live(id).find!, "the");
+    await vi.waitFor(() => expect(view.contentDOM.querySelectorAll(".find-match")).toHaveLength(2));
+    let composing = false;
+    Object.defineProperty(view, "composing", { configurable: true, get: () => composing });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      composing = true;
+      closeFind(id);
+      await vi.advanceTimersByTimeAsync(75);
+      openFind(id);
+      await vi.advanceTimersByTimeAsync(245);
+      composing = false;
+      await vi.advanceTimersByTimeAsync(400);
+    } finally {
+      vi.useRealTimers();
+      delete (view as { composing?: boolean }).composing;
+    }
+
+    expect({ open: live(id).find!.open, matches: live(id).find!.matches.length, painted: view.contentDOM.querySelectorAll(".find-match").length }).toEqual({
+      open: true, matches: 2, painted: 2,
+    });
   });
 });
 

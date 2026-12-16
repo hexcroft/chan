@@ -58,12 +58,16 @@ import { configureTabDocs, resetTabDocsForTests, tabDocFor } from "../state/tabD
 import {
   cancelPaneMode,
   clearRecentlyClosedTabsForTest,
+  closeFind,
   focusPane,
   layout,
   liveFileTabById,
   moveTab,
+  openFind,
   openInActivePane,
   reloadTabFromDisk,
+  setFindCurrentIndex,
+  setFindQuery,
   setTabCaret,
   setTabContent,
   splitPane,
@@ -244,10 +248,14 @@ function observerOf(view: EditorView): Observer {
   return (view as unknown as { observer: Observer }).observer;
 }
 
-/// Opens the file in `mode` beside an empty pane, puts the caret at 2 and
-/// composes "nih" there as Android's IME does: a composition start, then the
-/// preedit written into the line, which CodeMirror reads.
-async function composeAt2(mode: "source" | "wysiwyg"): Promise<{ target: HTMLElement; id: string; other: string; view: EditorView }> {
+/// Opens the file in `mode` beside an empty pane, runs `before` on the open
+/// tab, puts the caret at 2 and composes "nih" there as Android's IME does: a
+/// composition start, then the preedit written into the line's first text,
+/// which CodeMirror reads.
+async function composeAt2(
+  mode: "source" | "wysiwyg",
+  before?: (id: string, view: EditorView) => Promise<void>,
+): Promise<{ target: HTMLElement; id: string; other: string; view: EditorView }> {
   const target = await mountLayout();
   await openInActivePane(PATH, { mode });
   await settle();
@@ -256,12 +264,15 @@ async function composeAt2(mode: "source" | "wysiwyg"): Promise<{ target: HTMLEle
   focusPane(PANE);
   await frames();
   const view = onlyView(target);
+  await before?.(id, view);
+  const text = view.state.doc.toString();
   view.focus();
   view.dispatch({ selection: { anchor: 2 } });
   view.contentDOM.dispatchEvent(new CompositionEvent("compositionstart"));
-  lineText(view).data = "abnihc";
+  const first = lineText(view);
+  first.data = `${first.data.slice(0, 2)}nih${first.data.slice(2)}`;
   await settle(2);
-  expect(view.state.doc.toString()).toBe("abnihc");
+  expect(view.state.doc.toString()).toBe(`${text.slice(0, 2)}nih${text.slice(2)}`);
   return { target, id, other, view };
 }
 
@@ -389,6 +400,150 @@ describe("a Reload asked while a composition is live", () => {
     expect({ during, ended }).toEqual({
       during: { reads: 1, loading: false, editable: "true" },
       ended: { hub: "abc", tab: "abc", view: "abc", loading: false, banner: true },
+    });
+  });
+});
+
+/// The find highlights the editor paints: each one's text, and whether it is
+/// the current match.
+function painted(view: EditorView): Array<{ text: string; current: boolean }> {
+  return [...view.contentDOM.querySelectorAll(".find-match")].map((el) => ({
+    text: el.textContent ?? "",
+    current: el.classList.contains("find-match--current"),
+  }));
+}
+
+/// The text of the editor's first line that holds `part`.
+function textHolding(view: EditorView, part: string): Text {
+  const line = view.contentDOM.querySelector(".cm-line");
+  if (!line) throw new Error("no line");
+  const walk = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+  for (let node = walk.nextNode(); node !== null; node = walk.nextNode()) {
+    if (node instanceof Text && node.data.includes(part)) return node;
+  }
+  throw new Error(`no text of the first line holds ${part}`);
+}
+
+// The find bar paints, clears and steps through its matches by dispatching
+// into the editor, and a dispatch made before CodeMirror's frame has read a
+// commit the IME wrote throws the commit away. The bar holds each such
+// action until the editor has read everything and the hub has released it,
+// then scans the text the editor shows and acts on those matches.
+describe("Find over a commit the IME wrote before CodeMirror's frame", () => {
+  /// Opens the file holding `text` with Find on "c" painted, runs `onPainted`,
+  /// composes "nih" at 2 for `composing` ms and ends the composition in the
+  /// DOM with its commit, which CodeMirror has not read when this returns.
+  async function commitUnderFind(
+    text: string,
+    onPainted?: (id: string) => Promise<void>,
+    composing = 0,
+  ): Promise<{ target: HTMLElement; id: string; view: EditorView }> {
+    disk.write(PATH, text);
+    const { target, id, view } = await composeAt2("source", async (id, view) => {
+      openFind(id);
+      await settle();
+      setFindQuery(live(id).find!, "c");
+      await vi.waitFor(() => expect(painted(view)).toHaveLength(text.split("c").length - 1));
+      await onPainted?.(id);
+    });
+    if (composing > 0) await new Promise((r) => setTimeout(r, composing));
+    const preedit = textHolding(view, "nih");
+    preedit.data = preedit.data.replace("nih", N);
+    view.contentDOM.dispatchEvent(new CompositionEvent("compositionend", { data: N }));
+    expect({ unread: observerOf(view).delayedFlush >= 0, busy: hubOf(id)!.busy() }).toEqual({ unread: true, busy: true });
+    return { target, id, view };
+  }
+
+  /// Lets CodeMirror's frame read the commit and the hub release the view,
+  /// and then the find bar act, past its scan delay.
+  async function caughtUp(): Promise<void> {
+    await frames();
+    await new Promise((r) => setTimeout(r, 400));
+    await settle(2);
+  }
+
+  /// What the editor, the tab, the hub and Find hold, and the caret.
+  function held(id: string, view: EditorView) {
+    const find = live(id).find!;
+    const { from, to } = view.state.selection.main;
+    return {
+      shown: { view: view.state.doc.toString(), tab: live(id).content, hub: hubOf(id)!.text(), matches: find.matches, current: find.currentIndex, painted: painted(view) },
+      caret: { from, to },
+    };
+  }
+
+  /// The matches of "c" in `text`, and the highlights of them with match
+  /// `current` the current one.
+  function cs(text: string, current: number) {
+    const matches = [...text].flatMap((ch, at) => (ch === "c" ? [{ from: at, to: at + 1 }] : []));
+    return { matches, painted: matches.map((_, i) => ({ text: "c", current: i === current })) };
+  }
+
+  test.each([
+    ["abc", "next match", 0, 3],
+    ["abcc", "next match", 1, 4],
+    ["abcc", "previous match", 1, 4],
+  ] as const)("in %s, a click on %s leaves the commit in the editor, the tab and the hub, and the caret on the match it steps to in the committed text", async (text, button, current, at) => {
+    const { target, id, view } = await commitUnderFind(text);
+    target.querySelector<HTMLButtonElement>(`button[aria-label="${button}"]`)!.click();
+    await caughtUp();
+
+    const committed = `ab${N}${text.slice(2)}`;
+    expect(held(id, view)).toEqual({
+      shown: { view: committed, tab: committed, hub: committed, current, ...cs(committed, current) },
+      caret: { from: at, to: at },
+    });
+  });
+
+  // The host's Find Next and Find Previous write the index alone, and the bar
+  // paints the match it names, then each index written after.
+  test("an index written for the second match is painted on the second match of the committed text, the commit is kept, and an index written back then paints the first", async () => {
+    const { id, view } = await commitUnderFind("abcc");
+    setFindCurrentIndex(live(id).find!, 1);
+    await caughtUp();
+    const second = held(id, view).shown;
+    setFindCurrentIndex(live(id).find!, 0);
+    await settle(2);
+
+    const committed = `ab${N}cc`;
+    expect({ second, first: held(id, view).shown.painted }).toEqual({
+      second: { view: committed, tab: committed, hub: committed, current: 1, ...cs(committed, 1) },
+      first: cs(committed, 0).painted,
+    });
+  });
+
+  // A scan that waits for the composition finds the current match again by
+  // the highlights the view paints, which moved with the preedit and its
+  // commit, not by the offsets the bar held before them.
+  test("a match made current before a composition that outlasts the scan delay is still current in the committed text", async () => {
+    const { id, view } = await commitUnderFind("abcc", async (id) => {
+      document.querySelector<HTMLButtonElement>('button[aria-label="next match"]')!.click();
+      await settle(2);
+      expect(live(id).find!.currentIndex).toBe(1);
+    }, 400);
+    await caughtUp();
+
+    const committed = `ab${N}cc`;
+    expect(held(id, view).shown).toEqual({ view: committed, tab: committed, hub: committed, current: 1, ...cs(committed, 1) });
+  });
+
+  test("an emptied query clears the highlights once the editor has read the commit, and the commit is kept", async () => {
+    const { id, view } = await commitUnderFind("abc");
+    setFindQuery(live(id).find!, "");
+    await caughtUp();
+
+    const committed = `ab${N}c`;
+    expect(held(id, view).shown).toEqual({ view: committed, tab: committed, hub: committed, matches: [], current: -1, painted: [] });
+  });
+
+  test("a close of Find clears the highlights once the editor has read the commit, and the commit is kept", async () => {
+    const { target, id, view } = await commitUnderFind("abc");
+    closeFind(id);
+    await caughtUp();
+
+    const committed = `ab${N}c`;
+    expect({ bar: target.querySelector(".find-bar") !== null, ...held(id, view).shown }).toEqual({
+      bar: false, view: committed, tab: committed, hub: committed, matches: [], current: -1, painted: [],
     });
   });
 });

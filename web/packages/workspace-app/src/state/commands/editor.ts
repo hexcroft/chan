@@ -41,13 +41,13 @@ import {
   openTerminalInActivePane,
   saveDraftTabToWorkspace,
   saveTabEdits,
-  setTabContentByPerson,
   setTabHighlightTrailingWhitespace,
   setTabInspectorOpen,
   setTabOutlineOpen,
   setTabStyleToolbarOpen,
   styleToolbarShown,
   setTabSyntaxHighlight,
+  stripTabTrailingWhitespace,
   tabHasOutline,
   tabHasStyleToolbar,
   tabLabel,
@@ -61,7 +61,6 @@ import { runDesktopDownload } from "../../api/desktop";
 import { hostRunsTransfer } from "../../api/nativeVocabulary";
 import { displayPath, isDraftClientPath } from "../../api/fileIdentity";
 import { terminalFromHereTarget } from "../../terminal/fromHere";
-import { stripTrailingWhitespaceText } from "../../editor/tools";
 
 /// Run an action against the active file tab, a no-op when none is
 /// active. onSurface already hides these when no file tab is focused; the
@@ -591,8 +590,9 @@ registerCommands([
     requirement: "files",
     keywords: ["whitespace", "trailing", "strip", "clean"],
     available: (ctx) => onSurface(ctx, "file"),
-    // The person's edit, made through the tab's text.
-    run: onFile((tab) => setTabContentByPerson(tab, stripTrailingWhitespaceText(tab.content))),
+    // The person's edit: through the tab's hub as the strip's deletions, or
+    // through the tab's text.
+    run: onFile((tab) => stripTabTrailingWhitespace(tab)),
   },
   {
     id: "app.editor.syntaxHighlight",

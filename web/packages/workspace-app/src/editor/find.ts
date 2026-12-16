@@ -48,10 +48,15 @@ export function scanMatches(
 /// the editor selection to the start of the current match without
 /// stealing focus from the find input, so a later Esc lands the
 /// caret on the match the user navigated to.
+///
+/// `painted` reads, without a dispatch, the ranges the view paints:
+/// the last ones handed to `highlightAll`, mapped through every change
+/// of the view's text since, so they say where those matches are now.
 export interface FindAdapter {
   scan(query: string, opts: FindOptions): FindRange[];
   highlightAll(matches: FindRange[], currentIndex: number): void;
   clearHighlights(): void;
   scrollIntoView(currentIndex: number): void;
   placeCursor(currentIndex: number): void;
+  painted(): FindRange[];
 }

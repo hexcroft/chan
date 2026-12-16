@@ -9,9 +9,9 @@
   // imperative surfaces (FindAdapter in editor/find.ts). The bar
   // owns: debounce, currentIndex clamping across rescans, kbd
   // handling, and the highlight + scroll dispatch after every
-  // mutation.
+  // mutation, which waits while the editor is busy (`busy`).
 
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { MAX_FIND_MATCHES, type FindAdapter, type FindRange } from "../editor/find";
   import {
     closeFind,
@@ -34,7 +34,8 @@
     docText: string;
     tabId: string;
     /// Whether the editor holds input it has not read yet or has not caught
-    /// up with `docText`. Absent, it never does.
+    /// up with `docText`; while it does, the bar dispatches nothing into it.
+    /// Absent, it never does.
     busy?: () => boolean;
   } = $props();
 
@@ -45,6 +46,35 @@
   // would re-trigger a scan; latest one wins.
   let scanTimer: ReturnType<typeof setTimeout> | undefined;
   const SCAN_DEBOUNCE_MS = 150;
+
+  /// What the bar owes the editor from a time it was busy, when any dispatch
+  /// into it (a highlight, a clear, a scroll, a caret) would have thrown away
+  /// input it had not read: the steps Next (+1) and Prev (-1) asked for
+  /// meanwhile, in order. The scan that runs once the editor has caught up
+  /// paints the matches of the text it then shows and takes these steps over
+  /// them. Null while nothing waits.
+  let owed: { steps: Array<1 | -1> } | null = null;
+
+  /// Whether an action that dispatches into the editor waits: the editor is
+  /// busy, or an earlier action waits, which it must not overtake.
+  function waiting(): boolean {
+    return owed !== null || busy?.() === true;
+  }
+
+  /// Leaves an action, and the step it takes if any, to the scan that runs
+  /// once the editor has caught up.
+  function owe(step?: 1 | -1): void {
+    owed ??= { steps: [] };
+    if (step !== undefined) owed.steps.push(step);
+    scheduleScan();
+  }
+
+  /// The index a step of Next (+1) or Prev (-1) moves to from `idx` among
+  /// `n` matches.
+  function stepIndex(idx: number, dir: 1 | -1, n: number): number {
+    if (dir === 1) return (Math.max(0, idx) + 1) % n;
+    return ((idx < 0 ? 0 : idx) - 1 + n) % n;
+  }
 
   function clamp(idx: number, len: number): number {
     if (len === 0) return -1;
@@ -88,15 +118,27 @@
     // scan waits a delay at a time, and then reads the text the editor
     // shows once it has caught up, which `docText` may already have held.
     if (busy?.()) {
-      scheduleScan();
+      owe();
       return;
     }
-    const prev = find.matches;
+    const debt = owed;
+    owed = null;
+    // After a wait the bar's matches are offsets in the text as it was. The
+    // ranges the view paints have followed every change since, so they find
+    // the current match again in the text the editor shows.
+    const prev = debt === null ? find.matches : adapter.painted();
     const prevIdx = find.currentIndex;
     const next = adapter.scan(find.query, { caseSensitive: find.caseSensitive });
-    setFindResults(find, next, reanchorIndex(prevIdx, prev, next), next.length >= MAX_FIND_MATCHES);
+    let idx = reanchorIndex(prevIdx, prev, next);
+    if (debt !== null && next.length > 0) {
+      for (const dir of debt.steps) idx = stepIndex(idx, dir, next.length);
+    }
+    setFindResults(find, next, idx, next.length >= MAX_FIND_MATCHES);
     adapter.highlightAll(next, find.currentIndex);
     if (find.currentIndex >= 0) adapter.scrollIntoView(find.currentIndex);
+    if (debt === null) return;
+    lastPaintedIndex = find.currentIndex;
+    if (debt.steps.length > 0 && find.currentIndex >= 0) adapter.placeCursor(find.currentIndex);
   }
 
   function scheduleScan(): void {
@@ -126,7 +168,8 @@
       // currentIndex (next typed char resumes near where it was).
       if (find.matches.length > 0) {
         setFindResults(find, [], -1, false);
-        adapter.clearHighlights();
+        if (untrack(waiting)) owe();
+        else adapter.clearHighlights();
       }
       return;
     }
@@ -136,11 +179,17 @@
   // When currentIndex changes via prev/next, repaint + scroll.
   // Wrapped in untrack-ish via a previous-value memo so this
   // doesn't fight the scan effect (which also calls highlightAll).
+  // While the editor is busy the scan that runs once it has caught up paints
+  // the index, and records it here.
   let lastPaintedIndex = -1;
   $effect(() => {
     if (!adapter) return;
     if (!find.open) return;
     if (find.currentIndex === lastPaintedIndex) return;
+    if (untrack(waiting)) {
+      owe();
+      return;
+    }
     lastPaintedIndex = find.currentIndex;
     if (find.matches.length === 0) return;
     if (find.currentIndex < 0) return;
@@ -166,21 +215,43 @@
 
   onDestroy(() => {
     if (scanTimer) clearTimeout(scanTimer);
-    adapter?.clearHighlights();
+    clearOnceIdle(adapter, find, busy);
   });
 
-  function goNext(): void {
+  /// Clears the highlights once the editor can take the dispatch. The bar is
+  /// gone by then, so the wait runs on timers of its own, and it ends with
+  /// nothing cleared once Find is open on the tab again: that bar paints.
+  function clearOnceIdle(on: FindAdapter | undefined, state: FindState, isBusy: (() => boolean) | undefined): void {
+    if (!on) return;
+    const attempt = (): void => {
+      if (isBusy?.() !== true) {
+        on.clearHighlights();
+        return;
+      }
+      setTimeout(() => {
+        if (!state.open) attempt();
+      }, SCAN_DEBOUNCE_MS);
+    };
+    attempt();
+  }
+
+  /// Next (+1) or Prev (-1): the index moves and the caret goes to the
+  /// match, or, while an action waits, the step waits with it.
+  function step(dir: 1 | -1): void {
     const n = find.matches.length;
     if (n === 0) return;
-    setFindCurrentIndex(find, (Math.max(0, find.currentIndex) + 1) % n);
+    if (waiting()) {
+      owe(dir);
+      return;
+    }
+    setFindCurrentIndex(find, stepIndex(find.currentIndex, dir, n));
     adapter?.placeCursor(find.currentIndex);
   }
+  function goNext(): void {
+    step(1);
+  }
   function goPrev(): void {
-    const n = find.matches.length;
-    if (n === 0) return;
-    const cur = find.currentIndex < 0 ? 0 : find.currentIndex;
-    setFindCurrentIndex(find, (cur - 1 + n) % n);
-    adapter?.placeCursor(find.currentIndex);
+    step(-1);
   }
   function close(): void {
     closeFind(tabId);

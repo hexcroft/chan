@@ -1078,11 +1078,12 @@
   const findAdapter = $derived(
     tab.mode === "wysiwyg" ? wysiwygRef?.findAdapter : sourceRef?.findAdapter,
   );
-  /// Whether the find bar's scan waits: while a hub's view composes, holds
-  /// input CodeMirror has not read, or lags behind the hub's text, the view
-  /// is about to change and a highlight dispatched into it would drop that
-  /// input. The view catches up when the hub releases it, and the scan then
-  /// reads the text it shows, which the tab's text may have reached first.
+  /// Whether the find bar waits: while a hub's view composes, holds input
+  /// CodeMirror has not read, or lags behind the hub's text, the view is
+  /// about to change, and a highlight, a clear, a scroll or a caret
+  /// dispatched into it would drop that input. The view catches up when the
+  /// hub releases it, and the bar then scans the text it shows, which the
+  /// tab's text may have reached first, and acts on those matches.
   function findMustWait(): boolean {
     return hub?.busy() === true;
   }

@@ -6,7 +6,8 @@
 // becomes a board, a save as a new draft lets it go, and it takes no live
 // session.
 
-import { EditorState, Text } from "@codemirror/state";
+import { history, undo } from "@codemirror/commands";
+import { EditorState, Text, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -123,11 +124,12 @@ function queue(hub: Mirror) {
   return queueOf(hub.replica()).map(({ client, seq }) => ({ client, seq }));
 }
 
-/// An editor view on the hub whose composition the test sets.
-function openView(hub: Mirror): { view: EditorView; ime: { composing: boolean } } {
+/// An editor view on the hub whose composition the test sets, with
+/// `extensions` besides the hub's.
+function openView(hub: Mirror, extensions: Extension[] = []): { view: EditorView; ime: { composing: boolean } } {
   const parent = document.createElement("div");
   document.body.append(parent);
-  const view = new EditorView({ state: EditorState.create({ doc: hub.text(), extensions: [hub.extension()] }), parent });
+  const view = new EditorView({ state: EditorState.create({ doc: hub.text(), extensions: [...extensions, hub.extension()] }), parent });
   const ime = { composing: false };
   Object.defineProperty(view, "composing", { configurable: true, get: () => ime.composing });
   views.push(view);
@@ -234,9 +236,10 @@ describe("the strip a save writes back", () => {
   });
 
   // The preedit is the composition's until it ends, and its trailing space
-  // is no whitespace of the file's yet: a strip that would delete it is
-  // refused whole, and the save writes the text the tab holds.
-  test("while a view composes a preedit that ends in a space, writes the text unstripped, and the write, saved, the tab and the hub hold the same text", async () => {
+  // is no whitespace of the file's yet: the strip, which would delete it, is
+  // refused whole once the write lands, so the tab keeps its text and reads
+  // dirty against the stripped text the file holds.
+  test("while a view composes a preedit that ends in a space, writes the stripped text, and the tab, the hub and the view keep their text and read dirty", async () => {
     editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
     resetLayout([blank(TAB)]);
     const hub = await install(TAB, "a\nb");
@@ -250,16 +253,18 @@ describe("the strip a save writes back", () => {
     await saveTab(readTab(TAB)!);
 
     const held = "a \nbni ";
+    const stripped = "a\nbni";
     const t = readTab(TAB)!;
     expect({ put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content, text: hub.text(), view: view.state.doc.toString(),
       dirty: isDirty(t), queue: queueOf(hub.replica()) }).toEqual({
-      put: [held], saved: held, content: held, text: held, view: held, dirty: false, queue: before,
+      put: [stripped], saved: stripped, content: held, text: held, view: held, dirty: true, queue: before,
     });
   });
 
-  // The strip lands before the write goes out, so the write sends the text
-  // the tab holds; the commit lands over the stripped text after it.
-  test("is not written over a commit that lands while the save is out: saved is the text sent, the hub and the tab keep the commit, and the tab is dirty", async () => {
+  // The strip waits for the write's answer and lands only over the text it
+  // was built from, so a commit made while the write is out keeps its text
+  // and the whitespace.
+  test("is not applied over a commit that lands while the save is out: saved is the text sent, the hub, the tab and the view keep the commit and the whitespace, and the tab is dirty", async () => {
     editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
     resetLayout([blank(TAB)]);
     const hub = await install(TAB, "a\nb");
@@ -269,8 +274,7 @@ describe("the strip a save writes back", () => {
     ime.composing = true;
     let answer!: (r: { mtime: number; mtime_ns: string }) => void;
     const write = vi.spyOn(api, "write").mockReturnValue(new Promise((resolve) => (answer = resolve)));
-    // Every text the tab holds from the save on: the strip at once, then the
-    // commit over it.
+    // Every text the tab holds from the save on.
     const texts: string[] = [];
     const saving = saveTab(readTab(TAB)!);
     texts.push(readTab(TAB)!.content);
@@ -282,17 +286,121 @@ describe("the strip a save writes back", () => {
     answer({ mtime: 3, mtime_ns: "3000" });
     await saving;
     texts.push(readTab(TAB)!.content);
-    // The view, which held the strip while it composed, takes it at its
-    // release: a frame, then a zero timeout.
+    // A frame, then a zero timeout: a change the view held would land now.
     await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
 
-    const committed = "a\n\tbx";
+    const committed = "a  \n\tb\tx";
     const t = readTab(TAB)!;
     expect(write.mock.calls.map((call) => call[1])).toEqual(["a\n\tb"]);
     expect({ saved: t.saved, token: t.savedMtimeNs, text: hub.text(), content: t.content, view: view.state.doc.toString(), dirty: isDirty(t), texts,
       queued: queue(hub).length }).toEqual({
       saved: "a\n\tb", token: "3000", text: committed, content: committed, view: committed, dirty: true,
-      texts: ["a\n\tb", committed, committed], queued: 3,
+      texts: ["a  \n\tb\t", committed, committed], queued: 2,
+    });
+  });
+
+  // With no view busy the strip lands through the view that owns the caret,
+  // as an edit of the person's, in its history: an undo brings the
+  // whitespace back, unsaved.
+  test("waits for the write's answer, and then lands as an edit the view can undo", async () => {
+    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "ab");
+    expect(setTabContentByPerson(readTab(TAB)!, "ab ")).toBe("applied");
+    const { view } = openView(hub, [history()]);
+    let answer!: (r: { mtime: number; mtime_ns: string }) => void;
+    const write = vi.spyOn(api, "write").mockReturnValue(new Promise((resolve) => (answer = resolve)));
+
+    const saving = saveTab(readTab(TAB)!);
+    const during = { content: readTab(TAB)!.content, text: hub.text(), view: view.state.doc.toString() };
+    answer({ mtime: 3, mtime_ns: "3000" });
+    await saving;
+    const t = readTab(TAB)!;
+    const landed = { saved: t.saved, content: t.content, text: hub.text(), view: view.state.doc.toString(), dirty: isDirty(t) };
+    const undid = undo(view);
+
+    expect({ put: write.mock.calls.map((call) => call[1]), during, landed, undid,
+      undone: { content: t.content, text: hub.text(), view: view.state.doc.toString(), dirty: isDirty(t) } }).toEqual({
+      put: ["ab"],
+      during: { content: "ab ", text: "ab ", view: "ab " },
+      landed: { saved: "ab", content: "ab", text: "ab", view: "ab", dirty: false },
+      undid: true,
+      undone: { content: "ab ", text: "ab ", view: "ab ", dirty: true },
+    });
+  });
+
+  // A failed write leaves the strip unapplied: nothing in the hub or the tab
+  // changes, and the tab stays unsaved.
+  test.each([
+    ["no view composes", false],
+    ["a view composes", true],
+  ])("a write that fails while %s leaves the hub, the tab and the view holding the whitespace, and the tab dirty", async (_what, composing) => {
+    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "ab");
+    expect(setTabContentByPerson(readTab(TAB)!, "ab ")).toBe("applied");
+    const { view, ime } = openView(hub);
+    ime.composing = composing;
+    const before = queue(hub);
+    const write = vi.spyOn(api, "write").mockRejectedValue(new Error("offline"));
+
+    await expect(saveTab(readTab(TAB)!)).rejects.toThrow("offline");
+
+    const t = readTab(TAB)!;
+    expect({ put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content, text: hub.text(), view: view.state.doc.toString(),
+      dirty: isDirty(t), queue: queue(hub) }).toEqual({
+      put: ["ab"], saved: "ab", content: "ab ", text: "ab ", view: "ab ", dirty: true, queue: before,
+    });
+  });
+
+  // The strip lands only over the text it was built from: text typed while
+  // the write is out keeps its whitespace, and the tab reads dirty against
+  // the stripped text the file holds, which its next save strips again.
+  test("is not applied over text typed while the write is out: the tab keeps what was typed and the whitespace, and reads dirty", async () => {
+    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "ab");
+    expect(setTabContentByPerson(readTab(TAB)!, "ab ")).toBe("applied");
+    const { view } = openView(hub);
+    let answer!: (r: { mtime: number; mtime_ns: string }) => void;
+    const write = vi.spyOn(api, "write").mockReturnValue(new Promise((resolve) => (answer = resolve)));
+
+    const saving = saveTab(readTab(TAB)!);
+    view.dispatch({ changes: { from: view.state.doc.length, insert: "x" }, userEvent: "input.type" });
+    answer({ mtime: 3, mtime_ns: "3000" });
+    await saving;
+
+    const t = readTab(TAB)!;
+    expect({ put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content, text: hub.text(), view: view.state.doc.toString(),
+      dirty: isDirty(t) }).toEqual({
+      put: ["ab"], saved: "ab", content: "ab x", text: "ab x", view: "ab x", dirty: true,
+    });
+  });
+
+  // A guard: a legacy tab sends the stripped text and takes it once the
+  // write lands, and keeps its text when the write fails.
+  test.each([
+    ["fails", false],
+    ["lands", true],
+  ])("with the flag off, a write that %s leaves a legacy tab as it always has", async (_what, lands) => {
+    localStorage.removeItem("chan.replica");
+    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
+    resetLayout([blank(TAB)]);
+    expect(await load(TAB, "ab")).toBe("installed");
+    expect(setTabContentByPerson(readTab(TAB)!, "ab ")).toBe("applied");
+    const write = vi.spyOn(api, "write");
+    if (lands) write.mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+    else write.mockRejectedValue(new Error("offline"));
+
+    const saving = saveTab(readTab(TAB)!);
+    if (lands) await saving;
+    else await expect(saving).rejects.toThrow("offline");
+
+    const t = readTab(TAB)!;
+    const doc = tabDocFor(TAB);
+    expect({ hub: doc !== undefined && doc !== "legacy", put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content,
+      dirty: isDirty(t) }).toEqual({
+      hub: false, put: ["ab"], saved: "ab", content: lands ? "ab" : "ab ", dirty: !lands,
     });
   });
 });
