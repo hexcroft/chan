@@ -15214,6 +15214,98 @@ mod look_tests {
         );
     }
 
+    fn assert_no_longer_named(synced: &Result<()>, case: &str) {
+        assert!(
+            matches!(synced, Err(error) if error.to_string().contains("no longer names the file")),
+            "{case}: {synced:?}"
+        );
+    }
+
+    /// The look's folder moved to another name under the root after the
+    /// look, and a new folder holding a new file made at its path: the sync
+    /// fails, since the path no longer names the file that was read.
+    #[test]
+    fn syncing_what_was_read_fails_once_its_folder_is_replaced_at_its_path() {
+        let (_cfg, root, workspace) = workspace();
+        let a = root.path().join("a");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(a.join("doc.md"), "mine").unwrap();
+        let looked = present(workspace.look("a/doc.md"));
+        std::fs::rename(&a, root.path().join("old")).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(a.join("doc.md"), "theirs").unwrap();
+
+        let synced = looked.sync_as_read();
+
+        assert_no_longer_named(&synced, "the folder");
+    }
+
+    /// A folder two levels above the file replaced at its path after the
+    /// look, by a new folder holding a new folder and file, or by a new
+    /// folder into which the folder that was read is moved whole: the sync
+    /// fails either way.
+    #[test]
+    fn syncing_what_was_read_fails_once_a_folder_above_is_replaced_at_its_path() {
+        for moved_back in [false, true] {
+            let case = format!("the folder read moved into the new one: {moved_back}");
+            let (_cfg, root, workspace) = workspace();
+            let (a, old) = (root.path().join("a"), root.path().join("old"));
+            std::fs::create_dir_all(a.join("b")).unwrap();
+            std::fs::write(a.join("b/doc.md"), "mine").unwrap();
+            let looked = present(workspace.look("a/b/doc.md"));
+            std::fs::rename(&a, &old).unwrap();
+            std::fs::create_dir(&a).unwrap();
+            if moved_back {
+                std::fs::rename(old.join("b"), a.join("b")).unwrap();
+            } else {
+                std::fs::create_dir(a.join("b")).unwrap();
+                std::fs::write(a.join("b/doc.md"), "theirs").unwrap();
+            }
+
+            let synced = looked.sync_as_read();
+
+            assert_no_longer_named(&synced, &case);
+        }
+    }
+
+    /// The workspace's root moved away after the look and a new directory
+    /// holding a new file made at its path: the sync fails.
+    #[test]
+    fn syncing_what_was_read_fails_once_the_root_is_replaced_at_its_path() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("doc.md"), "mine").unwrap();
+        let looked = present(workspace.look("doc.md"));
+        let moved = tempfile::TempDir::new().unwrap();
+        let away = moved.path().join("root");
+        std::fs::rename(root.path(), &away).unwrap();
+        std::fs::create_dir(root.path()).unwrap();
+        std::fs::write(root.path().join("doc.md"), "theirs").unwrap();
+
+        let synced = looked.sync_as_read();
+
+        assert_no_longer_named(&synced, "the root");
+    }
+
+    /// A file looked at through a symlinked folder under the root: its path
+    /// cannot be walked without following a link, so its sync fails and
+    /// proves nothing.
+    #[test]
+    fn syncing_what_was_read_through_a_linked_folder_fails() {
+        let (_cfg, root, workspace) = workspace();
+        let sub = root.path().join("real/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("doc.md"), "mine").unwrap();
+        std::os::unix::fs::symlink("real/sub", root.path().join("link")).unwrap();
+        let looked = present(workspace.look("link/doc.md"));
+
+        let synced = looked.sync_as_read();
+
+        assert!(
+            matches!(&synced, Err(error) if error.to_string().contains("through a link")),
+            "{synced:?}"
+        );
+    }
+
     /// A folder of the climb whose sync fails: the sync of what was read
     /// fails.
     #[test]

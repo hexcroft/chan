@@ -1358,6 +1358,8 @@ impl RootedFs {
                 }
             }
         };
+        #[cfg(unix)]
+        let way = way_to(&dir, &rel_path, &folder);
         let named = match folder.symlink_metadata(leaf) {
             Ok(named) => named,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1464,6 +1466,12 @@ impl RootedFs {
             leaf: leaf.to_os_string(),
             #[cfg(unix)]
             id,
+            #[cfg(unix)]
+            root: dir,
+            #[cfg(unix)]
+            root_path: self.root_path.clone(),
+            #[cfg(unix)]
+            way,
             top: self.climb_top(),
         })
     }
@@ -2860,6 +2868,18 @@ pub struct LookedFile {
     /// and change time.
     #[cfg(unix)]
     id: crate::file_identity::FileId,
+    /// The root handle the look resolved its path through.
+    #[cfg(unix)]
+    root: Arc<cap_std::fs::Dir>,
+    /// The path the workspace's root is registered at.
+    #[cfg(unix)]
+    root_path: std::path::PathBuf,
+    /// Each directory from the root to the file's folder, as a walk that
+    /// follows no link met them at the look, nearest the root first
+    /// ([`way_to`]); `None` where that walk did not end at the folder the
+    /// look read in, as where a link is on the way.
+    #[cfg(unix)]
+    way: Option<Vec<crate::file_identity::NodeId>>,
     top: fs_ops::ClimbTop,
 }
 
@@ -2891,7 +2911,7 @@ impl LookedFile {
         &self.stat
     }
 
-    /// Prove that what was read is on stable storage under its name, in
+    /// Prove that what was read is on stable storage under its path, in
     /// this order: the file is synced through the handle it was read
     /// through (the name is never opened again); then the file's folder,
     /// and each directory above it up to and with the root, found by a climb
@@ -2899,8 +2919,13 @@ impl LookedFile {
     /// does not meet the root failing; then the handle's
     /// identity must still be the one the read took (the inode, the length,
     /// and the modification and change times, so no write reached the file
-    /// since), and the name in its folder must still hold that inode. Any
-    /// failure is the error, and the caller takes no change.
+    /// since); then the look's own path is resolved again from the
+    /// workspace's root without following a link, each directory on the way
+    /// looked at by its name, and the root, every directory on the way and
+    /// the file must be the ones the look met. Any
+    /// failure is the error, and the caller takes no change. A file looked
+    /// at through a link on its path cannot be proven this way and is the
+    /// error too.
     ///
     /// Off Unix this does nothing and answers `Ok(())`: no sync of a file
     /// opened for reading is made there and no directory sync exists, so it
@@ -2926,23 +2951,7 @@ impl LookedFile {
                     self.rel
                 )));
             }
-            let named = match crate::file_identity::file_at(&self.folder, &self.leaf) {
-                Ok(named) => named,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => {
-                    return Err(ChanError::io_with_context(
-                        error,
-                        format!("look at {}", self.rel),
-                    ))
-                }
-            };
-            if named.map(|named| named.node()) != Some(self.id.node()) {
-                return Err(ChanError::Io(format!(
-                    "{} no longer names the file that was read",
-                    self.rel
-                )));
-            }
-            Ok(())
+            self.still_on_its_path()
         }
         #[cfg(not(unix))]
         {
@@ -2950,6 +2959,103 @@ impl LookedFile {
             Ok(())
         }
     }
+
+    /// Whether the look's path, resolved again from the workspace's root
+    /// without following a link, names the file that was read: the path the
+    /// root is registered at, looked at without following a final link,
+    /// holds the root the look went through (its device and inode); each
+    /// directory on the way, looked at by its name and passed through
+    /// ([`folders_on_the_way`]), is the one the look's own walk met; and
+    /// the name in the last of them holds the file's inode.
+    #[cfg(unix)]
+    fn still_on_its_path(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let Some(way) = &self.way else {
+            return Err(ChanError::Io(format!(
+                "{} was looked at through a link on its path, which a sync cannot prove",
+                self.rel
+            )));
+        };
+        let moved = |what: &str| {
+            ChanError::Io(format!(
+                "{} no longer names the file that was read: {what}",
+                self.rel
+            ))
+        };
+        let looked = |error: std::io::Error| {
+            ChanError::io_with_context(error, format!("look at the path of {}", self.rel))
+        };
+        let root = std::fs::symlink_metadata(&self.root_path).map_err(looked)?;
+        if !root.is_dir() || (root.dev(), root.ino()) != (self.top.dev, self.top.ino) {
+            return Err(moved("the workspace's root is another directory"));
+        }
+        let rel_path = fs_ops::validate_rel(&self.rel)?;
+        let Some((now, folder)) = folders_on_the_way(&self.root, &rel_path).map_err(looked)? else {
+            return Err(moved("a folder on its path holds no directory"));
+        };
+        if now != *way {
+            return Err(moved("a folder on its path is another directory"));
+        }
+        let named = match crate::file_identity::file_at(&folder, &self.leaf) {
+            Ok(named) => named,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(looked(error)),
+        };
+        if named.map(|named| named.node()) != Some(self.id.node()) {
+            return Err(moved("its name holds another file"));
+        }
+        Ok(())
+    }
+}
+
+/// The directories from `root` to the folder `rel_path` names, as
+/// [`folders_on_the_way`] meets them, when that walk ends at `folder`, the
+/// folder a look opened: `None` otherwise, as where a link is on the way.
+#[cfg(unix)]
+fn way_to(
+    root: &cap_std::fs::Dir,
+    rel_path: &std::path::Path,
+    folder: &cap_std::fs::Dir,
+) -> Option<Vec<crate::file_identity::NodeId>> {
+    use crate::file_identity::dir_node;
+    let (way, last) = folders_on_the_way(root, rel_path).ok()??;
+    (dir_node(&last).ok()? == dir_node(folder).ok()?).then_some(way)
+}
+
+/// Walk from `root` through each folder of `rel_path`'s parent, each looked
+/// at by its name without following a link and passed through as the
+/// directory that look saw ([`crate::file_identity::pass_dir_at`]): their
+/// identities, nearest the root first, and the last one's handle, a clone of
+/// `root` for a file at the root. `Ok(None)` where a name on the way holds
+/// nothing, or anything but a directory, a link included, or another
+/// directory by the time it is passed through.
+#[cfg(unix)]
+fn folders_on_the_way(
+    root: &cap_std::fs::Dir,
+    rel_path: &std::path::Path,
+) -> std::io::Result<Option<(Vec<crate::file_identity::NodeId>, cap_std::fs::Dir)>> {
+    use crate::file_identity::{dir_at, pass_dir_at};
+    let mut way = Vec::new();
+    let mut at = root.try_clone()?;
+    for folder in rel_path
+        .parent()
+        .into_iter()
+        .flat_map(std::path::Path::components)
+    {
+        let name = folder.as_os_str();
+        let node = match dir_at(&at, name) {
+            Ok(Some(node)) => node,
+            Ok(None) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(next) = pass_dir_at(&at, name, node)? else {
+            return Ok(None);
+        };
+        way.push(node);
+        at = next;
+    }
+    Ok(Some((way, at)))
 }
 
 /// Which of a look's two stats of its handle.
