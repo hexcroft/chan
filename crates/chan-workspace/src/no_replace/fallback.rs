@@ -370,8 +370,8 @@ fn read_back(
 /// file. Every other case is another writer's entry or holds another
 /// writer's bytes, and the destination is left with a warning that names the
 /// case; so it is when the proof cannot read the file. What stays open is
-/// the window between the look at the name and the unlink, two adjacent
-/// calls.
+/// the time from the end of the read to the unlink: the look at the name
+/// and the unlink itself, two adjacent calls.
 fn remove_partial(
     ends: &Ends<'_>,
     target: &mut cap_std::fs::File,
