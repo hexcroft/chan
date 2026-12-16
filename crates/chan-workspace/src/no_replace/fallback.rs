@@ -129,6 +129,8 @@ pub(super) fn publish_file(
 ) -> io::Result<Option<FileId>> {
     match link(ends.from_dir, ends.from_leaf, ends.to_dir, ends.to_leaf) {
         Ok(()) => {
+            #[cfg(test)]
+            super::hooks::note_file_arm(super::hooks::Arm::Link);
             let _ = hook!(Linked);
             if unlink_stage {
                 // The destination's link keeps `made` alive, so no other
@@ -141,6 +143,8 @@ pub(super) fn publish_file(
             Err(exists(ends.to_leaf))
         }
         Err(error) if link_unsupported(&PLATFORM, error.raw_os_error(), true) => {
+            #[cfg(test)]
+            super::hooks::note_file_arm(super::hooks::Arm::Copy);
             copy_exclusive(ends, made, unlink_stage, verify).map(Some)
         }
         Err(error) => Err(error),

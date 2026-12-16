@@ -786,6 +786,7 @@ pub(crate) mod hooks {
         static FORCED: Cell<Arm> = const { Cell::new(Arm::Native) };
         static HOOKS: RefCell<Vec<(Point, Hook)>> = const { RefCell::new(Vec::new()) };
         static NATIVE_RAN: Cell<Option<bool>> = const { Cell::new(None) };
+        static FILE_ARM: Cell<Option<Arm>> = const { Cell::new(None) };
         static SYNCS: RefCell<Option<SyncLog>> = const { RefCell::new(None) };
     }
 
@@ -854,6 +855,18 @@ pub(crate) mod hooks {
     /// tried it; reading clears it.
     pub(crate) fn native_ran() -> Option<bool> {
         NATIVE_RAN.with(Cell::take)
+    }
+
+    /// Note the fallback arm that placed a file: [`Arm::Link`] or
+    /// [`Arm::Copy`].
+    pub(crate) fn note_file_arm(arm: Arm) {
+        FILE_ARM.with(|cell| cell.set(Some(arm)));
+    }
+
+    /// The fallback arm that last placed a file on this thread, if one did;
+    /// reading clears it.
+    pub(crate) fn file_arm() -> Option<Arm> {
+        FILE_ARM.with(Cell::take)
     }
 
     /// Restores the platform's arm and drops unfired hooks when it drops, so

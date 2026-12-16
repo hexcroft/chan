@@ -293,13 +293,51 @@ fn mount_scratch() -> tempfile::TempDir {
     tempfile::tempdir_in(root).unwrap()
 }
 
-/// Which arm the last operation on this thread took.
+/// Which arm the last operation on this thread took: `native`; the
+/// fallback's `link` or `copy` when the fallback placed a file; `fallback`
+/// when it placed none (a refusal, a directory move); `none` when no arm ran.
 fn arm_taken() -> &'static str {
+    let file_arm = hooks::file_arm();
     match hooks::native_ran() {
         Some(true) => "native",
-        Some(false) => "fallback",
+        Some(false) => match file_arm {
+            Some(hooks::Arm::Link) => "link",
+            Some(hooks::Arm::Copy) => "copy",
+            _ => "fallback",
+        },
         None => "none",
     }
+}
+
+/// The arm `CHAN_NO_REPLACE_EXPECT_ARM` names, when it is set: `native`,
+/// `link` or `copy`. Any other value fails the test.
+fn expected_arm() -> Option<&'static str> {
+    let value = std::env::var_os("CHAN_NO_REPLACE_EXPECT_ARM")?;
+    let arm = ["native", "link", "copy"]
+        .into_iter()
+        .find(|arm| value == *arm);
+    if arm.is_none() {
+        panic!("CHAN_NO_REPLACE_EXPECT_ARM is {value:?}: set it to native, link or copy");
+    }
+    arm
+}
+
+/// Fail when an arm is `expected` and the operation took another. Only an
+/// operation that places a file through the fallback tells `link` from
+/// `copy`; for any other, both expect the fallback.
+fn assert_arm(expected: Option<&str>, taken: &str, places_a_file: bool, what: &str) {
+    let Some(expected) = expected else {
+        return;
+    };
+    let want = if places_a_file || expected == "native" {
+        expected
+    } else {
+        "fallback"
+    };
+    assert_eq!(
+        taken, want,
+        "{what}: the {taken} arm ran, CHAN_NO_REPLACE_EXPECT_ARM is {expected}"
+    );
 }
 
 /// The names `mount_*` tests refuse to take: a file, an empty directory
@@ -313,9 +351,17 @@ fn held_names(tmp: &tempfile::TempDir) -> Vec<(String, String)> {
     snapshot(tmp.path())
 }
 
+/// A staged directory, published on the filesystem `CHAN_NO_REPLACE_TEST_DIR`
+/// names, is refused at each held name and takes a free one; each step
+/// prints the arm it took. `CHAN_NO_REPLACE_EXPECT_ARM`, when set to
+/// `native`, `link` or `copy`, makes the test fail unless that arm ran: the
+/// publication at the free name places the staged files, so it must be that
+/// arm exactly; a refusal places none, so there `link` and `copy` expect the
+/// fallback.
 #[test]
 #[ignore = "runs on the filesystem CHAN_NO_REPLACE_TEST_DIR names"]
 fn on_a_named_filesystem_a_staged_directory_is_published_without_replacing() {
+    let expected = expected_arm();
     let tmp = mount_scratch();
     let dir = open(&tmp);
     stdfs::create_dir_all(tmp.path().join(".stage/sub")).unwrap();
@@ -326,24 +372,35 @@ fn on_a_named_filesystem_a_staged_directory_is_published_without_replacing() {
 
     for held in ["file.txt", "empty", "full"] {
         let error = published(&dir, Path::new(".stage"), Path::new(held)).unwrap_err();
-        println!("publish onto {held}: refused by the {} arm", arm_taken());
+        let taken = arm_taken();
+        println!("publish onto {held}: refused by the {taken} arm");
         assert_eq!(
             error.kind(),
             io::ErrorKind::AlreadyExists,
             "{held}: {error}"
         );
         assert_eq!(snapshot(tmp.path()), before, "{held}");
+        assert_arm(expected, taken, false, &format!("publish onto {held}"));
     }
     published(&dir, Path::new(".stage"), Path::new("tree")).unwrap();
-    println!("publish onto a free name: the {} arm", arm_taken());
+    let taken = arm_taken();
+    println!("publish onto a free name: the {taken} arm");
+    assert_arm(expected, taken, true, "publish onto a free name");
     assert_eq!(snapshot(&tmp.path().join("tree")), staged);
     assert!(absent(&tmp.path().join(".stage")));
     assert_no_reserved(tmp.path());
 }
 
+/// A directory, moved on the filesystem `CHAN_NO_REPLACE_TEST_DIR` names, is
+/// refused at each held name and takes a free one; each step prints the arm
+/// it took. `CHAN_NO_REPLACE_EXPECT_ARM`, when set to `native`, `link` or
+/// `copy`, makes the test fail unless that arm ran. A directory move has no
+/// link or copy step, so `link` and `copy` both expect the fallback's
+/// directory move.
 #[test]
 #[ignore = "runs on the filesystem CHAN_NO_REPLACE_TEST_DIR names"]
 fn on_a_named_filesystem_a_directory_is_moved_without_replacing() {
+    let expected = expected_arm();
     let tmp = mount_scratch();
     let dir = open(&tmp);
     stdfs::create_dir(tmp.path().join("src")).unwrap();
@@ -352,16 +409,20 @@ fn on_a_named_filesystem_a_directory_is_moved_without_replacing() {
 
     for held in ["file.txt", "empty", "full"] {
         let error = moved(&dir, Path::new("src"), Path::new(held)).unwrap_err();
-        println!("move onto {held}: refused by the {} arm", arm_taken());
+        let taken = arm_taken();
+        println!("move onto {held}: refused by the {taken} arm");
         assert_eq!(
             error.kind(),
             io::ErrorKind::AlreadyExists,
             "{held}: {error}"
         );
         assert_eq!(snapshot(tmp.path()), before, "{held}");
+        assert_arm(expected, taken, false, &format!("move onto {held}"));
     }
     moved(&dir, Path::new("src"), Path::new("moved")).unwrap();
-    println!("move onto a free name: the {} arm", arm_taken());
+    let taken = arm_taken();
+    println!("move onto a free name: the {taken} arm");
+    assert_arm(expected, taken, false, "move onto a free name");
     assert_eq!(
         snapshot(&tmp.path().join("moved")),
         tree(&[("inner.txt", "inner")])
