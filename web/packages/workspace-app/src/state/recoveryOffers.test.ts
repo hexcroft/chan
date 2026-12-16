@@ -19,6 +19,7 @@ import { FakeLockManager } from "../__tests__/fakeLocks";
 import {
   closePages,
   copyPath,
+  focus,
   freeze,
   holdName,
   openPage,
@@ -27,6 +28,7 @@ import {
   plantReplica,
   plantText,
   recoveryKeys,
+  ROOT,
   settle,
   storageEvent,
   stored,
@@ -54,6 +56,8 @@ interface Op {
 
 let ops: Op[] = [];
 let writeFault: ((key: string) => unknown) | null = null;
+let removeFault: ((key: string) => unknown) | null = null;
+let readFault: ((key: string) => unknown) | null = null;
 
 function holderOf(key: string): string | null {
   const parts = parseCopyKey(key);
@@ -65,8 +69,11 @@ beforeEach(() => {
   localStorage.clear();
   ops = [];
   writeFault = null;
+  removeFault = null;
+  readFault = null;
   const realSet = Storage.prototype.setItem;
   const realRemove = Storage.prototype.removeItem;
+  const realGet = Storage.prototype.getItem;
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
     const fault = writeFault?.(key);
     if (fault !== undefined) throw fault;
@@ -74,13 +81,22 @@ beforeEach(() => {
     realSet.call(this, key, value);
   });
   vi.spyOn(Storage.prototype, "removeItem").mockImplementation(function (this: Storage, key: string) {
+    const fault = removeFault?.(key);
+    if (fault !== undefined) throw fault;
     if (key.startsWith("chan:recovery:")) ops.push({ op: "remove", key, holder: holderOf(key) });
     realRemove.call(this, key);
+  });
+  vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key: string) {
+    const fault = readFault?.(key);
+    if (fault !== undefined) throw fault;
+    return realGet.call(this, key);
   });
 });
 
 afterEach(() => {
   writeFault = null;
+  removeFault = null;
+  readFault = null;
   closePages();
   vi.unstubAllGlobals();
   document.body.innerHTML = "";
@@ -144,6 +160,33 @@ function name(id: string): string {
   return `chan:copy:${id}`;
 }
 
+/// How many lock requests the page made for `id`'s name.
+function asks(p: Page, id: string): number {
+  return p.locks.requests.filter((r) => r.name === name(id)).length;
+}
+
+/// Stores a format-2 value under PATH's protected key of `id` whose kind
+/// this version does not know, with `text` when given.
+function plantUnchecked(id: string, text: string | null, writtenAt = Date.now()): string {
+  const key = copyKey(copyPath(PATH), id, null);
+  localStorage.setItem(key, JSON.stringify({
+    format: 2, kind: "future", root: "/w", draft: false, part: PATH, id, history: `h-${id}`, gen: 1, preds: [],
+    writtenAt, lock: true, lineage: [], unverifiedLost: [], ...(text === null ? {} : { text }),
+  }));
+  return key;
+}
+
+/// Stores a format-2 value under PATH's unprotected key of `id` whose kind
+/// this version does not know: offered behind the confirmation.
+function plantLooseUnchecked(id: string, text: string): string {
+  const key = copyKey(copyPath(PATH), id, 1);
+  localStorage.setItem(key, JSON.stringify({
+    format: 2, kind: "future", root: "/w", draft: false, part: PATH, id, history: `h-${id}`, gen: 1, preds: [],
+    writtenAt: Date.now(), lock: false, lineage: [], unverifiedLost: [], text,
+  }));
+  return key;
+}
+
 /// A replica copy under the allocator `id` whose queue holds an insert and
 /// its undo: its text is `text`, yet it holds two updates to send.
 function queuedCopy(id: string, text: string): ReplicaCopy {
@@ -154,6 +197,15 @@ function queuedCopy(id: string, text: string): ReplicaCopy {
   r = applyLocalTransaction(r, ChangeSet.of({ from: 0, insert: "X" }, text.length)).replica;
   r = applyLocalTransaction(r, ChangeSet.of({ from: 0, to: 1 }, text.length + 1)).replica;
   return serializeForRecovery(r);
+}
+
+/// A replica copy under the allocator `id` with nothing queued, asked or
+/// pending over a known base: its text is `text`.
+function settledCopy(id: string, text: string): ReplicaCopy {
+  return serializeForRecovery(loadReplica(
+    { workspaceWindow: true, draft: false, editableText: true, content: text, authorityEpoch: "e1", authorityVersion: 3, mtimeNs: null, maxEditableBytes: 1_000_000 },
+    id,
+  ));
 }
 
 /// A dirty tab in the window `w`, its copy written under its protected key
@@ -265,6 +317,76 @@ describe("what is offered", () => {
     expect(shown(b).map((o) => [o.text, o.source])).toEqual([["claimed", "claim"], ["loose", "loose"], ["unchecked", "unchecked"]]);
   });
 
+  test("a valid copy is offered before a claimed copy this version cannot check, however newer that one is", async () => {
+    const now = Date.now();
+    plantUnchecked("u", "newer, unchecked", now);
+    plantText({ path: PATH, id: "loose", keyGen: 1, text: "loose", writtenAt: now - 1_000 });
+    plantText({ path: PATH, id: "claimed", keyGen: null, text: "older, valid", writtenAt: now - 2_000 });
+    const b = await load();
+    await seat(b);
+
+    expect(shown(b).map((o) => [o.text, o.source])).toEqual([["older, valid", "claim"], ["loose", "loose"], ["newer, unchecked", "unchecked"]]);
+  });
+
+  // The order a tab shows is its own candidate, then the extras it holds
+  // for its path, however the claims came and went.
+  test("a tab's own claimed offer comes before its extra, even when the own claim was made again after the extra's", async () => {
+    const now = Date.now();
+    plantText({ path: PATH, id: "x2", keyGen: null, text: "newer", writtenAt: now - 1_000 });
+    plantText({ path: PATH, id: "x1", keyGen: null, text: "older", writtenAt: now - 2_000 });
+    const b = await load();
+    await seat(b);
+    const first = shown(b).map((o) => o.text);
+    // The page loses x2's lock while asleep; its claim is made again and
+    // waits until the window that took the name lets it go.
+    pagehide(b, true);
+    manager.release(name("x2"));
+    holdName(manager, "w2", name("x2"));
+    pageshow(b, true);
+    await settle(b);
+    manager.kill("w2");
+    await settle(b);
+
+    expect({ first, again: shown(b).map((o) => o.text) }).toEqual({ first: ["newer", "older"], again: ["newer", "older"] });
+  });
+
+  test("a tab loaded before the workspace root arrived is offered its path's copies once the root arrives", async () => {
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs" });
+    const b = await load("b", { root: null });
+    await seat(b);
+    const before = shown(b);
+    b.workspace.workspace.info = { root: ROOT, label: "w" } as never;
+    await settle(b);
+
+    expect({ before, after: shown(b).map((o) => o.text) }).toEqual({ before: [], after: ["theirs"] });
+  });
+
+  test("a copy rewritten in place with only its lineage changed is offered with the new lineage", async () => {
+    const key = plantText({ path: PATH, id: "loose", keyGen: 1, text: "theirs" });
+    const b = await load();
+    await seat(b);
+    const before = offers(b)[0]?.lineage;
+    plantText({ path: PATH, id: "loose", keyGen: 1, text: "theirs", lineage: [{ id: "a", upTo: 1 }] });
+    storageEvent(b, key, null, localStorage.getItem(key));
+    await settle(b);
+
+    expect({ before, after: offers(b)[0]?.lineage }).toEqual({ before: [], after: [{ id: "a", upTo: 1 }] });
+  });
+
+  test("an install that follows a teardown offers again a copy the last install answered and could not remove", async () => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs" });
+    const b = await load("b", { locks: null });
+    await seat(b);
+    b.offers.discardCopyOffer(offers(b)[0]!);
+    await settle(b);
+    const answered = shown(b);
+    b.close();
+    b.install();
+    await seat(b);
+
+    expect({ answered, again: shown(b).map((o) => o.text), kept: stored(key)?.text }).toEqual({ answered: [], again: ["theirs"], kept: "theirs" });
+  });
+
   test("a copy another window writes after the load is offered at its storage event", async () => {
     const b = await load();
     await seat(b);
@@ -337,6 +459,54 @@ describe("loading tabs of one path share the candidates", () => {
     expect({ t1: shown(b, "t1").map((o) => o.text), t2: shown(b, "t2").map((o) => o.text), t3: shown(b, "t3").map((o) => o.text) }).toEqual({
       t1: ["newest"], t2: ["middle"], t3: ["oldest"],
     });
+  });
+
+  test("tabs loading together take a valid copy before one this version cannot check, however newer that one is", async () => {
+    const now = Date.now();
+    plantUnchecked("u", "newer, unchecked", now);
+    plantText({ path: PATH, id: "v", keyGen: null, text: "older, valid", writtenAt: now - 2_000 });
+    const b = await load();
+    await seat(b, {}, { id: "t2" });
+
+    expect({ t1: shown(b, "t1").map((o) => o.text), t2: shown(b, "t2").map((o) => o.text) }).toEqual({
+      t1: ["older, valid"], t2: ["newer, unchecked"],
+    });
+  });
+
+  // A tab that arrives later takes what it would have taken loading with
+  // the first: the next newest copy.
+  test("a tab arriving later takes the newest of the extras the first tab shows", async () => {
+    three();
+    const b = await load();
+    await seat(b);
+    const alone = shown(b).map((o) => o.text);
+    await arrive(b, "t2");
+
+    expect({ alone, t1: shown(b, "t1").map((o) => o.text), t2: shown(b, "t2").map((o) => o.text) }).toEqual({
+      alone: ["newest", "middle", "oldest"], t1: ["newest", "oldest"], t2: ["middle"],
+    });
+  });
+
+  test("a tab reloading in place keeps its claim's lock and decides the claim again on the text the reload brings", async () => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "the reloaded text" });
+    const b = await load();
+    await seat(b);
+    const first = shown(b).map((o) => o.text);
+    tab(b).loading = true;
+    await settle(b);
+    const reloading = { offers: shown(b), holder: manager.holder(name("x")) };
+    // The reload brings the copy's text: the copy is equal and inert.
+    Object.assign(tab(b), { saved: "the reloaded text", content: "the reloaded text", loading: false });
+    await settle(b);
+
+    expect({
+      first,
+      reloading,
+      asked: asks(b, "x"),
+      removedHolding: ops.filter((o) => o.op === "remove" && o.key === key).map((o) => o.holder),
+      holder: manager.holder(name("x")),
+      offers: shown(b),
+    }).toEqual({ first: ["the reloaded text"], reloading: { offers: [], holder: "b" }, asked: 1, removedHolding: ["b"], holder: null, offers: [] });
   });
 });
 
@@ -422,6 +592,61 @@ describe("under every grant", () => {
       first: ["theirs"], lost: { offers: [], kept: "theirs" }, again: ["theirs"],
     });
   });
+
+  // The grant runs right after the tab changed, before the page looked at
+  // its tabs again: the claim is let go, and its copy is not compared with
+  // the text of a file it was not claimed for.
+  test.each([
+    ["moved to another path", (b: Page) => void (tab(b).path = OTHER)],
+    ["started a reload", (b: Page) => void (tab(b).loading = true)],
+  ])("a claim granted as its tab %s is let go, not decided", async (_name, change) => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: SAVED });
+    const b = await load();
+    let grant!: () => void;
+    const until = new Promise<void>((resolve) => (grant = resolve));
+    // Registered before the page's held-back grant, so it runs just before.
+    void until.then(() => change(b));
+    b.faults.late = { names: (n) => n === name("x"), until };
+    await seat(b);
+    grant();
+    await settle(b);
+
+    expect({ kept: stored(key)?.text, holder: manager.holder(name("x")), offers: shown(b) }).toEqual({ kept: SAVED, holder: null, offers: [] });
+  });
+
+  // An equal copy of the file the tab showed when the claim was made says
+  // nothing about the file the tab shows now.
+  test("a claim whose tab's path moved before the grant is let go, not decided against the other path's text", async () => {
+    holdName(manager, "w", name("x"));
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: SAVED });
+    const b = await load();
+    await seat(b);
+    const waiting = asks(b, "x");
+    b.workspace.workspace.info = { root: "/v", label: "v" } as never;
+    await settle(b);
+    manager.kill("w");
+    await settle(b);
+
+    expect({ waiting, kept: stored(key)?.text, holder: manager.holder(name("x")), offers: shown(b) }).toEqual({
+      waiting: 2, kept: SAVED, holder: null, offers: [],
+    });
+  });
+
+  test("a claim that cannot read its key under the grant lets the lock go, and claims it again once it reads", async () => {
+    holdName(manager, "w", name("x"));
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs" });
+    const b = await load();
+    await seat(b);
+    readFault = (k) => (k === key ? new DOMException("closed", "SecurityError") : undefined);
+    manager.kill("w");
+    await settle(b);
+    const unreadable = { holder: manager.holder(name("x")), offers: shown(b) };
+    readFault = null;
+    storageEvent(b, key, null, localStorage.getItem(key));
+    await settle(b);
+
+    expect({ unreadable, again: shown(b).map((o) => o.text) }).toEqual({ unreadable: { holder: null, offers: [] }, again: ["theirs"] });
+  });
 });
 
 describe("equality", () => {
@@ -461,6 +686,88 @@ describe("equality", () => {
 
     expect({ offers: shown(b), lineage: offers(b)[0]?.lineage, kept: localStorage.getItem(key) !== null }).toEqual({
       offers: [{ key, source: "unchecked", text: "their text\n", writer: "gone" }], lineage: "unknown", kept: true,
+    });
+  });
+
+  // A lineage, or a held id other than the copy's allocator, names edits
+  // of other ids that may not have landed: the copy is offered, never
+  // retired because its text is the loaded text.
+  test.each([
+    ["a lineage", [{ id: "a", upTo: 1 }], false, false],
+    ["a second held id", [], true, false],
+    ["neither", [], false, true],
+  ] as const)("a claimed replica copy equal to the loaded text with %s is removed only when it has neither", async (_name, lineage, second, removed) => {
+    const base = settledCopy("rx", SAVED);
+    const copy: ReplicaCopy = second ? { ...base, held: { ...base.held, a: { minted: 2, sentUpTo: 2, landedUpTo: 1, landedEpoch: "e1" } } } : base;
+    const key = plantReplica({ path: PATH, id: "rx", copy, lineage: [...lineage] });
+    const valid = classifyStored(key, { raw: localStorage.getItem(key) }).class;
+    const b = await load();
+    await seat(b);
+
+    expect({ valid, offers: shown(b).map((o) => o.source), kept: localStorage.getItem(key) !== null }).toEqual({
+      valid: "valid", offers: removed ? [] : ["claim"], kept: !removed,
+    });
+  });
+
+  test("a replica copy is rebuilt for its offer under an allocator its held ids do not name", async () => {
+    const base = settledCopy("rx", "their text\n");
+    const copy: ReplicaCopy = { ...base, held: { ...base.held, "recovery-offer": { minted: 1, sentUpTo: 1, landedUpTo: 1, landedEpoch: "e1" } } };
+    plantReplica({ path: PATH, id: "rx", copy, lineage: [{ id: "recovery-offer", upTo: 1 }] });
+    const b = await load();
+    const rebuild = vi.spyOn(b.replica, "restoreFromRecovery");
+    await seat(b);
+
+    expect({
+      offers: shown(b).map((o) => o.text),
+      rebuilt: rebuild.mock.calls.length > 0,
+      allocators: rebuild.mock.calls.filter(([, fresh]) => Object.hasOwn(copy.held, fresh)).map(([, fresh]) => fresh),
+    }).toEqual({ offers: ["their text\n"], rebuilt: true, allocators: [] });
+  });
+});
+
+describe("an entry no claim can settle", () => {
+  // Every claim of such an entry ends as the last one did, so a page that
+  // claimed it again at each refresh would ask for its lock without end.
+  test.each([
+    ["a value this version cannot check with no text, under a protected key", () => plantUnchecked("q", null), [0, 0, 0, 1], true],
+    ["an inert copy equal to the loaded text whose removal fails", () => {
+      const key = plantText({ path: PATH, id: "q", keyGen: null, text: SAVED });
+      removeFault = (k) => (k === key ? new DOMException("closed", "SecurityError") : undefined);
+      return key;
+    }, [1, 1, 2, 3], false],
+  ] as const)("%s is not claimed again at each refresh, and the path's usable copies are still offered", async (_name, plant, expected, keptWhenBack) => {
+    const key = plant();
+    const b = await load();
+    await seat(b);
+    const first = asks(b, "q");
+    for (let i = 0; i < 3; i += 1) {
+      storageEvent(b, key, null, localStorage.getItem(key));
+      await settle(b);
+    }
+    const later = asks(b, "q");
+    const usable = plantText({ path: PATH, id: "u", keyGen: null, text: "usable" });
+    storageEvent(b, usable, null, localStorage.getItem(usable));
+    await settle(b);
+    const offered = shown(b).map((o) => o.text);
+    // The key goes and the same bytes come back: what storage holds then is
+    // decided afresh, and an equal copy goes once its removal works.
+    removeFault = null;
+    const raw = localStorage.getItem(key)!;
+    localStorage.removeItem(key);
+    storageEvent(b, key, raw, null);
+    await settle(b);
+    localStorage.setItem(key, raw);
+    storageEvent(b, key, null, raw);
+    await settle(b);
+    const back = asks(b, "q");
+    const kept = localStorage.getItem(key) !== null;
+    // Its writer puts other bytes under the key: those are claimed.
+    plantText({ path: PATH, id: "q", keyGen: null, text: "rewritten" });
+    storageEvent(b, key, null, localStorage.getItem(key));
+    await settle(b);
+
+    expect({ asked: [first, later, back, asks(b, "q")], offered, kept, after: shown(b).map((o) => o.text).sort() }).toEqual({
+      asked: expected, offered: ["usable"], kept: keptWhenBack, after: ["rewritten", "usable"],
     });
   });
 });
@@ -670,6 +977,65 @@ describe("Restore", () => {
     });
   });
 
+  // No protected key is removed while a doubt is armed, a claimed key
+  // included: the claim may have lost its lock while the page slept.
+  test.each([
+    ["written again", (_b: Page) => {}],
+    ["saved during the doubt", (b: Page) => void (tab(b).saved = tab(b).content)],
+  ])("a Restore whose copy is proved only during a doubt removes the claimed key once the doubt ends, the tab's copy %s", async (_name, during) => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs" });
+    const b = await load();
+    await seat(b);
+    writeFault = (k) => (k.startsWith("chan:recovery:") && k !== key ? new DOMException("full", "QuotaExceededError") : undefined);
+    const answer = await restore(b, offers(b)[0]!);
+    await settle(b);
+    pagehide(b, true);
+    writeFault = null;
+    freeze(b);
+    await settle(b);
+    during(b);
+    await settle(b);
+    const inDoubt = { armed: b.copies.doubtArmed(), kept: stored(key)?.text };
+    pageshow(b, true);
+    await settle(b);
+
+    expect({ answer, inDoubt, gone: localStorage.getItem(key), holder: manager.holder(name("x")) }).toEqual({
+      answer: "applied", inDoubt: { armed: true, kept: "theirs" }, gone: null, holder: null,
+    });
+  });
+
+  // The press may wait on a confirmation for as long as the person reads
+  // it: what it decided on is checked again before the text goes in.
+  test.each([
+    ["the page slept and woke", "doubt", async (b: Page) => {
+      pagehide(b, true);
+      pageshow(b, true);
+      await settle(b);
+    }],
+    ["the tab moved to another path", "changed", async (b: Page) => {
+      tab(b).path = OTHER;
+      await settle(b);
+    }],
+    ["another window removed its key", "gone", async (b: Page, key: string) => {
+      const raw = localStorage.getItem(key);
+      localStorage.removeItem(key);
+      storageEvent(b, key, raw, null);
+      await settle(b);
+    }],
+  ] as const)("a Restore confirmed after %s answers without applying", async (_name, expected, meanwhile) => {
+    const key = plantLooseUnchecked("f", "theirs");
+    const b = await load();
+    await seat(b);
+    const pending = restore(b, offers(b)[0]!);
+    const asked = b.confirm.confirmState.open;
+    await meanwhile(b, key);
+    b.confirm.resolveConfirm(true);
+    const answer = await pending;
+    await settle(b);
+
+    expect({ asked, answer, content: tab(b).content }).toEqual({ asked: true, answer: expected, content: SAVED });
+  });
+
   test("a Restore whose text equals the saved text removes the offer and its key", async () => {
     const key = plantReplica({ path: PATH, id: "rx", copy: queuedCopy("rx", SAVED), lineage: [{ id: "rx", upTo: 2 }] });
     const b = await load();
@@ -708,6 +1074,41 @@ describe("an offer whose claim the page lost", () => {
     expect({ kept: stored(key)?.text, holder: manager.holder(name("x")) }).toEqual({ kept: "theirs", holder: "w2" });
   });
 
+  test("a Restore confirmed after a successor superseded its claimed copy answers gone and applies nothing", async () => {
+    const key = plantUnchecked("q", "theirs");
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    const pending = restore(b, offer);
+    const asked = b.confirm.confirmState.open;
+    const next = plantText({ path: PATH, id: "y", keyGen: 1, history: "hy", preds: [{ key, gen: 1 }], text: "their next text" });
+    storageEvent(b, next, null, localStorage.getItem(next));
+    await settle(b);
+    b.confirm.resolveConfirm(true);
+    const answer = await pending;
+    await settle(b);
+
+    expect({ source: offer.source, asked, answer, content: tab(b).content, offers: shown(b).map((o) => o.text) }).toEqual({
+      source: "unchecked", asked: true, answer: "gone", content: SAVED, offers: ["their next text"],
+    });
+  });
+
+  test("Restore of an offer read before its claim was lost, whose key its new holder removed, answers gone and takes nothing", async () => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "a", upTo: 1 }] });
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    await loseClaim(b, "x");
+    const raw = localStorage.getItem(key);
+    localStorage.removeItem(key);
+    storageEvent(b, key, raw, null);
+    await settle(b);
+    const answer = await restore(b, offer);
+    await settle(b);
+
+    expect({ answer, content: tab(b).content, offers: shown(b), asked: asks(b, "a") }).toEqual({ answer: "gone", content: SAVED, offers: [], asked: 0 });
+  });
+
   test("a Restore confirmed after its claim was lost removes nothing the page no longer holds", async () => {
     const key = plantReplica({ path: PATH, id: "x", copy: queuedCopy("x", "their text\n"), lineage: [{ id: "x", upTo: 2 }] });
     const b = await load();
@@ -719,11 +1120,11 @@ describe("an offer whose claim the page lost", () => {
     const pending = restore(b, offer);
     await loseClaim(b, "x");
     b.confirm.resolveConfirm(true);
-    await pending;
+    const answer = await pending;
     await settle(b);
 
-    expect({ source: offer.source, kept: localStorage.getItem(key) !== null, holder: manager.holder(name("x")) }).toEqual({
-      source: "unchecked", kept: true, holder: "w2",
+    expect({ source: offer.source, answer, content: tab(b).content, kept: localStorage.getItem(key) !== null, holder: manager.holder(name("x")) }).toEqual({
+      source: "unchecked", answer: "doubt", content: SAVED, kept: true, holder: "w2",
     });
   });
 });
@@ -748,6 +1149,82 @@ describe("a manager that fails mid-life", () => {
 
     expect({ lockFree: b.copies.lockFree(), warned: warn.mock.calls.length > 0, answer, content: tab(b).content }).toEqual({
       lockFree: true, warned: true, answer: "held", content: before,
+    });
+  });
+
+  test("a Restore confirmed after the manager failed, of a copy whose lineage is unknown, stays off", async () => {
+    vi.stubGlobal("isSecureContext", true);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const key = plantLooseUnchecked("f", "theirs");
+    const b = await load();
+    await seat(b);
+    const pending = restore(b, offers(b)[0]!);
+    const asked = b.confirm.confirmState.open;
+    b.faults.query = "reject";
+    focus(b);
+    await settle(b);
+    b.confirm.resolveConfirm(true);
+    const answer = await pending;
+
+    expect({ asked, failed: b.copies.failedMidLife(), answer, content: tab(b).content, kept: stored(key)?.text }).toEqual({
+      asked: true, failed: true, answer: "held", content: SAVED, kept: "theirs",
+    });
+  });
+
+  // A probe asks the failed manager nothing more and will not answer, so
+  // the offer it disabled is enabled again; its Restore answers held.
+  test("a Restore a held lineage id disabled is enabled again once the manager fails", async () => {
+    vi.stubGlobal("isSecureContext", true);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    holdName(manager, "w", name("a"));
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "a", upTo: 1 }] });
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    const first = await restore(b, offer);
+    const disabled = b.offers.offerBlocked(offer);
+    b.faults.query = "reject";
+    focus(b);
+    await settle(b);
+    const now = offers(b)[0]!;
+
+    expect({ first, disabled, enabled: !b.offers.offerBlocked(offer) && !b.offers.offerBlocked(now), again: await restore(b, now), content: tab(b).content }).toEqual({
+      first: "held", disabled: true, enabled: true, again: "held", content: SAVED,
+    });
+  });
+
+  // Once the manager failed, no claim proves its lock: an offer read
+  // before is answered without removing the protected key, and the copy
+  // is offered as one whose writer may still be open.
+  test.each([
+    ["Discard", (b: Page, offer: CopyOffer) => b.offers.discardCopyOffer(offer), "discarded"],
+    ["Restore", (b: Page, offer: CopyOffer) => restore(b, offer), "gone"],
+  ] as const)("after a failure while not in doubt, the claims are let go and %s of an offer read before removes no protected key", async (_name, act, expected) => {
+    vi.stubGlobal("isSecureContext", true);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs" });
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    b.faults.query = "reject";
+    focus(b);
+    await settle(b);
+    const after = { armed: b.copies.doubtArmed(), offers: shown(b) };
+    const answer = await act(b, offer);
+    await settle(b);
+
+    expect({
+      after,
+      answer,
+      content: tab(b).content,
+      kept: stored(key)?.text,
+      removed: ops.filter((o) => o.op === "remove" && o.key === key).length,
+    }).toEqual({
+      after: { armed: false, offers: [{ key, source: "loose", text: "theirs", writer: "unknown" }] },
+      answer: expected,
+      content: SAVED,
+      kept: "theirs",
+      removed: 0,
     });
   });
 

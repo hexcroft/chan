@@ -20,6 +20,7 @@ import { untrack } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
 import { uiConfirm } from "./confirm.svelte";
 import type { Hold } from "./editorLiveness";
+import { newUuid } from "./ids";
 import {
   classifyStored,
   copyPathPrefix,
@@ -86,9 +87,14 @@ interface Claim {
   /// The bytes read under the hold, which a removal must find again.
   value: string | null;
   offer: CopyOffer | null;
+  /// When the copy was written, which orders a tab's claimed offers.
+  writtenAt: number;
   /// The offer was answered by a Restore whose copy could not be proved:
   /// the claim stays, hidden, so the key is neither offered nor removed.
   hidden: boolean;
+  /// The claim's tab reloaded in place while it showed the offer: the
+  /// claim is decided again on the text the reload brought.
+  redecide: boolean;
   ended: boolean;
 }
 
@@ -96,6 +102,10 @@ const claims = new Map<string, Claim>();
 const offers = new SvelteMap<string, readonly CopyOffer[]>();
 /// Offers whose Restore was refused by a name another window holds, by key.
 const blocked = new SvelteMap<string, string>();
+/// Protected keys a claim decided to leave as they are (nothing to show, or
+/// an equal copy whose removal failed), with the bytes it read: not claimed
+/// again until storage holds other bytes there or none.
+const leftAlone = new Map<string, string>();
 
 /// The offers the tab of `lifetime` shows, first to last; read reactively.
 export function copyOffers(lifetime: string): readonly CopyOffer[] {
@@ -163,15 +173,21 @@ function scan(): { copies: Scanned[]; superseded: Set<string> } {
       superseded.add(c.key);
     }
   }
+  for (const [key, raw] of [...leftAlone]) {
+    const now = readRaw(key);
+    if ("raw" in now && now.raw !== raw) leftAlone.delete(key);
+  }
   return { copies, superseded };
 }
 
 /// The text an offer of `c` shows, or null when it holds none it can show.
+/// A replica is rebuilt under a fresh allocator, which no stored copy's
+/// `held` can name.
 function offerText(c: Scanned): { text: string; checked: boolean } | null {
   if (c.value === null) return c.unchecked === null ? null : { text: c.unchecked, checked: false };
   if (c.value.kind !== "replica") return { text: c.value.text, checked: true };
   try {
-    return { text: replicaText(restoreFromRecovery(c.value.copy, "recovery-offer")), checked: true };
+    return { text: replicaText(restoreFromRecovery(c.value.copy, newUuid())), checked: true };
   } catch {
     const copy = c.value.copy as { text?: unknown; synced?: unknown };
     const text = typeof copy.text === "string" ? copy.text : typeof copy.synced === "string" ? copy.synced : null;
@@ -179,19 +195,27 @@ function offerText(c: Scanned): { text: string; checked: boolean } | null {
   }
 }
 
-/// A copy holding nothing to recover once its text is the loaded text: a
-/// text form with no lineage, or a replica with nothing queued, asked,
-/// pending or inherited over a known base.
+/// A copy holding nothing to recover once its text is the loaded text: no
+/// lineage, and for a replica nothing queued, asked, pending or poisoned,
+/// a known base, and no held id but its own allocator (another one is an
+/// id it inherited, whose edits may not have landed).
 function inert(value: CopyValue): boolean {
-  if (!("copy" in value)) return Array.isArray(value.lineage) && value.lineage.length === 0;
+  if (!Array.isArray(value.lineage) || value.lineage.length > 0) return false;
+  if (!("copy" in value)) return true;
   const copy = value.copy;
   if (copy.queue.length > 0 || copy.question !== null || copy.base === null) return false;
-  if ((copy as { pendingReset?: unknown }).pendingReset || (copy as { poisoned?: unknown }).poisoned) return false;
-  return Object.values(copy.held).every((h) => !(h as { inherited?: boolean }).inherited);
+  if (copy.pendingReset || copy.poisoned) return false;
+  return Object.keys(copy.held).every((id) => id === copy.clientId);
 }
 
 function loaded(tab: FileTab): boolean {
   return tab.saved !== undefined && !tab.loading;
+}
+
+/// The key prefix of the tab's path now, or null while it has none.
+function prefixOf(tab: FileTab): string | null {
+  const path = copyPathOf(tab.path);
+  return path ? copyPathPrefix(path) : null;
 }
 
 let refreshQueued = false;
@@ -217,29 +241,38 @@ function dropClaim(c: Claim): void {
 /// Decides every path's offers again from storage as it is now.
 function refresh(): void {
   const { copies, superseded } = scan();
-  const tabs = lifetimeTabs().filter((t) => loaded(t.tab));
   const byPrefix = new Map<string, Array<{ lifetime: string; tab: FileTab }>>();
-  for (const t of tabs) {
-    const path = copyPathOf(t.tab.path);
-    if (!path) continue;
-    const prefix = copyPathPrefix(path);
+  // Tabs not loaded now, by lifetime, with their path's prefix.
+  const reloading = new Map<string, string>();
+  for (const { lifetime, tab } of lifetimeTabs()) {
+    const prefix = prefixOf(tab);
+    if (!prefix) continue;
+    if (!loaded(tab)) {
+      reloading.set(lifetime, prefix);
+      continue;
+    }
     const list = byPrefix.get(prefix) ?? [];
-    list.push(t);
+    list.push({ lifetime, tab });
     byPrefix.set(prefix, list);
   }
+  const reloadingPrefixes = new Set(reloading.values());
   const canClaim = pageLockManager() !== null;
   const candidates = new Map<string, Scanned[]>();
   const loose = new Map<string, Array<{ c: Scanned; text: string; checked: boolean }>>();
   for (const c of copies) {
     if (superseded.has(c.key) || isOwnCopyId(c.envelope.id) || ownedByThisPage(c.key) || hiddenLoose.has(c.key)) continue;
     const prefix = copyPathPrefix(c.envelope);
-    if (!byPrefix.has(prefix)) continue;
+    if (!byPrefix.has(prefix) && !reloadingPrefixes.has(prefix)) continue;
     if (canClaim && c.envelope.lock && c.envelope.kind !== "not-chosen") {
+      // A value with no text to show, or one a claim left as it is, would
+      // end every claim the way the last one ended.
+      if ((c.value === null && c.unchecked === null) || leftAlone.get(c.key) === c.raw) continue;
       const list = candidates.get(prefix) ?? [];
       list.push(c);
       candidates.set(prefix, list);
       continue;
     }
+    if (!byPrefix.has(prefix)) continue;
     const shown = offerText(c);
     if (!shown) continue;
     const list = loose.get(prefix) ?? [];
@@ -247,45 +280,80 @@ function refresh(): void {
     loose.set(prefix, list);
   }
 
-  // Claims of keys no longer candidates, or of paths no loaded tab shows,
+  // A tab reloading in place keeps each claim whose offer it showed while
+  // the key stays a candidate, so its lock stays with this page. Other
+  // claims of keys no longer candidates, or of paths no loaded tab shows,
   // end; their copies stay stored.
+  const candidateKeys = new Set<string>();
   const wanted = new Set<string>();
-  for (const list of candidates.values()) for (const c of list) wanted.add(c.key);
+  for (const [prefix, list] of candidates) {
+    for (const c of list) {
+      candidateKeys.add(c.key);
+      if (byPrefix.has(prefix)) wanted.add(c.key);
+    }
+  }
+  const kept = new Set<string>();
   for (const claim of [...claims.values()]) {
-    if (!wanted.has(claim.key) && !claim.hidden) dropClaim(claim);
+    if (claim.hidden) continue;
+    if (candidateKeys.has(claim.key) && keptAcrossReload(claim, reloading)) {
+      kept.add(claim.key);
+      claim.redecide = true;
+      continue;
+    }
+    if (!wanted.has(claim.key)) dropClaim(claim);
   }
 
   for (const [prefix, list] of candidates) {
-    list.sort((a, b) => b.envelope.writtenAt - a.envelope.writtenAt);
-    assign(prefix, list, byPrefix.get(prefix) ?? []);
+    const tabsOfPath = byPrefix.get(prefix);
+    if (!tabsOfPath) continue;
+    // A valid copy before one this version cannot check, then newest first.
+    list.sort((a, b) => Number(b.value !== null) - Number(a.value !== null) || b.envelope.writtenAt - a.envelope.writtenAt);
+    assign(prefix, list.filter((c) => !kept.has(c.key)), tabsOfPath);
   }
 
-  const next = new Map<string, CopyOffer[]>();
+  // A claim kept across a reload is decided again once its tab loaded, on
+  // the text the reload brought; never while a doubt is armed.
+  if (!doubtArmed()) {
+    for (const claim of [...claims.values()]) {
+      if (!claim.redecide || kept.has(claim.key)) continue;
+      claim.redecide = false;
+      claim.offer = null;
+      decide(claim);
+    }
+  }
+
+  // Each tab's offers: its own claimed copy, then extras, then unprotected
+  // copies, and every value this version could not fully check last.
+  const ranked = new Map<string, Array<{ offer: CopyOffer; rank: number; writtenAt: number }>>();
+  const add = (lifetime: string, offer: CopyOffer, rank: number, writtenAt: number): void => {
+    const list = ranked.get(lifetime) ?? [];
+    list.push({ offer, rank, writtenAt });
+    ranked.set(lifetime, list);
+  };
   for (const claim of claims.values()) {
-    if (!claim.offer || claim.hidden || claim.lifetime === null) continue;
-    const list = next.get(claim.lifetime) ?? [];
-    list.push(claim.offer);
-    next.set(claim.lifetime, list);
+    if (!claim.offer || claim.hidden || claim.lifetime === null || kept.has(claim.key)) continue;
+    const role = claim.role === "own" ? 0 : 1;
+    add(claim.lifetime, claim.offer, claim.offer.source === "unchecked" ? 3 + role : role, claim.writtenAt);
   }
   for (const [prefix, tabsOfPath] of byPrefix) {
-    const extra = (loose.get(prefix) ?? []).sort((a, b) => Number(b.checked) - Number(a.checked) || b.c.envelope.writtenAt - a.c.envelope.writtenAt);
     for (const { lifetime, tab } of tabsOfPath) {
-      const list = next.get(lifetime) ?? [];
-      for (const { c, text, checked } of extra) {
+      if (!ranked.has(lifetime)) ranked.set(lifetime, []);
+      for (const { c, text, checked } of loose.get(prefix) ?? []) {
         if (text === tab.saved) continue;
-        list.push({
+        const offer: CopyOffer = {
           key: c.key,
           source: checked ? "loose" : "unchecked",
           text,
           writer: "unknown",
           lineage: checked ? c.envelope.lineage : "unknown",
-        });
+        };
+        add(lifetime, offer, checked ? 2 : 5, c.envelope.writtenAt);
       }
-      next.set(lifetime, list);
     }
   }
-  for (const lifetime of [...offers.keys()]) if (!next.has(lifetime)) offers.delete(lifetime);
-  for (const [lifetime, list] of next) {
+  for (const lifetime of [...offers.keys()]) if (!ranked.has(lifetime)) offers.delete(lifetime);
+  for (const [lifetime, entries] of ranked) {
+    const list = entries.sort((a, b) => a.rank - b.rank || b.writtenAt - a.writtenAt).map((e) => e.offer);
     const before = offers.get(lifetime) ?? [];
     if (before.length !== list.length || before.some((o, i) => o !== list[i] && !sameOffer(o, list[i]))) {
       offers.set(lifetime, list);
@@ -293,14 +361,31 @@ function refresh(): void {
   }
 }
 
-function sameOffer(a: CopyOffer, b: CopyOffer): boolean {
-  return a.key === b.key && a.source === b.source && a.text === b.text && a.writer === b.writer;
+/// Whether `claim` showed its offer in a tab that is reloading the same
+/// path now.
+function keptAcrossReload(claim: Claim, reloading: ReadonlyMap<string, string>): boolean {
+  return (
+    claim.lifetime !== null &&
+    reloading.get(claim.lifetime) === claim.prefix &&
+    claim.hold !== null &&
+    claim.offer !== null &&
+    !claim.ended
+  );
 }
 
-/// One candidate per loading tab of the path, newest first in load order,
-/// before any tab shows a second; the rest are extras the path's first tab
-/// shows. A tab that arrives later takes over an extra, the oldest first,
-/// never another tab's own candidate.
+function sameOffer(a: CopyOffer, b: CopyOffer): boolean {
+  return a.key === b.key && a.source === b.source && a.text === b.text && a.writer === b.writer && sameLineage(a.lineage, b.lineage);
+}
+
+function sameLineage(a: Lineage, b: Lineage): boolean {
+  if (a === "unknown" || b === "unknown") return a === b;
+  return a.length === b.length && a.every((e, i) => e.id === b[i].id && e.upTo === b[i].upTo);
+}
+
+/// One candidate per loading tab of the path, valid copies first and newest
+/// first in load order, before any tab shows a second; the rest are extras
+/// the path's first tab shows. A tab that arrives later takes over an
+/// extra, the next in that order first, never another tab's own candidate.
 function assign(prefix: string, list: Scanned[], tabsOfPath: Array<{ lifetime: string; tab: FileTab }>): void {
   const lifetimesOfPath = new Set(tabsOfPath.map((t) => t.lifetime));
   const ofPath = list.map((c) => claims.get(c.key) ?? newClaim(c, prefix));
@@ -310,7 +395,7 @@ function assign(prefix: string, list: Scanned[], tabsOfPath: Array<{ lifetime: s
   for (const { lifetime } of tabsOfPath) {
     if (ofPath.some((c) => c.lifetime === lifetime && c.role === "own")) continue;
     const free = ofPath.find((c) => c.lifetime === null);
-    const taken = free ?? [...ofPath].reverse().find((c) => c.role === "extra" && !c.hidden);
+    const taken = free ?? ofPath.find((c) => c.role === "extra" && !c.hidden);
     if (!taken) continue;
     taken.lifetime = lifetime;
     taken.role = "own";
@@ -336,7 +421,9 @@ function newClaim(c: Scanned, prefix: string): Claim {
     take: null,
     value: null,
     offer: null,
+    writtenAt: c.envelope.writtenAt,
     hidden: false,
+    redecide: false,
     ended: false,
   };
   claims.set(c.key, claim);
@@ -388,12 +475,15 @@ function granted(claim: Claim, hold: Hold, gen: number): void {
   decide(claim);
 }
 
-/// Decides a held claim on the value its key holds now.
+/// Decides a held claim on the value its key holds now: never while a doubt
+/// is armed, and only for a loaded tab that still shows the claim's path (a
+/// tab that reloads or moved compares its text with another file's copy).
 function decide(claim: Claim): void {
-  if (!claim.hold || claim.ended) return;
+  if (!claim.hold || claim.ended || doubtArmed()) return;
   const read = readRaw(claim.key);
-  if (!("raw" in read)) return;
-  if (read.raw === null) {
+  if (!("raw" in read) || read.raw === null) {
+    // A key gone, or one this page cannot read, is neither offered nor
+    // removed here; its lock goes.
     dropClaim(claim);
     scheduleRefresh();
     return;
@@ -406,7 +496,7 @@ function decide(claim: Claim): void {
       : c.class === "unchecked" && c.envelope
         ? { key: claim.key, envelope: c.envelope, value: null, unchecked: c.text, raw: read.raw }
         : null;
-  if (!entry || !tab) {
+  if (!entry || !tab || !loaded(tab) || prefixOf(tab) !== claim.prefix) {
     dropClaim(claim);
     scheduleRefresh();
     return;
@@ -418,18 +508,20 @@ function decide(claim: Claim): void {
     return;
   }
   const shown = offerText(entry);
-  if (shown && shown.checked && entry.value !== null && inert(entry.value) && shown.text === tab.saved) {
-    removeHeldKey(claim.key, read.raw);
+  if (!shown) {
+    leftAlone.set(claim.key, read.raw);
     dropClaim(claim);
     scheduleRefresh();
     return;
   }
-  if (!shown) {
+  if (shown.checked && entry.value !== null && inert(entry.value) && shown.text === tab.saved) {
+    if (!removeHeldKey(claim.key, read.raw)) leftAlone.set(claim.key, read.raw);
     dropClaim(claim);
     scheduleRefresh();
     return;
   }
   claim.value = read.raw;
+  claim.writtenAt = entry.envelope.writtenAt;
   claim.offer = {
     key: claim.key,
     source: shown.checked ? "claim" : "unchecked",
@@ -456,6 +548,10 @@ const UNKNOWN_LINEAGE_CONFIRM = {
 /// (Restore then stays disabled until that id is free). `apply` puts the
 /// text in the tab and reports whether it did. Once the tab's own copy is
 /// proved, the offered key is removed and its claim let go.
+///
+/// Whatever the press waited on, it applies only if the page did not sleep
+/// meanwhile, the tab still shows the same path and text, a claimed offer's
+/// claim still holds its lock and any other offer's key is still offered.
 export async function restoreCopyOffer(lifetime: string, offer: CopyOffer, apply: () => boolean): Promise<RestoreAnswer> {
   if (doubtArmed()) return "doubt";
   const tab = tabOfLifetime(lifetime);
@@ -463,12 +559,18 @@ export async function restoreCopyOffer(lifetime: string, offer: CopyOffer, apply
   if (tabBusy(tab.id)) return "busy";
   const pressRevision = localEditRevision(lifetime);
   const pressText = tab.content;
+  const pressGen = lifeGen();
+  const pressPrefix = prefixOf(tab);
   const claim = claims.get(offer.key) ?? null;
   // A secure page whose manager failed mid-life cannot tell which window of
   // its origin carries these edits, so Restore of a copy that may carry some
   // stays off; an insecure origin never had locks and applies the text.
   const carries = offer.lineage === "unknown" || offer.lineage.length > 0;
   if (carries && lockFree() && pageLockManager() === null && failedMidLife()) return "held";
+  // An offer shown under a claim speaks for its key only while that claim
+  // holds the lock: once it went, another window may hold the key.
+  const claimed = offer.source === "claim" || offer.writer === "gone";
+  if (claimed && !holding(claim)) return "gone";
   if (offer.lineage === "unknown") {
     if (!(await uiConfirm(UNKNOWN_LINEAGE_CONFIRM))) return "cancelled";
   } else {
@@ -485,15 +587,29 @@ export async function restoreCopyOffer(lifetime: string, offer: CopyOffer, apply
       hold.release();
     }
   }
-  if (doubtArmed()) return "doubt";
-  // A claim whose lock went while the press waited no longer speaks for
-  // the key: another window may hold it now.
-  if (claim && (claim.ended || claim.hold === null)) return "gone";
+  if (carries && failedMidLife()) return "held";
+  if (doubtArmed() || lifeGen() !== pressGen) return "doubt";
+  if ((claimed || claim !== null) && !holding(claim)) return "gone";
   const now = tabOfLifetime(lifetime);
-  if (!now || tabBusy(now.id) || localEditRevision(lifetime) !== pressRevision || now.content !== pressText) return "changed";
+  if (!now || prefixOf(now) !== pressPrefix || tabBusy(now.id) || localEditRevision(lifetime) !== pressRevision || now.content !== pressText) {
+    return "changed";
+  }
+  if (!claimed && !stillOffered(lifetime, offer)) return "gone";
   if (!apply()) return "refused";
   retire(lifetime, offer, claim);
   return "applied";
+}
+
+function holding(claim: Claim | null): claim is Claim {
+  return claim !== null && !claim.ended && claim.hold !== null;
+}
+
+/// Whether storage still holds an unclaimed offer's key and the tab still
+/// offers it.
+function stillOffered(lifetime: string, offer: CopyOffer): boolean {
+  const read = readRaw(offer.key);
+  if (!("raw" in read) || read.raw === null) return false;
+  return (offers.get(lifetime) ?? []).some((o) => o.key === offer.key);
 }
 
 /// After a Restore applied: the tab's copy is stored now, and only once it
@@ -516,17 +632,22 @@ function retire(lifetime: string, offer: CopyOffer, claim: Claim | null): void {
 /// by key; and offers this page answered whose key it may not remove.
 const hiddenLoose = new Map<string, { lifetime: string | null; offer: CopyOffer }>();
 
+/// A key with no generation, written only under its id's lock.
+function isProtectedKey(key: string): boolean {
+  const parts = parseCopyKey(key);
+  return parts === null || parts.gen === null;
+}
+
 /// Removes an answered offer's key: a protected key only under the live
-/// claim that holds its lock (a page that cannot prove the lock leaves it
-/// and stops showing it), an unprotected key by its exact key.
+/// claim that holds its lock, while the page's locks stand and no doubt is
+/// armed (a page that cannot prove the lock leaves it and stops showing
+/// it), an unprotected key by its exact key.
 function removeOffered(offer: CopyOffer, claim: Claim | null): void {
-  const parts = parseCopyKey(offer.key);
-  const protectedKey = parts === null || parts.gen === null;
-  if (claim && claim.hold !== null && !claim.ended) {
+  if (!lockFree() && !doubtArmed() && holding(claim)) {
     if (claim.value !== null) removeHeldKey(claim.key, claim.value);
     dropClaim(claim);
     hiddenLoose.delete(offer.key);
-  } else if (!protectedKey) {
+  } else if (!isProtectedKey(offer.key)) {
     removeKey(offer.key);
     hiddenLoose.delete(offer.key);
   } else {
@@ -538,10 +659,12 @@ function removeOffered(offer: CopyOffer, claim: Claim | null): void {
 }
 
 /// A tab's copy was proved: offers it answered with a Restore whose copy
-/// could not be kept then are retired now.
+/// could not be kept then are retired now. A protected key waits while a
+/// doubt is armed, when none may be removed; the doubt's end retires it.
 function retireAnswered(lifetime: string): void {
   for (const [key, entry] of [...hiddenLoose]) {
     if (entry.lifetime !== lifetime) continue;
+    if (doubtArmed() && isProtectedKey(key)) continue;
     const tab = tabOfLifetime(lifetime);
     const status = untrack(() => copyStatus(lifetime));
     if (tab && needsCopy(tab) && !status.stored) continue;
@@ -581,8 +704,9 @@ function probe(id: string, key: string): void {
 let installed = false;
 
 /// Installs the offers once, after `installRecoveryCopies`: they are decided
-/// again when a tab of a path loads or closes, when another window changes a
-/// recovery key, when a doubt ends and when a claim's lock is lost.
+/// again when a tab of a path loads, moves or closes, when the workspace
+/// root arrives, when another window changes a recovery key, when a doubt
+/// ends, when a claim's lock is lost and when the lock manager fails.
 export function installRecoveryOffers(): () => void {
   if (installed) return () => {};
   installed = true;
@@ -591,7 +715,20 @@ export function installRecoveryOffers(): () => void {
   stops.push(
     onLifetimeChange((event, lifetime) => {
       if (event === "doubt-ended") {
-        for (const claim of claims.values()) if (claim.hold && !claim.offer) decide(claim);
+        for (const claim of [...claims.values()]) if (claim.hold && !claim.offer) decide(claim);
+        const waiting = new Set<string>();
+        for (const entry of hiddenLoose.values()) if (entry.lifetime !== null) waiting.add(entry.lifetime);
+        for (const answered of waiting) retireAnswered(answered);
+      }
+      if (event === "lock-failed") {
+        // The manager's word on every hold is gone: no claim speaks for its
+        // key now, and no probe will answer.
+        for (const claim of [...claims.values()]) {
+          claim.hold = null;
+          dropClaim(claim);
+        }
+        probes.clear();
+        blocked.clear();
       }
       if (event === "ended") {
         for (const claim of [...claims.values()]) if (claim.lifetime === lifetime) dropClaim(claim);
@@ -620,9 +757,9 @@ export function installRecoveryOffers(): () => void {
       $effect(() => {
         trackLifetimeSet();
         for (const { tab } of lifetimeTabs()) {
-          void tab.path;
           void tab.saved;
           void tab.loading;
+          void copyPathOf(tab.path);
         }
         untrack(scheduleRefresh);
       });
@@ -634,6 +771,8 @@ export function installRecoveryOffers(): () => void {
     for (const claim of [...claims.values()]) dropClaim(claim);
     offers.clear();
     blocked.clear();
+    hiddenLoose.clear();
+    leftAlone.clear();
     installed = false;
   };
 }
