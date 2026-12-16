@@ -118,6 +118,12 @@ function pushNarrowed(specs: Spec[], at: number, a: string, b: string): void {
   specs.push({ from: at + head, to: at + a.length - tail, insert: b.slice(head, b.length - tail) });
 }
 
+/// A span of a text, `from` up to `to`.
+export interface Span {
+  from: number;
+  to: number;
+}
+
 /// The change from one text to another that touches only the characters
 /// that differ, for a change sent into an editor where a person may be
 /// composing: a span replaced whole deletes and re-inserts a live preedit
@@ -132,43 +138,168 @@ function pushNarrowed(specs: Spec[], at: number, a: string, b: string): void {
 /// as long on both sides is narrowed line by line, any other run over its
 /// whole span.
 ///
+/// `preedits` are the spans of `from` that hold a live composition. Where
+/// the change above would delete some of a preedit's characters and insert
+/// text, the preedit is mapped on its own:
+/// - its text found exactly once in `to` is that occurrence, kept as it
+///   stands, and the texts on either side of it are changed on their own,
+///   so the composition's end replaces it in place;
+/// - its text absent from `to`, or found there more than once, tells no
+///   occurrence apart, so the change replaces the whole preedit with the
+///   text that takes its place: the end then lands beside that text, no
+///   copy of the preedit is added, and a cancelled composition leaves
+///   exactly `to`.
+/// A preedit the change above leaves whole, or only deletes from, is
+/// mapped as that change maps it. Only text that holds a preedit is
+/// searched, so the cost stays that of the change above times the number
+/// of preedits.
+///
 /// Throws a `TypeError` when either text holds a carriage return: callers
 /// normalize line breaks first, and an editor reads a `\r` as a line break
 /// that the split on `\n` here would not see.
-export function textChange(from: string, to: string): ChangeSet {
+export function textChange(from: string, to: string, preedits: readonly Span[] = []): ChangeSet {
   if (from.includes("\r") || to.includes("\r")) throw new TypeError("textChange: text holds a carriage return");
-  const a = from.split("\n");
-  const b = to.split("\n");
-  const starts = lineStarts(a);
   const specs: Spec[] = [];
-  if (a.length === b.length) {
-    for (let i = 0; i < a.length; i += 1) pushNarrowed(specs, starts[i]!, a[i]!, b[i]!);
-    return ChangeSet.of(specs, from.length);
-  }
-  for (const run of lineRuns(from, a, b, starts)) {
-    if (run.toA - run.fromA === run.toB - run.fromB) {
-      for (let i = 0; i < run.toA - run.fromA; i += 1) {
-        pushNarrowed(specs, starts[run.fromA + i]!, a[run.fromA + i]!, b[run.fromB + i]!);
-      }
-      continue;
-    }
-    pushNarrowed(specs, run.from, from.slice(run.from, run.to), run.insert);
-  }
+  pushKeeping(specs, 0, from, to, liveSpans(preedits, 0, from.length));
   return ChangeSet.of(specs, from.length);
 }
 
 /// `change` over `oldDoc` with each of its hunks narrowed by `textChange`
-/// on its own. The text a change keeps between two hunks may hold a live
-/// preedit, and a diff of the whole text would fold the two hunks and the
-/// preedit between them into one replacement.
-export function narrowPerHunk(change: ChangeSet, oldDoc: Text): ChangeSet {
+/// on its own, keeping the `preedits` (spans of `oldDoc`) each hunk holds.
+/// The text a change keeps between two hunks may hold a live preedit, and a
+/// diff of the whole text would fold the two hunks and the preedit between
+/// them into one replacement. A hunk that holds no preedit costs what it
+/// did without them.
+export function narrowPerHunk(change: ChangeSet, oldDoc: Text, preedits: readonly Span[] = []): ChangeSet {
   const specs: Spec[] = [];
   change.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
-    textChange(oldDoc.sliceString(fromA, toA), inserted.toString()).iterChanges((from, to, _fb, _tb, insert) => {
-      specs.push({ from: fromA + from, to: fromA + to, insert: insert.toString() });
-    });
+    const a = oldDoc.sliceString(fromA, toA);
+    const b = inserted.toString();
+    if (a.includes("\r") || b.includes("\r")) throw new TypeError("textChange: text holds a carriage return");
+    pushKeeping(specs, fromA, a, b, liveSpans(preedits, fromA, toA));
   });
   return ChangeSet.of(specs, oldDoc.length);
+}
+
+/// The spans that hold characters of `[from, to)`, cut to it and shifted to
+/// start at `from`, in order, with overlapping spans joined.
+function liveSpans(spans: readonly Span[], from: number, to: number): Span[] {
+  const cut: Span[] = [];
+  for (const s of spans) {
+    const lo = Math.max(s.from, from);
+    const hi = Math.min(s.to, to);
+    if (hi > lo) cut.push({ from: lo - from, to: hi - from });
+  }
+  cut.sort((x, y) => x.from - y.from);
+  const out: Span[] = [];
+  for (const s of cut) {
+    const last = out[out.length - 1];
+    if (last !== undefined && s.from <= last.to) last.to = Math.max(last.to, s.to);
+    else out.push({ ...s });
+  }
+  return out;
+}
+
+/// Adds to `specs` the change of `a`, found at `at`, into `b`, line by line
+/// as `textChange` describes it.
+function pushLines(specs: Spec[], at: number, a: string, b: string): void {
+  const linesA = a.split("\n");
+  const linesB = b.split("\n");
+  const starts = lineStarts(linesA);
+  if (linesA.length === linesB.length) {
+    for (let i = 0; i < linesA.length; i += 1) pushNarrowed(specs, at + starts[i]!, linesA[i]!, linesB[i]!);
+    return;
+  }
+  for (const run of lineRuns(a, linesA, linesB, starts)) {
+    if (run.toA - run.fromA === run.toB - run.fromB) {
+      for (let i = 0; i < run.toA - run.fromA; i += 1) {
+        pushNarrowed(specs, at + starts[run.fromA + i]!, linesA[run.fromA + i]!, linesB[run.fromB + i]!);
+      }
+      continue;
+    }
+    pushNarrowed(specs, at + run.from, a.slice(run.from, run.to), run.insert);
+  }
+}
+
+/// `pushLines`, with `preedits` (spans of `a`, in order, apart) mapped as
+/// `textChange` describes.
+function pushKeeping(specs: Spec[], at: number, a: string, b: string, preedits: readonly Span[]): void {
+  if (preedits.length === 0) {
+    pushLines(specs, at, a, b);
+    return;
+  }
+  const base: Spec[] = [];
+  pushLines(base, 0, a, b);
+  const hit = preedits.filter((p) => base.some((s) => s.insert !== "" && s.from < p.to && s.to > p.from));
+  if (hit.length === 0) {
+    for (const s of base) specs.push({ from: at + s.from, to: at + s.to, insert: s.insert });
+    return;
+  }
+  for (const p of hit) {
+    const text = a.slice(p.from, p.to);
+    const k = onlyIndexOf(b, text);
+    if (k === null || splitsPair(a, p.from) || splitsPair(a, p.to) || splitsPair(b, k) || splitsPair(b, k + text.length)) continue;
+    pushKeeping(specs, at, a.slice(0, p.from), b.slice(0, k), preedits.filter((q) => q.to <= p.from));
+    const after = preedits.filter((q) => q.from >= p.to).map((q) => ({ from: q.from - p.to, to: q.to - p.to }));
+    pushKeeping(specs, at + p.to, a.slice(p.to), b.slice(k + text.length), after);
+    return;
+  }
+  for (const s of absorbed(base, a, b, hit)) specs.push({ from: at + s.from, to: at + s.to, insert: s.insert });
+}
+
+/// Where `text` occurs in `s` when it occurs there exactly once, counting
+/// overlapping occurrences; null otherwise.
+function onlyIndexOf(s: string, text: string): number | null {
+  const first = s.indexOf(text);
+  if (first < 0 || s.indexOf(text, first + 1) >= 0) return null;
+  return first;
+}
+
+/// `base` (the change of `a` into `b`, in order) widened so that each of
+/// `spans` lies inside one replacement: every hunk of `base` that meets a
+/// span, or touches the replacement it grows into, joins it, and the
+/// replacement takes the text of `b` that `base` gives that range. Every
+/// span meets a hunk, and the hunks of `base` never touch, so the
+/// replacement covers only the spans and the hunks they meet; another
+/// preedit it reaches loses there only characters `base` deletes.
+function absorbed(base: readonly Spec[], a: string, b: string, spans: readonly Span[]): Spec[] {
+  const items: { from: number; to: number; hunk: Spec | null }[] = [
+    ...base.map((s) => ({ from: s.from, to: s.to, hunk: s })),
+    ...spans.map((p) => ({
+      from: splitsPair(a, p.from) ? p.from - 1 : p.from,
+      to: splitsPair(a, p.to) ? p.to + 1 : p.to,
+      hunk: null,
+    })),
+  ];
+  items.sort((x, y) => x.from - y.from || x.to - y.to);
+  const out: Spec[] = [];
+  // How much longer `b` is than `a` before the region being built.
+  let shift = 0;
+  let region: { from: number; to: number; grow: number; spans: number; hunks: Spec[] } | null = null;
+  const close = (): void => {
+    if (region === null) return;
+    if (region.spans === 0 && region.hunks.length === 1) out.push(region.hunks[0]!);
+    else {
+      const start = region.from + shift;
+      out.push({ from: region.from, to: region.to, insert: b.slice(start, start + region.to - region.from + region.grow) });
+    }
+    shift += region.grow;
+    region = null;
+  };
+  for (const item of items) {
+    if (region !== null && item.from <= region.to) region.to = Math.max(region.to, item.to);
+    else {
+      close();
+      region = { from: item.from, to: item.to, grow: 0, spans: 0, hunks: [] };
+    }
+    if (item.hunk === null) region.spans += 1;
+    else {
+      region.hunks.push(item.hunk);
+      region.grow += item.hunk.insert.length - (item.hunk.to - item.hunk.from);
+    }
+  }
+  close();
+  return out;
 }
 
 /// Whether `change` only deletes: no hunk inserts any text.

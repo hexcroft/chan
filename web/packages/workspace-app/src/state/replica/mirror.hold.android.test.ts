@@ -17,7 +17,7 @@ vi.hoisted(() => {
 
 import { insertNewline } from "@codemirror/commands";
 import { EditorState, type Extension } from "@codemirror/state";
-import { EditorView, keymap } from "@codemirror/view";
+import { EditorView, ViewPlugin, keymap, type ViewUpdate } from "@codemirror/view";
 import { flushSync, mount, unmount, type ComponentProps } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, type MockInstance } from "vitest";
 
@@ -32,9 +32,11 @@ vi.mock("../../api/client", async (importOriginal) => {
   };
 });
 
+import { pendingTimers } from "../../__tests__/fakeTimers";
 import { installEditorDom } from "../../__tests__/wysiwyg";
 import Source from "../../editor/Source.svelte";
 import Wysiwyg from "../../editor/Wysiwyg.svelte";
+import { cmDrainInput } from "./cmInput";
 import { createMirror, type Mirror } from "./mirror";
 import { loadReplica } from "./replica";
 
@@ -144,8 +146,10 @@ function androidKey(view: EditorView, key: string, keyCode: number): void {
   view.contentDOM.dispatchEvent(event);
 }
 
-function observerOf(view: EditorView): { delayedFlush: number; delayedAndroidKey: unknown; pendingRecords(): unknown[] } {
-  return (view as unknown as { observer: { delayedFlush: number; delayedAndroidKey: unknown; pendingRecords(): unknown[] } }).observer;
+type Observer = { delayedFlush: number; delayedAndroidKey: unknown; flushingAndroidKey: number; pendingRecords(): unknown[] };
+
+function observerOf(view: EditorView): Observer {
+  return (view as unknown as { observer: Observer }).observer;
 }
 
 async function frame(): Promise<void> {
@@ -274,4 +278,157 @@ describe("Android composition hold", () => {
     expect(view.state.doc.toString()).toBe("ZabX\nc");
     expect(hub.lagOf(view)).toBeNull();
   });
+});
+
+describe("Android input read before a view goes", () => {
+  for (const kind of ["Source", "Wysiwyg"] as const) {
+    test(`a commit CodeMirror would read at the next frame reaches T when the ${kind} editor is replaced first`, async () => {
+      const hub = newHub("abc");
+      const sibling = open(hub);
+      const view = await openAs(kind, hub);
+      view.dispatch({ selection: { anchor: 2 } });
+      await startPreedit(view, "abnihc");
+      expect(view.composing).toBe(true);
+      sibling.dispatch({ changes: { from: 0, insert: "Z" } });
+      commitInDom(view, `ab${N}c`, N);
+      expect(observerOf(view).delayedFlush).toBeGreaterThanOrEqual(0);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(hub.busy()).toBe(true);
+
+      // A mode switch: the editor goes before its frame, and the other
+      // editor opens on T.
+      await unmount(mounted.pop()!);
+      expect(hub.text()).toBe(`Zab${N}c`);
+      await openAs(kind === "Source" ? "Wysiwyg" : "Source", hub);
+      await frame();
+      await frame();
+      expectInStep(hub, `Zab${N}c`);
+      expect(hub.text().split(N)).toHaveLength(2);
+    });
+  }
+
+  test("a plain view destroyed with a commit unread hands it to T and leaves no timer", async () => {
+    const hub = newHub("abc");
+    const view = open(hub);
+    view.dispatch({ selection: { anchor: 2 } });
+    await startPreedit(view, "abnihc");
+    commitInDom(view, `ab${N}c`, N);
+    expect(observerOf(view).delayedFlush).toBeGreaterThanOrEqual(0);
+    view.destroy();
+    views = views.filter((v) => v !== view);
+    expect(hub.views()).toEqual([]);
+    expect(hub.text()).toBe(`ab${N}c`);
+    expect(pendingTimers()).toBe(0);
+  });
+
+  test("the input a destroyed view reads reaches every other plugin before that plugin goes", async () => {
+    const hub = newHub("abc");
+    const seen: string[] = [];
+    let gone = false;
+    // Listed before the hub's extension, so at the same precedence it would
+    // be destroyed before the hub's plugin reads the view's input.
+    const watcher = ViewPlugin.define(() => ({
+      update(u: ViewUpdate): void {
+        if (u.docChanged) seen.push(gone ? "after its destroy" : u.state.doc.toString());
+      },
+      destroy(): void {
+        gone = true;
+      },
+    }));
+    const view = open(hub, watcher);
+    view.dispatch({ selection: { anchor: 2 } });
+    await startPreedit(view, "abnihc");
+    seen.length = 0;
+    commitInDom(view, `ab${N}c`, N);
+    view.destroy();
+    views = views.filter((v) => v !== view);
+    expect(seen).toEqual([`ab${N}c`]);
+    expect(hub.text()).toBe(`ab${N}c`);
+  });
+
+  test("drainInput reads a deferred commit at once and sends it to T and the other views", async () => {
+    const hub = newHub("abc");
+    const sibling = open(hub);
+    const view = open(hub);
+    view.dispatch({ selection: { anchor: 2 } });
+    await startPreedit(view, "abnihc");
+    sibling.dispatch({ changes: { from: 0, insert: "Z" } });
+    commitInDom(view, `ab${N}c`, N);
+    expect(observerOf(view).delayedFlush).toBeGreaterThanOrEqual(0);
+
+    hub.drainInput();
+    expect(observerOf(view).delayedFlush).toBe(-1);
+    expect(view.state.doc.toString()).toBe(`ab${N}c`);
+    expect(hub.text()).toBe(`Zab${N}c`);
+    expect(sibling.state.doc.toString()).toBe(`Zab${N}c`);
+
+    await frame();
+    await frame();
+    expectInStep(hub, `Zab${N}c`);
+    expect(hub.text().split(N)).toHaveLength(2);
+  });
+
+  test("a delayed Enter the DOM never showed runs once when drained", async () => {
+    const hub = newHub("ab");
+    const view = open(hub, keymap.of([{ key: "Enter", run: insertNewline }]));
+    view.dispatch({ selection: { anchor: 2 } });
+    androidKey(view, "Enter", 13);
+    expect(observerOf(view).delayedAndroidKey).not.toBeNull();
+
+    cmDrainInput(view);
+    expect(observerOf(view).delayedAndroidKey).toBeNull();
+    expect(observerOf(view).flushingAndroidKey).toBe(-1);
+    expect(view.state.doc.toString()).toBe("ab\n");
+    expect(hub.text()).toBe("ab\n");
+
+    await frame();
+    await frame();
+    expectInStep(hub, "ab\n");
+  });
+
+  test("a delayed Enter whose effect is in the DOM is read once when drained", async () => {
+    const hub = newHub("abc");
+    const view = open(hub, keymap.of([{ key: "Enter", run: insertNewline }]));
+    view.dispatch({ selection: { anchor: 2 } });
+    androidKey(view, "Enter", 13);
+    const line = view.contentDOM.querySelector(".cm-line")!;
+    lineText(view).data = "abX";
+    const next = document.createElement("div");
+    next.className = "cm-line";
+    next.textContent = "c";
+    line.after(next);
+
+    cmDrainInput(view);
+    expect(observerOf(view).delayedAndroidKey).toBeNull();
+    expect(view.state.doc.toString()).toBe("abX\nc");
+
+    await frame();
+    await frame();
+    expectInStep(hub, "abX\nc");
+  });
+});
+
+describe("unread input after a composition end that left CodeMirror's flag set", () => {
+  // A commit whose text equals the preedit gives CodeMirror nothing to
+  // apply, so its flag for the end's change stays set after its frame read.
+  for (const yielded of [false, true]) {
+    test(`input typed next is read and lands over a held prefix${yielded ? ", with a microtask before the prefix" : ""}`, async () => {
+      const hub = newHub("abc");
+      const sibling = open(hub);
+      const view = open(hub);
+      view.dispatch({ selection: { anchor: 2 } });
+      await startPreedit(view, "abnihc");
+      commitInDom(view, "abnihc", "nih");
+      await vi.advanceTimersByTimeAsync(120);
+      expect(observerOf(view).delayedFlush).toBe(-1);
+      expect((view as unknown as { inputState: { compositionPendingChange: boolean } }).inputState.compositionPendingChange).toBe(true);
+
+      lineText(view).data = "abnihXc";
+      if (yielded) await Promise.resolve();
+      sibling.dispatch({ changes: { from: 0, insert: "Z" } });
+      await vi.advanceTimersByTimeAsync(150);
+      expectInStep(hub, "ZabnihXc");
+      expect(hub.busy()).toBe(false);
+    });
+  }
 });

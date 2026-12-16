@@ -8,10 +8,23 @@ import { history, historyField, undo } from "@codemirror/commands";
 import { ChangeSet, EditorState, type ChangeSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
+import { pendingTimers } from "../../__tests__/fakeTimers";
 import { removeTrailingWhitespace, stripTrailingWhitespaceText } from "../../editor/tools";
 import { deletesOnly, lineChange } from "./lines";
 import { createMirror, type Mirror } from "./mirror";
-import { loadReplica, queueOf, type Replica, type Step } from "./replica";
+import {
+  applyReset,
+  beginAttach,
+  buildPushBatch,
+  loadReplica,
+  noteDetached,
+  noteHello,
+  queueOf,
+  receiveUpdates,
+  type Replica,
+  type Step,
+} from "./replica";
+import type { UpdateJson } from "./wire";
 
 // jsdom has no layout; CodeMirror measures text at each frame.
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -315,5 +328,279 @@ describe("file installs", () => {
     expect(hub.install(replicaOf("ab", "reload"), BUDGET)).toBe("applied");
     expectInStep(hub, "ab");
     expect(view.state.field(historyField, false)).toBeUndefined();
+  });
+});
+
+describe("a preedit the server holds, then its line replaced whole", () => {
+  type Composing = { hub: Mirror; composing: EditorView; ime: { composing: boolean } };
+
+  /// A hub on `ab` attached to its server, a view composing `nih` at 1, and
+  /// that preedit pushed: T is `anihb`.
+  function pushed(): { v: Composing; updates: UpdateJson[] } {
+    const { hub } = newHub("ab");
+    hub.applyStep(beginAttach(hub.replica()));
+    hub.applyStep(noteHello(hub.replica(), ["lineage"]));
+    hub.applyStep(applyReset(hub.replica(), { type: "snapshot", epoch: "L", version: 0, reset: "first", landed: 0, doc: "ab" }));
+    const composing = open(hub);
+    const ime = seam(composing);
+    ime.composing = true;
+    edit(composing, { from: 1, insert: "nih" }, "input.type.compose");
+    const sent = buildPushBatch(hub.replica());
+    expect(sent.batch?.updates).toHaveLength(1);
+    hub.applyStep(sent);
+    return { v: { hub, composing, ime }, updates: sent.batch!.updates };
+  }
+
+  const ARRIVALS: Array<[string, (v: Composing, updates: UpdateJson[], line: string) => void]> = [
+    [
+      "after its echo, a peer's whole-line update",
+      (v, updates, line) => {
+        v.hub.applyStep(receiveUpdates(v.hub.replica(), { type: "updates", epoch: "L", version: 0, updates }));
+        expect(queueOf(v.hub.replica())).toHaveLength(0);
+        v.hub.applyStep(receiveUpdates(v.hub.replica(), {
+          type: "updates",
+          epoch: "L",
+          version: 1,
+          updates: [{ clientID: "$disk", changes: [[5, line]] }],
+        }));
+      },
+    ],
+    [
+      "with its echo lost, a gap snapshot that says it landed",
+      (v, _updates, line) => {
+        v.hub.applyStep(noteDetached(v.hub.replica()));
+        v.hub.applyStep(beginAttach(v.hub.replica()));
+        v.hub.applyStep(noteHello(v.hub.replica(), ["lineage"]));
+        const reset = applyReset(v.hub.replica(), { type: "snapshot", epoch: "L", version: 515, reset: "gap", landed: 1, doc: line });
+        expect(reset.outcome).toBe("adopted");
+        v.hub.applyStep(reset);
+      },
+    ],
+  ];
+
+  for (const [arrival, arrive] of ARRIVALS) {
+    // `Zanihb` changes only the line's start; `ZanihbX` changes both ends,
+    // so the line's one hunk holds the preedit.
+    for (const right of ["", "X"]) {
+      for (const [ending, commit] of [["commit", J], ["cancel", ""]] as const) {
+        test(`${arrival} to Zanihb${right} keeps the preedit in place: ${ending} gives Za${commit === "" ? "" : "<J>"}b${right}`, async () => {
+          const { v, updates } = pushed();
+          arrive(v, updates, `Zanihb${right}`);
+          expect(v.hub.text()).toBe(`Zanihb${right}`);
+          const lag = v.hub.lagOf(v.composing);
+          expect(lag?.toJSON()).toEqual(right === "" ? [[0, "Z"], 5] : [[0, "Z"], 5, [0, "X"]]);
+          await end(v, 1, 4, commit);
+          expectInStep(v.hub, `Za${commit}b${right}`);
+        });
+      }
+    }
+  }
+});
+
+describe("a whole-line update whose text tells no preedit occurrence apart", () => {
+  // The preedit's text twice in the new line, or gone from it with only its
+  // middle replaced: the update replaces the whole preedit, so the commit
+  // lands beside the server's text, adds no copy of the preedit, and a
+  // cancel leaves exactly the server's text.
+  const CASES: Array<[string, string, string, string]> = [
+    ["the preedit's text twice", "nihZanihbX ", `nihZanihbX${J} `, "nihZanihbX "],
+    ["a character inside the preedit replaced", "anXhb ", `anXh${J}b `, "anXhb "],
+  ];
+  for (const [name, line, committed, cancelled] of CASES) {
+    for (const [ending, commit, expected] of [["commit", J, committed], ["cancel", "", cancelled]] as const) {
+      test(`${name}: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+        const v = composeInto("ab ", 1);
+        v.hub.applyStep(stepTo(line, lineChange("anihb ", line)));
+        expect(v.hub.text()).toBe(line);
+        await end(v, 1, 4, commit);
+        expectInStep(v.hub, expected);
+        expect(v.hub.text().split("nih").length).toBe(line.split("nih").length);
+      });
+    }
+  }
+});
+
+describe("the timed window when CodeMirror's internals are missing", () => {
+  test("closes on an idle hub after two frames and 50 ms, so a write that inserts applies", async () => {
+    const { hub } = newHub("abc");
+    const view = open(hub);
+    delete (view as unknown as { inputState: Record<string, unknown> }).inputState.pendingIOSKey;
+    const ime = seam(view);
+    ime.composing = true;
+    edit(view, { from: 3, insert: "a" });
+    ime.composing = false;
+    expect(hub.busy()).toBe(true);
+    expect(hub.lagOf(view)).toBeNull();
+
+    for (const busy of [true, true, false]) {
+      await vi.advanceTimersByTimeAsync(17);
+      expect(hub.busy()).toBe(busy);
+    }
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(pendingTimers()).toBe(0);
+    expect(hub.personWrite("abcad")).toBe("applied");
+    expectInStep(hub, "abcad");
+  });
+
+  test("stops counting when the view leaves", () => {
+    const { hub } = newHub("abc");
+    const view = open(hub);
+    delete (view as unknown as { inputState: Record<string, unknown> }).inputState.pendingIOSKey;
+    const ime = seam(view);
+    ime.composing = true;
+    edit(view, { from: 3, insert: "a" });
+    ime.composing = false;
+    expect(hub.busy()).toBe(true);
+    expect(pendingTimers()).toBeGreaterThan(0);
+    view.destroy();
+    views = views.filter((v) => v !== view);
+    expect(pendingTimers()).toBe(0);
+  });
+});
+
+describe("a strip of one line that a line separator splits, while composing", () => {
+  // U+2028 ends a line for the strip's pattern but not for CodeMirror, so
+  // the strip deletes two runs of one editor line around the preedit.
+  const LS = "\u2028";
+  for (const [ending, commit] of [["commit", J], ["cancel", ""]] as const) {
+    test(`as a whole-text write, keeps the preedit and deletes only the two runs: ${ending}`, async () => {
+      const v = composeInto(`a ${LS}b `, 3);
+      expect(v.hub.text()).toBe(`a ${LS}nihb `);
+      const stripped = stripTrailingWhitespaceText(v.hub.text());
+      expect(stripped).toBe(`a${LS}nihb`);
+      expect(v.hub.personWrite(stripped)).toBe("applied");
+      expect(queueOf(v.hub.replica()).at(-1)!.changes.toJSON()).toEqual([1, [1], 5, [1]]);
+      expect(v.hub.text()).toBe(`a${LS}nihb`);
+      await end(v, 3, 6, commit);
+      expectInStep(v.hub, `a${LS}${commit}b`);
+    });
+  }
+});
+
+describe("a change built by the person", () => {
+  const LS = "\u2028";
+  /// The ranges of the strip's two runs in `a <LS>nihb `.
+  const runs = (): ChangeSet => ChangeSet.of([{ from: 1, to: 2 }, { from: 7, to: 8 }], 8);
+
+  test("while composing, deleting the runs beside the preedit applies to the hub and every view", async () => {
+    const v = composeInto(`a ${LS}b `, 3);
+    const sibling = v.hub.views()[0]!;
+    expect(v.hub.personChange(runs())).toBe("applied");
+    expect(v.hub.text()).toBe(`a${LS}nihb`);
+    expect(sibling.state.doc.toString()).toBe(`a${LS}nihb`);
+    expect(v.hub.lagOf(v.composing)!.apply(v.composing.state.doc).toString()).toBe(`a${LS}nihb`);
+    // The composition ends with the preedit as typed.
+    v.ime.composing = false;
+    await release();
+    expectInStep(v.hub, `a${LS}nihb`);
+  });
+
+  for (const [ending, commit] of [["commit", J], ["cancel", ""]] as const) {
+    test(`while composing, the deleted runs and the composition's ${ending} both land`, async () => {
+      const v = composeInto(`a ${LS}b `, 3);
+      expect(v.hub.personChange(runs())).toBe("applied");
+      await end(v, 3, 6, commit);
+      expectInStep(v.hub, `a${LS}${commit}b`);
+    });
+  }
+
+  test("while composing, a change that inserts changes nothing", async () => {
+    const v = composeInto("ab ", 1);
+    const queued = queueOf(v.hub.replica()).length;
+    expect(v.hub.personChange(ChangeSet.of([{ from: 5, to: 6 }, { from: 6, insert: "x" }], 6))).toBe("refused");
+    expect(v.hub.text()).toBe("anihb ");
+    expect(queueOf(v.hub.replica())).toHaveLength(queued);
+    await end(v, 1, 4, J);
+    expectInStep(v.hub, `a${J}b `);
+  });
+
+  test("while composing, a deletion of a preedit character changes nothing", async () => {
+    const v = composeInto("ab ", 1);
+    const queued = queueOf(v.hub.replica()).length;
+    expect(v.hub.personChange(ChangeSet.of([{ from: 3, to: 6 }], 6))).toBe("refused");
+    expect(v.hub.text()).toBe("anihb ");
+    expect(queueOf(v.hub.replica())).toHaveLength(queued);
+    await end(v, 1, 4, J);
+    expectInStep(v.hub, `a${J}b `);
+  });
+
+  test("with no view busy, it is an ordinary edit of the owner view, in its history", () => {
+    const { hub, texts } = newHub("one two ");
+    const other = open(hub);
+    const owner = open(hub);
+    expect(hub.personChange(ChangeSet.of([{ from: 3, to: 4, insert: "_" }, { from: 7, to: 8 }], 8))).toBe("applied");
+    expectInStep(hub, "one_two");
+    expect(texts).toEqual(["one_two"]);
+    expect(undo(other)).toBe(false);
+    expect(undo(owner)).toBe(true);
+    expectInStep(hub, "one two ");
+  });
+
+  test("text another view types at a preedit's edges is not part of it", async () => {
+    const v = composeInto("ab", 1);
+    const sibling = v.hub.views()[0]!;
+    edit(sibling, { from: 1, insert: "<" });
+    edit(sibling, { from: 5, insert: ">" });
+    expect(v.hub.text()).toBe("a<nih>b");
+    expect(v.hub.personChange(ChangeSet.of([{ from: 1, to: 2 }, { from: 5, to: 6 }], 7))).toBe("applied");
+    expect(v.hub.text()).toBe("anihb");
+    await end(v, 1, 4, J);
+    expectInStep(v.hub, `a${J}b`);
+  });
+
+  test("text a composition wrote and the view has read is no longer held off from deletion", async () => {
+    const { hub } = newHub("ab ");
+    // Opened first, so `busy()` stops at it before reading the other.
+    const other = open(hub);
+    const done = open(hub);
+    const doneIme = seam(done);
+    const otherIme = seam(other);
+    doneIme.composing = true;
+    edit(done, { from: 1, insert: "nih" }, "input.type.compose");
+    otherIme.composing = true;
+    edit(other, { from: 6, insert: "ka" }, "input.type.compose");
+    edit(done, { from: 1, to: 4, insert: J }, "input.type.compose");
+    doneIme.composing = false;
+    // The commit is read and the held `ka` released; `other` still composes.
+    await release();
+    expect(hub.lagOf(done)).toBeNull();
+    expect(hub.text()).toBe(`a${J}b ka`);
+
+    expect(hub.personChange(ChangeSet.of([{ from: 1, to: 3 }], 7))).toBe("applied");
+    expect(hub.text()).toBe("ab ka");
+    // `other` still shows `anihb ka` behind its lag; its cancel removes `ka`.
+    edit(other, { from: 6, to: 8, insert: "" }, "input.type.compose");
+    otherIme.composing = false;
+    await release();
+    expectInStep(hub, "ab ");
+  });
+
+  test("a new composition in the same view keeps only its own text as its preedit", async () => {
+    const { hub } = newHub("ab");
+    const view = open(hub);
+    const ime = seam(view);
+    ime.composing = true;
+    edit(view, { from: 1, insert: "nih" }, "input.type.compose");
+    edit(view, { from: 1, to: 4, insert: J }, "input.type.compose");
+    ime.composing = false;
+    edit(view, { from: 4, insert: " " });
+    ime.composing = true;
+    edit(view, { from: 5, insert: "ka" }, "input.type.compose");
+    expect(hub.text()).toBe(`a${J}b ka`);
+
+    // The line replaced whole: the first commit's text gone, `ka` kept once.
+    hub.applyStep(stepTo(`QaXb kaZ`, lineChange(`a${J}b ka`, "QaXb kaZ")));
+    expect(hub.lagOf(view)?.toJSON()).toEqual([[3, "QaX"], 4, [0, "Z"]]);
+    await end({ hub, composing: view, ime }, 5, 7, "KA");
+    expectInStep(hub, "QaXb KAZ");
+  });
+
+  test("a retired hub refuses it, and a change over another length throws", () => {
+    const { hub } = newHub("abc");
+    open(hub);
+    expect(() => hub.personChange(ChangeSet.of([{ from: 0, to: 1 }], 4))).toThrow(RangeError);
+    hub.retire();
+    expect(hub.personChange(ChangeSet.of([{ from: 0, to: 1 }], 3))).toBe("refused");
+    expect(hub.text()).toBe("abc");
   });
 });

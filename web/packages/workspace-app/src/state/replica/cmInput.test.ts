@@ -1,9 +1,18 @@
 // @vitest-environment jsdom
 
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { EditorState } from "@codemirror/state";
-import { EditorView } from "@codemirror/view";
-import { cmInputPending, cmInternalsFound, newInputWatch, noteComposing, noteFrame, type InputWatch } from "./cmInput";
+import { EditorState, type Extension } from "@codemirror/state";
+import { EditorView, ViewPlugin } from "@codemirror/view";
+import {
+  cmDrainInput,
+  cmInputPending,
+  cmInternalsFound,
+  fallbackCounting,
+  newInputWatch,
+  noteComposing,
+  noteFrame,
+  type InputWatch,
+} from "./cmInput";
 
 // jsdom has no layout; CodeMirror measures text at each frame.
 Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
@@ -17,10 +26,10 @@ interface Methods {
 
 const mounted: { view: EditorView; parent: HTMLElement }[] = [];
 
-function mount(doc = "abc"): EditorView {
+function mount(doc = "abc", extensions: Extension = []): EditorView {
   const parent = document.createElement("div");
   document.body.append(parent);
-  const view = new EditorView({ state: EditorState.create({ doc }), parent });
+  const view = new EditorView({ state: EditorState.create({ doc, extensions }), parent });
   mounted.push({ view, parent });
   return view;
 }
@@ -84,6 +93,13 @@ const ALL_FOUND = {
   flushSoon: true,
   pendingIOSKey: true,
   compositionPendingChange: true,
+  flush: true,
+  forceFlush: true,
+  clearDelayedAndroidKey: true,
+  lastKeyCode: true,
+  lastKeyTime: true,
+  destroyed: true,
+  updateState: true,
 };
 
 describe("CodeMirror internals on the locked package", () => {
@@ -102,6 +118,14 @@ describe("CodeMirror internals on the locked package", () => {
     expect(input.pendingIOSKey).toBeUndefined();
     expect(input.compositionPendingChange).toBe(false);
     expect((observer as unknown as Methods).pendingRecords()).toEqual([]);
+    expect(typeof observer.flush).toBe("function");
+    expect(typeof observer.forceFlush).toBe("function");
+    expect(typeof observer.clearDelayedAndroidKey).toBe("function");
+    expect(input.lastKeyCode).toBe(0);
+    expect(input.lastKeyTime).toBe(0);
+    const loose = view as unknown as Fields;
+    expect(loose.destroyed).toBe(false);
+    expect(loose.updateState).toBe(0);
   });
 });
 
@@ -193,6 +217,145 @@ describe("cmInputPending", () => {
       input.compositionPendingChange = false;
     }
   });
+
+  test("records an end's own microtask reads are left to it", async () => {
+    const view = mount("abc");
+    const observer = observerOf(view) as unknown as Methods & { flush(): void };
+    const flushSoon = vi.spyOn(observer, "flushSoon");
+    typeIntoDom(view, "X");
+    inputOf(view).compositionPendingChange = true;
+    // CodeMirror's flush for the end, queued as its compositionend queues it.
+    void Promise.resolve().then(() => observer.flush());
+
+    expect(cmInputPending(view, newInputWatch(), 0)).toBe(true);
+    await Promise.resolve();
+    expect(view.state.doc.toString()).toBe("abcX");
+    expect(flushSoon).not.toHaveBeenCalled();
+    expect(observerOf(view).delayedFlush).toBe(-1);
+  });
+
+  test("records taken while a stale end flag is set are read at the next frame", async () => {
+    const view = mount("abc");
+    const flushSoon = vi.spyOn(observerOf(view) as unknown as Methods, "flushSoon");
+    typeIntoDom(view, "X");
+    // Left set by an earlier end that brought no change, with no flush queued.
+    inputOf(view).compositionPendingChange = true;
+
+    expect(cmInputPending(view, newInputWatch(), 0)).toBe(true);
+    expect(flushSoon).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(flushSoon).toHaveBeenCalledTimes(1);
+    expect(observerOf(view).delayedFlush).not.toBe(-1);
+
+    await nextFrame();
+    expect(view.state.doc.toString()).toBe("abcX");
+    expect(cmInputPending(view, newInputWatch(), 0)).toBe(false);
+  });
+
+  test("records taken while a stale end flag is set schedule nothing once the view is destroyed", async () => {
+    const view = mount("abc");
+    const flushSoon = vi.spyOn(observerOf(view) as unknown as Methods, "flushSoon");
+    typeIntoDom(view, "X");
+    inputOf(view).compositionPendingChange = true;
+    expect(cmInputPending(view, newInputWatch(), 0)).toBe(true);
+    view.destroy();
+    await Promise.resolve();
+    expect(flushSoon).not.toHaveBeenCalled();
+  });
+});
+
+describe("cmDrainInput", () => {
+  test("reads unread DOM input into the state at once", () => {
+    const view = mount("abc");
+    typeIntoDom(view, "X");
+    cmDrainInput(view);
+    expect(view.state.doc.toString()).toBe("abcX");
+    expect(observerOf(view).delayedFlush).toBe(-1);
+    expect((observerOf(view) as unknown as Methods).pendingRecords()).toEqual([]);
+  });
+
+  test("reads input held for a frame flush at once, and cancels that flush", () => {
+    const view = mount("abc");
+    typeIntoDom(view, "X");
+    (observerOf(view) as unknown as Methods).flushSoon();
+    expect(observerOf(view).delayedFlush).not.toBe(-1);
+    cmDrainInput(view);
+    expect(view.state.doc.toString()).toBe("abcX");
+    expect(observerOf(view).delayedFlush).toBe(-1);
+  });
+
+  test("dispatches nothing when nothing waits", () => {
+    const view = mount("abc");
+    const state = view.state;
+    cmDrainInput(view);
+    expect(view.state).toBe(state);
+  });
+
+  test("does nothing to a destroyed view", () => {
+    const view = mount("abc");
+    typeIntoDom(view, "X");
+    view.destroy();
+    const state = view.state;
+    expect(() => cmDrainInput(view)).not.toThrow();
+    expect(view.state).toBe(state);
+  });
+
+  test("does nothing inside the view's own update", () => {
+    let drainDuringUpdate = false;
+    const outcomes: string[] = [];
+    const view = mount("abc", ViewPlugin.define((v) => ({
+      update(): void {
+        if (!drainDuringUpdate) return;
+        drainDuringUpdate = false;
+        typeIntoDom(v, "X");
+        try {
+          cmDrainInput(v);
+          outcomes.push(v.state.doc.toString());
+        } catch (err) {
+          outcomes.push(String(err));
+        }
+      },
+    })));
+    drainDuringUpdate = true;
+    view.dispatch({ selection: { anchor: 1 } });
+    expect(outcomes).toEqual(["abc"]);
+  });
+
+  test("does nothing when an internal it needs is missing", () => {
+    const view = mount("abc");
+    const observer = observerOf(view);
+    observer.forceFlush = undefined;
+    try {
+      expect(cmInternalsFound(view)).toEqual({ ...ALL_FOUND, forceFlush: false });
+      typeIntoDom(view, "X");
+      cmDrainInput(view);
+      expect(view.state.doc.toString()).toBe("abc");
+    } finally {
+      delete observer.forceFlush;
+    }
+  });
+});
+
+describe("fallbackCounting", () => {
+  test("asks for frames after an end only while an internal is missing and two frames are not yet counted", () => {
+    const view = mount();
+    const watch = newInputWatch();
+    endComposition(view, watch, 1000);
+    expect(fallbackCounting(view, watch)).toBe(false);
+
+    const input = inputOf(view);
+    delete input.pendingIOSKey;
+    try {
+      expect(fallbackCounting(view, newInputWatch())).toBe(false);
+      expect(fallbackCounting(view, watch)).toBe(true);
+      noteFrame(watch);
+      expect(fallbackCounting(view, watch)).toBe(true);
+      noteFrame(watch);
+      expect(fallbackCounting(view, watch)).toBe(false);
+    } finally {
+      input.pendingIOSKey = undefined;
+    }
+  });
 });
 
 describe("cmInputPending with internals missing", () => {
@@ -218,6 +381,9 @@ describe("cmInputPending with internals missing", () => {
         flushingAndroidKey: false,
         pendingRecords: false,
         flushSoon: false,
+        flush: false,
+        forceFlush: false,
+        clearDelayedAndroidKey: false,
       });
       const watch = newInputWatch();
       expect(cmInputPending(view, watch, 900)).toBe(false);

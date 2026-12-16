@@ -317,6 +317,133 @@ describe("narrowPerHunk", () => {
   });
 });
 
+describe("textChange around live preedits", () => {
+  // `anihb` with the preedit `nih` at [1, 4).
+  const P = [{ from: 1, to: 4 }];
+
+  test("a line replaced whole keeps a preedit whose text it holds once, and changes each side alone", () => {
+    expect(textChange("anihb", "ZanihbX").toJSON()).toEqual([[5, "ZanihbX"]]);
+    const change = textChange("anihb", "ZanihbX", P);
+    expect(change.toJSON()).toEqual([[0, "Z"], 5, [0, "X"]]);
+    expect(change.apply(doc("anihb")).toString()).toBe("ZanihbX");
+  });
+
+  test("a preedit the narrowed change keeps whole, or only deletes from, is mapped as without it", () => {
+    for (const [from, to] of [["anihb", "Zanihb"], ["anihb", "anib"], ["anihb ", "anihb"], ["anihb", "nihb"]]) {
+      expect(textChange(from, to, P).toJSON()).toEqual(textChange(from, to).toJSON());
+    }
+  });
+
+  test.each([
+    ["absent from the new text", "anihb", "aXb", [1, [3, "X"], 1]],
+    ["absent from the new text, only its middle replaced", "anihb", "anXhb", [1, [3, "nXh"], 1]],
+    ["twice in the new text", "anihb", "nihZanihbX", [[5, "nihZanihbX"]]],
+    ["twice in the new text, overlapping", "xaay", "ZaaaX", [[4, "ZaaaX"]]],
+  ])("a preedit whose text is %s is replaced whole", (_name, from, to, json) => {
+    const spans = from === "xaay" ? [{ from: 1, to: 3 }] : P;
+    const change = textChange(from, to, spans);
+    expect(change.toJSON()).toEqual(json);
+    expect(change.apply(doc(from)).toString()).toBe(to);
+  });
+
+  test("each of two preedits is kept where its text occurs once", () => {
+    // `xniHyzkaWq` with the preedits `niH` at [1, 4) and `kaW` at [6, 9).
+    const from = "xniHyzkaWq";
+    const to = "AniHBCkaWD";
+    const change = textChange(from, to, [{ from: 1, to: 4 }, { from: 6, to: 9 }]);
+    expect(change.toJSON()).toEqual([[1, "A"], 3, [2, "BC"], 3, [1, "D"]]);
+    expect(change.apply(doc(from)).toString()).toBe(to);
+  });
+
+  test("a preedit over several lines of a hunk keeps the lines around it narrowed", () => {
+    const from = "top \nanihb\nend ";
+    const to = "top\nZanihbX\nend";
+    const change = textChange(from, to, [{ from: 6, to: 9 }]);
+    expect(change.toJSON()).toEqual([3, [1], 1, [0, "Z"], 5, [0, "X"], 4, [1]]);
+    expect(change.apply(doc(from)).toString()).toBe(to);
+  });
+
+  test("a preedit's cut that would split a surrogate pair is replaced whole", () => {
+    // The pair at [1, 3); a preedit span starting inside it.
+    const from = "a\uD83D\uDE00nb";
+    const to = "Za\uD83D\uDE00nbX";
+    const change = textChange(from, to, [{ from: 2, to: 4 }]);
+    for (const hunk of hunks(change, from)) {
+      expect(hunk.deleted).not.toMatch(LONE);
+      expect(hunk.inserted).not.toMatch(LONE);
+    }
+    expect(change.apply(doc(from)).toString()).toBe(to);
+  });
+
+  test("random texts and preedits give the new text, keep pairs whole, and never replace part of a lone preedit", () => {
+    const next = seeded(0xbeef);
+    for (let round = 0; round < 600; round += 1) {
+      const a = randomText(next, 12);
+      const b = next() < 0.5 ? randomText(next, 12) : `${randomText(next, 2)}${a}${randomText(next, 2)}`;
+      const spans: { from: number; to: number }[] = [];
+      for (let at = 0; at < a.length && spans.length < 2;) {
+        const from = at + Math.floor(next() * (a.length - at));
+        const to = from + 1 + Math.floor(next() * Math.min(3, a.length - from));
+        spans.push({ from, to });
+        at = to + 1;
+      }
+      const change = textChange(a, b, spans);
+      expect(change.apply(doc(a)).toString()).toBe(b);
+      for (const hunk of hunks(change, a)) {
+        expect(hunk.deleted).not.toMatch(LONE);
+        expect(hunk.inserted).not.toMatch(LONE);
+      }
+      // A second preedit may lose to a replacement around the first the
+      // characters the change deletes anyway; with one, the rule is whole.
+      for (const span of spans.length === 1 ? spans : []) {
+        change.iterChanges((fromA, toA, fromB, toB) => {
+          const partial = fromA < span.to && toA > span.from && (fromA > span.from || toA < span.to);
+          // A hunk that deletes some of a preedit and inserts holds all of it,
+          // give or take a pair the span's edge cut.
+          if (partial && toB > fromB) {
+            expect(fromA).toBeGreaterThanOrEqual(span.from - 1);
+            expect(toA).toBeLessThanOrEqual(span.to + 1);
+            expect(fromA <= span.from || toA >= span.to).toBe(true);
+          }
+        });
+      }
+    }
+  });
+
+  test("a 2 MiB line replaced whole around a preedit is mapped in time linear in its length", () => {
+    const half = "lorem ipsum dolor sit amet ".repeat(40_000);
+    const from = `${half}nih${half}`;
+    expect(from.length).toBeGreaterThan(2_000_000);
+    const at = half.length;
+    const unique = textChange(from, `Z${from}X`, [{ from: at, to: at + 3 }]);
+    expect(unique.toJSON()).toEqual([[0, "Z"], from.length, [0, "X"]]);
+    const twice = textChange(from, `Z${from}nihX`, [{ from: at, to: at + 3 }]);
+    expect(twice.apply(Text.of([from])).toString()).toBe(`Z${from}nihX`);
+    const engine = ChangeSet.of([{ from: 0, to: from.length, insert: `Z${from}X` }], from.length);
+    expect(narrowPerHunk(engine, Text.of([from]), [{ from: at, to: at + 3 }]).toJSON()).toEqual(unique.toJSON());
+  });
+});
+
+describe("narrowPerHunk around live preedits", () => {
+  test("a whole-line hunk keeps the preedit inside it and leaves other hunks as they were", () => {
+    const old = doc("top \nanihb\nend");
+    const change = ChangeSet.of([{ from: 3, to: 4 }, { from: 5, to: 11, insert: "ZanihbX\n" }], old.length);
+    expect(narrowPerHunk(change, old).toJSON()).toEqual([3, [1], 1, [5, "ZanihbX"], 4]);
+    const narrowed = narrowPerHunk(change, old, [{ from: 6, to: 9 }]);
+    expect(narrowed.toJSON()).toEqual([3, [1], 1, [0, "Z"], 5, [0, "X"], 4]);
+    expect(narrowed.apply(old).toString()).toBe("top\nZanihbX\nend");
+  });
+
+  test("a preedit that crosses a hunk's edge is searched by the part inside it", () => {
+    // The hunk [0, 3) holds `ni` of the preedit `nih` at [1, 4).
+    const old = doc("anihb");
+    const change = ChangeSet.of([{ from: 0, to: 3, insert: "ZaniX" }], old.length);
+    const narrowed = narrowPerHunk(change, old, [{ from: 1, to: 4 }]);
+    expect(narrowed.toJSON()).toEqual([[0, "Z"], 3, [0, "X"], 2]);
+    expect(narrowed.apply(old).toString()).toBe("ZaniXhb");
+  });
+});
+
 describe("deletesOnly", () => {
   test("is true for deletions and an empty change and false once a hunk inserts", () => {
     expect(deletesOnly(ChangeSet.of([{ from: 0, to: 2 }, { from: 3, to: 4 }], 5))).toBe(true);

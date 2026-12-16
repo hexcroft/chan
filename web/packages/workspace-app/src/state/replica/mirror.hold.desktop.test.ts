@@ -379,6 +379,36 @@ describe("desktop composition hold", () => {
     expect(errors).not.toHaveBeenCalled();
   });
 
+  test("a sibling edit right after a composition end leaves the commit to the end's own microtask", async () => {
+    const hub = newHub("ab");
+    const a = open(hub);
+    const b = open(hub);
+    const ime = seam(b.view);
+
+    ime.composing = true;
+    insert(b.view, 1, "nih", "input.type.compose");
+    expect(hub.lagOf(b.view)).toBeNull();
+
+    const node = b.view.contentDOM.querySelector(".cm-line")?.firstChild;
+    if (!(node instanceof Text)) throw new Error("no text in the line");
+    node.data = `a${J}b`;
+    ime.composing = false;
+    b.view.contentDOM.dispatchEvent(new CompositionEvent("compositionend", { data: J }));
+    // The edit reads the view's pending input in the same task, while
+    // CodeMirror's read of the end is queued for the microtask.
+    insert(a.view, 0, "Z");
+    expect(hub.lagOf(b.view)).not.toBeNull();
+    expect(b.view.state.doc.toString()).toBe("anihb");
+
+    await Promise.resolve();
+    expect(b.view.state.doc.toString()).toBe(`a${J}b`);
+    expect(hub.text()).toBe(`Za${J}b`);
+
+    await frame();
+    expectInStep(hub, `Za${J}b`);
+    expect(hub.text().split(J)).toHaveLength(2);
+  });
+
   test("a view opened on a text other than T catches up at its release", async () => {
     const hub = newHub("abc");
     const b = open(hub, "ab");
