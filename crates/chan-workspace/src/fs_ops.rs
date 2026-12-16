@@ -2165,7 +2165,9 @@ pub(crate) enum ClimbEnd {
 }
 
 /// Open the directories above `from`, nearest first, up to and with the
-/// directory `top` names, and answer them with how the climb ended. Each
+/// directory `top` names, and answer them with how the climb ended. With no
+/// `top`, the climb goes on to the top of the whole directory tree or to a
+/// parent it cannot open, and never ends in [`ClimbEnd::Met`]. Each
 /// parent is opened from the handle below it through `..` (cap-std refuses
 /// `..`), as a directory, without following a link, close-on-exec, and is
 /// compared with `top` by the device and inode of its own handle, so the
@@ -2175,12 +2177,12 @@ pub(crate) enum ClimbEnd {
 /// only once the climb ended in [`ClimbEnd::Met`]. No root is adopted on the
 /// way: a directory that is not `top` by device and inode is climbed past.
 #[cfg(unix)]
-pub(crate) fn climb(from: &cap_std::fs::Dir, top: ClimbTop) -> Climb {
+pub(crate) fn climb(from: &cap_std::fs::Dir, top: Option<ClimbTop>) -> Climb {
     use cap_std::fs::MetadataExt as _;
     use rustix::fs::{openat, Mode, OFlags};
 
     let node = |dir: &cap_std::fs::Dir| dir.dir_metadata().map(|meta| (meta.dev(), meta.ino()));
-    let top = (top.dev, top.ino);
+    let top = top.map(|top| (top.dev, top.ino));
     let mut dirs: Vec<cap_std::fs::Dir> = Vec::new();
     let mut below = match node(from) {
         Ok(below) => below,
@@ -2191,7 +2193,7 @@ pub(crate) fn climb(from: &cap_std::fs::Dir, top: ClimbTop) -> Climb {
             }
         }
     };
-    if below == top {
+    if Some(below) == top {
         return Climb {
             dirs,
             end: ClimbEnd::Met,
@@ -2230,7 +2232,7 @@ pub(crate) fn climb(from: &cap_std::fs::Dir, top: ClimbTop) -> Climb {
             };
         }
         dirs.push(parent);
-        if above == top {
+        if Some(above) == top {
             return Climb {
                 dirs,
                 end: ClimbEnd::Met,
@@ -2246,7 +2248,7 @@ pub(crate) fn climb(from: &cap_std::fs::Dir, top: ClimbTop) -> Climb {
 /// meet it, and a sync that fails, is the error.
 #[cfg(unix)]
 pub(crate) fn sync_climb_to(folder: &cap_std::fs::Dir, top: ClimbTop, rel: &Path) -> Result<()> {
-    let climb = climb(folder, top);
+    let climb = climb(folder, Some(top));
     match climb.end {
         ClimbEnd::Met => {}
         ClimbEnd::TreeTop => {

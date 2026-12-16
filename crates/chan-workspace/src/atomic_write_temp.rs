@@ -754,7 +754,8 @@ mod tests {
     fn sidecar_stream_uses_reserved_names_and_retains_its_failure_contract() {
         let (root, dir) = fixture();
         let store =
-            crate::sidecar_store::SidecarStore::open(root.path().to_path_buf(), 64).unwrap();
+            crate::sidecar_store::SidecarStore::open(root.path().to_path_buf(), root.path(), 64)
+                .unwrap();
         store
             .write_atomic_stream("record.json", AtomicWriteKind::Bytes, |sink| {
                 let names: Vec<_> = dir

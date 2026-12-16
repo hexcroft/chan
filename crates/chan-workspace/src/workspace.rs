@@ -2227,13 +2227,25 @@ impl Workspace {
     /// The store of the editor's recovery records, under this workspace's
     /// sidecar directory in the chan home
     /// ([`WorkspacePaths::editor_sessions`]) and outside the workspace's own
-    /// tree. Opened, and its directory created, on first use.
+    /// tree. Opened, and its directory created, on first use, with every
+    /// directory above the store's own up to and with the chan home synced,
+    /// so the store's root survives a crash.
     pub fn editor_sessions(&self) -> Result<&crate::SidecarStore> {
         if let Some(store) = self.editor_sessions.get() {
             return Ok(store);
         }
+        // The sidecar directory is `<chan home>/workspaces/<key>`; a relative
+        // configuration may leave no chan home to name but the current one.
+        let home = self
+            .paths
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .filter(|home| !home.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         let store = crate::SidecarStore::open(
             self.paths.editor_sessions.clone(),
+            home,
             self.fs.transfer_max_bytes(),
         )?;
         Ok(self.editor_sessions.get_or_init(|| store))
@@ -6663,6 +6675,46 @@ mod tests {
         lib.register_workspace(workspace_dir.path()).unwrap();
         let workspace = lib.open_workspace(workspace_dir.path()).unwrap();
         (cfg, workspace_dir, workspace)
+    }
+
+    /// The editor's recovery store proves its root up to the chan home when
+    /// it opens: the workspace's sidecar directory, `workspaces` and the
+    /// chan home are synced, nearest first, and the store's own directory
+    /// is not.
+    #[cfg(unix)]
+    #[test]
+    fn editor_sessions_syncs_each_directory_up_to_the_chan_home() {
+        use crate::fs_ops::durability_hooks::{self, Op};
+        use std::sync::Mutex;
+        let (home, _workspace_dir, workspace) = fixture();
+        let sidecar = workspace.paths().root.clone();
+        assert_eq!(
+            sidecar.parent(),
+            Some(home.path().join("workspaces").as_path())
+        );
+        let named = vec![
+            ("store", workspace.paths().editor_sessions.clone()),
+            ("sidecar", sidecar),
+            ("workspaces", home.path().join("workspaces")),
+            ("home", home.path().to_path_buf()),
+        ];
+        let synced = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&synced);
+        let _observing = durability_hooks::observe(move |op| {
+            if let Op::SyncDir(node) = op {
+                for (name, path) in &named {
+                    if durability_hooks::node(path).is_ok_and(|at| at == *node) {
+                        log.lock().unwrap().push(*name);
+                    }
+                }
+            }
+            Ok(())
+        });
+        workspace.editor_sessions().unwrap();
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec!["sidecar", "workspaces", "home"]
+        );
     }
 
     /// A workspace whose effective transfer ceiling is `cap`, so a boundary

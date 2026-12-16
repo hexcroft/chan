@@ -834,16 +834,74 @@ pub struct SidecarListing {
 }
 
 impl SidecarStore {
-    /// Open the store at `dir`, creating the directory when it is absent.
-    pub(crate) fn open(dir: PathBuf, transfer_max_bytes: u64) -> Result<Self> {
+    /// Open the store at `dir`, creating the directory when it is absent,
+    /// and prove its root's place before anything under it is claimed
+    /// anchored: from the root's own handle the directories above it are
+    /// opened one by one up to the one whose device and inode are those of
+    /// the directory `top` names ([`fs_ops::climb`]), and each is synced,
+    /// nearest first, `top` last. This is done on every open, since nothing
+    /// tells a store that whoever made those directories synced them.
+    ///
+    /// A climb that does not meet `top`, because a link puts the store in
+    /// another tree or `top` cannot be looked at, ends at the top of the
+    /// whole directory tree or at a parent it cannot open, and the open goes
+    /// on with every directory it reached synced. A sync that fails fails
+    /// the open. Off Unix no climb is made and nothing is synced.
+    pub(crate) fn open(dir: PathBuf, top: &Path, transfer_max_bytes: u64) -> Result<Self> {
         std::fs::create_dir_all(&dir).map_err(|error| {
             ChanError::io_with_context(error, format!("creating {}", dir.display()))
         })?;
-        Ok(Self {
+        let store = Self {
             fs: RootedFs::open(dir, transfer_max_bytes)?,
             anchored: Mutex::default(),
             copies: Mutex::default(),
-        })
+        };
+        store.sync_above_root(top)?;
+        Ok(store)
+    }
+
+    /// Sync every directory above the store's root up to and with the one
+    /// `top` names, as [`open`](Self::open) does.
+    #[cfg(unix)]
+    fn sync_above_root(&self, top: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let met = match std::fs::metadata(top) {
+            Ok(meta) => Some(fs_ops::ClimbTop {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }),
+            Err(error) => {
+                tracing::warn!(top = %top.display(), %error, "the top of a sidecar store cannot be looked at");
+                None
+            }
+        };
+        let climb = fs_ops::climb(&self.fs.dir(), met);
+        match &climb.end {
+            fs_ops::ClimbEnd::Met => {}
+            fs_ops::ClimbEnd::TreeTop => {
+                tracing::debug!(root = %self.root().display(), top = %top.display(), "a sidecar store is not under its top");
+            }
+            fs_ops::ClimbEnd::Failed(error) => {
+                tracing::warn!(root = %self.root().display(), %error, "a parent of a sidecar store cannot be opened");
+            }
+        }
+        for dir in &climb.dirs {
+            fs_ops::sync_dir_observed(dir).map_err(|error| {
+                ChanError::Io(format!(
+                    "syncing a directory above the store {}: {error}",
+                    self.root().display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Off Unix a directory sync is no call, so nothing above the root is
+    /// opened or synced.
+    #[cfg(not(unix))]
+    fn sync_above_root(&self, top: &Path) -> Result<()> {
+        let _ = top;
+        Ok(())
     }
 
     /// Open the store at `dir` to read what it holds, creating nothing:
@@ -1859,7 +1917,7 @@ mod tests {
 
     fn store() -> (tempfile::TempDir, SidecarStore) {
         let dir = tempfile::tempdir().unwrap();
-        let store = SidecarStore::open(dir.path().join("records"), 1 << 20).unwrap();
+        let store = SidecarStore::open(dir.path().join("records"), dir.path(), 1 << 20).unwrap();
         (dir, store)
     }
 
@@ -2966,7 +3024,7 @@ mod tests {
         assert_eq!(done(store.copy_aside(FROM, TO)), numbered(2));
         assert_eq!(seen.take(), Vec::new());
 
-        let again = SidecarStore::open(records.clone(), 1 << 20).unwrap();
+        let again = SidecarStore::open(records.clone(), dir.path(), 1 << 20).unwrap();
         assert_eq!(done(again.copy_aside(FROM, TO)), numbered(3));
         assert!(seen.take().contains(&at(&numbered(3), Stage::CopyCreate)));
         assert_eq!(std::fs::read(records.join(numbered(3))).unwrap(), b"RECORD");
@@ -3491,6 +3549,142 @@ mod tests {
                 group("v1/other.json", &["v1/other.json"]),
             ]
         );
+    }
+
+    /// Log, until the guard drops, each directory sync met at the
+    /// durability seam that syncs one of `dirs`, by its name, in order, and
+    /// fail the sync of the one named `failing`. Each path is looked at when
+    /// a sync is met, so a directory the watched operation makes is seen.
+    #[cfg(unix)]
+    fn synced(
+        dirs: Vec<(&'static str, PathBuf)>,
+        failing: Option<&'static str>,
+    ) -> (
+        Arc<Mutex<Vec<&'static str>>>,
+        crate::fs_ops::durability_hooks::ObserverGuard,
+    ) {
+        use crate::fs_ops::durability_hooks::{self, Op};
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&log);
+        let observing = durability_hooks::observe(move |op| {
+            let Op::SyncDir(node) = op else {
+                return Ok(());
+            };
+            for (name, path) in &dirs {
+                if durability_hooks::node(path).is_ok_and(|at| at == *node) {
+                    seen.lock().unwrap().push(*name);
+                    if failing == Some(*name) {
+                        return Err(io::Error::other("injected failure"));
+                    }
+                }
+            }
+            Ok(())
+        });
+        (log, observing)
+    }
+
+    /// The directories of a store at `<home>/workspaces/key/editor-sessions`
+    /// above its root, by name, up to and with `home`, and the one above
+    /// `home`.
+    #[cfg(unix)]
+    fn above_root(home: &Path) -> Vec<(&'static str, PathBuf)> {
+        vec![
+            ("root", home.join("workspaces/key/editor-sessions")),
+            ("key", home.join("workspaces/key")),
+            ("workspaces", home.join("workspaces")),
+            ("home", home.to_path_buf()),
+            ("above", home.parent().unwrap().to_path_buf()),
+        ]
+    }
+
+    /// Every open of a store syncs each directory above its root, nearest
+    /// first, up to and with its top: the first open, which makes the root,
+    /// and one over a root an earlier open made, which remembers nothing of
+    /// it. Neither the root nor anything above the top is synced.
+    #[cfg(unix)]
+    #[test]
+    fn every_open_syncs_each_directory_above_the_root_up_to_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let root = home.join("workspaces/key/editor-sessions");
+        let (log, _observing) = synced(above_root(&home), None);
+        let first = SidecarStore::open(root.clone(), &home, 1 << 20).unwrap();
+        assert!(root.is_dir());
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            vec!["key", "workspaces", "home"]
+        );
+        drop(first);
+        let _again = SidecarStore::open(root, &home, 1 << 20).unwrap();
+        assert_eq!(*log.lock().unwrap(), vec!["key", "workspaces", "home"]);
+    }
+
+    /// A store whose root's path goes through a link into another tree
+    /// opens: the climb from the root's own handle syncs the directories the
+    /// root really lies in, nearest first, never meets the top it was named
+    /// under, and does not sync it.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_reached_through_a_link_syncs_the_parents_it_really_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, elsewhere) = (dir.path().join("home"), dir.path().join("elsewhere"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir_all(elsewhere.join("ws")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("ws"), home.join("workspaces")).unwrap();
+        let (log, _observing) = synced(
+            vec![
+                ("key", elsewhere.join("ws/key")),
+                ("ws", elsewhere.join("ws")),
+                ("elsewhere", elsewhere.clone()),
+                ("tmp", dir.path().to_path_buf()),
+                ("home", home.clone()),
+            ],
+            None,
+        );
+        let store = SidecarStore::open(home.join("workspaces/key/editor-sessions"), &home, 1 << 20)
+            .unwrap();
+        assert_eq!(*log.lock().unwrap(), vec!["key", "ws", "elsewhere", "tmp"]);
+        write(&store, "v1/a.json", b"{}");
+        assert!(elsewhere.join("ws/key/editor-sessions/v1/a.json").is_file());
+    }
+
+    /// A top that cannot be looked at is never met: the open climbs past
+    /// where it would be and syncs every directory it reaches.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_whose_top_cannot_be_looked_at_syncs_every_parent_it_reaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let (log, _observing) = synced(above_root(&home), None);
+        SidecarStore::open(
+            home.join("workspaces/key/editor-sessions"),
+            &dir.path().join("absent"),
+            1 << 20,
+        )
+        .unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["key", "workspaces", "home", "above"]
+        );
+    }
+
+    /// A sync above the root that fails fails the open: nothing may be
+    /// claimed anchored under a root that is not.
+    #[cfg(unix)]
+    #[test]
+    fn an_open_whose_sync_above_the_root_fails_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let root = home.join("workspaces/key/editor-sessions");
+        std::fs::create_dir_all(&root).unwrap();
+        let (log, _observing) = synced(above_root(&home), Some("workspaces"));
+        match SidecarStore::open(root, &home, 1 << 20) {
+            Ok(_) => panic!("the open went on over a sync that failed"),
+            Err(error) => assert!(error.to_string().contains("injected failure"), "{error}"),
+        }
+        assert_eq!(*log.lock().unwrap(), vec!["key", "workspaces"]);
     }
 
     /// Opening a store to read it creates nothing where there is none.
