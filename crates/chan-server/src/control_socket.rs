@@ -3526,6 +3526,23 @@ where
         events_tx,
         window_bus,
     } = runtime;
+    // The job, the page and the upload that commits the output hold it in
+    // the one spelling the upload route resolves a path to
+    // (`fs_ops::validate_rel`, then `rel_path_text`): `./notes/out.pdf` and
+    // `notes//out.pdf` are both `notes/out.pdf`, and the job's commit
+    // compares that spelling. An output that does not resolve, or whose
+    // file name the upload would not keep, is refused before a job is made.
+    let out = match chan_workspace::fs_ops::validate_rel(out.trim_matches('/')) {
+        Ok(rel) => chan_workspace::fs_ops::rel_path_text(&rel),
+        Err(error) => {
+            return ControlResponse::Error {
+                message: error.to_string(),
+            }
+        }
+    };
+    if let Some(message) = export_leaf_refusal(&out) {
+        return ControlResponse::Error { message };
+    }
     let (request_id, mut rx, mut progress) = window_bus.register_export(out.clone());
     let _handler_guard = ExportHandlerGuard {
         window_id,
@@ -3611,6 +3628,27 @@ where
                 }
             }
         }
+    }
+}
+
+/// Why an export may not register `out`, an output path already in its one
+/// spelling, if it may not: the upload that commits the output takes its
+/// file name through [`crate::routes::upload_leaf_filename`], and a name
+/// that changes there (white space around it, a backslash, nothing but
+/// white space) would be committed at another path than the job's, which
+/// the job's commit refuses.
+fn export_leaf_refusal(out: &str) -> Option<String> {
+    let leaf = out.rsplit_once('/').map_or(out, |(_, leaf)| leaf);
+    match crate::routes::upload_leaf_filename(leaf) {
+        Ok(saved) if saved == leaf => None,
+        Ok(saved) => Some(format!(
+            "export output {out:?} cannot be committed: an upload saves its file name {leaf:?} \
+             as {saved:?}"
+        )),
+        Err(error) => Some(format!(
+            "export output {out:?} cannot be committed: an upload takes no file name from \
+             {leaf:?}: {error}"
+        )),
     }
 }
 
@@ -5524,7 +5562,8 @@ pub(crate) fn open_path(
         }
         Err(_) => None,
     };
-    let command = if let Some(stat) = stat {
+    // What an entry at `rel` opens as.
+    let open_existing = |stat: &chan_workspace::FileStat| {
         if stat.is_dir {
             WindowCommand::OpenBrowser {
                 focus,
@@ -5553,21 +5592,39 @@ pub(crate) fn open_path(
                 destination: destination.clone(),
             }
         }
+    };
+    let command = if let Some(stat) = stat {
+        open_existing(&stat)
     } else {
         // Nonexistent path: create it empty and open it, for ANY name (not
-        // just `.md`). `write_text`'s own editable-text gate bounds what may
+        // just `.md`). The create's own editable-text gate bounds what may
         // be created -- a known-text name (.txt/.py/.log/...) succeeds, a
-        // binary-class name is refused there. Note the write before it lands
-        // so the watcher can forward its Created event with this window as
-        // the writer (see files.rs::api_write_file).
-        self_writes.note_from(&rel, Some(window_id));
-        workspace
-            .write_text(&rel, "")
-            .map_err(|e| format!("create {rel}: {e}"))?;
-        WindowCommand::OpenFile {
-            focus,
-            path: rel.clone(),
-            destination: destination.clone(),
+        // binary-class name is refused there. The write is reserved before
+        // it lands so the watcher can forward its Created event with this
+        // window as the writer (see files.rs::api_write_file), and withdrawn
+        // when nothing was created.
+        let reservation = self_writes.reserve_from(&rel, Some(window_id));
+        #[cfg(all(test, unix))]
+        tests::open_path_before_create(&rel);
+        // The create is exclusive: an entry another program made since the
+        // stat is kept, never emptied, and opened as what it is.
+        match workspace.create_file(&rel, "") {
+            Ok(()) => WindowCommand::OpenFile {
+                focus,
+                path: rel.clone(),
+                destination: destination.clone(),
+            },
+            Err(chan_workspace::ChanError::PathAlreadyExists(_)) => {
+                self_writes.cancel(reservation);
+                let stat = workspace
+                    .stat(&rel)
+                    .map_err(|e| format!("cannot open {rel}: {e}"))?;
+                open_existing(&stat)
+            }
+            Err(error) => {
+                self_writes.cancel(reservation);
+                return Err(format!("create {rel}: {error}"));
+            }
         }
     };
 
@@ -6759,6 +6816,330 @@ mod tests {
             ControlResponse::Export { out_path, .. } => assert_eq!(out_path, "notes/doc.pdf"),
             other => panic!("expected Export, got {other:?}"),
         }
+    }
+
+    /// A served workspace whose window bus takes guarded export uploads.
+    fn export_app() -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        Arc<crate::state::AppState>,
+    ) {
+        let cfg = private_tempdir().expect("config dir");
+        let root = private_tempdir().expect("workspace root");
+        let lib =
+            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
+        lib.register_workspace(root.path())
+            .expect("register workspace");
+        let workspace = lib.open_workspace(root.path()).expect("open workspace");
+        let state = Arc::new(crate::state::test_support::workspace_app_state(
+            lib,
+            root.path().to_path_buf(),
+            workspace,
+        ));
+        (cfg, root, state)
+    }
+
+    /// An upload of `body` under the export job `job`, as the export page
+    /// sends it: `part` is `("dir", <folder>)` for a create of `name`
+    /// there, or `("path", <file>)` for a replace of that file.
+    async fn guarded_upload(
+        state: &Arc<crate::state::AppState>,
+        job: &str,
+        part: (&str, &str),
+        name: &str,
+        body: &str,
+    ) -> (axum::http::StatusCode, Value) {
+        use tower::ServiceExt as _;
+
+        let boundary = "guarded-export-upload";
+        let (field, value) = part;
+        let payload = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"{name}\"\r\n\r\n{body}\r\n--{boundary}--\r\n"
+        );
+        let request = axum::http::Request::post("/api/fs/upload")
+            .header(
+                axum::http::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .header("x-chan-export-job", job)
+            .body(axum::body::Body::from(payload))
+            .unwrap();
+        let response = crate::router(Arc::clone(state))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// A guarded export whose output is typed `./notes/out.pdf` or
+    /// `notes//out.pdf` registers, dispatches and commits it in one
+    /// spelling, `notes/out.pdf`: the page's create commits, and a create
+    /// whose name another writer takes just before its publication settles
+    /// as nothing published, after which its replace under the same export
+    /// id commits. An upload of another path under the job is refused and
+    /// writes nothing.
+    #[tokio::test]
+    async fn a_guarded_export_registers_and_commits_its_output_in_one_spelling() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for spelling in ["./notes/out.pdf", "notes//out.pdf"] {
+            for late in [false, true] {
+                let (_cfg, root, state) = export_app();
+                std::fs::create_dir(root.path().join("notes")).unwrap();
+                let (registry, _guard) = live_window("w-export");
+                let (events_tx, mut events) = broadcast::channel(8);
+                let task = tokio::spawn({
+                    let bus = Arc::clone(&state.window_bus);
+                    async move {
+                        export_round_trip(
+                            "w-export",
+                            "notes/doc.md".into(),
+                            "pdf".into(),
+                            spelling.into(),
+                            &registry,
+                            &events_tx,
+                            &bus,
+                        )
+                        .await
+                    }
+                });
+                let frame = recv_command(&mut events, "export-job").await;
+                let id = frame["id"].as_str().unwrap().to_string();
+                let out = frame["out"].as_str().unwrap().to_string();
+                let job = state.window_bus.export_job(&id).unwrap();
+                // The page uploads into the output's folder under its leaf.
+                let (dir, leaf) = out.rsplit_once('/').unwrap_or(("", out.as_str()));
+                let (other, refusal) =
+                    guarded_upload(&state, &id, ("dir", dir), "other.pdf", "%PDF-other").await;
+                let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let _hook = late.then(|| {
+                    let target = state.try_workspace().unwrap().root().join("notes/out.pdf");
+                    let (fired, path) = (Arc::clone(&fired), root.path().join("notes/out.pdf"));
+                    chan_workspace::judged_publish_hooks::set(&target, move || {
+                        fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                        std::fs::write(path, "theirs").unwrap();
+                    })
+                });
+                let (created, body) =
+                    guarded_upload(&state, &id, ("dir", dir), leaf, "%PDF-first").await;
+                let after_create = (
+                    job.active(),
+                    job.committing(),
+                    job.committed(),
+                    job.failure().is_some(),
+                );
+                let replaced = if created == axum::http::StatusCode::CONFLICT {
+                    Some(
+                        guarded_upload(&state, &id, ("path", &out), "upload.bin", "%PDF-retry")
+                            .await
+                            .0,
+                    )
+                } else {
+                    None
+                };
+                assert!(state
+                    .window_bus
+                    .complete(&id, serde_json::json!({ "ok": true, "out": out })));
+                let response = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+                    .await
+                    .expect("the export is answered")
+                    .unwrap();
+                answers.push((
+                    spelling,
+                    late,
+                    out.clone(),
+                    (
+                        other,
+                        refusal["error"]
+                            .as_str()
+                            .is_some_and(|error| error.contains("upload path differs")),
+                    ),
+                    fired.load(std::sync::atomic::Ordering::SeqCst),
+                    created,
+                    body["error"].as_str().map(str::to_string),
+                    after_create,
+                    replaced,
+                    std::fs::read_to_string(root.path().join("notes/out.pdf")).ok(),
+                    root.path().join("notes/other.pdf").exists(),
+                    match response {
+                        ControlResponse::Export { out_path, .. } => Some(out_path),
+                        _ => None,
+                    },
+                ));
+                let canonical = "notes/out.pdf".to_string();
+                expected.push(if late {
+                    (
+                        spelling,
+                        late,
+                        canonical.clone(),
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, true),
+                        true,
+                        axum::http::StatusCode::CONFLICT,
+                        Some("path already exists: notes/out.pdf".to_string()),
+                        (true, false, false, false),
+                        Some(axum::http::StatusCode::OK),
+                        Some("%PDF-retry".to_string()),
+                        false,
+                        Some(canonical),
+                    )
+                } else {
+                    (
+                        spelling,
+                        late,
+                        canonical.clone(),
+                        (axum::http::StatusCode::INTERNAL_SERVER_ERROR, true),
+                        false,
+                        axum::http::StatusCode::OK,
+                        None,
+                        (true, false, true, false),
+                        None,
+                        Some("%PDF-first".to_string()),
+                        false,
+                        Some(canonical),
+                    )
+                });
+            }
+        }
+        assert_eq!(
+            answers, expected,
+            "(the spelling, taken late, the dispatched output, another path's status and refused \
+             as another path, the hook fired, the create's status, its error, the job's active, \
+             committing, committed and failed after it, the replace's status, the file, another \
+             path written, the answered output)"
+        );
+    }
+
+    /// An export output that does not resolve to a path in the workspace is
+    /// refused with the resolution's own message before a job is made or a
+    /// page is asked to export.
+    #[tokio::test]
+    async fn an_export_output_that_does_not_resolve_is_refused_before_dispatch() {
+        for (out, error) in [
+            ("../out.pdf", chan_workspace::ChanError::PathEscape),
+            ("notes/\0.pdf", chan_workspace::ChanError::PathEscape),
+            ("/./", chan_workspace::ChanError::PathEmpty),
+        ] {
+            let (events_tx, mut events) = broadcast::channel(4);
+            let bus = Arc::new(crate::window_bus::WindowBus::new());
+            let (registry, _guard) = live_window("w-refused");
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                export_round_trip(
+                    "w-refused",
+                    "notes/doc.md".into(),
+                    "pdf".into(),
+                    out.into(),
+                    &registry,
+                    &events_tx,
+                    &bus,
+                ),
+            )
+            .await;
+            assert!(
+                matches!(
+                    &response,
+                    Ok(ControlResponse::Error { message }) if *message == error.to_string()
+                ),
+                "{out:?}: {response:?}"
+            );
+            assert!(events.try_recv().is_err(), "{out:?}: a page was asked");
+        }
+    }
+
+    /// An export output whose file name the upload that commits it would
+    /// not keep (white space around it, or nothing but white space) is
+    /// refused before a job is made or a page is asked to export, with a
+    /// message naming the output and what an upload makes of its name. An
+    /// output whose name the upload keeps registers and is dispatched.
+    #[tokio::test]
+    async fn an_export_output_whose_file_name_an_upload_would_change_is_refused_before_dispatch() {
+        for (out, message) in [
+            (
+                "notes/ out.pdf",
+                r#"export output "notes/ out.pdf" cannot be committed: an upload saves its file name " out.pdf" as "out.pdf""#.to_string(),
+            ),
+            (
+                "notes/out.pdf ",
+                r#"export output "notes/out.pdf " cannot be committed: an upload saves its file name "out.pdf " as "out.pdf""#.to_string(),
+            ),
+            (
+                "notes/  ",
+                format!(
+                    r#"export output "notes/  " cannot be committed: an upload takes no file name from "  ": {}"#,
+                    chan_workspace::ChanError::PathEmpty
+                ),
+            ),
+        ] {
+            let (events_tx, mut events) = broadcast::channel(4);
+            let bus = Arc::new(crate::window_bus::WindowBus::new());
+            let (registry, _guard) = live_window("w-refused");
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                export_round_trip(
+                    "w-refused",
+                    "notes/doc.md".into(),
+                    "pdf".into(),
+                    out.into(),
+                    &registry,
+                    &events_tx,
+                    &bus,
+                ),
+            )
+            .await;
+            assert!(
+                matches!(&response, Ok(ControlResponse::Error { message: answered }) if *answered == message),
+                "{out:?}: {response:?}"
+            );
+            assert!(events.try_recv().is_err(), "{out:?}: a page was asked");
+        }
+
+        let (events_tx, mut events) = broadcast::channel(4);
+        let bus = Arc::new(crate::window_bus::WindowBus::new());
+        let (registry, _guard) = live_window("w-kept");
+        let round_trip = tokio::spawn({
+            let bus = Arc::clone(&bus);
+            async move {
+                export_round_trip(
+                    "w-kept",
+                    "notes/doc.md".into(),
+                    "pdf".into(),
+                    "notes/out.pdf".into(),
+                    &registry,
+                    &events_tx,
+                    &bus,
+                )
+                .await
+            }
+        });
+        let frame = recv_command(&mut events, "export-job").await;
+        let id = frame["id"].as_str().expect("id key").to_string();
+        let registered = bus.export_job(&id).is_some();
+        assert!(bus.complete(
+            &id,
+            serde_json::json!({ "ok": true, "out": "notes/out.pdf" })
+        ));
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), round_trip)
+            .await
+            .expect("the export is answered")
+            .unwrap();
+        assert_eq!(
+            (
+                frame["out"].as_str(),
+                registered,
+                matches!(response, ControlResponse::Export { ref out_path, .. } if out_path == "notes/out.pdf"),
+            ),
+            (Some("notes/out.pdf"), true, true),
+            "(the dispatched output, a job registered for it, answered with it)"
+        );
     }
 
     fn commit_test_pdf(job: &Arc<crate::window_bus::ExportJob>) -> tempfile::TempDir {
@@ -9448,6 +9829,285 @@ mod tests {
             .expect("window command json");
         assert_eq!(frame["command"], "open_file");
         assert_eq!(frame["path"], "notes/foo.log");
+    }
+
+    type OpenPathStep = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static OPEN_PATH_BEFORE_CREATE: std::cell::RefCell<Option<(String, OpenPathStep)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `step` once, on this thread, in the next `open_path` that is
+    /// about to create `rel`: after its stat found nothing there and before
+    /// its create.
+    fn at_open_path_create(rel: &str, step: impl FnOnce() + 'static) {
+        OPEN_PATH_BEFORE_CREATE
+            .with(|slot| *slot.borrow_mut() = Some((rel.to_string(), Box::new(step))));
+    }
+
+    pub(super) fn open_path_before_create(rel: &str) {
+        let step = OPEN_PATH_BEFORE_CREATE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            match slot.take() {
+                Some((armed, step)) if armed == rel => Some(step),
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        });
+        if let Some(step) = step {
+            step();
+        }
+    }
+
+    /// A missing path that another program makes between `open_path`'s
+    /// stat and its create is opened as what it is, never emptied: a text
+    /// file keeps its bytes and opens in the editor, and a directory is
+    /// entered. The create's watcher note is withdrawn in each case, since
+    /// the open wrote nothing.
+    #[test]
+    fn open_path_opens_an_entry_made_after_its_stat_as_what_it_is() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (rel, entry) in [("late.md", "text"), ("late-dir.md", "directory")] {
+            let (_cfg, root, workspace) = test_workspace();
+            let self_writes = crate::self_writes::SelfWrites::new();
+            let (tx, mut rx) = broadcast::channel(4);
+            let (session_registry, _guard) = live_window("window-a");
+            let path = root.path().join(rel);
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            at_open_path_create(rel, {
+                let fired = std::rc::Rc::clone(&fired);
+                let path = path.clone();
+                move || {
+                    fired.set(true);
+                    match entry {
+                        "text" => std::fs::write(&path, "# theirs\n").expect("text"),
+                        _ => std::fs::create_dir(&path).expect("directory"),
+                    }
+                }
+            });
+
+            let opened = open_path(
+                &workspace,
+                &self_writes,
+                "window-a",
+                &path,
+                None,
+                false,
+                chan_library::MissingPath::Create,
+                &session_registry,
+                &tx,
+            );
+
+            let frame: Value = serde_json::from_str(&rx.try_recv().expect("window command"))
+                .expect("window command json");
+            let kept = if path.is_dir() {
+                Vec::new()
+            } else {
+                std::fs::read(&path).expect("kept file")
+            };
+            answers.push((
+                rel,
+                fired.get(),
+                opened.is_ok(),
+                frame["command"].clone(),
+                frame["path"].clone(),
+                frame["select"].clone(),
+                frame["enter"].clone(),
+                kept,
+                self_writes.origin(rel),
+            ));
+            let (command, enter, kept) = match entry {
+                "text" => ("open_file", Value::Null, b"# theirs\n".to_vec()),
+                _ => ("open_browser", Value::Bool(true), Vec::new()),
+            };
+            expected.push((
+                rel,
+                true,
+                true,
+                Value::from(command),
+                Value::from(rel),
+                Value::Null,
+                enter,
+                kept,
+                crate::self_writes::SelfWriteOrigin::Unnoted,
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the path, the step ran, opened, the command, its path, select, enter, the bytes \
+             kept, the watcher note)"
+        );
+    }
+
+    /// An entry whose name is not text, made by another program between
+    /// `open_path`'s stat and its create, is opened as what it is: a
+    /// directory `images` is entered and a binary `late.png` is revealed in
+    /// its folder, as the existing-file arm reveals one. A binary name still
+    /// free there is refused and nothing is made. The create's watcher note
+    /// is withdrawn in each case.
+    #[test]
+    fn open_path_opens_a_non_text_entry_made_after_its_stat_and_refuses_a_free_binary_name() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (rel, entry) in [
+            ("images", "directory"),
+            ("late.png", "binary"),
+            ("still.png", "nothing"),
+        ] {
+            let (_cfg, root, workspace) = test_workspace();
+            let self_writes = crate::self_writes::SelfWrites::new();
+            let (tx, mut rx) = broadcast::channel(4);
+            let (session_registry, _guard) = live_window("window-a");
+            let path = root.path().join(rel);
+            let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+            at_open_path_create(rel, {
+                let fired = std::rc::Rc::clone(&fired);
+                let path = path.clone();
+                move || {
+                    fired.set(true);
+                    match entry {
+                        "directory" => std::fs::create_dir(&path).expect("directory"),
+                        "binary" => std::fs::write(&path, [0u8, 1, 2, 3]).expect("binary"),
+                        _ => {}
+                    }
+                }
+            });
+
+            let opened = open_path(
+                &workspace,
+                &self_writes,
+                "window-a",
+                &path,
+                None,
+                false,
+                chan_library::MissingPath::Create,
+                &session_registry,
+                &tx,
+            );
+
+            let frame: Value = rx
+                .try_recv()
+                .map(|frame| serde_json::from_str(&frame).expect("window command json"))
+                .unwrap_or(Value::Null);
+            answers.push((
+                rel,
+                fired.get(),
+                opened.map(drop).map_err(|error| {
+                    error == format!("create {rel}: path is not editable text: {rel}")
+                }),
+                frame["command"].clone(),
+                frame["path"].clone(),
+                frame["select"].clone(),
+                frame["enter"].clone(),
+                std::fs::symlink_metadata(&path)
+                    .ok()
+                    .map(|meta| meta.is_dir()),
+                std::fs::read(&path).ok(),
+                self_writes.origin(rel),
+            ));
+            expected.push(match entry {
+                "directory" => (
+                    rel,
+                    true,
+                    Ok(()),
+                    Value::from("open_browser"),
+                    Value::from("images"),
+                    Value::Null,
+                    Value::Bool(true),
+                    Some(true),
+                    None,
+                    crate::self_writes::SelfWriteOrigin::Unnoted,
+                ),
+                "binary" => (
+                    rel,
+                    true,
+                    Ok(()),
+                    Value::from("open_browser"),
+                    Value::from(""),
+                    Value::from("late.png"),
+                    Value::Null,
+                    Some(false),
+                    Some(vec![0, 1, 2, 3]),
+                    crate::self_writes::SelfWriteOrigin::Unnoted,
+                ),
+                _ => (
+                    rel,
+                    true,
+                    Err(true),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    None,
+                    None,
+                    crate::self_writes::SelfWriteOrigin::Unnoted,
+                ),
+            });
+        }
+        assert_eq!(
+            answers, expected,
+            "(the path, the step ran, opened or refused as not text, the command, its path, \
+             select, enter, the entry is a directory, the bytes kept, the watcher note)"
+        );
+    }
+
+    /// A create the editable-text gate refuses withdraws its watcher note,
+    /// and `MissingPath::Refuse` never reaches the create.
+    #[test]
+    fn open_path_withdraws_the_note_of_a_create_that_failed() {
+        let (_cfg, root, workspace) = test_workspace();
+        let self_writes = crate::self_writes::SelfWrites::new();
+        let (tx, mut rx) = broadcast::channel(4);
+        let (session_registry, _guard) = live_window("window-a");
+
+        let refused = open_path(
+            &workspace,
+            &self_writes,
+            "window-a",
+            &root.path().join("missing.png"),
+            None,
+            false,
+            chan_library::MissingPath::Create,
+            &session_registry,
+            &tx,
+        )
+        .expect_err("a binary-class name is not created");
+        assert!(refused.starts_with("create missing.png:"), "{refused}");
+        assert_eq!(
+            self_writes.origin("missing.png"),
+            crate::self_writes::SelfWriteOrigin::Unnoted
+        );
+
+        let fired = std::rc::Rc::new(std::cell::Cell::new(false));
+        at_open_path_create("fresh.md", {
+            let fired = std::rc::Rc::clone(&fired);
+            move || fired.set(true)
+        });
+        open_path(
+            &workspace,
+            &self_writes,
+            "window-a",
+            &root.path().join("fresh.md"),
+            None,
+            false,
+            chan_library::MissingPath::Refuse,
+            &session_registry,
+            &tx,
+        )
+        .expect_err("a missing path is refused");
+        assert!(!fired.get(), "a refused open reached the create");
+        open_path_before_create("fresh.md");
+        assert!(fired.get());
+        assert!(!root.path().join("fresh.md").exists());
+        assert_eq!(
+            self_writes.origin("fresh.md"),
+            crate::self_writes::SelfWriteOrigin::Unnoted
+        );
+        assert!(rx.try_recv().is_err(), "no window command may queue");
     }
 
     fn test_workspace() -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>) {

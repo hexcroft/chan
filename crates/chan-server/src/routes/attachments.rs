@@ -590,6 +590,71 @@ mod tests {
         assert!(!workspace.drafts_dir().join("b/image.png").exists());
     }
 
+    /// A workspace attachment whose name another writer takes between
+    /// the create's look and its publication takes the next suffix, and the
+    /// file that took the name is kept. Each attempt had its own watcher
+    /// note: the lost attempt's is withdrawn, the landed one's stays. (That
+    /// the publication lands where the filesystem has neither the
+    /// no-replace rename nor hard links is pinned in chan-workspace, whose
+    /// arm-forcing hook is per thread and test-only:
+    /// `rooted_fs::tests::create_bytes_lands_without_the_native_rename_or_hard_links`.)
+    #[tokio::test]
+    async fn an_attachment_takes_the_next_suffix_past_a_name_taken_at_its_create() {
+        let cfg = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let library = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        let state = Arc::new(crate::state::test_support::workspace_app_state(
+            library,
+            root.path().to_path_buf(),
+            workspace.clone(),
+        ));
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let noted_during = Arc::new(Mutex::new(None));
+        let _hook =
+            chan_workspace::judged_publish_hooks::set(&workspace.root().join("image.png"), {
+                let fired = Arc::clone(&fired);
+                let noted_during = Arc::clone(&noted_during);
+                let self_writes = Arc::clone(&state.self_writes);
+                let rival = root.path().join("image.png");
+                move || {
+                    fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                    *noted_during.lock().unwrap() = Some((
+                        self_writes.should_suppress("image.png"),
+                        self_writes.should_suppress("image-1.png"),
+                    ));
+                    std::fs::write(rival, b"theirs").unwrap();
+                }
+            });
+
+        let (status, path) = upload(state.clone(), "mine").await;
+
+        assert_eq!((status, path.as_str()), (StatusCode::OK, "image-1.png"));
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            *noted_during.lock().unwrap(),
+            Some((true, false)),
+            "(the first attempt's note names its own name, and not the next one)"
+        );
+        assert_eq!(
+            (
+                state.self_writes.should_suppress("image.png"),
+                state.self_writes.should_suppress("image-1.png"),
+            ),
+            (false, true),
+            "(the lost attempt's note is withdrawn, the landed one's stays)"
+        );
+        assert_eq!(workspace.read("image.png").unwrap(), b"theirs");
+        assert_eq!(workspace.read("image-1.png").unwrap(), b"mine");
+        let temporaries: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| chan_workspace::fs_ops::is_atomic_write_temp_name(name))
+            .collect();
+        assert_eq!(temporaries, Vec::<String>::new());
+    }
+
     #[tokio::test]
     async fn upload_without_document_directory_is_refused() {
         let cfg = tempfile::tempdir().unwrap();

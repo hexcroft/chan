@@ -37,6 +37,7 @@ pub mod draft_store;
 pub mod drafts;
 pub mod error;
 pub(crate) mod fd_budget;
+mod file_identity;
 pub mod fs_ops;
 pub mod graph;
 pub mod graph_normalize;
@@ -83,6 +84,7 @@ pub use draft_files::{DraftFiles, DraftLifecycle, DraftPin};
 pub use draft_store::DraftStore;
 pub use drafts::{DraftInspection, DraftPromoteMode, DraftPromoteReport, DraftRef};
 pub use error::{ChanError, Result};
+pub use file_identity::FileJudgment;
 pub use fs_ops::{
     classify, classify_path, FileClass, IndexScopeDecision, IndexScopeExclusion, IndexScopePolicy,
     PathClass, PathKind, PathPermission, WalkFilter,
@@ -108,10 +110,16 @@ pub use metadata_archive::{
     MetadataSchema, ScmIdentity,
 };
 pub use mini_workspace::MiniWorkspace;
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub use no_replace::copy_arm_faults;
 pub use progress::{
     eta_secs_from, progress_fn, NoProgress, ProgressCallback, ProgressEvent, ProgressStage,
 };
 pub use registry::{KnownWorkspace, Registry, DEFAULT_INDEX_EXCLUDED_DIRS};
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use rooted_fs::judged_publish_hooks;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub use rooted_fs::list_entry_faults;

@@ -75,11 +75,14 @@ fn draft_name_from_wire(wire_root: &str, path: &str) -> Result<String, ChanError
     Ok(name.to_string())
 }
 
-/// One name-resolve/create/seed attempt cycle shared by the draft and
-/// diagram creators. The untitled name is picked before the mutation
-/// ticket opens (the ticket needs the expected wire paths, which carry
-/// the name), so a lost create race cancels the ticket and re-resolves;
-/// mirrors the workspace lane's retry-once contract.
+/// One name-resolve/create attempt cycle shared by the draft and diagram
+/// creators. The untitled name is picked before the mutation ticket opens
+/// (the ticket needs the expected wire paths, which carry the name). The
+/// draft is built whole outside `Drafts/` and published under the name
+/// only where nothing has it ([`chan_workspace::DraftStore::create_draft`]),
+/// so a name taken meanwhile, by a draft directory or anything else, is
+/// kept as it is: the attempt cancels its ticket and re-resolves, the
+/// workspace lane's retry-once contract.
 async fn create_with_retry(
     files: &Arc<StandaloneFilesState>,
     drafts: &Arc<StandaloneDrafts>,
@@ -114,12 +117,8 @@ async fn create_with_retry(
         let result = run_blocking("create draft", move || {
             #[cfg(test)]
             tests::collide_next_name(&store.store, &task_name);
-            let created = store
-                .store
-                .create_draft_dir(&task_name)
-                .and_then(|_| store.store.write_primary(&task_name, &task_leaf, seed));
-            match created {
-                Ok(()) => {
+            match store.store.create_draft(&task_name, &task_leaf, seed) {
+                Ok(_) => {
                     #[cfg(test)]
                     super::announce_hold::after_store(held_w.as_deref());
                     commit_mutation(
@@ -300,7 +299,7 @@ pub async fn api_standalone_promote_draft(
         Ok(name) => name,
         Err(e) => return err_from(&e),
     };
-    let (target_rel, target_abs) = match files.fs.resolve_write_target(&payload.target) {
+    let (target_rel, target) = match files.fs.resolve_write_target(&payload.target) {
         Ok(resolved) => resolved,
         Err(e) => return err_from(&e),
     };
@@ -315,7 +314,7 @@ pub async fn api_standalone_promote_draft(
     #[cfg(test)]
     let held_w = query.w.clone();
     let result = run_blocking("promote draft", move || {
-        match store.store.promote_to(&name, &target_abs, &target_rel) {
+        match store.store.promote_to(&name, &target, &target_rel) {
             Ok(report) => {
                 #[cfg(test)]
                 super::announce_hold::after_store(held_w.as_deref());
@@ -411,6 +410,94 @@ mod tests {
             std::fs::read_to_string(drafts.join("untitled-1/draft.md")).unwrap(),
             NEW_DRAFT_CONTENT
         );
+    }
+
+    /// A regular file holding the first untitled name is not a draft, and
+    /// its name is not offered again: the new draft takes the next name and
+    /// the file stays as it is.
+    #[tokio::test]
+    async fn a_file_named_like_a_draft_is_passed_over_by_a_new_draft() {
+        let fx = files_fixture();
+        let (_, draft_state) = super::drafts_state(&fx.state).unwrap();
+        let drafts = draft_state.store.drafts_dir().to_path_buf();
+        std::fs::create_dir_all(&drafts).unwrap();
+        std::fs::write(drafts.join("untitled"), "not a draft").unwrap();
+
+        let response = post(&fx, "/api/drafts/new", None).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await["name"], "untitled-1");
+        assert_eq!(
+            std::fs::read_to_string(drafts.join("untitled")).unwrap(),
+            "not a draft"
+        );
+        assert_eq!(
+            std::fs::read_to_string(drafts.join("untitled-1/draft.md")).unwrap(),
+            NEW_DRAFT_CONTENT
+        );
+    }
+
+    /// The names in `dir`, sorted; none when it does not exist.
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("read {}: {error}", dir.display()),
+        };
+        names.sort();
+        names
+    }
+
+    /// A draft directory another writer makes under the chosen name
+    /// after the seed is staged keeps its own primary file, and the seed is
+    /// published under the next name. The seed was staged under
+    /// `drafts-staging/`, beside `Drafts/` and never inside it, and nothing
+    /// is left there.
+    #[tokio::test]
+    async fn a_draft_name_taken_after_staging_keeps_the_rival_and_retries() {
+        let fx = files_fixture();
+        let (_, draft_state) = super::drafts_state(&fx.state).unwrap();
+        let drafts = draft_state.store.drafts_dir().to_path_buf();
+        let staging = drafts.parent().unwrap().join("drafts-staging");
+        let staged_in = std::sync::Arc::new(std::sync::Mutex::new(None));
+        chan_workspace::draft_hold::on_step(
+            &drafts,
+            chan_workspace::draft_hold::PRIMARY_WRITTEN,
+            {
+                let staged_in = std::sync::Arc::clone(&staged_in);
+                let rival = drafts.join("untitled");
+                move |entry| {
+                    *staged_in.lock().unwrap() = entry.parent().map(std::path::Path::to_path_buf);
+                    std::fs::create_dir_all(&rival)?;
+                    std::fs::write(rival.join("draft.md"), "# rival\n")
+                }
+            },
+        );
+
+        let response = post(&fx, "/api/drafts/new", None).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await,
+            json!({
+                "path": "home/user/.chan/Drafts/untitled-1/draft.md",
+                "name": "untitled-1",
+            })
+        );
+        assert_eq!(*staged_in.lock().unwrap(), Some(staging.clone()));
+        assert_eq!(names_in(&drafts), ["untitled", "untitled-1"]);
+        assert_eq!(names_in(&drafts.join("untitled")), ["draft.md"]);
+        assert_eq!(
+            std::fs::read_to_string(drafts.join("untitled/draft.md")).unwrap(),
+            "# rival\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(drafts.join("untitled-1/draft.md")).unwrap(),
+            NEW_DRAFT_CONTENT
+        );
+        assert_eq!(names_in(&staging), Vec::<String>::new());
     }
 
     #[tokio::test]

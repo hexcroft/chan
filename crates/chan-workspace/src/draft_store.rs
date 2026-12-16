@@ -29,24 +29,33 @@
 //! window uses a distinct draft file root. `drafts-trash` and
 //! `drafts-staging` are lowercase machine state.
 //!
-//! A workspace store's creates and promotions never leave a half-made or a
-//! half-removed draft in `Drafts/`. A new draft is built under
-//! `drafts-staging/` (its marker, then its seeded primary) and
-//! published by one rename that refuses an existing name, and a promotion
-//! retires its source into `drafts-staging/` by one rename before removing
-//! it, so the list, the preflight and name allocation, which read `Drafts/`
-//! without a lock, see a draft complete or not at all. The two directories
-//! are siblings under the canonical store root, so the rename is atomic
-//! within one filesystem (`RENAME_NOREPLACE` on Linux, `RENAME_EXCL` on
-//! macOS) or one volume (`MoveFileExW` on Windows), unless one of the names
-//! is a mount point; then the rename answers `EXDEV` or
+//! A store's creates, where the filesystem has the no-replace rename, never
+//! leave a half-made draft in `Drafts/`, and a workspace store's promotions
+//! never leave a half-removed one. A new draft is built under
+//! `drafts-staging/` (a workspace store's marker, then its seeded primary)
+//! and published by one rename that refuses an existing name, and a
+//! workspace promotion retires its source into `drafts-staging/` by one
+//! rename before removing it, so the list and the preflight, which read
+//! `Drafts/` without a lock, see a draft complete or not at all. Name
+//! allocation reads `Drafts/` the same way and counts the name of every
+//! entry there, a draft or not. Nothing is ever staged inside `Drafts/`.
+//! The two directories are siblings under the canonical store root, so the
+//! rename is atomic within one filesystem (`RENAME_NOREPLACE` on Linux,
+//! `RENAME_EXCL` on macOS) or one volume (`MoveFileExW` on Windows), unless
+//! one of the names is a mount point; then the rename answers `EXDEV` or
 //! `ERROR_NOT_SAME_DEVICE` and the create fails and removes its entry,
-//! copying nothing. A filesystem without the no-replace flag takes the
-//! check-then-rename fallback of `no_replace`, where a writer outside chan
-//! that makes an empty `Drafts/<name>` between the check and the rename has
-//! it replaced rather than refused. On Windows a scanner holding a
-//! just-written file open refuses the move, and the create fails the same
-//! way, as a discard's move into `drafts-trash` can.
+//! copying nothing. A filesystem without the no-replace flag publishes the
+//! draft as `no_replace` publishes a directory there: an exclusive `mkdir`
+//! of `Drafts/<name>`, then each staged directory by an exclusive `mkdir`
+//! and each staged file by a link or an exclusive create inside it. A name
+//! another writer took first, even by an empty directory, is refused and
+//! kept, but a reader can list the new draft before its last file, and,
+//! where the filesystem has no hard links either, read a file of it before
+//! its last byte; a crash part way, or a failed install that keeps what
+//! another writer put or changed inside, leaves part of a draft there. On
+//! Windows a scanner holding a just-written file open refuses the move, and
+//! the create fails the same way, as a discard's move into `drafts-trash`
+//! can.
 //! The trash root is dedicated and flat: entries sit directly under it in
 //! the exact shape `trash::{list,sweep_expired,restore,purge_one}` handle,
 //! and nothing else is ever placed inside (see the layout note in
@@ -55,9 +64,10 @@
 //! Draft content under `Drafts/` is served over the standalone capability
 //! root in Files or a separate draft root in a workspace. This store owns
 //! lifecycle only: create, list, inspect, discard into its trash, and
-//! promote to a caller-resolved destination. Promotion targets MUST be
-//! resolved by `MiniWorkspace::resolve_write_target` or the workspace's
-//! corresponding facade method; this store never resolves target paths.
+//! promote to a facade-resolved destination. A promotion target is a
+//! [`drafts::PromotionTarget`] a facade made (`MiniWorkspace::resolve_write_target`,
+//! `Workspace::promote_draft`), with the target's parent opened through the
+//! facade's capability; this store never resolves target paths.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -78,17 +88,20 @@ const DRAFTS_DIR_NAME: &str = "Drafts";
 /// Dedicated flat trash root for discarded drafts, sibling of `Drafts`.
 const TRASH_DIR_NAME: &str = "drafts-trash";
 
-/// Where a workspace draft is built before it is published into `Drafts/`
-/// and where a promoted draft's source is retired before it is removed.
+/// Where a draft is built before it is published into `Drafts/`, and where
+/// a workspace store's promoted draft's source is retired before it is
+/// removed.
 const STAGING_DIR_NAME: &str = "drafts-staging";
 
-/// Age past which a staging entry is swept when a workspace opens. An entry
-/// that old belongs to a create or a promotion that died with its process:
-/// the sweep runs only inside `Workspace::open`, which holds the workspace's
-/// writer lock, so no other process works in this store meanwhile, and a
-/// reopen in this process waits for the earlier handle's operations to
-/// drain. That, not the age, is why the sweep cannot meet a live operation;
-/// the hour is margin.
+/// Age past which a staging entry is swept when a store opens. An entry
+/// that old belongs to a create or a promotion that died with its process.
+/// A workspace store opens only inside `Workspace::open`, which holds the
+/// workspace's writer lock, so no other process works in the store
+/// meanwhile, and a reopen in this process waits for the earlier handle's
+/// operations to drain: that, not the age, is why its sweep cannot meet a
+/// live operation. A standalone store has no such lock, so there the age is
+/// the guard: a create stages and publishes within one call, far inside the
+/// hour.
 const STAGING_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Trash origin-label prefix for a discarded library draft. `Drafts`, not
@@ -117,7 +130,7 @@ pub struct DraftStore {
     /// first discard.
     trash_dir: PathBuf,
     /// `<root>/drafts-staging`, canonical-rooted. Materializes on the first
-    /// create or promotion of a workspace draft.
+    /// create, or a workspace store's first promotion.
     staging_dir: PathBuf,
     mode: StoreMode,
     write_serial: Mutex<()>,
@@ -201,9 +214,7 @@ impl DraftStore {
             reserved: Mutex::new(HashSet::new()),
         };
         store.sweep_expired();
-        if mode == StoreMode::Workspace {
-            drafts::sweep_staging(&store.staging_dir, STAGING_MAX_AGE);
-        }
+        drafts::sweep_staging(&store.staging_dir, STAGING_MAX_AGE);
         Ok(store)
     }
 
@@ -215,24 +226,33 @@ impl DraftStore {
 
     /// Pick the smallest unused `untitled-N` name, the same algorithm the
     /// workspace lane uses: `untitled`, then `untitled-1`, filling gaps. A
-    /// name being created in this process counts as used. Racy against a
-    /// creator elsewhere by design; the create refuses the loser, who
+    /// name any entry of the drafts directory has counts as used, a draft or
+    /// not, and so does a name being created in this process. Racy against
+    /// a creator elsewhere by design; the create refuses the loser, who
     /// retries with a re-resolved name.
     pub fn next_untitled_name(&self) -> Result<String> {
-        let existing = self.list()?;
+        self.next_untitled_name_by(|name| self.name_held(name))
+    }
+
+    /// [`next_untitled_name`](Self::next_untitled_name) with `held` as the
+    /// look that asks the filesystem for a name. The listing of the drafts
+    /// directory answers first, but by exact spelling only, so a name it
+    /// calls free is free only once `held`, the look the create itself
+    /// takes, finds nothing under it: on a case-insensitive filesystem
+    /// `untitled` is taken by an entry spelled `Untitled`.
+    fn next_untitled_name_by(&self, held: impl Fn(&str) -> bool) -> Result<String> {
+        let occupied = drafts::occupied_names(&self.drafts_dir)?;
         let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-        let names: HashSet<&str> = existing
-            .iter()
-            .map(|d| d.name.as_str())
-            .chain(reserved.iter().map(String::as_str))
-            .collect();
-        if !names.contains("untitled") {
+        let taken = |name: &str| {
+            occupied.contains(std::ffi::OsStr::new(name)) || reserved.contains(name) || held(name)
+        };
+        if !taken("untitled") {
             return Ok("untitled".to_string());
         }
         let mut i: u32 = 1;
         loop {
             let candidate = format!("untitled-{i}");
-            if !names.contains(candidate.as_str()) {
+            if !taken(&candidate) {
                 return Ok(candidate);
             }
             i += 1;
@@ -241,13 +261,16 @@ impl DraftStore {
 
     /// Create a draft whole and publish it as `Drafts/<name>`: its staging
     /// entry gets the lifetime marker (a workspace store's) and then the
-    /// primary file `primary_leaf` seeded with `content`, and one rename that
-    /// refuses an existing name moves it into `Drafts/`. Returns the lifetime
-    /// ID a workspace store wrote; a standalone store writes none. A name
-    /// that is a draft, or is being created in this process, is
-    /// `PathAlreadyExists`, and so is one taken while the draft is built. A
-    /// failure before the rename removes the entry and publishes nothing.
-    pub(crate) fn create_draft(
+    /// primary file `primary_leaf` seeded with `content`, and one publication
+    /// that refuses an existing name moves it into `Drafts/` (a rename, or
+    /// where the filesystem has none that refuses, an install child by
+    /// child). Returns the lifetime ID a workspace store wrote; a standalone
+    /// store writes none. A name any entry of `Drafts/` has, a draft or not,
+    /// or that is being created in this process, is `PathAlreadyExists`, and
+    /// so is one taken while the draft is built, whatever took it, which is
+    /// kept as it is. A failure before the publication removes the entry and
+    /// publishes nothing.
+    pub fn create_draft(
         &self,
         name: &str,
         primary_leaf: &str,
@@ -280,8 +303,7 @@ impl DraftStore {
     fn reserve(&self, name: &str) -> Result<Reservation<'_>> {
         let _serial = self.serial();
         let mut reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-        if reserved.contains(name) || std::fs::symlink_metadata(self.drafts_dir.join(name)).is_ok()
-        {
+        if reserved.contains(name) || self.name_held(name) {
             return Err(ChanError::PathAlreadyExists(name.to_string()));
         }
         reserved.insert(name.to_string());
@@ -289,6 +311,14 @@ impl DraftStore {
             store: self,
             name: name.to_string(),
         })
+    }
+
+    /// Whether the drafts directory holds an entry under `name`, whatever
+    /// the entry is, asked of the filesystem by that name without following
+    /// a link. A case-insensitive filesystem answers for every spelling of
+    /// an entry's name.
+    fn name_held(&self, name: &str) -> bool {
+        std::fs::symlink_metadata(self.drafts_dir.join(name)).is_ok()
     }
 
     /// Write a draft's marker (a workspace store's) and its primary file
@@ -309,10 +339,10 @@ impl DraftStore {
         Ok(id)
     }
 
-    /// Move the staging `entry` to `Drafts/<name>` in one rename that refuses
-    /// an existing destination, then sync both parents so the move survives
-    /// a crash. The staged files are closed by now, which a Windows move of
-    /// their directory needs.
+    /// Move the staging `entry` to `Drafts/<name>` by one publication that
+    /// refuses an existing destination (`no_replace::publish`), then sync
+    /// both parents, on Unix, so the move survives a crash. The staged files
+    /// are closed by now, which a Windows move of their directory needs.
     fn publish(&self, entry: &Path, name: &str) -> Result<()> {
         let _serial = self.serial();
         std::fs::create_dir_all(&self.drafts_dir).map_err(|error| {
@@ -338,7 +368,8 @@ impl DraftStore {
         let staged =
             Path::new(STAGING_DIR_NAME).join(entry.file_name().ok_or(ChanError::PathEmpty)?);
         let published = Path::new(DRAFTS_DIR_NAME).join(name);
-        crate::no_replace::rename(&root, &staged, &published).map_err(|error| {
+        let stage = crate::no_replace::PrivateStage::claimed(&staged);
+        crate::no_replace::publish(&root, stage, &published).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 ChanError::PathAlreadyExists(name.to_string())
             } else {
@@ -458,15 +489,16 @@ impl DraftStore {
         drafts::discard_labeled(&self.drafts_dir, &self.trash_dir, name, TRASH_LABEL)
     }
 
-    /// Promote a draft to a caller-resolved destination. `target_abs` and
-    /// `target_rel` MUST come from `MiniWorkspace::resolve_write_target`
-    /// (or `Workspace::resolve_write_target`): this store applies the shared
-    /// promotion semantics (no-clobber, merge preflight, atomic staging)
-    /// but deliberately does no path resolution of its own.
+    /// Promote a draft to a facade-resolved destination. `target` and
+    /// `target_rel` come from `MiniWorkspace::resolve_write_target` (or
+    /// `Workspace::promote_draft`), which opened the target's parent through
+    /// the facade's capability: this store applies the shared promotion
+    /// semantics (no-clobber, merge preflight, atomic staging) through that
+    /// handle and deliberately does no path resolution of its own.
     pub fn promote_to(
         &self,
         name: &str,
-        target_abs: &Path,
+        target: &drafts::PromotionTarget,
         target_rel: &str,
     ) -> Result<DraftPromoteReport> {
         let _serial = self.serial();
@@ -475,7 +507,7 @@ impl DraftStore {
         } else {
             drafts::scan_draft(&self.drafts_dir, name)?
         };
-        drafts::promote_scanned(scan, target_abs, target_rel)
+        drafts::promote_scanned(scan, target, target_rel)
     }
 
     /// List trash entries, newest first, after a lazy sweep.
@@ -706,6 +738,89 @@ mod tests {
     }
 
     #[test]
+    fn a_standalone_open_sweeps_staging_entries_older_than_an_hour() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("state");
+        drop(DraftStore::open(&root).unwrap());
+        let staging = root.canonicalize().unwrap().join(STAGING_DIR_NAME);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let old = staging.join(format!("untitled.{}.1.0", now - 2 * 60 * 60));
+        let fresh = staging.join(format!("untitled.{now}.1.1"));
+        let foreign = staging.join("notes");
+        for dir in [&old, &fresh, &foreign] {
+            std::fs::create_dir_all(dir.join("inner")).unwrap();
+        }
+
+        let _reopened = DraftStore::open(&root).unwrap();
+
+        assert!(!old.exists(), "an entry two hours old survived the open");
+        assert!(fresh.exists(), "the open swept an entry stamped now");
+        assert!(foreign.exists(), "the open swept a name it did not make");
+    }
+
+    /// A standalone store builds a draft under `drafts-staging/`, never
+    /// inside `Drafts/`, and a draft directory another writer makes under
+    /// the name meanwhile keeps its own files: the create is
+    /// `PathAlreadyExists` and leaves nothing staged.
+    #[test]
+    fn a_standalone_create_stages_beside_drafts_and_keeps_a_late_draft() {
+        let (_root, store) = store();
+        let staged_in = std::sync::Arc::new(Mutex::new(None));
+        let rival = store.drafts_dir().join("untitled");
+        crate::draft_hold::on_step(store.drafts_dir(), crate::draft_hold::PRIMARY_WRITTEN, {
+            let staged_in = staged_in.clone();
+            let rival = rival.clone();
+            move |entry| {
+                *staged_in.lock().unwrap() = entry.parent().map(Path::to_path_buf);
+                std::fs::create_dir_all(&rival)?;
+                std::fs::write(rival.join("draft.md"), "# rival\n")
+            }
+        });
+
+        let refused = store
+            .create_draft("untitled", "draft.md", "# staged\n")
+            .unwrap_err();
+
+        assert!(
+            matches!(refused, ChanError::PathAlreadyExists(ref name) if name == "untitled"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            staged_in.lock().unwrap().as_deref(),
+            Some(store.staging_dir.as_path())
+        );
+        assert_eq!(
+            std::fs::read_dir(&rival)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["draft.md"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(rival.join("draft.md")).unwrap(),
+            "# rival\n"
+        );
+        assert_eq!(staged(&store), Vec::<String>::new());
+        assert_eq!(
+            store
+                .create_draft("untitled-1", "draft.md", "# staged\n")
+                .unwrap(),
+            None,
+            "a standalone store writes no lifetime marker"
+        );
+        assert_eq!(
+            std::fs::read_dir(store.drafts_dir().join("untitled-1"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["draft.md"]
+        );
+    }
+
+    #[test]
     fn draft_collision_standalone_is_typed() {
         let (_root, store) = store();
         store.create_draft_dir("occupied").unwrap();
@@ -741,6 +856,53 @@ mod tests {
         std::fs::create_dir_all(root.join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere"), root.join("Drafts")).unwrap();
         assert!(DraftStore::open(&root).is_err());
+    }
+
+    /// A name in the drafts directory held by something that is not a draft
+    /// is still taken: the next draft goes under the next name and the entry
+    /// is left as it is, though the list shows drafts only.
+    #[test]
+    fn a_name_held_by_a_file_is_not_offered_for_a_new_draft() {
+        let (_t, store) = store();
+        std::fs::create_dir_all(store.drafts_dir()).unwrap();
+        let file = store.drafts_dir().join("untitled");
+        std::fs::write(&file, "not a draft").unwrap();
+        assert!(store.list().unwrap().is_empty());
+
+        let name = store.next_untitled_name().unwrap();
+        assert_eq!(name, "untitled-1");
+        store.create_draft(&name, "draft.md", "# new\n").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "not a draft");
+        let listed: Vec<_> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|draft| draft.name)
+            .collect();
+        assert_eq!(listed, ["untitled-1"]);
+    }
+
+    /// On a case-insensitive filesystem a name that differs from an entry's
+    /// only by case is taken: the create's own look by that name finds the
+    /// entry and refuses it. Name allocation asks the filesystem the same
+    /// way, so it offers the next name, not one every create would refuse.
+    /// The filesystems here are case-sensitive, so the look is one that
+    /// answers as a case-insensitive directory holding `Untitled` would.
+    #[test]
+    fn a_name_the_filesystem_holds_under_another_spelling_is_not_offered() {
+        let (_t, store) = store();
+        std::fs::create_dir_all(store.drafts_dir().join("Untitled")).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let folded = |name: &str| {
+            asked.borrow_mut().push(name.to_string());
+            name.eq_ignore_ascii_case("Untitled")
+        };
+
+        let offered = store.next_untitled_name_by(folded).unwrap();
+
+        assert_eq!(offered, "untitled-1");
+        assert_eq!(asked.borrow().first().map(String::as_str), Some("untitled"));
     }
 
     #[test]
@@ -922,6 +1084,12 @@ mod tests {
         assert!(trash::recovery_marked_ids(&store.trash_dir).is_empty());
     }
 
+    /// A standalone facade over `root`, whose target resolution makes the
+    /// promotion targets a store takes.
+    fn facade(root: &Path) -> crate::MiniWorkspace {
+        crate::MiniWorkspace::open(root, root, 1024 * 1024).unwrap()
+    }
+
     #[test]
     fn promote_moves_a_single_file_draft_to_the_resolved_target() {
         let (tmp, store) = store();
@@ -935,16 +1103,13 @@ mod tests {
             .unwrap();
         let dest_root = tmp.path().join("dest");
         std::fs::create_dir_all(&dest_root).unwrap();
-
-        let report = store
-            .promote_to(
-                "untitled",
-                &dest_root.join("board.excalidraw"),
-                "home/user/board.excalidraw",
-            )
+        let (rel, target) = facade(tmp.path())
+            .resolve_write_target("dest/board.excalidraw")
             .unwrap();
 
-        assert_eq!(report.target_path, "home/user/board.excalidraw");
+        let report = store.promote_to("untitled", &target, &rel).unwrap();
+
+        assert_eq!(report.target_path, "dest/board.excalidraw");
         assert_eq!(report.mode, crate::drafts::DraftPromoteMode::File);
         assert!(!store.drafts_dir().join("untitled").exists());
         assert_eq!(
@@ -963,10 +1128,11 @@ mod tests {
         let dest = tmp.path().join("dest/note.md");
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::write(&dest, "existing").unwrap();
+        let (rel, target) = facade(tmp.path())
+            .resolve_write_target("dest/note.md")
+            .unwrap();
 
-        let err = store
-            .promote_to("untitled", &dest, "home/user/note.md")
-            .unwrap_err();
+        let err = store.promote_to("untitled", &target, &rel).unwrap_err();
 
         assert!(matches!(err, ChanError::PathAlreadyExists(_)));
         assert!(store.drafts_dir().join("untitled").exists());

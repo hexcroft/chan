@@ -341,31 +341,44 @@ fn write_team_files(
     }
 
     let config_rel = format!("{dir}/config.toml");
-    let config_write = if keep_config {
-        match workspace.create_bytes(&config_rel, toml_text.as_bytes()) {
-            Err(ChanError::PathAlreadyExists(_)) if workspace.exists(&config_rel) => Ok(()),
-            Err(ChanError::PathAlreadyExists(_)) => {
-                return Err(format!(
-                    "cannot preserve {config_rel}: path is not a regular file"
-                ));
-            }
-            result => result,
-        }
+    if keep_config {
+        create_or_keep(workspace, &config_rel, &toml_text)?;
     } else {
-        workspace.write_text(&config_rel, &toml_text)
-    };
-    config_write.map_err(|e| format!("cannot write {config_rel}: {e}"))?;
+        workspace
+            .write_text(&config_rel, &toml_text)
+            .map_err(|e| format!("cannot write {config_rel}: {e}"))?;
+    }
 
     let bootstrap_rel = format!("{dir}/bootstrap.md");
-    if keep_bootstrap && workspace.exists(&bootstrap_rel) {
-        return Ok(());
-    }
     let bootstrap = generate_bootstrap_md(dir, config, brief);
-    workspace
-        .write_text(&bootstrap_rel, &bootstrap)
-        .map_err(|e| format!("cannot write {bootstrap_rel}: {e}"))?;
+    if keep_bootstrap {
+        create_or_keep(workspace, &bootstrap_rel, &bootstrap)?;
+    } else {
+        workspace
+            .write_text(&bootstrap_rel, &bootstrap)
+            .map_err(|e| format!("cannot write {bootstrap_rel}: {e}"))?;
+    }
 
     Ok(())
+}
+
+/// Write `text` at `rel` only where nothing has the name, and keep a regular
+/// file that has it: the create is exclusive, so a file that appears at
+/// `rel` at any point before it lands is kept rather than overwritten.
+/// Anything else at the name (a directory, a symlink, a special file) is
+/// refused, since keeping it would leave the team without the file.
+fn create_or_keep(
+    workspace: &chan_workspace::Workspace,
+    rel: &str,
+    text: &str,
+) -> Result<(), String> {
+    match workspace.create_bytes(rel, text.as_bytes()) {
+        Err(ChanError::PathAlreadyExists(_)) if workspace.exists(rel) => Ok(()),
+        Err(ChanError::PathAlreadyExists(_)) => {
+            Err(format!("cannot preserve {rel}: path is not a regular file"))
+        }
+        result => result.map_err(|e| format!("cannot write {rel}: {e}")),
+    }
 }
 
 /// Generate the team-wide `bootstrap.md` process doc from `config`.
@@ -2345,6 +2358,97 @@ sleep 3"
             workspace.read_text("fresh/bootstrap.md").unwrap(),
             generate_bootstrap_md("fresh", &edited, None),
             "a team directory without a bootstrap.md gets one"
+        );
+    }
+
+    /// With `keep_bootstrap`, a file that appears at `bootstrap.md`
+    /// after the create's own look and before its publication is kept and
+    /// the write succeeds; a directory there, made before the request or at
+    /// that same point, is the refusal to preserve it, and stays.
+    #[tokio::test]
+    async fn write_route_keep_bootstrap_keeps_a_late_file_and_refuses_a_directory() {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(root.path()).unwrap();
+        let workspace = lib.open_workspace(root.path()).unwrap();
+        workspace.create_dir("early/bootstrap.md").unwrap();
+        let state = Arc::new(AppState {
+            token: Some("secret".to_string()),
+            ..crate::state::test_support::workspace_app_state(
+                lib,
+                root.path().to_path_buf(),
+                workspace.clone(),
+            )
+        });
+        let router = crate::router(state);
+
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (dir, entry) in [
+            ("late-file", Some("file")),
+            ("late-directory", Some("directory")),
+            ("early", None),
+        ] {
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _hook = entry.map(|entry| {
+                let fired = Arc::clone(&fired);
+                let path = root.path().join(dir).join("bootstrap.md");
+                chan_workspace::judged_publish_hooks::set(
+                    &workspace.root().join(format!("{dir}/bootstrap.md")),
+                    move || {
+                        fired.store(true, std::sync::atomic::Ordering::SeqCst);
+                        match entry {
+                            "file" => std::fs::write(&path, "# theirs\n").unwrap(),
+                            _ => std::fs::create_dir(&path).unwrap(),
+                        }
+                    },
+                )
+            });
+            let body = serde_json::json!({ "dir": dir, "config": sample_config(), "keep_bootstrap": true });
+            let response = post_write_response(router.clone(), body).await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let error = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["error"]
+                .as_str()
+                .map(str::to_string);
+            let bootstrap = root.path().join(dir).join("bootstrap.md");
+            let kept = if bootstrap.is_dir() {
+                "directory".to_string()
+            } else {
+                std::fs::read_to_string(&bootstrap).unwrap()
+            };
+            answers.push((
+                dir,
+                entry.is_none() || fired.load(std::sync::atomic::Ordering::SeqCst),
+                status,
+                error,
+                kept,
+            ));
+            let refused = Some(format!(
+                "cannot preserve {dir}/bootstrap.md: path is not a regular file"
+            ));
+            expected.push(match entry {
+                Some("file") => (dir, true, StatusCode::OK, None, "# theirs\n".to_string()),
+                _ => (
+                    dir,
+                    true,
+                    StatusCode::BAD_REQUEST,
+                    refused,
+                    "directory".to_string(),
+                ),
+            });
+        }
+        assert_eq!(
+            answers, expected,
+            "(the team directory, the step ran, the status, the error, what bootstrap.md holds)"
+        );
+        assert_eq!(
+            read_team_config(&workspace, "late-file").unwrap(),
+            sample_config(),
+            "the config beside a kept bootstrap.md is written"
         );
     }
 }

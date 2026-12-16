@@ -26,7 +26,9 @@ use crate::markdown;
 use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportSlot, ReportState};
-use crate::rooted_fs::{canonical_posix, describe_cap_file_kind, RootedFs, StagedWrite};
+use crate::rooted_fs::{
+    canonical_posix, describe_cap_file_kind, MoveRefused, PutBack, RootedFs, StagedWrite,
+};
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
 use crate::{Report, ReportScope};
@@ -182,11 +184,6 @@ pub enum EmptyRemoval {
     /// root-relative path.
     KeptBeside(String),
 }
-
-/// How many free names beside its own a file
-/// [`Workspace::remove_if_empty`] moved aside tries when another file took
-/// its name, each taken by yet another writer before the rename.
-const PUT_BACK_ATTEMPTS: usize = 16;
 
 /// Successful strict write preflight.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2352,6 +2349,52 @@ impl Workspace {
             .commit_staged(staged, fs_ops::Publication::CreateOnly)
     }
 
+    /// [`stage_atomic_stream`](Self::stage_atomic_stream) for a file that
+    /// must not exist yet, to be published by
+    /// [`commit_staged_create_new`](Self::commit_staged_create_new). Any
+    /// entry at the path (a file, a read-only file, a directory, a symlink,
+    /// a special file) is [`ChanError::PathAlreadyExists`] before the body
+    /// streams, and the body is held to the budget of a new file.
+    pub fn stage_create_stream<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<StagedWrite>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.fs.stage_create_stream(rel, kind, feed)
+    }
+
+    /// [`commit_staged`](Self::commit_staged) for a write that creates a
+    /// file: it takes its name only where nothing has it, by a rename that
+    /// refuses an existing destination, and reads no mode or attribute from
+    /// what is there. An entry of any kind that took the path after the
+    /// staging is kept and the write is [`ChanError::PathAlreadyExists`]; a
+    /// folder moved or replaced since the staging is
+    /// [`ChanError::WriteConflict`], as for `commit_staged`.
+    pub fn commit_staged_create_new(&self, staged: StagedWrite) -> Result<FileStat> {
+        self.fs
+            .commit_staged(staged, fs_ops::Publication::CreateNew)
+    }
+
+    /// [`commit_staged`](Self::commit_staged) for a replace judged by
+    /// [`judge_file`](Self::judge_file) before its body streamed: the body
+    /// replaces the file only while the path still names the judged file,
+    /// unwritten (the same file, the same length and modification time),
+    /// looked at once more after the body is synced. A file renamed in,
+    /// written, removed, or replaced by a symlink or a directory since the
+    /// judgment is kept, and the write is [`ChanError::WriteConflict`]
+    /// naming the time of the regular file at the path now, if one is.
+    pub fn commit_staged_judged(
+        &self,
+        staged: StagedWrite,
+        judgment: crate::FileJudgment,
+    ) -> Result<FileStat> {
+        self.fs.commit_staged_judged(staged, judgment)
+    }
+
     /// Whether the folder `staged` was made in is the folder its path names
     /// now, as [`commit_staged`](Self::commit_staged) judges it, by a look
     /// that makes no folder: a caller that would make the path's folders
@@ -2364,7 +2407,10 @@ impl Workspace {
     /// Atomically replace one workspace file from caller-fed chunks.
     ///
     /// The target is untouched unless `feed` returns success and every chunk
-    /// satisfies the selected budget and UTF-8 policy.
+    /// satisfies the selected budget and UTF-8 policy. The body publishes
+    /// only into the folder the path names once it is synced: a folder moved
+    /// or replaced meanwhile is [`ChanError::WriteConflict`], and nothing is
+    /// written in either folder.
     pub fn write_atomic_stream<F>(
         &self,
         rel: &str,
@@ -2375,6 +2421,53 @@ impl Workspace {
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
         self.fs.write_atomic_stream(rel, kind, feed)
+    }
+
+    /// Create one workspace file from caller-fed chunks, only where nothing
+    /// has its name: an entry already at the path is
+    /// [`ChanError::PathAlreadyExists`] before the body streams, and the
+    /// complete, synced body takes the name by a rename that refuses an
+    /// existing destination, so an entry that appeared meanwhile is kept
+    /// and the answer is `PathAlreadyExists` too. A folder moved or replaced
+    /// while the body streamed publishes nothing and is
+    /// [`ChanError::WriteConflict`]. Budget and UTF-8 policy are a new
+    /// file's.
+    pub fn create_atomic_stream<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<FileStat>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.fs.create_atomic_stream(rel, kind, feed)
+    }
+
+    /// Judge the regular file at `rel` for a replace that publishes after
+    /// its body streams ([`FileJudgment`](crate::FileJudgment)). A symlink or a special file is
+    /// [`ChanError::SpecialFile`], a directory is the error
+    /// `not a file: <rel>`, a missing file is [`ChanError::NotFound`]; a
+    /// file this process cannot open is refused too.
+    pub fn judge_file(&self, rel: &str) -> Result<crate::FileJudgment> {
+        self.fs.judge_file(rel)
+    }
+
+    /// [`write_atomic_stream`](Self::write_atomic_stream), judged: the file
+    /// is judged before the body streams and replaced only while it is still
+    /// that file, unwritten ([`commit_staged_judged`](Self::commit_staged_judged));
+    /// anything else at the path by then is kept and the write is
+    /// [`ChanError::WriteConflict`].
+    pub fn write_atomic_stream_judged<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> Result<FileStat>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.fs.write_atomic_stream_judged(rel, kind, feed)
     }
 
     /// Open one regular file for synchronous reads of at most [`BINARY_STREAM_CHUNK_SIZE`] bytes on the caller's thread.
@@ -2497,9 +2590,12 @@ impl Workspace {
     }
 
     /// Create `rel` as a new text file with `content`. Editable-text gate
-    /// applies. Refuses with `PathAlreadyExists` when anything exists at the
-    /// path by the time of the exclusive create, including an entry that
-    /// appeared after the caller's own existence check.
+    /// applies. Refuses with `PathAlreadyExists` when anything has the name
+    /// by the time the file takes it, including an entry that appeared after
+    /// the caller's own existence check, and leaves that entry untouched:
+    /// an empty file is made by an exclusive create, and content is written
+    /// beside the target and published by a rename that refuses an existing
+    /// destination, so no reader sees a part of it.
     pub fn create_file(&self, rel: &str, content: &str) -> Result<()> {
         self.fs.create_text_new(rel, content)
     }
@@ -2572,9 +2668,12 @@ impl Workspace {
 
     /// Atomically publish raw bytes only if the destination is absent.
     ///
-    /// Returns `PathAlreadyExists` on collision without replacing the entry.
+    /// Returns `PathAlreadyExists` on collision without replacing the entry,
+    /// including an entry that took the name while the bytes were written.
     /// Applies the path sandbox, transfer ceiling, and editable-text UTF-8
-    /// gate. Filesystems without hard-link support return an I/O error.
+    /// gate. Works on a filesystem without the no-replace rename or hard
+    /// links too, where the bytes are copied into an exclusively created
+    /// file and a reader can see them while they are copied.
     pub fn create_bytes(&self, rel: &str, content: &[u8]) -> Result<()> {
         self.fs.create_bytes(rel, content)
     }
@@ -2763,6 +2862,17 @@ impl Workspace {
         self.fs.create_dir(rel)
     }
 
+    /// Create directory `rel`, which must not exist yet, with the folders
+    /// above it as needed. An entry of any kind at `rel`, there before the
+    /// call or made meanwhile, is kept and the answer is
+    /// [`ChanError::PathAlreadyExists`]; only the leaf is made by an
+    /// exclusive `mkdir`, so a directory another writer made is never
+    /// adopted. A folder on the way that cannot be made, because a file has
+    /// its name for instance, is that error, never `PathAlreadyExists`.
+    pub fn create_dir_new(&self, rel: &str) -> Result<()> {
+        self.fs.create_dir_new(rel)
+    }
+
     /// Soft-delete a file or directory: move it into the per-workspace
     /// trash. `trash_list` / `trash_restore` / `trash_purge` /
     /// `trash_empty` operate on the trash. Expired entries are
@@ -2872,14 +2982,13 @@ impl Workspace {
             &self.root().join(&rel_path),
             empty_removal_hooks::Step::Looked,
         );
-        let folder = rel_path.parent().unwrap_or(Path::new(""));
-        let aside = match fs_ops::move_aside(folder, |to| self.fs.rename_no_replace(&rel_path, to))
-        {
+        let aside = match self.fs.move_aside(&rel_path) {
             Ok(aside) => aside,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(MoveRefused::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(ChanError::NotFound(format!("not found: {rel}")));
             }
-            Err(error) => return Err(fs_ops::map_cap_err(error, &rel_path)),
+            Err(MoveRefused::Io(error)) => return Err(fs_ops::map_cap_err(error, &rel_path)),
+            Err(refused) => return Err(refused.into_error(rel)),
         };
         #[cfg(any(test, feature = "test-hooks"))]
         empty_removal_hooks::run(
@@ -2918,7 +3027,7 @@ impl Workspace {
     /// Return a file [`Workspace::remove_if_empty`] moved aside to `rel_path`,
     /// or beside it when another file took that name meanwhile.
     fn put_back(&self, aside: &Path, rel_path: &Path, rel: &str) -> Result<EmptyRemoval> {
-        let stranded = |error: std::io::Error| {
+        let place = self.fs.put_back(aside, rel_path).map_err(|error| {
             ChanError::io_with_context(
                 error,
                 format!(
@@ -2926,51 +3035,16 @@ impl Workspace {
                     aside.display()
                 ),
             )
-        };
+        })?;
         #[cfg(any(test, feature = "test-hooks"))]
-        let returned = || {
-            empty_removal_hooks::run(
-                &self.root().join(rel_path),
-                empty_removal_hooks::Step::PutBack,
-            )
-        };
-        #[cfg(not(any(test, feature = "test-hooks")))]
-        let returned = || {};
-        match self.fs.rename_no_replace(aside, rel_path) {
-            Ok(()) => {
-                returned();
-                return Ok(EmptyRemoval::Kept);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(stranded(error)),
-        }
-        let folder = rel_path
-            .parent()
-            .map(fs_ops::rel_path_text)
-            .unwrap_or_default();
-        let leaf = rel_path
-            .file_name()
-            .and_then(|leaf| leaf.to_str())
-            .ok_or(ChanError::PathEmpty)?;
-        for _ in 0..PUT_BACK_ATTEMPTS {
-            let beside = self.fs.resolve_free_name(&folder, leaf)?;
-            match self.fs.rename_no_replace(aside, Path::new(&beside)) {
-                Ok(()) if beside == rel => {
-                    returned();
-                    return Ok(EmptyRemoval::Kept);
-                }
-                Ok(()) => {
-                    returned();
-                    return Ok(EmptyRemoval::KeptBeside(beside));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(stranded(error)),
-            }
-        }
-        Err(stranded(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "every name tried beside it was taken",
-        )))
+        empty_removal_hooks::run(
+            &self.root().join(rel_path),
+            empty_removal_hooks::Step::PutBack,
+        );
+        Ok(match place {
+            PutBack::AtName => EmptyRemoval::Kept,
+            PutBack::Beside(beside) => EmptyRemoval::KeptBeside(beside),
+        })
     }
 
     /// Walk the (still-present) target of a `remove` and collect
@@ -3261,7 +3335,16 @@ impl Workspace {
     /// Promote a draft into the workspace root with no-clobber semantics.
     /// The caller chooses a file path. A lone primary becomes that file;
     /// a draft with companions moves into a directory named after the
-    /// chosen file's stem, preserving its internal relative links.
+    /// chosen file's stem, preserving its internal relative links. The
+    /// target's parent is opened from the workspace's root handle, so a
+    /// link that leaves the root is refused as every workspace operation
+    /// refuses one, and the promotion works only through that handle; it is
+    /// opened from the root handle again before the draft is retired. Each
+    /// opening first looks that the root path still names that handle, so
+    /// a root moved or replaced meanwhile keeps the draft and takes back
+    /// what was placed. A promotion that fails answers the root's loss
+    /// first, as a write does; with the root in place, a root path that
+    /// names another directory than the handle is the write conflict.
     pub fn promote_draft(
         &self,
         name: &str,
@@ -3291,8 +3374,20 @@ impl Workspace {
             chosen_rel
         };
         let (effective_rel, effective_abs) = self.resolve_write_target(&effective_rel)?;
-        self.draft_store()?
-            .promote_to(name, &effective_abs, &effective_rel)
+        let (root, rel_path) = self.fs.resolve_io(&effective_rel)?;
+        let root_path = self.root().to_path_buf();
+        drafts::PromotionTarget::resolve(effective_abs, &rel_path, move |rel| {
+            RootedFs::ensure_path_names_root(&root_path, &root)?;
+            root.open_dir(rel)
+        })
+        .and_then(|target| {
+            self.draft_store()?
+                .promote_to(name, &target, &effective_rel)
+        })
+        .map_err(|error| match self.ensure_root_available() {
+            Err(lost) => lost,
+            Ok(()) => error,
+        })
     }
 
     /// Pick the smallest unused `untitled-N` name under the drafts
@@ -3343,8 +3438,11 @@ impl Workspace {
     /// separate index. Path collisions are handled per `opts`:
     /// either skipped or overwritten.
     ///
-    /// All writes go through `write_text`, so the path sandbox,
-    /// editable-text gate, and atomic-rename rules apply per file.
+    /// A note that is absent when it is looked for is created through
+    /// `create_file`, so a file that takes its name before the create is
+    /// kept and the contact is skipped; an existing note is overwritten
+    /// through `write_text`. Both apply the path sandbox, the
+    /// editable-text gate and the atomic-rename rules per file.
     /// One bad contact does not abort the batch; per-file errors
     /// land in the returned `ImportSummary` as `Failed`.
     pub fn import_contacts(
@@ -3393,9 +3491,11 @@ impl Workspace {
     ///   * `.chan/`, `.git/`, `.hg/` are skipped inside a subtree copy
     ///     (the same control dirs the walk filter and rename never
     ///     touch); copying them would duplicate VCS / app metadata.
-    ///   * Each file write goes through `atomic_write_stream_in` (the same
-    ///     atomic + parent-fsync path every user write uses) and honors
-    ///     the editable-text UTF-8 gate.
+    ///   * Each file is written into a stage beside `to` through
+    ///     `RootedFs::write_atomic_stream` and `fs_ops::stream_and_publish_in`
+    ///     (a synced temporary renamed into place, then its folder synced)
+    ///     and honors the editable-text UTF-8 gate; the finished copy then
+    ///     takes the name `to` only while nothing has it.
     ///
     /// `to` must NOT already exist (the caller resolves a free name
     /// first via `resolve_free_name` for paste-collision handling).
@@ -11108,6 +11208,323 @@ mod tests {
         assert!(draft.abs.join("draft.md").is_file());
     }
 
+    /// Every entry below `dir`, by its `dir`-relative name, sorted.
+    #[cfg(unix)]
+    fn names_below(dir: &std::path::Path) -> Vec<String> {
+        walkdir::WalkDir::new(dir)
+            .min_depth(1)
+            .sort_by_file_name()
+            .into_iter()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                fs_ops::rel_path_text(entry.path().strip_prefix(dir).unwrap())
+            })
+            .collect()
+    }
+
+    /// A draft with a companion, so it promotes as a directory named after
+    /// the chosen file's stem.
+    #[cfg(unix)]
+    fn draft_with_companion(workspace: &Workspace) -> drafts::DraftRef {
+        let draft = workspace.create_draft_dir("untitled").unwrap();
+        std::fs::write(draft.abs.join("draft.md"), "mine").unwrap();
+        std::fs::write(draft.abs.join("image.png"), [1, 2, 3]).unwrap();
+        draft
+    }
+
+    /// `notes/` is renamed and a symbolic link to a directory outside the
+    /// root takes its name after the facade resolved the target and before
+    /// the promotion stages anything. The promotion works in the directory
+    /// the facade resolved, so nothing reaches the outside directory at any
+    /// point, and the facade's last resolution of the parent leaves the
+    /// root: the promotion is refused and the draft is kept.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_writes_nothing_outside_the_root_when_an_ancestor_becomes_an_outbound_link_before_staging(
+    ) {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let (_cfg, root, workspace) = fixture();
+        std::fs::create_dir_all(root.path().join("notes/sub")).unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::create_dir(outside.path().join("sub")).unwrap();
+        let draft = draft_with_companion(&workspace);
+        let swapped = Rc::new(Cell::new(false));
+        drafts::steps::at(drafts::steps::Step::Resolved, {
+            let (notes, old) = (root.path().join("notes"), root.path().join("notes-old"));
+            let (outside, swapped) = (outside.path().to_path_buf(), Rc::clone(&swapped));
+            move || {
+                swapped.set(true);
+                std::fs::rename(&notes, old)?;
+                std::os::unix::fs::symlink(outside, notes)
+            }
+        });
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        for point in [
+            crate::no_replace::hooks::Point::Publish,
+            crate::no_replace::hooks::Point::Promoted,
+        ] {
+            let (seen, outside) = (Rc::clone(&seen), outside.path().to_path_buf());
+            crate::no_replace::hooks::at(point, move || {
+                seen.borrow_mut().push(names_below(&outside));
+                Ok(())
+            });
+        }
+
+        let result = workspace.promote_draft("untitled", "notes/sub/report.md");
+
+        assert!(swapped.get(), "the other writer never acted");
+        let seen = seen.borrow();
+        assert!(
+            seen.len() == 2 && seen.iter().all(|names| names == &["sub"]),
+            "the outside directory held {seen:?}"
+        );
+        assert_eq!(names_below(outside.path()), ["sub"]);
+        assert!(draft.abs.is_dir(), "the draft was retired");
+        assert_eq!(
+            names_below(&draft.abs),
+            [".chan-draft-id", "draft.md", "image.png"]
+        );
+        assert!(
+            matches!(result, Err(ChanError::WriteConflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(names_below(&root.path().join("notes-old")), ["sub"]);
+    }
+
+    /// `notes/` is moved out of the root after the publication and a
+    /// symbolic link to it takes its name: the parent's path still reaches
+    /// the directory the promotion worked in, but only by leaving the root.
+    /// The facade's last resolution refuses it, what was placed is taken
+    /// back, and the draft is kept.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_keeps_the_draft_when_an_ancestor_moves_outside_the_root_behind_a_link_before_its_last_check(
+    ) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (_cfg, root, workspace) = fixture();
+        std::fs::create_dir_all(root.path().join("notes/sub")).unwrap();
+        let outside = TempDir::new().unwrap();
+        let draft = draft_with_companion(&workspace);
+        let swapped = Rc::new(Cell::new(false));
+        crate::no_replace::hooks::at(crate::no_replace::hooks::Point::Promoted, {
+            let (notes, moved) = (root.path().join("notes"), outside.path().join("notes"));
+            let swapped = Rc::clone(&swapped);
+            move || {
+                swapped.set(true);
+                std::fs::rename(&notes, &moved)?;
+                std::os::unix::fs::symlink(moved, notes)
+            }
+        });
+
+        let result = workspace.promote_draft("untitled", "notes/sub/report.md");
+
+        assert!(swapped.get(), "the other writer never acted");
+        assert!(draft.abs.is_dir(), "the draft was retired");
+        assert_eq!(
+            names_below(&draft.abs),
+            [".chan-draft-id", "draft.md", "image.png"]
+        );
+        assert!(
+            matches!(result, Err(ChanError::WriteConflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(names_below(outside.path()), ["notes", "notes/sub"]);
+    }
+
+    /// A target whose parent directory is itself a symbolic link, here a
+    /// relative one to a directory inside the root, is refused: the parent
+    /// must be a real directory, and nothing reaches the link's target.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_refuses_a_target_whose_parent_is_a_link_inside_the_root() {
+        let (_cfg, root, workspace) = fixture();
+        std::fs::create_dir(root.path().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", root.path().join("link")).unwrap();
+        let draft = workspace.create_draft_dir("untitled").unwrap();
+        std::fs::write(draft.abs.join("draft.md"), "mine").unwrap();
+
+        let result = workspace.promote_draft("untitled", "link/note.md");
+
+        let refusal = format!(
+            "target parent {} is not a directory",
+            workspace.root().join("link").display()
+        );
+        assert!(
+            matches!(&result, Err(ChanError::Io(message)) if *message == refusal),
+            "{result:?}"
+        );
+        assert_eq!(names_below(&root.path().join("real")), Vec::<String>::new());
+        assert!(draft.abs.is_dir(), "the draft was retired");
+        assert_eq!(names_below(&draft.abs), [".chan-draft-id", "draft.md"]);
+    }
+
+    /// The target's parent `notes/` is renamed away after the publication
+    /// and a relative link to it, inside the root, takes its name: the
+    /// parent's path reaches the directory the promotion worked in, but
+    /// through a link. The last check refuses it, what was placed is taken
+    /// back, and the draft is kept.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_keeps_the_draft_when_its_parent_becomes_a_link_inside_the_root_before_its_last_check(
+    ) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (_cfg, root, workspace) = fixture();
+        std::fs::create_dir(root.path().join("notes")).unwrap();
+        let draft = draft_with_companion(&workspace);
+        let swapped = Rc::new(Cell::new(false));
+        crate::no_replace::hooks::at(crate::no_replace::hooks::Point::Promoted, {
+            let (notes, moved) = (root.path().join("notes"), root.path().join("moved"));
+            let swapped = Rc::clone(&swapped);
+            move || {
+                swapped.set(true);
+                std::fs::rename(&notes, moved)?;
+                std::os::unix::fs::symlink("moved", notes)
+            }
+        });
+
+        let result = workspace.promote_draft("untitled", "notes/report.md");
+
+        assert!(swapped.get(), "the other writer never acted");
+        assert!(draft.abs.is_dir(), "the draft was retired");
+        assert_eq!(
+            names_below(&draft.abs),
+            [".chan-draft-id", "draft.md", "image.png"]
+        );
+        assert!(
+            matches!(result, Err(ChanError::WriteConflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            names_below(&root.path().join("moved")),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Another program renames the workspace root `root` to `moved` and,
+    /// with `replace`, makes a new empty directory at the root's path. The
+    /// hook raises `swapped` when it runs.
+    #[cfg(unix)]
+    fn move_root(
+        root: &std::path::Path,
+        moved: &std::path::Path,
+        replace: bool,
+        swapped: &std::rc::Rc<std::cell::Cell<bool>>,
+    ) -> impl FnOnce() -> std::io::Result<()> {
+        let (root, moved) = (root.to_path_buf(), moved.to_path_buf());
+        let swapped = std::rc::Rc::clone(swapped);
+        move || {
+            swapped.set(true);
+            std::fs::rename(&root, moved)?;
+            if replace {
+                std::fs::create_dir(root)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// The workspace root is renamed aside and a new empty directory takes
+    /// its path after the promotion resolved its target, before anything is
+    /// staged or once the promotion published, for a target at the root's
+    /// top and a nested one, a single file and a directory. The promotion
+    /// works through the root handle it resolved, in the moved tree, and its
+    /// last check finds the root's path naming another directory: what was
+    /// placed is taken back from the moved tree, nothing reaches the new
+    /// directory, the draft is kept, and the answer is the root's loss.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_whose_root_is_replaced_keeps_the_draft_and_answers_the_root_missing() {
+        for target in ["report.md", "notes/sub/report.md"] {
+            for companion in [false, true] {
+                for before_staging in [true, false] {
+                    let case =
+                        format!("{target}, companion {companion}, before staging {before_staging}");
+                    let (_cfg, _root, workspace) = fixture();
+                    let root = workspace.root().to_path_buf();
+                    std::fs::create_dir_all(root.join("notes/sub")).unwrap();
+                    let draft = if companion {
+                        draft_with_companion(&workspace)
+                    } else {
+                        let draft = workspace.create_draft_dir("untitled").unwrap();
+                        std::fs::write(draft.abs.join("draft.md"), "mine").unwrap();
+                        draft
+                    };
+                    let kept = names_below(&draft.abs);
+                    let before = names_below(&root);
+                    let aside = TempDir::new().unwrap();
+                    let moved = aside.path().join("moved");
+                    let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let swap = move_root(&root, &moved, true, &swapped);
+                    if before_staging {
+                        drafts::steps::at(drafts::steps::Step::Resolved, swap);
+                    } else {
+                        crate::no_replace::hooks::at(
+                            crate::no_replace::hooks::Point::Promoted,
+                            swap,
+                        );
+                    }
+
+                    let result = workspace.promote_draft("untitled", target);
+
+                    assert!(swapped.get(), "{case}: the other writer never acted");
+                    assert!(
+                        matches!(&result, Err(ChanError::WorkspaceRootMissing(path)) if *path == root),
+                        "{case}: {result:?}"
+                    );
+                    assert!(draft.abs.is_dir(), "{case}: the draft was retired");
+                    assert_eq!(names_below(&draft.abs), kept, "{case}: draft");
+                    assert_eq!(
+                        std::fs::read_to_string(draft.abs.join("draft.md")).unwrap(),
+                        "mine",
+                        "{case}: draft text"
+                    );
+                    assert_eq!(names_below(&moved), before, "{case}: moved root");
+                    assert_eq!(names_below(&root), Vec::<String>::new(), "{case}: new root");
+                }
+            }
+        }
+    }
+
+    /// The workspace root is moved away once the promotion published, and
+    /// nothing takes its path: what was placed is taken back from the moved
+    /// tree, the draft is kept, and the answer is the root's loss.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_whose_root_is_moved_away_keeps_the_draft_and_answers_the_root_missing() {
+        let (_cfg, _root, workspace) = fixture();
+        let root = workspace.root().to_path_buf();
+        std::fs::create_dir_all(root.join("notes/sub")).unwrap();
+        let draft = draft_with_companion(&workspace);
+        let before = names_below(&root);
+        let aside = TempDir::new().unwrap();
+        let moved = aside.path().join("moved");
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        crate::no_replace::hooks::at(
+            crate::no_replace::hooks::Point::Promoted,
+            move_root(&root, &moved, false, &swapped),
+        );
+
+        let result = workspace.promote_draft("untitled", "notes/sub/report.md");
+
+        assert!(swapped.get(), "the other writer never acted");
+        assert!(
+            matches!(&result, Err(ChanError::WorkspaceRootMissing(path)) if *path == root),
+            "{result:?}"
+        );
+        assert!(draft.abs.is_dir(), "the draft was retired");
+        assert_eq!(
+            names_below(&draft.abs),
+            [".chan-draft-id", "draft.md", "image.png"]
+        );
+        assert_eq!(names_below(&moved), before, "moved root");
+        assert!(!root.exists(), "something took the root's path");
+    }
+
     #[test]
     fn draft_collision_workspace_is_typed() {
         let (_cfg, _root, workspace) = fixture();
@@ -13571,5 +13988,247 @@ mod tests {
         );
         assert_eq!(workspace.report().unwrap().files.len(), 1);
         assert_ne!(workspace.report.get().unwrap().policy_generation(), scanned);
+    }
+
+    /// `remove_if_empty` on a filesystem without the native no-replace
+    /// rename, where the move aside detaches the file itself.
+    #[cfg(unix)]
+    mod empty_removal_without_native_rename {
+        use super::*;
+        use crate::no_replace::hooks::{self, Arm};
+        use std::cell::Cell;
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        fn private_names(dir: &Path) -> Vec<String> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".chan-write-"))
+                .collect()
+        }
+
+        /// A program that holds the empty file open from before the removal
+        /// writes to it once it is aside: the moved inode is that program's
+        /// file, so it goes back holding the text, at its name or, when
+        /// another file took the name meanwhile, beside it.
+        #[test]
+        fn a_file_written_through_an_open_handle_while_aside_is_kept() {
+            let (_cfg, root, workspace) = fixture();
+            for name in ["kept.md", "beside.md"] {
+                workspace.write_text(name, "").unwrap();
+            }
+            let _forced = hooks::force(Arm::Link);
+            for (name, retaken) in [("kept.md", false), ("beside.md", true)] {
+                let path = root.path().join(name);
+                let inode = std::fs::metadata(&path).unwrap().ino();
+                let mut held = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                let wrote = Arc::new(AtomicBool::new(false));
+                let _hook = empty_removal_hooks::at(
+                    &workspace.root().join(name),
+                    empty_removal_hooks::Step::MovedAside,
+                    {
+                        let (wrote, path) = (Arc::clone(&wrote), path.clone());
+                        move || {
+                            held.write_all(b"agent text\n").unwrap();
+                            if retaken {
+                                std::fs::write(&path, "another program's file\n").unwrap();
+                            }
+                            wrote.store(true, Ordering::SeqCst);
+                        }
+                    },
+                );
+                let returned = Cell::new(0);
+
+                let answer = workspace
+                    .remove_if_empty(name, || returned.set(returned.get() + 1))
+                    .unwrap();
+
+                assert!(wrote.load(Ordering::SeqCst), "{name}: the writer never ran");
+                assert_eq!(returned.get(), 1, "{name}");
+                let kept_at = if retaken {
+                    assert_eq!(
+                        answer,
+                        EmptyRemoval::KeptBeside("beside copy.md".to_string())
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&path).unwrap(),
+                        "another program's file\n"
+                    );
+                    root.path().join("beside copy.md")
+                } else {
+                    assert_eq!(answer, EmptyRemoval::Kept);
+                    path
+                };
+                assert_eq!(
+                    std::fs::read_to_string(&kept_at).unwrap(),
+                    "agent text\n",
+                    "{name}"
+                );
+                assert_eq!(std::fs::metadata(&kept_at).unwrap().ino(), inode, "{name}");
+                assert_eq!(private_names(root.path()), Vec::<String>::new(), "{name}");
+            }
+            assert!(workspace.trash_list().unwrap().is_empty());
+        }
+
+        #[test]
+        fn an_empty_file_is_trashed() {
+            let (_cfg, root, workspace) = fixture();
+            workspace.write_text("empty.md", "").unwrap();
+            let _forced = hooks::force(Arm::Link);
+            let returned = Cell::new(false);
+
+            let answer = workspace
+                .remove_if_empty("empty.md", || returned.set(true))
+                .unwrap();
+
+            assert_eq!(answer, EmptyRemoval::Removed);
+            assert!(!returned.get(), "nothing went back");
+            assert!(std::fs::symlink_metadata(root.path().join("empty.md")).is_err());
+            let trashed: Vec<String> = workspace
+                .trash_list()
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.original_path)
+                .collect();
+            assert_eq!(trashed, ["empty.md"]);
+            assert_eq!(private_names(root.path()), Vec::<String>::new());
+        }
+
+        /// Without hard links either, a file moved aside could not be put
+        /// back without the risk of replacing another, so nothing is moved.
+        #[test]
+        fn without_hard_links_an_empty_file_is_refused_and_left_at_its_name() {
+            let (_cfg, root, workspace) = fixture();
+            workspace.write_text("empty.md", "").unwrap();
+            let inode = std::fs::metadata(root.path().join("empty.md"))
+                .unwrap()
+                .ino();
+            let _forced = hooks::force(Arm::Copy);
+
+            let refused = workspace.remove_if_empty("empty.md", || {});
+
+            assert!(
+                matches!(refused, Err(ChanError::NoReplaceUnsupported { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(
+                std::fs::metadata(root.path().join("empty.md"))
+                    .unwrap()
+                    .ino(),
+                inode
+            );
+            assert!(workspace.trash_list().unwrap().is_empty());
+            assert_eq!(private_names(root.path()), Vec::<String>::new());
+        }
+    }
+}
+
+/// The exclusive directory create, the streamed and staged creates and the
+/// judged replace, through the workspace facade.
+#[cfg(test)]
+mod create_new_facade_tests {
+    use super::*;
+
+    fn workspace() -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>) {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let library = crate::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        (cfg, root, workspace)
+    }
+
+    fn assert_taken<T: std::fmt::Debug>(result: &Result<T>, rel: &str) {
+        assert!(
+            matches!(result, Err(ChanError::PathAlreadyExists(path)) if path == rel),
+            "{rel}: {result:?}"
+        );
+    }
+
+    #[test]
+    fn create_dir_new_makes_only_a_free_leaf() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("file"), "theirs").unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+
+        assert_taken(&workspace.create_dir_new("file"), "file");
+        assert_taken(&workspace.create_dir_new("dir"), "dir");
+        let through_file = workspace.create_dir_new("file/sub");
+        assert!(
+            through_file.is_err() && !matches!(through_file, Err(ChanError::PathAlreadyExists(_))),
+            "{through_file:?}"
+        );
+        let late = root.path().join("late");
+        let fired = Arc::new(AtomicBool::new(false));
+        let _hook = crate::judged_publish_hooks::set(&workspace.root().join("late"), {
+            let (late, fired) = (late.clone(), Arc::clone(&fired));
+            move || {
+                fired.store(true, Ordering::SeqCst);
+                std::fs::create_dir(&late).expect("make directory");
+                std::fs::write(late.join("inner"), "theirs").expect("write inner");
+            }
+        });
+        let raced = workspace.create_dir_new("late");
+        workspace.create_dir_new("a/b/c").unwrap();
+
+        assert!(fired.load(Ordering::SeqCst));
+        assert_taken(&raced, "late");
+        assert_eq!(
+            std::fs::read_to_string(late.join("inner")).unwrap(),
+            "theirs"
+        );
+        assert!(root.path().join("a/b/c").is_dir());
+    }
+
+    #[test]
+    fn creates_and_judged_replaces_take_their_publication_through_the_facade() {
+        let (_cfg, root, workspace) = workspace();
+        let staged = workspace
+            .stage_create_stream("staged.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"mine")
+            })
+            .unwrap();
+        let target = root.path().join("staged.md");
+        let fired = Arc::new(AtomicBool::new(false));
+        let _hook = crate::judged_publish_hooks::set(&workspace.root().join("staged.md"), {
+            let (target, fired) = (target.clone(), Arc::clone(&fired));
+            move || {
+                fired.store(true, Ordering::SeqCst);
+                std::fs::write(target, "theirs").expect("write theirs");
+            }
+        });
+        assert_taken(&workspace.commit_staged_create_new(staged), "staged.md");
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "theirs");
+
+        workspace
+            .create_atomic_stream("streamed.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"first")
+            })
+            .unwrap();
+        assert_taken(
+            &workspace.create_atomic_stream("streamed.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"again")
+            }),
+            "streamed.md",
+        );
+
+        let judgment = workspace.judge_file("streamed.md").unwrap();
+        let staged = workspace
+            .stage_atomic_stream("streamed.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"second")
+            })
+            .unwrap();
+        workspace.commit_staged_judged(staged, judgment).unwrap();
+        workspace
+            .write_atomic_stream_judged("streamed.md", AtomicWriteKind::Text, |sink| {
+                sink.write_chunk(b"third")
+            })
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("streamed.md")).unwrap(),
+            "third"
+        );
     }
 }

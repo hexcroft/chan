@@ -1,0 +1,788 @@
+//! The identity of an entry on disk, for telling "still the file this code
+//! looked at" from "another file that has its name now".
+//!
+//! A path names whatever is there at the moment of each call, so two looks at
+//! one path can see two files. The values here are read in one call each and
+//! compared afterwards:
+//!
+//! - Unix: device and inode from `lstat`, with the modification time, the
+//!   length and the change time.
+//! - Windows: volume serial number and file index from
+//!   `GetFileInformationByHandle`, with the last write time and the size, and
+//!   the change time from `FileBasicInfo`. The handle is opened for metadata
+//!   only, sharing everything, so it blocks no other program's write, rename
+//!   or delete, and it does not follow a reparse point.
+//! - Any other target has nothing to compare, and every look answers
+//!   `ErrorKind::Unsupported`, so a caller that needs an identity refuses
+//!   rather than guesses.
+//!
+//! A [`FileJudgment`] is the one look a replace takes before its body
+//! streams. It keeps the handle it read the identity from, so the identity
+//! cannot pass to another file while the replace waits to publish.
+
+use std::ffi::OsStr;
+use std::io;
+
+use cap_std::fs::Dir;
+
+/// Which entry a name holds: stable while the entry lives, whatever is
+/// written to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NodeId {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume: u32,
+    #[cfg(windows)]
+    index: u64,
+}
+
+/// One regular file as a single look saw it: which file, and the marks that
+/// move when it is written or changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileId {
+    node: NodeId,
+    len: u64,
+    /// Modification time: seconds and nanoseconds on Unix, the `FILETIME`
+    /// value on Windows.
+    modified: (i64, i64),
+    /// Change time, which a rename, a link and a mode change move as well
+    /// as a write, and which no program can set back.
+    changed: (i64, i64),
+}
+
+impl FileId {
+    /// Whether `other` is the same file with the same length and
+    /// modification time. The change time is left out, so this holds across
+    /// a rename or a link of the file by the caller itself.
+    pub(crate) fn same_file_unwritten(&self, other: &Self) -> bool {
+        self.node == other.node && self.len == other.len && self.modified == other.modified
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code, reason = "the copy arm is Unix-only"))]
+    pub(crate) fn node(&self) -> NodeId {
+        self.node
+    }
+}
+
+#[cfg(unix)]
+impl NodeId {
+    pub(crate) fn from_metadata(meta: &cap_std::fs::Metadata) -> Self {
+        use cap_std::fs::MetadataExt as _;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl FileId {
+    /// The identity `meta` describes, or `None` when it is not a regular
+    /// file (a directory, a symlink read by `lstat`, a special file).
+    pub(crate) fn from_metadata(meta: &cap_std::fs::Metadata) -> Option<Self> {
+        use cap_std::fs::MetadataExt as _;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Some(Self {
+            node: NodeId::from_metadata(meta),
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    /// [`from_metadata`](Self::from_metadata) for the `std` metadata of an
+    /// open descriptor, the stat of the handle itself.
+    fn from_std_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        Some(Self {
+            node: NodeId {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            },
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
+/// A regular file as one open of its name saw it, held open.
+///
+/// A replace that streams its body before it publishes takes this first and
+/// publishes only while the name still holds this file, unwritten: the same
+/// device or volume and inode or file index, the same length and the same
+/// modification time. The handle the identity was read from is kept for as
+/// long as the judgment lives, so the inode or file index cannot be freed and
+/// given to another file in between; that is why a judgment is neither
+/// `Clone` nor `Copy`, and why it should be dropped as soon as it has been
+/// used.
+///
+/// - Unix: the name is opened once, without following a final symlink and
+///   without blocking on a special file (`O_PATH` on Linux and Android,
+///   `O_RDONLY | O_NONBLOCK` elsewhere), and the identity is that
+///   descriptor's `fstat`. A file the process cannot open cannot be judged.
+/// - Windows: the name is opened for metadata only, sharing everything and
+///   without following a reparse point, so holding it blocks no other
+///   program's write, rename or delete.
+/// - Any other target cannot judge a file: time and length alone cannot
+///   tell a file from a replacement of equal length and time.
+#[derive(Debug)]
+pub struct FileJudgment {
+    id: FileId,
+    _handle: std::fs::File,
+}
+
+impl FileJudgment {
+    /// The file's length when it was judged.
+    pub fn size(&self) -> u64 {
+        self.id.len
+    }
+
+    /// Whether `current`, a later look at the name, is the judged file,
+    /// unwritten.
+    pub(crate) fn still_holds(&self, current: &FileId) -> bool {
+        self.id.same_file_unwritten(current)
+    }
+
+    /// The judged file's metadata now, read from the judgment's own handle
+    /// (`fstat`): the judged file whatever holds its name, read even where
+    /// the file cannot be opened for reading.
+    #[cfg(unix)]
+    pub(crate) fn held_metadata(&self) -> io::Result<std::fs::Metadata> {
+        self._handle.metadata()
+    }
+}
+
+/// Why the entry at a name is not a file a judgment can be made of.
+#[derive(Debug)]
+pub(crate) enum Unjudged {
+    /// A directory.
+    Directory,
+    /// Anything else that is not a regular file, by the name
+    /// [`crate::fs_ops::describe_file_kind`] gives its kind.
+    Special(&'static str),
+    /// The look failed: `ErrorKind::NotFound` is a name with no entry.
+    Io(io::Error),
+}
+
+/// Judge the regular file `leaf` names in `parent` now ([`FileJudgment`]).
+pub(crate) fn judge(parent: &Dir, leaf: &OsStr) -> Result<FileJudgment, Unjudged> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags};
+
+        // `O_PATH` opens no file, so it neither blocks nor needs a read
+        // permission, and with `O_NOFOLLOW` it opens a final symlink itself,
+        // which its stat then names. Elsewhere `O_NOFOLLOW` refuses a final
+        // symlink and `O_NONBLOCK` keeps a FIFO with no writer from holding
+        // the open.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = openat(parent, leaf, flags, Mode::empty()).map_err(|errno| {
+            if names_a_symlink(errno) {
+                Unjudged::Special("symlink")
+            } else if errno == rustix::io::Errno::ISDIR {
+                Unjudged::Directory
+            } else {
+                Unjudged::Io(errno.into())
+            }
+        })?;
+        let handle = std::fs::File::from(fd);
+        #[cfg(test)]
+        judge_hooks::fire();
+        let meta = handle.metadata().map_err(Unjudged::Io)?;
+        let file_type = meta.file_type();
+        if file_type.is_dir() {
+            return Err(Unjudged::Directory);
+        }
+        match FileId::from_std_metadata(&meta) {
+            Some(id) => Ok(FileJudgment {
+                id,
+                _handle: handle,
+            }),
+            None => Err(Unjudged::Special(crate::fs_ops::describe_file_kind(
+                &file_type,
+            ))),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let (handle, id) = windows::judge(parent, leaf)?;
+        Ok(FileJudgment {
+            id,
+            _handle: handle,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent, leaf);
+        Err(Unjudged::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this platform cannot judge a file: it has no file identity to compare",
+        )))
+    }
+}
+
+/// Test-only: a closure the next [`judge`] on this thread runs between its
+/// open of the name and its read of the identity, where another writer's
+/// swap of the name is staged.
+#[cfg(all(test, unix))]
+pub(crate) mod judge_hooks {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static OPENED: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn after_open(hook: impl FnOnce() + 'static) {
+        OPENED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn fire() {
+        if let Some(hook) = OPENED.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+}
+
+/// Whether an open with `O_NOFOLLOW` was refused because the name is a
+/// symlink: `ELOOP` by POSIX, `EMLINK` on FreeBSD and `EFTYPE` on the other
+/// BSDs.
+#[cfg(unix)]
+pub(crate) fn names_a_symlink(errno: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    #[cfg(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_vendor = "apple"
+    ))]
+    if errno == Errno::FTYPE {
+        return true;
+    }
+    errno == Errno::LOOP || errno == Errno::MLINK
+}
+
+/// The regular file `leaf` names in `parent` now, without following a final
+/// symlink. `Ok(None)` is an entry that is not a regular file; an absent name
+/// is `ErrorKind::NotFound`.
+pub(crate) fn file_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<FileId>> {
+    #[cfg(unix)]
+    {
+        Ok(FileId::from_metadata(&parent.symlink_metadata(leaf)?))
+    }
+    #[cfg(windows)]
+    {
+        windows::file_of(&windows::open(parent, leaf)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent, leaf);
+        Err(unsupported())
+    }
+}
+
+/// Which entry the open handle `file` is, read from the handle itself.
+pub(crate) fn node_of(file: &cap_std::fs::File) -> io::Result<NodeId> {
+    #[cfg(unix)]
+    {
+        Ok(NodeId::from_metadata(&file.metadata()?))
+    }
+    #[cfg(windows)]
+    {
+        windows::node_of(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(unsupported())
+    }
+}
+
+/// Which directory the open handle `dir` is, read from the handle itself.
+pub(crate) fn dir_node(dir: &Dir) -> io::Result<NodeId> {
+    #[cfg(unix)]
+    {
+        Ok(NodeId::from_metadata(&dir.dir_metadata()?))
+    }
+    #[cfg(windows)]
+    {
+        windows::node_of(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        Err(unsupported())
+    }
+}
+
+/// Open the directory `leaf` names in `parent`, without following a final
+/// symlink and without blocking on a special file, and answer it only when
+/// the handle is the directory `node`. `Ok(None)` is a name that no longer
+/// holds that directory: nothing there, another directory, or anything
+/// else.
+pub(crate) fn open_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Result<Option<Dir>> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        open_dir_with(
+            parent,
+            leaf,
+            node,
+            OFlags::RDONLY
+                | OFlags::DIRECTORY
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+        )
+    }
+    #[cfg(windows)]
+    {
+        windows::open_dir(parent, leaf, node)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent, leaf, node);
+        Err(unsupported())
+    }
+}
+
+/// [`open_dir_at`] for a directory only passed through on the way to a name
+/// inside it, with the same answers. On Linux, Android and FreeBSD, where
+/// `cap_std`'s own directory open is an `O_PATH` one too, the handle is
+/// opened with `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, which asks
+/// no permission of the directory itself, only the search of `parent` that
+/// any open by name asks, so a directory this process may search but not
+/// list (mode `0111`) opens. Such a handle is good for opening and looking
+/// at names inside it, and for its own stat, which the check against `node`
+/// reads. It cannot be listed or synced: `getdents` and `fsync` of an
+/// `O_PATH` descriptor fail with `EBADF`, and the directory may grant no
+/// read at all. Everywhere else this is [`open_dir_at`] itself.
+pub(crate) fn pass_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Result<Option<Dir>> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    {
+        use rustix::fs::OFlags;
+        open_dir_with(
+            parent,
+            leaf,
+            node,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    {
+        open_dir_at(parent, leaf, node)
+    }
+}
+
+/// Open `leaf` in `parent` with `flags`, which hold `O_DIRECTORY` and
+/// `O_NOFOLLOW`, and answer the handle only when it is the directory
+/// `node`. A symlink at the name is `Ok(None)`, refused with `ENOTDIR` by
+/// `O_DIRECTORY` or with what [`names_a_symlink`] knows by `O_NOFOLLOW`.
+#[cfg(unix)]
+fn open_dir_with(
+    parent: &Dir,
+    leaf: &OsStr,
+    node: NodeId,
+    flags: rustix::fs::OFlags,
+) -> io::Result<Option<Dir>> {
+    use rustix::fs::{openat, Mode};
+    use rustix::io::Errno;
+    let dir = match openat(parent, leaf, flags, Mode::empty()) {
+        Ok(fd) => Dir::from(fd),
+        Err(errno) if errno == Errno::NOENT || errno == Errno::NOTDIR || names_a_symlink(errno) => {
+            return Ok(None)
+        }
+        Err(errno) => return Err(errno.into()),
+    };
+    Ok((dir_node(&dir)? == node).then_some(dir))
+}
+
+/// The directory `leaf` names in `parent` now, without following a final
+/// symlink. `Ok(None)` is an entry that is not a directory.
+pub(crate) fn dir_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<NodeId>> {
+    #[cfg(unix)]
+    {
+        let meta = parent.symlink_metadata(leaf)?;
+        Ok(meta
+            .file_type()
+            .is_dir()
+            .then(|| NodeId::from_metadata(&meta)))
+    }
+    #[cfg(windows)]
+    {
+        windows::dir_of(&windows::open(parent, leaf)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent, leaf);
+        Err(unsupported())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn unsupported() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this platform has no file identity to compare",
+    )
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::{FileId, NodeId};
+    use cap_std::fs::Dir;
+    use std::ffi::OsStr;
+    use std::io;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
+    const SHARE_ALL: u32 = 7;
+
+    /// Open `leaf` in `parent` for its metadata only. No access right is
+    /// asked for and every sharing mode is granted, so the handle refuses no
+    /// other program's open, write, rename or delete while it is held.
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` opens a link itself, not its target,
+    /// and `FILE_FLAG_BACKUP_SEMANTICS` lets a directory open, so each can
+    /// be told from a file instead of failing the open.
+    pub(super) fn open(parent: &Dir, leaf: &OsStr) -> io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let mut path = crate::no_replace::handle_path(parent)?;
+        path.push(leaf);
+        std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    }
+
+    fn information(file: &impl AsRawHandle) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+        // SAFETY: an all-zero `BY_HANDLE_FILE_INFORMATION` is a valid value
+        // of the plain-data struct the call fills.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle stays open for the borrow of `file`, and `info`
+        // is writable for the call.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info)
+    }
+
+    fn node(info: &BY_HANDLE_FILE_INFORMATION) -> NodeId {
+        NodeId {
+            volume: info.dwVolumeSerialNumber,
+            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        }
+    }
+
+    pub(super) fn file_of(file: &std::fs::File) -> io::Result<Option<FileId>> {
+        let info = information(file)?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(None);
+        }
+        // SAFETY: an all-zero `FILE_BASIC_INFO` is a valid value of the
+        // plain-data struct the call fills.
+        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        let size = u32::try_from(std::mem::size_of::<FILE_BASIC_INFO>())
+            .expect("FILE_BASIC_INFO is a few dozen bytes");
+        // SAFETY: the handle stays open for the borrow of `file`, and `basic`
+        // is writable for `size` bytes, the size of the class asked for.
+        let read = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                std::ptr::from_mut(&mut basic).cast(),
+                size,
+            )
+        };
+        if read == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let written = (i64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+            | i64::from(info.ftLastWriteTime.dwLowDateTime);
+        Ok(Some(FileId {
+            node: node(&info),
+            len: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+            modified: (written, 0),
+            changed: (basic.ChangeTime, 0),
+        }))
+    }
+
+    pub(super) fn node_of(file: &impl AsRawHandle) -> io::Result<NodeId> {
+        Ok(node(&information(file)?))
+    }
+
+    pub(super) fn dir_of(file: &std::fs::File) -> io::Result<Option<NodeId>> {
+        let info = information(file)?;
+        let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        Ok((directory && !reparse).then(|| node(&info)))
+    }
+
+    /// Open `leaf` in `parent` once, without following a reparse point, and
+    /// keep that handle as the [`Dir`] when it is the directory `node`, read
+    /// from the handle itself: a reparse point, anything that is not a
+    /// directory, another directory and an absent name are `Ok(None)`. The
+    /// open asks what `cap_std`'s own directory open asks, read access,
+    /// `FILE_FLAG_BACKUP_SEMANTICS` and sharing of read and write only, so
+    /// the handle serves a `Dir` as one from `Dir::open_dir` does.
+    /// `FILE_SHARE_DELETE` is withheld, as `cap_std` withholds it, so the
+    /// directory cannot be renamed or removed while it is held: `cap_std`
+    /// carries out operations below a directory handle through the handle's
+    /// path, and [`crate::no_replace::handle_path`] names what is below it
+    /// the same way, so that path must keep naming this directory.
+    pub(super) fn open_dir(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Result<Option<Dir>> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let mut path = crate::no_replace::handle_path(parent)?;
+        path.push(leaf);
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path);
+        let file = match opened {
+            Ok(file) => file,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        };
+        Ok((dir_of(&file)? == Some(node)).then(|| Dir::from_std_file(file)))
+    }
+
+    /// Open `leaf` in `parent` as [`open`] does and read the identity of the
+    /// regular file it is from that one handle, which the caller keeps.
+    pub(super) fn judge(
+        parent: &Dir,
+        leaf: &OsStr,
+    ) -> Result<(std::fs::File, FileId), super::Unjudged> {
+        use super::Unjudged;
+
+        let file = open(parent, leaf).map_err(Unjudged::Io)?;
+        let info = information(&file).map_err(Unjudged::Io)?;
+        // A reparse point is a link of some kind, a directory junction
+        // included, and is never written through.
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(Unjudged::Special("symlink"));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(Unjudged::Directory);
+        }
+        match file_of(&file).map_err(Unjudged::Io)? {
+            Some(id) => Ok((file, id)),
+            None => Err(Unjudged::Special("unknown")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs as stdfs;
+
+    fn open(tmp: &tempfile::TempDir) -> Dir {
+        Dir::open_ambient_dir(tmp.path(), cap_std::ambient_authority()).unwrap()
+    }
+
+    #[test]
+    fn a_file_is_itself_until_it_is_written_replaced_or_relinked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        stdfs::write(tmp.path().join("a"), "one").unwrap();
+        let first = file_at(&dir, OsStr::new("a")).unwrap().unwrap();
+        assert_eq!(file_at(&dir, OsStr::new("a")).unwrap(), Some(first));
+
+        // A rename keeps the file and its content marks; only the change
+        // time moves, which `same_file_unwritten` leaves out.
+        stdfs::rename(tmp.path().join("a"), tmp.path().join("b")).unwrap();
+        let renamed = file_at(&dir, OsStr::new("b")).unwrap().unwrap();
+        assert!(first.same_file_unwritten(&renamed));
+        assert_eq!(first.node(), renamed.node());
+
+        // Another file of the same length at the name is another file.
+        stdfs::write(tmp.path().join("c"), "two").unwrap();
+        let other = file_at(&dir, OsStr::new("c")).unwrap().unwrap();
+        assert!(!first.same_file_unwritten(&other));
+
+        // A longer text in place is the same node, written.
+        stdfs::write(tmp.path().join("b"), "longer").unwrap();
+        let written = file_at(&dir, OsStr::new("b")).unwrap().unwrap();
+        assert_eq!(first.node(), written.node());
+        assert!(!first.same_file_unwritten(&written));
+    }
+
+    /// Another file takes the name between the judgment's open and its read
+    /// of the identity: the judgment is of the file the open found, and a
+    /// replace judged that way refuses to publish over the other file.
+    #[test]
+    #[cfg(unix)]
+    fn a_judgment_is_of_the_file_its_open_found() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let swap = |text: &'static str, fired: &Rc<Cell<bool>>| {
+            let (root, fired) = (tmp.path().to_path_buf(), Rc::clone(fired));
+            move || {
+                stdfs::write(root.join("b"), text).unwrap();
+                stdfs::rename(root.join("b"), root.join("a")).unwrap();
+                fired.set(true);
+            }
+        };
+        stdfs::write(tmp.path().join("a"), "one").unwrap();
+        let opened = file_at(&dir, OsStr::new("a")).unwrap().unwrap();
+        let fired = Rc::new(Cell::new(false));
+        judge_hooks::after_open(swap("two", &fired));
+
+        let judgment = judge(&dir, OsStr::new("a")).unwrap();
+
+        assert!(fired.get());
+        // The swap unlinked the opened file, which moved only its change
+        // time.
+        assert!(judgment.id.same_file_unwritten(&opened), "{judgment:?}");
+        let now = file_at(&dir, OsStr::new("a")).unwrap().unwrap();
+        assert!(!judgment.still_holds(&now));
+        drop(judgment);
+
+        let mini = crate::MiniWorkspace::open(tmp.path(), tmp.path(), 1024).unwrap();
+        let fired = Rc::new(Cell::new(false));
+        judge_hooks::after_open(swap("three", &fired));
+        let replaced =
+            mini.write_atomic_stream_judged("a", crate::AtomicWriteKind::Bytes, |sink| {
+                sink.write_chunk(b"mine")
+            });
+
+        assert!(fired.get());
+        assert!(
+            matches!(replaced, Err(crate::ChanError::WriteConflict { .. })),
+            "{replaced:?}"
+        );
+        assert_eq!(
+            stdfs::read_to_string(tmp.path().join("a")).unwrap(),
+            "three"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn only_a_regular_file_has_a_file_identity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        stdfs::create_dir(tmp.path().join("d")).unwrap();
+        stdfs::write(tmp.path().join("f"), "x").unwrap();
+        std::os::unix::fs::symlink("f", tmp.path().join("l")).unwrap();
+
+        assert_eq!(file_at(&dir, OsStr::new("d")).unwrap(), None);
+        assert_eq!(file_at(&dir, OsStr::new("l")).unwrap(), None);
+        assert!(file_at(&dir, OsStr::new("f")).unwrap().is_some());
+        assert!(dir_at(&dir, OsStr::new("d")).unwrap().is_some());
+        assert_eq!(dir_at(&dir, OsStr::new("f")).unwrap(), None);
+        assert_eq!(dir_at(&dir, OsStr::new("l")).unwrap(), None);
+        assert_eq!(
+            file_at(&dir, OsStr::new("absent")).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    /// The pass-through open answers the directory it is asked for and
+    /// nothing else: not a symlink at the name, even one to that very
+    /// directory, and not another directory.
+    #[test]
+    #[cfg(unix)]
+    fn a_pass_through_open_follows_no_link_and_answers_only_its_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        stdfs::create_dir(tmp.path().join("d")).unwrap();
+        stdfs::create_dir(tmp.path().join("other")).unwrap();
+        std::os::unix::fs::symlink("d", tmp.path().join("l")).unwrap();
+        let node = dir_at(&dir, OsStr::new("d")).unwrap().unwrap();
+
+        let opened = pass_dir_at(&dir, OsStr::new("d"), node).unwrap();
+        assert_eq!(opened.map(|d| dir_node(&d).unwrap()), Some(node));
+        assert!(
+            pass_dir_at(&dir, OsStr::new("l"), node).unwrap().is_none(),
+            "a symlink to the directory"
+        );
+        assert!(
+            pass_dir_at(&dir, OsStr::new("other"), node)
+                .unwrap()
+                .is_none(),
+            "another directory"
+        );
+        assert!(pass_dir_at(&dir, OsStr::new("absent"), node)
+            .unwrap()
+            .is_none());
+    }
+
+    /// A directory this process may search but not list (mode `0111`) is
+    /// refused by [`open_dir_at`] and opened by the pass-through open, whose
+    /// handle then looks at a name inside it and opens it.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    fn a_pass_through_open_asks_only_search_permission() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// Puts the directory back to `0755` when dropped, an assertion's
+        /// unwind included, so the temporary directory can be removed.
+        struct ModeRestore(std::path::PathBuf);
+        impl Drop for ModeRestore {
+            fn drop(&mut self) {
+                let _ = stdfs::set_permissions(&self.0, stdfs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let shared = tmp.path().join("shared");
+        stdfs::create_dir_all(shared.join("in")).unwrap();
+        let node = dir_at(&dir, OsStr::new("shared")).unwrap().unwrap();
+        let _restore = ModeRestore(shared.clone());
+        stdfs::set_permissions(&shared, stdfs::Permissions::from_mode(0o111)).unwrap();
+        if stdfs::read_dir(&shared).is_ok() {
+            // Root, or a holder of `CAP_DAC_OVERRIDE`, lists it anyway.
+            eprintln!("SKIPPED: this process lists a 0o111 directory");
+            return;
+        }
+        match open_dir_at(&dir, OsStr::new("shared"), node) {
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+            Ok(opened) => panic!("a readable open of a 0o111 directory: {opened:?}"),
+        }
+
+        let passed = pass_dir_at(&dir, OsStr::new("shared"), node)
+            .unwrap()
+            .expect("the search-only directory");
+        assert_eq!(dir_node(&passed).unwrap(), node);
+        let inner = dir_at(&passed, OsStr::new("in"))
+            .unwrap()
+            .expect("the directory inside it");
+        let opened = open_dir_at(&passed, OsStr::new("in"), inner)
+            .unwrap()
+            .expect("the directory inside it, opened");
+        assert_eq!(dir_node(&opened).unwrap(), inner);
+    }
+}

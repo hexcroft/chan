@@ -50,6 +50,11 @@ pub enum ChanError {
     WriteConflict { current_mtime_ns: Option<i64> },
     #[error("path already exists: {0}")]
     PathAlreadyExists(String),
+    /// A move the filesystem cannot do without the risk of replacing or
+    /// losing a file: it has neither a rename that refuses an existing
+    /// destination nor hard links. Nothing was moved.
+    #[error("cannot move {path} safely: this filesystem has neither a rename that refuses an existing file nor hard links, so the move could replace or lose a file")]
+    NoReplaceUnsupported { path: PathBuf },
     #[error("directory is not empty: {0}")]
     DirectoryNotEmpty(String),
     #[error("path is protected: {0}")]

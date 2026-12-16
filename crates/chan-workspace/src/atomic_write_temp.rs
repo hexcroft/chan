@@ -2,8 +2,10 @@ use cap_std::fs::{Dir, File, OpenOptions};
 use std::ffi::OsStr;
 use std::io;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::file_identity::{self, NodeId};
 
 pub(super) const PREFIX: &str = ".chan-write-";
 const CREATE_MARKER: &str = "new-";
@@ -55,20 +57,31 @@ fn create_named<T>(
     ))
 }
 
-/// Move an entry aside to a fresh temporary name in `folder` (root-relative,
-/// empty for the root): `rename` moves it to the path it is given and
-/// refuses one that exists. The name carries the create marker, so the
-/// watcher reads the entry's return to a visible name as that name created,
-/// and nothing lists, copies or indexes it while it is aside. Answers the
-/// root-relative path it was moved to.
-pub(crate) fn move_aside(
-    folder: &Path,
-    mut rename: impl FnMut(&Path) -> io::Result<()>,
-) -> io::Result<PathBuf> {
-    let ((), name) = create_named(AtomicWriteDestination::Create, &NEXT_NAME, |name| {
-        rename(&folder.join(name))
-    })?;
-    Ok(folder.join(name))
+/// Call `create` with fresh names from the reserved namespace until one is
+/// free: a name it answers `ErrorKind::AlreadyExists` for is skipped. The
+/// names carry the create marker, so the watcher reads an entry's later move
+/// from one to a visible name as that name created, and nothing lists,
+/// copies or indexes an entry while it has one. Answers `create`'s value and
+/// the name it took.
+pub(crate) fn with_fresh_name<T>(
+    create: impl FnMut(&str) -> io::Result<T>,
+) -> io::Result<(T, String)> {
+    create_named(AtomicWriteDestination::Create, &NEXT_NAME, create)
+}
+
+/// Claim a fresh reserved name in `parent` with an empty file made by an
+/// exclusive create, and answer the name. The file has no permission bits,
+/// so no program can open it by name; it exists to be renamed onto or
+/// removed by the caller that claimed it.
+#[cfg(unix)]
+pub(crate) fn claim_hidden(parent: &Dir) -> io::Result<String> {
+    use cap_std::fs::OpenOptionsExt as _;
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0);
+    let (file, name) = with_fresh_name(|name| parent.open_with(name, &options))?;
+    drop(file);
+    Ok(name)
 }
 
 /// `P` is how the temporary holds its parent: borrowed for a write that
@@ -78,6 +91,9 @@ pub(crate) struct AtomicWriteTemp<P: Deref<Target = Dir>> {
     parent: P,
     name: Option<String>,
     file: Option<File>,
+    /// The file the exclusive create made, read from its handle: cleanup
+    /// removes the name only while it still holds this file.
+    made: NodeId,
 }
 
 impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
@@ -96,20 +112,35 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
                 OpenOptions::new().read(true).write(true).create_new(true),
             )
         })?;
+        let identity = file_identity::node_of(&file);
+        #[cfg(all(test, unix))]
+        let identity = identity_faults::take(&name).map_or(identity, Err);
+        let made = match identity {
+            Ok(made) => made,
+            Err(error) => {
+                // Without the identity nothing can tell that the name still
+                // holds the file just made, and removing it by name could
+                // remove another writer's file. The temporary keeps its
+                // reserved name, which listings skip.
+                tracing::warn!(?name, %error, "atomic write temporary left in place: its identity could not be read");
+                return Err(error);
+            }
+        };
         Ok(Self {
             parent,
             name: Some(name),
             file: Some(file),
+            made,
         })
     }
 
-    pub(super) fn as_file(&self) -> &File {
+    pub(crate) fn as_file(&self) -> &File {
         self.file
             .as_ref()
             .expect("unpublished temporary has an open file")
     }
 
-    pub(super) fn as_file_mut(&mut self) -> &mut File {
+    pub(crate) fn as_file_mut(&mut self) -> &mut File {
         self.file
             .as_mut()
             .expect("unpublished temporary has an open file")
@@ -132,27 +163,58 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
         Ok(())
     }
 
-    /// Publish as `leaf` only where nothing has that name, by the rename
-    /// that refuses an existing destination (`crate::no_replace`): an entry
-    /// that took the name refuses it with `ErrorKind::AlreadyExists`, and
-    /// the temporary is removed as it drops.
+    /// Publish as `leaf` only where nothing has that name
+    /// ([`crate::no_replace::publish`]): an entry that took the name refuses
+    /// it with `ErrorKind::AlreadyExists`, and the temporary is removed as
+    /// it drops.
     pub(super) fn publish_new(mut self, leaf: &OsStr) -> io::Result<()> {
+        let name = self.name.as_ref().expect("temporary owns its name");
+        // The stage is named by the handle that made it, read before the
+        // handle closes; closing before the publication keeps close
+        // notifications on the reserved name.
+        let stage = crate::no_replace::PrivateStage::created_as(Path::new(name), self.as_file())?;
         drop(self.file.take());
-        crate::no_replace::rename(
-            &self.parent,
-            Path::new(self.name.as_ref().expect("temporary owns its name")),
-            Path::new(leaf),
-        )?;
+        crate::no_replace::publish(&self.parent, stage, Path::new(leaf))?;
         self.name = None;
         Ok(())
     }
 
+    /// [`publish_new`](Self::publish_new), answering what it placed, for a
+    /// caller that may have to take it back
+    /// ([`crate::no_replace::publish_tracked`]).
+    pub(crate) fn publish_new_tracked(
+        mut self,
+        leaf: &OsStr,
+    ) -> io::Result<crate::no_replace::Placed> {
+        let name = self.name.as_ref().expect("temporary owns its name");
+        let stage = crate::no_replace::PrivateStage::created_as(Path::new(name), self.as_file())?;
+        drop(self.file.take());
+        let placed = crate::no_replace::publish_tracked(&self.parent, stage, Path::new(leaf))?;
+        self.name = None;
+        Ok(placed)
+    }
+
     pub(crate) fn close(mut self) -> io::Result<()> {
         drop(self.file.take());
-        self.parent
-            .remove_file(self.name.as_ref().expect("temporary owns its name"))?;
-        self.name = None;
-        Ok(())
+        let name = self.name.take().expect("temporary owns its name");
+        self.remove_own(&name)
+    }
+
+    /// Remove `name` while it still holds the file this temporary made,
+    /// looked at without following a symlink. Another entry there is not
+    /// this temporary's: a publication refused it, or another writer put it
+    /// there. It is left and named in a warning.
+    fn remove_own(&self, name: &str) -> io::Result<()> {
+        match file_identity::file_at(&self.parent, OsStr::new(name))? {
+            Some(now) if now.node() == self.made => self.parent.remove_file(name),
+            _ => {
+                tracing::warn!(
+                    ?name,
+                    "atomic write temporary's name holds another entry, left in place"
+                );
+                Ok(())
+            }
+        }
     }
 }
 
@@ -160,24 +222,60 @@ impl<P: Deref<Target = Dir>> Drop for AtomicWriteTemp<P> {
     fn drop(&mut self) {
         drop(self.file.take());
         if let Some(name) = self.name.take() {
-            if let Err(error) = self.parent.remove_file(&name) {
+            if let Err(error) = self.remove_own(&name) {
                 tracing::warn!(?name, ?error, "atomic write temporary cleanup failed");
             }
         }
     }
 }
 
-pub(super) struct AtomicWriteStage {
+/// Test-only: a failure of the next identity read of a temporary made on
+/// this thread, right after its exclusive create. The fault runs with the
+/// temporary's name, where another writer's swap of the name is staged, and
+/// answers the error the read fails with.
+#[cfg(all(test, unix))]
+mod identity_faults {
+    use std::cell::RefCell;
+    use std::io;
+
+    type Fault = Box<dyn FnOnce(&str) -> io::Error>;
+
+    thread_local! {
+        static NEXT: RefCell<Option<Fault>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn fail_next(fault: impl FnOnce(&str) -> io::Error + 'static) {
+        NEXT.with(|next| *next.borrow_mut() = Some(Box::new(fault)));
+    }
+
+    pub(super) fn take(name: &str) -> Option<io::Error> {
+        let fault = NEXT.with(|next| next.borrow_mut().take());
+        fault.map(|fault| fault(name))
+    }
+}
+
+/// A directory made under a reserved name by an exclusive `mkdir`, for work
+/// that is built out of sight and then published from it. Dropping it removes
+/// the directory and whatever is still inside.
+pub(crate) struct AtomicWriteStage {
     dir: Option<Dir>,
+    name: String,
 }
 
 impl AtomicWriteStage {
-    pub(super) fn new(parent: &Dir) -> io::Result<Self> {
-        let ((), name) = create_named(AtomicWriteDestination::Replace, &NEXT_NAME, |name| {
+    pub(crate) fn new(parent: &Dir) -> io::Result<Self> {
+        Self::with_counter(parent, &NEXT_NAME)
+    }
+
+    fn with_counter(parent: &Dir, counter: &AtomicU64) -> io::Result<Self> {
+        let ((), name) = create_named(AtomicWriteDestination::Replace, counter, |name| {
             parent.create_dir(name)
         })?;
         match parent.open_dir(&name) {
-            Ok(dir) => Ok(Self { dir: Some(dir) }),
+            Ok(dir) => Ok(Self {
+                dir: Some(dir),
+                name,
+            }),
             Err(error) => {
                 if let Err(cleanup) = parent.remove_dir(&name) {
                     tracing::warn!(?name, ?cleanup, "atomic write stage cleanup failed");
@@ -187,17 +285,16 @@ impl AtomicWriteStage {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn dir(&self) -> &Dir {
         self.dir
             .as_ref()
             .expect("atomic write stage is open until cleanup")
     }
 
-    pub(super) fn close(mut self) -> io::Result<()> {
-        self.dir
-            .take()
-            .expect("atomic write stage is open until cleanup")
-            .remove_open_dir_all()
+    /// The stage's name in the directory it was made in.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 }
 
@@ -322,6 +419,63 @@ mod tests {
         assert_eq!(dir.read_link(&occupied).unwrap(), Path::new("foreign.md"));
         assert_eq!(dir.read("foreign.md").unwrap(), b"foreign");
         assert_eq!(dir.entries().unwrap().count(), 2);
+    }
+
+    /// Another file renamed over a temporary's name is another writer's:
+    /// neither the drop nor the close of the temporary removes it.
+    #[test]
+    #[cfg(unix)]
+    fn a_temporary_whose_name_another_file_took_leaves_that_file() {
+        for close in [false, true] {
+            let (root, dir) = fixture();
+            let temporary = AtomicWriteTemp::new(&dir, AtomicWriteDestination::Create).unwrap();
+            let name = temporary.name.clone().unwrap();
+            std::fs::write(root.path().join("theirs"), b"theirs").unwrap();
+            std::fs::rename(root.path().join("theirs"), root.path().join(&name)).unwrap();
+
+            if close {
+                temporary.close().unwrap();
+            } else {
+                drop(temporary);
+            }
+
+            assert_eq!(dir.read(&name).unwrap(), b"theirs", "close {close}");
+            assert_eq!(dir.entries().unwrap().count(), 1, "close {close}");
+        }
+    }
+
+    /// A temporary whose identity cannot be read after its exclusive create
+    /// cannot tell that its name still holds the file it made, so it leaves
+    /// the name: another file renamed over it there survives.
+    #[test]
+    #[cfg(unix)]
+    fn a_temporary_whose_identity_cannot_be_read_leaves_its_name() {
+        let (root, dir) = fixture();
+        let faulted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        identity_faults::fail_next({
+            let (faulted, root) = (std::rc::Rc::clone(&faulted), root.path().to_path_buf());
+            move |name| {
+                *faulted.borrow_mut() = Some(name.to_string());
+                std::fs::write(root.join("theirs"), b"theirs").unwrap();
+                std::fs::rename(root.join("theirs"), root.join(name)).unwrap();
+                io::Error::other("injected identity failure")
+            }
+        });
+
+        let error = match AtomicWriteTemp::new(&dir, AtomicWriteDestination::Create) {
+            Ok(_) => panic!("the temporary was made without its identity"),
+            Err(error) => error,
+        };
+
+        let name = faulted.borrow().clone().expect("the identity fault ran");
+        assert_eq!(error.to_string(), "injected identity failure");
+        let names: Vec<_> = dir
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, std::slice::from_ref(&name));
+        assert_eq!(dir.read(&name).unwrap(), b"theirs");
     }
 
     #[test]
@@ -493,6 +647,44 @@ mod tests {
         stage.dir().write("payload", b"bytes").unwrap();
         drop(stage);
         assert_eq!(dir.entries().unwrap().count(), 0);
+    }
+
+    /// The stage name is claimed by the exclusive `mkdir` itself, so a name
+    /// another writer holds is skipped, and the cleanup of the stage that was
+    /// made never reaches a directory it did not make.
+    #[test]
+    fn a_stage_takes_the_next_free_name_and_leaves_directories_holding_earlier_names_whole() {
+        let (_root, dir) = fixture();
+        let counter = AtomicU64::new(0);
+        let held: Vec<String> = (0..2)
+            .map(|sequence| temp_name(AtomicWriteDestination::Replace, sequence))
+            .collect();
+        for name in &held {
+            dir.create_dir(name).unwrap();
+            dir.write(Path::new(name).join("theirs.txt"), name.as_bytes())
+                .unwrap();
+        }
+
+        let stage = AtomicWriteStage::with_counter(&dir, &counter).unwrap();
+
+        assert_eq!(stage.name(), temp_name(AtomicWriteDestination::Replace, 2));
+        stage.dir().write("payload", b"bytes").unwrap();
+        drop(stage);
+        let mut left: Vec<String> = dir
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, held);
+        for name in &held {
+            assert_eq!(dir.read_dir(name).unwrap().count(), 1, "{name}");
+            assert_eq!(
+                dir.read(Path::new(name).join("theirs.txt")).unwrap(),
+                name.as_bytes(),
+                "{name}"
+            );
+        }
     }
 
     #[test]

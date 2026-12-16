@@ -863,8 +863,10 @@ pub(crate) async fn standalone_upload_file(
 }
 
 /// The Files lane on the shared upload job; the writer is
-/// `standalone_upload_stream_sync` and the refusals keep their structured
-/// bodies through `standalone_err`.
+/// `standalone_upload_stream_sync`. The upload's path is resolved from the
+/// request before the job is admitted, so a replace whose file changed
+/// while the body streamed is refused in a sentence naming it; every other
+/// refusal keeps its structured body through `standalone_err`.
 async fn stream_standalone_upload(
     state: &Arc<AppState>,
     files: Arc<StandaloneFilesState>,
@@ -873,6 +875,11 @@ async fn stream_standalone_upload(
     tracking: Option<TransferTracking>,
     field: Field<'_>,
 ) -> Response {
+    let rel = match standalone_upload_target(&destination) {
+        Ok(rel) => rel,
+        Err(error) => return standalone_err(&error),
+    };
+    let written = rel.clone();
     stream_upload_tracked(
         &state.bulk_transfer,
         Some(state.events_tx.clone()),
@@ -880,32 +887,65 @@ async fn stream_standalone_upload(
         field,
         destination.label(),
         move |cancel, mut rx| {
-            standalone_upload_stream_sync(&files, w.as_deref(), &destination, &mut rx, cancel)
+            standalone_upload_stream_sync(
+                &files,
+                w.as_deref(),
+                &destination,
+                &written,
+                &mut rx,
+                cancel,
+            )
         },
-        standalone_err,
+        |error| standalone_upload_refusal(&rel, error),
     )
     .await
 }
 
+/// The answer to a standalone upload of `rel` that failed. A replace that
+/// found another file at its path than the one it judged, or an upload
+/// whose folder was moved or replaced meanwhile, is the write conflict
+/// naming the path, as the workspace lane answers it; anything else answers
+/// as every Files route does.
+fn standalone_upload_refusal(rel: &str, error: &chan_workspace::ChanError) -> Response {
+    match error {
+        chan_workspace::ChanError::WriteConflict { current_mtime_ns } => {
+            super::files::upload_write_conflict(rel, *current_mtime_ns)
+        }
+        _ => standalone_err(error),
+    }
+}
+
+/// Write one standalone upload at `rel`, the path
+/// [`standalone_upload_target`] resolved for `destination`. A create takes
+/// its name only where nothing has it: an entry there before the body, or
+/// put there while it streamed, is kept and the upload is
+/// `PathAlreadyExists`. A replace is judged before its body streams and
+/// replaces only that file, unwritten; anything else at the path by then is
+/// kept and the upload is `WriteConflict`. No path lock exists on this
+/// tenant, so the judgment is what orders the replace with other writers.
 fn standalone_upload_stream_sync(
     files: &StandaloneFilesState,
     w: Option<&str>,
     destination: &UploadDestination,
+    rel: &str,
     rx: &mut mpsc::Receiver<RequestBodyMessage>,
     cancel: &BulkCancel,
 ) -> chan_workspace::Result<UploadFileResponse> {
     let fs = &files.fs;
-    let rel = standalone_upload_target(
-        fs,
-        &destination.dir,
-        destination.replace_path.as_deref(),
-        &destination.filename,
-    )?;
-    // The ticket opens after the read-only target resolution and before
-    // the write syscalls, so it names the real destination and the watcher
-    // cannot observe an untracked echo.
+    let replace = destination.replace_path.is_some();
+    if !replace {
+        let dir = parent_dir(rel);
+        if !dir.is_empty() && !fs.stat(dir)?.is_dir {
+            return Err(chan_workspace::ChanError::Io(format!(
+                "not a directory: {dir}"
+            )));
+        }
+    }
+    // The ticket opens before the write syscalls, so it names the real
+    // destination and the watcher cannot observe an untracked echo.
+    let rel = rel.to_string();
     let ticket = begin_mutation(files, w, std::slice::from_ref(&rel));
-    let result = fs.write_atomic_stream(&rel, AtomicWriteKind::Bytes, |sink| {
+    let feed = |sink: &mut dyn chan_workspace::AtomicWriteSink| {
         consume_transfer_body(rx, cancel, &rel, |chunk| {
             // Checked per chunk so an abandoned upload returns its
             // admission slot within one chunk's work; the atomic writer
@@ -920,10 +960,15 @@ fn standalone_upload_stream_sync(
         cancel
             .begin_finalization()
             .map_err(chan_workspace::ChanError::from)
-    });
+    };
+    let result = if replace {
+        fs.write_atomic_stream_judged(&rel, AtomicWriteKind::Bytes, feed)
+    } else {
+        fs.create_atomic_stream(&rel, AtomicWriteKind::Bytes, feed)
+    };
     // A replace upload rewrites a file that already existed, so its
     // subscribers hear a modification, not a creation.
-    let kind = if destination.replace_path.is_some() {
+    let kind = if replace {
         WatchKind::Modified
     } else {
         WatchKind::Created
@@ -947,39 +992,25 @@ fn standalone_upload_stream_sync(
     }
 }
 
-fn standalone_upload_target(
-    fs: &MiniWorkspace,
-    dir: &str,
-    replace_path: Option<&str>,
-    original_name: &str,
-) -> chan_workspace::Result<String> {
-    if let Some(path) = replace_path {
-        let trimmed = path.trim_matches('/');
-        chan_workspace::fs_ops::validate_rel(trimmed)?;
-        let stat = fs.stat(trimmed)?;
-        if stat.is_dir {
-            return Err(chan_workspace::ChanError::Io(format!(
-                "not a file: {trimmed}"
-            )));
+/// Where a standalone upload lands, from its request alone: the file a
+/// replace names, or the upload's file name under `dir`. The path is
+/// returned in the canonical spelling `MiniWorkspace` acts on (`.`
+/// components dropped, NUL and `..` refused, `/` between components on
+/// every platform), so the watcher ticket, the answer and a refusal all
+/// name the path the write used.
+fn standalone_upload_target(destination: &UploadDestination) -> chan_workspace::Result<String> {
+    let rel = match destination.replace_path.as_deref() {
+        Some(path) => path.trim_matches('/').to_string(),
+        None => {
+            let dir = normalize_dir_query(&destination.dir)?;
+            join_rel(&dir, &upload_leaf_filename(&destination.filename)?)
         }
-        return Ok(trimmed.to_string());
-    }
-
-    let dir = normalize_dir_query(dir)?;
-    if !dir.is_empty() {
-        let stat = fs.stat(&dir)?;
-        if !stat.is_dir {
-            return Err(chan_workspace::ChanError::Io(format!(
-                "not a directory: {dir}"
-            )));
-        }
-    }
-    let filename = upload_leaf_filename(original_name)?;
-    let rel = join_rel(&dir, &filename);
-    if fs.stat(&rel).is_ok() {
-        return Err(chan_workspace::ChanError::PathAlreadyExists(rel));
-    }
-    Ok(rel)
+    };
+    let canonical = chan_workspace::fs_ops::validate_rel(&rel)?;
+    canonical
+        .to_str()
+        .ok_or(chan_workspace::ChanError::PathEscape)?;
+    Ok(chan_workspace::fs_ops::rel_path_text(&canonical))
 }
 
 /// `POST /api/attachments?w=<id>`: the editor's paste/upload lane. The
@@ -1062,7 +1093,6 @@ pub async fn api_standalone_post_attachment(
     let w = query.w;
     let task_files = files.clone();
     let result = run_blocking("attachment write", move || {
-        let fs = &task_files.fs;
         let build_name = |suffix: Option<u64>| -> String {
             let base = match suffix {
                 None => stem_or_default.clone(),
@@ -1074,37 +1104,26 @@ pub async fn api_standalone_post_attachment(
                 format!("{base}.{ext}")
             }
         };
-        let mut rel = join_rel(&dir, &build_name(None));
-        let mut attempt: u32 = 1;
-        // Hard cap on retries; past a thousand taken suffixes, bail to a
-        // unique timestamp fallback rather than spinning forever.
-        while fs.stat(&rel).is_ok() {
-            if attempt > 1000 {
-                rel = join_rel(&dir, &build_name(Some(now_unix_secs())));
-                break;
-            }
-            rel = join_rel(&dir, &build_name(Some(u64::from(attempt))));
-            attempt += 1;
-        }
-
-        // Begin after the read-only collision probes and before the write,
-        // with the final resolved name.
-        let ticket = begin_mutation(&task_files, w.as_deref(), std::slice::from_ref(&rel));
-        let outcome = fs.write_atomic_stream(&rel, AtomicWriteKind::Bytes, |sink| {
-            sink.write_chunk(&bytes)
-        });
-        match outcome {
-            Ok(_) => {
-                commit_mutation(
-                    &task_files,
-                    ticket,
-                    vec![WatchEvent::file(WatchKind::Created, &rel, generation())],
-                );
-                Ok(rel)
-            }
-            Err(e) => {
-                cancel_mutation(&task_files, ticket);
-                Err(e)
+        // Each name is attempted by a create that takes it only where
+        // nothing has it, so a name another writer holds, or takes while
+        // the attempt runs, is kept and the next suffix is tried. Past a
+        // thousand taken suffixes one timestamp name is attempted, and a
+        // name taken there is the answer rather than a spin.
+        let mut attempt: u64 = 0;
+        loop {
+            let suffix = match attempt {
+                0 => None,
+                n if n > ATTACHMENT_SUFFIXES => Some(now_unix_secs()),
+                n => Some(n),
+            };
+            let rel = join_rel(&dir, &build_name(suffix));
+            match attach_once(&task_files, w.as_deref(), &rel, &bytes) {
+                Err(chan_workspace::ChanError::PathAlreadyExists(_))
+                    if attempt <= ATTACHMENT_SUFFIXES =>
+                {
+                    attempt += 1;
+                }
+                result => return result.map(|()| rel),
             }
         }
     })
@@ -1113,6 +1132,42 @@ pub async fn api_standalone_post_attachment(
         Ok(Ok(rel)) => Json(serde_json::json!({ "path": rel })).into_response(),
         Ok(Err(e)) => standalone_err(&e),
         Err(failed) => failed.into_response(),
+    }
+}
+
+/// The numbered suffixes an attachment tries after its plain name, before
+/// its one timestamp-named attempt.
+const ATTACHMENT_SUFFIXES: u64 = 1000;
+
+/// One attempt to land an attachment's `bytes` at `rel`, under a watcher
+/// ticket of its own opened before the first write syscall: committed with
+/// the file's creation, cancelled when the attempt did not land. The file
+/// takes its name only where nothing has it, so an entry there, before the
+/// attempt or put there while it runs, is kept and the attempt is
+/// `PathAlreadyExists`.
+fn attach_once(
+    files: &StandaloneFilesState,
+    w: Option<&str>,
+    rel: &str,
+    bytes: &[u8],
+) -> chan_workspace::Result<()> {
+    let ticket = begin_mutation(files, w, &[rel.to_string()]);
+    match files
+        .fs
+        .create_atomic_stream(rel, AtomicWriteKind::Bytes, |sink| sink.write_chunk(bytes))
+    {
+        Ok(_) => {
+            commit_mutation(
+                files,
+                ticket,
+                vec![WatchEvent::file(WatchKind::Created, rel, generation())],
+            );
+            Ok(())
+        }
+        Err(error) => {
+            cancel_mutation(files, ticket);
+            Err(error)
+        }
     }
 }
 
@@ -2137,7 +2192,9 @@ mod tests {
         .unwrap();
         tx.try_send(super::RequestBodyMessage::Complete).unwrap();
         let (cancel, close) = crate::bulk_transfer::test_support::cancel_switch();
-        super::standalone_upload_stream_sync(&files, None, &destination, &mut rx, &cancel).unwrap();
+        let rel = super::standalone_upload_target(&destination).unwrap();
+        super::standalone_upload_stream_sync(&files, None, &destination, &rel, &mut rx, &cancel)
+            .unwrap();
         close.cancel();
         assert!(
             !cancel.is_cancelled(),
@@ -2170,9 +2227,16 @@ mod tests {
             std::time::Duration::from_millis(25),
         );
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let rel = super::standalone_upload_target(&destination).unwrap();
         let thread = std::thread::spawn(move || {
-            let result =
-                super::standalone_upload_stream_sync(&files, None, &destination, &mut rx, &cancel);
+            let result = super::standalone_upload_stream_sync(
+                &files,
+                None,
+                &destination,
+                &rel,
+                &mut rx,
+                &cancel,
+            );
             let _ = done_tx.send(result);
         });
         let result = done_rx.recv_timeout(std::time::Duration::from_secs(1));
@@ -2704,5 +2768,614 @@ mod tests {
             panic!("an equal body writes nothing");
         };
         assert_eq!(stat.mtime_ns, Some(1_000_000_000 * 1_000_000_000));
+    }
+
+    /// Bounds a wait a streamed upload ends; a green run never reaches it.
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// The path the tenant's capability writes `rel` at: the key of its
+    /// publish hooks.
+    fn publish_key(fx: &Fixture, rel: &str) -> std::path::PathBuf {
+        fx.state
+            .standalone_files
+            .as_ref()
+            .unwrap()
+            .fs
+            .root()
+            .join(rel)
+    }
+
+    /// A one-shot step for a publish hook that records it ran, then runs
+    /// `act`.
+    fn marked(
+        fired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        act: impl FnOnce() + Send + 'static,
+    ) -> impl FnOnce() + Send + 'static {
+        let fired = std::sync::Arc::clone(fired);
+        move || {
+            fired.store(true, std::sync::atomic::Ordering::SeqCst);
+            act();
+        }
+    }
+
+    fn fired_flag() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    fn has_fired(fired: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+        fired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The status and the JSON body of an answer; `null` for a body that is
+    /// not JSON, such as a create's empty 201.
+    async fn status_and_json(response: axum::response::Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// The atomic writer's temporaries in `dir`, with their lengths.
+    fn temps(dir: &std::path::Path) -> Vec<(String, u64)> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                chan_workspace::fs_ops::is_atomic_write_temp_name(&name).then(|| {
+                    let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+                    (name, len)
+                })
+            })
+            .collect()
+    }
+
+    /// Wait until an upload's body is streaming into its temporary in `dir`.
+    async fn streaming(dir: &std::path::Path) {
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
+        while !temps(dir).iter().any(|(_, len)| *len > 0) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the upload's body never reached its temporary"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    }
+
+    /// An upload through the Files lane whose file part the test feeds.
+    struct StreamedUpload {
+        body: Option<tokio::sync::mpsc::UnboundedSender<axum::body::Bytes>>,
+        answer: tokio::task::JoinHandle<axum::response::Response>,
+    }
+
+    impl StreamedUpload {
+        /// Start an upload whose destination part `part` (`dir` or `path`)
+        /// holds `value`, with a file part named `name`.
+        fn start(fx: &Fixture, part: &str, value: &str, name: &str) -> Self {
+            use futures::StreamExt;
+
+            let boundary = "standalone-streamed-upload";
+            let head = format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{part}\"\r\n\r\n{value}\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"{name}\"\r\n\r\n"
+            );
+            let tail = format!("\r\n--{boundary}--\r\n");
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<axum::body::Bytes>();
+            let stream = futures::stream::once(async move {
+                Ok::<_, std::io::Error>(axum::body::Bytes::from(head))
+            })
+            .chain(futures::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|bytes| (Ok(bytes), rx))
+            }))
+            .chain(futures::stream::once(async move {
+                Ok(axum::body::Bytes::from(tail))
+            }));
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/fs/upload?app=files")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from_stream(stream))
+                .unwrap();
+            let app = router(fx);
+            let answer = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
+            Self {
+                body: Some(tx),
+                answer,
+            }
+        }
+
+        fn send(&self, bytes: &'static [u8]) {
+            self.body
+                .as_ref()
+                .expect("the body is open")
+                .send(axum::body::Bytes::from_static(bytes))
+                .unwrap();
+        }
+
+        /// Send the body's last bytes and end it.
+        fn finish(&mut self, bytes: &'static [u8]) {
+            self.send(bytes);
+            self.body = None;
+        }
+
+        async fn answer(self) -> (StatusCode, Value) {
+            let response = tokio::time::timeout(HANG_GUARD, self.answer)
+                .await
+                .expect("the upload is answered")
+                .unwrap();
+            status_and_json(response).await
+        }
+    }
+
+    /// A create upload on the Files lane keeps a file another writer put
+    /// at its name while its body streamed, after the create's early look
+    /// and before its publication: the taken name, and no temporary left.
+    #[tokio::test]
+    async fn a_files_create_upload_keeps_a_file_written_while_its_body_streams() {
+        let fx = files_fixture();
+        let mut upload = StreamedUpload::start(&fx, "dir", "", "late.bin");
+        upload.send(b"mine-");
+        streaming(&fx.root).await;
+        std::fs::write(fx.root.join("late.bin"), b"theirs").unwrap();
+        upload.finish(b"rest");
+        let (status, body) = upload.answer().await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (StatusCode::CONFLICT, Some("path already exists: late.bin")),
+            "{body}"
+        );
+        assert_eq!(std::fs::read(fx.root.join("late.bin")).unwrap(), b"theirs");
+        assert_eq!(temps(&fx.root), Vec::<(String, u64)>::new());
+    }
+
+    /// Whatever kind of entry takes a Files create upload's name at its
+    /// publication (a directory, a read-only file, a symlink) is kept, and
+    /// each answers the taken name.
+    #[tokio::test]
+    async fn a_files_create_upload_keeps_any_entry_that_takes_its_name_at_publication() {
+        let mut kinds = vec!["directory", "read-only file"];
+        if cfg!(unix) {
+            kinds.push("symlink");
+        }
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for kind in kinds {
+            let fx = files_fixture();
+            let path = fx.root.join("late.bin");
+            let fired = fired_flag();
+            let _hook = chan_workspace::judged_publish_hooks::set(
+                &publish_key(&fx, "late.bin"),
+                marked(&fired, {
+                    let path = path.clone();
+                    move || match kind {
+                        "directory" => std::fs::create_dir(&path).unwrap(),
+                        "read-only file" => {
+                            std::fs::write(&path, b"theirs").unwrap();
+                            let mut mode = std::fs::metadata(&path).unwrap().permissions();
+                            mode.set_readonly(true);
+                            std::fs::set_permissions(&path, mode).unwrap();
+                        }
+                        _ => {
+                            #[cfg(unix)]
+                            std::os::unix::fs::symlink("elsewhere", &path).unwrap();
+                        }
+                    }
+                }),
+            );
+            let response = router(&fx)
+                .oneshot(multipart_request(
+                    "/api/fs/upload?app=files",
+                    &[("dir", None, ""), ("file", Some("late.bin"), "mine")],
+                ))
+                .await
+                .unwrap();
+            let (status, body) = status_and_json(response).await;
+            let kept = std::fs::symlink_metadata(&path).unwrap();
+            let kept = if kept.is_dir() {
+                "directory"
+            } else if kept.file_type().is_symlink() {
+                "symlink"
+            } else if kept.permissions().readonly() && std::fs::read(&path).unwrap() == b"theirs" {
+                "read-only file"
+            } else {
+                "something else"
+            };
+            answers.push((
+                kind,
+                has_fired(&fired),
+                status,
+                body["error"].as_str().map(str::to_string),
+                kept,
+                temps(&fx.root),
+            ));
+            expected.push((
+                kind,
+                true,
+                StatusCode::CONFLICT,
+                Some("path already exists: late.bin".to_string()),
+                kind,
+                Vec::new(),
+            ));
+            if kind == "read-only file" {
+                let mut mode = std::fs::metadata(&path).unwrap().permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                mode.set_readonly(false);
+                std::fs::set_permissions(&path, mode).unwrap();
+            }
+        }
+        assert_eq!(
+            answers, expected,
+            "(the entry, the hook fired, the status, the error, the entry kept, the temporaries)"
+        );
+    }
+
+    /// A replace upload on the Files lane whose file was swapped for
+    /// another, edited in place or removed while its body streamed publishes
+    /// nothing: the write conflict in a sentence naming the path, and the
+    /// file found there untouched.
+    #[tokio::test]
+    async fn a_files_replace_upload_keeps_a_file_changed_while_its_body_streams() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for change in ["swapped", "edited", "removed"] {
+            let fx = files_fixture();
+            std::fs::write(fx.root.join("a.bin"), b"original").unwrap();
+            let fired = fired_flag();
+            let _hook = chan_workspace::judged_publish_hooks::set(&publish_key(&fx, "a.bin"), {
+                marked(&fired, || {})
+            });
+            let mut upload = StreamedUpload::start(&fx, "path", "a.bin", "upload.bin");
+            upload.send(b"mine-");
+            streaming(&fx.root).await;
+            let found: Option<&[u8]> = match change {
+                "swapped" => {
+                    std::fs::write(fx.root.join("theirs.bin"), b"theirs").unwrap();
+                    std::fs::rename(fx.root.join("theirs.bin"), fx.root.join("a.bin")).unwrap();
+                    Some(b"theirs")
+                }
+                "edited" => {
+                    use std::io::Write as _;
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(fx.root.join("a.bin"))
+                        .unwrap()
+                        .write_all(b"+edit")
+                        .unwrap();
+                    Some(b"original+edit")
+                }
+                _ => {
+                    std::fs::remove_file(fx.root.join("a.bin")).unwrap();
+                    None
+                }
+            };
+            upload.finish(b"rest");
+            let (status, body) = upload.answer().await;
+            answers.push((
+                change,
+                has_fired(&fired),
+                status,
+                body["code"].as_str().map(str::to_string),
+                body["error"].as_str().map(str::to_string),
+                std::fs::read(fx.root.join("a.bin")).ok(),
+                temps(&fx.root),
+            ));
+            expected.push((
+                change,
+                true,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_string()),
+                Some(
+                    "a.bin changed on disk while the upload was received; what is there now \
+                     was kept and the upload did not complete"
+                        .to_string(),
+                ),
+                found.map(<[u8]>::to_vec),
+                Vec::new(),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the change, the hook fired, the status, the code, the error, the file, the \
+             temporaries)"
+        );
+    }
+
+    /// The answer names the path in the spelling the write used, and an
+    /// unchanged file is still replaced.
+    #[tokio::test]
+    async fn a_files_replace_upload_answers_the_canonical_path() {
+        let fx = files_fixture();
+        std::fs::create_dir(fx.root.join("dir")).unwrap();
+        std::fs::write(fx.root.join("dir/a.bin"), b"original").unwrap();
+        let response = router(&fx)
+            .oneshot(multipart_request(
+                "/api/fs/upload?app=files",
+                &[
+                    ("path", None, "/dir/./a.bin"),
+                    ("file", Some("ignored.bin"), "replaced"),
+                ],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            body_json(response).await,
+            json!({"path": "dir/a.bin", "size": 8})
+        );
+        assert_eq!(
+            std::fs::read(fx.root.join("dir/a.bin")).unwrap(),
+            b"replaced"
+        );
+    }
+
+    /// A directory create on the Files lane refuses a name that a file
+    /// or a directory has, there before the request or taken just before
+    /// the create's mkdir, with 409 and the taken name. The entry is kept,
+    /// and a late directory is never adopted.
+    #[tokio::test]
+    async fn a_files_directory_create_refuses_a_taken_name_whatever_holds_it() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for (entry, late) in [
+            ("file", false),
+            ("directory", false),
+            ("file", true),
+            ("directory", true),
+        ] {
+            let fx = files_fixture();
+            let path = fx.root.join("made");
+            let make = {
+                let path = path.clone();
+                move || match entry {
+                    "file" => std::fs::write(&path, b"theirs").unwrap(),
+                    _ => {
+                        std::fs::create_dir(&path).unwrap();
+                        std::fs::write(path.join("inner.txt"), b"theirs").unwrap();
+                    }
+                }
+            };
+            let fired = fired_flag();
+            let _hook = if late {
+                Some(chan_workspace::judged_publish_hooks::set(
+                    &publish_key(&fx, "made"),
+                    marked(&fired, make),
+                ))
+            } else {
+                marked(&fired, make)();
+                None
+            };
+            let response = router(&fx)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/fs")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"path": "made", "is_dir": true}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (status, body) = status_and_json(response).await;
+            let kept = match entry {
+                "file" => std::fs::read(&path).ok(),
+                _ => std::fs::read(path.join("inner.txt")).ok(),
+            };
+            answers.push((
+                entry,
+                late,
+                has_fired(&fired),
+                status,
+                body["error"].as_str().map(str::to_string),
+                kept,
+            ));
+            expected.push((
+                entry,
+                late,
+                true,
+                StatusCode::CONFLICT,
+                Some("path already exists: made".to_string()),
+                Some(b"theirs".to_vec()),
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the entry, taken late, the step ran, the status, the error, the entry's bytes)"
+        );
+    }
+
+    /// An attachment whose name another writer takes between the
+    /// create's look and its publication takes the next suffix, and the file
+    /// that took the name is kept. Each attempt had its own watcher ticket:
+    /// the first one's, naming only its own name, was open while it ran and
+    /// is gone once it lost; the second one's is the committed one.
+    #[tokio::test]
+    async fn a_files_attachment_takes_the_next_suffix_past_a_name_taken_at_its_create() {
+        let fx = files_fixture();
+        let files = fx.state.standalone_files.clone().unwrap();
+        let echo = |rel: &str| {
+            super::WatchEvent::file(super::WatchKind::Modified, rel, super::generation())
+        };
+        let fired = fired_flag();
+        let during = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let _hook = chan_workspace::judged_publish_hooks::set(
+            &publish_key(&fx, "My-Pic.png"),
+            marked(&fired, {
+                let files = files.clone();
+                let during = during.clone();
+                let rival = fx.root.join("My-Pic.png");
+                move || {
+                    let named = |rel: &str| {
+                        files.mutations.suppress_raw(&super::WatchEvent::file(
+                            super::WatchKind::Modified,
+                            rel,
+                            super::generation(),
+                        ))
+                    };
+                    *during.lock().unwrap() = Some((named("My-Pic.png"), named("My-Pic-1.png")));
+                    std::fs::write(rival, b"theirs").unwrap();
+                }
+            }),
+        );
+        let response = router(&fx)
+            .oneshot(multipart_request(
+                "/api/attachments?w=w-attach",
+                &[("file", Some("My Pic.PNG"), "mine"), ("dir", None, "")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_json(response).await, json!({"path": "My-Pic-1.png"}));
+        assert!(has_fired(&fired));
+        assert_eq!(
+            *during.lock().unwrap(),
+            Some((true, false)),
+            "(the first attempt's ticket names its own name, and not the next one)"
+        );
+        assert_eq!(
+            (
+                files.mutations.suppress_raw(&echo("My-Pic.png")),
+                files.mutations.suppress_raw(&echo("My-Pic-1.png")),
+            ),
+            (false, true),
+            "(the lost attempt's ticket is gone, the landed one's is committed)"
+        );
+        assert_eq!(
+            std::fs::read(fx.root.join("My-Pic.png")).unwrap(),
+            b"theirs"
+        );
+        assert_eq!(
+            std::fs::read(fx.root.join("My-Pic-1.png")).unwrap(),
+            b"mine"
+        );
+        assert_eq!(temps(&fx.root), Vec::<(String, u64)>::new());
+    }
+
+    /// A Files create upload, replace upload and attachment whose folder is
+    /// renamed aside at the publication, with a new folder and another
+    /// writer's file put at the path, publish nothing: the write conflict,
+    /// the other writer's file kept, nothing gained by the moved folder, no
+    /// temporary left and the watcher ticket withdrawn.
+    /// A folder with open handles inside cannot be renamed on Windows.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_files_write_whose_folder_is_swapped_at_publication_publishes_nothing() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for write in ["create upload", "replace upload", "attachment"] {
+            let fx = files_fixture();
+            let files = fx.state.standalone_files.clone().unwrap();
+            let (notes, saved) = (fx.root.join("notes"), fx.root.join("saved"));
+            std::fs::create_dir(&notes).unwrap();
+            let replaces = write == "replace upload";
+            if replaces {
+                std::fs::write(notes.join("a.bin"), b"original").unwrap();
+            }
+            let fired = fired_flag();
+            let _hook = chan_workspace::judged_publish_hooks::set(
+                &publish_key(&fx, "notes/a.bin"),
+                marked(&fired, {
+                    let (notes, saved) = (notes.clone(), saved.clone());
+                    move || {
+                        std::fs::rename(&notes, saved).unwrap();
+                        std::fs::create_dir(&notes).unwrap();
+                        std::fs::write(notes.join("a.bin"), b"new occupant").unwrap();
+                    }
+                }),
+            );
+            let request = match write {
+                "create upload" => multipart_request(
+                    "/api/fs/upload?app=files&w=w-swap",
+                    &[("dir", None, "notes"), ("file", Some("a.bin"), "mine")],
+                ),
+                "replace upload" => multipart_request(
+                    "/api/fs/upload?app=files&w=w-swap",
+                    &[
+                        ("path", None, "notes/a.bin"),
+                        ("file", Some("upload.bin"), "mine"),
+                    ],
+                ),
+                _ => multipart_request(
+                    "/api/attachments?w=w-swap",
+                    &[("file", Some("a.bin"), "mine"), ("dir", None, "notes")],
+                ),
+            };
+            let (status, body) = status_and_json(router(&fx).oneshot(request).await.unwrap()).await;
+            let mut moved: Vec<String> = std::fs::read_dir(&saved)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            moved.sort();
+            answers.push((
+                write,
+                has_fired(&fired),
+                status,
+                body["code"].as_str().map(str::to_string),
+                std::fs::read(notes.join("a.bin")).ok(),
+                moved,
+                std::fs::read(saved.join("a.bin")).ok(),
+                temps(&notes),
+                files.mutations.suppress_raw(&super::WatchEvent::file(
+                    super::WatchKind::Modified,
+                    "notes/a.bin",
+                    super::generation(),
+                )),
+            ));
+            expected.push((
+                write,
+                true,
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_string()),
+                Some(b"new occupant".to_vec()),
+                if replaces {
+                    vec!["a.bin".to_string()]
+                } else {
+                    Vec::new()
+                },
+                replaces.then(|| b"original".to_vec()),
+                Vec::new(),
+                false,
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the write, the hook fired, the status, the code, the file at the path, the moved \
+             folder's names, the moved file, the temporaries at the path, the watcher ticket)"
+        );
+    }
+
+    /// Every failure a Files write can meet has a status of its own: a
+    /// taken name and a lost conditional write are conflicts, a move the
+    /// filesystem cannot do safely is 501, and none falls through to 500.
+    #[tokio::test]
+    async fn standalone_err_answers_each_create_and_replace_refusal() {
+        let mut answers = Vec::new();
+        for error in [
+            chan_workspace::ChanError::PathAlreadyExists("a.md".into()),
+            chan_workspace::ChanError::WriteConflict {
+                current_mtime_ns: None,
+            },
+            chan_workspace::ChanError::NoReplaceUnsupported {
+                path: "a.md".into(),
+            },
+        ] {
+            let (status, body) = status_and_json(super::standalone_err(&error)).await;
+            answers.push((status, body["code"].as_str().map(str::to_string)));
+        }
+        assert_eq!(
+            answers,
+            [
+                (StatusCode::CONFLICT, None),
+                (StatusCode::CONFLICT, Some("write_conflict".to_string())),
+                (StatusCode::NOT_IMPLEMENTED, None),
+            ]
+        );
     }
 }

@@ -39,13 +39,16 @@ use walkdir::{DirEntry, WalkDir};
 pub use chan_report::rel_path_text;
 
 use crate::error::{ChanError, Result};
+use crate::file_identity::FileJudgment;
 use crate::vcs::is_vcs_control_path;
 use crate::workspace::WorkspaceGeneration;
 
 #[path = "atomic_write_temp.rs"]
 mod atomic_write_temp;
-use atomic_write_temp::AtomicWriteStage;
-pub(crate) use atomic_write_temp::{move_aside, AtomicWriteDestination, AtomicWriteTemp};
+#[cfg(unix)]
+pub(crate) use atomic_write_temp::claim_hidden;
+pub(crate) use atomic_write_temp::AtomicWriteStage;
+pub(crate) use atomic_write_temp::{with_fresh_name, AtomicWriteDestination, AtomicWriteTemp};
 
 /// Semantic policy applied by `Workspace::write_atomic_stream`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1143,9 +1146,8 @@ fn read_xattrs(_path: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
 fn write_xattrs(_path: &Path, _xattrs: &[(std::ffi::OsString, Vec<u8>)]) {}
 
 /// fsync a directory so a freshly-created or freshly-renamed entry
-/// in it becomes durable. Unix-only: opening a directory and calling
-/// `FlushFileBuffers` is not supported on Windows, where NTFS commits
-/// dirent changes through the journal as part of the rename itself.
+/// in it becomes durable. Off Unix nothing is synced, and the `not(unix)`
+/// variant says what its `Ok(())` does and does not tell a caller.
 #[cfg(unix)]
 pub fn sync_dir(dir: &Path) -> Result<()> {
     let f = std::fs::File::open(dir)?;
@@ -1153,6 +1155,10 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Off Unix no directory is flushed: this does nothing, and its `Ok(())`
+/// says only that nothing failed. A caller may not conclude from it that a
+/// name made or moved in `dir` is on stable storage: the name rests on the
+/// filesystem's own journaling, which this call does not force.
 #[cfg(not(unix))]
 pub fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
@@ -1160,8 +1166,9 @@ pub fn sync_dir(_dir: &Path) -> Result<()> {
 
 /// fsync a single file's data + metadata. Used by callers that
 /// produced a file via `fs::copy` (which does NOT fsync) and need
-/// it durable before the next ordering point. Unix-only; the
-/// non-unix path is a no-op for the same reason as `sync_dir`.
+/// it durable before the next ordering point. Off Unix nothing is
+/// synced, and the `not(unix)` variant says what its `Ok(())` does and
+/// does not tell a caller.
 #[cfg(unix)]
 pub(crate) fn sync_file(path: &Path) -> Result<()> {
     let f = std::fs::File::open(path)?;
@@ -1169,6 +1176,10 @@ pub(crate) fn sync_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Off Unix the file is not flushed: this does nothing, and its `Ok(())`
+/// says only that nothing failed. A caller may not conclude from it that
+/// the file's contents are on stable storage; they are flushed only where
+/// the caller syncs the file through a handle of its own.
 #[cfg(not(unix))]
 pub(crate) fn sync_file(_path: &Path) -> Result<()> {
     Ok(())
@@ -1544,7 +1555,10 @@ fn utf8_sequence_width(first: u8) -> Option<usize> {
     }
 }
 
-/// Publish complete bytes without replacing any existing destination entry.
+/// Publish complete bytes without replacing any existing destination entry,
+/// as [`create_stream_in`] publishes them, with nothing run at the publish
+/// point and no root to look at ([`PublishPoint::unrooted`]).
+#[cfg(test)]
 pub(crate) fn atomic_create_in(
     dir: &cap_std::fs::Dir,
     rel: &Path,
@@ -1552,44 +1566,49 @@ pub(crate) fn atomic_create_in(
     limit: u64,
     validate_utf8: bool,
 ) -> Result<()> {
-    let parent = rel.parent().filter(|p| !p.as_os_str().is_empty());
-    let parent_dir;
-    let target_dir = match parent {
-        Some(parent) => {
-            dir.create_dir_all(parent)
-                .map_err(|e| map_cap_err(e, rel))?;
-            parent_dir = dir.open_dir(parent).map_err(|e| map_cap_err(e, rel))?;
-            &parent_dir
-        }
-        None => dir,
-    };
-    let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?;
-    // A private same-filesystem stage gives the shared atomic writer a name
-    // we can hard-link through directory capabilities. hard_link refuses an
-    // occupied destination atomically, including symlinks and directories.
-    let stage = AtomicWriteStage::new(target_dir)?;
-    atomic_write_stream_in(
-        stage.dir(),
-        Path::new("payload"),
-        AtomicWriteDestination::Create,
+    create_stream_in(
+        dir,
+        rel,
         AtomicWriteKind::Bytes,
         limit,
         validate_utf8,
-        Publication::Replace,
+        &PublishPoint::unrooted(),
         |sink| sink.write_chunk(content),
-    )?;
-    stage
-        .dir()
-        .hard_link("payload", target_dir, leaf)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                ChanError::PathAlreadyExists(rel.to_string_lossy().into_owned())
-            } else {
-                map_cap_err(e, rel)
-            }
-        })?;
-    stage.close()?;
-    sync_dir_handle(target_dir)
+    )
+}
+
+/// The look at the root a [`PublishPoint`] makes, given the root handle a
+/// write resolved at its start.
+pub(crate) type RootLook<'a> = dyn Fn(&cap_std::fs::Dir) -> Result<bool> + 'a;
+
+/// What a publication meets once its temporary is synced, before its last
+/// look at the folder its path names ([`publish_in_named_folder`]): a step,
+/// then a look at the root the write began in.
+pub(crate) struct PublishPoint<'a> {
+    /// Runs first. A test plays another program here, acting after every
+    /// earlier look; nothing outside tests.
+    pub(crate) step: Box<dyn Fn() + 'a>,
+    /// Whether the root the writer is configured with still names `dir`,
+    /// the root handle the write resolved at its start, through which its
+    /// folders are reached. A root renamed away or replaced is still
+    /// reached through that handle, so a publication through it would land
+    /// in a tree the writer's root no longer names: `Ok(false)` or an error
+    /// publishes nothing.
+    pub(crate) root_named: Box<RootLook<'a>>,
+}
+
+impl PublishPoint<'static> {
+    /// No step, and a root look that always passes: for a directory opened
+    /// on its own, which has no configured root path that could name
+    /// another directory. Only tests publish so; every writer with a root
+    /// publishes through [`crate::rooted_fs::RootedFs`], which looks at it.
+    #[cfg(test)]
+    pub(crate) fn unrooted() -> Self {
+        Self {
+            step: Box::new(|| {}),
+            root_named: Box::new(|_: &cap_std::fs::Dir| Ok(true)),
+        }
+    }
 }
 
 /// How a write's temporary takes its target's name.
@@ -1600,12 +1619,39 @@ pub(crate) enum Publication {
     /// Only where nothing has the name, by the rename that refuses an
     /// existing destination: a file another program put there since the
     /// caller's look is kept, and the write is [`ChanError::WriteConflict`]
-    /// naming that file's time.
+    /// naming that file's time. So is a destination the write created and
+    /// copied into, where the filesystem has neither that rename nor hard
+    /// links, that another writer replaced, wrote or removed before the copy
+    /// was proved.
     CreateOnly,
+    /// Only where nothing has the name, as [`CreateOnly`](Self::CreateOnly)
+    /// publishes, for a write that creates a new entry: whatever has the
+    /// name by then, of any kind, is kept and the write is
+    /// [`ChanError::PathAlreadyExists`] naming the path. A destination the
+    /// write created and copied into, and lost to another writer before the
+    /// copy was proved, exposed bytes at the name, so it is
+    /// [`ChanError::WriteConflict`] instead, never a taken name.
+    CreateNew,
 }
 
 impl Publication {
-    /// Rename `tmp`, made in `parent`, to `leaf` there.
+    /// Whether the publication replaces a file whose mode and extended
+    /// attributes the new content takes over. A create replaces nothing:
+    /// whatever is at the name when it is looked at belongs to another
+    /// writer, and nothing is read from it.
+    fn replaces(self) -> bool {
+        self == Self::Replace
+    }
+
+    /// Rename `tmp`, made in `parent`, to `leaf` there. A create whose name
+    /// was taken published nothing: [`ChanError::WriteConflict`] for
+    /// [`CreateOnly`](Self::CreateOnly), [`ChanError::PathAlreadyExists`]
+    /// for [`CreateNew`](Self::CreateNew). A create that made the
+    /// destination and copied into it, and lost it to another writer before
+    /// the copy was proved (replaced, written or removed), did expose bytes
+    /// at the name: it is [`ChanError::WriteConflict`] for either create,
+    /// naming the time of the regular file at the name now, and never a
+    /// taken name or a missing path.
     fn publish<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         self,
         tmp: AtomicWriteTemp<P>,
@@ -1615,26 +1661,254 @@ impl Publication {
     ) -> Result<()> {
         let published = match self {
             Self::Replace => tmp.replace(leaf),
-            Self::CreateOnly => tmp.publish_new(leaf),
+            Self::CreateOnly | Self::CreateNew => tmp.publish_new(leaf),
         };
         match published {
             Ok(()) => Ok(()),
-            Err(error)
-                if self == Self::CreateOnly
-                    && error.kind() == std::io::ErrorKind::AlreadyExists =>
-            {
-                let current_mtime_ns = parent
-                    .symlink_metadata(leaf)
-                    .ok()
-                    .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
-                    .and_then(|meta| crate::rooted_fs::file_stat_from_cap(&meta).mtime_ns);
-                Err(ChanError::WriteConflict { current_mtime_ns })
+            Err(error) if crate::no_replace::was_lost_after_create(&error) => {
+                Err(ChanError::WriteConflict {
+                    current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
+                })
             }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match self {
+                Self::CreateOnly => Err(ChanError::WriteConflict {
+                    current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
+                }),
+                Self::CreateNew => Err(ChanError::PathAlreadyExists(rel_path_text(rel))),
+                Self::Replace => Err(map_cap_err(error, rel)),
+            },
             Err(error) => Err(map_cap_err(error, rel)),
         }
     }
 }
 
+/// The modification time of the regular file `name` names under `dir` now,
+/// for a conflict to name; `None` for no entry or another kind of entry.
+fn current_file_mtime_ns(dir: &cap_std::fs::Dir, name: &Path) -> Option<i64> {
+    dir.symlink_metadata(name)
+        .ok()
+        .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
+        .and_then(|meta| crate::rooted_fs::file_stat_from_cap(&meta).mtime_ns)
+}
+
+/// Rename `tmp`, made in `parent`, over `leaf` only while `leaf` still names
+/// the file `judgment` saw, unwritten, by a last look made here. The
+/// judgment, and with it the handle that pins the judged file, is dropped
+/// before the rename, so the rename never meets an open handle of the file
+/// it replaces. Anything else at the name (another file, the same file
+/// written, a removed name, a symlink, a directory) keeps the name and the
+/// write is [`ChanError::WriteConflict`] naming the time of the regular file
+/// at the name, if one is; the temporary is removed.
+fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
+    tmp: AtomicWriteTemp<P>,
+    judgment: FileJudgment,
+    parent: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+    rel: &Path,
+) -> Result<()> {
+    let current = match crate::file_identity::file_at(parent, leaf) {
+        Ok(current) => current,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(map_cap_err(error, rel)),
+    };
+    if !current.is_some_and(|current| judgment.still_holds(&current)) {
+        drop(tmp);
+        return Err(ChanError::WriteConflict {
+            current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
+        });
+    }
+    drop(judgment);
+    #[cfg(all(test, target_os = "linux"))]
+    judged_rename_window::open();
+    tmp.replace(leaf).map_err(|error| map_cap_err(error, rel))
+}
+
+/// Test-only step in a judged publication just before its rename, so a test
+/// can look at what the process holds open there; the step runs once, on
+/// the thread that set it. Linux only, like the test that reads the
+/// process's descriptors through `/proc/self/fd`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod judged_rename_window {
+    use std::cell::RefCell;
+
+    type Step = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn set(step: impl FnOnce() + 'static) {
+        STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+    }
+
+    pub(super) fn open() {
+        if let Some(step) = STEP.with(|slot| slot.borrow_mut().take()) {
+            step();
+        }
+    }
+}
+
+/// A test's failure of the directory sync that follows a publication, after
+/// the file took its name: the next publication into a folder set here
+/// answers that failure instead of syncing. A fault is keyed by the folder's
+/// device and inode, so it reaches only writes into that folder, and the
+/// guard [`fail_next`](published_dir_sync_faults::fail_next) returns removes
+/// a fault no publication met. Compiled for this crate's tests and for
+/// downstream test builds that enable `test-hooks`.
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub mod published_dir_sync_faults {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static FAULTS: LazyLock<Mutex<HashSet<(u64, u64)>>> = LazyLock::new(Default::default);
+
+    /// Removes its fault if no publication met it.
+    pub struct FaultGuard((u64, u64));
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            FAULTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Fail the directory sync of the next publication into `folder`.
+    pub fn fail_next(folder: &std::path::Path) -> std::io::Result<FaultGuard> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(folder)?;
+        let key = (meta.dev(), meta.ino());
+        FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key);
+        Ok(FaultGuard(key))
+    }
+
+    /// Whether a fault was set for `dir`, which taking it clears.
+    pub(super) fn take(dir: &cap_std::fs::Dir) -> bool {
+        use cap_std::fs::MetadataExt as _;
+        let Ok(meta) = dir.dir_metadata() else {
+            return false;
+        };
+        FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(meta.dev(), meta.ino()))
+    }
+}
+
+/// How a staged write ends.
+enum Ending {
+    Publish(Publication),
+    Judged(FileJudgment),
+}
+
+impl Ending {
+    fn replaces(&self) -> bool {
+        match self {
+            Self::Publish(publication) => publication.replaces(),
+            Self::Judged(_) => true,
+        }
+    }
+
+    /// The judgment of a judged replace, whose file the replace takes its
+    /// mode and attributes from.
+    fn judgment(&self) -> Option<&FileJudgment> {
+        match self {
+            Self::Publish(_) => None,
+            Self::Judged(judgment) => Some(judgment),
+        }
+    }
+
+    fn publish<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
+        self,
+        tmp: AtomicWriteTemp<P>,
+        parent: &cap_std::fs::Dir,
+        leaf: &std::ffi::OsStr,
+        rel: &Path,
+    ) -> Result<()> {
+        match self {
+            Self::Publish(publication) => publication.publish(tmp, parent, leaf, rel),
+            Self::Judged(judgment) => publish_judged(tmp, judgment, parent, leaf, rel),
+        }
+    }
+}
+
+/// The end every publication shares, in this order: the temporary is
+/// synced (by the caller), the step of `point` runs, the root look of
+/// `point` asks whether the configured root still names `dir`, the folder
+/// `rel` names under `dir` must be the folder the temporary was made in,
+/// and only then does `ending` judge the leaf or take the name in `parent`
+/// (that folder's handle), which is synced after. The root is looked at
+/// first because `dir` reaches its tree however that tree was moved: a
+/// root renamed away still holds the folder the temporary was made in. A
+/// root no longer named, or a path that by then names another folder,
+/// none, or an entry that is not a folder, publishes nothing and answers
+/// `Ok(false)` (a root look that fails answers its error): the temporary
+/// is removed through the handle it was made under, and nothing else in
+/// either folder is touched. What stays open is the step between the
+/// looks and the rename.
+fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
+    tmp: AtomicWriteTemp<P>,
+    dir: &cap_std::fs::Dir,
+    parent: &cap_std::fs::Dir,
+    rel: &Path,
+    leaf: &std::ffi::OsStr,
+    ending: Ending,
+    point: &PublishPoint<'_>,
+) -> Result<bool> {
+    (point.step)();
+    if !(point.root_named)(dir)? || named_folder(dir, rel, tmp.parent())?.is_none() {
+        drop(tmp);
+        return Ok(false);
+    }
+    ending.publish(tmp, parent, leaf, rel)?;
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    if published_dir_sync_faults::take(parent) {
+        return Err(ChanError::io_with_context(
+            std::io::Error::other("injected directory sync failure"),
+            "fsync dir",
+        ));
+    }
+    sync_dir_handle(parent)?;
+    Ok(true)
+}
+
+/// The folder `rel`'s path names under `dir` now, when it is `made_in`, the
+/// folder a temporary was made in. A folder on the way that is gone, or is
+/// a file now, names none.
+fn named_folder(
+    dir: &cap_std::fs::Dir,
+    rel: &Path,
+    made_in: &cap_std::fs::Dir,
+) -> Result<Option<cap_std::fs::Dir>> {
+    let named = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => dir.open_dir(parent),
+        None => dir.try_clone(),
+    };
+    let named = match named {
+        Ok(named) => named,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(error) => return Err(map_cap_err(error, rel)),
+    };
+    let same = same_dir(made_in, &named).map_err(|e| map_cap_err(e, rel))?;
+    Ok(same.then_some(named))
+}
+
+/// [`stream_and_publish_in`] with nothing run at the publish point and no
+/// root to look at ([`PublishPoint::unrooted`]), for a directory opened on
+/// its own.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn atomic_write_stream_in<F>(
     dir: &cap_std::fs::Dir,
@@ -1649,13 +1923,77 @@ pub(crate) fn atomic_write_stream_in<F>(
 where
     F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
 {
+    stream_and_publish_in(
+        dir,
+        rel,
+        destination,
+        kind,
+        limit,
+        validate_utf8,
+        publication,
+        &PublishPoint::unrooted(),
+        feed,
+    )
+}
+
+/// Create `rel` under `dir` from `feed`, as [`stream_and_publish_in`]
+/// writes, published [`Publication::CreateNew`]: the body is complete and
+/// synced in a temporary beside the target before the name is taken, and an
+/// entry that has the name by then is kept and the write is
+/// [`ChanError::PathAlreadyExists`]. `point` is met just before the last
+/// look at the folder the path names and the publication.
+pub(crate) fn create_stream_in<F>(
+    dir: &cap_std::fs::Dir,
+    rel: &Path,
+    kind: AtomicWriteKind,
+    limit: u64,
+    validate_utf8: bool,
+    point: &PublishPoint<'_>,
+    feed: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+{
+    stream_and_publish_in(
+        dir,
+        rel,
+        AtomicWriteDestination::Create,
+        kind,
+        limit,
+        validate_utf8,
+        Publication::CreateNew,
+        point,
+        feed,
+    )
+}
+
+/// Stream `feed` into a temporary in the folder `rel` names under `dir`,
+/// sync it and publish it as `publication` says, in one call, meeting
+/// `point` first ([`publish_in_named_folder`]). A body whose root or folder
+/// is not the one named by then publishes nothing and is
+/// [`ChanError::WriteConflict`], naming the time of the regular file at the
+/// path then, if one is.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_and_publish_in<F>(
+    dir: &cap_std::fs::Dir,
+    rel: &Path,
+    destination: AtomicWriteDestination,
+    kind: AtomicWriteKind,
+    limit: u64,
+    validate_utf8: bool,
+    publication: Publication,
+    point: &PublishPoint<'_>,
+    feed: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+{
     if let Some(parent) = rel.parent() {
         if !parent.as_os_str().is_empty() {
             dir.create_dir_all(parent)
                 .map_err(|e| map_cap_err(e, rel))?;
         }
     }
-    let preserved = capture_metadata_in(dir, rel);
     // Holding the parent keeps publication on the temporary's filesystem.
     let parent = rel.parent().filter(|p| !p.as_os_str().is_empty());
     let parent_dir;
@@ -1667,6 +2005,11 @@ where
         None => dir,
     };
     let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?;
+    let preserved = if publication.replaces() {
+        capture_metadata_in(target_dir, Path::new(leaf), None)
+    } else {
+        None
+    };
     let tmp = AtomicWriteTemp::new(target_dir, destination).map_err(|e| map_cap_err(e, rel))?;
     let mut sink = AtomicStreamSink::new(tmp, kind, limit, validate_utf8);
     feed(&mut sink)?;
@@ -1680,13 +2023,17 @@ where
         .sync_all()
         .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
     let tmp = sink.take_temp();
-    publication.publish(tmp, target_dir, leaf, rel)?;
-    sync_dir_handle(target_dir)?;
-    Ok(())
+    let ending = Ending::Publish(publication);
+    if publish_in_named_folder(tmp, dir, target_dir, rel, leaf, ending, point)? {
+        return Ok(());
+    }
+    Err(ChanError::WriteConflict {
+        current_mtime_ns: current_file_mtime_ns(dir, rel),
+    })
 }
 
 /// A streamed write held in its temporary beside its target, not yet
-/// published: [`atomic_write_stream_in`] in two steps, so its caller can do
+/// published: [`stream_and_publish_in`] in two steps, so its caller can do
 /// what must come between the body and the publication (take a lock, judge
 /// the write) on another thread. Dropping it unpublished removes the
 /// temporary.
@@ -1697,7 +2044,7 @@ pub(crate) struct StagedStream {
 }
 
 /// Stream `feed` into a temporary beside `rel` under `dir`, as
-/// [`atomic_write_stream_in`] does, and stop short of publishing it.
+/// [`stream_and_publish_in`] does, and stop short of publishing it.
 pub(crate) fn stage_atomic_stream_in<F>(
     dir: &cap_std::fs::Dir,
     rel: &Path,
@@ -1738,36 +2085,71 @@ where
 
 impl StagedStream {
     /// Publish the staged temporary over its target, as
-    /// [`atomic_write_stream_in`] ends (its metadata, fsync, the rename and
-    /// the directory's fsync), when the folder it was made in is the folder
-    /// the target's path names under `dir` now: the folder a caller judged
-    /// the write in, under its lock, just before. A folder moved or replaced
-    /// since the body was staged (renamed aside with another put at its
-    /// path, moved out of the root, removed, a file put in its place)
-    /// publishes nothing and answers
-    /// `Ok(false)`; the dropped temporary is removed where it is. The
-    /// target's mode and extended attributes are read here, from the file
-    /// the commit replaces, so a change to them while the body streamed is
-    /// kept. A [`Publication::CreateOnly`] commit takes the name only where
-    /// nothing has it.
+    /// [`stream_and_publish_in`] ends (its metadata, fsync, the rename and
+    /// the directory's fsync), only into the folder it was made in, and only
+    /// while that is the folder the target's path names under `dir`: looked
+    /// at before the metadata is read, and again after the fsync and after
+    /// `point` is met, just before the publication, where the root that
+    /// `dir` is must still be named too ([`publish_in_named_folder`]). A
+    /// root or a folder moved or replaced since the body was staged (renamed
+    /// aside with another put at its path, moved out of the root, removed, a
+    /// file put in its place) publishes nothing and answers `Ok(false)`; the
+    /// dropped temporary is removed where it is. The target's mode and extended attributes are
+    /// read here, from the file the commit replaces, so a change to them
+    /// while the body streamed is kept. A [`Publication::CreateOnly`] or
+    /// [`Publication::CreateNew`] commit takes the name only where nothing
+    /// has it and reads nothing from what is there.
     pub(crate) fn commit_in(
         self,
         dir: &cap_std::fs::Dir,
         publication: Publication,
+        point: &PublishPoint<'_>,
     ) -> Result<bool> {
+        self.commit_as(dir, Ending::Publish(publication), point)
+    }
+
+    /// [`commit_in`](Self::commit_in) for a replace judged before its body
+    /// streamed: the temporary replaces the target only while the target is
+    /// still the file `judgment` saw, unwritten, which is looked at after the
+    /// temporary's fsync and after `point` is met. The mode and extended
+    /// attributes it takes over are the judged file's alone, whatever holds
+    /// the name while they are read ([`capture_metadata_in`]). A root or a
+    /// folder no longer named answers `Ok(false)` as there; a target that is
+    /// not the judged file is [`ChanError::WriteConflict`], with the
+    /// temporary removed.
+    pub(crate) fn commit_judged_in(
+        self,
+        dir: &cap_std::fs::Dir,
+        judgment: FileJudgment,
+        point: &PublishPoint<'_>,
+    ) -> Result<bool> {
+        self.commit_as(dir, Ending::Judged(judgment), point)
+    }
+
+    fn commit_as(
+        self,
+        dir: &cap_std::fs::Dir,
+        ending: Ending,
+        point: &PublishPoint<'_>,
+    ) -> Result<bool> {
+        // This early look keeps the metadata from being read in a folder
+        // the path does not name; the look that decides is the one after
+        // the fsync, in `publish_in_named_folder`.
         let Some(named) = self.named_folder_in(dir)? else {
             return Ok(false);
         };
         let Self { tmp, rel, leaf } = self;
-        let preserved = capture_metadata_in(&named, Path::new(&leaf));
+        let preserved = if ending.replaces() {
+            capture_metadata_in(&named, Path::new(&leaf), ending.judgment())
+        } else {
+            None
+        };
         apply_metadata_in(tmp.as_file(), &rel, preserved);
         tmp.as_file()
             .sync_all()
             .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
         let parent = tmp.parent().try_clone().map_err(|e| map_cap_err(e, &rel))?;
-        publication.publish(tmp, &parent, &leaf, &rel)?;
-        sync_dir_handle(&parent)?;
-        Ok(true)
+        publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, point)
     }
 }
 
@@ -1780,27 +2162,9 @@ impl StagedStream {
     }
 
     /// The folder the target's path names under `dir` now, when it is the
-    /// folder the temporary was made in. A folder on the way that is gone,
-    /// or is a file now, names none.
+    /// folder the temporary was made in ([`named_folder`]).
     fn named_folder_in(&self, dir: &cap_std::fs::Dir) -> Result<Option<cap_std::fs::Dir>> {
-        let named = match self.rel.parent().filter(|p| !p.as_os_str().is_empty()) {
-            Some(parent) => dir.open_dir(parent),
-            None => dir.try_clone(),
-        };
-        let named = match named {
-            Ok(named) => named,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None)
-            }
-            Err(error) => return Err(map_cap_err(error, &self.rel)),
-        };
-        let same = same_dir(self.tmp.parent(), &named).map_err(|e| map_cap_err(e, &self.rel))?;
-        Ok(same.then_some(named))
+        named_folder(dir, &self.rel, self.tmp.parent())
     }
 }
 
@@ -1871,22 +2235,96 @@ pub(crate) fn map_cap_err(err: std::io::Error, rel: &Path) -> ChanError {
     ChanError::from(err)
 }
 
+/// The mode and extended attributes a replace of `leaf`, one name in `dir`,
+/// takes over: those of the file `judged` judged, for a judged replace, and
+/// otherwise those of the regular file at the name.
+///
+/// A judged replace reads the mode from the judgment's own handle (`fstat`),
+/// so another file that holds the name while the metadata is captured gives
+/// none of it, and a judged file this process cannot open for reading keeps
+/// its mode. A plain replace reads it from a look at the name that opens
+/// nothing (`lstat` through `dir`), so such a file keeps its mode too, as the
+/// rename that replaces it needs no read permission; a name that is not a
+/// regular file there, a symlink included, captures nothing, as an absent
+/// file does.
+///
+/// The attributes come from a descriptor of the name opened without
+/// following a final symlink and without blocking (`O_NONBLOCK`), so a FIFO
+/// put at the name meanwhile cannot hold the caller, and only when that
+/// descriptor is a regular file with the device and inode the mode was read
+/// from: the judged file's, or the look's. An open that fails, or that finds
+/// another entry, gives no attributes and keeps the mode. Platforms without
+/// extended attributes capture the mode alone.
 #[cfg(unix)]
-fn capture_metadata_in(dir: &cap_std::fs::Dir, rel: &Path) -> Option<PreservedMeta> {
-    use cap_std::fs::MetadataExt;
-    let meta = dir.symlink_metadata(rel).ok()?;
-    if !meta.is_file() || meta.file_type().is_symlink() {
-        return None;
-    }
-    let mode = meta.mode();
-    // Read xattrs through the sandboxed fd (see `read_xattrs_via_fd`); platforms without xattr support capture none.
-    let xattrs = read_xattrs_via_fd(dir, rel);
+fn capture_metadata_in(
+    dir: &cap_std::fs::Dir,
+    leaf: &Path,
+    judged: Option<&FileJudgment>,
+) -> Option<PreservedMeta> {
+    use cap_std::fs::MetadataExt as _;
+    use rustix::fs::{openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let (mode, node) = match judged {
+        Some(judgment) => {
+            let held = judgment.held_metadata().ok()?;
+            (held.mode(), (held.dev(), held.ino()))
+        }
+        None => {
+            let looked = dir.symlink_metadata(leaf).ok()?;
+            if !looked.is_file() || looked.file_type().is_symlink() {
+                return None;
+            }
+            (looked.mode(), (looked.dev(), looked.ino()))
+        }
+    };
+    #[cfg(test)]
+    capture_window::open();
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let xattrs = openat(dir, leaf, flags, Mode::empty())
+        .ok()
+        .map(std::fs::File::from)
+        .filter(|file| {
+            file.metadata().is_ok_and(|opened| {
+                opened.file_type().is_file() && (opened.dev(), opened.ino()) == node
+            })
+        })
+        .map(|file| read_xattrs_via_fd(&file, leaf))
+        .unwrap_or_default();
     Some(PreservedMeta { mode, xattrs })
 }
 
 #[cfg(not(unix))]
-fn capture_metadata_in(_dir: &cap_std::fs::Dir, _rel: &Path) -> Option<PreservedMeta> {
+fn capture_metadata_in(
+    _dir: &cap_std::fs::Dir,
+    _leaf: &Path,
+    _judged: Option<&FileJudgment>,
+) -> Option<PreservedMeta> {
     None
+}
+
+/// Test-only step in `capture_metadata_in` between its read of the mode and
+/// the open it reads attributes through, so a test can put another entry at
+/// the name after that read; the step runs once, on the thread that set it.
+#[cfg(all(test, unix))]
+mod capture_window {
+    use std::cell::RefCell;
+
+    type Step = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static STEP: RefCell<Option<Step>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn set(step: impl FnOnce() + 'static) {
+        STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+    }
+
+    pub(super) fn open() {
+        if let Some(step) = STEP.with(|slot| slot.borrow_mut().take()) {
+            step();
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1909,16 +2347,8 @@ fn apply_metadata_in(_file: &cap_std::fs::File, _rel: &Path, _preserved: Option<
     target_os = "freebsd",
     target_os = "netbsd"
 ))]
-fn read_xattrs_via_fd(dir: &cap_std::fs::Dir, rel: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+fn read_xattrs_via_fd(file: &std::fs::File, rel: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     use xattr::FileExt;
-    // Open through cap-std (sandbox-validated), then dup into a
-    // std::fs::File so we can call xattr's FileExt. xattr's FileExt
-    // is implemented on std::fs::File only; the dup keeps the
-    // operation fd-bound (no abs-path round-trip) while satisfying
-    // the trait impl.
-    let Some(file) = open_std_file_through_dir(dir, rel) else {
-        return Vec::new();
-    };
     let names = match file.list_xattr() {
         Ok(it) => it,
         Err(e) => {
@@ -1963,22 +2393,6 @@ fn write_xattrs_via_fd(
     }
 }
 
-/// Open `rel` through the cap-std `Dir` and dup the fd into a
-/// `std::fs::File`. Used as a bridge to crates (like `xattr`) that
-/// expect `std::fs::File` for their `FileExt` impls.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "netbsd"
-))]
-fn open_std_file_through_dir(dir: &cap_std::fs::Dir, rel: &Path) -> Option<std::fs::File> {
-    use std::os::fd::AsFd;
-    let cap_file = dir.open(rel).ok()?;
-    let owned = cap_file.as_fd().try_clone_to_owned().ok()?;
-    Some(std::fs::File::from(owned))
-}
-
 #[cfg(all(
     unix,
     not(any(
@@ -1988,7 +2402,7 @@ fn open_std_file_through_dir(dir: &cap_std::fs::Dir, rel: &Path) -> Option<std::
         target_os = "netbsd"
     ))
 ))]
-fn read_xattrs_via_fd(_dir: &cap_std::fs::Dir, _rel: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+fn read_xattrs_via_fd(_file: &std::fs::File, _rel: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     Vec::new()
 }
 
@@ -2009,8 +2423,8 @@ fn write_xattrs_via_fd(
 }
 
 /// Fsync a cap-std `Dir` so a fresh dirent inside it becomes
-/// durable. On Windows this is a no-op (NTFS commits dirent changes
-/// through the journal as part of the rename itself).
+/// durable. Off Unix nothing is synced, and the `not(unix)` variant says
+/// what its `Ok(())` does and does not tell a caller.
 ///
 /// `O_PATH` quirk: `Dir::open_ambient_dir` opens directories with
 /// `O_PATH` wherever cap-primitives has it, and `target_o_path` in
@@ -2064,6 +2478,11 @@ pub(crate) fn sync_dir_handle(dir: &cap_std::fs::Dir) -> Result<()> {
     Ok(())
 }
 
+/// Off Unix no directory is flushed: this does nothing, and its `Ok(())`
+/// says only that nothing failed. A caller may not conclude from it that a
+/// name made or moved in `dir` is on stable storage: the name rests on the
+/// filesystem's own journaling, which this call does not force, and a
+/// file's contents are flushed only where the caller syncs the file itself.
 #[cfg(not(unix))]
 pub(crate) fn sync_dir_handle(_dir: &cap_std::fs::Dir) -> Result<()> {
     Ok(())
@@ -2599,7 +3018,9 @@ mod tests {
         )
         .unwrap();
         assert!(
-            staged.commit_in(&dir, Publication::Replace).unwrap(),
+            staged
+                .commit_in(&dir, Publication::Replace, &PublishPoint::unrooted())
+                .unwrap(),
             "the write commits"
         );
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -2631,6 +3052,348 @@ mod tests {
             got.as_deref(),
             Some(&b"hello"[..]),
             "xattr lost on overwrite"
+        );
+    }
+
+    /// A replace keeps the mode of a file this process cannot open for
+    /// reading: the rename that replaces it needs no read permission, and
+    /// the mode comes from a look at the name. Staged through a workspace
+    /// and streamed in one call through a standalone root alike.
+    #[cfg(unix)]
+    #[test]
+    fn a_replace_keeps_the_mode_of_a_file_this_process_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (_cfg, root, workspace) = workspace_fixture();
+        let mini = crate::MiniWorkspace::open(root.path(), root.path(), 1 << 20).unwrap();
+        let mut answers = Vec::new();
+        for (name, staged) in [("staged.bin", true), ("streamed.bin", false)] {
+            let path = root.path().join(name);
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+            if std::fs::File::open(&path).is_ok() {
+                // A process that reads a mode 0200 file (root) cannot show
+                // what this pins.
+                eprintln!("skipped: this process can read a mode 0200 file");
+                return;
+            }
+            let written = if staged {
+                workspace
+                    .stage_atomic_stream(name, AtomicWriteKind::Bytes, |sink| {
+                        sink.write_chunk(b"new")
+                    })
+                    .and_then(|body| workspace.commit_staged(body))
+            } else {
+                mini.write_atomic_stream(name, AtomicWriteKind::Bytes, |sink| {
+                    sink.write_chunk(b"new")
+                })
+            };
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            answers.push((
+                name,
+                written.is_ok(),
+                format!("{mode:o}"),
+                std::fs::read_to_string(&path).unwrap(),
+            ));
+        }
+        assert_eq!(
+            answers,
+            [
+                ("staged.bin", true, "200".to_string(), "new".to_string()),
+                ("streamed.bin", true, "200".to_string(), "new".to_string()),
+            ],
+            "(the file, written, its mode after the replace, its text)"
+        );
+    }
+
+    /// The attributes a replace takes over come only from the file the
+    /// capture's look saw: another regular file renamed onto the name after
+    /// that look gives none of its attributes, and the looked-at mode is
+    /// kept.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn metadata_capture_takes_no_attribute_from_a_file_swapped_in_after_its_look() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("a.txt");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        capture_window::set({
+            let (swapped, path) = (std::rc::Rc::clone(&swapped), path.clone());
+            move || {
+                let other = path.with_file_name("other.txt");
+                std::fs::write(&other, "theirs").unwrap();
+                std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o604)).unwrap();
+                xattr::set(&other, "user.chan.theirs", b"theirs")
+                    .expect("the test filesystem takes user attributes");
+                std::fs::rename(&other, &path).unwrap();
+                swapped.set(true);
+            }
+        });
+
+        let captured = capture_metadata_in(&dir, Path::new("a.txt"), None)
+            .map(|meta| (format!("{:o}", meta.mode & 0o777), meta.xattrs));
+
+        assert_eq!(
+            (swapped.get(), captured),
+            (true, Some(("640".to_string(), Vec::new()))),
+            "(the file was swapped in, the mode and attributes captured)"
+        );
+    }
+
+    /// The mode and extended attributes a replace takes over: a regular
+    /// file gives both, and a FIFO put at the name after the look is never
+    /// waited on, so the capture keeps the looked-at mode and no attributes.
+    #[cfg(unix)]
+    #[test]
+    fn metadata_capture_reads_a_regular_file_and_never_blocks_on_a_fifo_swapped_in() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("a.txt");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let xattr_set = xattr::set(&path, "user.chan.test", b"kept").is_ok();
+        let regular =
+            capture_metadata_in(&dir, Path::new("a.txt"), None).expect("a regular file's metadata");
+        assert_eq!(format!("{:o}", regular.mode & 0o777), "640");
+        // tmpfs or a sandbox may refuse user.* attributes; the mode still
+        // shows the capture read the file.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if xattr_set {
+            assert!(
+                regular
+                    .xattrs
+                    .iter()
+                    .any(|(name, value)| name == "user.chan.test" && value == b"kept"),
+                "the attribute was not captured"
+            );
+        }
+
+        let swapped = Arc::new(AtomicBool::new(false));
+        let (sent, captured) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let (path, swapped) = (path.clone(), Arc::clone(&swapped));
+            move || {
+                capture_window::set(move || {
+                    std::fs::remove_file(&path).expect("remove the file");
+                    let status = std::process::Command::new("mkfifo")
+                        .arg(&path)
+                        .status()
+                        .expect("mkfifo");
+                    assert!(status.success(), "mkfifo: {status}");
+                    swapped.store(true, Ordering::SeqCst);
+                });
+                let _ = sent.send(
+                    capture_metadata_in(&dir, Path::new("a.txt"), None)
+                        .map(|meta| (format!("{:o}", meta.mode & 0o777), meta.xattrs.len())),
+                );
+            }
+        });
+        match captured.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(captured) => assert_eq!(
+                (swapped.load(Ordering::SeqCst), captured),
+                (true, Some(("640".to_string(), 0))),
+                "(the FIFO was swapped in, the mode and the number of attributes captured)"
+            ),
+            Err(_) => {
+                // Release the open the capture is blocked in, so its thread
+                // ends.
+                let _release = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path);
+                panic!("capturing metadata blocked on a FIFO swapped in before its open");
+            }
+        }
+    }
+
+    /// A judged replace takes its mode and extended attributes only from
+    /// the file it judged: another file (another mode, another attribute)
+    /// that holds the name when the commit captures the metadata gives
+    /// neither, though the judged file is back at the name for the commit's
+    /// last look and the replace lands. The judged file comes back at the
+    /// capture's open, which then reads the judged file's attributes, or at
+    /// the publish point, after the capture, which then takes none.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_judged_replace_takes_its_mode_and_attributes_only_from_the_judged_file() {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::rc::Rc;
+
+        let mode = |path: &Path| {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            format!("{mode:o}")
+        };
+        let attributes = |path: &Path| {
+            let mut names: Vec<String> = xattr::list(path)
+                .unwrap()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("user.chan."))
+                .collect();
+            names.sort();
+            names
+        };
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for back_at_capture in [true, false] {
+            let root = TempDir::new().unwrap();
+            let path = root.path().join("a.txt");
+            let (judged_aside, other_aside) = (
+                root.path().join("judged.aside"),
+                root.path().join("other.aside"),
+            );
+            std::fs::write(&path, "judged").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let with_attributes = xattr::set(&path, "user.chan.judged", b"judged").is_ok();
+            if !with_attributes {
+                eprintln!(
+                    "skipped the attribute half: the test directory takes no user.* attribute"
+                );
+            }
+            let dir = cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority())
+                .unwrap();
+            let judgment =
+                crate::file_identity::judge(&dir, std::ffi::OsStr::new("a.txt")).unwrap();
+            let staged = stage_atomic_stream_in(
+                &dir,
+                Path::new("a.txt"),
+                AtomicWriteDestination::Replace,
+                AtomicWriteKind::Bytes,
+                1024,
+                false,
+                |sink| sink.write_chunk(b"mine"),
+            )
+            .unwrap();
+            // Another file holds the name once the body is staged.
+            std::fs::rename(&path, &judged_aside).unwrap();
+            let other = root.path().join("other.txt");
+            std::fs::write(&other, "other").unwrap();
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o604)).unwrap();
+            if with_attributes {
+                xattr::set(&other, "user.chan.other", b"other").unwrap();
+            }
+            std::fs::rename(&other, &path).unwrap();
+            let put_back = {
+                let (path, judged_aside, other_aside) =
+                    (path.clone(), judged_aside.clone(), other_aside.clone());
+                move || {
+                    std::fs::rename(&path, &other_aside).unwrap();
+                    std::fs::rename(&judged_aside, &path).unwrap();
+                }
+            };
+            let (at_capture, at_publish) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+            let point = PublishPoint {
+                step: Box::new({
+                    let (at_publish, put_back) = (Rc::clone(&at_publish), put_back.clone());
+                    move || {
+                        at_publish.set(true);
+                        if !back_at_capture {
+                            put_back();
+                        }
+                    }
+                }),
+                ..PublishPoint::unrooted()
+            };
+            capture_window::set({
+                let at_capture = Rc::clone(&at_capture);
+                move || {
+                    at_capture.set(true);
+                    if back_at_capture {
+                        put_back();
+                    }
+                }
+            });
+
+            let committed = staged.commit_judged_in(&dir, judgment, &point);
+
+            answers.push((
+                back_at_capture,
+                at_capture.get(),
+                at_publish.get(),
+                committed.map_err(|error| error.to_string()),
+                std::fs::read_to_string(&path).unwrap(),
+                mode(&path),
+                attributes(&path),
+            ));
+            expected.push((
+                back_at_capture,
+                true,
+                true,
+                Ok(true),
+                "mine".to_string(),
+                "640".to_string(),
+                if with_attributes && back_at_capture {
+                    vec!["user.chan.judged".to_string()]
+                } else {
+                    Vec::new()
+                },
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the judged file back at the capture's open, the capture step ran, the publish \
+             step ran, published, the text, the mode and the user attributes of the file)"
+        );
+    }
+
+    /// A judged replace keeps the mode of a judged file this process cannot
+    /// open for reading: the judgment opens it for its identity alone, and
+    /// the mode is read from that handle.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_judged_replace_keeps_the_mode_of_a_judged_file_this_process_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("a.bin");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if std::fs::File::open(&path).is_ok() {
+            // A process that reads a mode 0200 file (root) cannot show what
+            // this pins.
+            eprintln!("skipped: this process can read a mode 0200 file");
+            return;
+        }
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        let judgment = crate::file_identity::judge(&dir, std::ffi::OsStr::new("a.bin")).unwrap();
+        let staged = stage_atomic_stream_in(
+            &dir,
+            Path::new("a.bin"),
+            AtomicWriteDestination::Replace,
+            AtomicWriteKind::Bytes,
+            1024,
+            false,
+            |sink| sink.write_chunk(b"new"),
+        )
+        .unwrap();
+
+        let committed = staged
+            .commit_judged_in(&dir, judgment, &PublishPoint::unrooted())
+            .map_err(|error| error.to_string());
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            (
+                committed,
+                format!("{mode:o}"),
+                std::fs::read_to_string(&path).unwrap()
+            ),
+            (Ok(true), "200".to_string(), "new".to_string()),
+            "(published, the mode after the judged replace, the text)"
         );
     }
 
