@@ -963,8 +963,36 @@ pub(crate) async fn settle(
 }
 
 struct AttachSink {
-    outbox: mpsc::UnboundedSender<String>,
+    outbox: Outbox,
     window_id: String,
+}
+
+/// The sending half of one attachment's frame stream, counting the frames
+/// queued to it from its registration on: a frame's position in the stream
+/// is the count right after it is queued. Every frame goes through
+/// [`Outbox::send`] under the session's state lock, so a count read under
+/// that lock is exact as of the last frame queued.
+struct Outbox {
+    tx: mpsc::UnboundedSender<String>,
+    queued: Arc<AtomicU64>,
+}
+
+impl Outbox {
+    fn new(tx: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            tx,
+            queued: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Queue `frame` and count it. A send only fails when the pump died, and
+    /// its handle drop cleans the attach up; such a frame is not queued and
+    /// not counted.
+    fn send(&self, frame: String) {
+        if self.tx.send(frame).is_ok() {
+            self.queued.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 struct CursorPos {
@@ -1182,6 +1210,9 @@ pub struct DocAttachHandle {
     session: Arc<DocSession>,
     attach_id: u64,
     frames: Option<mpsc::UnboundedReceiver<String>>,
+    /// The count of this attachment's [`Outbox`], read under the session's
+    /// state lock.
+    queued: Arc<AtomicU64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1486,23 +1517,21 @@ fn ended_conflict_frame(disk_mtime_ns: Option<i64>) -> String {
 impl DocState {
     fn fan(&self, json: &str) {
         for sink in self.attaches.values() {
-            // A send only fails when the pump died; its handle drop
-            // cleans the attach up.
-            let _ = sink.outbox.send(json.to_owned());
+            sink.outbox.send(json.to_owned());
         }
     }
 
     fn fan_except(&self, skip: u64, json: &str) {
         for (id, sink) in &self.attaches {
             if *id != skip {
-                let _ = sink.outbox.send(json.to_owned());
+                sink.outbox.send(json.to_owned());
             }
         }
     }
 
     fn send_to(&self, id: u64, json: String) {
         if let Some(sink) = self.attaches.get(&id) {
-            let _ = sink.outbox.send(json);
+            sink.outbox.send(json);
         }
     }
 
@@ -3533,12 +3562,19 @@ impl DocAttachHandle {
     /// is a coincidence, not a base. So is every push into a session in the
     /// removed state ([`PushError::Removed`]), and every push while a move
     /// holds the session ([`PushError::Moving`]).
-    pub fn push(
+    ///
+    /// The first argument is what `AppState::try_workspace` answered for
+    /// this push.
+    /// Ok carries the position of the answer (`push-ok` or `push-stale`) in
+    /// this attachment's outbox: the number of frames queued to it from its
+    /// registration up to and including that answer.
+    pub async fn push(
         &self,
+        _workspace: Result<&Arc<Workspace>, crate::state::StateAccessError>,
         base_version: u64,
         epoch: Option<&str>,
         updates: Vec<UpdateJson>,
-    ) -> Result<(), PushError> {
+    ) -> Result<u64, PushError> {
         // The changes are already grammar-checked (UpdateJson carries a
         // typed ChangeSetJson from frame decode); only the reserved
         // synthetic-participant ids are ours to police.
@@ -3575,7 +3611,7 @@ impl DocAttachHandle {
                 epoch: self.session.epoch.clone(),
             });
             st.send_to(self.attach_id, frame);
-            return Ok(());
+            return Ok(self.queued.load(Ordering::Relaxed));
         }
 
         // All-or-nothing: fold the whole batch over the authority text, which
@@ -3619,7 +3655,7 @@ impl DocAttachHandle {
             epoch: self.session.epoch.clone(),
         });
         st.send_to(self.attach_id, ok);
-        Ok(())
+        Ok(self.queued.load(Ordering::Relaxed))
     }
 
     /// Explicit catch-up: inside the log answers the missing updates,
@@ -4264,6 +4300,7 @@ pub(crate) async fn leave_dirty_record_in(
         .unwrap();
     let _frames = page.take_frames();
     page.push(
+        Ok(workspace),
         0,
         None,
         vec![UpdateJson {
@@ -4271,6 +4308,7 @@ pub(crate) async fn leave_dirty_record_in(
             changes: serde_json::from_value(changes).unwrap(),
         }],
     )
+    .await
     .unwrap();
     before.flush_pass(workspace, &SelfWrites::new()).await;
     let record = workspace
@@ -4682,6 +4720,8 @@ impl DocRegistry {
     ) -> Option<DocAttachHandle> {
         let attach_id = self.next_attach_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
+        let outbox = Outbox::new(tx);
+        let queued = Arc::clone(&outbox.queued);
         let mut st = session.lock_state();
         if session.closed.load(Ordering::Relaxed) {
             return None;
@@ -4698,9 +4738,9 @@ impl DocRegistry {
                     v,
                     st.log.iter().skip((v - st.log_base) as usize),
                 );
-                let _ = tx.send(frame);
+                outbox.send(frame);
                 for (id, c) in &st.cursors {
-                    let _ = tx.send(serialize(&ServerFrame::Cursor {
+                    outbox.send(serialize(&ServerFrame::Cursor {
                         id: *id,
                         w: c.window_id.clone(),
                         anchor: c.anchor,
@@ -4714,14 +4754,14 @@ impl DocRegistry {
                 // reconnect across a transition re-arms the silent
                 // black hole (missed entry) or wedges the banner on
                 // (missed exit).
-                let _ = tx.send(match &st.session_state {
+                outbox.send(match &st.session_state {
                     SessionState::Conflicted(conflict) => held_conflict_frame(conflict),
                     _ => ended_conflict_frame(None),
                 });
-                let _ = tx.send(flush_frame(&st));
+                outbox.send(flush_frame(&st));
             }
             None => {
-                let _ = tx.send(snapshot_frame(&session, &st));
+                outbox.send(snapshot_frame(&session, &st));
                 st.snapshot_fence = Some(Instant::now());
             }
         }
@@ -4729,15 +4769,15 @@ impl DocRegistry {
         // attaches or resumes after the frame that announced one hears it
         // again here, after its catch-up.
         if let Some(error) = &st.last_flush_error {
-            let _ = tx.send(flush_error_frame(error));
+            outbox.send(flush_error_frame(error));
         }
         if matches!(st.session_state, SessionState::Removed) {
-            let _ = tx.send(serialize(&ServerFrame::Removed));
+            outbox.send(serialize(&ServerFrame::Removed));
         }
         st.attaches.insert(
             attach_id,
             AttachSink {
-                outbox: tx,
+                outbox,
                 window_id: window_id.to_string(),
             },
         );
@@ -4749,6 +4789,7 @@ impl DocRegistry {
             session,
             attach_id,
             frames: Some(rx),
+            queued,
         })
     }
 
@@ -6576,7 +6617,13 @@ mod tests {
         let fx = fixture(&[("a.md", "base")]);
         let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
         handle
-            .push(0, None, vec![update("c1", json!([4, [0, "x"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, "x"]]))],
+            )
+            .await
             .unwrap();
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
 
@@ -6594,7 +6641,13 @@ mod tests {
         let fx = fixture(&[("a.md", "base")]);
         let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
         handle
-            .push(0, None, vec![update("c1", json!([4, [0, "x"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, "x"]]))],
+            )
+            .await
             .unwrap();
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
 
@@ -6611,7 +6664,13 @@ mod tests {
         let fx = fixture(&[("a.md", "base")]);
         let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
         handle
-            .push(0, None, vec![update("c1", json!([4, [0, "x"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, "x"]]))],
+            )
+            .await
             .unwrap();
         let left = handle
             .session()
@@ -8407,8 +8466,14 @@ mod tests {
         drain(&mut rxa);
         drain(&mut rxb);
 
-        ha.push(0, None, vec![update("c1", json!([1, [0, "X"], 1]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([1, [0, "X"], 1]))],
+        )
+        .await
+        .unwrap();
 
         let a_frames = drain(&mut rxa);
         assert_eq!(a_frames.len(), 2, "sender sees echo then ack: {a_frames:?}");
@@ -8437,7 +8502,13 @@ mod tests {
         let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
 
         handle
-            .push(0, None, vec![update("c1", json!([4, [0, "x"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, "x"]]))],
+            )
+            .await
             .unwrap();
         assert!(
             !sidecar.exists(),
@@ -8460,7 +8531,13 @@ mod tests {
         let sidecar = sidecar_record(&fx, "a.md");
         let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
         handle
-            .push(0, None, vec![update("c1", json!([4, [0, "x"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, "x"]]))],
+            )
+            .await
             .unwrap();
 
         let captured = handle
@@ -8469,7 +8546,13 @@ mod tests {
             .expect("a dirty session has a record");
         assert!(!handle.session().lock_state().recovery_pending);
         handle
-            .push(1, None, vec![update("c1", json!([5, [0, "y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                1,
+                None,
+                vec![update("c1", json!([5, [0, "y"]]))],
+            )
+            .await
             .unwrap();
         assert!(handle.session().lock_state().recovery_pending);
 
@@ -8488,15 +8571,27 @@ mod tests {
         drain(&mut rxa);
         drain(&mut rxb);
 
-        ha.push(0, None, vec![update("c1", json!([[2, "yo"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([[2, "yo"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut rxa);
         drain(&mut rxb);
 
         // B pushes at the version it last confirmed; the authority has
         // moved on.
-        hb.push(0, None, vec![update("c2", json!([2, [0, "!"]]))])
-            .unwrap();
+        hb.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c2", json!([2, [0, "!"]]))],
+        )
+        .await
+        .unwrap();
         let b_frames = drain(&mut rxb);
         assert_eq!(b_frames.len(), 1);
         assert_eq!(b_frames[0]["type"], "push-stale");
@@ -8504,9 +8599,111 @@ mod tests {
         assert_eq!(drain(&mut rxa).len(), 0, "no fan on a stale push");
 
         // After rebasing (here: recomputing against v1) the push lands.
-        hb.push(1, None, vec![update("c2", json!([2, [0, "!"]]))])
-            .unwrap();
+        hb.push(
+            Ok(&fx.workspace),
+            1,
+            None,
+            vec![update("c2", json!([2, [0, "!"]]))],
+        )
+        .await
+        .unwrap();
         assert_eq!(hb.session().authority_view().0, "yo!");
+    }
+
+    /// Take frames from `rx` up to and including the first of type
+    /// `answer`, counting each in `taken`, and return the count at that
+    /// frame: its position in the attachment's outbox.
+    fn taken_through(
+        rx: &mut mpsc::UnboundedReceiver<String>,
+        taken: &mut u64,
+        answer: &str,
+    ) -> u64 {
+        loop {
+            let frame = rx.try_recv().expect("the answer is queued");
+            *taken += 1;
+            let frame: Value = serde_json::from_str(&frame).expect("frames are JSON");
+            if frame["type"] == answer {
+                return *taken;
+            }
+        }
+    }
+
+    /// A push answers the position of its answer in its attachment's outbox:
+    /// the number of frames the attachment's receiver has taken when it takes
+    /// that `push-ok` or `push-stale`, the frames of its registration
+    /// included. A frame another attachment fans to it between two of its
+    /// own pushes moves the next position by one.
+    #[tokio::test]
+    async fn a_push_answers_the_position_of_its_answer_in_the_outbox() {
+        let fx = fixture(&[("a.md", "ab")]);
+        let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+        let mut taken_a = 0;
+        let first = ha
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([2, [0, "c"]]))],
+            )
+            .await
+            .unwrap();
+        assert_eq!(first, taken_through(&mut rxa, &mut taken_a, "push-ok"));
+
+        // A resume registers with several frames, the peer's cursor among
+        // them.
+        ha.cursor(1, 1);
+        let (hb, mut rxb) = resume(&fx, "a.md", "w2", 1).await;
+        let mut taken_b = 0;
+        let stale = hb
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c2", json!([3, [0, "!"]]))],
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale, taken_through(&mut rxb, &mut taken_b, "push-stale"));
+
+        // The peer's push fans its updates to this attachment between two of
+        // its own pushes.
+        ha.push(
+            Ok(&fx.workspace),
+            1,
+            None,
+            vec![update("c1", json!([3, [0, "d"]]))],
+        )
+        .await
+        .unwrap();
+        let again = hb
+            .push(
+                Ok(&fx.workspace),
+                1,
+                None,
+                vec![update("c2", json!([3, [0, "!"]]))],
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, taken_through(&mut rxb, &mut taken_b, "push-stale"));
+        assert_eq!(
+            again,
+            stale + 2,
+            "the peer's updates and the second push-stale"
+        );
+
+        // A peer's cursor is counted as well, and so is a push's own fan.
+        ha.cursor(2, 2);
+        let taken = hb
+            .push(
+                Ok(&fx.workspace),
+                2,
+                None,
+                vec![update("c2", json!([4, [0, "!"]]))],
+            )
+            .await
+            .unwrap();
+        assert_eq!(taken, taken_through(&mut rxb, &mut taken_b, "push-ok"));
+        assert_eq!(hb.session().authority_view().0, "abcd!");
     }
 
     #[tokio::test]
@@ -8518,24 +8715,33 @@ mod tests {
         // Second update's span mismatches the doc the first produces.
         let err = ha
             .push(
+                Ok(&fx.workspace),
                 0,
                 None,
                 vec![update("c1", json!([[3, "xy"]])), update("c1", json!([99]))],
             )
+            .await
             .unwrap_err();
         assert!(matches!(
             err,
             PushError::Apply(ApplyError::LengthMismatch { .. })
         ));
-        let st = ha.session().lock_state();
-        assert_eq!(st.text, "abc", "failed batch must not touch the authority");
-        assert_eq!(st.version, 0);
-        drop(st);
+        {
+            let st = ha.session().lock_state();
+            assert_eq!(st.text, "abc", "failed batch must not touch the authority");
+            assert_eq!(st.version, 0);
+        }
         assert_eq!(drain(&mut rxa).len(), 0, "failed batch fans nothing");
 
         // Reserved synthetic ids are rejected before anything runs.
         let err = ha
-            .push(0, None, vec![update("$disk", json!([3]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("$disk", json!([3]))],
+            )
+            .await
             .unwrap_err();
         assert!(matches!(err, PushError::ReservedClientId(_)));
     }
@@ -8556,7 +8762,7 @@ mod tests {
         let batch: Vec<UpdateJson> = (0..513).map(|_| update("c1", json!([len16]))).collect();
 
         changes::take_walk_counts();
-        ha.push(0, None, batch).unwrap();
+        ha.push(Ok(&fx.workspace), 0, None, batch).await.unwrap();
         assert_eq!(
             changes::take_walk_counts(),
             changes::WalkCounts::default(),
@@ -8592,12 +8798,30 @@ mod tests {
         let fx = fixture(&[("a.md", "")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([[0, "a"]]))])
-            .unwrap();
-        ha.push(1, None, vec![update("c1", json!([1, [0, "b"]]))])
-            .unwrap();
-        ha.push(2, None, vec![update("c1", json!([2, [0, "c"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, "a"]]))],
+        )
+        .await
+        .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            1,
+            None,
+            vec![update("c1", json!([1, [0, "b"]]))],
+        )
+        .await
+        .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            2,
+            None,
+            vec![update("c1", json!([2, [0, "c"]]))],
+        )
+        .await
+        .unwrap();
 
         // A reconnect that confirmed v1 gets exactly v1..v3 plus the
         // conflict + flush state, not a snapshot.
@@ -8634,8 +8858,14 @@ mod tests {
 
         // One oversized update blows the byte cap and evicts itself.
         let big = "x".repeat(DOC_LOG_MAX_BYTES + 1024);
-        ha.push(0, None, vec![update("c1", json!([[0, big]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, big]]))],
+        )
+        .await
+        .unwrap();
         {
             let st = ha.session().lock_state();
             assert_eq!(st.version, 1);
@@ -8653,8 +8883,14 @@ mod tests {
 
         // The count cap holds too.
         for version in 1..=(DOC_LOG_MAX_UPDATES as u64 + 10) {
-            ha.push(version, None, vec![update("c1", json!([version_len(&ha)]))])
-                .unwrap();
+            ha.push(
+                Ok(&fx.workspace),
+                version,
+                None,
+                vec![update("c1", json!([version_len(&ha)]))],
+            )
+            .await
+            .unwrap();
         }
         let st = ha.session().lock_state();
         assert!(st.log.len() <= DOC_LOG_MAX_UPDATES);
@@ -8708,7 +8944,13 @@ mod tests {
         // An object rebuilt from a recovery record, as after a restart: the
         // record's version and text, and an id of its own.
         second
-            .push(0, None, vec![update("c1", json!([4, [0, "x"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, "x"]]))],
+            )
+            .await
             .unwrap();
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         assert!(
@@ -8753,7 +8995,13 @@ mod tests {
         let fx = fixture(&[("a.md", "base")]);
         let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
         handle
-            .push(0, None, vec![update("c1", json!([4, [0, "x"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, "x"]]))],
+            )
+            .await
             .unwrap();
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         assert!(
@@ -8797,7 +9045,13 @@ mod tests {
         let fx = fixture(&[("a.md", "base")]);
         let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
         handle
-            .push(0, None, vec![update("c1", json!([4, [0, "x"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, "x"]]))],
+            )
+            .await
             .unwrap();
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         let stored = std::fs::read_to_string(sidecar_record(&fx, "a.md")).unwrap();
@@ -8829,10 +9083,22 @@ mod tests {
             }
         };
 
-        ha.push(0, None, vec![update("c1", json!([2, [0, "c"]]))])
-            .unwrap();
-        ha.push(0, None, vec![update("c1", json!([2, [0, "c"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([2, [0, "c"]]))],
+        )
+        .await
+        .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([2, [0, "c"]]))],
+        )
+        .await
+        .unwrap();
         collect(&mut rxa);
         ha.session().apply_replace("$http", "abcd").unwrap();
         collect(&mut rxa);
@@ -8861,8 +9127,14 @@ mod tests {
         let len = ha.session().lock_state().len16;
         let version = ha.session().lock_state().version;
         let big = "x".repeat(DOC_LOG_MAX_BYTES + 1024);
-        ha.push(version, None, vec![update("c1", json!([len, [0, big]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            version,
+            None,
+            vec![update("c1", json!([len, [0, big]]))],
+        )
+        .await
+        .unwrap();
         collect(&mut rxa);
         {
             let st = ha.session().lock_state();
@@ -8895,10 +9167,22 @@ mod tests {
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         let epoch = ha.session().epoch().to_string();
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([[0, "a"]]))])
-            .unwrap();
-        ha.push(1, None, vec![update("c1", json!([1, [0, "b"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, "a"]]))],
+        )
+        .await
+        .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            1,
+            None,
+            vec![update("c1", json!([1, [0, "b"]]))],
+        )
+        .await
+        .unwrap();
 
         // This object, current: an empty opening frame, then the state.
         let (_h, mut rx) = attach_naming(&fx, "a.md", "w2", Some(2), Some(&epoch)).await;
@@ -8961,8 +9245,14 @@ mod tests {
         let epoch = ha.session().epoch().to_string();
         drain(&mut rxa);
         let big = "x".repeat(DOC_LOG_MAX_BYTES + 1024);
-        ha.push(0, None, vec![update("c1", json!([[0, big]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, big]]))],
+        )
+        .await
+        .unwrap();
         assert_eq!(ha.session().lock_state().log_base, 1);
 
         let (_h, mut rx) = attach_naming(&fx, "a.md", "w2", Some(0), Some(&epoch)).await;
@@ -8977,8 +9267,14 @@ mod tests {
         let fx = fixture(&[("a.md", "")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         let epoch = ha.session().epoch().to_string();
-        ha.push(0, None, vec![update("c1", json!([[0, "a"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, "a"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut rxa);
 
         ha.pull(0, None);
@@ -9010,20 +9306,24 @@ mod tests {
         // The version matches: the id alone refuses it.
         let err = ha
             .push(
+                Ok(&fx.workspace),
                 0,
                 Some(ANOTHER_EPOCH),
                 vec![update("c1", json!([2, [0, "c"]]))],
             )
+            .await
             .unwrap_err();
         assert!(matches!(err, PushError::WrongEpoch), "{err:?}");
         // At a stale version too: no `push-stale` answers a version that
         // was read from another object.
         let err = ha
             .push(
+                Ok(&fx.workspace),
                 7,
                 Some(ANOTHER_EPOCH),
                 vec![update("c1", json!([2, [0, "c"]]))],
             )
+            .await
             .unwrap_err();
         assert!(matches!(err, PushError::WrongEpoch), "{err:?}");
         {
@@ -9042,10 +9342,22 @@ mod tests {
         assert_eq!(drain(&mut rxb).len(), 0, "a refused push fans nothing");
 
         // The object's own id, and none, are applied.
-        ha.push(0, Some(&epoch), vec![update("c1", json!([2, [0, "c"]]))])
-            .unwrap();
-        ha.push(1, None, vec![update("c1", json!([3, [0, "d"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            Some(&epoch),
+            vec![update("c1", json!([2, [0, "c"]]))],
+        )
+        .await
+        .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            1,
+            None,
+            vec![update("c1", json!([3, [0, "d"]]))],
+        )
+        .await
+        .unwrap();
         assert_eq!(ha.session().authority_view().0, "abcd");
     }
 
@@ -9093,8 +9405,14 @@ mod tests {
         let fx = fixture(&[("a.md", "ab")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([2, [0, "c"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([2, [0, "c"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut rxa);
 
         // Inside the debounce window nothing flushes.
@@ -9125,8 +9443,14 @@ mod tests {
         let fx = fixture(&[("a.md", "ab")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([2, [0, "c"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([2, [0, "c"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut rxa);
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
@@ -9146,8 +9470,14 @@ mod tests {
         let fx = fixture(&[("a.md", "ab")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([2, [0, "c"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([2, [0, "c"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut rxa);
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
@@ -9170,14 +9500,26 @@ mod tests {
         let fx = fixture(&[("a.md", "")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([[0, "v1"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, "v1"]]))],
+        )
+        .await
+        .unwrap();
 
         // Interleave: capture the flush job, then land another edit
         // before the write "completes".
         let job = ha.session().begin_flush().expect("dirty session");
-        ha.push(1, None, vec![update("c1", json!([2, [0, "+"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            1,
+            None,
+            vec![update("c1", json!([2, [0, "+"]]))],
+        )
+        .await
+        .unwrap();
         fx.workspace
             .write_text_if_unchanged(
                 "a.md",
@@ -9218,18 +9560,22 @@ mod tests {
         // Capture a flush after only a prefix of the browser's typed
         // input, then land the rest while that write is in flight.
         ha.push(
+            Ok(&fx.workspace),
             0,
             None,
             vec![update("c1", json!([[0, flushed_prefix], baseline_len]))],
         )
+        .await
         .unwrap();
         let job = ha.session().begin_flush().expect("dirty session");
         assert_eq!(job.text, intermediate);
         ha.push(
+            Ok(&fx.workspace),
             1,
             None,
             vec![update("c1", json!([prefix_len, [0, "3 "], baseline_len]))],
         )
+        .await
         .unwrap();
         fx.workspace
             .write_text_if_unchanged(
@@ -9294,8 +9640,14 @@ mod tests {
     async fn detach_forces_flush_grace_reaps_and_reattach_within_grace_is_incremental() {
         let fx = fixture(&[("a.md", "")]);
         let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
-        ha.push(0, None, vec![update("c1", json!([[0, "typed"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, "typed"]]))],
+        )
+        .await
+        .unwrap();
         let session = Arc::clone(ha.session());
         drop(ha);
 
@@ -9346,8 +9698,14 @@ mod tests {
     async fn reaper_spares_dirty_sessions() {
         let fx = fixture(&[("a.md", "")]);
         let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
-        ha.push(0, None, vec![update("c1", json!([[0, "unsaved"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, "unsaved"]]))],
+        )
+        .await
+        .unwrap();
         let session = Arc::clone(ha.session());
         drop(ha);
         session.detached_at.store(
@@ -9403,7 +9761,13 @@ mod tests {
         let fx = fixture(&[("a.md", "base")]);
         let (reaped, second) = reaped_and_replaced(&fx).await;
         second
-            .push(0, None, vec![update("c2", json!([4, [0, " typed"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c2", json!([4, [0, " typed"]]))],
+            )
+            .await
             .unwrap();
         second
             .session()
@@ -9547,8 +9911,14 @@ mod tests {
         // The page types into what holds the path now, and its record is
         // written; a reaped session's removal is still in flight.
         let (next, _next_frames) = attach(&fx, "a.md", "w2", None).await;
-        next.push(0, None, vec![update("c2", json!([4, [0, " typed"]]))])
-            .unwrap();
+        next.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c2", json!([4, [0, " typed"]]))],
+        )
+        .await
+        .unwrap();
         let recording = {
             let session = Arc::clone(next.session());
             let workspace = Arc::clone(&fx.workspace);
@@ -10151,10 +10521,12 @@ mod tests {
         let version = handle.session().lock_state().version;
         handle
             .push(
+                Ok(&fx.workspace),
                 version,
                 None,
                 vec![update("c1", json!([17, [0, "pushed", ""]]))],
             )
+            .await
             .expect("a push while the overwrite writes");
         handle.session().test_fail_after_preflight();
         let _ = release.send(());
@@ -10205,8 +10577,14 @@ mod tests {
         let fx = fixture(&[("a.md", "ab")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([2, [0, "c"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([2, [0, "c"]]))],
+        )
+        .await
+        .unwrap();
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         drain(&mut rxa);
@@ -10313,7 +10691,13 @@ mod tests {
         // Nor does the next client edit: the session refuses it and stays
         // removed, and no flush writes the file again.
         let err = ha
-            .push(0, None, vec![update("c1", json!([[7], [0, "fresh"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([[7], [0, "fresh"]]))],
+            )
+            .await
             .unwrap_err();
         assert!(matches!(err, PushError::Removed), "{err:?}");
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
@@ -10335,8 +10719,14 @@ mod tests {
         let fx = fixture(&[("a.md", "base\n")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([5, [0, "more", ""]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([5, [0, "more", ""]]))],
+        )
+        .await
+        .unwrap();
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         let flushed = fx.workspace.read_text("a.md").unwrap();
@@ -10514,8 +10904,14 @@ mod tests {
         let fx = fixture(&[("a.md", "ab")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([2, [0, "c"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([2, [0, "c"]]))],
+        )
+        .await
+        .unwrap();
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         drain(&mut rxa);
@@ -10669,8 +11065,14 @@ mod tests {
         let fx = fixture(&[("a.md", "base")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([4, [0, " typed"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([4, [0, " typed"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut rxa);
 
         // Stale the session token: an external write bumps the mtime.
@@ -10719,8 +11121,14 @@ mod tests {
         let (hb, mut rxb) = attach(&fx, "b.md", "w1", None).await;
         drain(&mut rxa);
         drain(&mut rxb);
-        ha.push(0, None, vec![update("c1", json!([[0, "dirty"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, "dirty"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut rxa);
 
         fx.registry
@@ -10734,11 +11142,13 @@ mod tests {
         assert_eq!(drain(&mut rxb).last().unwrap()["type"], "closed");
         assert_eq!(fx.registry.lock_sessions().len(), 0);
         assert!(matches!(
-            ha.push(1, None, vec![update("c1", json!([5]))]),
+            ha.push(Ok(&fx.workspace), 1, None, vec![update("c1", json!([5]))])
+                .await,
             Err(PushError::Closed)
         ));
         assert!(matches!(
-            hb.push(0, None, vec![update("c1", json!([5]))]),
+            hb.push(Ok(&fx.workspace), 0, None, vec![update("c1", json!([5]))])
+                .await,
             Err(PushError::Closed)
         ));
     }
@@ -10792,8 +11202,14 @@ mod tests {
         let fx = fixture(&[("a.md", "x")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([1, [0, "y"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([1, [0, "y"]]))],
+        )
+        .await
+        .unwrap();
 
         // The strict preflight succeeds, then the hook replaces the
         // target with a directory inside the blocking write task.
@@ -10904,8 +11320,14 @@ mod tests {
             let st = ha.session().lock_state();
             (st.version, st.len16)
         };
-        ha.push(version, None, vec![update("c1", json!([len16, [0, "!"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            version,
+            None,
+            vec![update("c1", json!([len16, [0, "!"]]))],
+        )
+        .await
+        .unwrap();
         backdate_dirty(ha.session());
         for _ in 0..3 {
             fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
@@ -10929,8 +11351,14 @@ mod tests {
         let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
 
         // Seeded doc is "l1\nl2" (5 units); append "!".
-        ha.push(0, None, vec![update("c1", json!([5, [0, "!"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([5, [0, "!"]]))],
+        )
+        .await
+        .unwrap();
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
 
@@ -10972,8 +11400,14 @@ mod tests {
         drain(&mut rxb);
 
         // The user types; the edit is confirmed and flushed. Disk is good.
-        ha.push(0, None, vec![update("c1", json!([16, [0, "typed"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([16, [0, "typed"]]))],
+        )
+        .await
+        .unwrap();
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         drain(&mut rxa);
@@ -10984,8 +11418,14 @@ mod tests {
         );
 
         // The user keeps typing: an unflushed (dirty) edit lands.
-        ha.push(1, None, vec![update("c1", json!([21, [0, " more"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            1,
+            None,
+            vec![update("c1", json!([21, [0, " more"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut rxa);
         drain(&mut rxb);
         assert!(ha.session().lock_state().session_state.is_dirty());
@@ -11050,8 +11490,14 @@ mod tests {
         ha.session().lock_state().disk_echo.test_freeze_at_seed();
 
         // Typed + confirmed + flushed: disk has "v1 typed".
-        ha.push(0, None, vec![update("c1", json!([2, [0, " typed"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([2, [0, " typed"]]))],
+        )
+        .await
+        .unwrap();
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         drain(&mut rxa);
@@ -11212,15 +11658,27 @@ mod tests {
         drain(&mut rxa);
         let pre_flush_token = ha.session().lock_state().flushed_mtime_ns;
 
-        ha.push(0, None, vec![update("c1", json!([4, [0, " one"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([4, [0, " one"]]))],
+        )
+        .await
+        .unwrap();
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         drain(&mut rxa);
 
         // Typing lands right after the write hit the disk.
-        ha.push(1, None, vec![update("c1", json!([8, [0, " two"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            1,
+            None,
+            vec![update("c1", json!([8, [0, " two"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut rxa);
         ha.session().lock_state().flushed_mtime_ns = pre_flush_token;
 
@@ -11242,8 +11700,14 @@ mod tests {
         let fx = fixture(&[("a.md", "base")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([4, [0, " typed"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([4, [0, " typed"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut rxa);
         assert!(ha.session().lock_state().session_state.is_dirty());
 
@@ -11281,8 +11745,14 @@ mod tests {
         let fx = fixture(&[("a.md", "base")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([4, [0, "!"]]))])
-            .unwrap();
+        ha.push(
+            Ok(&fx.workspace),
+            0,
+            None,
+            vec![update("c1", json!([4, [0, "!"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut rxa);
 
         // First divergent observation parks; the disk then changes
@@ -11679,12 +12149,24 @@ mod tests {
         drain(&mut frames);
         // X is acknowledged and reaches the record on a flusher tick.
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "X"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "X"]]))],
+            )
+            .await
             .unwrap();
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         // Y is acknowledged, and the process ends before the next tick.
         handle
-            .push(1, None, vec![update("c1", json!([6, [0, "Y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                1,
+                None,
+                vec![update("c1", json!([6, [0, "Y"]]))],
+            )
+            .await
             .unwrap();
         let acked: Vec<Value> = drain(&mut frames)
             .into_iter()
@@ -11722,7 +12204,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "big.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([1_100_000, [0, "Y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([1_100_000, [0, "Y"]]))],
+            )
+            .await
             .unwrap();
         // The tick writes the record, as it does for a small document.
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
@@ -11756,7 +12244,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([1, [0, "y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([1, [0, "y"]]))],
+            )
+            .await
             .unwrap();
         drain(&mut frames);
 
@@ -11789,7 +12283,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([1, [0, "y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([1, [0, "y"]]))],
+            )
+            .await
             .unwrap();
         drain(&mut frames);
 
@@ -11822,7 +12322,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, " local"], 12]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, " local"], 12]))],
+            )
+            .await
             .unwrap();
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         drop(handle);
@@ -11956,7 +12462,10 @@ mod tests {
     async fn leave_dirty_record(fx: &Fixture, path: &str, changes: Value) {
         let (handle, mut frames) = attach(fx, path, "w-before", None).await;
         drain(&mut frames);
-        handle.push(0, None, vec![update("c1", changes)]).unwrap();
+        handle
+            .push(Ok(&fx.workspace), 0, None, vec![update("c1", changes)])
+            .await
+            .unwrap();
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         assert_eq!(record_state(fx, path).as_deref(), Some("dirty"));
         // The process ends: no flusher of this registry runs again.
@@ -11969,7 +12478,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "Y"]]))],
+            )
+            .await
             .unwrap();
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         assert_eq!(record_state(&fx, "a.md").as_deref(), Some("dirty"));
@@ -11991,7 +12506,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "X"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "X"]]))],
+            )
+            .await
             .unwrap();
         let session = Arc::clone(handle.session());
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
@@ -12011,7 +12532,13 @@ mod tests {
         // state; it waits at the gate.
         entered_rx.await.unwrap();
         handle
-            .push(1, None, vec![update("c1", json!([6, [0, "Y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                1,
+                None,
+                vec![update("c1", json!([6, [0, "Y"]]))],
+            )
+            .await
             .unwrap();
         let tick = {
             let session = Arc::clone(&session);
@@ -12138,7 +12665,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "Y"]]))],
+            )
+            .await
             .unwrap();
         backdate_dirty(handle.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
@@ -12218,7 +12751,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "Y"]]))],
+            )
+            .await
             .unwrap();
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         let live = Arc::clone(handle.session());
@@ -12324,10 +12863,22 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w-before", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "Y"]]))],
+            )
+            .await
             .unwrap();
         handle
-            .push(1, None, vec![update("c1", json!([5, [1]]))])
+            .push(
+                Ok(&fx.workspace),
+                1,
+                None,
+                vec![update("c1", json!([5, [1]]))],
+            )
+            .await
             .unwrap();
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
         assert_eq!(record_state(&fx, "a.md").as_deref(), Some("dirty"));
@@ -12347,7 +12898,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([1, [0, "y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([1, [0, "y"]]))],
+            )
+            .await
             .unwrap();
         drain(&mut frames);
         handle.session().test_fail_after_preflight();
@@ -12398,7 +12955,13 @@ mod tests {
         drain(&mut dirty_frames);
         drain(&mut clean_frames);
         dirty
-            .push(0, None, vec![update("c1", json!([1, [0, "y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([1, [0, "y"]]))],
+            )
+            .await
             .unwrap();
         drain(&mut dirty_frames);
         let _closed = fx
@@ -12424,7 +12987,13 @@ mod tests {
         let (dirty, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         dirty
-            .push(0, None, vec![update("c1", json!([1, [0, "y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([1, [0, "y"]]))],
+            )
+            .await
             .unwrap();
         let (conflicted, _conflict_frames) = attach(&fx, "b.md", "w1", None).await;
         fx.external_write("b.md", "disk");
@@ -12533,7 +13102,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "Y"]]))],
+            )
+            .await
             .unwrap();
         let record = sidecar_record(&fx, "a.md");
         assert!(!record.exists(), "fixture: no flusher pass wrote a record");
@@ -12589,7 +13164,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "Y"]]))],
+            )
+            .await
             .unwrap();
         let (entered, at_record) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
@@ -12629,7 +13210,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "X"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "X"]]))],
+            )
+            .await
             .unwrap();
         handle.session().persist_recovery(&fx.workspace).await;
         let (entered, at_record) = tokio::sync::oneshot::channel();
@@ -12648,7 +13235,14 @@ mod tests {
             })
         };
         at_record.await.unwrap();
-        let pushed = handle.push(1, None, vec![update("c1", json!([6, [0, "Y"]]))]);
+        let pushed = handle
+            .push(
+                Ok(&fx.workspace),
+                1,
+                None,
+                vec![update("c1", json!([6, [0, "Y"]]))],
+            )
+            .await;
         release.send(()).unwrap();
         closing.await.unwrap();
         let on_disk = std::fs::read_to_string(fx.root.path().join("a.md")).unwrap();
@@ -12682,7 +13276,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "Y"]]))],
+            )
+            .await
             .unwrap();
         let records = sidecar_record(&fx, "a.md").parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&records).unwrap();
@@ -12706,7 +13306,14 @@ mod tests {
             .iter()
             .map(|frame| frame["type"].as_str().unwrap_or("?").to_string())
             .collect();
-        let pushed = handle.push(1, None, vec![update("c1", json!([6, [0, "Z"]]))]);
+        let pushed = handle
+            .push(
+                Ok(&fx.workspace),
+                1,
+                None,
+                vec![update("c1", json!([6, [0, "Z"]]))],
+            )
+            .await;
         mode(&root, 0o755);
         mode(&records, 0o755);
         if privileged {
@@ -12736,7 +13343,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "Y"]]))],
+            )
+            .await
             .unwrap();
         let records = sidecar_record(&fx, "a.md").parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&records).unwrap();
@@ -12836,7 +13449,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "X"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "X"]]))],
+            )
+            .await
             .unwrap();
         handle.session().persist_recovery(&fx.workspace).await;
         let session = Arc::clone(handle.session());
@@ -12848,11 +13467,15 @@ mod tests {
         let closed = at_each_record_write(&session, closing, |_| {
             let view = session.http_read_view();
             let end = view.content.encode_utf16().count();
-            pushes.push(handle.push(
-                view.authority_version,
-                None,
-                vec![update("c1", json!([end, [0, "Y"]]))],
-            ));
+            pushes.push(
+                futures::FutureExt::now_or_never(handle.push(
+                    Ok(&fx.workspace),
+                    view.authority_version,
+                    None,
+                    vec![update("c1", json!([end, [0, "Y"]]))],
+                ))
+                .expect("a push answers in one poll"),
+            );
         })
         .await;
         assert!(pushes.len() >= 2, "fixture: the close wrote {pushes:?}");
@@ -12915,7 +13538,13 @@ mod tests {
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         handle
-            .push(0, None, vec![update("c1", json!([5, [0, "X"]]))])
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([5, [0, "X"]]))],
+            )
+            .await
             .unwrap();
         let session = Arc::clone(handle.session());
         let closing = || {
@@ -14378,11 +15007,14 @@ mod tests {
                 (semantic_write_budget(Some(text.len() as u64)), true),
                 "(write budget, clean)"
             );
-            let grown = handle.push(
-                version,
-                None,
-                vec![update("c1", json!([text.len(), [0, "x"]]))],
-            );
+            let grown = handle
+                .push(
+                    Ok(&fx.workspace),
+                    version,
+                    None,
+                    vec![update("c1", json!([text.len(), [0, "x"]]))],
+                )
+                .await;
             assert!(grown.is_err(), "a push past the file's size is refused");
         }
 
@@ -14902,7 +15534,13 @@ mod tests {
                 let fx = fixture(&[("a.md", "hello")]);
                 let (handle, session) = loaded_over_a_journal(&fx).await;
                 handle
-                    .push(2, None, vec![update("c1", json!([6, [0, "?"]]))])
+                    .push(
+                        Ok(&fx.workspace),
+                        2,
+                        None,
+                        vec![update("c1", json!([6, [0, "?"]]))],
+                    )
+                    .await
                     .unwrap();
                 let (watching, journal_seen) = journal_at_publication(&fx, "a.md");
                 let failure = failing.map(|stage| fail_stage(&fx, stage, "v1/documents/a.md.json"));
@@ -15017,7 +15655,13 @@ mod tests {
             let fx = fixture(&[("a.md", "hello")]);
             let (handle, session) = loaded_over_a_journal(&fx).await;
             handle
-                .push(2, None, vec![update("c1", json!([6, [0, "?"]]))])
+                .push(
+                    Ok(&fx.workspace),
+                    2,
+                    None,
+                    vec![update("c1", json!([6, [0, "?"]]))],
+                )
+                .await
                 .unwrap();
             let (failing, fired) = fail_stage(&fx, Stage::Unlink, "v1/documents/a.md.journal");
             let stepped = session.persist_record(&fx.workspace).await;
@@ -15058,7 +15702,13 @@ mod tests {
             let fx = fixture(&[("a.md", "hello")]);
             let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
             handle
-                .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+                .push(
+                    Ok(&fx.workspace),
+                    0,
+                    None,
+                    vec![update("c1", json!([5, [0, "Y"]]))],
+                )
+                .await
                 .unwrap();
             let session = Arc::clone(handle.session());
             session.persist_record(&fx.workspace).await.unwrap();
@@ -15123,7 +15773,13 @@ mod tests {
             let fx = fixture(&[("a.md", "hello")]);
             let (handle, session) = loaded_over_a_journal(&fx).await;
             handle
-                .push(2, None, vec![update("c1", json!([6, [0, "?"]]))])
+                .push(
+                    Ok(&fx.workspace),
+                    2,
+                    None,
+                    vec![update("c1", json!([6, [0, "?"]]))],
+                )
+                .await
                 .unwrap();
             session.test_mark_record_pending();
             session.record_slot.try_lock().unwrap().journal_owed = true;
@@ -15206,7 +15862,13 @@ mod tests {
             let (handle, _frames) = attach(fx, "a.md", "w1", None).await;
             let end = text.len() as u64 - 1;
             handle
-                .push(0, None, vec![update("c1", json!([end, [1, "!"]]))])
+                .push(
+                    Ok(&fx.workspace),
+                    0,
+                    None,
+                    vec![update("c1", json!([end, [1, "!"]]))],
+                )
+                .await
                 .unwrap();
             let session = Arc::clone(handle.session());
             session.persist_record(&fx.workspace).await.unwrap();
@@ -15433,7 +16095,13 @@ mod tests {
             let fx = fixture(&[("a.md", "hello")]);
             let (handle, session) = loaded_over_a_journal(&fx).await;
             handle
-                .push(2, None, vec![update("c1", json!([6, [0, "?"]]))])
+                .push(
+                    Ok(&fx.workspace),
+                    2,
+                    None,
+                    vec![update("c1", json!([6, [0, "?"]]))],
+                )
+                .await
                 .unwrap();
             {
                 // A baseline far past what a budget of the text's own size
@@ -15953,7 +16621,13 @@ mod tests {
             let (handle, frames) = attach(fx, "a.md", "w1", None).await;
             let session = Arc::clone(handle.session());
             handle
-                .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+                .push(
+                    Ok(&fx.workspace),
+                    0,
+                    None,
+                    vec![update("c1", json!([5, [0, "Y"]]))],
+                )
+                .await
                 .unwrap();
             let conflict = || {
                 let stat = fx.workspace.stat("a.md").unwrap();

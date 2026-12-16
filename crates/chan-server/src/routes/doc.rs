@@ -390,7 +390,21 @@ async fn doc_ws(
                             state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
                             // A stale base is not an error: the session
                             // already answered `push-stale` on the outbox.
-                            if let Err(e) = handle.push(version, epoch.as_deref(), updates) {
+                            // The push is given what the state answers for
+                            // the workspace now, and that answer ends with
+                            // this statement.
+                            let pushed = handle
+                                .push(
+                                    match state.try_workspace() {
+                                        Ok(ref workspace) => Ok(workspace),
+                                        Err(e) => Err(e),
+                                    },
+                                    version,
+                                    epoch.as_deref(),
+                                    updates,
+                                )
+                                .await;
+                            if let Err(e) = pushed {
                                 error_close(&mut socket, &e.to_string(), push_error_reason(&e))
                                     .await;
                                 break;
@@ -564,6 +578,7 @@ mod tests {
     /// through `receiveUpdates`.
     struct FakeClient {
         handle: DocAttachHandle,
+        workspace: Arc<Workspace>,
         frames: mpsc::UnboundedReceiver<String>,
         id: &'static str,
         doc: String,
@@ -607,6 +622,7 @@ mod tests {
             let len16 = utf16_len(&doc);
             FakeClient {
                 handle,
+                workspace: Arc::clone(workspace),
                 frames,
                 id,
                 doc,
@@ -653,16 +669,19 @@ mod tests {
         /// Compose the whole-doc edit confirmed -> `target` and push it
         /// at the confirmed version: what a client whose latest intent
         /// is `target` does, both first-try and after a stale rebase.
-        fn push_to(&mut self, target: &str) -> Result<(), PushError> {
+        async fn push_to(&mut self, target: &str) -> Result<u64, PushError> {
             let changes = replace_diff(&self.doc, target);
-            self.handle.push(
-                self.version,
-                None,
-                vec![UpdateJson {
-                    client_id: self.id.to_string(),
-                    changes,
-                }],
-            )
+            self.handle
+                .push(
+                    Ok(&self.workspace),
+                    self.version,
+                    None,
+                    vec![UpdateJson {
+                        client_id: self.id.to_string(),
+                        changes,
+                    }],
+                )
+                .await
         }
     }
 
@@ -698,8 +717,8 @@ mod tests {
         // A lands first; B composes against the same base version, a
         // deliberate stale collision. Multibyte content on A's side
         // exercises the UTF-16 path through the whole stack.
-        a.push_to("base\nalpha é🙂\n").unwrap();
-        b.push_to("Base\n").unwrap();
+        a.push_to("base\nalpha é🙂\n").await.unwrap();
+        b.push_to("Base\n").await.unwrap();
 
         // Sender confirmation order: own echo, then push-ok.
         assert_eq!(types(&a.drain()), ["updates", "push-ok"]);
@@ -711,7 +730,7 @@ mod tests {
         assert_eq!(b.doc, "base\nalpha é🙂\n");
 
         // Rebase: recompose the intent on the caught-up text, re-push.
-        b.push_to("Base\nalpha é🙂\n").unwrap();
+        b.push_to("Base\nalpha é🙂\n").await.unwrap();
         assert_eq!(types(&b.drain()), ["updates", "push-ok"]);
         assert_eq!(types(&a.drain()), ["updates"]);
 
@@ -733,7 +752,7 @@ mod tests {
         let mut a =
             FakeClient::attach(&registry, &workspace, "a.md", "win-a", "client-a", None).await;
         a.drain();
-        a.push_to("hi there").unwrap();
+        a.push_to("hi there").await.unwrap();
         a.drain();
         assert_eq!(a.version, 1);
 
@@ -786,6 +805,7 @@ mod tests {
         let err = a
             .handle
             .push(
+                Ok(&workspace),
                 0,
                 None,
                 vec![UpdateJson {
@@ -793,6 +813,7 @@ mod tests {
                     changes,
                 }],
             )
+            .await
             .unwrap_err();
         assert!(matches!(err, PushError::ReservedClientId(_)), "{err:?}");
         assert_eq!(push_error_reason(&err), "reserved-client-id");
@@ -832,7 +853,7 @@ mod tests {
         // Own-flush echo: push an edit, flush it, then feed the
         // resulting watcher event back in. The disk token matches the
         // session token, so nothing fans.
-        a.push_to("two\n").unwrap();
+        a.push_to("two\n").await.unwrap();
         a.drain();
         flush_session(&session, &workspace, &self_writes).await;
         a.drain();
@@ -909,7 +930,7 @@ mod tests {
 
         // Nor does the next client edit: the removed session refuses it by
         // name, and no flush writes the file again.
-        let err = a.push_to("three\n").unwrap_err();
+        let err = a.push_to("three\n").await.unwrap_err();
         assert!(matches!(err, PushError::Removed), "{err:?}");
         assert_eq!(push_error_reason(&err), "removed");
         flush_session(&session, &workspace, &self_writes).await;

@@ -11459,6 +11459,7 @@ mod doc_divert_tests {
         // Live edit, not yet flushed: authority and disk now differ.
         handle
             .push(
+                Ok(&workspace),
                 0,
                 None,
                 vec![UpdateJson {
@@ -11466,6 +11467,7 @@ mod doc_divert_tests {
                     changes: replace_diff("disk v1\n", "live v2\n"),
                 }],
             )
+            .await
             .unwrap();
         let token = handle.session().token().expect("seeded token");
         let authority_version = handle.session().http_write_view().authority_version;
@@ -11741,6 +11743,7 @@ mod doc_divert_tests {
             let _frames = handle.take_frames();
             handle
                 .push(
+                    Ok(&workspace),
                     0,
                     None,
                     vec![UpdateJson {
@@ -11748,6 +11751,7 @@ mod doc_divert_tests {
                         changes: replace_diff(disk, live),
                     }],
                 )
+                .await
                 .unwrap();
 
             let resp = api_read_file(
@@ -12286,6 +12290,7 @@ mod doc_divert_tests {
         // confirm a durable flush before returning 200.
         handle
             .push(
+                Ok(&workspace),
                 0,
                 None,
                 vec![UpdateJson {
@@ -12293,6 +12298,7 @@ mod doc_divert_tests {
                     changes: replace_diff("one\n", "live v2\n"),
                 }],
             )
+            .await
             .unwrap();
         let resp = api_write_file(
             State(state.clone()),
@@ -16207,8 +16213,14 @@ mod text_safety_tests {
                 .await
                 .unwrap();
             let _frames = page.take_frames();
-            page.push(0, None, vec![update("page", json!([5, [0, "Y"], 1]))])
-                .unwrap();
+            page.push(
+                Ok(&workspace),
+                0,
+                None,
+                vec![update("page", json!([5, [0, "Y"], 1]))],
+            )
+            .await
+            .unwrap();
             before.flush_pass(&workspace, &state.self_writes).await;
         }
         assert_eq!(workspace.read_text("n.md").unwrap(), "hello\n");
@@ -16287,8 +16299,14 @@ mod text_safety_tests {
         )
         .await;
         // The page judged its snapshot by text: Y is its unsent edit.
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         let heard: Vec<(String, Option<u64>, Vec<String>)> = drain(&mut frames)
             .iter()
             .filter(|frame| {
@@ -16358,11 +16376,23 @@ mod text_safety_tests {
         )
         .await;
         // The page judged its snapshot by text: Y is its unsent edit.
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         let answered: Vec<Value> = drain(&mut frames);
-        page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            1,
+            Some(&epoch),
+            vec![update("page", json!([6, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
 
         let text = state
             .doc_sessions
@@ -16405,12 +16435,24 @@ mod text_safety_tests {
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         assert_eq!(snapshot["doc"], "hello");
         let written = finish(put, body, "helloY").await;
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         let answered: Vec<Value> = drain(&mut frames);
         if answered.iter().any(|frame| frame["type"] == "push-stale") {
-            page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Y"]]))])
-                .unwrap();
+            page.push(
+                Ok(&workspace),
+                1,
+                Some(&epoch),
+                vec![update("page", json!([6, [0, "Y"]]))],
+            )
+            .await
+            .unwrap();
         }
 
         let text = state
@@ -16488,13 +16530,25 @@ mod text_safety_tests {
                 WatchEvent::file(WatchKind::Modified, "n.md", WorkspaceGeneration::default()),
             )
             .await;
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         let answered: Vec<Value> = drain(&mut frames);
         // collab re-sends a rebased edit only after a stale answer.
         if answered.iter().any(|frame| frame["type"] == "push-stale") {
-            page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Y"]]))])
-                .unwrap();
+            page.push(
+                Ok(&workspace),
+                1,
+                Some(&epoch),
+                vec![update("page", json!([6, [0, "Y"]]))],
+            )
+            .await
+            .unwrap();
         }
 
         let text = state
@@ -16614,8 +16668,14 @@ mod text_safety_tests {
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
-        page.push(0, None, vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         let confirmed = drain(&mut frames)
             .iter()
             .any(|frame| frame["type"] == "push-ok");
@@ -16669,8 +16729,14 @@ mod text_safety_tests {
         workspace.write_text(path, "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(state, path, "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (
                 drain(&mut frames)
@@ -16976,10 +17042,18 @@ mod text_safety_tests {
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let epoch = page.session().epoch().to_string();
             let (_other, mut other_frames, _) = attach_page(&state, "a.md", "w-other").await;
-            let late = || page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Z"]]))]);
+            let late = async || {
+                page.push(
+                    Ok(&workspace),
+                    1,
+                    Some(&epoch),
+                    vec![update("page", json!([6, [0, "Z"]]))],
+                )
+                .await
+            };
             let (moved, pushed) = if window == "before the rename" {
                 let (moving, held) = held_move(&state, "a.md", "b.md").await;
-                let pushed = late();
+                let pushed = late().await;
                 let (moved, _) = release_move(moving, held).await;
                 state
                     .doc_sessions
@@ -16998,7 +17072,7 @@ mod text_safety_tests {
                     .doc_sessions
                     .reconcile_event(&workspace, renamed("a.md", "b.md"))
                     .await;
-                (moved, late())
+                (moved, late().await)
             };
             past_the_corroboration_window(&state).await;
             let old = page.session();
@@ -17164,7 +17238,14 @@ mod text_safety_tests {
         )
         .await
         .is_ok();
-        let pushed = page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Z"]]))]);
+        let pushed = page
+            .push(
+                Ok(&workspace),
+                1,
+                Some(&epoch),
+                vec![update("page", json!([6, [0, "Z"]]))],
+            )
+            .await;
         let (moved, _) = release_move(moving, held).await;
         for event in [modified("a.md"), renamed("a.md", "b.md")] {
             state.doc_sessions.reconcile_event(&workspace, event).await;
@@ -17270,7 +17351,15 @@ mod text_safety_tests {
             r#"{"from":"d.excalidraw","to":"e.excalidraw"}"#,
         )
         .await;
-        let pushed = page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Z"]]))]);
+        let pushed = page
+            .push(
+                Ok(&workspace),
+                1,
+                Some(&epoch),
+                vec![update("page", json!([6, [0, "Z"]]))],
+            )
+            .await
+            .map(|_| ());
         let drawn = canvas.push(vec![element("late", 1)], None, None);
         let heard_removed = drain(&mut frames)
             .into_iter()
@@ -17617,25 +17706,30 @@ mod text_safety_tests {
     /// The page pushes Y, the edit it holds as unsent, and `@codemirror/collab`
     /// sends it again rebased only when the first push is stale. Returns what
     /// the page heard.
-    fn push_y_as_collab_does(
+    async fn push_y_as_collab_does(
+        workspace: &Arc<chan_workspace::Workspace>,
         page: &DocAttachHandle,
         frames: &mut UnboundedReceiver<String>,
         epoch: &str,
         version: u64,
     ) -> Vec<Value> {
         page.push(
+            Ok(workspace),
             version,
             Some(epoch),
             vec![update("page", json!([5, [0, "Y"]]))],
         )
+        .await
         .unwrap();
         let answered = drain(frames);
         if answered.iter().any(|frame| frame["type"] == "push-stale") {
             page.push(
+                Ok(workspace),
                 version + 1,
                 Some(epoch),
                 vec![update("page", json!([6, [0, "Y"]]))],
             )
+            .await
             .unwrap();
         }
         answered
@@ -17677,7 +17771,7 @@ mod text_safety_tests {
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
         let written = finish(put, body, "helloY").await;
-        let answered = push_y_as_collab_does(&page, &mut frames, &epoch, 0);
+        let answered = push_y_as_collab_does(&workspace, &page, &mut frames, &epoch, 0).await;
         assert_eq!(
             (written, session_text(&state, "n.md").as_str()),
             (StatusCode::CONFLICT, "helloY"),
@@ -17710,10 +17804,22 @@ mod text_safety_tests {
         .await;
         // A peer types X and takes it back: version 2, text hello.
         other
-            .push(0, Some(&epoch), vec![update("peer", json!([5, [0, "X"]]))])
+            .push(
+                Ok(&workspace),
+                0,
+                Some(&epoch),
+                vec![update("peer", json!([5, [0, "X"]]))],
+            )
+            .await
             .unwrap();
         other
-            .push(1, Some(&epoch), vec![update("peer", json!([5, [1]]))])
+            .push(
+                Ok(&workspace),
+                1,
+                Some(&epoch),
+                vec![update("peer", json!([5, [1]]))],
+            )
+            .await
             .unwrap();
         drain(&mut other_frames);
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
@@ -17722,7 +17828,7 @@ mod text_safety_tests {
             (Some("hello"), Some(2))
         );
         let written = finish(put, body, "helloY").await;
-        let answered = push_y_as_collab_does(&page, &mut frames, &epoch, 2);
+        let answered = push_y_as_collab_does(&workspace, &page, &mut frames, &epoch, 2).await;
         assert_eq!(
             (written, session_text(&state, "n.md").as_str()),
             (StatusCode::CONFLICT, "helloY"),
@@ -17765,8 +17871,14 @@ mod text_safety_tests {
         let token = workspace.stat("notes/n.md").unwrap().mtime_ns.unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "notes/n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut frames);
         for spelling in SPELLINGS {
             let (read, answer) = read_query(&state, spelling).await;
@@ -18065,8 +18177,14 @@ mod text_safety_tests {
             None,
             "fixture: a file timed before 1970 gives the session no file time"
         );
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         std::fs::remove_file(root.join("n.md")).unwrap();
         drain(&mut frames);
         assert_eq!(
@@ -18519,8 +18637,14 @@ mod text_safety_tests {
         workspace.write_text("n.md", "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        page.push(0, Some(&epoch), vec![update("page", json!([[5]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([[5]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut frames);
         assert_eq!(
             session_text(&state, "n.md"),
@@ -18557,17 +18681,19 @@ mod text_safety_tests {
         let (page, _frames, snapshot) = attach_page(&state, "e.md", "w-page").await;
         let (other, _other_frames, _) = attach_page(&state, "e.md", "w-other").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        let pushed_into = Arc::clone(&workspace);
         let _push = at(
             &workspace.root().join("e.md"),
             Step::MovedAside,
             move || {
-                other
-                    .push(
-                        0,
-                        Some(&epoch),
-                        vec![update("other", json!([[0, "typed"]]))],
-                    )
-                    .unwrap();
+                futures::FutureExt::now_or_never(other.push(
+                    Ok(&pushed_into),
+                    0,
+                    Some(&epoch),
+                    vec![update("other", json!([[0, "typed"]]))],
+                ))
+                .expect("a push answers in one poll")
+                .unwrap();
             },
         );
 
@@ -19268,8 +19394,14 @@ mod text_safety_tests {
         workspace.write_text("o.md", "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "o.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         std::fs::remove_file(root.path().join("o.md")).unwrap();
         let removed = WatchEvent::file(WatchKind::Removed, "o.md", WorkspaceGeneration::default());
         state
@@ -19325,8 +19457,14 @@ mod text_safety_tests {
         workspace.write_text("n.md", "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        page.push(0, Some(&epoch), vec![update("page", json!([[5]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([[5]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut frames);
         assert_eq!(
             (
@@ -19359,8 +19497,14 @@ mod text_safety_tests {
             .unwrap();
         workspace.write_text("live.md", "").unwrap();
         let (page, _frames, _) = attach_page(&state, "live.md", "w1").await;
-        page.push(0, None, vec![update("c1", json!([[0, "typed"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, "typed"]]))],
+        )
+        .await
+        .unwrap();
 
         let (empty, _) = http(&state, "DELETE", "/api/fs/empty.md?if_empty=1", "").await;
         let (filled, filled_body) =
@@ -19747,7 +19891,7 @@ mod text_safety_tests {
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         assert_eq!(snapshot["doc"], "hello");
         let written = finish(put, body, "helloY").await;
-        let answered = push_y_as_collab_does(&page, &mut frames, &epoch, version);
+        let answered = push_y_as_collab_does(&workspace, &page, &mut frames, &epoch, version).await;
         assert_eq!(
             (written, session_text(&state, "n.md").as_str()),
             (StatusCode::CONFLICT, "helloY"),
@@ -19775,8 +19919,14 @@ mod text_safety_tests {
                 .await
                 .unwrap();
             let _frames = page.take_frames();
-            page.push(0, None, vec![update("page", json!([5, [0, "Y"]]))])
-                .unwrap();
+            page.push(
+                Ok(&workspace),
+                0,
+                None,
+                vec![update("page", json!([5, [0, "Y"]]))],
+            )
+            .await
+            .unwrap();
             before
                 .flush_pass(&workspace, &crate::self_writes::SelfWrites::new())
                 .await;
@@ -20134,10 +20284,12 @@ mod text_safety_tests {
                     .unwrap();
                 let frames = page.take_frames();
                 page.push(
+                    Ok(&workspace),
                     0,
                     None,
                     vec![update("c1", json!([4, [0, "peer typed", ""]]))],
                 )
+                .await
                 .unwrap();
                 std::fs::remove_file(root.path().join(path)).unwrap();
                 state
@@ -20279,8 +20431,14 @@ mod text_safety_tests {
                     .await
                     .unwrap();
                 let frames = page.take_frames();
-                page.push(0, None, vec![update("c1", json!([4, [0, " live"]]))])
-                    .unwrap();
+                page.push(
+                    Ok(&workspace),
+                    0,
+                    None,
+                    vec![update("c1", json!([4, [0, " live"]]))],
+                )
+                .await
+                .unwrap();
                 flush_session(page.session(), &workspace, &state.self_writes).await;
                 Box::new((page, frames))
             };
@@ -20354,8 +20512,14 @@ mod text_safety_tests {
             .await
             .unwrap();
         let frames = page.take_frames();
-        page.push(0, None, vec![update("c1", json!([4, [0, " live"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("c1", json!([4, [0, " live"]]))],
+        )
+        .await
+        .unwrap();
         flush_session(page.session(), &workspace, &state.self_writes).await;
         let (tx, put) = put_arriving(&state, "/api/fs/a.md".to_string(), String::new());
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -20481,8 +20645,15 @@ mod text_safety_tests {
                 state.doc_sessions.reconcile_pending(&workspace).await;
                 assert!(page.session().is_removed(), "fixture: removed");
                 let pushed = Arc::clone(&pushed);
+                let workspace = Arc::clone(&workspace);
                 Box::new(move || {
-                    let result = page.push(0, None, vec![update("c1", json!([3, [0, " typed"]]))]);
+                    let result = futures::FutureExt::now_or_never(page.push(
+                        Ok(&workspace),
+                        0,
+                        None,
+                        vec![update("c1", json!([3, [0, " typed"]]))],
+                    ))
+                    .expect("a push answers in one poll");
                     *pushed.lock().unwrap() = Some(result.is_ok());
                     drop((page, frames));
                 })

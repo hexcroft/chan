@@ -1077,7 +1077,16 @@ mod tests {
             "dirty content"
         );
         assert!(matches!(
-            doc.push(1, None, Vec::new()),
+            doc.push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                1,
+                None,
+                Vec::new()
+            )
+            .await,
             Err(crate::doc_sessions::PushError::Closed)
         ));
         assert!(std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
@@ -2445,14 +2454,20 @@ mod tests {
             tokio::spawn(async move { reset(&state, ResetModeView::Everything).await })
         };
         at_close.await.unwrap();
-        let pushed = doc.push(
-            0,
-            None,
-            vec![crate::doc_sessions::changes::UpdateJson {
-                client_id: "c1".into(),
-                changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
-            }],
-        );
+        let pushed = doc
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                0,
+                None,
+                vec![crate::doc_sessions::changes::UpdateJson {
+                    client_id: "c1".into(),
+                    changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
+                }],
+            )
+            .await;
         let drawn = canvas.push(
             vec![serde_json::json!({
                 "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
@@ -2573,14 +2588,20 @@ mod tests {
             tokio::spawn(async move { reset(&state, ResetModeView::Workspace).await })
         };
         at_close.await.unwrap();
-        let pushed = doc.push(
-            0,
-            None,
-            vec![crate::doc_sessions::changes::UpdateJson {
-                client_id: "c1".into(),
-                changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
-            }],
-        );
+        let pushed = doc
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                0,
+                None,
+                vec![crate::doc_sessions::changes::UpdateJson {
+                    client_id: "c1".into(),
+                    changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
+                }],
+            )
+            .await;
         let drawn = canvas.push(
             vec![serde_json::json!({
                 "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
@@ -2626,7 +2647,9 @@ mod tests {
             client_id: "c1".into(),
             changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
         };
-        doc.push(0, None, vec![update(3, "Y")]).unwrap();
+        doc.push(Ok(&workspace), 0, None, vec![update(3, "Y")])
+            .await
+            .unwrap();
         let records = workspace.paths().editor_sessions.join("v1/documents");
         std::fs::create_dir_all(&records).unwrap();
         drop(workspace);
@@ -2646,7 +2669,17 @@ mod tests {
         let closed = std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
             serde_json::from_str::<serde_json::Value>(&frame).unwrap()["type"] == "closed"
         });
-        let pushed = doc.push(1, None, vec![update(4, "Z")]);
+        let pushed = doc
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                1,
+                None,
+                vec![update(4, "Z")],
+            )
+            .await;
         mode(&root, 0o755);
         mode(&records, 0o755);
         if privileged {
@@ -2844,6 +2877,7 @@ mod tests {
             .unwrap();
         let _frames = page.take_frames();
         page.push(
+            Ok(&workspace),
             0,
             None,
             vec![crate::doc_sessions::changes::UpdateJson {
@@ -2851,6 +2885,7 @@ mod tests {
                 changes: serde_json::from_value(changes).unwrap(),
             }],
         )
+        .await
         .unwrap();
         before
             .flush_pass(&workspace, &crate::self_writes::SelfWrites::new())
@@ -3537,10 +3572,14 @@ mod tests {
             .unwrap();
         let _frames = doc.take_frames();
         drop(workspace);
-        let push = |doc: &crate::doc_sessions::DocAttachHandle| {
+        let push = async |doc: &crate::doc_sessions::DocAttachHandle| {
             let view = doc.session().http_read_view();
             let end = view.content.encode_utf16().count();
             doc.push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
                 view.authority_version,
                 None,
                 vec![crate::doc_sessions::changes::UpdateJson {
@@ -3548,8 +3587,9 @@ mod tests {
                     changes: serde_json::from_value(serde_json::json!([end, [0, "!"]])).unwrap(),
                 }],
             )
+            .await
         };
-        let refused = |pushed: Result<(), crate::doc_sessions::PushError>, when: &str| {
+        let refused = |pushed: Result<u64, crate::doc_sessions::PushError>, when: &str| {
             assert!(
                 matches!(pushed, Err(crate::doc_sessions::PushError::Resetting)),
                 "a push {when} answered {pushed:?}"
@@ -3559,23 +3599,38 @@ mod tests {
         let first = removal_hold(&state).await;
         let second = removal_hold(&state).await;
         drop(first);
-        refused(push(&doc), "after one of two removals' holds ended");
+        refused(push(&doc).await, "after one of two removals' holds ended");
         drop(second);
-        assert!(push(&doc).is_ok(), "a push with no holder left was refused");
+        assert!(
+            push(&doc).await.is_ok(),
+            "a push with no holder left was refused"
+        );
 
         let hold = removal_hold(&state).await;
         let reset = EditorFreeze::new(&state);
         drop(hold);
-        refused(push(&doc), "after a removal's hold ended inside a reset");
+        refused(
+            push(&doc).await,
+            "after a removal's hold ended inside a reset",
+        );
         drop(reset);
-        assert!(push(&doc).is_ok(), "a push with no holder left was refused");
+        assert!(
+            push(&doc).await.is_ok(),
+            "a push with no holder left was refused"
+        );
 
         let reset = EditorFreeze::new(&state);
         let hold = removal_hold(&state).await;
         drop(reset);
-        refused(push(&doc), "after a reset ended inside a removal's hold");
+        refused(
+            push(&doc).await,
+            "after a reset ended inside a removal's hold",
+        );
         drop(hold);
-        assert!(push(&doc).is_ok(), "a push with no holder left was refused");
+        assert!(
+            push(&doc).await.is_ok(),
+            "a push with no holder left was refused"
+        );
     }
 
     /// An Everything reset wipes the drafts, which hold text that exists
@@ -3706,6 +3761,7 @@ mod tests {
             .unwrap();
         let _ = canvas.take_frames();
         doc.push(
+            Ok(&workspace),
             0,
             None,
             vec![crate::doc_sessions::changes::UpdateJson {
@@ -3713,6 +3769,7 @@ mod tests {
                 changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
             }],
         )
+        .await
         .unwrap();
         canvas
             .push(

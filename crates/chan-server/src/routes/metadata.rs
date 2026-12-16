@@ -2425,14 +2425,20 @@ mod tests {
         install_test_session_close_gate(&state.workspace_root, entered, released);
         let importing = tokio::spawn(import(state.clone(), test.archive.clone()));
         at_close.await.unwrap();
-        let pushed = doc.push(
-            0,
-            None,
-            vec![crate::doc_sessions::changes::UpdateJson {
-                client_id: "c1".into(),
-                changes: serde_json::from_value(serde_json::json!([5, [0, "Y"]])).unwrap(),
-            }],
-        );
+        let pushed = doc
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                0,
+                None,
+                vec![crate::doc_sessions::changes::UpdateJson {
+                    client_id: "c1".into(),
+                    changes: serde_json::from_value(serde_json::json!([5, [0, "Y"]])).unwrap(),
+                }],
+            )
+            .await;
         let drawn = canvas.push(
             vec![serde_json::json!({
                 "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
