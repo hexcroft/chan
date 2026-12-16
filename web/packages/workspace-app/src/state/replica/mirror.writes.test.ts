@@ -949,6 +949,175 @@ describe("a split composition beside text a change only inserts or deletes", () 
   }
 });
 
+describe("a searched piece of a split composition never takes text the change keeps from elsewhere", () => {
+  /// `nika` composed and pushed on `text`, and a peer's `b\nx` inserted
+  /// between `ni` and `ka`.
+  function split(text: string): Composing {
+    const { v, updates } = pushed("nika", text);
+    echo(v.hub, updates);
+    peerUpdate(v.hub, ChangeSet.of({ from: 3, insert: "b\nx" }, text.length + 4));
+    return v;
+  }
+
+  // On `ayka`, T is `anib\nxkayka`. `anYib\nZyka` replaces `xka` with
+  // `Z` and keeps the peer's `yka`: its one `ka` is that kept text, so the
+  // composition's `ka` has no place and the line replaces it. In
+  // `anYib\nZkaWyka` the replacement holds a `ka` of its own, and the
+  // composition is kept there.
+  for (const [then, change] of PEER_LINES) {
+    for (const [line, committed, cancelled] of [
+      ["anYib\nZyka", `a${J}Yb\nZyka`, "aYb\nZyka"],
+      ["anYib\nZkaWyka", `a${J}Yb\nZWyka`, "aYb\nZWyka"],
+    ] as const) {
+      for (const [ending, commit, expected] of [["commit", J, committed], ["cancel", "", cancelled]] as const) {
+        test(`${JSON.stringify(line)} by ${then} leaves the peer's ka alone: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+          const v = split("ayka");
+          expect(v.hub.text()).toBe("anib\nxkayka");
+          change(v.hub, line);
+          expect(v.hub.text()).toBe(line);
+          await end(v, 1, 5, commit);
+          expectInStep(v.hub, expected);
+        });
+      }
+    }
+  }
+
+  // On `ay`, a peer's `b\nkax` between `ni` and `ka` gives `anib\nkaxkay`.
+  // `anYib\nkaZkaWy` keeps the peer's `ka` and holds a `ka` of its own
+  // after it: the composition is kept at the second.
+  for (const [then, change] of PEER_LINES) {
+    for (const [ending, commit, expected] of [["commit", J, `a${J}Yb\nkaZWy`], ["cancel", "", "aYb\nkaZWy"]] as const) {
+      test(`"anYib\\nkaZkaWy" by ${then} leaves the peer's ka alone: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+        const { v, updates } = pushed("nika", "ay");
+        echo(v.hub, updates);
+        peerUpdate(v.hub, ChangeSet.of({ from: 3, insert: "b\nkax" }, 6));
+        expect(v.hub.text()).toBe("anib\nkaxkay");
+        change(v.hub, "anYib\nkaZkaWy");
+        expect(v.hub.text()).toBe("anYib\nkaZkaWy");
+        await end(v, 1, 5, commit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+
+  // On `ay`, with a second view composing `ka` after `y`, T is again
+  // `anib\nxkayka`, and the kept `ka` is that composition's: the first
+  // view's end leaves it, and the second's end replaces it.
+  for (const [then, change] of PEER_LINES) {
+    for (const [first, firstCommit, between, second, secondCommit, expected] of [
+      ["cancel", "", "aYb\nZyka", "cancel", "", "aYb\nZy"],
+      ["commit", J, `a${J}Yb\nZyka`, "cancel", "", `a${J}Yb\nZy`],
+      ["cancel", "", "aYb\nZyka", "commit", "KA", "aYb\nZyKA"],
+    ] as const) {
+      test(`"anYib\\nZyka" by ${then} leaves another view's ka to it: the first view's ${first} gives ${JSON.stringify(between)}, then the second's ${second} ${JSON.stringify(expected)}`, async () => {
+        const v = split("ay");
+        const other = composedElsewhere(v.hub, 9, "ka");
+        expect(v.hub.text()).toBe("anib\nxkayka");
+        change(v.hub, "anYib\nZyka");
+        expect(v.hub.text()).toBe("anYib\nZyka");
+        await end(v, 1, 5, firstCommit);
+        expect(v.hub.text()).toBe(between);
+        await end(other, 9, 11, secondCommit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+});
+
+describe("two views composing in one line, one composition kept and the other with no place", () => {
+  // On `xna`, one view composes `k` at 1 and another `a` at 3: T is
+  // `xknaa`. `xakna` replaces `kna` with `akn` and keeps the line's own
+  // last `a`. The first view's `k` is found once, in the text the line
+  // inserts, and kept there; the second's `a` is found after it only on
+  // that kept `a`, so it has no place and the line replaces it whole:
+  // neither end deletes the line's `a`, and the second view's commit lands
+  // beside it.
+  for (const [then, change] of PEER_LINES) {
+    for (const [first, firstCommit, between, second, secondCommit, expected] of [
+      ["cancel", "", "xana", "cancel", "", "xana"],
+      ["commit", J, `xa${J}na`, "cancel", "", `xa${J}na`],
+      ["cancel", "", "xana", "commit", "A", "xanAa"],
+      ["commit", J, `xa${J}na`, "commit", "A", `xa${J}nAa`],
+    ] as const) {
+      test(`"xakna" by ${then} keeps the line's a: the first view's ${first} gives ${JSON.stringify(between)}, then the second's ${second} ${JSON.stringify(expected)}`, async () => {
+        const { v, updates } = pushed("k", "xna");
+        echo(v.hub, updates);
+        const other = composedElsewhere(v.hub, 3, "a");
+        expect(v.hub.text()).toBe("xknaa");
+        change(v.hub, "xakna");
+        expect(v.hub.text()).toBe("xakna");
+        await end(v, 1, 2, firstCommit);
+        expect(v.hub.text()).toBe(between);
+        await end(other, 3, 4, secondCommit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+});
+
+describe("two views composing on one line, one composition the update leaves whole", () => {
+  // On `\n`, one view composes `a` at 1 and another `k` at 2: T is `\nak`.
+  // `akx\naZ` inserts `akx` in the first line, keeps the second line's `a`
+  // and replaces its `k` with `Z`; no line of one text is a line of the
+  // other, so the update is one hunk over both lines. The first view's `a`
+  // stays where the update keeps it, and the second's `k`, found only
+  // before it, has no place, so the second line replaces it: neither end
+  // touches the first line's `akx`, and the second view's commit lands
+  // beside `Z`.
+  for (const [then, change] of PEER_LINES) {
+    for (const [first, firstCommit, between, second, secondCommit, expected] of [
+      ["cancel", "", "akx\nZ", "cancel", "", "akx\nZ"],
+      ["commit", J, `akx\n${J}Z`, "cancel", "", `akx\n${J}Z`],
+      ["cancel", "", "akx\nZ", "commit", "K", "akx\nZK"],
+      ["commit", J, `akx\n${J}Z`, "commit", "K", `akx\n${J}ZK`],
+    ] as const) {
+      test(`"akx\\naZ" by ${then} keeps the first line's akx: the first view's ${first} gives ${JSON.stringify(between)}, then the second's ${second} ${JSON.stringify(expected)}`, async () => {
+        const { v, updates } = pushed("a", "\n");
+        echo(v.hub, updates);
+        const other = composedElsewhere(v.hub, 2, "k");
+        expect(v.hub.text()).toBe("\nak");
+        change(v.hub, "akx\naZ");
+        expect(v.hub.text()).toBe("akx\naZ");
+        await end(v, 1, 2, firstCommit);
+        expect(v.hub.text()).toBe(between);
+        await end(other, 2, 3, secondCommit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+});
+
+describe("two views composing in two lines, one composition the update deletes part of", () => {
+  // On `xx\nn\n`, one view composes `ak` at 1 and another `n` at 6: T is
+  // `xakx\nnn\n`. `kx\nkx\nn` deletes `xa`, keeps `kx`, replaces the
+  // second line's `nn` with `kx` and inserts `n` at the end; no line of one
+  // text is a line of the other, so the update is one hunk over all three
+  // lines. The first view's `k` stays its preedit where the update keeps
+  // it, so its end replaces exactly that `k`, and the second's `n` is
+  // found once, in the `n` the update inserts, and kept there.
+  for (const [then, change] of PEER_LINES) {
+    for (const [first, firstCommit, between, second, secondCommit, expected] of [
+      ["cancel", "", "x\nkx\nn", "cancel", "", "x\nkx\n"],
+      ["commit", J, `${J}x\nkx\nn`, "cancel", "", `${J}x\nkx\n`],
+      ["cancel", "", "x\nkx\nn", "commit", "N", "x\nkx\nN"],
+      ["commit", J, `${J}x\nkx\nn`, "commit", "N", `${J}x\nkx\nN`],
+    ] as const) {
+      test(`"kx\\nkx\\nn" by ${then} keeps the first view's k its preedit: the first view's ${first} gives ${JSON.stringify(between)}, then the second's ${second} ${JSON.stringify(expected)}`, async () => {
+        const { v, updates } = pushed("ak", "xx\nn\n");
+        echo(v.hub, updates);
+        const other = composedElsewhere(v.hub, 6, "n");
+        expect(v.hub.text()).toBe("xakx\nnn\n");
+        change(v.hub, "kx\nkx\nn");
+        expect(v.hub.text()).toBe("kx\nkx\nn");
+        await end(v, 1, 3, firstCommit);
+        expect(v.hub.text()).toBe(between);
+        await end(other, 6, 7, secondCommit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+});
+
 describe("a whole-line update whose text tells no preedit occurrence apart", () => {
   // The preedit's text twice in the new line, or gone from it with only its
   // middle replaced: the update replaces the whole preedit, so the commit

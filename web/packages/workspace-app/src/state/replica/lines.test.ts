@@ -697,6 +697,242 @@ describe("a split composition beside text a change only inserts or deletes", () 
   });
 });
 
+describe("a searched piece of a split composition and text the change keeps from elsewhere", () => {
+  // `ni` at [1, 3) and `ka` at [6, 8) of one composition in
+  // `anib\nxkayka`; the second line's change keeps `yka` from [8, 11).
+  const FROM = "anib\nxkayka";
+  const SPLIT = tagged("c", [1, 3], [6, 8]);
+
+  test("a piece found only in kept text has no place, and the hunk around it replaces it", () => {
+    const change = textChange(FROM, "anYib\nZyka", SPLIT);
+    expect(change.toJSON()).toEqual([2, [0, "Y"], 3, [3, "Z"], 3]);
+    expect(change.apply(doc(FROM)).toString()).toBe("anYib\nZyka");
+    expect(cancelled(FROM, change, SPLIT)).toBe("aYb\nZyka");
+  });
+
+  test("kept text that is another composition's is not taken either", () => {
+    const other = tagged("c2", [9, 11]);
+    const change = textChange(FROM, "anYib\nZyka", [...SPLIT, ...other]);
+    expect(change.toJSON()).toEqual([2, [0, "Y"], 3, [3, "Z"], 3]);
+    expect(cancelled(FROM, change, SPLIT)).toBe("aYb\nZyka");
+    expect(cancelled(FROM, change, other)).toBe("anYib\nZy");
+  });
+
+  test("a piece found once in inserted text is kept there, though kept text holds it too", () => {
+    const change = textChange(FROM, "anYib\nZkaWyka", SPLIT);
+    expect(change.toJSON()).toEqual([2, [0, "Y"], 3, [1, "Z"], 2, [0, "W"], 3]);
+    expect(change.apply(doc(FROM)).toString()).toBe("anYib\nZkaWyka");
+    expect(cancelled(FROM, change, SPLIT)).toBe("aYb\nZWyka");
+  });
+
+  test("a piece found once in inserted text after kept text that holds it is kept there", () => {
+    // `ni` at [1, 3) and `ka` at [8, 10) in `anib\nkaxkay`; the second
+    // line's change keeps the peer's `ka` at its start.
+    const from = "anib\nkaxkay";
+    const spans = tagged("c", [1, 3], [8, 10]);
+    const change = textChange(from, "anYib\nkaZkaWy", spans);
+    expect(change.toJSON()).toEqual([2, [0, "Y"], 5, [1, "Z"], 2, [0, "W"], 1]);
+    expect(change.apply(doc(from)).toString()).toBe("anYib\nkaZkaWy");
+    expect(cancelled(from, change, spans)).toBe("aYb\nkaZWy");
+  });
+});
+
+describe("two compositions one change meets, one kept and one with no place", () => {
+  // `k` at [0, 1) and `a` at [2, 3) of two compositions in `knaa`. The
+  // change without preedits replaces `kna` with `akn` and keeps the last
+  // `a`. `k` is found once, in the text that change inserts, and kept
+  // there; `a` is found after it only on that kept `a`, so it has no place.
+  // The text after the kept `k`, `naa` to `na`, changed alone would keep
+  // `a` on the last `a`, and a cancel of it would delete that one.
+  const FROM = "knaa";
+  const FIRST = tagged("c0", [0, 1]);
+  const SECOND = tagged("c1", [2, 3]);
+
+  test("a composition that cannot be placed is replaced where the whole change meets it, even where the text between kept pieces alone would keep it", () => {
+    expect(textChange(FROM, "akna").toJSON()).toEqual([[3, "akn"], 1]);
+    const change = textChange(FROM, "akna", [...FIRST, ...SECOND]);
+    expect(change.toJSON()).toEqual([[0, "a"], 2, [2, "a"]]);
+    expect(change.apply(doc(FROM)).toString()).toBe("akna");
+    expect(cancelled(FROM, change, SECOND)).toBe("akna");
+    expect(cancelled(FROM, change, FIRST)).toBe("ana");
+  });
+});
+
+describe("a composition the change leaves whole beside one it replaces", () => {
+  // `a` at [1, 2) and `k` at [2, 3) of two compositions in `\nak`. The
+  // change without preedits inserts `ak` in the first line, keeps the
+  // second line's `a` and replaces its `k` with `Z`. The `k` that change
+  // inserts lies before the kept `a`, so `k` has no place after it and the
+  // second line replaces it. Placed there, the text before it, `\na` to
+  // `a`, changed alone would keep `a` on the `a` the first line inserts.
+  const FROM = "\nak";
+  const LEFT = tagged("c1", [1, 2]);
+  const HIT = tagged("c0", [2, 3]);
+
+  test("a span the whole change leaves whole stays where that change puts it, and no composition is placed across it", () => {
+    expect(textChange(FROM, "ak\naZ").toJSON()).toEqual([[0, "ak"], 2, [1, "Z"]]);
+    const change = textChange(FROM, "ak\naZ", [...LEFT, ...HIT]);
+    expect(change.toJSON()).toEqual([[0, "ak"], 2, [1, "Z"]]);
+    expect(change.apply(doc(FROM)).toString()).toBe("ak\naZ");
+    expect(cancelled(FROM, change, LEFT)).toBe("ak\nZ");
+    expect(cancelled(FROM, change, HIT)).toBe("ak\naZ");
+  });
+});
+
+describe("a composition the whole change deletes from beside one it places", () => {
+  test("a piece the whole change deletes is deleted, not kept by the text between kept pieces on a character that change keeps", () => {
+    // `\n` at [1, 2) and `k` at [3, 4) of one composition in `a\n\nkn`,
+    // and `n` at [4, 5) of another. The change without preedits deletes
+    // `a\n`, so the first has no place, keeps the second `\n`, and replaces
+    // `kn` with `na`, in which the other `n` is found once and kept. The
+    // text before it, `a\n\nk` to `\n`, changed alone would keep the first
+    // `\n` on the kept one.
+    const from = "a\n\nkn";
+    const first = tagged("c0", [1, 2], [3, 4]);
+    const second = tagged("c1", [4, 5]);
+    expect(textChange(from, "\nna").toJSON()).toEqual([[2], 1, [2, "na"]]);
+    const change = textChange(from, "\nna", [...first, ...second]);
+    expect(change.toJSON()).toEqual([[4, "", ""], 1, [0, "a"]]);
+    expect(change.apply(doc(from)).toString()).toBe("\nna");
+    expect(cancelled(from, change, first)).toBe("\nna");
+    expect(cancelled(from, change, second)).toBe("\na");
+  });
+
+  test("a span the whole change deletes part of keeps the rest as a preedit where that change puts it", () => {
+    // `ak` at [1, 3) of one composition in `xakx\nnn\n`, and the second
+    // line's last `n`, at [6, 7), of another. The change without preedits
+    // deletes `xa`, keeps `kx`, and replaces the second line's `nn` with
+    // `kx` and inserts `n` at the end, in which the other `n` is found once
+    // and kept. The `k` left of `ak` stays where that change keeps it, and
+    // a cancel deletes exactly it.
+    const from = "xakx\nnn\n";
+    const first = tagged("c0", [1, 3]);
+    const second = tagged("c1", [6, 7]);
+    expect(textChange(from, "kx\nkx\nn").toJSON()).toEqual([[2], 3, [2, "kx"], 1, [0, "n"]]);
+    const change = textChange(from, "kx\nkx\nn", [...first, ...second]);
+    expect(change.toJSON()).toEqual([[2], 3, [1, "kx", ""], 1, [1]]);
+    expect(change.apply(doc(from)).toString()).toBe("kx\nkx\nn");
+    expect(cancelled(from, change, first)).toBe("x\nkx\nn");
+    expect(cancelled(from, change, second)).toBe("kx\nkx\n");
+  });
+});
+
+describe("one to three compositions over random texts", () => {
+  // The change without preedits cuts each span at every point where it
+  // only inserts and at both ends of every run it only deletes. A piece it
+  // touches nowhere stays a preedit where that change puts it, and no
+  // placement crosses it; a piece it only deletes is deleted. Each
+  // composition that change replaces is placed or not: a placed one's
+  // spans stand where the placement put them, in text that change inserts
+  // or their own, and the change replaces whole every other piece it
+  // touches where that change meets it, between kept pieces as elsewhere.
+  // So a character that change keeps in a piece no replacement meets is
+  // kept where it keeps it, and every span the change keeps stands where a
+  // placement put it or where the change without preedits puts it.
+
+  type TaggedSpan = { from: number; to: number; composition: string };
+
+  /// Spans of `a` from one to three compositions, two spans of one
+  /// composition at least one character apart; spans of two compositions
+  /// may touch.
+  function randomSpans(next: () => number, a: string): TaggedSpan[] {
+    const count = 1 + Math.floor(next() * 3);
+    const spans: TaggedSpan[] = [];
+    for (let at = Math.floor(next() * 2); at < a.length && spans.length < 4;) {
+      const to = Math.min(a.length, at + 1 + Math.floor(next() * 2));
+      const composition = `c${Math.floor(next() * count)}`;
+      const last = spans[spans.length - 1];
+      if (last !== undefined && last.to === at && last.composition === composition) {
+        at += 1;
+        continue;
+      }
+      spans.push({ from: at, to, composition });
+      at = to + Math.floor(next() * 3);
+    }
+    return spans;
+  }
+
+  /// `a` with characters deleted, replaced and inserted at random.
+  function edited(next: () => number, a: string, pieces: string): string {
+    const piece = (): string => pieces[Math.floor(next() * pieces.length)]!;
+    let out = "";
+    for (const c of a) {
+      if (next() < 0.2) out += piece();
+      const roll = next();
+      if (roll < 0.2) continue;
+      out += roll < 0.35 ? piece() : c;
+    }
+    return next() < 0.3 ? out + piece() + piece() : out;
+  }
+
+  /// Where in the new text `change` keeps each character of the old.
+  function keptAt(change: ChangeSet): Map<number, number> {
+    const at = new Map<number, number>();
+    change.iterGaps((posA, posB, length) => {
+      for (let j = 0; j < length; j += 1) at.set(posA + j, posB + j);
+    });
+    return at;
+  }
+
+  /// The first span of `a` that `change` breaks, described; null when
+  /// there is none. A character the change without preedits keeps, in a
+  /// piece of its span that no hunk of that change replacing text meets,
+  /// must be kept where that change keeps it, and a span `change` leaves
+  /// whole must stand on no character that change keeps from outside it.
+  function claimed(a: string, b: string, change: ChangeSet, spans: readonly TaggedSpan[]): string | null {
+    const plain = textChange(a, b);
+    const plainAt = keptAt(plain);
+    const changeAt = keptAt(change);
+    const keptFrom = new Map([...plainAt].map(([posA, posB]) => [posB, posA]));
+    const hunks: Array<[number, number, number, number]> = [];
+    plain.iterChanges((fromA, toA, fromB, toB) => hunks.push([fromA, toA, fromB, toB]));
+    const cuts = new Set<number>();
+    for (const [fromA, toA, fromB, toB] of hunks) {
+      if (fromA === toA) cuts.add(fromA);
+      else if (fromB === toB) for (const c of [fromA, toA]) cuts.add(c);
+    }
+    const breach = (what: string): string => `${JSON.stringify(a)} to ${JSON.stringify(b)} with ${JSON.stringify(spans)}: ${what}`;
+    for (const s of spans) {
+      for (let x = s.from; x < s.to; x += 1) {
+        if (!plainAt.has(x)) continue;
+        let lo = x;
+        while (lo > s.from && !cuts.has(lo)) lo -= 1;
+        let hi = x + 1;
+        while (hi < s.to && !cuts.has(hi)) hi += 1;
+        if (hunks.some(([fromA, toA, fromB, toB]) => fromA < toA && fromB < toB && fromA < hi && toA > lo)) continue;
+        if (changeAt.get(x) !== plainAt.get(x)) return breach(`${x} of [${s.from}, ${s.to}) is kept at ${changeAt.get(x)}, not ${plainAt.get(x)}`);
+      }
+      let touched = false;
+      change.iterChanges((fromA, toA) => {
+        if (fromA < s.to && toA > s.from) touched = true;
+      });
+      if (touched) continue;
+      for (let x = s.from; x < s.to; x += 1) {
+        const y = keptFrom.get(change.mapPos(x, 1));
+        if (y !== undefined && (y < s.from || y >= s.to)) return breach(`[${s.from}, ${s.to}) stands on ${y}`);
+      }
+    }
+    return null;
+  }
+
+  test("the change gives the new text, keeps where the change without preedits keeps it each character of a span in a piece no replacement meets, and keeps no span on a character that change keeps from elsewhere", () => {
+    const next = seeded(0x6b61);
+    const PIECES = "akn\n";
+    let found: string | null = null;
+    for (let round = 0; round < 6000 && found === null; round += 1) {
+      let a = "";
+      const n = 3 + Math.floor(next() * 8);
+      for (let i = 0; i < n; i += 1) a += PIECES[Math.floor(next() * PIECES.length)];
+      const b = edited(next, a, PIECES);
+      const spans = randomSpans(next, a);
+      const change = textChange(a, b, spans);
+      expect(change.apply(doc(a)).toString()).toBe(b);
+      found = claimed(a, b, change, spans);
+    }
+    expect(found).toBeNull();
+  });
+});
+
 describe("deletesOnly", () => {
   test("is true for deletions and an empty change and false once a hunk inserts", () => {
     expect(deletesOnly(ChangeSet.of([{ from: 0, to: 2 }, { from: 3, to: 4 }], 5))).toBe(true);
