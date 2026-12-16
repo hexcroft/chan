@@ -349,29 +349,14 @@ pub(crate) fn open_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Resul
                 | OFlags::CLOEXEC,
         )
     }
-    // The look by name does not follow a link, and the handle is then
-    // checked to be what it saw.
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let dir = match dir_at(parent, leaf) {
-            Ok(Some(now)) if now == node => match parent.open_dir(leaf) {
-                Ok(dir) => dir,
-                // The name lost its directory between the look and the open.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    return Ok(None)
-                }
-                Err(error) => return Err(error),
-            },
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        Ok((dir_node(&dir)? == node).then_some(dir))
+        windows::open_dir(parent, leaf, node)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (parent, leaf, node);
+        Err(unsupported())
     }
 }
 
@@ -465,7 +450,8 @@ mod windows {
     use windows_sys::Win32::Storage::FileSystem::{
         FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
     };
 
     /// `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`.
@@ -549,6 +535,42 @@ mod windows {
         let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         let reparse = info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
         Ok((directory && !reparse).then(|| node(&info)))
+    }
+
+    /// Open `leaf` in `parent` once, without following a reparse point, and
+    /// keep that handle as the [`Dir`] when it is the directory `node`, read
+    /// from the handle itself: a reparse point, anything that is not a
+    /// directory, another directory and an absent name are `Ok(None)`. The
+    /// open asks what `cap_std`'s own directory open asks, read access,
+    /// `FILE_FLAG_BACKUP_SEMANTICS` and sharing of read and write only, so
+    /// the handle serves a `Dir` as one from `Dir::open_dir` does.
+    /// `FILE_SHARE_DELETE` is withheld, as `cap_std` withholds it, so the
+    /// directory cannot be renamed or removed while it is held: `cap_std`
+    /// carries out operations below a directory handle through the handle's
+    /// path, and [`crate::no_replace::handle_path`] names what is below it
+    /// the same way, so that path must keep naming this directory.
+    pub(super) fn open_dir(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Result<Option<Dir>> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let mut path = crate::no_replace::handle_path(parent)?;
+        path.push(leaf);
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path);
+        let file = match opened {
+            Ok(file) => file,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        };
+        Ok((dir_of(&file)? == Some(node)).then(|| Dir::from_std_file(file)))
     }
 
     /// Open `leaf` in `parent` as [`open`] does and read the identity of the
