@@ -42,6 +42,7 @@ pub mod fs_ops;
 pub mod graph;
 pub mod graph_normalize;
 pub mod index;
+pub mod journal_frames;
 pub mod library;
 pub mod lock;
 pub mod markdown;
