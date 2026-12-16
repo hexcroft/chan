@@ -16217,6 +16217,76 @@ mod tests {
                 }
             }
         }
+
+        /// A clean or removed record beside a journal of its own id, which no
+        /// writer leaves there, whether the journal replays, holds content
+        /// damage or has its framing damaged after the frames it replays:
+        /// the open and an attach each keep a copy of exactly the journal
+        /// before they sweep the pair, and build nothing from it.
+        #[tokio::test]
+        async fn both_loaders_keep_a_settled_records_own_journal_before_they_sweep_the_pair() {
+            let record = |state: RecoveryState| {
+                record_of(
+                    "a.md",
+                    "record text",
+                    "record text",
+                    TEXT_WRITE_LIMIT,
+                    state,
+                )
+            };
+            let texts = ["record text!", "record text!!", "record text!!!"];
+            for state in [RecoveryState::Clean, RecoveryState::Removed] {
+                let replays = journal_of(&record(state.clone()), &texts).0;
+                let mut content = journal_of(&record(state.clone()), &texts[..1]).0;
+                content.extend(
+                    chan_workspace::journal_frames::frame(br#"{"k":"later","version":2}"#).unwrap(),
+                );
+                let (mut damaged, starts) = journal_of(&record(state.clone()), &texts);
+                damaged[starts[1] + 14] ^= 0x01;
+                for (kind, bytes) in [
+                    ("replays", replays),
+                    ("content damage", content),
+                    ("damaged after", damaged),
+                ] {
+                    for open in [true, false] {
+                        let label = format!("{state:?}, {kind}, open: {open}");
+                        let fx = fixture(&[("a.md", "file text")]);
+                        put_pair(&fx, &record(state.clone()), Some(&bytes));
+                        let registry = Arc::new(DocRegistry::new());
+                        let served = if open {
+                            load_on_blocking(&registry, &fx.workspace).await;
+                            registry
+                                .get("a.md")
+                                .map(|session| session.authority_view().0)
+                                .ok_or_else(|| "no session".to_string())
+                        } else {
+                            attached_text(&registry, &fx.workspace, "a.md").await
+                        };
+                        let expected = if open {
+                            Err("no session".to_string())
+                        } else {
+                            Ok("file text".to_string())
+                        };
+                        assert_eq!(served, expected, "{label}");
+                        assert_eq!(
+                            pair_at(&fx, "a.md"),
+                            (false, false),
+                            "{label}: the pair is swept"
+                        );
+                        let kept = fx
+                            .workspace
+                            .paths()
+                            .editor_sessions
+                            .join("unusable/documents/a.md.journal");
+                        assert_eq!(
+                            (std::fs::read(kept).ok(), set_aside(&fx)),
+                            (Some(bytes.clone()), vec!["a.md.journal".to_string()]),
+                            "{label}: a copy of exactly the journal is kept"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // ---- the record slot: what each outcome leaves, and who reads it -----

@@ -517,10 +517,12 @@ pub(crate) fn list(workspace: &Workspace, kind: RecoveryKind) -> Result<Vec<Stri
 /// and drawings, as every open sweeps them: a clean or removed record, and
 /// an older release's skipped marker, which that release left behind. What
 /// cannot be read or used, and every dirty or conflicted record, stays. A
-/// document's void journal left alone is removed, and so is the journal
-/// beside a record this sweeps, once the record's removal is `Done`, unless
-/// its framing is damaged: nothing here preserves one, so a damaged journal
-/// stays for a load to set aside.
+/// document's void journal left alone is removed, and so is a void journal
+/// beside a record this sweeps, once the record's removal is `Done`. A
+/// journal of the record's own id is kept by a verified copy before its
+/// record is removed, and removed after it; where the copy is not `Done`
+/// the whole pair stays. A damaged journal of another id stays for a load to
+/// preserve.
 ///
 /// The step a forget's guard runs under the workspace's writer lock before
 /// it looks at the store
@@ -562,20 +564,31 @@ pub fn settle_recovery_records(store: &SidecarStore) {
 }
 
 /// [`settle_recovery_records`] for a document's `path`: its record when it
-/// holds no text a file lacks, and then its journal unless that is damaged;
-/// a void journal alone.
+/// holds no text a file lacks, and then its journal when that is void or
+/// kept; a void journal alone. A journal of the record's own id
+/// ([`kept_beside_settled`]) is kept first, by a verified copy as a load
+/// keeps it, and a copy that is not `Done` leaves the whole pair where it
+/// is. A damaged journal of another id stays for a load to preserve.
 fn settle_pair(store: &SidecarStore, path: &str) {
     let (record, journal) = match read_pair_in(store, path) {
         Ok(Pair::Alone(Lone::Void)) => (false, true),
         Ok(Pair::Skipped(lone)) => (true, lone == Some(Lone::Void)),
-        Ok(Pair::Record { record, journal }) if settled(&record) => (
-            true,
-            match journal {
-                Beside::Void => true,
-                Beside::Replayed(head) => !head.damaged_after,
-                Beside::None | Beside::Damaged | Beside::ContentDamage(_) => false,
-            },
-        ),
+        Ok(Pair::Record { record, journal }) if settled(&record) => {
+            match kept_beside_settled(&journal) {
+                Some(reason) => {
+                    if let Err(error) = keep_journal(store, path, reason) {
+                        tracing::warn!(
+                            path,
+                            %error,
+                            "a journal beside a settled document recovery record could not be kept; the pair stays"
+                        );
+                        return;
+                    }
+                    (true, true)
+                }
+                None => (true, matches!(journal, Beside::Void)),
+            }
+        }
         _ => return,
     };
     let removed = |rel: Result<String, ChanError>| {
@@ -605,6 +618,21 @@ fn settled(record: &RecoveryRecord) -> bool {
         record.lifecycle,
         RecoveryState::Clean | RecoveryState::Removed
     )
+}
+
+/// Why `journal`, beside a record that holds nothing unwritten, is kept by a
+/// verified copy before anything sweeps the pair: it names the record's own
+/// id, which no writer leaves beside such a record, so it may hold batches
+/// nobody else has, whether it replays, holds content damage or has its
+/// framing damaged after the frames it replays. `None` for no journal and
+/// for one that is not the record's.
+fn kept_beside_settled(journal: &Beside) -> Option<&str> {
+    match journal {
+        Beside::Replayed(head) if head.damaged_after => Some(JOURNAL_DAMAGED),
+        Beside::Replayed(_) => Some(JOURNAL_BESIDE_SETTLED),
+        Beside::ContentDamage(reason) => Some(reason),
+        Beside::None | Beside::Void | Beside::Damaged => None,
+    }
 }
 
 /// A record this reader cannot use, set aside in its store.
@@ -786,17 +814,19 @@ fn unsettled_in(store: &SidecarStore, kind: RecoveryKind) -> Unsettled {
 /// Whether a document's pair at `path` holds text a file lacks or an
 /// artifact, adding to `found` what it is and where: a dirty or conflicted
 /// record, a record this reader cannot use (set aside here, or named where it
-/// is when that fails), a journal alone that is not void, a journal whose
-/// framing is damaged beside a record that holds no text, and either file
-/// when it cannot be read or is not a regular file.
+/// is when that fails), a journal alone that is not void, beside a record
+/// that holds no text a journal whose framing is damaged or one of the
+/// record's own id ([`kept_beside_settled`]), which stays named until a copy
+/// of it is made and the pair swept, and either file when it cannot be read
+/// or is not a regular file.
 fn pair_unsettled(store: &SidecarStore, path: &str, found: &mut Unsettled) -> bool {
     let dir = records_dir(RecoveryKind::Document);
     let place = |file: &str| store.root().join(format!("{dir}/{path}.{file}"));
-    let damaged_journal = |found: &mut Unsettled| {
+    let held_journal = |found: &mut Unsettled, reason: &str| {
         found.unusable.push(UnusableRecord {
             path: path.to_string(),
             record: place("journal"),
-            reason: JOURNAL_DAMAGED.to_string(),
+            reason: reason.to_string(),
         });
     };
     match read_pair_in(store, path) {
@@ -804,19 +834,18 @@ fn pair_unsettled(store: &SidecarStore, path: &str, found: &mut Unsettled) -> bo
             false
         }
         Ok(Pair::Alone(Lone::Damaged) | Pair::Skipped(Some(Lone::Damaged))) => {
-            damaged_journal(found);
+            held_journal(found, JOURNAL_DAMAGED);
             true
         }
         Ok(Pair::Record { record, journal }) if settled(&record) => {
-            let damaged = match journal {
-                Beside::Damaged => true,
-                Beside::Replayed(head) => head.damaged_after,
-                Beside::None | Beside::Void | Beside::ContentDamage(_) => false,
+            let held = match &journal {
+                Beside::Damaged => Some(JOURNAL_DAMAGED),
+                journal => kept_beside_settled(journal),
             };
-            if damaged {
-                damaged_journal(found);
+            if let Some(reason) = held {
+                held_journal(found, reason);
             }
-            damaged
+            held.is_some()
         }
         Ok(Pair::Record { .. }) => true,
         Ok(Pair::Unusable(error)) => {
@@ -1306,8 +1335,8 @@ pub(crate) enum Pair {
     Alone(Lone),
     /// A record that reads and validates, and what is beside it. Its
     /// lifecycle is not judged here: a clean or removed one is swept by its
-    /// loader, after any damage beside it, and a journal of its own id, is
-    /// preserved.
+    /// loader or a forget's settle step, after any damage beside it, and a
+    /// journal of its own id, is preserved.
     Record {
         record: Box<RecoveryRecord>,
         journal: Beside,
@@ -1519,18 +1548,33 @@ fn settle_lone(
     Ok(())
 }
 
-/// Preserve `path`'s journal, set aside for `reason`: a verified copy of it
-/// at the first free `<path>.journal[~N]` under [`aside_dir`], which leaves
-/// the journal at its name. A journal the copy found absent at its name
-/// ([`CopyAside::SourceAbsent`]) needs none. Every other copy that is not
-/// `Done` refuses the load, whatever its error's kind.
+/// Preserve `path`'s journal for a load ([`keep_journal`]): a copy that is
+/// not `Done` refuses the load, whatever its error's kind.
 fn preserve_journal(
     store: &SidecarStore,
     path: &str,
     reason: &str,
 ) -> Result<Option<UnusableRecord>, ChanError> {
-    let kind = RecoveryKind::Document;
-    let to = format!("{}/{path}.journal", aside_dir(kind));
+    keep_journal(store, path, reason).map_err(|error| {
+        refused(
+            RecoveryKind::Document,
+            path,
+            &format!("its journal cannot be preserved: {error}"),
+        )
+    })
+}
+
+/// Keep `path`'s journal, set aside for `reason`: a verified copy of it at
+/// the first free `<path>.journal[~N]` under [`aside_dir`], which leaves the
+/// journal at its name. A journal the copy found absent at its name
+/// ([`CopyAside::SourceAbsent`]) needs none. Every other copy that is not
+/// `Done` is the error, whatever its error's kind.
+fn keep_journal(
+    store: &SidecarStore,
+    path: &str,
+    reason: &str,
+) -> Result<Option<UnusableRecord>, ChanError> {
+    let to = format!("{}/{path}.journal", aside_dir(RecoveryKind::Document));
     match store.copy_aside(&journal_path(path)?, &to) {
         CopyAside::Done(copy) => {
             let copy = store.root().join(copy);
@@ -1542,11 +1586,7 @@ fn preserve_journal(
             }))
         }
         CopyAside::SourceAbsent => Ok(None),
-        CopyAside::NotDone(error) | CopyAside::Unknown(error) => Err(refused(
-            kind,
-            path,
-            &format!("its journal cannot be preserved: {error}"),
-        )),
+        CopyAside::NotDone(error) | CopyAside::Unknown(error) => Err(error),
     }
 }
 
@@ -3085,8 +3125,9 @@ mod tests {
 
         /// The reset's pre-check names a journal alone that is not void, at
         /// its name, and not a void one; the forget's settle step removes a
-        /// void journal alone and the journal beside a clean record it
-        /// sweeps, record first, and leaves a damaged one.
+        /// void journal alone, keeps a copy of the journal of a clean
+        /// record's own id before it sweeps the pair, record first, and
+        /// leaves a damaged journal of another id.
         #[test]
         fn the_pre_check_names_and_the_settle_step_removes_journals_by_what_they_are() {
             let (_config, _root, workspace) = fixture();
@@ -3108,20 +3149,27 @@ mod tests {
 
             let mut clean = named(Some(ID));
             clean.lifecycle = RecoveryState::Clean;
-            put(&workspace, Some(&clean), Some(&journal_over(ID, &TEXTS).0));
+            let own = journal_over(ID, &TEXTS).0;
+            put(&workspace, Some(&clean), Some(&own));
             settle_recovery_records(sessions(&workspace));
             assert_eq!(
                 (live(&workspace, "json"), live(&workspace, "journal")),
                 (None, None)
             );
+            assert_eq!(
+                set_aside_files(sessions(&workspace).root()),
+                vec![("a.md.journal".to_string(), own)]
+            );
 
-            put(&workspace, Some(&clean), Some(&damaged));
+            let (mut stray, starts) = journal_over(OTHER, &TEXTS);
+            stray[starts[0] + 14] ^= 0x01;
+            put(&workspace, Some(&clean), Some(&stray));
             let found = unsettled_in(sessions(&workspace), RecoveryKind::Document);
             assert_eq!(found.paths, vec!["a.md".to_string()]);
             settle_recovery_records(sessions(&workspace));
             assert_eq!(
                 (live(&workspace, "json"), live(&workspace, "journal")),
-                (None, Some(damaged))
+                (None, Some(stray))
             );
         }
 
@@ -3371,7 +3419,7 @@ mod tests {
 
         /// Fail the create of `rel`, a copy's first name, in `workspace`'s
         /// store, counting the failures.
-        fn fail_copy(
+        pub(super) fn fail_copy(
             workspace: &Workspace,
             rel: &'static str,
         ) -> (stages::Observing, Arc<AtomicUsize>) {
@@ -3561,6 +3609,254 @@ mod tests {
                     (live(&workspace, "json"), live(&workspace, "journal")),
                     (None, None),
                     "{copy}"
+                );
+            }
+        }
+    }
+
+    mod settled_pair {
+        use super::super::*;
+        use super::aside::fail_copy;
+        use super::pair::{journal_over, live, named, put, sessions, set_aside_files, ID, TEXTS};
+        use super::{fixture, strings};
+        use chan_workspace::{Library, ResetMode, UnsavedText};
+        use std::path::Path;
+        use std::sync::atomic::Ordering;
+
+        /// The journals of the record's own id a record that holds nothing
+        /// unwritten may have beside it, by what each is: one that replays,
+        /// one with content damage, and one whose framing is damaged after
+        /// the frames it replays.
+        fn own_journals() -> [(&'static str, Vec<u8>); 3] {
+            let replays = journal_over(ID, &TEXTS).0;
+            let mut content = journal_over(ID, &TEXTS[..1]).0;
+            content.extend(
+                chan_workspace::journal_frames::frame(br#"{"k":"later","version":3}"#).unwrap(),
+            );
+            let (mut damaged, starts) = journal_over(ID, &TEXTS);
+            damaged[starts[1] + 14] ^= 0x01;
+            [
+                ("replays", replays),
+                ("content damage", content),
+                ("damaged after", damaged),
+            ]
+        }
+
+        /// The record [`named`] names the journal [`ID`] in, in `lifecycle`.
+        fn settled(lifecycle: RecoveryState) -> RecoveryRecord {
+            let mut record = named(Some(ID));
+            record.lifecycle = lifecycle;
+            record
+        }
+
+        /// What is at the name of `a.md`'s `file` in the store at `root`.
+        fn at_name(root: &Path, file: &str) -> Option<Vec<u8>> {
+            std::fs::read(root.join(format!("v1/documents/a.md.{file}"))).ok()
+        }
+
+        /// The files a guard's refusal names, and the paths it names them
+        /// by, each once.
+        fn held(refused: &Result<impl std::fmt::Debug, ChanError>) -> (Vec<String>, Vec<String>) {
+            let Err(ChanError::UnsavedRecoveryText {
+                records,
+                unreadable,
+                ..
+            }) = refused
+            else {
+                panic!("the guard does not hold the wipe back: {refused:?}");
+            };
+            (records.clone(), held_paths(records, unreadable))
+        }
+
+        /// A record that holds nothing unwritten, clean or removed, beside a
+        /// journal of its own id, which no writer leaves there, is held by
+        /// the check a forget and a reset run first: the document is named
+        /// once, and the journal where it is, whether it replays, holds
+        /// content damage, or has its framing damaged after the frames it
+        /// replays. Nothing is moved.
+        #[test]
+        fn the_pre_check_holds_a_settled_records_own_journal() {
+            for lifecycle in [RecoveryState::Clean, RecoveryState::Removed] {
+                for (kind, bytes) in own_journals() {
+                    let label = format!("{lifecycle:?}, {kind}");
+                    let (_config, _root, workspace) = fixture();
+                    put(&workspace, Some(&settled(lifecycle.clone())), Some(&bytes));
+                    let record = live(&workspace, "json");
+                    let found = unsettled_in(sessions(&workspace), RecoveryKind::Document);
+                    assert_eq!(
+                        found.paths,
+                        strings(&["a.md"]),
+                        "{label}: the document is held"
+                    );
+                    assert_eq!(
+                        found
+                            .unusable
+                            .iter()
+                            .map(|entry| entry.record.clone())
+                            .collect::<Vec<_>>(),
+                        vec![sessions(&workspace)
+                            .root()
+                            .join("v1/documents/a.md.journal")],
+                        "{label}: the journal is named where it is"
+                    );
+                    assert_eq!(live(&workspace, "json"), record, "{label}");
+                    assert_eq!(live(&workspace, "journal"), Some(bytes), "{label}");
+                    assert!(
+                        set_aside_files(sessions(&workspace).root()).is_empty(),
+                        "{label}"
+                    );
+                }
+            }
+        }
+
+        /// The settle step a forget runs keeps a verified copy of a settled
+        /// record's own journal under `unusable/` before it sweeps the pair,
+        /// and only then removes the record and the journal, so the journal
+        /// is never left alone at its name, where it would read as void. The
+        /// copy then holds a wipe back, named by its document.
+        #[test]
+        fn the_settle_step_keeps_a_settled_records_own_journal_before_it_sweeps_the_pair() {
+            for lifecycle in [RecoveryState::Clean, RecoveryState::Removed] {
+                for (kind, bytes) in own_journals() {
+                    let label = format!("{lifecycle:?}, {kind}");
+                    let (_config, _root, workspace) = fixture();
+                    put(&workspace, Some(&settled(lifecycle.clone())), Some(&bytes));
+                    let root = sessions(&workspace).root().to_path_buf();
+                    settle_recovery_records(sessions(&workspace));
+                    assert_eq!(
+                        set_aside_files(&root),
+                        vec![("a.md.journal".to_string(), bytes)],
+                        "{label}: a copy of exactly the journal is kept"
+                    );
+                    assert_eq!(
+                        (at_name(&root, "json"), at_name(&root, "journal")),
+                        (None, None),
+                        "{label}: the pair is swept"
+                    );
+                    let refused =
+                        chan_workspace::sidecar_store::refuse_over_unsaved_text(&root, None);
+                    assert_eq!(
+                        held(&refused),
+                        (
+                            strings(&["unusable/documents/a.md.journal"]),
+                            strings(&["a.md"])
+                        ),
+                        "{label}"
+                    );
+                }
+            }
+        }
+
+        /// A settled record's own journal whose copy fails at the store's
+        /// create leaves the whole pair at its names, and the forget that
+        /// settled it is refused, naming the document once.
+        #[test]
+        fn a_settled_records_own_journal_whose_copy_fails_stays_whole_and_holds_the_forget() {
+            for (kind, bytes) in own_journals() {
+                let (config, root, workspace) = fixture();
+                put(
+                    &workspace,
+                    Some(&settled(RecoveryState::Clean)),
+                    Some(&bytes),
+                );
+                let record = live(&workspace, "json");
+                let store = sessions(&workspace).root().to_path_buf();
+                let (guard, fired) = fail_copy(&workspace, "unusable/documents/a.md.journal");
+                drop(workspace);
+                let library = Library::open_at(config.path().join("config.toml")).unwrap();
+                let refused = library.unregister_workspace(
+                    root.path(),
+                    UnsavedText::Refuse,
+                    &settle_recovery_records,
+                );
+                drop(guard);
+                assert_eq!(
+                    (at_name(&store, "json"), at_name(&store, "journal")),
+                    (record, Some(bytes)),
+                    "{kind}: the pair stays whole"
+                );
+                assert!(set_aside_files(&store).is_empty(), "{kind}");
+                assert_eq!(fired.load(Ordering::SeqCst), 1, "{kind}: the hook fired");
+                assert_eq!(
+                    held(&refused),
+                    (
+                        strings(&["v1/documents/a.md.journal", "v1/documents/a.md.json"]),
+                        strings(&["a.md"])
+                    ),
+                    "{kind}: the forget is refused"
+                );
+                assert_eq!(library.list_workspaces().len(), 1, "{kind}");
+            }
+        }
+
+        /// A forget of a workspace no server holds, whose store holds a
+        /// settled record beside a journal of its own id, keeps a copy of the
+        /// journal before its settle step sweeps the pair, and is refused
+        /// over that copy, naming the document once.
+        #[test]
+        fn an_unmounted_forget_keeps_a_settled_records_own_journal_and_is_refused() {
+            for (kind, bytes) in own_journals() {
+                let (config, root, workspace) = fixture();
+                put(
+                    &workspace,
+                    Some(&settled(RecoveryState::Clean)),
+                    Some(&bytes),
+                );
+                let store = sessions(&workspace).root().to_path_buf();
+                drop(workspace);
+                let library = Library::open_at(config.path().join("config.toml")).unwrap();
+                let refused = library.unregister_workspace(
+                    root.path(),
+                    UnsavedText::Refuse,
+                    &settle_recovery_records,
+                );
+                assert_eq!(
+                    set_aside_files(&store),
+                    vec![("a.md.journal".to_string(), bytes)],
+                    "{kind}: the forget keeps the journal"
+                );
+                assert_eq!(
+                    held(&refused),
+                    (
+                        strings(&["unusable/documents/a.md.journal"]),
+                        strings(&["a.md"])
+                    ),
+                    "{kind}: the forget is refused"
+                );
+                assert_eq!(library.list_workspaces().len(), 1, "{kind}");
+            }
+        }
+
+        /// An Everything reset of a workspace no server holds, whose store
+        /// holds a settled record beside a journal of its own id, settles
+        /// nothing: it is refused, naming the document once, and the pair
+        /// stays at its names.
+        #[test]
+        fn an_unmounted_reset_leaves_a_settled_records_own_journal_and_is_refused() {
+            for (kind, bytes) in own_journals() {
+                let (config, root, workspace) = fixture();
+                put(
+                    &workspace,
+                    Some(&settled(RecoveryState::Clean)),
+                    Some(&bytes),
+                );
+                let record = live(&workspace, "json");
+                let store = sessions(&workspace).root().to_path_buf();
+                drop(workspace);
+                let library = Library::open_at(config.path().join("config.toml")).unwrap();
+                let refused = library.reset_workspace(root.path(), ResetMode::Everything);
+                assert_eq!(
+                    (at_name(&store, "json"), at_name(&store, "journal")),
+                    (record, Some(bytes)),
+                    "{kind}: the pair stays whole"
+                );
+                assert_eq!(
+                    held(&refused),
+                    (
+                        strings(&["v1/documents/a.md.journal", "v1/documents/a.md.json"]),
+                        strings(&["a.md"])
+                    ),
+                    "{kind}: the reset is refused"
                 );
             }
         }
