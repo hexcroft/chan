@@ -124,6 +124,13 @@ export interface Span {
   to: number;
 }
 
+/// A span of a text that holds a live composition. The spans of one
+/// composition that another writer's text has split carry the same
+/// `composition`.
+export interface PreeditSpan extends Span {
+  composition?: unknown;
+}
+
 /// The change from one text to another that touches only the characters
 /// that differ, for a change sent into an editor where a person may be
 /// composing: a span replaced whole deletes and re-inserts a live preedit
@@ -144,7 +151,10 @@ export interface Span {
 /// insert text, the preedit is mapped on its own:
 /// - its text found exactly once in `to` is that occurrence, kept as it
 ///   stands, and the texts on either side of it are changed on their own,
-///   so the composition's end replaces it in place;
+///   so the composition's end replaces it in place; where another writer's
+///   text has split the composition, every other span of it must also be
+///   found in `to` on its side of that occurrence, since a short span is
+///   found by chance in text the composition did not write;
 /// - its text absent from `to`, or found there more than once, tells no
 ///   occurrence apart, so the change replaces the whole preedit with the
 ///   text that takes its place: the end then lands beside that text, no
@@ -158,7 +168,7 @@ export interface Span {
 /// Throws a `TypeError` when either text holds a carriage return: callers
 /// normalize line breaks first, and an editor reads a `\r` as a line break
 /// that the split on `\n` here would not see.
-export function textChange(from: string, to: string, preedits: readonly Span[] = []): ChangeSet {
+export function textChange(from: string, to: string, preedits: readonly PreeditSpan[] = []): ChangeSet {
   if (from.includes("\r") || to.includes("\r")) throw new TypeError("textChange: text holds a carriage return");
   const specs: Spec[] = [];
   pushKeeping(specs, 0, from, to, liveSpans(preedits, 0, from.length));
@@ -177,7 +187,7 @@ export function textChange(from: string, to: string, preedits: readonly Span[] =
 /// splits a string at a `\r`, but a `Text` built from lines keeps a `\r`
 /// inside one, in `oldDoc` and in a hunk's inserted text alike, and the
 /// change rebuilt here from strings would turn it into a line break.
-export function narrowPerHunk(change: ChangeSet, oldDoc: Text, preedits: readonly Span[] = []): ChangeSet {
+export function narrowPerHunk(change: ChangeSet, oldDoc: Text, preedits: readonly PreeditSpan[] = []): ChangeSet {
   const specs: Spec[] = [];
   change.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
     const a = oldDoc.sliceString(fromA, toA);
@@ -191,20 +201,23 @@ export function narrowPerHunk(change: ChangeSet, oldDoc: Text, preedits: readonl
 /// The spans that hold characters of `[from, to)`, cut to it and shifted to
 /// start at `from`, in order, with overlapping spans joined. Spans that only
 /// touch stay apart: two compositions side by side are found in the new
-/// text each by its own text.
-function liveSpans(spans: readonly Span[], from: number, to: number): Span[] {
-  const cut: Span[] = [];
+/// text each by its own text. A span joined from two compositions belongs
+/// to neither.
+function liveSpans(spans: readonly PreeditSpan[], from: number, to: number): PreeditSpan[] {
+  const cut: PreeditSpan[] = [];
   for (const s of spans) {
     const lo = Math.max(s.from, from);
     const hi = Math.min(s.to, to);
-    if (hi > lo) cut.push({ from: lo - from, to: hi - from });
+    if (hi > lo) cut.push({ from: lo - from, to: hi - from, composition: s.composition });
   }
   cut.sort((x, y) => x.from - y.from);
-  const out: Span[] = [];
+  const out: PreeditSpan[] = [];
   for (const s of cut) {
     const last = out[out.length - 1];
-    if (last !== undefined && s.from < last.to) last.to = Math.max(last.to, s.to);
-    else out.push({ ...s });
+    if (last !== undefined && s.from < last.to) {
+      last.to = Math.max(last.to, s.to);
+      if (last.composition !== s.composition) last.composition = undefined;
+    } else out.push({ ...s });
   }
   return out;
 }
@@ -232,7 +245,7 @@ function pushLines(specs: Spec[], at: number, a: string, b: string): void {
 
 /// `pushLines`, with `preedits` (spans of `a`, in order, none overlapping
 /// another) mapped as `textChange` describes.
-function pushKeeping(specs: Spec[], at: number, a: string, b: string, preedits: readonly Span[]): void {
+function pushKeeping(specs: Spec[], at: number, a: string, b: string, preedits: readonly PreeditSpan[]): void {
   if (preedits.length === 0) {
     pushLines(specs, at, a, b);
     return;
@@ -251,12 +264,21 @@ function pushKeeping(specs: Spec[], at: number, a: string, b: string, preedits: 
     const text = a.slice(p.from, p.to);
     const k = onlyIndexOf(b, text);
     if (k === null || splitsPair(a, p.from) || splitsPair(a, p.to) || splitsPair(b, k) || splitsPair(b, k + text.length)) continue;
+    if (!kinFound(preedits, p, a, b.slice(0, k), b.slice(k + text.length))) continue;
     pushKeeping(specs, at, a.slice(0, p.from), b.slice(0, k), preedits.filter((q) => q.to <= p.from));
-    const after = preedits.filter((q) => q.from >= p.to).map((q) => ({ from: q.from - p.to, to: q.to - p.to }));
+    const after = preedits.filter((q) => q.from >= p.to).map((q) => ({ ...q, from: q.from - p.to, to: q.to - p.to }));
     pushKeeping(specs, at + p.to, a.slice(p.to), b.slice(k + text.length), after);
     return;
   }
   for (const s of absorbed(base, a, b, hit)) specs.push({ from: at + s.from, to: at + s.to, insert: s.insert });
+}
+
+/// Whether every other span of `p`'s composition among `preedits` (spans
+/// of `a`) is found in the text of `b` on its side of where `p` is kept:
+/// `before` for a span before `p`, `after` for one after it.
+function kinFound(preedits: readonly PreeditSpan[], p: PreeditSpan, a: string, before: string, after: string): boolean {
+  if (p.composition === undefined) return true;
+  return preedits.every((q) => q === p || q.composition !== p.composition || (q.to <= p.from ? before : after).includes(a.slice(q.from, q.to)));
 }
 
 /// Where `text` occurs in `s` when it occurs there exactly once, counting

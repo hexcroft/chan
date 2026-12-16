@@ -11,11 +11,11 @@
 /// rebases a queue, and releases it in one transaction once the view has read
 /// everything.
 ///
-/// The hub also keeps each view's live preedit, the span of T its composition
-/// wrote, so a change that replaces a stretch of text holding it keeps the
-/// preedit in place where it can (`textChange`), and a view that leaves first
-/// makes CodeMirror read what its DOM still holds, so a commit written there
-/// reaches T before the view goes.
+/// The hub also keeps each view's live preedit, the characters of T its
+/// composition wrote, so a change that replaces a stretch of text holding it
+/// keeps the preedit in place where it can (`textChange`), and a view that
+/// leaves first makes CodeMirror read what its DOM still holds, so a commit
+/// written there reaches T before the view goes.
 
 import {
   Annotation,
@@ -31,7 +31,7 @@ import {
 import { EditorView, ViewPlugin, type PluginValue, type ViewUpdate } from "@codemirror/view";
 import { history, historyField } from "@codemirror/commands";
 import { cmDrainInput, cmInputPending, fallbackCounting, newInputWatch, noteComposing, noteFrame, type InputWatch } from "./cmInput";
-import { deletesOnly, narrowPerHunk, textChange, type Span } from "./lines";
+import { deletesOnly, narrowPerHunk, textChange, type PreeditSpan, type Span } from "./lines";
 import { applyLocalTransaction, replicaText, type Replica, type Step } from "./replica";
 
 /// Marks a transaction the hub dispatched into a view. Its change is already
@@ -116,9 +116,12 @@ interface Member {
   /// The frame that counts the timed window after a composition end, armed
   /// while `fallbackCounting` holds.
   frames: number | null;
-  /// The view's live preedit in T: what its composition wrote, mapped
-  /// through every change of T until the view is next seen idle.
-  preedit: Span | null;
+  /// The view's live preedit in T: the characters its composition wrote,
+  /// as spans in order with other text between any two, mapped through
+  /// every change of T until the view is next seen idle (empty then). Text
+  /// another writer inserts inside a span splits it, so a later change to
+  /// that text does not reach the composition's characters.
+  preedit: Span[];
   /// The composition end the watch had seen when input made while composing
   /// last grew the preedit; input made while composing after a later end
   /// starts a new preedit.
@@ -259,7 +262,7 @@ class Hub implements Mirror {
   /// start and catches up at its release, so its edits still land in T's
   /// coordinates.
   join(view: EditorView): Member {
-    const m: Member = { view, lag: null, watch: newInputWatch(), tick: null, frames: null, preedit: null, preeditEnd: null, releasing: false };
+    const m: Member = { view, lag: null, watch: newInputWatch(), tick: null, frames: null, preedit: [], preeditEnd: null, releasing: false };
     this.#members.set(view, m);
     this.#owner = m;
     const seeded = view.state.doc.toString();
@@ -326,27 +329,22 @@ class Hub implements Mirror {
     this.#sinks.text(this.text());
   }
 
-  /// Every busy view's preedit, in T. Each view that holds one is read
-  /// again here, so one that has gone idle since (its preedit dropped) is not
-  /// counted even when `busy()` stopped at an earlier view.
-  #preedits(): Span[] {
-    const out: Span[] = [];
+  /// Every busy view's preedit, in T, each span marked with its view. Each
+  /// view that holds one is read again here, so one that has gone idle
+  /// since (its preedit dropped) is not counted even when `busy()` stopped
+  /// at an earlier view.
+  #preedits(): PreeditSpan[] {
+    const out: PreeditSpan[] = [];
     for (const m of this.#members.values()) {
-      if (m.preedit !== null) this.#busyView(m);
-      if (m.preedit !== null) out.push(m.preedit);
+      if (m.preedit.length > 0) this.#busyView(m);
+      for (const s of m.preedit) out.push({ from: s.from, to: s.to, composition: m });
     }
     return out;
   }
 
-  /// Moves every live preedit through a change of T. Text inserted at
-  /// either edge is not the composition's, so it stays outside.
+  /// Moves every live preedit through a change of T (`mapSpans`).
   #mapPreedits(change: ChangeSet): void {
-    for (const m of this.#members.values()) {
-      if (m.preedit === null) continue;
-      const from = change.mapPos(m.preedit.from, 1);
-      const to = change.mapPos(m.preedit.to, -1);
-      m.preedit = to > from ? { from, to } : null;
-    }
+    for (const m of this.#members.values()) if (m.preedit.length > 0) m.preedit = mapSpans(m.preedit, change);
   }
 
   /// Sends `change`, in T's coordinates, to one view: at once, or held in
@@ -368,7 +366,7 @@ class Hub implements Mirror {
   #busyView(m: Member): boolean {
     this.#noteComposing(m, Date.now());
     const busy = m.lag !== null || m.view.composing || cmInputPending(m.view, m.watch, Date.now());
-    if (!busy) m.preedit = null;
+    if (!busy) m.preedit = [];
     return busy;
   }
 
@@ -453,25 +451,61 @@ class Hub implements Mirror {
       m.frames = null;
     }
     m.lag = null;
-    m.preedit = null;
+    m.preedit = [];
   }
 }
 
 /// Grows a view's preedit by what its own composing transaction inserted,
 /// `change` being that transaction in T, after the preedit was mapped
 /// through it. Input after the end, as a commit CodeMirror reads late,
-/// grows the preedit it ends.
+/// grows the preedit it ends. Only spans that overlap or touch join: text
+/// between two of them is another writer's.
 function notePreedit(m: Member, change: ChangeSet): void {
   if (m.view.composing) {
-    if (m.watch.endedAt !== m.preeditEnd) m.preedit = null;
+    if (m.watch.endedAt !== m.preeditEnd) m.preedit = [];
     m.preeditEnd = m.watch.endedAt;
   }
-  let span = m.preedit;
-  change.iterChanges((_fromA, _toA, fromB, toB) => {
-    if (toB <= fromB) return;
-    span = span === null ? { from: fromB, to: toB } : { from: Math.min(span.from, fromB), to: Math.max(span.to, toB) };
+  const spans = [...m.preedit];
+  change.iterChangedRanges((_fromA, _toA, fromB, toB) => {
+    if (toB > fromB) spans.push({ from: fromB, to: toB });
   });
-  m.preedit = span;
+  spans.sort((x, y) => x.from - y.from);
+  m.preedit = joinTouching(spans);
+}
+
+/// `spans` (in order, apart from each other) through a change of the text
+/// they lie in: each span less the characters the change deletes, cut at
+/// every hunk inside it, so that what the change inserts there, or at
+/// either edge, falls outside every span. Pieces a deletion brings
+/// together join.
+function mapSpans(spans: readonly Span[], change: ChangeSet): Span[] {
+  const pieces: Span[] = [];
+  for (const s of spans) {
+    let cur = s.from;
+    change.iterChangedRanges((fromA, toA) => {
+      if (fromA >= s.to || toA < cur) return;
+      if (fromA > cur) pieces.push({ from: cur, to: fromA });
+      cur = Math.max(cur, toA);
+    });
+    if (cur < s.to) pieces.push({ from: cur, to: s.to });
+  }
+  // No hunk lies inside a piece, so its characters stay together, after
+  // whatever the change inserts at its start.
+  return joinTouching(pieces.map((p) => {
+    const from = change.mapPos(p.from, 1);
+    return { from, to: from + p.to - p.from };
+  }));
+}
+
+/// `spans`, in order, with those that overlap or touch joined.
+function joinTouching(spans: readonly Span[]): Span[] {
+  const out: Span[] = [];
+  for (const s of spans) {
+    const last = out[out.length - 1];
+    if (last !== undefined && s.from <= last.to) last.to = Math.max(last.to, s.to);
+    else out.push({ from: s.from, to: s.to });
+  }
+  return out;
 }
 
 /// Whether `change` deletes any character of `spans`.

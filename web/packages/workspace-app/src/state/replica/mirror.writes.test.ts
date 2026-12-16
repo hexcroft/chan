@@ -9,7 +9,7 @@ import { ChangeSet, EditorState, type ChangeSpec } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 import { pendingTimers } from "../../__tests__/fakeTimers";
-import { removeTrailingWhitespace, stripTrailingWhitespaceText } from "../../editor/tools";
+import { removeTrailingWhitespace, stripTrailingWhitespaceText, trailingWhitespaceChange } from "../../editor/tools";
 import { deletesOnly, lineChange } from "./lines";
 import { createMirror, type Mirror } from "./mirror";
 import {
@@ -349,26 +349,89 @@ describe("file installs", () => {
   });
 });
 
+type Composing = { hub: Mirror; composing: EditorView; ime: { composing: boolean } };
+
+/// A hub on `ab` attached to its server, a view composing `nih` at 1, and
+/// that preedit pushed: T is `anihb`.
+function pushed(): { v: Composing; updates: UpdateJson[] } {
+  const { hub } = newHub("ab");
+  hub.applyStep(beginAttach(hub.replica()));
+  hub.applyStep(noteHello(hub.replica(), ["lineage"]));
+  hub.applyStep(applyReset(hub.replica(), { type: "snapshot", epoch: "L", version: 0, reset: "first", landed: 0, doc: "ab" }));
+  const composing = open(hub);
+  const ime = seam(composing);
+  ime.composing = true;
+  edit(composing, { from: 1, insert: "nih" }, "input.type.compose");
+  const sent = buildPushBatch(hub.replica());
+  expect(sent.batch?.updates).toHaveLength(1);
+  hub.applyStep(sent);
+  return { v: { hub, composing, ime }, updates: sent.batch!.updates };
+}
+
+/// The server's echo of the pushed preedit: the queue empties.
+function echo(hub: Mirror, updates: UpdateJson[]): void {
+  hub.applyStep(receiveUpdates(hub.replica(), { type: "updates", epoch: "L", version: 0, updates }));
+  expect(queueOf(hub.replica())).toHaveLength(0);
+}
+
+/// A peer's `changes` to the server's text, in a live frame at the version
+/// the replica stands on.
+function peerUpdate(hub: Mirror, changes: ChangeSet): void {
+  const step = receiveUpdates(hub.replica(), {
+    type: "updates",
+    epoch: "L",
+    version: hub.replica().base!.version,
+    updates: [{ clientID: "$disk", changes: changes.toJSON() }],
+  });
+  expect(step.outcome).toBe("applied");
+  hub.applyStep(step);
+}
+
+/// A reattach answered by a gap snapshot of `doc` that says the push landed.
+function gapSnapshot(hub: Mirror, doc: string): void {
+  const version = hub.replica().base!.version + 515;
+  hub.applyStep(noteDetached(hub.replica()));
+  hub.applyStep(beginAttach(hub.replica()));
+  hub.applyStep(noteHello(hub.replica(), ["lineage"]));
+  const reset = applyReset(hub.replica(), { type: "snapshot", epoch: "L", version, reset: "gap", landed: 1, doc });
+  expect(reset.outcome).toBe("adopted");
+  hub.applyStep(reset);
+}
+
+/// The ways a peer's insertion of `text` at `at` into the pushed `anihb`
+/// reaches the hub.
+const PEER_INSERTS: Array<[string, (v: Composing, updates: UpdateJson[], at: number, text: string) => void]> = [
+  [
+    "a peer's whole-line update after the echo",
+    (v, updates, at, text) => {
+      echo(v.hub, updates);
+      const t = v.hub.text();
+      peerUpdate(v.hub, lineChange(t, t.slice(0, at) + text + t.slice(at)));
+    },
+  ],
+  [
+    "a gap snapshot with the echo lost",
+    (v, _updates, at, text) => {
+      const t = v.hub.text();
+      gapSnapshot(v.hub, t.slice(0, at) + text + t.slice(at));
+    },
+  ],
+  [
+    "a peer's insert after the echo",
+    (v, updates, at, text) => {
+      echo(v.hub, updates);
+      peerUpdate(v.hub, ChangeSet.of({ from: at, insert: text }, v.hub.text().length));
+    },
+  ],
+];
+
+/// The ways a peer's later change of the line to `line` reaches the hub.
+const PEER_LINES: Array<[string, (hub: Mirror, line: string) => void]> = [
+  ["a peer's whole-line update", (hub, line) => peerUpdate(hub, lineChange(hub.text(), line))],
+  ["a gap snapshot", (hub, line) => gapSnapshot(hub, line)],
+];
+
 describe("a preedit the server holds, then its line replaced whole", () => {
-  type Composing = { hub: Mirror; composing: EditorView; ime: { composing: boolean } };
-
-  /// A hub on `ab` attached to its server, a view composing `nih` at 1, and
-  /// that preedit pushed: T is `anihb`.
-  function pushed(): { v: Composing; updates: UpdateJson[] } {
-    const { hub } = newHub("ab");
-    hub.applyStep(beginAttach(hub.replica()));
-    hub.applyStep(noteHello(hub.replica(), ["lineage"]));
-    hub.applyStep(applyReset(hub.replica(), { type: "snapshot", epoch: "L", version: 0, reset: "first", landed: 0, doc: "ab" }));
-    const composing = open(hub);
-    const ime = seam(composing);
-    ime.composing = true;
-    edit(composing, { from: 1, insert: "nih" }, "input.type.compose");
-    const sent = buildPushBatch(hub.replica());
-    expect(sent.batch?.updates).toHaveLength(1);
-    hub.applyStep(sent);
-    return { v: { hub, composing, ime }, updates: sent.batch!.updates };
-  }
-
   const ARRIVALS: Array<[string, (v: Composing, updates: UpdateJson[], line: string) => void]> = [
     [
       "after its echo, a peer's whole-line update",
@@ -457,6 +520,187 @@ describe("two compositions side by side in two views, then their line replaced w
       await end({ hub, composing: first, ime: firstIme }, 1, 4, "");
       expectInStep(hub, expected);
     });
+  }
+});
+
+describe("a peer's text inside a live preedit, changed again", () => {
+  // The peer's `X` between `n` and `ih` is not the composition's. A later
+  // change to it, turning it into `Q` or taking it out as the line changes
+  // at both ends, leaves `n` and `ih` where they are, so the composition's
+  // end replaces them alone.
+  const LATER: Array<[string, string, string]> = [
+    ["anQihb", `a${J}Qb`, "aQb"],
+    ["ZanihbY", `Za${J}bY`, "ZabY"],
+  ];
+  for (const [first, insert] of PEER_INSERTS) {
+    for (const [then, change] of PEER_LINES) {
+      for (const [line, committed, cancelled] of LATER) {
+        for (const [ending, commit, expected] of [["commit", J, committed], ["cancel", "", cancelled]] as const) {
+          test(`X put there by ${first}, then ${line} by ${then}, leaves the composition's characters alone: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+            const { v, updates } = pushed();
+            insert(v, updates, 2, "X");
+            expect(v.hub.text()).toBe("anXihb");
+            change(v.hub, line);
+            expect(v.hub.text()).toBe(line);
+            await end(v, 1, 4, commit);
+            expectInStep(v.hub, expected);
+          });
+        }
+      }
+    }
+  }
+});
+
+describe("a strip of a peer's whitespace inside a live preedit", () => {
+  // The peer's ` \n` between `n` and `ih` is not the composition's, so its
+  // space is the file's trailing whitespace and the strip may delete it.
+  for (const [first, insert] of PEER_INSERTS) {
+    for (const [ending, commit] of [["commit", J], ["cancel", ""]] as const) {
+      test(`after ${first} puts a space and a line break there, applies and keeps the composition: ${ending} gives ${JSON.stringify(`a${commit}\nb`)}`, async () => {
+        const { v, updates } = pushed();
+        insert(v, updates, 2, " \n");
+        expect(v.hub.text()).toBe("an \nihb");
+        expect(v.hub.personChange(trailingWhitespaceChange(v.hub.text()))).toBe("applied");
+        expect(v.hub.text()).toBe("an\nihb");
+        await end(v, 1, 4, commit);
+        expectInStep(v.hub, `a${commit}\nb`);
+      });
+    }
+  }
+});
+
+describe("a composition inside another view's preedit, then their line replaced whole", () => {
+  // `ka` composed in a second view between `n` and `ih` of the first view's
+  // `nih` gives `ankaihb`. The update replaces `ka` with `X`, which is
+  // neither composition's, so the first view's end replaces `n` and `ih`
+  // alone.
+  for (const [ending, commit, expected] of [["commit", J, `a${J}Xb`], ["cancel", "", "aXb"]] as const) {
+    test(`after the second view's cancel, the first view's ${ending} gives ${JSON.stringify(expected)}`, async () => {
+      const { hub } = newHub("ab");
+      const first = open(hub);
+      const second = open(hub);
+      const firstIme = seam(first);
+      const secondIme = seam(second);
+      firstIme.composing = true;
+      edit(first, { from: 1, insert: "nih" }, "input.type.compose");
+      secondIme.composing = true;
+      edit(second, { from: 2, insert: "ka" }, "input.type.compose");
+      expect(hub.text()).toBe("ankaihb");
+
+      hub.applyStep(stepTo("anXihb", lineChange("ankaihb", "anXihb")));
+      expect(hub.text()).toBe("anXihb");
+
+      await end({ hub, composing: second, ime: secondIme }, 2, 4, "");
+      expect(hub.text()).toBe("anXihb");
+      await end({ hub, composing: first, ime: firstIme }, 1, 4, commit);
+      expectInStep(hub, expected);
+    });
+  }
+});
+
+describe("an engine step that changes text another writer put inside or beside a live preedit", () => {
+  for (const [ending, commit, expected] of [["commit", J, `a${J}Qb`], ["cancel", "", "aQb"]] as const) {
+    test(`text another view types inside the preedit, changed again, leaves the composition alone: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+      const v = composeInto("ab", 1);
+      const sibling = v.hub.views()[0]!;
+      edit(sibling, { from: 2, insert: "X" });
+      expect(v.hub.text()).toBe("anXihb");
+      v.hub.applyStep(stepTo("anQihb", lineChange("anXihb", "anQihb")));
+      expect(v.hub.text()).toBe("anQihb");
+      await end(v, 1, 4, commit);
+      expectInStep(v.hub, expected);
+    });
+
+    // The composition's `o`, typed after `ih`, joins it; the step's `X`
+    // between `n` and `ih` stays apart.
+    test(`text the composition types after a step put X inside it stays the composition's when X changes: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+      const v = composeInto("ab", 1);
+      v.hub.applyStep(stepTo("anXihb", ChangeSet.of({ from: 2, insert: "X" }, 5)));
+      edit(v.composing, { from: 4, insert: "o" }, "input.type.compose");
+      expect(v.hub.text()).toBe("anXihob");
+      v.hub.applyStep(stepTo("anQihob", lineChange("anXihob", "anQihob")));
+      expect(v.hub.text()).toBe("anQihob");
+      await end(v, 1, 5, commit);
+      expectInStep(v.hub, expected);
+    });
+  }
+
+  // Text at either edge was never inside the preedit, so a later change to
+  // it leaves the composition alone whether or not text inside a preedit
+  // splits it.
+  for (const [edge, at, put, changed, committed] of [
+    ["before", 1, "aXnihb", "aQnihb", `aQ${J}b`],
+    ["after", 4, "anihXb", "anihQb", `a${J}Qb`],
+  ] as const) {
+    for (const [ending, commit, expected] of [["commit", J, committed], ["cancel", "", "aQb"]] as const) {
+      test(`text a step puts right ${edge} the preedit, changed again, leaves the composition alone: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+        const v = composeInto("ab", 1);
+        v.hub.applyStep(stepTo(put, ChangeSet.of({ from: at, insert: "X" }, 5)));
+        v.hub.applyStep(stepTo(changed, lineChange(put, changed)));
+        expect(v.hub.text()).toBe(changed);
+        await end(v, 1, 4, commit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+
+  // Taken out again, the step's `X` leaves `n` and `ih` side by side, one
+  // preedit again: `ihnZanihbY` holds `n` and `ih` twice each but `nih`
+  // once, so the composition is found there and kept in place.
+  for (const [ending, commit, expected] of [["commit", J, `ihnZa${J}bY`], ["cancel", "", "ihnZabY"]] as const) {
+    test(`text a step puts inside the preedit and takes out again leaves the preedit whole: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+      const v = composeInto("ab", 1);
+      v.hub.applyStep(stepTo("anXihb", ChangeSet.of({ from: 2, insert: "X" }, 5)));
+      v.hub.applyStep(stepTo("anihb", ChangeSet.of({ from: 2, to: 3 }, 6)));
+      v.hub.applyStep(stepTo("ihnZanihbY", lineChange("anihb", "ihnZanihbY")));
+      expect(v.hub.text()).toBe("ihnZanihbY");
+      await end(v, 1, 4, commit);
+      expectInStep(v.hub, expected);
+    });
+  }
+});
+
+describe("a split composition's piece found by chance elsewhere in a changed line is not kept there", () => {
+  // The peer's `X` splits `nih` into `n` and `ih`. A line that holds `n`
+  // once with no `ih` after it, or `ih` once with no `n` before it, has no
+  // place for the whole composition, so the line replaces its text: a
+  // cancel leaves exactly the line, and a commit lands beside it.
+  const CHANCE: Array<[string, string]> = [
+    ["aXihb_n", `a${J}Xihb_n`],
+    ["aXihbn", `a${J}Xihbn`],
+    ["ihXbn", `ihXbn${J}`],
+  ];
+  for (const [then, change] of PEER_LINES) {
+    for (const [line, committed] of CHANCE) {
+      for (const [ending, commit, expected] of [["commit", J, committed], ["cancel", "", line]] as const) {
+        test(`${line} by ${then} is the peer's text, none of it the composition's: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+          const { v, updates } = pushed();
+          echo(v.hub, updates);
+          peerUpdate(v.hub, ChangeSet.of({ from: 2, insert: "X" }, 5));
+          expect(v.hub.text()).toBe("anXihb");
+          change(v.hub, line);
+          expect(v.hub.text()).toBe(line);
+          await end(v, 1, 4, commit);
+          expectInStep(v.hub, expected);
+        });
+      }
+    }
+  }
+
+  // A guard: `_n` added after the line's end leaves the composition whole
+  // where it was, though the line now holds `n` twice.
+  for (const [then, change] of PEER_LINES) {
+    for (const [ending, commit, expected] of [["commit", J, `a${J}Xb_n`], ["cancel", "", "aXb_n"]] as const) {
+      test(`anXihb_n by ${then} keeps the composition in place: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+        const { v, updates } = pushed();
+        echo(v.hub, updates);
+        peerUpdate(v.hub, ChangeSet.of({ from: 2, insert: "X" }, 5));
+        change(v.hub, "anXihb_n");
+        expect(v.hub.text()).toBe("anXihb_n");
+        await end(v, 1, 4, commit);
+        expectInStep(v.hub, expected);
+      });
+    }
   }
 });
 

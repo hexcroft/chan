@@ -402,6 +402,56 @@ describe("textChange around live preedits", () => {
     });
   });
 
+  describe("one composition split by another writer's `X`, `n` at [1, 2) and `ih` at [3, 5) in `anXihb`", () => {
+    const split = (composition?: unknown) => [{ from: 1, to: 2, composition }, { from: 3, to: 5, composition }];
+    /// The text after `change` and then the composition's cancel, which
+    /// deletes its spans of `anXihb` as `change` maps them.
+    const cancelled = (change: ChangeSet): string =>
+      ChangeSet.of([{ from: 1, to: 2 }, { from: 3, to: 5 }], 6).map(change).apply(change.apply(doc("anXihb"))).toString();
+
+    // `n` occurs once in the new text with no `ih` after it, or `ih` once
+    // with no `n` before it. The last two columns are the change and the
+    // text a cancel leaves when the spans name no composition.
+    const CHANCE: Array<[string, unknown, unknown, string]> = [
+      ["aXihb_n", [1, [5, "Xihb_n"]], [1, [0, "Xihb_"], 1, [4]], "aXihb_"],
+      ["aXihbn", [1, [5, "Xihbn"]], [1, [0, "Xihb"], 1, [4]], "aXihb"],
+      ["ihXbn", [[6, "ihXbn"]], [[1, "ihXb"], 1, [4]], "ihXb"],
+    ];
+
+    test.each(CHANCE)("a piece that %s holds once by chance, with its other piece not on its side, is replaced with the hunk around it, and a cancel leaves exactly the new text", (to, json) => {
+      const change = textChange("anXihb", to, split("c"));
+      expect(change.toJSON()).toEqual(json);
+      expect(change.apply(doc("anXihb")).toString()).toBe(to);
+      expect(cancelled(change)).toBe(to);
+    });
+
+    test("both pieces found in order are each kept in place, as for spans that name no composition", () => {
+      const change = textChange("anXihb", "ZanQihbY", split("c"));
+      expect(change.toJSON()).toEqual([[0, "Z"], 2, [1, "Q"], 3, [0, "Y"]]);
+      expect(textChange("anXihb", "ZanQihbY", split()).toJSON()).toEqual(change.toJSON());
+      expect(cancelled(change)).toBe("ZaQbY");
+    });
+
+    // A guard: spans that name no composition are each searched alone, so
+    // the occurrence found by chance is kept and a cancel deletes it.
+    test.each(CHANCE)("naming no composition, the piece that %s holds once is kept there", (to, _json, untagged, left) => {
+      const change = textChange("anXihb", to, split());
+      expect(change.toJSON()).toEqual(untagged);
+      expect(change.apply(doc("anXihb")).toString()).toBe(to);
+      expect(cancelled(change)).toBe(left);
+    });
+  });
+
+  test("a span joined from overlapping spans of two compositions needs no other span of either found", () => {
+    // In `anXb` one composition holds `an` and `b`, another `n`. Joined,
+    // `an` belongs to neither, so it is kept where `Qan` holds it once
+    // though `b` is gone.
+    const spans = [{ from: 0, to: 2, composition: "c2" }, { from: 1, to: 2, composition: "c1" }, { from: 3, to: 4, composition: "c2" }];
+    const change = textChange("anXb", "Qan", spans);
+    expect(change.toJSON()).toEqual([[0, "Q"], 2, [2]]);
+    expect(change.apply(doc("anXb")).toString()).toBe("Qan");
+  });
+
   test("a preedit over several lines of a hunk keeps the lines around it narrowed", () => {
     const from = "top \nanihb\nend ";
     const to = "top\nZanihbX\nend";

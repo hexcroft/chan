@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 //
 // The tab module's routes for a tab a hub holds: the person's whole-text
-// writes and the strip a save writes back go through the hub, a conflict's
-// answer and a sibling's save reseed it or let it go, a hub tab never
-// becomes a board, a save as a new draft lets it go, and it takes no live
-// session.
+// writes, the person's strip and the strip a save writes back go through
+// the hub, a conflict's answer and a sibling's save reseed it or let it go,
+// a hub tab never becomes a board, a save as a new draft lets it go, and it
+// takes no live session.
 
 import { history, undo } from "@codemirror/commands";
-import { EditorState, Text, type Extension } from "@codemirror/state";
+import { ChangeSet, EditorState, Text, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
@@ -24,7 +24,7 @@ import { resetDraftsForTests } from "./drafts.svelte";
 import { editorToolsPrefs } from "./editorTools.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import type { Mirror } from "./replica/mirror";
-import { queueOf } from "./replica/replica";
+import { loadReplica, queueOf } from "./replica/replica";
 import { resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
 import {
   beginMissingFileReopen,
@@ -42,6 +42,7 @@ import {
   saveTab,
   setMode,
   setTabContentByPerson,
+  stripTabTrailingWhitespace,
   toggleActiveFileTabMode,
   type FileTab,
 } from "./tabs.svelte";
@@ -401,6 +402,74 @@ describe("the strip a save writes back", () => {
     expect({ hub: doc !== undefined && doc !== "legacy", put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content,
       dirty: isDirty(t) }).toEqual({
       hub: false, put: ["ab"], saved: "ab", content: lands ? "ab" : "ab ", dirty: !lands,
+    });
+  });
+});
+
+describe("a strip while another writer's whitespace lies inside a live preedit", () => {
+  // A space and a line break put between `n` and `ih` of a view's `nih`
+  // are not the composition's, so the space is the file's trailing
+  // whitespace: the strip deletes it, and the composition's end then
+  // replaces `n` and `ih` alone.
+  const ARRIVALS: Array<[string, (hub: Mirror, other: EditorView) => void]> = [
+    ["another view of the tab types it", (_hub, other) => other.dispatch({ changes: { from: 2, insert: " \n" }, userEvent: "input.type" })],
+    ["an engine step brings it", (hub) => hub.applyStep({
+      replica: loadReplica({ workspaceWindow: true, draft: false, editableText: true, content: "an \nihb", authorityEpoch: null,
+        authorityVersion: null, mtimeNs: null, maxEditableBytes: CAP }, "engine"),
+      viewChange: ChangeSet.of({ from: 2, insert: " \n" }, 5),
+      outcome: "applied",
+    })],
+  ];
+
+  /// A hub tab on `ab`, a view composing `nih` at 1, and ` \n` put between
+  /// its `n` and `ih` by `arrive`: T is `an \nihb`.
+  async function split(arrive: (hub: Mirror, other: EditorView) => void): Promise<{ hub: Mirror; view: EditorView; ime: { composing: boolean } }> {
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "ab");
+    const other = openView(hub).view;
+    const { view, ime } = openView(hub);
+    ime.composing = true;
+    view.dispatch({ changes: { from: 1, insert: "nih" }, userEvent: "input.type.compose" });
+    arrive(hub, other);
+    expect({ text: hub.text(), content: readTab(TAB)!.content }).toEqual({ text: "an \nihb", content: "an \nihb" });
+    return { hub, view, ime };
+  }
+
+  /// The composition cancelled, and frames for the view to take what it
+  /// held.
+  async function cancel(view: EditorView, ime: { composing: boolean }): Promise<void> {
+    view.dispatch({ changes: { from: 1, to: 4, insert: "" }, userEvent: "input.type.compose" });
+    ime.composing = false;
+    for (let i = 0; i < 3; i += 1) await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
+  }
+
+  test.each(ARRIVALS)("Remove trailing whitespace, when %s, applies, and the composition's cancel then leaves the line break alone", async (_what, arrive) => {
+    const { hub, view, ime } = await split(arrive);
+
+    const result = stripTabTrailingWhitespace(readTab(TAB)!);
+    const stripped = { text: hub.text(), content: readTab(TAB)!.content };
+    await cancel(view, ime);
+
+    expect({ result, stripped, ended: { text: hub.text(), content: readTab(TAB)!.content, view: view.state.doc.toString() } }).toEqual({
+      result: "applied",
+      stripped: { text: "an\nihb", content: "an\nihb" },
+      ended: { text: "a\nb", content: "a\nb", view: "a\nb" },
+    });
+  });
+
+  test.each(ARRIVALS)("the strip a save writes back, when %s, lands: the write, saved, the tab and the hub hold the stripped text", async (_what, arrive) => {
+    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
+    const { hub, view, ime } = await split(arrive);
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+
+    await saveTab(readTab(TAB)!);
+    const t = readTab(TAB)!;
+    const saved = { put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content, text: hub.text(), dirty: isDirty(t) };
+    await cancel(view, ime);
+
+    expect({ saved, ended: { text: hub.text(), content: readTab(TAB)!.content, view: view.state.doc.toString() } }).toEqual({
+      saved: { put: ["an\nihb"], saved: "an\nihb", content: "an\nihb", text: "an\nihb", dirty: false },
+      ended: { text: "a\nb", content: "a\nb", view: "a\nb" },
     });
   });
 });
