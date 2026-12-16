@@ -68,6 +68,14 @@ class Entry {
     this.#doc = doc;
     this.#changed?.();
   }
+
+  /// Empties an entry that has left the registry and tells its readers so,
+  /// even where it held nothing: a reader that runs again finds its id's
+  /// entry anew, where one that kept this one would miss every later write.
+  evict(): void {
+    this.#doc = undefined;
+    this.#changed?.();
+  }
 }
 
 let deps: TabDocsDeps | null = null;
@@ -201,15 +209,15 @@ export function retireTabDoc(id: string): void {
 /// Keeps an entry exactly while its id is a file tab of the layout. Called
 /// once at the end of each operation that removes tabs, never inside one,
 /// where a tab parked or matched elsewhere is out of the layout for a moment.
-/// An entry that goes is emptied first, so whatever still follows it reads
-/// none.
+/// An entry that goes leaves the map before its readers hear of it, so a
+/// reader that runs again finds a new entry for its id, never the old one.
 export function reapTabDocs(liveIds: ReadonlySet<string>): void {
   for (const [id, entry] of [...entries]) {
     if (liveIds.has(id)) continue;
     const doc = entry.peek();
     if (doc !== undefined && doc !== "legacy") doc.retire();
-    entry.write(undefined);
     entries.delete(id);
+    entry.evict();
     focusHandoffs.delete(id);
   }
 }
@@ -220,6 +228,7 @@ export function reapTabDocs(liveIds: ReadonlySet<string>): void {
 /// Returns the call that removes it.
 export function registerFocusProbe(id: string, probe: () => boolean | undefined): () => void {
   focusProbes.set(id, probe);
+  if (readStorageFlag(TAB_TEXT_PROBE_KEY, false)) installTabTextProbe();
   return () => {
     if (focusProbes.get(id) === probe) focusProbes.delete(id);
   };
@@ -234,15 +243,16 @@ export function takeFocusHandoff(id: string): boolean | undefined {
 }
 
 export function resetTabDocsForTests(): void {
-  for (const entry of entries.values()) {
+  for (const [id, entry] of [...entries]) {
     const doc = entry.peek();
     if (doc !== undefined && doc !== "legacy") doc.retire();
-    entry.write(undefined);
+    entries.delete(id);
+    entry.evict();
   }
-  entries.clear();
   focusProbes.clear();
   focusHandoffs.clear();
   delete (globalThis as ProbeHost).__chanReplicaProbe;
+  delete (globalThis as ProbeHost).__chanTabTextProbe;
 }
 
 function entryOf(id: string): Entry {
@@ -298,11 +308,23 @@ interface ProbeHub {
   tabId: string;
   key: string;
   text: string;
+  /// The text of the tab the layout holds for the id now, or null where it
+  /// holds none: a check compares it with `text` and the editor's.
+  content: string | null;
   queue: Array<{ client: string; seq: number }>;
   views: number;
 }
 
-type ProbeHost = typeof globalThis & { __chanReplicaProbe?: { hubs(): ProbeHub[] } };
+interface ProbeTab {
+  tabId: string;
+  path: string;
+  content: string;
+}
+
+type ProbeHost = typeof globalThis & {
+  __chanReplicaProbe?: { hubs(): ProbeHub[] };
+  __chanTabTextProbe?: { tabs(): ProbeTab[] };
+};
 
 /// A read-only view of every hub for the browser checks, installed once a hub
 /// exists, so a page with the flag off never has one.
@@ -320,9 +342,33 @@ function installProbe(): void {
               tabId,
               key: doc.key,
               text: doc.text(),
+              content: deps?.liveTab(tabId)?.content ?? null,
               queue: queueOf(doc.replica()).map(({ client, seq }) => ({ client, seq })),
               views: doc.views().length,
             }];
+        }),
+      ),
+  };
+}
+
+/// The storage key a browser check sets to have the tab text probe: no page
+/// has it otherwise, whatever the replica flag says.
+const TAB_TEXT_PROBE_KEY = "chan.tabTextProbe";
+
+/// A read-only view of the text of each file tab whose body is mounted, as
+/// the layout holds the tab now, hub or not, for the browser checks. A page
+/// with the flag off has no hub probe, and a check reads a tab's text there
+/// from this one. Installed when a body registers while the check's key is
+/// on, and on no other page.
+function installTabTextProbe(): void {
+  const host = globalThis as ProbeHost;
+  if (host.__chanTabTextProbe !== undefined) return;
+  host.__chanTabTextProbe = {
+    tabs: () =>
+      untrack(() =>
+        [...focusProbes.keys()].flatMap((tabId) => {
+          const tab = deps?.liveTab(tabId);
+          return tab === undefined ? [] : [{ tabId, path: tab.path, content: tab.content }];
         }),
       ),
   };

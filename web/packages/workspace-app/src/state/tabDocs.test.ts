@@ -2,8 +2,9 @@
 //
 // The registry of the hubs that hold tabs' text: which loads give a tab a
 // hub, what an install does with the entry it finds, what a load that
-// installs nothing leaves, where a hub's publications land, and when an
-// entry goes. Loads run through the tab module with the read stubbed.
+// installs nothing leaves, where a hub's publications land, when an entry
+// goes and what its readers then see, and what the browser checks' probes
+// read. Loads run through the tab module with the read stubbed.
 
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
@@ -36,6 +37,7 @@ import { setNotifyHandler } from "./notify.svelte";
 import type { Mirror } from "./replica/mirror";
 import { queueOf } from "./replica/replica";
 import {
+  registerFocusProbe,
   replicaBudget,
   resetTabDocsForTests,
   tabDocFor,
@@ -669,19 +671,83 @@ describe("a reader of one tab's entry", () => {
       quiet: [undefined], runs: [undefined, hub, undefined], other: true, hub: true,
     });
   });
+
+  // A mounted body whose tab leaves the layout and comes back under the
+  // same id before effects run is never unmounted, so its reader must learn
+  // that the entry it follows went, or it never sees the id's next hub.
+  test.each(["an effect", "a derived"] as const)("in %s, for an id whose entry holds nothing, follows the id's new entry when the tab is dropped and put back in one turn", async (where) => {
+    resetLayout([blank(TAB, "notes/a.md"), blank(OTHER, "notes/o.md")]);
+    const { runs, stop } = follow(where);
+
+    expect(reconcileLayout({ k: "l", t: [{ p: "notes/o.md" }] })).toBe("applied");
+    (layout.nodes[layout.rootId] as LeafNode).tabs.push(blank(TAB, "notes/a.md"));
+    const hub = await install(TAB, "tab text");
+    flushSync();
+    stop();
+
+    expect({ last: runs.at(-1), retired: hub.retired }).toEqual({ last: hub, retired: false });
+  });
 });
 
 describe("the probe", () => {
-  test("is absent until a hub exists, then lists each hub's tab, key, text, queue and views", async () => {
+  const host = globalThis as {
+    __chanReplicaProbe?: { hubs(): unknown[] };
+    __chanTabTextProbe?: { tabs(): unknown[] };
+  };
+
+  test("is absent until a hub exists, then lists each hub's tab, key, text, tab text, queue and views", async () => {
     resetLayout([blank(TAB, "notes/a.md")]);
-    const host = globalThis as { __chanReplicaProbe?: { hubs(): unknown[] } };
     expect(host.__chanReplicaProbe).toBeUndefined();
 
     const hub = await hubWithEdit(TAB, "one", "one two");
     openView(hub);
 
-    expect(host.__chanReplicaProbe?.hubs()).toEqual([{ tabId: TAB, key: hub.key, text: "one two", queue: queue(hub), views: 1 }]);
+    expect(host.__chanReplicaProbe?.hubs()).toEqual([{ tabId: TAB, key: hub.key, text: "one two", content: "one two", queue: queue(hub), views: 1 }]);
     resetTabDocsForTests();
     expect(host.__chanReplicaProbe).toBeUndefined();
+  });
+
+  test("reads each hub's tab text from the tab the layout holds now, apart from the hub's text", async () => {
+    splitLayout([blank(TAB, "notes/a.md")], [blank(OTHER, "notes/b.md")]);
+    const hub = await install(TAB, "hello");
+    const before = readTab(TAB)!;
+
+    moveTab("pane-a", TAB, "pane-b");
+    readTab(TAB)!.content = "drifted";
+
+    expect(host.__chanReplicaProbe?.hubs()).toEqual([{ tabId: TAB, key: hub.key, text: "hello", content: "drifted", queue: [], views: 0 }]);
+    expect(before.content).toBe("hello");
+  });
+
+  test.each([["off", null], ["on", "1"]] as const)("for tab text, is never installed with the check's key unset: a body that registers with the flag %s installs none", async (_flag, replica) => {
+    if (replica === null) localStorage.removeItem("chan.replica");
+    resetLayout([blank(TAB, "notes/a.md")]);
+    await load(TAB, "a text");
+
+    const unregister = registerFocusProbe(TAB, () => undefined);
+
+    expect(host.__chanTabTextProbe).toBeUndefined();
+    unregister();
+  });
+
+  test("for tab text, with the check's key set and the flag off, is absent until a file tab's body registers, then lists each mounted tab's live path and text", async () => {
+    localStorage.removeItem("chan.replica");
+    localStorage.setItem("chan.tabTextProbe", "1");
+    splitLayout([blank(TAB, "notes/a.md")], [blank(OTHER, "notes/b.md")]);
+    await load(TAB, "a text");
+    await load(OTHER, "b text");
+    expect(host.__chanTabTextProbe).toBeUndefined();
+
+    const unregister = registerFocusProbe(TAB, () => undefined);
+    moveTab("pane-a", TAB, "pane-b");
+    expect(setTabContentByPerson(readTab(TAB)!, "a typed")).toBe("applied");
+
+    expect({ tabs: host.__chanTabTextProbe?.tabs(), hubs: host.__chanReplicaProbe }).toEqual({
+      tabs: [{ tabId: TAB, path: "notes/a.md", content: "a typed" }], hubs: undefined,
+    });
+    unregister();
+    expect(host.__chanTabTextProbe?.tabs()).toEqual([]);
+    resetTabDocsForTests();
+    expect(host.__chanTabTextProbe).toBeUndefined();
   });
 });

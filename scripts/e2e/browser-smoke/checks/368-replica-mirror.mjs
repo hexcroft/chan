@@ -2,68 +2,80 @@
 // text in a per-tab hub that every editor view of the tab mirrors: the tab
 // opens no document socket and saves by the file route. The page then shows
 // `globalThis.__chanReplicaProbe`, whose `hubs()` lists each hub's tab id,
-// key, text, unsent `{client, seq}` queue and view count. This check drives
-// one flow with the flag off and with it on.
+// key, text, unsent `{client, seq}` queue and view count, and the text of
+// the tab the layout holds for that id. A page whose storage has the
+// check-only key `chan.tabTextProbe` on when a file tab's body mounts shows
+// `globalThis.__chanTabTextProbe`, flag on or off, whose `tabs()` lists each
+// mounted file tab's id, path and text as the layout holds the tab; no other
+// page has it. This check drives one flow twice, with the flag on and with
+// it off.
 //
 // Engine: headless Chrome through puppeteer-core. It says nothing about
 // WebKit.
 //
-// Flag off, on the check's own page, is today's path and the baseline. A
-// Markdown file opened with `cs open` attaches a document socket; a marker
-// typed in the rendered view, a switch to source, a second marker there and a
-// switch back must leave the editor and the file holding exactly the typed
-// text, with no probe on the page and no console error or page error.
+// Flag on runs first, on a second page of the check's browser context with a
+// window id of its own and the flag put in storage before any page script
+// runs, so a build with no hub probe fails on the flow's first probe
+// reading. The two pages share that storage: the flag-on arm then takes the
+// flag out of storage and closes its page. Flag off, today's path and the
+// baseline, runs last on the check's own page, which has held no file tab
+// until then: it puts the tab text key, and never the flag, in storage
+// before anything opens, and reads each tab's text from that probe.
 //
-// Flag on runs on a second page of the check's browser context, with a window
-// id of its own and the flag put in storage before any page script runs. The
-// two pages share that storage, so the flag-off arm finishes and closes its
-// tab first. The window holds a CSV in its only pane; the probe must list its
-// hub, the first reading the flag-on arm takes. A long Markdown file then
-// opens at a remembered line: the line is put in the caret index the way
-// `state/caretIndex.ts` stores it, and the Search panel's path row opens the
-// file, an implicit open that lands the remembered caret as a link or a
-// reopen does. Before any click the caret must be on that line and the
-// keyboard in the editor, and a marker typed with the page's keyboard must
-// land there. Then, each followed by a marker typed at the same line:
+// The flow, over each arm's own files: a CSV opens in the window's only
+// pane. A long Markdown file then opens at a remembered line: the line is put
+// in the caret index the way `state/caretIndex.ts` stores it, and the Search
+// panel's path row opens the file, an implicit open that lands the
+// remembered caret as a link or a reopen does. Before any click the caret
+// must be on that line and in view and the keyboard in the editor, and a
+// marker typed with the page's keyboard must land there. Then, each followed
+// by a marker typed at the same line:
 //
 // - a switch to source;
-// - a move of the tab to a second pane's strip, through the strip's own
-//   dragstart, drop and dragend handlers with a replayed DataTransfer as
-//   check 124 drives them;
+// - a move of the tab to a second pane's strip, which holds a second CSV,
+//   through the strip's own dragstart, drop and dragend handlers with a
+//   replayed DataTransfer as check 124 drives them;
 // - Hybrid Nav entered, the tab's pane swapped with the other and Enter;
-// - Hybrid Nav entered, swapped back and Escape.
+// - Hybrid Nav entered, swapped back and Escape;
+// - a switch back to the rendered view.
 //
-// The mode switch and the move must each mount a new editor view, and every
-// hub's key and queue must read the same before, in the mode, and after each
-// of the four. Last, a cell of the first CSV is committed in its table.
+// The mode switches and the move must each mount a new editor view. Last, a
+// cell of the first CSV is committed in its table.
 //
-// After every step the tab's hub text equals what its editor or table shows,
-// and the pages show no console error, page error or failure card; the
-// flag-on page never creates a document socket. Saves are the editor's
-// autosave (a browser owns Ctrl+S): every PUT of a file must carry exactly
-// the text the probe held for its tab when the page called fetch (a record
-// installed before the page's scripts), the PUTs Chrome sent must carry the
-// same bodies, and each edited file must end holding its final text.
+// After each transition, before anything is typed, and after every marker,
+// the tab's text as the layout holds it equals what its editor or table
+// shows, and the pages show no console error, page error or failure card.
+// With the flag on, the tab's hub holds that text too, every hub's key and
+// queue read the same before, in the mode, and after each mode switch, move
+// and Hybrid Nav step, each marker grows the hub's queue, and the page never
+// creates a document socket. Its saves are the editor's autosave (a browser
+// owns Ctrl+S): every PUT of a file must carry exactly the text the probe
+// held for its tab when the page called fetch (a record installed before the
+// page's scripts), and the PUTs Chrome sent must carry the same bodies. With
+// the flag off the page shows no hub probe at any step and the Markdown file
+// attaches a document socket. On both arms each file ends holding its final
+// text.
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  check, consoleRecord, dialogText, dispatchCommand, endMode, enterMode, openInPane, paneList, readPanes,
-  recordTraffic, shellFor, sleep, svelteDevBundle, swapInto, typeAtLineEnd, until, waitFile, waitLayoutSaved,
+  check, consoleRecord, dispatchCommand, endMode, enterMode, paneList, readPanes, recordTraffic, shellFor, sleep,
+  svelteDevBundle, swapInto, typeAtLineEnd, until, waitFile, waitLayoutSaved,
 } from "../lib/hybrid-nav-files.mjs";
 
 const RUN = Date.now().toString(36);
 const FLAG = "chan.replica";
+const TAB_TEXT_KEY = "chan.tabTextProbe";
 const SEARCH = '[role="dialog"][aria-label="Search"]';
 const PUT_RECORD = "__smoke368Puts";
 const VIEW_MARK = "__smoke368View";
 
 /// The CodeMirror editor of the file tab at `path`, found through its strip
 /// tab: the pane that holds the strip, and the one editor in that pane with a
-/// CodeMirror content node. The flag-on layout keeps at most one such editor
-/// per pane (the CSVs beside it draw tables). In Hybrid Nav the strip and
-/// editor are the draft's. `remounted` compares the view with the one
-/// `markView` last kept.
+/// CodeMirror content node. The flow keeps at most one such editor per pane
+/// (the CSVs beside it draw tables). In Hybrid Nav the strip and editor are
+/// the draft's. `remounted` compares the view with the one `markView` last
+/// kept.
 function readDoc(page, path) {
   return page.evaluate((wanted, mark) => {
     const strips = [...document.querySelectorAll(".pane .tab")].filter((el) => el.getAttribute("title") === wanted);
@@ -134,7 +146,7 @@ function cellsOf(text) {
   return text.split("\n").filter((line) => line !== "").map((line) => line.split(","));
 }
 
-/// The probe's snapshot, or null when the page has no probe.
+/// The hub probe's snapshot, or null when the page has no hub probe.
 function readHubs(page) {
   return page.evaluate(() => globalThis.__chanReplicaProbe?.hubs() ?? null);
 }
@@ -151,27 +163,45 @@ function identity(hubs) {
     .sort((a, b) => (a.tabId < b.tabId ? -1 : a.tabId > b.tabId ? 1 : 0)));
 }
 
-/// Wait until the editor of `path` holds `want` and the hub of `tabId` holds
-/// the same text. Answers the reading and the snapshot.
-async function settled(page, path, tabId, want, label, accept = () => true) {
-  return until(label, 20_000, async () => {
-    const reading = await readDoc(page, path);
-    if (reading.doc !== want || !accept(reading)) return null;
-    const hubs = await readHubs(page);
-    const hub = hubOf(hubs, tabId);
-    return hub?.text === want ? { reading, hub, hubs } : null;
-  }, async () => ({ editor: await readDoc(page, path), hubs: await readHubs(page), want }));
+/// The text of the file tab at `path` as the layout holds the tab now. With
+/// the flag on it is read from the hub probe, in the same snapshot as the
+/// tab's hub; with it off, from the tab text probe, by path.
+async function readLive(arm, path) {
+  if (arm.flagOn) {
+    const hubs = await readHubs(arm.page);
+    const hub = hubOf(hubs, arm.tabIds[path]);
+    return { hubs, hub, content: hub?.content ?? null };
+  }
+  const tabs = await arm.page.evaluate(() => globalThis.__chanTabTextProbe?.tabs() ?? null);
+  const held = (tabs ?? []).filter((tab) => tab.path === path);
+  return { tabs: held, content: held.length === 1 ? held[0].content : null };
 }
 
-/// Wait until the table of `path` draws `want` and the hub of `tabId` holds
-/// `want`.
-async function tableSettled(page, path, tabId, want, label) {
+/// The tab holds `want`, and with the flag on so does its hub.
+function agrees(arm, live, want) {
+  return live.content === want && (!arm.flagOn || live.hub?.text === want);
+}
+
+/// Wait until the editor of `path` holds `want` and the tab, and with the
+/// flag on its hub, hold the same text. Answers the reading and the tab's.
+async function settled(arm, path, want, label, accept = () => true) {
   return until(label, 20_000, async () => {
-    const table = await readTable(page, path);
+    const reading = await readDoc(arm.page, path);
+    if (reading.doc !== want || !accept(reading)) return null;
+    const live = await readLive(arm, path);
+    return agrees(arm, live, want) ? { reading, ...live } : null;
+  }, async () => ({ editor: await readDoc(arm.page, path), live: await readLive(arm, path), want }));
+}
+
+/// Wait until the table of `path` draws `want` and the tab, and with the
+/// flag on its hub, hold `want`.
+async function tableSettled(arm, path, want, label) {
+  return until(label, 20_000, async () => {
+    const table = await readTable(arm.page, path);
     if (table.editing || JSON.stringify(table.rows) !== JSON.stringify(cellsOf(want))) return null;
-    const hub = hubOf(await readHubs(page), tabId);
-    return hub?.text === want ? { table, hub } : null;
-  }, async () => ({ table: await readTable(page, path), hubs: await readHubs(page), want }));
+    const live = await readLive(arm, path);
+    return agrees(arm, live, want) ? { table, ...live } : null;
+  }, async () => ({ table: await readTable(arm.page, path), live: await readLive(arm, path), want }));
 }
 
 /// The one hub the probe lists that `before` did not, once its text is
@@ -285,58 +315,6 @@ function dragTabToPane(page, path, target) {
   }, path, target);
 }
 
-/// The flag-off baseline on the check's own page.
-async function flagOffArm(ctx, record, pages, dir, result) {
-  const page = ctx.page;
-  const windowId = new URL(page.url()).searchParams.get("w");
-  check(windowId, "the check's page has no window id");
-  record.watch(page, "off");
-  pages.push(["off", page]);
-  const traffic = await recordTraffic(page);
-  const path = `${dir}/baseline.md`;
-  const file = join(ctx.workspaceDir, path);
-  const lines = [`# Baseline notes ${RUN}`, "", "First paragraph of the baseline.", "", "Second paragraph of the baseline.", ""];
-  writeFileSync(file, lines.join("\n"));
-  const out = { path, windowId };
-  result.off = out;
-  try {
-    out.opened = await openInPane(page, traffic, shellFor(ctx, windowId), windowId, null, path, lines.join("\n"), { live: true });
-    // A live session's attach can replace the editor's state and move the
-    // caret; type once its snapshot is in, as check 217 does.
-    await sleep(300);
-    const first = ` B1x${RUN}`;
-    lines[2] += first;
-    await typeAtLineEnd(page, path, 3, first);
-    await until("the first baseline marker in the editor", 20_000, async () => (await readDoc(page, path)).doc === lines.join("\n"), () => readDoc(page, path));
-    out.source = await toggleTo(page, path, "source");
-    const second = ` B2x${RUN}`;
-    lines[4] += second;
-    await typeAtLineEnd(page, path, 5, second);
-    await until("the second baseline marker in the editor", 20_000, async () => (await readDoc(page, path)).doc === lines.join("\n"), () => readDoc(page, path));
-    await toggleTo(page, path, "rendered");
-    const typed = lines.join("\n");
-    out.rendered = await until("the typed text in the rendered view", 20_000, async () => {
-      const reading = await readDoc(page, path);
-      return reading.surface === "rendered" && reading.doc === typed ? reading : null;
-    }, () => readDoc(page, path));
-    await waitFile(file, typed, "the typed text in the baseline file");
-    await ctx.shot("368-off-typed", page);
-    out.probe = await page.evaluate(() => typeof globalThis.__chanReplicaProbe);
-    check(out.probe === "undefined", `flag off: the page shows a replica probe (${out.probe})`);
-    out.sockets = traffic.socketsFor(path);
-    out.puts = traffic.putsFor(path);
-    check(out.sockets >= 1, `flag off: no document socket opened for ${path}: ${JSON.stringify(traffic.summary(path))}`);
-    await assertNoErrors(record, pages, "flag off");
-    // The flag-on page writes the flag to storage this page shares, so this
-    // page holds no file tab while that arm runs.
-    await dispatchCommand(page, "app.tab.close");
-    await until("the baseline tab closed", 10_000, async () => (await readDoc(page, path)).strips === 0,
-      async () => ({ tab: await readDoc(page, path), dialog: await dialogText(page) }));
-  } finally {
-    await traffic.detach();
-  }
-}
-
 /// A page on a window of its own with the replica flag and the PUT record in
 /// place before any page script runs.
 async function openReplicaWindow(ctx, record, windowId) {
@@ -416,15 +394,17 @@ function putFailures(wire, calls, tabIds) {
   return failures;
 }
 
-/// The flag-on arm.
-async function flagOnArm(ctx, record, pages, dir, result) {
-  const windowId = `replica-368-on-${RUN}`;
-  const tableA = `${dir}/table-a.csv`;
-  const tableB = `${dir}/table-b.csv`;
-  const notes = `${dir}/notes.md`;
+/// The flow both arms run, over files of the arm's own under `dir`. `arm`
+/// names the page, its window and traffic record, whether the page has the
+/// flag on, and `out`, where the arm's readings go.
+async function runFlow(ctx, record, pages, dir, arm) {
+  const { name, flagOn, page, traffic, windowId, out } = arm;
+  const tableA = `${dir}/${name}-table-a.csv`;
+  const tableB = `${dir}/${name}-table-b.csv`;
+  const notes = `${dir}/${name}-notes.md`;
   const tableASeed = "name,count\napples,3\npears,4\n";
   const tableBSeed = "name,count\nfigs,1\nplums,2\n";
-  const lines = [`# Replica notes ${RUN}`, ""];
+  const lines = [`# Replica notes ${RUN} ${name}`, ""];
   for (let i = 1; i <= 40; i++) lines.push(`Paragraph ${i} of the replica notes.`, "");
   const notesSeed = lines.join("\n");
   // A line far enough down that opening at it has to scroll.
@@ -434,96 +414,132 @@ async function flagOnArm(ctx, record, pages, dir, result) {
   writeFileSync(join(ctx.workspaceDir, tableB), tableBSeed);
   writeFileSync(join(ctx.workspaceDir, notes), notesSeed);
 
-  const on = { windowId, line, offset, steps: [] };
-  result.on = on;
-  const tabIds = {};
-  on.tabIds = tabIds;
-  const step = (label) => ctx.mark(`368:on:${label}`);
-  const { page, traffic, wire } = await openReplicaWindow(ctx, record, windowId);
-  pages.push(["on", page]);
+  Object.assign(out, { windowId, line, offset, files: { tableA, tableB, notes }, steps: [], tabIds: arm.tabIds });
+  const step = (label) => ctx.mark(`368:${name}:${label}`);
   // The first marker is typed with no click and no focus call, so this page
   // takes the keyboard before anything opens in it.
   await page.bringToFront();
-  on.traffic = traffic.traffic;
-  on.wire = wire;
   const shell = shellFor(ctx, windowId);
-  const noSockets = (stage) => check(traffic.traffic.sockets.length === 0,
-    `flag on, ${stage}: the page created document sockets: ${JSON.stringify(traffic.traffic.sockets)}`);
   const afterStep = async (stage) => {
-    noSockets(stage);
-    await assertNoErrors(record, pages, `flag on, ${stage}`);
+    if (flagOn) {
+      check(traffic.traffic.sockets.length === 0,
+        `flag on, ${stage}: the page created document sockets: ${JSON.stringify(traffic.traffic.sockets)}`);
+    } else {
+      const probe = await page.evaluate(() => typeof globalThis.__chanReplicaProbe);
+      check(probe === "undefined", `flag off, ${stage}: the page shows a hub probe (${probe})`);
+    }
+    await assertNoErrors(record, pages, `flag ${name}, ${stage}`);
   };
   const notesText = () => lines.join("\n");
+  /// What a step keeps of the tab's own reading.
+  const kept = (live) => (flagOn ? { content: live.content, queue: live.hub?.queue, views: live.hub?.views } : { content: live.content, tabs: live.tabs });
   let typed = 0;
 
   /// Type a marker at the end of the remembered line and wait until the
-  /// editor, the hub and the file hold it; the keyboard must still be in
-  /// the editor and the hub's queue must have grown.
+  /// editor, the tab (and with the flag on its hub) and the file hold it; the
+  /// keyboard must still be in the editor and, with the flag on, the hub's
+  /// queue must have grown.
   const resumeTyping = async (stage, { focusFirst = true } = {}) => {
     typed += 1;
-    const marker = ` R${typed}x${RUN}`;
+    const marker = ` ${flagOn ? "R" : "B"}${typed}x${RUN}`;
     lines[line - 1] += marker;
-    const before = hubOf(await readHubs(page), tabIds[notes]);
+    const before = flagOn ? hubOf(await readHubs(page), arm.tabIds[notes]) : null;
     if (focusFirst) await typeAtLineEnd(page, notes, line, marker);
     else await page.keyboard.type(marker);
-    const done = await settled(page, notes, tabIds[notes], notesText(), `${stage}: the marker in the editor and the hub`);
+    const done = await settled(arm, notes, notesText(), `${stage}: the marker in the editor and the tab`);
     check(done.reading.focused, `${stage}: the keyboard left the editor after typing: ${JSON.stringify(done.reading)}`);
-    check(done.hub.queue.length > (before?.queue.length ?? 0),
-      `${stage}: typing did not grow the hub's queue: ${JSON.stringify({ before: before?.queue, after: done.hub.queue })}`);
+    if (flagOn) {
+      check(done.hub.queue.length > (before?.queue.length ?? 0),
+        `${stage}: typing did not grow the hub's queue: ${JSON.stringify({ before: before?.queue, after: done.hub.queue })}`);
+    }
     await waitFile(join(ctx.workspaceDir, notes), notesText(), `${stage}: the saved text in the file`);
-    // The file holds the text before the page has read the PUT's answer; the
-    // next step starts once the tab reads saved.
+    // The file holds the text before the page has read the save's answer;
+    // the next step starts once the tab reads saved.
     await until(`${stage}: the tab reading saved`, 20_000, async () => (await readDoc(page, notes)).dirty === false, () => readDoc(page, notes));
-    on.steps.push({ stage, typed: marker, queue: done.hub.queue, views: done.hub.views, editor: done.reading });
+    out.steps.push({ stage, typed: marker, editor: done.reading, ...kept(done) });
     await afterStep(stage);
     return done;
   };
 
-  /// Run `act`, which remounts or moves the tab, and require the same hub
-  /// identity before and after it, with the editor and hub agreeing after.
-  /// `act` gets the identity read before it, for readings it takes midway.
+  /// Run `act`, which remounts or moves the tab, then require, before
+  /// anything is typed, the editor and the tab agreeing and, with the flag
+  /// on, the same hub identity as before it. `act` gets the identity read
+  /// before it, for readings it takes midway.
   const remount = async (stage, act, accept, { mustRemount }) => {
-    const before = identity(await readHubs(page));
+    const before = flagOn ? identity(await readHubs(page)) : null;
     await markView(page, notes);
     await act(before);
-    const done = await settled(page, notes, tabIds[notes], notesText(), `${stage}: the editor and the hub after`, accept);
-    const after = identity(done.hubs);
-    check(after === before, `${stage}: the hubs' keys or queues changed: ${JSON.stringify({ before: JSON.parse(before), after: JSON.parse(after) })}`);
+    const done = await settled(arm, notes, notesText(), `${stage}: the editor and the tab after, before typing`, accept);
+    if (flagOn) {
+      const after = identity(done.hubs);
+      check(after === before, `${stage}: the hubs' keys or queues changed: ${JSON.stringify({ before: JSON.parse(before), after: JSON.parse(after) })}`);
+    }
     if (mustRemount) check(done.reading.remounted === true, `${stage}: no new editor view was mounted: ${JSON.stringify(done.reading)}`);
-    on.steps.push({ stage, identity: JSON.parse(after), editor: done.reading, views: done.hub.views });
+    out.steps.push({ stage, editor: done.reading, ...kept(done), ...(flagOn ? { identity: JSON.parse(identity(done.hubs)) } : {}) });
     await afterStep(stage);
-    return { before, done };
+    return done;
+  };
+
+  /// In Hybrid Nav, the draft's editor and the tab agree in `paneId` and,
+  /// with the flag on, the hubs read as they did before the mode.
+  const inDraft = async (stage, paneId, before) => {
+    const inMode = await settled(arm, notes, notesText(), `${stage}: the notes in the draft`,
+      (reading) => reading.mode && reading.paneId === paneId);
+    if (flagOn) {
+      const during = identity(inMode.hubs);
+      check(during === before, `${stage}: the hubs' keys or queues changed in the mode: ${JSON.stringify({ before: JSON.parse(before), during: JSON.parse(during) })}`);
+    }
+    out.steps.push({ stage: `${stage}, in the mode`, editor: inMode.reading, ...kept(inMode) });
+    await assertNoErrors(record, pages, `flag ${name}, ${stage}, in the mode`);
   };
 
   step("first csv");
   const first = (await paneList(shell, windowId)).panes[0]?.id;
-  check(first, "the flag-on window lists no pane");
-  on.panes = { first };
+  check(first, `flag ${name}: the window lists no pane`);
+  out.panes = { first };
   await shell(["open", tableA, "--window", windowId, "--pane", first, "--focus"]);
-  const tableAOpened = await until("the first CSV's table", 30_000, async () => {
+  await until("the first CSV's table", 30_000, async () => {
     const table = await readTable(page, tableA);
     return table.paneId === first && JSON.stringify(table.rows) === JSON.stringify(cellsOf(tableASeed)) ? table : null;
   }, () => readTable(page, tableA));
-  // The first probe reading: a page with no probe fails here.
-  const tableAHub = await until("the probe listing a hub for the first CSV", 5_000, async () => {
-    const hubs = await readHubs(page);
-    const fresh = (hubs ?? []).filter((hub) => hub.text === tableASeed);
-    return fresh.length === 1 ? fresh[0] : null;
-  }, async () => ({ probe: await page.evaluate(() => typeof globalThis.__chanReplicaProbe), hubs: await readHubs(page) }));
-  tabIds[tableA] = tableAHub.tabId;
-  on.steps.push({ stage: "first csv", table: tableAOpened, hub: tableAHub });
+  if (flagOn) {
+    // The first probe reading: a page with no hub probe fails here.
+    const tableAHub = await until("the probe listing a hub for the first CSV", 5_000, async () => {
+      const hubs = await readHubs(page);
+      const fresh = (hubs ?? []).filter((hub) => hub.text === tableASeed);
+      return fresh.length === 1 ? fresh[0] : null;
+    }, async () => ({ probe: await page.evaluate(() => typeof globalThis.__chanReplicaProbe), hubs: await readHubs(page) }));
+    arm.tabIds[tableA] = tableAHub.tabId;
+  } else {
+    // The first tab text reading: a page that put up no tab text probe
+    // fails here, not in a wait on the table.
+    await until("the tab text probe listing the first CSV", 5_000,
+      async () => (await readLive(arm, tableA)).content !== null,
+      async () => ({ probe: await page.evaluate(() => typeof globalThis.__chanTabTextProbe), live: await readLive(arm, tableA) }));
+  }
+  const tableAOpened = await tableSettled(arm, tableA, tableASeed, "the first CSV in its table and its tab");
+  out.steps.push({ stage: "first csv", table: tableAOpened.table, ...kept(tableAOpened) });
   await afterStep("the first CSV opened");
 
   step("open at line");
-  on.caretKey = await rememberCaret(page, notes, offset);
-  const beforeNotes = await readHubs(page);
-  on.searchRows = await openFromSearch(page, notes);
-  const notesHub = await newHub(page, beforeNotes, notesSeed, "the probe listing a hub for the notes");
-  tabIds[notes] = notesHub.tabId;
-  const landed = await settled(page, notes, notesHub.tabId, notesSeed, "the notes in the editor and the hub",
-    (reading) => reading.paneId === first && reading.line === line && reading.focused);
-  on.steps.push({ stage: "open at line", hub: notesHub, editor: landed.reading });
-  await ctx.shot("368-on-open-at-line", page);
+  out.caretKey = await rememberCaret(page, notes, offset);
+  const beforeNotes = flagOn ? await readHubs(page) : null;
+  const opening = Date.now();
+  out.searchRows = await openFromSearch(page, notes);
+  if (flagOn) {
+    arm.tabIds[notes] = (await newHub(page, beforeNotes, notesSeed, "the probe listing a hub for the notes")).tabId;
+  } else {
+    // A live session's attach can replace the editor's state and move the
+    // caret, so the reading waits for its snapshot, as check 217 waits
+    // before it types.
+    await until("the notes' document session snapshot", 20_000, () => traffic.snapshotFor(notes, opening), () => traffic.summary(notes));
+    await sleep(300);
+  }
+  const landed = await settled(arm, notes, notesSeed, "the notes at the remembered line, in view and focused, before typing",
+    (reading) => reading.paneId === first && reading.line === line && reading.focused && reading.caretInView);
+  if (!flagOn) arm.tabIds[notes] = landed.tabs[0]?.tabId ?? null;
+  out.steps.push({ stage: "open at line", editor: landed.reading, ...kept(landed) });
+  await ctx.shot(`368-${name}-open-at-line`, page);
   await afterStep("open at line");
 
   step("type at the line");
@@ -540,38 +556,30 @@ async function flagOnArm(ctx, record, pages, dir, result) {
   const { stdout } = await shell(["pane", "split", "right", "--window", windowId, "--pane", first, "--focus"]);
   const second = String(stdout).trim();
   check(second && second !== first, `the split answered no new pane: ${JSON.stringify(String(stdout))}`);
-  on.panes.second = second;
-  const beforeTableB = await readHubs(page);
+  out.panes.second = second;
+  const beforeTableB = flagOn ? await readHubs(page) : null;
   await shell(["open", tableB, "--window", windowId, "--pane", second, "--focus"]);
   await until("the second CSV's table", 30_000, async () => {
     const table = await readTable(page, tableB);
     return table.paneId === second && JSON.stringify(table.rows) === JSON.stringify(cellsOf(tableBSeed)) ? table : null;
   }, () => readTable(page, tableB));
-  tabIds[tableB] = (await newHub(page, beforeTableB, tableBSeed, "the probe listing a hub for the second CSV")).tabId;
+  if (flagOn) arm.tabIds[tableB] = (await newHub(page, beforeTableB, tableBSeed, "the probe listing a hub for the second CSV")).tabId;
+  const tableBOpened = await tableSettled(arm, tableB, tableBSeed, "the second CSV in its table and its tab");
+  out.steps.push({ stage: "second csv", table: tableBOpened.table, ...kept(tableBOpened) });
   await afterStep("the second CSV opened");
 
   step("move");
   await remount("the move to the second pane", async () => {
-    on.drag = await dragTabToPane(page, notes, second);
-    check(on.drag.claimed, `the second pane's strip did not take the tab: ${JSON.stringify(on.drag)}`);
+    out.drag = await dragTabToPane(page, notes, second);
+    check(out.drag.claimed, `the second pane's strip did not take the tab: ${JSON.stringify(out.drag)}`);
   }, (reading) => reading.paneId === second && reading.selected, { mustRemount: true });
   await resumeTyping("typing after the move");
 
   step("hybrid nav commit");
   await waitLayoutSaved(page, windowId, [tableA, tableB, notes], 2);
-  /// In Hybrid Nav, the draft's editor and the hub agree with the tab in
-  /// `paneId`, and the hubs read as they did before the mode.
-  const inDraft = async (stage, paneId, before) => {
-    const inMode = await settled(page, notes, tabIds[notes], notesText(), `${stage}: the notes in the draft`,
-      (reading) => reading.mode && reading.paneId === paneId);
-    const during = identity(inMode.hubs);
-    check(during === before, `${stage}: the hubs' keys or queues changed in the mode: ${JSON.stringify({ before: JSON.parse(before), during: JSON.parse(during) })}`);
-    on.steps.push({ stage: `${stage}, in the mode`, identity: JSON.parse(during), editor: inMode.reading, views: inMode.hub.views });
-    await assertNoErrors(record, pages, `flag on, ${stage}, in the mode`);
-  };
   await remount("Hybrid Nav committed", async (before) => {
-    on.enterCommit = await enterMode(page);
-    on.swapCommit = await swapInto(page, notes, first, second);
+    out.enterCommit = await enterMode(page);
+    out.swapCommit = await swapInto(page, notes, first, second);
     await inDraft("Hybrid Nav committed", first, before);
     await endMode(page, "Enter");
   }, (reading) => !reading.mode && reading.paneId === first, { mustRemount: false });
@@ -580,12 +588,22 @@ async function flagOnArm(ctx, record, pages, dir, result) {
   step("hybrid nav cancel");
   await waitLayoutSaved(page, windowId, [tableA, tableB, notes], 2);
   await remount("Hybrid Nav cancelled", async (before) => {
-    on.enterCancel = await enterMode(page);
-    on.swapCancel = await swapInto(page, notes, second, first);
+    out.enterCancel = await enterMode(page);
+    out.swapCancel = await swapInto(page, notes, second, first);
     await inDraft("Hybrid Nav cancelled", second, before);
     await endMode(page, "Escape");
   }, (reading) => !reading.mode && reading.paneId === first, { mustRemount: false });
   await resumeTyping("typing after the cancel");
+
+  step("mode switch back");
+  // The switch acts on the active pane's tab, and typing focuses an editor
+  // without making its pane the active one.
+  const notesPane = (await readDoc(page, notes)).paneId;
+  await shell(["pane", "focus", notesPane, "--window", windowId]);
+  await until("the notes' pane active", 10_000, async () => (await readPanes(page)).focused === notesPane, () => readPanes(page));
+  await remount("the switch back to rendered", () => toggleTo(page, notes, "rendered"),
+    (reading) => reading.surface === "rendered" && reading.paneId === notesPane, { mustRemount: true });
+  await resumeTyping("typing in rendered");
 
   step("csv cell");
   // The first CSV is now alone in the second pane, since the commit swapped
@@ -598,37 +616,92 @@ async function flagOnArm(ctx, record, pages, dir, result) {
   await page.keyboard.press("End");
   await page.keyboard.type("-edit");
   await page.keyboard.press("Enter");
-  const cell = await tableSettled(page, tableA, tabIds[tableA], tableAWant, "the committed cell in the table and the hub");
-  on.steps.push({ stage: "csv cell", table: cell.table, hub: cell.hub });
+  const cell = await tableSettled(arm, tableA, tableAWant, "the committed cell in the table and the tab");
+  out.steps.push({ stage: "csv cell", table: cell.table, ...kept(cell) });
   await waitFile(join(ctx.workspaceDir, tableA), tableAWant, "the committed cell in the file");
   await afterStep("the CSV cell committed");
 
   step("save");
   // Every save has landed: each typed marker and the cell were waited for
-  // in their files. The editors, hubs and files agree, and each PUT carried
-  // its tab's hub text.
-  const final = await settled(page, notes, tabIds[notes], notesText(), "the notes at the end");
-  await tableSettled(page, tableB, tabIds[tableB], tableBSeed, "the second CSV at the end");
-  await tableSettled(page, tableA, tabIds[tableA], tableAWant, "the first CSV at the end");
-  on.final = { hubs: final.hubs, editor: final.reading };
-  on.calls = await page.evaluate((name) => window[name] ?? null, PUT_RECORD);
-  check(Array.isArray(on.calls), "the page's PUT record is missing");
-  const failures = putFailures(wire, on.calls, tabIds);
-  const putsOf = (path) => on.calls.filter((put) => put.path === path);
-  if (putsOf(notes).length === 0) failures.push("the notes were never saved by PUT");
-  if (putsOf(tableA).length === 0) failures.push("the first CSV was never saved by PUT");
-  if (putsOf(notes).at(-1)?.body !== notesText()) failures.push(`the last PUT of the notes carried ${JSON.stringify(putsOf(notes).at(-1)?.body)}`);
-  if (putsOf(tableA).at(-1)?.body !== tableAWant) failures.push(`the last PUT of the first CSV carried ${JSON.stringify(putsOf(tableA).at(-1)?.body)}`);
+  // in their files. The editors, tables, tabs and files agree.
+  const final = await settled(arm, notes, notesText(), "the notes at the end");
+  await tableSettled(arm, tableB, tableBSeed, "the second CSV at the end");
+  await tableSettled(arm, tableA, tableAWant, "the first CSV at the end");
+  out.final = { editor: final.reading, ...kept(final), ...(flagOn ? { hubs: final.hubs } : {}) };
+  const failures = [];
   const disk = (path) => readFileSync(join(ctx.workspaceDir, path), "utf8");
   if (disk(notes) !== notesText()) failures.push(`the notes file reads ${JSON.stringify(disk(notes))}`);
   if (disk(tableA) !== tableAWant) failures.push(`the first CSV file reads ${JSON.stringify(disk(tableA))}`);
   if (disk(tableB) !== tableBSeed) failures.push(`the second CSV file reads ${JSON.stringify(disk(tableB))}`);
-  check(failures.length === 0, `flag on, the saves: ${failures.join("; ")}`);
-  on.putCounts = Object.fromEntries([notes, tableA, tableB].map((path) => [path, putsOf(path).length]));
-  await ctx.shot("368-on-saved", page);
+  if (flagOn) {
+    // Each PUT carried its tab's hub text.
+    out.calls = await page.evaluate((key) => window[key] ?? null, PUT_RECORD);
+    check(Array.isArray(out.calls), "the page's PUT record is missing");
+    failures.push(...putFailures(arm.wire, out.calls, arm.tabIds));
+    const putsOf = (path) => out.calls.filter((put) => put.path === path);
+    if (putsOf(notes).length === 0) failures.push("the notes were never saved by PUT");
+    if (putsOf(tableA).length === 0) failures.push("the first CSV was never saved by PUT");
+    if (putsOf(notes).at(-1)?.body !== notesText()) failures.push(`the last PUT of the notes carried ${JSON.stringify(putsOf(notes).at(-1)?.body)}`);
+    if (putsOf(tableA).at(-1)?.body !== tableAWant) failures.push(`the last PUT of the first CSV carried ${JSON.stringify(putsOf(tableA).at(-1)?.body)}`);
+    out.putCounts = Object.fromEntries([notes, tableA, tableB].map((path) => [path, putsOf(path).length]));
+  } else {
+    out.sockets = traffic.socketsFor(notes);
+    out.puts = Object.fromEntries([notes, tableA, tableB].map((path) => [path, traffic.putsFor(path)]));
+    if (out.sockets < 1) failures.push(`no document socket opened for ${notes}: ${JSON.stringify(traffic.summary(notes))}`);
+  }
+  check(failures.length === 0, `flag ${name}, the saves: ${failures.join("; ")}`);
+  await ctx.shot(`368-${name}-saved`, page);
   await afterStep("the saves");
-  on.svelteDevBundle = await svelteDevBundle(page);
-  on.warnings = record.entries.filter((entry) => entry.type === "warn" || entry.type === "warning");
+  out.svelteDevBundle = await svelteDevBundle(page);
+}
+
+/// The flag-on arm, on a page of its own, which it leaves closed with the
+/// flag out of the storage the check's own page shares.
+async function flagOnArm(ctx, record, pages, dir, result) {
+  const windowId = `replica-368-on-${RUN}`;
+  const out = {};
+  result.on = out;
+  const { page, traffic, wire } = await openReplicaWindow(ctx, record, windowId);
+  pages.push(["on", page]);
+  out.traffic = traffic.traffic;
+  out.wire = wire;
+  try {
+    await runFlow(ctx, record, pages, dir, { name: "on", flagOn: true, page, traffic, wire, windowId, out, tabIds: {} });
+  } finally {
+    await traffic.detach();
+  }
+  await page.evaluate((key) => localStorage.removeItem(key), FLAG);
+  await page.close();
+  const left = await ctx.page.evaluate((key) => localStorage.getItem(key), FLAG);
+  check(left === null, `the flag is still in storage for the flag-off page: ${JSON.stringify(left)}`);
+}
+
+/// The flag-off baseline on the check's own page.
+async function flagOffArm(ctx, record, pages, dir, result) {
+  const page = ctx.page;
+  const windowId = new URL(page.url()).searchParams.get("w");
+  check(windowId, "the check's page has no window id");
+  const out = {};
+  result.off = out;
+  // The page reads the tab text key when a file tab's body registers, and it
+  // holds none yet, so the key is in storage before any body can read it.
+  out.before = await page.evaluate((key, flag) => {
+    localStorage.setItem(key, "1");
+    return {
+      flag: localStorage.getItem(flag),
+      hubProbe: typeof globalThis.__chanReplicaProbe,
+      tabProbe: typeof globalThis.__chanTabTextProbe,
+      bodies: document.querySelectorAll(".editor-wrap .editor-tab").length,
+    };
+  }, TAB_TEXT_KEY, FLAG);
+  check(out.before.flag === null && out.before.hubProbe === "undefined" && out.before.tabProbe === "undefined" && out.before.bodies === 0,
+    `flag off: the page is not an ordinary one with no file tab before the arm: ${JSON.stringify(out.before)}`);
+  const traffic = await recordTraffic(page);
+  try {
+    await runFlow(ctx, record, pages, dir, { name: "off", flagOn: false, page, traffic, windowId, out, tabIds: {} });
+  } finally {
+    await traffic.detach();
+  }
 }
 
 export default {
@@ -638,11 +711,14 @@ export default {
     const dir = `replica-368-${RUN}`;
     mkdirSync(join(ctx.workspaceDir, dir));
     const record = consoleRecord();
-    const pages = [];
+    // The check's own page is watched from the start: it is open, idle,
+    // while the flag-on arm puts the flag in the storage it shares.
+    record.watch(ctx.page, "off");
+    const pages = [["off", ctx.page]];
     const result = {};
     try {
-      await flagOffArm(ctx, record, pages, dir, result);
       await flagOnArm(ctx, record, pages, dir, result);
+      await flagOffArm(ctx, record, pages, dir, result);
       result.warnings = record.entries.filter((entry) => entry.type === "warn" || entry.type === "warning");
       return result;
     } catch (error) {
@@ -650,13 +726,16 @@ export default {
         if (!page.isClosed()) await ctx.shot(`368-failure-${label}`, page).catch(() => {});
       }
       const on = pages.find(([label]) => label === "on")?.[1];
+      const open = pages.filter(([, page]) => !page.isClosed());
       error.smokeDetails = {
         ...result,
         console: record.entries.slice(0, 50),
         http: record.http.slice(-20),
         hubs: on && !on.isClosed() ? await readHubs(on).catch((e) => String(e)) : null,
-        panes: on && !on.isClosed() ? await readPanes(on).catch((e) => String(e)) : null,
-        calls: on && !on.isClosed() ? await on.evaluate((name) => window[name] ?? null, PUT_RECORD).catch((e) => String(e)) : null,
+        tabs: Object.fromEntries(await Promise.all(open.map(async ([label, page]) => [label,
+          await page.evaluate(() => globalThis.__chanTabTextProbe?.tabs() ?? null).catch((e) => String(e))]))),
+        panes: Object.fromEntries(await Promise.all(open.map(async ([label, page]) => [label, await readPanes(page).catch((e) => String(e))]))),
+        calls: on && !on.isClosed() ? await on.evaluate((key) => window[key] ?? null, PUT_RECORD).catch((e) => String(e)) : null,
       };
       throw error;
     } finally {
@@ -665,6 +744,7 @@ export default {
         await page.evaluate((key) => localStorage.removeItem(key), FLAG).catch(() => {});
         await page.close().catch(() => {});
       }
+      await ctx.page.evaluate((key) => localStorage.removeItem(key), TAB_TEXT_KEY).catch(() => {});
       rmSync(join(ctx.workspaceDir, dir), { recursive: true, force: true });
     }
   },
