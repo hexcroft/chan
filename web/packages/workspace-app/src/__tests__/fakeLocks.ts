@@ -64,6 +64,15 @@ export class FakeLockManager {
     this.#release(name);
   }
 
+  /// Releases every lock the window `id` holds while it lives on, as a
+  /// browser that lets a cached page's locks go: its queued requests stay
+  /// queued and it can still request.
+  releaseAll(id: string): void {
+    for (const [name, held] of [...this.#held]) {
+      if (held.client === id) this.#release(name);
+    }
+  }
+
   /// Which window holds `name`, if any.
   holder(name: string): string | null {
     return this.#held.get(name)?.client ?? null;
