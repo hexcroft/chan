@@ -48,8 +48,6 @@ pub(crate) struct Intent {
 
 impl Intent {
     /// The intent to publish `text` as `version`'s text.
-    // The flush builds it from the text it is about to publish.
-    #[allow(dead_code)]
     pub(crate) fn of(version: u64, text: &str) -> Self {
         Self {
             version,
@@ -130,15 +128,11 @@ pub(crate) fn batch_frame(
 }
 
 /// The `intent` frame of `intent`.
-// The flush writes it before it publishes a file.
-#[allow(dead_code)]
 pub(crate) fn intent_frame(intent: &Intent) -> Result<Vec<u8>, FrameRefused> {
     encode(&Payload::Intent(intent.clone()))
 }
 
 /// The `cancel` frame withdrawing the intent for `version`.
-// The flush writes it when a publication it announced is not made.
-#[allow(dead_code)]
 pub(crate) fn cancel_frame(version: u64) -> Result<Vec<u8>, FrameRefused> {
     encode(&Payload::Cancel { version })
 }

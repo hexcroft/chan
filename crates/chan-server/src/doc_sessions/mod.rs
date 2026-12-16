@@ -89,8 +89,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chan_workspace::sidecar_store::{AppendHandle, Outcome};
 use chan_workspace::{
-    semantic_write_budget, ChanError, FileStat, Look, WatchEvent, WatchKind, Workspace,
-    WorkspacePath, TEXT_WRITE_LIMIT,
+    semantic_write_budget, ChanError, FileStat, Look, Published, WatchEvent, WatchKind, Workspace,
+    WorkspacePath, WriteFailure, TEXT_WRITE_LIMIT,
 };
 use rand::RngCore;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -399,6 +399,11 @@ struct RecordSlot {
     /// ([`empty_record`]), since a removal of a name that may be gone already
     /// proves nothing by itself.
     removal_issued: bool,
+    /// The one intent a flush holds outstanding ([`SlotIntent`]), from the
+    /// moment it is `Done` in the store until its publication is settled. No
+    /// flush captures again while one is outstanding: each further target
+    /// would be one more past text an outside writer could match.
+    intent: Option<Box<SlotIntent>>,
 }
 
 /// What the store holds at a session's record name, as its slot knows it.
@@ -423,6 +428,9 @@ struct Recorded {
     id: Option<String>,
     /// What the record says of the session.
     on_record: OnRecord,
+    /// The intent the pair answers as outstanding at a load: the journal's
+    /// last `intent` or `cancel` frame, else the record's `intent` field.
+    intent: Option<journal::Intent>,
 }
 
 /// What a record says of its session's lifecycle and baseline, which a
@@ -500,6 +508,55 @@ enum SlotJournal {
     Foreign,
 }
 
+/// A flush's intent while it is outstanding in its session's slot: the word,
+/// durable in the store before the file is written, that the flush is about
+/// to publish exactly these bytes as this version's text.
+struct SlotIntent {
+    /// The version, and the length and SHA-256 of the bytes handed to the
+    /// writer.
+    intent: journal::Intent,
+    /// Those bytes.
+    // Read where a maybe-published intent is published again.
+    #[allow(dead_code)]
+    bytes: Arc<str>,
+    /// Whether the flush is a conflict's overwrite.
+    // Read where a maybe-published intent is settled.
+    #[allow(dead_code)]
+    overwrite: bool,
+    /// What the intent was captured over: for a plain flush, the session's
+    /// baseline. An overwrite's intent is not classed against a baseline,
+    /// though it holds the baseline here too.
+    // Read where a look at the file is classed against the intent.
+    #[allow(dead_code)]
+    over: Over,
+    note: IntentNote,
+}
+
+/// What a slot knows of the publication of its outstanding intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntentNote {
+    /// The intent is `Done` in the store and no publication of its bytes can
+    /// have reached the file: from its write until the writer's answer is
+    /// noted.
+    Open,
+    /// A publication of its bytes may have reached the file: the writer
+    /// answered `Unknown`, or the next holder of the io lock found the intent
+    /// open with no flush running (its flush was stopped with the runtime or
+    /// lost its job).
+    MaybePublished,
+    /// The writer answered success, and the settlement is not `Done` yet.
+    Published,
+}
+
+/// What an intent was captured over, fixed at its capture and held in memory
+/// only.
+// Read where a look at the file is classed against the intent.
+#[allow(dead_code)]
+enum Over {
+    /// A plain flush's: the session's baseline, as its normalised text.
+    Baseline(String),
+}
+
 impl RecordSlot {
     /// A slot whose store holds nothing: a session built from its file.
     fn absent() -> Self {
@@ -510,6 +567,7 @@ impl RecordSlot {
             in_flight: false,
             fault: None,
             removal_issued: false,
+            intent: None,
         }
     }
 
@@ -528,6 +586,7 @@ impl RecordSlot {
             holds: Holds::Recorded(Recorded {
                 id: record.journal.clone(),
                 on_record,
+                intent: record.intent.clone(),
             }),
             journal: if foreign {
                 SlotJournal::Foreign
@@ -551,6 +610,7 @@ impl RecordSlot {
                     baseline_version: 0,
                     budget: 0,
                 },
+                intent: None,
             }),
             ..Self::absent()
         }
@@ -594,9 +654,17 @@ impl RecordSlot {
     /// session's class (never none), baseline and budget. A record that
     /// names no id (an older release's) is never current: a journal beside
     /// it is void, so every batch appended there would be lost at a crash,
-    /// and the tick rebases it under a new id instead. Read under the state
+    /// and the tick rebases it under a new id instead. The pair also carries
+    /// the intent it should ([`Self::intent_due`]), so a pair is never current
+    /// while a published intent's settlement is owed. Read under the state
     /// lock with the slot held.
     fn current(&self, st: &DocState) -> bool {
+        self.current_with(st, self.intent_due())
+    }
+
+    /// Whether the store's pair is current for `st` as [`Self::current`]
+    /// says, but carrying `intent` as its outstanding intent.
+    fn current_with(&self, st: &DocState, intent: Option<&journal::Intent>) -> bool {
         self.recorded_version == Some(st.version)
             && matches!(
                 &self.holds,
@@ -604,7 +672,109 @@ impl RecordSlot {
                     if recorded.id.is_some()
                         && recorded.on_record.class != RecordClass::None
                         && recorded.on_record == OnRecord::of_state(st)
+                        && recorded.intent.as_ref() == intent
             )
+    }
+
+    /// The intent every record written now carries: the outstanding intent
+    /// while it is open or maybe published; none with no intent, and none for
+    /// a published one, whose settlement records the published text with no
+    /// intent.
+    fn intent_due(&self) -> Option<&journal::Intent> {
+        self.intent
+            .as_ref()
+            .filter(|held| held.note != IntentNote::Published)
+            .map(|held| &held.intent)
+    }
+
+    /// The note of the outstanding intent, if one is.
+    fn intent_note(&self) -> Option<IntentNote> {
+        self.intent.as_ref().map(|held| held.note)
+    }
+
+    /// Take a step nobody settled as unsettled: the store may hold it, and a
+    /// push's step may have left a file at the journal's name, its handle
+    /// closed, that no journal of the slot's covers.
+    fn take_unsettled_step(&mut self) {
+        if std::mem::take(&mut self.in_flight) {
+            self.holds = Holds::Unsettled;
+            if let SlotJournal::None { owed } = &mut self.journal {
+                *owed = true;
+            }
+        }
+    }
+
+    /// Take in what a frame step answered that makes the pair carry
+    /// `carries` as its outstanding intent ([`Framed`]): an appended frame is
+    /// counted, a created journal is the slot's own, a record published in
+    /// place of a creation that failed replaces the pair; a step not known
+    /// leaves the slot unsettled, and a creation not known owes the removal
+    /// of whatever is at the journal's name. The error, where it is not `Done`,
+    /// is noted as a record step's is.
+    fn framed(&mut self, ran: Framed, carries: Option<journal::Intent>) -> Result<(), String> {
+        self.in_flight = false;
+        let landed = match ran {
+            Framed::Appended { outcome, len } => match outcome {
+                Outcome::Done(()) => {
+                    if let SlotJournal::Own { bytes, .. } = &mut self.journal {
+                        *bytes += len;
+                    }
+                    Ok(())
+                }
+                Outcome::NotDone(error) => Err(self.note(error)),
+                Outcome::Unknown(error) => {
+                    self.holds = Holds::Unsettled;
+                    Err(self.note(error))
+                }
+            },
+            Framed::Created { outcome, len } => match outcome {
+                Outcome::Done(handle) => {
+                    self.journal = SlotJournal::Own {
+                        handle,
+                        bytes: len,
+                        batches: 0,
+                    };
+                    Ok(())
+                }
+                Outcome::NotDone(error) => Err(self.note(error)),
+                Outcome::Unknown(error) => {
+                    self.holds = Holds::Unsettled;
+                    self.journal = SlotJournal::None { owed: true };
+                    Err(self.note(error))
+                }
+            },
+            // As a push's record step after a failed creation: known only
+            // where it is `Done`, whose new id voids a journal the creation
+            // may have left, whose removal is then owed.
+            Framed::Rebased {
+                wrote,
+                outcome,
+                creation_unknown,
+            } => {
+                if creation_unknown {
+                    self.journal = SlotJournal::None { owed: true };
+                }
+                match outcome {
+                    Outcome::Done(()) => {
+                        let version = wrote.version;
+                        self.replaced(Holds::Recorded(wrote.recorded));
+                        self.recorded_version = Some(version);
+                        Ok(())
+                    }
+                    Outcome::NotDone(error) if !creation_unknown => Err(self.note(error)),
+                    Outcome::NotDone(error) | Outcome::Unknown(error) => {
+                        self.holds = Holds::Unsettled;
+                        Err(self.note(error))
+                    }
+                }
+            }
+        };
+        if landed.is_ok() {
+            if let Holds::Recorded(recorded) = &mut self.holds {
+                recorded.intent = carries;
+            }
+        }
+        landed
     }
 
     /// Whether `st` holds unwritten text that no pair in the store is known
@@ -734,7 +904,10 @@ impl RecordSlot {
 
     /// The store's name now holds `holds` and nothing of the pair before it:
     /// a publication or a removal that is `Done`. The old journal is void,
-    /// its handle closed here, and its file's removal owed.
+    /// its handle closed here, and its file's removal owed. A published
+    /// intent is settled by it: every record written once the intent is
+    /// noted published holds the published text as its baseline and carries
+    /// no intent, and a removal leaves none.
     fn replaced(&mut self, holds: Holds) {
         self.journal = SlotJournal::None {
             owed: !matches!(self.journal, SlotJournal::None { owed: false }),
@@ -742,6 +915,9 @@ impl RecordSlot {
         self.holds = holds;
         self.fault = None;
         self.removal_issued = false;
+        if self.intent_note() == Some(IntentNote::Published) {
+            self.intent = None;
+        }
     }
 
     /// Settle the slot from what `ran` answered; `before` is the version the
@@ -849,6 +1025,7 @@ impl Wrote {
             recorded: Recorded {
                 id: record.journal.clone(),
                 on_record: OnRecord::of_record(record),
+                intent: record.intent.clone(),
             },
             version: record.authority.version,
         }
@@ -962,9 +1139,15 @@ fn record_holding(
 /// The record of the head a push makes of `path`'s session in `st`, at
 /// `version`, under a new journal id: dirty, or in its conflict with the
 /// conflict's version following the head's, as the push's commit leaves the
-/// session ([`SessionState::mark_dirty`]). Its text is left empty for the
-/// push's job to fill.
-fn pushed_record(path: &str, st: &DocState, version: u64) -> RecoveryRecord {
+/// session ([`SessionState::mark_dirty`]), carrying `intent`, the intent its
+/// slot owes on record ([`RecordSlot::intent_due`]). Its text is left empty
+/// for the push's job to fill.
+fn pushed_record(
+    path: &str,
+    st: &DocState,
+    version: u64,
+    intent: Option<&journal::Intent>,
+) -> RecoveryRecord {
     let lifecycle = match lifecycle_of(&st.session_state) {
         Some(RecoveryState::Conflicted { mut conflict }) => {
             conflict.authority_version = version;
@@ -972,7 +1155,10 @@ fn pushed_record(path: &str, st: &DocState, version: u64) -> RecoveryRecord {
         }
         _ => RecoveryState::Dirty,
     };
-    record_holding(path, st, lifecycle, String::new(), version).with_journal(journal::new_id())
+    let mut record =
+        record_holding(path, st, lifecycle, String::new(), version).with_journal(journal::new_id());
+    record.intent = intent.cloned();
+    record
 }
 
 /// The empty record of `path`: format 1, clean, the empty text at version 0
@@ -1006,7 +1192,8 @@ fn empty_record(path: &str) -> RecoveryRecord {
 /// the step's blocking job and comes back with what the store answered.
 /// Dropped, it leaves the session's record due (`recovery_pending`) while
 /// the slot owes anything, so a guard dropped with its step in flight is met
-/// by the flusher's next tick.
+/// by the flusher's next tick, and tells the state whether the slot holds an
+/// intent (`intent_outstanding`).
 struct SlotHeld {
     /// The mark of a push's step from before its first I/O until the step is
     /// known `NotDone` or committed. Declared first, so a mark dropped armed
@@ -1221,6 +1408,29 @@ enum PushRan {
     },
 }
 
+/// What a frame step answered: one frame appended to the slot's own journal,
+/// or a journal of the record's id created holding its first frame and one
+/// more, `len` bytes in all. A flush's intent and its withdrawal take one.
+enum Framed {
+    Appended {
+        outcome: Outcome<()>,
+        len: usize,
+    },
+    Created {
+        outcome: Outcome<AppendHandle>,
+        len: usize,
+    },
+    /// The journal's creation was not `Done`, and the record that carries
+    /// the frame's word was published in its place, as a push's record step
+    /// follows a creation that failed: `creation_unknown` where the
+    /// creation's outcome is not known.
+    Rebased {
+        wrote: Wrote,
+        outcome: Outcome<()>,
+        creation_unknown: bool,
+    },
+}
+
 /// How a push's step that is not `Done` ended, with its error.
 enum Missed {
     /// Nothing of the step reached the store.
@@ -1416,6 +1626,50 @@ fn choose_step(
     }
 }
 
+/// A frame a flush writes into its session's pair: its intent, or the
+/// `cancel` that withdraws it.
+enum FrameStep {
+    /// Append the frame to the slot's own journal.
+    Append(Vec<u8>),
+    /// Create the journal of the record's id holding its first frame and
+    /// this one.
+    Create(Vec<u8>),
+}
+
+/// The step that writes `frame` into `slot`'s pair, read with `st` under the
+/// slot and the state lock: appended to the slot's own journal, or, where
+/// `create` says so and no journal is the record's yet, in a new journal of
+/// the record's id, within the journal's bounds ([`journal::fits`]). None
+/// where the slot is unsettled, or the pair is not current carrying
+/// `carried` as its outstanding intent ([`RecordSlot::current_with`]), or
+/// the frame does not fit: its writer rebases instead.
+fn frame_step(
+    slot: &RecordSlot,
+    st: &DocState,
+    carried: Option<&journal::Intent>,
+    frame: Vec<u8>,
+    create: bool,
+) -> Option<FrameStep> {
+    if slot.unsettled() || !slot.current_with(st, carried) {
+        return None;
+    }
+    match (&slot.journal, &slot.holds) {
+        (SlotJournal::Own { bytes, batches, .. }, _)
+            if journal::fits(*bytes, *batches, frame.len()) =>
+        {
+            Some(FrameStep::Append(frame))
+        }
+        (SlotJournal::None { .. }, Holds::Recorded(Recorded { id: Some(id), .. })) if create => {
+            let mut first = journal::start(id, st.version).ok()?;
+            journal::fits(first.len(), 0, frame.len()).then(|| {
+                first.extend(frame);
+                FrameStep::Create(first)
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Publish `record`, the record of the head a push makes, holding that head's
 /// text: `next`'s where the batch changed the text, else `head`. The text is
 /// moved into the record and back once the store has answered.
@@ -1442,6 +1696,7 @@ impl Drop for SlotHeld {
         if self.slot.owes(&st) {
             st.recovery_pending = true;
         }
+        st.intent_outstanding = self.slot.intent.is_some();
     }
 }
 
@@ -1807,6 +2062,11 @@ struct DocState {
     /// names, so a write that kept the file's time is not written over.
     /// Taken by the next flush, the overwrite's own.
     overwrite_over: Option<String>,
+    /// Whether the record slot holds an outstanding intent ([`SlotIntent`]),
+    /// as the slot's last holder left it: written under the slot and this
+    /// lock where a [`SlotHeld`] lets go, and read by the flusher's pass
+    /// without the slot, which settles such a session on every tick.
+    intent_outstanding: bool,
 }
 
 impl DocState {
@@ -2278,6 +2538,7 @@ impl DocSession {
                 snapshot_fence: None,
                 move_mark: None,
                 overwrite_over: None,
+                intent_outstanding: false,
             }),
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
@@ -2610,6 +2871,7 @@ impl DocSession {
                 snapshot_fence: None,
                 move_mark: None,
                 overwrite_over: None,
+                intent_outstanding: false,
             }),
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
@@ -2714,15 +2976,29 @@ impl DocSession {
             Arc::clone(&self.record_slot).lock_owned().await,
             Arc::clone(self),
         );
+        self.step_and_clean(held, workspace, recording).await.1
+    }
+
+    /// [`Self::step_held`] under `held`, then the removal of a journal the
+    /// slot owes: the record step as every caller but a push's repair runs
+    /// it once it has the guard. Gives the guard back with the step's result,
+    /// or none where a blocking job that owned it failed.
+    async fn step_and_clean(
+        self: &Arc<Self>,
+        held: SlotHeld,
+        workspace: &Arc<Workspace>,
+        recording: Recording,
+    ) -> (Option<SlotHeld>, Result<(), String>) {
         let (held, stepped) = self.step_held(held, workspace, recording).await;
         // `closed` is set under the slot: a closed session's path may be
         // another session's by now, and its journal is not this one's.
-        if let Some(held) =
-            held.filter(|held| held.slot.journal_owed() && !self.closed.load(Ordering::SeqCst))
-        {
-            self.remove_owed_journal(held, workspace).await;
-        }
-        stepped
+        let held = match held {
+            Some(held) if held.slot.journal_owed() && !self.closed.load(Ordering::SeqCst) => {
+                self.remove_owed_journal(held, workspace).await
+            }
+            held => held,
+        };
+        (held, stepped)
     }
 
     /// The record step under `held`, a guard on this session's slot its
@@ -2744,71 +3020,240 @@ impl DocSession {
         if self.closed.load(Ordering::SeqCst) {
             return (Some(held), Ok(()));
         }
-        if std::mem::take(&mut held.slot.in_flight) {
-            // Nobody settled the last step: the store may hold it, and a
-            // push's step may have left a file at the journal's name, its
-            // handle closed, that no journal of the slot's covers.
-            held.slot.holds = Holds::Unsettled;
-            if let SlotJournal::None { owed } = &mut held.slot.journal {
-                *owed = true;
-            }
-        }
+        held.slot.take_unsettled_step();
         let plan = self.record_plan(&held.slot, recording);
         #[cfg(test)]
         self.wait_at_record_gate().await;
-        let mut stepped = Ok(());
-        if let Some(plan) = plan {
-            let before = held.slot.issue(&plan);
+        match plan {
+            Some(plan) => self.run_plan(held, workspace, plan).await,
+            None => (Some(held), Ok(())),
+        }
+    }
+
+    /// Run `plan`'s I/O in a blocking job that owns `held`, and settle the
+    /// slot from what the store answered. Gives the guard back with the
+    /// step's result, or none where the job failed, its guard gone with it
+    /// and `in_flight` still set.
+    async fn run_plan(
+        &self,
+        mut held: SlotHeld,
+        workspace: &Arc<Workspace>,
+        plan: Plan,
+    ) -> (Option<SlotHeld>, Result<(), String>) {
+        let before = held.slot.issue(&plan);
+        #[cfg(test)]
+        let store_gate = self
+            .store_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let (ws, path) = (Arc::clone(workspace), self.path.clone());
+        let ran = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
-            let store_gate = self
-                .store_gate
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take();
-            let (ws, path) = (Arc::clone(workspace), self.path.clone());
-            let ran = tokio::task::spawn_blocking(move || {
-                #[cfg(test)]
-                if let Some(gate) = &store_gate {
-                    gate.hold();
-                }
-                let ran = plan.run(&ws, &path);
-                #[cfg(test)]
-                if let Some(gate) = &store_gate {
-                    gate.landed();
-                }
-                (held, ran)
-            })
-            .await;
-            let ran = match ran {
-                Ok((back, ran)) => {
-                    held = back;
-                    ran
-                }
-                // The guard went with the job, `in_flight` still set.
-                Err(error) => {
-                    return (
-                        None,
-                        Err(format!("document recovery write task failed: {error}")),
-                    )
-                }
-            };
-            stepped = held.slot.settle(ran, before);
-            match &stepped {
-                // The record's name holds the committed state's record, or
-                // nothing, and any journal beside it is void: nothing of a
-                // push's step this session refused is left to load.
-                Ok(()) => recovery::unmark(workspace, &self.path),
-                Err(error) => {
-                    tracing::debug!(
-                        path = self.path,
-                        %error,
-                        first = held.slot.fault.as_deref(),
-                        "a record step of a document is not done"
-                    );
-                }
+            if let Some(gate) = &store_gate {
+                gate.hold();
+            }
+            let ran = plan.run(&ws, &path);
+            #[cfg(test)]
+            if let Some(gate) = &store_gate {
+                gate.landed();
+            }
+            (held, ran)
+        })
+        .await;
+        let ran = match ran {
+            Ok((back, ran)) => {
+                held = back;
+                ran
+            }
+            Err(error) => {
+                return (
+                    None,
+                    Err(format!("document recovery write task failed: {error}")),
+                )
+            }
+        };
+        let stepped = held.slot.settle(ran, before);
+        match &stepped {
+            // The record's name holds the committed state's record, or
+            // nothing, and any journal beside it is void: nothing of a
+            // push's step this session refused is left to load.
+            Ok(()) => recovery::unmark(workspace, &self.path),
+            Err(error) => {
+                tracing::debug!(
+                    path = self.path,
+                    %error,
+                    first = held.slot.fault.as_deref(),
+                    "a record step of a document is not done"
+                );
             }
         }
         (Some(held), stepped)
+    }
+
+    /// Make `intent` durable in this session's pair under `held`, before its
+    /// file is written: an `intent` frame appended to the slot's own journal,
+    /// or a journal of the record's id created holding it, where the slot is
+    /// settled, its pair current and the frame fits ([`frame_step`]); else,
+    /// and where that creation is not `Done`, a rebase of the session's
+    /// state that carries it in the record's `intent` field, which repairs an
+    /// unsettled slot too. The write passes the record gate as every record
+    /// step's does. A closed session
+    /// writes nothing, and its intent is not `Done`. Gives the guard back
+    /// with the step's result, or none where a blocking job that owned it
+    /// failed.
+    async fn write_intent(
+        self: &Arc<Self>,
+        mut held: SlotHeld,
+        workspace: &Arc<Workspace>,
+        intent: &journal::Intent,
+    ) -> (Option<SlotHeld>, Result<(), String>) {
+        if self.closed.load(Ordering::SeqCst) {
+            return (Some(held), Err("the document session is closed".into()));
+        }
+        held.slot.take_unsettled_step();
+        let (step, record) = {
+            let mut st = self.lock_state();
+            let step = journal::intent_frame(intent)
+                .ok()
+                .and_then(|frame| frame_step(&held.slot, &st, None, frame, true));
+            let record = record_of(&self.path, &st).map(|record| {
+                let mut record = record.with_journal(journal::new_id());
+                record.intent = Some(intent.clone());
+                Box::new(record)
+            });
+            if step.is_none() && record.is_some() {
+                st.recovery_pending = false;
+            }
+            (step, record)
+        };
+        #[cfg(test)]
+        self.wait_at_record_gate().await;
+        match (step, record) {
+            (Some(step), fallback) => {
+                self.run_frame_step(held, workspace, step, fallback, Some(intent.clone()))
+                    .await
+            }
+            (None, Some(record)) => self.run_plan(held, workspace, Plan::Rebase(record)).await,
+            (None, None) => (
+                Some(held),
+                Err("the session holds no unwritten text to record an intent over".into()),
+            ),
+        }
+    }
+
+    /// Withdraw `withdrawn`, an open intent whose writer answered that
+    /// nothing of it was published, under `held`: the slot forgets it, then a
+    /// `cancel` frame is appended to the slot's own journal where the slot is
+    /// settled, its pair current with the intent on record and the frame
+    /// fits; else the record step of what is owed ([`Recording::Owed`]), an
+    /// unsettled slot's repair or a rebase, whose record carries no intent.
+    /// No `cancel` is appended to the journal of an unsettled slot, nor over
+    /// a pair that is not current. A withdrawal that is not `Done` is logged
+    /// and leaves the pair owed. Gives the guard back, unless a blocking job
+    /// that owned it failed.
+    async fn withdraw_intent(
+        self: &Arc<Self>,
+        mut held: SlotHeld,
+        workspace: &Arc<Workspace>,
+        withdrawn: &journal::Intent,
+    ) -> Option<SlotHeld> {
+        held.slot.intent = None;
+        if self.closed.load(Ordering::SeqCst) {
+            return Some(held);
+        }
+        let step = {
+            let st = self.lock_state();
+            journal::cancel_frame(withdrawn.version)
+                .ok()
+                .and_then(|frame| frame_step(&held.slot, &st, Some(withdrawn), frame, false))
+        };
+        let (held, withdrew) = match step {
+            Some(step) => {
+                #[cfg(test)]
+                self.wait_at_record_gate().await;
+                self.run_frame_step(held, workspace, step, None, None).await
+            }
+            None => self.step_and_clean(held, workspace, Recording::Owed).await,
+        };
+        if let Err(error) = withdrew {
+            tracing::warn!(
+                path = self.path,
+                %error,
+                "a flush's intent was not withdrawn from the store; its pair is owed a rebase"
+            );
+        }
+        held
+    }
+
+    /// Run `step` in a blocking job that owns `held`, and take in what it
+    /// answered as making the pair carry `carries` ([`RecordSlot::framed`]).
+    /// A creation that is not `Done` is followed in the same job by the
+    /// publication of `fallback`, where there is one, as a push's creation
+    /// that fails is followed by its record step. The step is in flight from
+    /// before its I/O until that is taken in. Gives the guard back with the
+    /// step's result, or none where the job failed.
+    async fn run_frame_step(
+        &self,
+        mut held: SlotHeld,
+        workspace: &Arc<Workspace>,
+        step: FrameStep,
+        fallback: Option<Box<RecoveryRecord>>,
+        carries: Option<journal::Intent>,
+    ) -> (Option<SlotHeld>, Result<(), String>) {
+        held.slot.in_flight = true;
+        let (ws, path) = (Arc::clone(workspace), self.path.clone());
+        let ran = tokio::task::spawn_blocking(move || {
+            let ran = match step {
+                FrameStep::Append(frame) => Framed::Appended {
+                    outcome: match &mut held.slot.journal {
+                        SlotJournal::Own { handle, .. } => handle.append(&frame),
+                        _ => Outcome::NotDone(ChanError::Io(
+                            "the slot holds no journal of its own".into(),
+                        )),
+                    },
+                    len: frame.len(),
+                },
+                FrameStep::Create(first) => {
+                    match (
+                        recovery::create_document_journal(&ws, &path, &first),
+                        fallback,
+                    ) {
+                        (failed @ (Outcome::NotDone(_) | Outcome::Unknown(_)), Some(record)) => {
+                            let creation_unknown = matches!(failed, Outcome::Unknown(_));
+                            if let Outcome::NotDone(error) | Outcome::Unknown(error) = failed {
+                                tracing::debug!(
+                                    path,
+                                    %error,
+                                    "a document's journal was not created; its record is written"
+                                );
+                            }
+                            Framed::Rebased {
+                                wrote: Wrote::of(&record),
+                                outcome: recovery::store_reported(&ws, &record),
+                                creation_unknown,
+                            }
+                        }
+                        (outcome, _) => Framed::Created {
+                            outcome,
+                            len: first.len(),
+                        },
+                    }
+                }
+            };
+            (held, ran)
+        })
+        .await;
+        match ran {
+            Ok((mut held, ran)) => {
+                let landed = held.slot.framed(ran, carries);
+                (Some(held), landed)
+            }
+            Err(error) => (
+                None,
+                Err(format!("document recovery write task failed: {error}")),
+            ),
+        }
     }
 
     /// What a record step of this session does, as `recording` says and the
@@ -2825,9 +3270,9 @@ impl DocSession {
             return None;
         }
         if let Some(record) = record_of(&self.path, &st) {
-            return Some(Plan::Rebase(Box::new(
-                record.with_journal(journal::new_id()),
-            )));
+            let mut record = record.with_journal(journal::new_id());
+            record.intent = slot.intent_due().cloned();
+            return Some(Plan::Rebase(Box::new(record)));
         }
         if recording == Recording::Owed && matches!(slot.holds, Holds::Absent) {
             return None;
@@ -3050,9 +3495,6 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
     }
 
-    /// Hold this session's next write of its file inside the blocking job
-    /// that does it, once the file holds the text and before the session
-    /// takes in what the write left; the job says when it has ended.
     /// Hold the next off-lock job that owns this session's io lock (a disk
     /// fold's or a reload's diff) at a gate inside it, before its work.
     #[cfg(test)]
@@ -3063,6 +3505,11 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
     }
 
+    /// Hold this session's next write of its file inside the blocking job
+    /// that does it, once the file holds the text and before the session
+    /// takes in what the write left; the flush says when it has the
+    /// writer's answer, its job ended, and is about to take the slot to act
+    /// on it.
     #[cfg(test)]
     pub(crate) fn test_hold_in_next_write(&self, gate: StoreGate) {
         *self
@@ -3137,8 +3584,14 @@ impl DocSession {
     }
 
     /// Start this session's record slot as `slot`: a load hands a session it
-    /// builds what it knows of the pair before anyone else holds it.
+    /// builds what it knows of the pair before anyone else holds it. The
+    /// state's mirror of an outstanding intent follows it, so the flusher's
+    /// pass settles a session built over a slot that holds one.
     fn set_record_slot(&mut self, slot: RecordSlot) {
+        self.state
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .intent_outstanding = slot.intent.is_some();
         self.record_slot = Arc::new(tokio::sync::Mutex::new(slot));
     }
 
@@ -3443,7 +3896,12 @@ impl DocSession {
             };
             PushJob {
                 current: held.slot.current(&st),
-                record: Box::new(pushed_record(&self.path, &st, st.version.saturating_add(1))),
+                record: Box::new(pushed_record(
+                    &self.path,
+                    &st,
+                    st.version.saturating_add(1),
+                    held.slot.intent_due(),
+                )),
                 text: st.text.clone(),
                 len16: st.len16,
                 version: st.version,
@@ -4337,6 +4795,7 @@ impl DocSession {
         st.flush_now = false;
         // An overwrite's bytes are its own flush's alone, written or not.
         let overwrite_over = st.overwrite_over.take();
+        let overwrite = overwrite_over.is_some();
         st.session_state.dirty_since()?;
         st.flush_epoch_version = st.version;
         // The baseline names the bytes last committed to or adopted
@@ -4351,19 +4810,29 @@ impl DocSession {
                 .then(|| st.baseline.content.clone())
         });
         Some(FlushJob {
-            text: st.text.clone(),
+            text: Arc::from(st.text.as_str()),
             expected_mtime_ns: st.flushed_mtime_ns,
             expected_disk,
             epoch: st.version,
+            baseline: st.baseline.content.clone(),
+            overwrite,
         })
     }
 
-    /// Second half of a successful flush: adopt the fresh token, note
-    /// the flushed content in the echo ring, clear dirty only if no
-    /// edit landed while the write was in flight, and fan the flush
-    /// state.
-    fn finish_flush(&self, epoch: u64, stat: &FileStat, content: &str) {
+    /// Second half of a successful flush, under the record slot `slot` and
+    /// the state lock: note the slot's intent published, adopt the fresh
+    /// token, note the flushed content in the echo ring, clear dirty only if
+    /// no edit landed while the write was in flight, and fan the flush
+    /// state. It is the one change that commits before its record step where
+    /// it leaves the session clean: its file is already published, so
+    /// nothing waits on the settlement that follows it under the same hold.
+    /// A push whose step is in flight holds the slot, so the baseline and
+    /// the budget do not move before that push has settled.
+    fn finish_flush(&self, slot: &mut RecordSlot, epoch: u64, stat: &FileStat, content: &str) {
         let mut st = self.lock_state();
+        if let Some(held) = slot.intent.as_mut() {
+            held.note = IntentNote::Published;
+        }
         st.flushed_mtime_ns = stat.mtime_ns;
         st.flushed_size = stat.mtime_ns.map(|_| stat.size);
         let flushed_hash = content_hash(content);
@@ -4469,12 +4938,19 @@ const LOST_AT_EXIT_ERROR: &str = "the server shut down before this text reached 
      out to keep it";
 
 struct FlushJob {
-    text: String,
+    /// The exact bytes the writer is handed: the head's text at `epoch`.
+    text: Arc<str>,
     expected_mtime_ns: Option<i64>,
     /// The bytes the session believes are on disk, when it can vouch
     /// for them; the CAS verifies a matching mtime against these.
     expected_disk: Option<String>,
     epoch: u64,
+    /// The baseline's text at the capture, what a plain flush's intent is
+    /// captured over.
+    baseline: String,
+    /// Whether the flush is a conflict's overwrite, which writes over the
+    /// bytes the overwrite's look found.
+    overwrite: bool,
 }
 
 impl DocAttachHandle {
@@ -4620,7 +5096,12 @@ impl DocAttachHandle {
             let next = st.version.saturating_add(updates.len() as u64);
             PushJob {
                 current: held.slot.current(&st),
-                record: Box::new(pushed_record(&self.session.path, &st, next)),
+                record: Box::new(pushed_record(
+                    &self.session.path,
+                    &st,
+                    next,
+                    held.slot.intent_due(),
+                )),
                 text: st.text.clone(),
                 len16: st.len16,
                 version: st.version,
@@ -5984,10 +6465,13 @@ impl DocRegistry {
     }
 
     /// One flusher sweep: flush every session that is due (debounce
-    /// elapsed or flush requested).
+    /// elapsed or flush requested). A session whose slot holds an intent is
+    /// settled first, on every sweep and whatever its lifecycle; while the
+    /// intent stands the sweep takes no capture of it and runs only its
+    /// record step of what is owed.
     pub async fn flush_pass(&self, workspace: &Arc<Workspace>, self_writes: &SelfWrites) {
         for session in self.sessions_snapshot() {
-            let (due, recovery_pending) = {
+            let (due, intent, recovery_pending) = {
                 let st = session.lock_state();
                 (
                     st.flush_now
@@ -5995,9 +6479,16 @@ impl DocRegistry {
                             .session_state
                             .dirty_since()
                             .is_some_and(|since| since.elapsed() >= DOC_FLUSH_DEBOUNCE),
+                    st.intent_outstanding,
                     st.recovery_pending,
                 )
             };
+            if intent
+                && settle_session(&session, workspace, self_writes).await == Settle::Outstanding
+            {
+                session.persist_pending_recovery(workspace).await;
+                continue;
+            }
             if due {
                 flush_session(&session, workspace, self_writes).await;
             } else if recovery_pending {
@@ -6561,15 +7052,26 @@ async fn flush_and_record(
 /// answers back: flush the session to `workspace` now, and say whether the
 /// state it captured settled durably (as [`flush_session`] does).
 ///
-/// The write of the file and what the session takes in from it are one job
-/// of the blocking pool, which owns the guard for that job: a caller dropped
-/// while the write runs (a cancelled request, a socket task or a flusher
-/// aborted at a grace's end) can neither let a reconcile read the file
-/// between the write and that bookkeeping, nor leave the session holding the
-/// token, baseline and echo of the file the write replaced, which would make
-/// its next flush meet its own write as an outside edit and merge against a
-/// baseline the file has moved past. Only a job that never ran, or panicked,
-/// gives its guard back by losing it, and the guard is then taken again.
+/// In order, with the io lock held throughout:
+///
+/// 1. Settle first ([`settle_first`]): while the slot holds an intent, no new
+///    capture is taken.
+/// 2. Preflight and capture ([`DocSession::begin_flush`], `ensure_writable`):
+///    the version and its text. A flush that fails its preflight writes no
+///    intent.
+/// 3. to 7. A task of its own ([`flush_task`]): the intent, durable before
+///    the file, then the file's write and the writer's answer, each noted
+///    and acted on under the slot.
+///
+/// The task owns the io lock's guard, which it hands back through its join
+/// when it ends: a move or a close that goes on under the lock after the
+/// flush holds it across the whole flush, with no other holder between. A
+/// caller dropped meanwhile (a cancelled request, a socket task or a flusher
+/// aborted at a grace's end) does not cancel the task, so the file's write,
+/// what the session takes in from it and the record step that settles it
+/// all land, and the guard goes when the task ends. Only a task that
+/// panicked, or that its runtime stopped, gives its guard back by losing it,
+/// and the guard is then taken again.
 async fn flush_session_locked(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
@@ -6577,6 +7079,13 @@ async fn flush_session_locked(
     mut io: IoGuard,
 ) -> (bool, IoGuard) {
     for attempt in 0..2u32 {
+        let settled;
+        (settled, io) = settle_first(session, workspace, self_writes, io).await;
+        if settled == Settle::Outstanding {
+            // A published intent whose settlement is owed leaves the file
+            // holding the text; any other leaves it not known.
+            return (!session.holds_unwritten_text(), io);
+        }
         let Some(job) = session.begin_flush() else {
             let conflicted = session
                 .lock_state()
@@ -6594,7 +7103,8 @@ async fn flush_session_locked(
         session.wait_at_write_gate().await;
         // The canonical strict write preflight performs filesystem
         // syscalls, so keep the whole probe off the async runtime.
-        // Reserve only after it succeeds; every later failure cancels.
+        // Reserve only after it succeeds; a write that did not happen
+        // cancels.
         let ws = Arc::clone(workspace);
         let preflight_path = session.path.clone();
         match tokio::task::spawn_blocking(move || ws.ensure_writable(&preflight_path)).await {
@@ -6609,73 +7119,38 @@ async fn flush_session_locked(
             }
         }
         let self_write = self_writes.reserve_after_preflight(&session.path);
-        let ws = Arc::clone(workspace);
-        let path = session.path.clone();
         let expected_mtime_ns = job.expected_mtime_ns;
-        let writer = Arc::clone(session);
-        #[cfg(test)]
-        let file_write_gate = session
-            .file_write_gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        // `io` moves into the job, which answers it back once the session
-        // has taken in what the write left.
-        let written = tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if writer.fail_after_preflight.swap(false, Ordering::Relaxed) {
-                let target = ws.root().join(&path);
-                let _ = std::fs::remove_file(&target);
-                let _ = std::fs::create_dir(&target);
+        let task = tokio::spawn(flush_task(
+            Arc::clone(session),
+            Arc::clone(workspace),
+            job,
+            attempt,
+            io,
+        ));
+        let flushed = match task.await {
+            Ok((flushed, back)) => {
+                io = back;
+                flushed
             }
-            let written = match ws.write_text_if_unchanged(
-                &path,
-                job.expected_mtime_ns,
-                job.expected_disk.as_deref(),
-                &job.text,
-            ) {
-                Ok(()) => {
-                    let stat = ws.stat(&path);
-                    #[cfg(test)]
-                    if let Some(gate) = &file_write_gate {
-                        gate.hold();
-                    }
-                    match stat {
-                        Ok(stat) => {
-                            writer.finish_flush(job.epoch, &stat, &job.text);
-                            FlushWrite::Written
-                        }
-                        Err(e) => {
-                            writer.note_flush_failure(e.to_string());
-                            FlushWrite::Failed { committed: true }
-                        }
-                    }
-                }
-                Err(ChanError::WriteConflict { current_mtime_ns }) if attempt == 0 => {
-                    FlushWrite::Conflict { current_mtime_ns }
-                }
-                Err(e) => {
-                    writer.note_flush_failure(e.to_string());
-                    FlushWrite::Failed { committed: false }
-                }
-            };
-            #[cfg(test)]
-            if let Some(gate) = &file_write_gate {
-                gate.landed();
+            Err(join) => {
+                // The task panicked, or a stopping runtime cancelled it: its
+                // guard went with it, and the file may hold the text, so the
+                // reservation stays.
+                session.note_flush_failure(join.to_string());
+                return (false, session.lock_io().await);
             }
-            (written, io)
-        })
-        .await;
-        match written {
-            Ok((FlushWrite::Written, io)) => return (true, io),
-            Ok((FlushWrite::Failed { committed }, io)) => {
+        };
+        match flushed {
+            FlushWrite::Written => return (true, io),
+            // A write that may have put its text at the name keeps its
+            // reservation.
+            FlushWrite::Failed { committed } => {
                 if !committed {
                     self_writes.cancel(self_write);
                 }
                 return (false, io);
             }
-            Ok((FlushWrite::Conflict { current_mtime_ns }, back)) => {
-                io = back;
+            FlushWrite::Conflict { current_mtime_ns } => {
                 self_writes.cancel(self_write);
                 // Disk changed since our token: reconcile it, then
                 // retry only if the state machine remains flushable.
@@ -6702,18 +7177,293 @@ async fn flush_session_locked(
                     return (false, io);
                 }
             }
-            Err(join) => {
-                // The job panicked, or a stopping runtime cancelled it
-                // before it ran: its guard went with it.
-                self_writes.cancel(self_write);
-                session.note_flush_failure(join.to_string());
-                return (false, session.lock_io().await);
-            }
         }
     }
     // Unreachable: attempt 1 exits through an arm above (a second
     // consecutive WriteConflict takes the failure arm).
     (false, io)
+}
+
+/// Whether the first step of a flush ([`settle_first`]) left an intent
+/// outstanding in the session's slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settle {
+    /// The slot holds no intent: the flush goes on.
+    Gone,
+    /// The slot still holds one: the flush takes no capture.
+    Outstanding,
+}
+
+/// Steps 3 to 7 of a flush of `session` ([`flush_session_locked`]), the
+/// capture `job` taken: a task of its own, which owns `io` and answers it
+/// back when it ends, and which its caller's drop does not cancel. Each
+/// file and store write is a leaf job of the blocking pool, and every wait
+/// for the slot is an await of this task: no thread of the pool waits for a
+/// lock.
+///
+/// 3. Off every lock, on the pool: the length and the SHA-256 of the exact
+///    bytes the writer is handed.
+/// 5. Under the slot: the intent, durable in the store before the file
+///    ([`DocSession::write_intent`]). Not `Done`: the flush fails and
+///    nothing is published. `Done`: the slot notes it open and lets go, so
+///    pushes go on during the write, and every record written while the
+///    intent is outstanding carries it.
+/// 6. The file's write with the reported writer, in a job that owns `io`
+///    for the write, without the slot.
+/// 7. Under one hold of the slot, the writer's answer is noted and acted on:
+///    success runs [`DocSession::finish_flush`] and then the settlement, a
+///    record step of the state that leaves; `No` withdraws an open intent
+///    ([`DocSession::withdraw_intent`]), and one that may have published
+///    stays, unless its creation could not be made whole on any attempt;
+///    `Unknown` keeps the intent, now maybe published, without
+///    `finish_flush`. The slot goes before a conflict's reconcile, which the
+///    caller runs.
+async fn flush_task(
+    session: Arc<DocSession>,
+    workspace: Arc<Workspace>,
+    job: FlushJob,
+    attempt: u32,
+    io: IoGuard,
+) -> (FlushWrite, IoGuard) {
+    let FlushJob {
+        text,
+        expected_mtime_ns,
+        expected_disk,
+        epoch,
+        baseline,
+        overwrite,
+    } = job;
+    let hashed = {
+        let text = Arc::clone(&text);
+        tokio::task::spawn_blocking(move || journal::Intent::of(epoch, &text)).await
+    };
+    let intent = match hashed {
+        Ok(intent) => intent,
+        Err(join) => {
+            session.note_flush_failure(join.to_string());
+            return (FlushWrite::Failed { committed: false }, io);
+        }
+    };
+    // No limit of a shrinking publication is taken here: the intent is
+    // written whatever the capture's length, and the budget moves at
+    // `finish_flush` alone.
+    let held = SlotHeld::new(
+        Arc::clone(&session.record_slot).lock_owned().await,
+        Arc::clone(&session),
+    );
+    let failed = match session.write_intent(held, &workspace, &intent).await {
+        (Some(mut held), Ok(())) => {
+            held.slot.intent = Some(Box::new(SlotIntent {
+                intent: intent.clone(),
+                bytes: Arc::clone(&text),
+                overwrite,
+                over: Over::Baseline(baseline),
+                note: IntentNote::Open,
+            }));
+            None
+        }
+        (_, Err(error)) => Some(error),
+        (None, Ok(())) => Some("the intent's record task failed".to_string()),
+    };
+    if let Some(error) = failed {
+        session.note_flush_failure(error);
+        return (FlushWrite::Failed { committed: false }, io);
+    }
+    let ws = Arc::clone(&workspace);
+    let path = session.path.clone();
+    let content = Arc::clone(&text);
+    #[cfg(test)]
+    let writer = Arc::clone(&session);
+    #[cfg(test)]
+    let file_write_gate = Arc::new(Mutex::new(
+        session
+            .file_write_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take(),
+    ));
+    #[cfg(test)]
+    let job_gate = Arc::clone(&file_write_gate);
+    let answered = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if writer.fail_after_preflight.swap(false, Ordering::Relaxed) {
+            let target = ws.root().join(&path);
+            let _ = std::fs::remove_file(&target);
+            let _ = std::fs::create_dir(&target);
+        }
+        let answer = ws.write_text_if_unchanged_reported(
+            &path,
+            expected_mtime_ns,
+            expected_disk.as_deref(),
+            &content,
+        );
+        #[cfg(test)]
+        if let Some(gate) = job_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .filter(|_| answer.is_ok())
+        {
+            gate.hold();
+        }
+        (answer, io)
+    })
+    .await;
+    let (answer, io) = match answered {
+        Ok(answered) => answered,
+        Err(join) => {
+            // The write's job panicked, or a stopping runtime cancelled it:
+            // its guard went with it, and the file may hold the text. The
+            // intent stays open, and the next holder of the io lock finds it
+            // so with no flush running.
+            session.note_flush_failure(join.to_string());
+            return (
+                FlushWrite::Failed { committed: true },
+                session.lock_io().await,
+            );
+        }
+    };
+    #[cfg(test)]
+    if let Some(gate) = file_write_gate
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+    {
+        gate.landed();
+    }
+    let mut held = SlotHeld::new(
+        Arc::clone(&session.record_slot).lock_owned().await,
+        Arc::clone(&session),
+    );
+    let ours = held
+        .slot
+        .intent
+        .as_ref()
+        .is_some_and(|held| held.intent == intent);
+    match answer {
+        Ok(stat) => {
+            session.finish_flush(&mut held.slot, epoch, &stat, &text);
+            if let (_, Err(error)) = session
+                .step_and_clean(held, &workspace, Recording::Always)
+                .await
+            {
+                tracing::warn!(
+                    path = session.path,
+                    %error,
+                    "a published flush's settlement is not done; the next pass tries again"
+                );
+            }
+            (FlushWrite::Written, io)
+        }
+        Err(WriteFailure {
+            error,
+            published: Published::Unknown,
+        }) => {
+            if let Some(held) = held.slot.intent.as_mut().filter(|_| ours) {
+                held.note = IntentNote::MaybePublished;
+            }
+            drop(held);
+            session.note_flush_failure(error.to_string());
+            (FlushWrite::Failed { committed: true }, io)
+        }
+        Err(WriteFailure {
+            error,
+            published: Published::No,
+        }) => {
+            // An intent that an attempt may have published is never
+            // withdrawn: a `cancel` tells a load that the file was never
+            // chan's own write, and with that attempt's bytes on disk the load
+            // would read chan's own text as an outside edit. A creation the
+            // filesystem cannot make whole put nothing at the name on any
+            // attempt.
+            let withdraw = ours
+                && (held.slot.intent_note() == Some(IntentNote::Open)
+                    || matches!(error, ChanError::NoReplaceUnsupported { .. }));
+            if withdraw {
+                session.withdraw_intent(held, &workspace, &intent).await;
+            } else {
+                drop(held);
+            }
+            match error {
+                ChanError::WriteConflict { current_mtime_ns } if attempt == 0 => {
+                    (FlushWrite::Conflict { current_mtime_ns }, io)
+                }
+                error => {
+                    session.note_flush_failure(error.to_string());
+                    (FlushWrite::Failed { committed: false }, io)
+                }
+            }
+        }
+    }
+}
+
+/// Step 1 of a flush, and all the flusher's pass does first for a session
+/// whose slot holds an intent: settle that intent, under `io`, before
+/// anything else. A published intent's settlement, not `Done` before, runs
+/// again. An open intent found here has no flush running, since a flush
+/// holds the io lock from its capture to its end: its flush was stopped with
+/// the runtime or lost its job, so it is noted maybe published, and nothing
+/// had to run where that flush stopped. A maybe-published intent is settled
+/// by [`settle_maybe_published`].
+async fn settle_first(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    self_writes: &SelfWrites,
+    io: IoGuard,
+) -> (Settle, IoGuard) {
+    let mut held = SlotHeld::new(
+        Arc::clone(&session.record_slot).lock_owned().await,
+        Arc::clone(session),
+    );
+    match held.slot.intent_note() {
+        None => (Settle::Gone, io),
+        Some(IntentNote::Published) => {
+            let (held, _) = session
+                .step_and_clean(held, workspace, Recording::Always)
+                .await;
+            let left = held.is_none_or(|held| held.slot.intent.is_some());
+            (
+                if left {
+                    Settle::Outstanding
+                } else {
+                    Settle::Gone
+                },
+                io,
+            )
+        }
+        Some(IntentNote::Open | IntentNote::MaybePublished) => {
+            if let Some(found) = held.slot.intent.as_mut() {
+                found.note = IntentNote::MaybePublished;
+            }
+            drop(held);
+            settle_maybe_published(session, workspace, self_writes, io).await
+        }
+    }
+}
+
+/// Settle the maybe-published intent `session`'s slot holds, under `io`,
+/// with the slot free. It settles nothing: nothing is looked at or written,
+/// the intent stays outstanding, and the session takes no new capture and
+/// stays due on every pass.
+async fn settle_maybe_published(
+    _session: &Arc<DocSession>,
+    _workspace: &Arc<Workspace>,
+    _self_writes: &SelfWrites,
+    io: IoGuard,
+) -> (Settle, IoGuard) {
+    (Settle::Outstanding, io)
+}
+
+/// The flusher pass's settle of the intent `session`'s slot holds, under its
+/// io lock ([`settle_first`]), before the pass flushes the session or takes
+/// its record step.
+async fn settle_session(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    self_writes: &SelfWrites,
+) -> Settle {
+    let io = session.lock_io().await;
+    settle_first(session, workspace, self_writes, io).await.0
 }
 
 /// Whether a regular file is at `path` now, for an attach that found a
@@ -10771,7 +11521,11 @@ mod tests {
             )
             .unwrap();
         let stat = fx.workspace.stat("a.md").unwrap();
-        ha.session().finish_flush(job.epoch, &stat, &job.text);
+        {
+            let mut slot = ha.session().record_slot.lock().await;
+            ha.session()
+                .finish_flush(&mut slot, job.epoch, &stat, &job.text);
+        }
 
         let st = ha.session().lock_state();
         assert!(
@@ -10810,7 +11564,7 @@ mod tests {
         .await
         .unwrap();
         let job = ha.session().begin_flush().expect("dirty session");
-        assert_eq!(job.text, intermediate);
+        assert_eq!(&*job.text, intermediate);
         ha.push(
             Ok(&fx.workspace),
             1,
@@ -10828,7 +11582,11 @@ mod tests {
             )
             .unwrap();
         let stat = fx.workspace.stat("a.md").unwrap();
-        ha.session().finish_flush(job.epoch, &stat, &job.text);
+        {
+            let mut slot = ha.session().record_slot.lock().await;
+            ha.session()
+                .finish_flush(&mut slot, job.epoch, &stat, &job.text);
+        }
 
         {
             let st = ha.session().lock_state();
@@ -11255,47 +12013,35 @@ mod tests {
         ReloadToClean,
         /// A reload that resolves a conflict whose file is gone.
         ReloadToRemoved,
-        /// An overwrite of a conflict whose write lands.
-        Overwrite,
-        /// A flush of dirty text that lands.
-        Flush,
     }
 
-    /// Every change of a session's state records itself: a reload, an
-    /// overwrite or a flush whose caller is dropped (a cancelled request)
-    /// while its record step waits for the record lock leaves the session's
-    /// record due, so the flusher's next tick writes or removes it before the
-    /// reaper may close the session. Here that tick was writing the record of
-    /// the state the session held before the change; no record of a conflict
-    /// the person resolved, or of text a flush wrote, is left for the next
-    /// open to bring back.
+    /// Every change of a session's state records itself: a reload whose
+    /// caller is dropped (a cancelled request) while its record step waits
+    /// for the record lock leaves the session's record due, so the flusher's
+    /// next tick writes or removes it before the reaper may close the
+    /// session. Here that tick was writing the record of the state the
+    /// session held before the change; no record of a conflict the person
+    /// resolved is left for the next open to bring back. A flush, and so an
+    /// overwrite, takes the slot before it publishes and settles its record
+    /// under the hold in which it takes its write in, in a task its caller's
+    /// drop does not cancel, so no flush changes the session while its record
+    /// step waits for that lock.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_change_whose_record_step_is_cancelled_strands_no_record() {
-        for change in [
-            Change::ReloadToClean,
-            Change::ReloadToRemoved,
-            Change::Overwrite,
-            Change::Flush,
-        ] {
+        for change in [Change::ReloadToClean, Change::ReloadToRemoved] {
             let fx = fixture(&[("a.md", "alpha\nbeta\n")]);
             let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
             let session = Arc::clone(handle.session());
             session.apply_replace("c1", "alpha local\nbeta\n").unwrap();
-            if !matches!(change, Change::Flush) {
-                fx.external_write("a.md", "alpha disk\nbeta\n");
-                let stat = fx.workspace.stat("a.md").unwrap();
-                session
-                    .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
-                    .await;
-            }
+            fx.external_write("a.md", "alpha disk\nbeta\n");
+            let stat = fx.workspace.stat("a.md").unwrap();
+            session
+                .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
+                .await;
             session.persist_record(&fx.workspace).await.unwrap();
             let before = record_on_disk(&fx, "a.md");
             assert!(
-                before.starts_with(if matches!(change, Change::Flush) {
-                    "dirty"
-                } else {
-                    "conflicted"
-                }),
+                before.starts_with("conflicted"),
                 "fixture: {change:?}: {before}"
             );
             if matches!(change, Change::ReloadToRemoved) {
@@ -11329,19 +12075,6 @@ mod tests {
                                 &ChosenOver::UNNAMED,
                             )
                             .await;
-                    }
-                    Change::Overwrite => {
-                        session
-                            .overwrite_conflict(
-                                &fx.workspace,
-                                &fx.self_writes,
-                                fx.registry.freezes(),
-                                &ChosenOver::UNNAMED,
-                            )
-                            .await;
-                    }
-                    Change::Flush => {
-                        flush_session(&session, &fx.workspace, &fx.self_writes).await;
                     }
                 }
             };
@@ -14802,8 +15535,10 @@ mod tests {
             let fx = Arc::clone(&fx);
             tokio::spawn(async move { close_keeping(&fx).await })
         };
+        // Writes 1 to 4: the close's record, the flush's intent, its
+        // settlement, the record of the state the flush leaves.
         let closed = at_each_record_write(&session, closing, |write| {
-            if write == 2 {
+            if write == 4 {
                 session.apply_replace("$test", "hello changed").unwrap();
             }
         })
@@ -16923,12 +17658,13 @@ mod tests {
             }
         }
 
-        /// An invalidation (the record step of a flush that leaves a loaded
-        /// pair's session clean) settles the slot from its outcome: `Done`
-        /// leaves it absent and the journal's removal follows; `NotDone`
-        /// leaves the slot and the pair as they were, the invalidation owed;
-        /// `Unknown` leaves the slot unsettled with no version, the journal at
-        /// its name.
+        /// An invalidation (the settlement of a flush that leaves a loaded
+        /// pair's session clean, its intent's rebase having voided the
+        /// loaded journal) settles the slot from its outcome: `Done` leaves
+        /// it absent and the journal's removal follows; `NotDone` leaves the
+        /// slot and the pair as the intent's rebase left them, the
+        /// invalidation owed; `Unknown` leaves the slot unsettled with no
+        /// version. The void journal goes after the step either way.
         #[tokio::test]
         async fn an_invalidations_outcome_settles_the_slot() {
             for (outcome, failing) in [
@@ -16939,13 +17675,23 @@ mod tests {
                 let fx = fixture(&[("a.md", "hello")]);
                 let (_handle, session) = loaded_over_a_journal(&fx).await;
                 let failure = failing.map(|(stage, rel)| fail_stage(&fx, stage, rel));
+                let io = session.lock_io().await;
                 assert!(
-                    flush_session(&session, &fx.workspace, &fx.self_writes).await,
+                    flush_session_locked(&session, &fx.workspace, &fx.self_writes, io)
+                        .await
+                        .0,
                     "{outcome}: fixture: the flush wrote the file"
                 );
                 if let Some((failing, fired)) = failure {
                     drop(failing);
-                    assert_eq!(fired.load(Ordering::SeqCst), 1, "{outcome}: the hook fired");
+                    // An unknown removal's sync is met again by the void
+                    // journal's removal.
+                    let reaches = if outcome == "unknown" { 2 } else { 1 };
+                    assert_eq!(
+                        fired.load(Ordering::SeqCst),
+                        reaches,
+                        "{outcome}: the hook fired"
+                    );
                 }
                 let expected = match outcome {
                     "done" => (
@@ -16954,20 +17700,28 @@ mod tests {
                         false,
                     ),
                     "not done" => (
-                        slot_line("recorded", "foreign", Some(2), true, true, false),
-                        (Some(("hello".to_string(), 1, Some(ID.to_string()))), true),
+                        slot_line("recorded", "none", Some(2), true, true, false),
+                        (Some(("hello!".to_string(), 2, true)), false),
                         true,
                     ),
                     _ => (
-                        slot_line("unsettled", "foreign", None, true, true, false),
-                        (None, true),
+                        slot_line("unsettled", "none", None, true, true, false),
+                        (None, false),
                         true,
                     ),
                 };
+                let (record, journal) = pair_on_disk(&fx, "a.md");
                 assert_eq!(
                     (
                         seen(&session),
-                        pair_on_disk(&fx, "a.md"),
+                        (
+                            record.map(|(text, version, id)| (
+                                text,
+                                version,
+                                id.is_some_and(|id| id != ID)
+                            )),
+                            journal
+                        ),
                         session.lock_state().recovery_pending
                     ),
                     expected,
@@ -17194,11 +17948,12 @@ mod tests {
                 .unwrap();
             let session = Arc::clone(handle.session());
             session.persist_record(&fx.workspace).await.unwrap();
-            let (failing, fired) = fail_stage(fx, Stage::UnlinkDirSync, "v1/documents");
             assert!(
                 flush_session(&session, &fx.workspace, &fx.self_writes).await,
                 "fixture: the flush wrote the file"
             );
+            let (failing, fired) = fail_stage(fx, Stage::UnlinkDirSync, "v1/documents");
+            let _ = session.persist_record(&fx.workspace).await;
             drop(failing);
             assert_eq!(fired.load(Ordering::SeqCst), 1, "fixture: the hook fired");
             std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
@@ -18807,6 +19562,1266 @@ mod tests {
     }
 
     // ---- a push is recorded before it is confirmed ------------------------
+
+    mod flush_intent {
+        #[cfg(unix)]
+        use super::pair_load::{journal_file, StageHold};
+        use super::record_slot::pair_on_disk;
+        use super::*;
+        #[cfg(unix)]
+        use chan_workspace::sidecar_store::stages::Stage;
+
+        /// The name of `path`'s record or journal in a store, for a store
+        /// seam that names it for the rest of the test process.
+        #[cfg(unix)]
+        fn store_name(path: &str, suffix: &str) -> &'static str {
+            Box::leak(format!("v1/documents/{path}.{suffix}").into_boxed_str())
+        }
+
+        /// What `handle`'s push of `text` at the end of its session's text,
+        /// at `base`, answers, as its Debug form.
+        async fn append(handle: &DocAttachHandle, fx: &Fixture, base: u64, text: &str) -> String {
+            let end = handle
+                .session()
+                .http_read_view()
+                .content
+                .encode_utf16()
+                .count();
+            let pushed = handle
+                .push(
+                    Ok(&fx.workspace),
+                    base,
+                    None,
+                    vec![update("c1", json!([end, [0, text]]))],
+                )
+                .await;
+            format!("{:?}", pushed.map(|_| ()))
+        }
+
+        /// `fx`'s session of `path`, whose file holds `hello`, after a push
+        /// of `X`: `helloX` at version 1, its record written by the push's
+        /// record step, and, with `journal`, a push of `Y` too, `helloXY` at
+        /// version 2 in a journal of the slot's own. With the handle, its
+        /// frames, drained.
+        async fn pushed(
+            fx: &Fixture,
+            path: &str,
+            journal: bool,
+        ) -> (
+            DocAttachHandle,
+            mpsc::UnboundedReceiver<String>,
+            Arc<DocSession>,
+        ) {
+            let (handle, mut frames) = attach(fx, path, "w1", None).await;
+            assert_eq!(append(&handle, fx, 0, "X").await, "Ok(())", "fixture: X");
+            if journal {
+                assert_eq!(append(&handle, fx, 1, "Y").await, "Ok(())", "fixture: Y");
+            }
+            drain(&mut frames);
+            let session = Arc::clone(handle.session());
+            (handle, frames, session)
+        }
+
+        /// `session`'s flush under its io lock, with no record step after
+        /// it: what the store holds once the flush ends is the flush's own.
+        #[cfg(unix)]
+        async fn flush_alone(session: &Arc<DocSession>, fx: &Fixture) -> bool {
+            let io = session.lock_io().await;
+            flush_session_locked(session, &fx.workspace, &fx.self_writes, io)
+                .await
+                .0
+        }
+
+        /// The note of the intent `session`'s slot holds.
+        #[cfg(unix)]
+        fn note(session: &DocSession) -> Option<IntentNote> {
+            session
+                .record_slot
+                .try_lock()
+                .expect("no step holds the slot")
+                .intent_note()
+        }
+
+        /// The intent `path`'s pair in `fx`'s store answers as outstanding
+        /// at a load: the journal's last `intent` or `cancel` frame, else the
+        /// record's. Read on a copy, since a load sets the store right.
+        #[cfg(unix)]
+        fn intent_in_store(fx: &Fixture, path: &str) -> Option<journal::Intent> {
+            let copy = crashed_copy(fx);
+            let loaded = recovery::load(&copy.workspace, RecoveryKind::Document, path)
+                .expect("the pair loads");
+            match loaded.head {
+                Some(head) => head.intent,
+                None => loaded.record.and_then(|record| record.intent),
+            }
+        }
+
+        /// The kinds of the frames of `path`'s journal in `fx`'s store, in
+        /// order; none where no journal is there.
+        #[cfg(unix)]
+        fn journal_kinds(fx: &Fixture, path: &str) -> Vec<String> {
+            let Ok(bytes) = std::fs::read(journal_file(fx, path)) else {
+                return Vec::new();
+            };
+            chan_workspace::journal_frames::walk(&bytes)
+                .payloads
+                .iter()
+                .map(|payload| {
+                    let frame: Value = serde_json::from_slice(payload).expect("a JSON payload");
+                    frame["k"].as_str().unwrap_or_default().to_string()
+                })
+                .collect()
+        }
+
+        /// A load of `path` over `copy` by a fresh registry: the text it
+        /// serves, whether the session is dirty or conflicted, its baseline,
+        /// the merges the load made and whether a journal is still at the
+        /// journal's name.
+        #[cfg(unix)]
+        async fn loaded_copy(
+            copy: &Fixture,
+            path: &str,
+        ) -> (String, bool, bool, String, usize, bool) {
+            let merges = load_merges::watch(path);
+            let (handle, _doc) = served(copy, path).await;
+            let st = handle.session().lock_state();
+            (
+                st.text.clone(),
+                st.session_state.is_dirty(),
+                matches!(st.session_state, SessionState::Conflicted(_)),
+                st.baseline.content.clone(),
+                merges.try_iter().count(),
+                journal_file(copy, path).exists(),
+            )
+        }
+
+        /// `session`'s flush under its io lock, with no record step after
+        /// it, on a task of the test's runtime.
+        fn flushing(session: &Arc<DocSession>, fx: &Fixture) -> tokio::task::JoinHandle<bool> {
+            let (session, workspace) = (Arc::clone(session), Arc::clone(&fx.workspace));
+            tokio::spawn(async move {
+                let io = session.lock_io().await;
+                flush_session_locked(&session, &workspace, &SelfWrites::new(), io)
+                    .await
+                    .0
+            })
+        }
+
+        /// Wait, within the test's bound, for `rx` to say its seam is reached,
+        /// without blocking a thread of the runtime.
+        async fn reached(rx: &std::sync::mpsc::Receiver<()>) -> bool {
+            tokio::time::timeout(GATE_BOUND, async {
+                loop {
+                    match rx.try_recv() {
+                        Ok(()) => return true,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false)
+        }
+
+        /// `what`, which the test fails rather than waits on past its bound.
+        async fn bounded<T>(what: impl std::future::Future<Output = T>) -> T {
+            tokio::time::timeout(GATE_BOUND, what)
+                .await
+                .expect("it ends within the test's bound")
+        }
+
+        #[cfg(unix)]
+        use chan_workspace::fs_ops::durability_hooks::{self, ObserverGuard, Op};
+
+        /// Where a writer seam acts on a write of its file.
+        #[cfg(unix)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum At {
+            /// The publication call, which fails `Unknown`.
+            Publish,
+            /// The sync of the write's temporary, which fails `No`.
+            TempSync,
+        }
+
+        /// A seam on the writes of one file at the root of a fixture's
+        /// workspace, through the writer's observer: it counts their
+        /// publication calls, and at the first reach of its point it says it
+        /// is there and waits for its answer (`true` fails the operation),
+        /// or fails it at once.
+        #[cfg(unix)]
+        struct WriterSeam {
+            publishes: Arc<AtomicUsize>,
+            entered: std::sync::mpsc::Receiver<()>,
+            answer: std::sync::mpsc::Sender<bool>,
+            _observing: ObserverGuard,
+        }
+
+        #[cfg(unix)]
+        impl WriterSeam {
+            /// A seam on `name` in `fx`'s root at `at`: held where `hold`
+            /// says so, else failed at once.
+            fn new(fx: &Fixture, name: &'static str, at: At, hold: bool) -> Self {
+                let root = fx.root.path().to_path_buf();
+                let folder = durability_hooks::node(&root).unwrap();
+                let publishes = Arc::new(AtomicUsize::new(0));
+                let counted = Arc::clone(&publishes);
+                let (entered_tx, entered) = std::sync::mpsc::channel();
+                let (answer, answered) = std::sync::mpsc::channel::<bool>();
+                let (entered_tx, answered) = (Mutex::new(entered_tx), Mutex::new(answered));
+                let armed = AtomicBool::new(true);
+                let observing = durability_hooks::observe(move |op| {
+                    let reached = match op {
+                        Op::Publish { dir, leaf } if *dir == folder && leaf == name => {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            at == At::Publish
+                        }
+                        Op::SyncFile(node) if at == At::TempSync => std::fs::read_dir(&root)
+                            .is_ok_and(|entries| {
+                                entries.flatten().any(|entry| {
+                                    entry.file_name() != name
+                                        && durability_hooks::node(&entry.path())
+                                            .is_ok_and(|found| found == *node)
+                                })
+                            }),
+                        _ => false,
+                    };
+                    if !reached || !armed.swap(false, Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    let fail = !hold || {
+                        let _ = entered_tx.lock().unwrap().send(());
+                        answered
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap_or(false)
+                    };
+                    if fail {
+                        return Err(std::io::Error::other("injected writer failure"));
+                    }
+                    Ok(())
+                });
+                Self {
+                    publishes,
+                    entered,
+                    answer,
+                    _observing: observing,
+                }
+            }
+
+            fn publishes(&self) -> usize {
+                self.publishes.load(Ordering::SeqCst)
+            }
+
+            /// Let the held operation go on (`fail` false) or fail it.
+            fn release(&self, fail: bool) {
+                let _ = self.answer.send(fail);
+            }
+        }
+
+        /// A kill at each step of a plain flush whose head is not moved:
+        /// before its intent is synced, and once it is synced with the file
+        /// not published, a copy loads the unwritten text over the file's
+        /// baseline, the journal of its record's id kept; once the settlement
+        /// has removed the record and not yet the journal, the journal alone
+        /// is void and the copy loads clean.
+        /// None merges an outside edit or enters a conflict, and the copy at
+        /// the publication holds the intent in its store.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_kill_at_each_step_of_a_flush_loads_the_acknowledged_text() {
+            for (row, name) in [
+                ("intent not synced", "kill-before-the-intent-is-synced.md"),
+                ("intent synced", "kill-at-the-publication.md"),
+                ("record removed", "kill-before-the-journals-removal.md"),
+            ] {
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, _frames, session) = pushed(&fx, name, false).await;
+                let journal = store_name(name, "journal");
+                let record = store_name(name, "json");
+                let (copy, flushed) = match row {
+                    "intent synced" => {
+                        let seam = WriterSeam::new(&fx, name, At::Publish, true);
+                        let flush = flushing(&session, &fx);
+                        assert!(
+                            reached(&seam.entered).await,
+                            "{row}: the write reached its seam"
+                        );
+                        let copy = crashed_copy(&fx);
+                        assert_eq!(
+                            intent_in_store(&copy, name),
+                            Some(journal::Intent::of(1, "helloX")),
+                            "{row}: the store holds the intent before the publication"
+                        );
+                        seam.release(false);
+                        (copy, bounded(flush).await.unwrap())
+                    }
+                    _ => {
+                        let (stage, rel) = if row == "record removed" {
+                            (Stage::Unlink, journal)
+                        } else {
+                            (Stage::FileSync, journal)
+                        };
+                        let hold = StageHold::new(&fx, stage, rel, record);
+                        let flush = flushing(&session, &fx);
+                        assert!(hold.entered(), "{row}: the stage was reached");
+                        let copy = crashed_copy(&fx);
+                        hold.release();
+                        (copy, bounded(flush).await.unwrap())
+                    }
+                };
+                assert!(flushed, "{row}: the flush wrote the file");
+                let file = std::fs::read_to_string(copy.root.path().join(name)).unwrap();
+                let unwritten = row != "record removed";
+                assert_eq!(
+                    (file.as_str(), loaded_copy(&copy, name).await),
+                    (
+                        if unwritten { "hello" } else { "helloX" },
+                        (
+                            "helloX".to_string(),
+                            unwritten,
+                            false,
+                            if unwritten { "hello" } else { "helloX" }.to_string(),
+                            0,
+                            unwritten
+                        )
+                    ),
+                    "{row}: (the copy's file, (text, dirty, conflicted, baseline, merges, journal \
+                     left))"
+                );
+            }
+        }
+
+        /// A kill once a flush's settlement has rebased the pair over the
+        /// published text and before it removed the old journal, a push
+        /// having moved the head during the write: a copy loads the pushed
+        /// text unwritten over the published one, merges nothing, and the
+        /// stale journal is removed.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_kill_between_a_settlements_rebase_and_its_journals_removal_keeps_the_head() {
+            let name = "kill-after-the-settlements-rebase.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (handle, _frames, session) = pushed(&fx, name, false).await;
+            let seam = WriterSeam::new(&fx, name, At::Publish, true);
+            let flush = flushing(&session, &fx);
+            assert!(
+                reached(&seam.entered).await,
+                "fixture: the write reached its seam"
+            );
+            assert_eq!(
+                append(&handle, &fx, 1, "Y").await,
+                "Ok(())",
+                "a push during the write"
+            );
+            let hold = StageHold::new(
+                &fx,
+                Stage::Unlink,
+                store_name(name, "journal"),
+                store_name(name, "json"),
+            );
+            seam.release(false);
+            assert!(hold.entered(), "the old journal's removal was reached");
+            let copy = crashed_copy(&fx);
+            assert!(
+                journal_file(&copy, name).exists(),
+                "fixture: the old journal is there"
+            );
+            hold.release();
+            assert!(bounded(flush).await.unwrap(), "the flush wrote the file");
+            assert_eq!(
+                loaded_copy(&copy, name).await,
+                (
+                    "helloXY".to_string(),
+                    true,
+                    false,
+                    "helloX".to_string(),
+                    0,
+                    false
+                ),
+                "(text, dirty, conflicted, baseline, merges, journal left)"
+            );
+        }
+
+        /// A flush's intent is synced in the store before the writer's
+        /// publication call is issued.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_flushs_intent_is_synced_before_its_publication_is_issued() {
+            let name = "synced-first.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = pushed(&fx, name, true).await;
+            let noted = Arc::new(Mutex::new(Vec::new()));
+            let store = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let journal = store_name(name, "journal");
+            let noting = Arc::clone(&noted);
+            let _stages = chan_workspace::sidecar_store::stages::observe(move |at, rel, stage| {
+                if at == store.as_path() && rel == journal && stage == Stage::AppendSync {
+                    noting.lock().unwrap().push("intent synced");
+                }
+                Ok(())
+            });
+            let folder = durability_hooks::node(fx.root.path()).unwrap();
+            let noting = Arc::clone(&noted);
+            let _writes = durability_hooks::observe(move |op| {
+                if matches!(op, Op::Publish { dir, leaf } if *dir == folder && leaf == name) {
+                    noting.lock().unwrap().push("publication issued");
+                }
+                Ok(())
+            });
+            assert!(bounded(flush_alone(&session, &fx)).await);
+            assert_eq!(
+                *noted.lock().unwrap(),
+                vec!["intent synced", "publication issued"],
+                "the order the seams met"
+            );
+        }
+
+        /// A first attempt the writer answers `No`, its intent open, withdraws
+        /// the intent with a `cancel` frame on a current pair with its own
+        /// journal: the slot forgets it, the store answers none, the failure
+        /// is told and the write's reservation goes. The intent's write and
+        /// the cancel's each pass the record gate.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_first_attempt_answered_no_appends_a_cancel() {
+            let name = "no-cancel.md";
+            let fx = Arc::new(fixture(&[(name, "hello")]));
+            let (_handle, mut frames, session) = pushed(&fx, name, true).await;
+            let seam = WriterSeam::new(&fx, name, At::TempSync, false);
+            let mut writes = 0;
+            let flushed = bounded(at_each_record_write(
+                &session,
+                || {
+                    let (session, fx) = (Arc::clone(&session), Arc::clone(&fx));
+                    tokio::spawn(async move { flush_alone(&session, &fx).await })
+                },
+                |_| writes += 1,
+            ))
+            .await;
+            let told = drain(&mut frames)
+                .iter()
+                .any(|frame| frame["type"] == "flush" && frame["error"].is_string());
+            assert_eq!(
+                (
+                    flushed,
+                    seam.publishes(),
+                    journal_kinds(&fx, name),
+                    note(&session),
+                    intent_in_store(&fx, name),
+                    told,
+                    fx.self_writes.should_suppress(name),
+                    session.http_read_view().content,
+                    writes,
+                ),
+                (
+                    false,
+                    0,
+                    vec!["journal", "batch", "intent", "cancel"]
+                        .into_iter()
+                        .map(String::from)
+                        .collect::<Vec<_>>(),
+                    None,
+                    None,
+                    true,
+                    false,
+                    "helloXY".to_string(),
+                    2,
+                ),
+                "(flushed, publications, journal frames, note, intent in the store, failure \
+                 told, reservation held, text, writes past the record gate: the intent's and \
+                 the cancel's)"
+            );
+        }
+
+        /// A write the writer answers `Unknown` keeps its intent, noted maybe
+        /// published, keeps the write's self-write reservation and does not
+        /// take the write in; the next pass writes no second intent and
+        /// issues no writer call.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_unknown_answer_keeps_the_intent_and_no_second_is_written() {
+            let name = "unknown.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = pushed(&fx, name, false).await;
+            let seam = WriterSeam::new(&fx, name, At::Publish, false);
+            let flushed = bounded(flush_alone(&session, &fx)).await;
+            let taken_in = {
+                let st = session.lock_state();
+                (st.session_state.is_dirty(), st.baseline.content.clone())
+            };
+            assert_eq!(
+                (
+                    flushed,
+                    note(&session),
+                    fx.self_writes.should_suppress(name),
+                    taken_in,
+                    intent_in_store(&fx, name),
+                ),
+                (
+                    false,
+                    Some(IntentNote::MaybePublished),
+                    true,
+                    (true, "hello".to_string()),
+                    Some(journal::Intent::of(1, "helloX")),
+                ),
+                "(flushed, note, reservation held, (dirty, baseline), intent in the store)"
+            );
+            backdate_dirty(&session);
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            assert_eq!(
+                (seam.publishes(), journal_kinds(&fx, name), note(&session)),
+                (
+                    1,
+                    vec!["journal".to_string(), "intent".to_string()],
+                    Some(IntentNote::MaybePublished)
+                ),
+                "after a pass: (publications, journal frames, note)"
+            );
+        }
+
+        /// Every record written while a flush's intent is outstanding carries
+        /// it: a rebase during the file's write, and a push's record step
+        /// there; once the publication is settled the record carries none.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_record_written_during_the_write_carries_the_intent() {
+            let name = "carried.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (handle, _frames, session) = pushed(&fx, name, false).await;
+            let seam = WriterSeam::new(&fx, name, At::Publish, true);
+            let flush = flushing(&session, &fx);
+            assert!(
+                reached(&seam.entered).await,
+                "fixture: the write reached its seam"
+            );
+            let intent = Some(journal::Intent::of(1, "helloX"));
+            let record_intent =
+                |fx: &Fixture| match recovery::read(&fx.workspace, RecoveryKind::Document, name) {
+                    Ok(recovery::Stored::Record(record)) => {
+                        (record.authority.version, record.intent.clone())
+                    }
+                    _ => panic!("the store holds no record"),
+                };
+            bounded(session.persist_record(&fx.workspace))
+                .await
+                .unwrap();
+            let rebased = record_intent(&fx);
+            let (failing, failed) =
+                super::pair_load::fail_stage(&fx, Stage::Create, store_name(name, "journal"));
+            let pushed = append(&handle, &fx, 1, "Y").await;
+            drop(failing);
+            let recorded = record_intent(&fx);
+            seam.release(false);
+            assert!(bounded(flush).await.unwrap(), "the flush wrote the file");
+            assert_eq!(
+                (
+                    rebased,
+                    pushed.as_str(),
+                    failed.load(Ordering::SeqCst),
+                    recorded,
+                    record_intent(&fx),
+                    note(&session),
+                ),
+                (
+                    (1, intent.clone()),
+                    "Ok(())",
+                    1,
+                    (2, intent),
+                    (2, None),
+                    None
+                ),
+                "(the rebase's record, the push, its creation failed, the push's record, the \
+                 settled record, note)"
+            );
+        }
+
+        /// A write answered `No` while its slot is unsettled, a record step
+        /// left in flight by its dropped caller, appends no `cancel`: the
+        /// withdrawal is the slot's repair, whose record carries no intent.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_no_over_an_unsettled_slot_appends_no_cancel_and_repairs_with_no_intent() {
+            let name = "unsettled-no.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = pushed(&fx, name, true).await;
+            let seam = WriterSeam::new(&fx, name, At::TempSync, true);
+            let flush = flushing(&session, &fx);
+            assert!(
+                reached(&seam.entered).await,
+                "fixture: the write reached its seam"
+            );
+            let hold = StageHold::new(
+                &fx,
+                Stage::PublishStart,
+                store_name(name, "json"),
+                store_name(name, "json"),
+            );
+            let rebase = {
+                let (session, workspace) = (Arc::clone(&session), Arc::clone(&fx.workspace));
+                tokio::spawn(async move { session.persist_record(&workspace).await })
+            };
+            assert!(
+                hold.entered(),
+                "fixture: the rebase reached its publication"
+            );
+            rebase.abort();
+            let _ = rebase.await;
+            hold.release();
+            let free = tokio::time::timeout(GATE_BOUND, session.record_slot.lock())
+                .await
+                .map(|slot| slot.in_flight)
+                .ok();
+            assert_eq!(
+                free,
+                Some(true),
+                "fixture: the rebase's job left its step in flight"
+            );
+            seam.release(true);
+            assert!(!bounded(flush).await.unwrap(), "the write failed");
+            assert_eq!(
+                (
+                    journal_kinds(&fx, name).contains(&"cancel".to_string()),
+                    intent_in_store(&fx, name),
+                    note(&session),
+                    pair_on_disk(&fx, name)
+                        .0
+                        .map(|(text, version, _)| (text, version)),
+                ),
+                (false, None, None, Some(("helloXY".to_string(), 2))),
+                "(a cancel appended, intent in the store, note, the record)"
+            );
+        }
+
+        /// An answer `No` to a write whose intent is noted maybe published
+        /// appends no `cancel` and keeps the intent.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_no_to_a_maybe_published_intent_appends_no_cancel() {
+            let name = "maybe-no.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = pushed(&fx, name, true).await;
+            let seam = WriterSeam::new(&fx, name, At::TempSync, true);
+            let flush = flushing(&session, &fx);
+            assert!(
+                reached(&seam.entered).await,
+                "fixture: the write reached its seam"
+            );
+            bounded(session.record_slot.lock())
+                .await
+                .intent
+                .as_mut()
+                .expect("fixture: the intent is outstanding")
+                .note = IntentNote::MaybePublished;
+            seam.release(true);
+            assert!(!bounded(flush).await.unwrap(), "the write failed");
+            assert_eq!(
+                (
+                    journal_kinds(&fx, name),
+                    note(&session),
+                    intent_in_store(&fx, name)
+                ),
+                (
+                    vec!["journal", "batch", "intent"]
+                        .into_iter()
+                        .map(String::from)
+                        .collect::<Vec<_>>(),
+                    Some(IntentNote::MaybePublished),
+                    Some(journal::Intent::of(2, "helloXY"))
+                ),
+                "(journal frames, note, intent in the store)"
+            );
+        }
+
+        /// A flush stopped with its runtime after its intent and before the
+        /// writer's answer leaves the intent open with no flush running: the
+        /// next pass notes it maybe published, issues no writer call and
+        /// takes no new capture.
+        #[cfg(unix)]
+        #[test]
+        fn an_open_intent_found_with_no_flush_running_is_noted_maybe_published() {
+            let name = "stopped.md";
+            let main = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let stopping = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = main.block_on(pushed(&fx, name, false));
+            let seam = WriterSeam::new(&fx, name, At::Publish, true);
+            {
+                let (session, workspace) = (Arc::clone(&session), Arc::clone(&fx.workspace));
+                stopping.spawn(async move {
+                    flush_session(&session, &workspace, &SelfWrites::new()).await
+                });
+            }
+            assert!(
+                seam.entered.recv_timeout(GATE_BOUND).is_ok(),
+                "fixture: the write reached its seam"
+            );
+            stopping.shutdown_background();
+            seam.release(true);
+            main.block_on(async {
+                assert!(
+                    io_free(&session.io_lock).await,
+                    "fixture: the io lock is free"
+                );
+                assert_eq!(note(&session), Some(IntentNote::Open), "fixture: left open");
+                backdate_dirty(&session);
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                assert_eq!(
+                    (
+                        note(&session),
+                        seam.publishes(),
+                        journal_kinds(&fx, name),
+                        intent_in_store(&fx, name)
+                    ),
+                    (
+                        Some(IntentNote::MaybePublished),
+                        1,
+                        vec!["journal".to_string(), "intent".to_string()],
+                        Some(journal::Intent::of(1, "helloX"))
+                    ),
+                    "(note, publications, journal frames, intent in the store)"
+                );
+            });
+        }
+
+        /// A caller dropped during the file's write cancels nothing of the
+        /// flush: with the flusher's tick stopped, the write is taken in, its
+        /// settlement removes the pair, and the io lock is free afterwards.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_flushs_tail_lands_once_its_caller_is_dropped() {
+            let name = "dropped.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = pushed(&fx, name, false).await;
+            let (held, gate) = HeldWrite::new();
+            session.test_hold_in_next_write(gate);
+            let caller = flushing(&session, &fx);
+            assert!(held.entered(), "fixture: the write reached its gate");
+            caller.abort();
+            let _ = caller.await;
+            let _ = held.release.send(());
+            assert!(io_free(&session.io_lock).await, "the io lock is free");
+            let st = session.lock_state();
+            assert_eq!(
+                (
+                    st.session_state.is_dirty(),
+                    st.baseline.content.as_str(),
+                    pair_on_disk(&fx, name),
+                    fx.workspace.read_text(name).unwrap(),
+                ),
+                (false, "helloX", (None, false), "helloX".to_string()),
+                "(dirty, baseline, the pair, the file)"
+            );
+        }
+
+        /// With a push's step held, a flush whose file is published moves
+        /// neither the baseline nor the budget until the push has settled.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_publication_waits_for_a_pushs_step_before_it_moves_the_baseline() {
+            let name = "waits.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (handle, _frames, session) = pushed(&fx, name, false).await;
+            let (held, gate) = HeldWrite::new();
+            session.test_hold_in_next_write(gate);
+            let flush = flushing(&session, &fx);
+            assert!(held.entered(), "fixture: the write reached its gate");
+            let hold = StageHold::new(
+                &fx,
+                Stage::AppendSync,
+                store_name(name, "journal"),
+                store_name(name, "json"),
+            );
+            let push = {
+                let workspace = Arc::clone(&fx.workspace);
+                tokio::spawn(async move {
+                    handle
+                        .push(
+                            Ok(&workspace),
+                            1,
+                            None,
+                            vec![update("c1", json!([6, [0, "Y"]]))],
+                        )
+                        .await
+                        .map(|_| ())
+                })
+            };
+            assert!(hold.entered(), "fixture: the push's step is held");
+            let budget = session.lock_state().write_budget;
+            assert!(
+                held.release_and_end(),
+                "the flush has the writer's answer and takes the slot next"
+            );
+            let during = {
+                let st = session.lock_state();
+                (
+                    st.baseline.content.clone(),
+                    st.baseline.authority_version,
+                    st.write_budget == budget,
+                    fx.workspace.read_text(name).unwrap(),
+                )
+            };
+            hold.release();
+            let pushed = bounded(push).await.unwrap();
+            assert!(bounded(flush).await.unwrap(), "the flush wrote the file");
+            let after = {
+                let st = session.lock_state();
+                (
+                    st.baseline.content.clone(),
+                    st.baseline.authority_version,
+                    st.text.clone(),
+                )
+            };
+            assert_eq!(
+                (during, format!("{pushed:?}"), after),
+                (
+                    ("hello".to_string(), 0, true, "helloX".to_string()),
+                    "Ok(())".to_string(),
+                    ("helloX".to_string(), 1, "helloXY".to_string())
+                ),
+                "((baseline, its version, budget kept, file) while the push is held, the push, \
+                 (baseline, its version, text) after)"
+            );
+        }
+
+        /// On a runtime whose blocking pool has one thread a document, each
+        /// flush's file write held on one, and a push to each document whose
+        /// job queues behind them holding its slot: once the writes are let
+        /// go, every push and every flush finishes, within a watchdog.
+        #[test]
+        fn flushes_and_pushes_finish_with_every_blocking_thread_held() {
+            const DOCUMENTS: usize = 2;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(DOCUMENTS)
+                .enable_all()
+                .build()
+                .unwrap();
+            let names = ["pool-a.md", "pool-b.md"];
+            let fx = Arc::new(fixture(&[(names[0], "hello"), (names[1], "hello")]));
+            let ended = runtime.block_on(async {
+                fx.registry.test_set_push_deadline(Duration::from_secs(60));
+                let mut handles = Vec::new();
+                let mut gates = Vec::new();
+                let mut flushes = Vec::new();
+                for name in names {
+                    let (handle, _frames, session) = pushed(&fx, name, false).await;
+                    let (held, gate) = HeldWrite::new();
+                    session.test_hold_in_next_write(gate);
+                    flushes.push(flushing(&session, &fx));
+                    handles.push(handle);
+                    gates.push(held);
+                }
+                for held in &gates {
+                    assert!(
+                        reached(&held.entered).await,
+                        "fixture: a write holds a thread"
+                    );
+                }
+                let pushes: Vec<_> = handles
+                    .into_iter()
+                    .map(|handle| {
+                        let workspace = Arc::clone(&fx.workspace);
+                        tokio::spawn(async move {
+                            handle
+                                .push(
+                                    Ok(&workspace),
+                                    1,
+                                    None,
+                                    vec![update("c1", json!([6, [0, "Y"]]))],
+                                )
+                                .await
+                                .map(|_| ())
+                        })
+                    })
+                    .collect();
+                // Each push takes its slot and queues its job behind the
+                // held writes.
+                let slots_held = tokio::time::timeout(GATE_BOUND, async {
+                    while names.iter().any(|name| {
+                        fx.registry
+                            .get(name)
+                            .is_some_and(|session| session.record_slot.try_lock().is_ok())
+                    }) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .is_ok();
+                assert!(slots_held, "fixture: each push holds its slot");
+                for held in &gates {
+                    let _ = held.release.send(());
+                }
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    let mut ended = Vec::new();
+                    for push in pushes {
+                        ended.push(format!("{:?}", push.await.unwrap()));
+                    }
+                    for flush in flushes {
+                        ended.push(format!("{:?}", bounded(flush).await.unwrap()));
+                    }
+                    ended
+                })
+                .await
+                .ok()
+            });
+            runtime.shutdown_background();
+            assert_eq!(
+                ended,
+                Some(vec![
+                    "Ok(())".to_string(),
+                    "Ok(())".to_string(),
+                    "true".to_string(),
+                    "true".to_string()
+                ]),
+                "every push and every flush finished by the watchdog"
+            );
+        }
+
+        /// A creation of the intent's journal that is not `Done` (a folder
+        /// at the journal's name, over a current pair with no journal) falls
+        /// back to a rebase that carries the intent, as a push's creation
+        /// does, and the file is written.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_journal_creation_not_done_falls_back_to_a_rebase_that_carries_the_intent() {
+            let name = "journal-not-a-file.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = pushed(&fx, name, false).await;
+            let on_record = || match recovery::read(&fx.workspace, RecoveryKind::Document, name) {
+                Ok(recovery::Stored::Record(record)) => (record.journal, record.intent),
+                _ => panic!("the store holds no record"),
+            };
+            let (before, _) = on_record();
+            std::fs::create_dir_all(journal_file(&fx, name)).unwrap();
+            let seam = WriterSeam::new(&fx, name, At::Publish, true);
+            let flush = flushing(&session, &fx);
+            assert!(reached(&seam.entered).await, "the write reached its seam");
+            let (id, intent) = on_record();
+            seam.release(false);
+            let flushed = bounded(flush).await.unwrap();
+            assert_eq!(
+                (
+                    id != before,
+                    intent,
+                    flushed,
+                    fx.workspace.read_text(name).unwrap()
+                ),
+                (
+                    true,
+                    Some(journal::Intent::of(1, "helloX")),
+                    true,
+                    "helloX".to_string()
+                ),
+                "(a new record at the publication, the intent it carries, flushed, the file)"
+            );
+        }
+
+        /// Whether `session`'s outstanding intent is a conflict's overwrite.
+        #[cfg(unix)]
+        fn overwrite_flag(session: &DocSession) -> Option<bool> {
+            session
+                .record_slot
+                .try_lock()
+                .expect("no step holds the slot")
+                .intent
+                .as_ref()
+                .map(|held| held.overwrite)
+        }
+
+        /// The slot says whether its intent is a conflict's overwrite: yes
+        /// for an overwrite's flush, no for a plain flush.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_intent_says_whether_its_flush_is_an_overwrite() {
+            let plain = "plain-intent.md";
+            let fx = Arc::new(fixture(&[(plain, "hello")]));
+            let (_handle, _frames, session) = pushed(&fx, plain, false).await;
+            let seam = WriterSeam::new(&fx, plain, At::Publish, true);
+            let flush = flushing(&session, &fx);
+            assert!(reached(&seam.entered).await, "fixture: the plain write");
+            let of_a_plain_flush = overwrite_flag(&session);
+            seam.release(false);
+            assert!(bounded(flush).await.unwrap(), "the plain flush wrote");
+
+            let chosen = "overwrite-intent.md";
+            fx.workspace.write_text(chosen, "alpha\nbeta\n").unwrap();
+            let (_handle, _frames) = attach(&fx, chosen, "w1", None).await;
+            let session = fx.registry.get(chosen).expect("fixture: the session");
+            session.apply_replace("c1", "alpha local\nbeta\n").unwrap();
+            fx.external_write(chosen, "alpha disk\nbeta\n");
+            let stat = fx.workspace.stat(chosen).unwrap();
+            session
+                .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
+                .await;
+            assert!(
+                session.conflict_baseline().is_some(),
+                "fixture: the session holds a conflict"
+            );
+            let seam = WriterSeam::new(&fx, chosen, At::Publish, true);
+            let overwrite = {
+                let (session, fx) = (Arc::clone(&session), Arc::clone(&fx));
+                tokio::spawn(async move {
+                    session
+                        .overwrite_conflict(
+                            &fx.workspace,
+                            &fx.self_writes,
+                            fx.registry.freezes(),
+                            &ChosenOver::UNNAMED,
+                        )
+                        .await
+                })
+            };
+            assert!(
+                reached(&seam.entered).await,
+                "fixture: the overwrite's write"
+            );
+            let of_an_overwrite = overwrite_flag(&session);
+            seam.release(false);
+            let resolved = bounded(overwrite).await.unwrap();
+            assert_eq!(
+                (of_a_plain_flush, of_an_overwrite, format!("{resolved:?}")),
+                (Some(false), Some(true), "Resolved".to_string()),
+                "(a plain flush's flag, an overwrite's flag, the overwrite's answer)"
+            );
+        }
+
+        /// A session built over a slot that holds an intent says so in its
+        /// state, so the flusher's pass settles it.
+        #[test]
+        fn a_slot_installed_holding_an_intent_makes_its_session_due() {
+            let name = "installed.md";
+            let fx = fixture(&[(name, "hello")]);
+            let stat = fx.workspace.stat(name).unwrap();
+            let mut session = DocSession::new(name, "hello".to_string(), &stat);
+            let before = session.lock_state().intent_outstanding;
+            session.set_record_slot(RecordSlot {
+                intent: Some(Box::new(SlotIntent {
+                    intent: journal::Intent::of(0, "hello"),
+                    bytes: Arc::from("hello"),
+                    overwrite: false,
+                    over: Over::Baseline("hello".to_string()),
+                    note: IntentNote::MaybePublished,
+                })),
+                ..RecordSlot::absent()
+            });
+            assert_eq!(
+                (before, session.lock_state().intent_outstanding),
+                (false, true),
+                "(due before the slot, due after it)"
+            );
+        }
+
+        /// The file a flush publishes holds exactly the bytes its intent
+        /// names, by length and SHA-256, for a text with characters past
+        /// ASCII and no final line end, and for one with a final line end.
+        /// The intent is read from a copy of the store taken while the write
+        /// is held.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_file_holds_exactly_the_bytes_its_intent_names() {
+            use sha2::{Digest, Sha256};
+            for (name, text) in [
+                (
+                    "no-final-line-end.md",
+                    "h\u{e9}llo, w\u{f6}rld \u{1f600}\nthe last line",
+                ),
+                ("final-line-end.md", "alpha\nbeta\n"),
+            ] {
+                let fx = fixture(&[(name, "hello")]);
+                let (handle, _frames) = attach(&fx, name, "w1", None).await;
+                let session = Arc::clone(handle.session());
+                session.apply_replace("c1", text).unwrap();
+                let seam = WriterSeam::new(&fx, name, At::Publish, true);
+                let flush = flushing(&session, &fx);
+                assert!(
+                    reached(&seam.entered).await,
+                    "{name}: the write reached its seam"
+                );
+                let intent = intent_in_store(&fx, name).expect("the store holds the intent");
+                seam.release(false);
+                assert!(
+                    bounded(flush).await.unwrap(),
+                    "{name}: the flush wrote the file"
+                );
+                let bytes = std::fs::read(fx.root.path().join(name)).unwrap();
+                let sha256: String = Sha256::digest(&bytes)
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                assert_eq!(
+                    (bytes.len() as u64, sha256, intent.version),
+                    (intent.len, intent.sha256.clone(), 1),
+                    "{name}: (the file's length, its SHA-256, the version) against the intent's"
+                );
+            }
+        }
+
+        /// `session`'s whole-text write of `text`, by a page that read the
+        /// session's text now, naming no file token, as its answer.
+        #[cfg(unix)]
+        async fn whole_text(fx: &Fixture, session: &Arc<DocSession>, text: &str) -> String {
+            let view = session.http_write_view();
+            let preconditions = WritePreconditions {
+                authority_version: Some(view.authority_version),
+                authority_epoch: view.epoch,
+                base_sha256: Some(chan_workspace::loaded_text_sha256(
+                    &session.http_read_view().content,
+                )),
+                arrived: Some(Instant::now()),
+                ..WritePreconditions::default()
+            };
+            let written = bounded(session.apply_http_replace(
+                &fx.workspace,
+                "$http",
+                text,
+                preconditions,
+                fx.registry.freezes(),
+                fx.registry.write_deadline(Instant::now()),
+            ))
+            .await;
+            match written {
+                Ok(HttpReplaceOutcome::Applied { version }) => format!("applied at {version}"),
+                Ok(_) => "another answer".to_string(),
+                Err(error) => format!("{error:?}"),
+            }
+        }
+
+        /// The version and the intent of the record at `path`'s name in
+        /// `fx`'s store.
+        #[cfg(unix)]
+        fn record_intent(fx: &Fixture, path: &str) -> (u64, Option<journal::Intent>) {
+            match recovery::read(&fx.workspace, RecoveryKind::Document, path) {
+                Ok(recovery::Stored::Record(record)) => (record.authority.version, record.intent),
+                _ => panic!("the store holds no record"),
+            }
+        }
+
+        /// A whole-text write taken while a flush's file write is held, its
+        /// intent open, leaves the intent outstanding and carries it on
+        /// record. The pair is current carrying the intent, so the write
+        /// takes a delta: over the intent's own journal it appends its batch
+        /// after the `intent` frame, which stays the journal's outstanding
+        /// intent; over an intent the record carries, with no journal, its
+        /// journal's creation fails here and it takes the record step, whose
+        /// record carries the intent.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_whole_text_write_during_a_flushs_write_keeps_its_intent_outstanding() {
+            for (case, name) in [
+                ("delta", "write-delta-over-an-intent.md"),
+                ("record step", "write-record-over-an-intent.md"),
+            ] {
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, _frames, session) = pushed(&fx, name, false).await;
+                if case == "record step" {
+                    // An unsettled slot: the intent goes by a rebase, which
+                    // leaves no journal.
+                    session.test_mark_record_pending();
+                }
+                let seam = WriterSeam::new(&fx, name, At::Publish, true);
+                let flush = flushing(&session, &fx);
+                assert!(
+                    reached(&seam.entered).await,
+                    "{case}: fixture: the write reached its seam"
+                );
+                let (failing, failed) =
+                    super::pair_load::fail_stage(&fx, Stage::Create, store_name(name, "journal"));
+                let written = whole_text(&fx, &session, "helloW").await;
+                drop(failing);
+                let seen = (
+                    written,
+                    failed.load(Ordering::SeqCst),
+                    journal_kinds(&fx, name),
+                    record_intent(&fx, name),
+                    intent_in_store(&fx, name),
+                    note(&session),
+                );
+                seam.release(false);
+                assert!(
+                    bounded(flush).await.unwrap(),
+                    "{case}: the flush wrote the file"
+                );
+                let intent = Some(journal::Intent::of(1, "helloX"));
+                let expected = if case == "delta" {
+                    (
+                        "applied at 2".to_string(),
+                        0,
+                        vec!["journal".to_string(), "intent".into(), "batch".into()],
+                        (1, None),
+                        intent.clone(),
+                        Some(IntentNote::Open),
+                    )
+                } else {
+                    (
+                        "applied at 2".to_string(),
+                        1,
+                        Vec::new(),
+                        (2, intent.clone()),
+                        intent,
+                        Some(IntentNote::Open),
+                    )
+                };
+                assert_eq!(
+                    seen, expected,
+                    "{case}: (the write, its creations failed, the journal's frames, the \
+                     record's (version, intent), the intent in the store, the note)"
+                );
+            }
+        }
+
+        /// A whole-text write taken after a flush's writer answered
+        /// `Unknown` (the intent maybe published) is recorded and applied,
+        /// its record carries the intent, and the intent stays outstanding.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_whole_text_write_after_an_unknown_answer_carries_the_intent() {
+            let name = "write-after-unknown.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = pushed(&fx, name, false).await;
+            session.test_mark_record_pending();
+            let seam = WriterSeam::new(&fx, name, At::Publish, false);
+            let flushed = bounded(flush_alone(&session, &fx)).await;
+            let (failing, failed) =
+                super::pair_load::fail_stage(&fx, Stage::Create, store_name(name, "journal"));
+            let written = whole_text(&fx, &session, "helloW").await;
+            drop(failing);
+            let intent = Some(journal::Intent::of(1, "helloX"));
+            assert_eq!(
+                (
+                    flushed,
+                    seam.publishes(),
+                    written,
+                    failed.load(Ordering::SeqCst),
+                    record_intent(&fx, name),
+                    intent_in_store(&fx, name),
+                    note(&session),
+                    session.http_read_view().content,
+                ),
+                (
+                    false,
+                    1,
+                    "applied at 2".to_string(),
+                    1,
+                    (2, intent.clone()),
+                    intent,
+                    Some(IntentNote::MaybePublished),
+                    "helloW".to_string(),
+                ),
+                "(flushed, publications, the write, creations failed, the record's (version, \
+                 intent), the intent in the store, the note, the text)"
+            );
+        }
+    }
 
     mod push_step {
         use super::pair_load::{fail_stage, journal_file, StageHold};
@@ -20586,9 +22601,11 @@ mod tests {
             );
             session.persist_pending_recovery(&fx.workspace).await;
             drop(failing);
+            // The flush's settlement, the record step after the flush and the
+            // tick each fail a removal.
             assert_eq!(
                 (fired.load(Ordering::SeqCst), seen(&session)),
-                (2, slot_line("class none", "none", None, true, true, false)),
+                (3, slot_line("class none", "none", None, true, true, false)),
                 "fixture: (the removals failed, the slot) once the empty record is published \
                  and its removal failed"
             );
@@ -21390,11 +23407,12 @@ mod tests {
                 }
                 Row::UnwrittenAgainAfterAnUnknownInvalidation => {
                     session.persist_pending_recovery(&fx.workspace).await;
-                    let (once, fired) = failing(fx, Stage::UnlinkDirSync, "v1/documents", false);
                     assert!(
                         flush_session(&session, &fx.workspace, &fx.self_writes).await,
                         "fixture: the flush wrote the file"
                     );
+                    let (once, fired) = failing(fx, Stage::UnlinkDirSync, "v1/documents", false);
+                    let _ = session.persist_record(&fx.workspace).await;
                     drop(once);
                     assert_eq!(fired.load(Ordering::SeqCst), 1, "fixture: the hook fired");
                     // A conflict at the same version: unwritten again.
