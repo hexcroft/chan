@@ -351,7 +351,9 @@ fn records_dir(kind: RecoveryKind) -> String {
 /// The store directory the records of `kind` this reader cannot use, and
 /// the journals set aside beside them or alone, are set aside in, each named
 /// as in [`records_dir`], or with `~N` after its `.json` or `.journal` when
-/// an earlier one holds that name.
+/// an earlier one holds that name; where that name is too long for the file
+/// system, the same name in the numbered directory `<kind>~N/` beside it
+/// ([`as_first_aside`]).
 fn aside_dir(kind: RecoveryKind) -> String {
     format!("{RECOVERY_SET_ASIDE}/{}", kind.directory())
 }
@@ -402,8 +404,9 @@ pub(crate) fn held_paths(records: &[String], unreadable: &[String]) -> Vec<Strin
                 .unwrap_or_else(|| rel.clone())
         })
         .chain(unreadable.iter().map(|part| {
+            let first = as_first_aside(part);
             dirs.iter()
-                .find(|(dir, _)| under(dir, part))
+                .find(|(dir, _)| under(dir, &first))
                 .map(|(dir, aside)| covered_path(dir, part, *aside))
                 .unwrap_or_else(|| {
                     if part.ends_with('/') && part.matches('/').count() == 1 {
@@ -458,8 +461,10 @@ fn aside_path(dir: &str, rel: &str) -> Option<String> {
 
 /// The workspace path the entry `rel` set aside under `dir` is for, and which
 /// file of its pair it is: `<path>.json` or `<path>.journal`, with `~N`
-/// after it when an earlier one held that name.
+/// after it when an earlier one held that name, or the same name in a
+/// numbered set-aside directory ([`as_first_aside`]).
 fn aside_entry(dir: &str, rel: &str) -> Option<(String, PairFile)> {
+    let rel = as_first_aside(rel);
     let name = rel.strip_prefix(dir)?.strip_prefix('/')?;
     [(".json", PairFile::Record), (".journal", PairFile::Journal)]
         .into_iter()
@@ -476,6 +481,21 @@ fn aside_entry(dir: &str, rel: &str) -> Option<(String, PairFile)> {
         })
 }
 
+/// The store entry or part `rel` as named under its kind's own set-aside
+/// directory where it is in a numbered one, `unusable/<kind>~N/`
+/// ([`in_set_aside`](chan_workspace::sidecar_store::in_set_aside)): a copy
+/// whose numbered name is too long for the file system is set aside there,
+/// and is of the same document as the same path under `unusable/<kind>/`.
+/// Any other entry is named as it is.
+fn as_first_aside(rel: &str) -> Cow<'_, str> {
+    match chan_workspace::sidecar_store::in_set_aside(rel) {
+        Some((kind, under, n)) if n > 1 => {
+            Cow::Owned(format!("{RECOVERY_SET_ASIDE}/{kind}/{under}"))
+        }
+        _ => Cow::Borrowed(rel),
+    }
+}
+
 /// Whether `part` is the store directory `dir` or under it: `dir` itself,
 /// with or without its trailing slash, or a path that goes on from it at a
 /// `/`, so `v1/documents_extra` is not under `v1/documents`.
@@ -488,9 +508,16 @@ fn under(dir: &str, part: &str) -> bool {
 /// are for: `./`, the whole workspace, for `dir` itself; the directory, with
 /// its trailing slash, for a directory; the document's or drawing's path for
 /// an entry that spells a file of one (a set-aside one's, numbered or not,
-/// when `aside`; in the live documents directory, a journal's as well as a
-/// record's), and the entry as a directory for anything else.
+/// in a numbered directory of the kind or not, when `aside`; in the live
+/// documents directory, a journal's as well as a record's), and the entry as
+/// a directory for anything else.
 fn covered_path(dir: &str, part: &str, aside: bool) -> String {
+    let named = if aside {
+        as_first_aside(part)
+    } else {
+        Cow::Borrowed(part)
+    };
+    let part = named.as_ref();
     let spelled = if aside {
         aside_path(dir, part)
     } else {
@@ -898,7 +925,8 @@ fn pair_unsettled(store: &SidecarStore, path: &str, found: &mut Unsettled) -> bo
 /// place or read again where it was set aside.
 pub(crate) const UNREADABLE_DRAWING: &str = "the drawing it holds cannot be read";
 
-/// The records of `kind` set aside in a store, and the parts of where they
+/// The records of `kind` set aside in a store, in [`aside_dir`] and in the
+/// numbered directories of the kind beside it, and the parts of where they
 /// are set aside that cannot be read.
 pub(crate) struct Aside {
     pub records: Vec<UnusableRecord>,
@@ -916,7 +944,10 @@ pub(crate) fn unusable(workspace: &Workspace, kind: RecoveryKind) -> Vec<Unusabl
 
 fn unusable_in(store: &SidecarStore, kind: RecoveryKind) -> Aside {
     let dir = aside_dir(kind);
-    let listing = match store.list(&dir) {
+    // The whole set-aside tree, which the listing descends into whole: the
+    // kind's own directory and the numbered ones beside it are kept by kind,
+    // the entries by `aside_entry` and the parts that cannot be read here.
+    let listing = match store.list(RECOVERY_SET_ASIDE) {
         Ok(listing) => listing,
         Err(error) => {
             tracing::warn!(?kind, %error, "the set-aside recovery records cannot be listed");
@@ -955,9 +986,17 @@ fn unusable_in(store: &SidecarStore, kind: RecoveryKind) -> Aside {
         })
         .collect();
     records.sort_by(|a, b| (&a.path, &a.record).cmp(&(&b.path, &b.record)));
+    let unreadable = listing
+        .unreadable
+        .into_iter()
+        .filter(|part| {
+            chan_workspace::sidecar_store::in_set_aside(part)
+                .is_none_or(|(named, _, _)| named == kind.directory())
+        })
+        .collect();
     Aside {
         records,
-        unreadable: listing.unreadable,
+        unreadable,
     }
 }
 
@@ -3964,6 +4003,73 @@ mod tests {
                     "{copy}"
                 );
             }
+        }
+
+        /// A document's record and journal set aside twice, its journal's
+        /// leaf at the file system's name limit: the journal's second copy
+        /// takes the numbered documents directory and the record's `~2`.
+        /// The server's listing names each copy under the document once,
+        /// and the store's guard holds each back and names the document
+        /// once.
+        #[test]
+        fn a_documents_copies_in_a_numbered_documents_directory_are_listed_under_it_once_each() {
+            let (_config, _root, workspace) = fixture();
+            let path = format!("{}.md", "n".repeat(244));
+            let (record, journal) = (
+                recovery_path(RecoveryKind::Document, &path).unwrap(),
+                journal_path(&path).unwrap(),
+            );
+            assert_eq!(journal.rsplit('/').next().map(str::len), Some(255));
+            let store = sessions(&workspace);
+            for round in ["first", "second"] {
+                store
+                    .write_atomic_stream(&record, AtomicWriteKind::Bytes, |sink| {
+                        sink.write_chunk(format!("{{not json {round}").as_bytes())
+                    })
+                    .unwrap();
+                let made = store.create_exclusive(&journal, round.as_bytes());
+                assert!(matches!(made, Outcome::Done(_)), "{round}: {made:?}");
+                let aside = set_aside(&workspace, RecoveryKind::Document, &path, "parse");
+                assert!(
+                    matches!(&aside, Ok(copies) if copies.len() == 2),
+                    "{round}: both files are set aside: {aside:?}"
+                );
+            }
+            let root = store.root();
+            let copies: Vec<(String, PathBuf)> = [
+                format!("unusable/documents/{path}.journal"),
+                format!("unusable/documents/{path}.json"),
+                format!("unusable/documents/{path}.json~2"),
+                format!("unusable/documents~2/{path}.journal"),
+            ]
+            .into_iter()
+            .map(|copy| (path.clone(), root.join(copy)))
+            .collect();
+
+            let listed: Vec<(String, PathBuf)> = unusable(&workspace, RecoveryKind::Document)
+                .into_iter()
+                .map(|aside| (aside.path, aside.record))
+                .collect();
+            assert_eq!(listed, copies, "each copy is listed under its document");
+            let found = unsettled(&workspace, RecoveryKind::Document);
+            assert_eq!(found.paths, vec![path.clone()]);
+            assert_eq!(found.unusable.len(), copies.len());
+
+            let refused = chan_workspace::sidecar_store::refuse_over_unsaved_text(root, None);
+            let Err(ChanError::UnsavedRecoveryText {
+                records,
+                unreadable,
+                ..
+            }) = &refused
+            else {
+                panic!("the guard refuses the wipe: {refused:?}");
+            };
+            assert_eq!(
+                records.len(),
+                copies.len(),
+                "the guard holds every copy back: {records:?}"
+            );
+            assert_eq!(held_paths(records, unreadable), vec![path]);
         }
     }
 

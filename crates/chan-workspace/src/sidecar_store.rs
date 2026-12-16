@@ -125,8 +125,47 @@ pub const RECOVERY_RECORDS: &str = "v1";
 
 /// The directory of a workspace's editor recovery store that holds the
 /// records the editor could not use, set aside until the person removes
-/// them.
+/// them. A copy whose numbered name is too long for the file system is set
+/// aside in a numbered directory of its kind there, `unusable/documents~N`
+/// ([`in_set_aside`]).
 pub const RECOVERY_SET_ASIDE: &str = "unusable";
+
+/// The kind and number a directory of a kind under [`RECOVERY_SET_ASIDE`]
+/// names: `("documents", 1)` for `documents`, and `("documents", N)` for
+/// `documents~N`, spelled as a copy's other name spells it
+/// ([`SidecarStore::copy_aside`]): decimal digits with no leading zero, 2
+/// or more.
+fn numbered_kind(component: &str) -> Option<(&str, u64)> {
+    let Some((kind, digits)) = component.split_once('~') else {
+        return Some((component, 1));
+    };
+    if digits.starts_with('0') || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.parse().ok().filter(|n: &u64| *n >= 2)?;
+    Some((kind, n))
+}
+
+/// The store-relative `file` under [`RECOVERY_SET_ASIDE`] as a set-aside
+/// file: its kind's directory, the path under that kind's directory, and
+/// the directory's number. `("documents", "a.md.json", 1)` for
+/// `unusable/documents/a.md.json`, and `("documents", "a.md.json", 2)` for
+/// `unusable/documents~2/a.md.json`: a copy set aside under
+/// `unusable/<kind>~N`, which takes that name where `~N` after its leaf
+/// would be too long for the file system, is of the same document as the
+/// same path under `unusable/<kind>`. A directory named with its trailing
+/// `/` has an empty path. It does not check that `<kind>` is a kind the
+/// store sets aside: `unusable/foo~2/x` answers `("foo", "x", 2)`, and a
+/// file directly in `unusable/` answers its own name as the kind with an
+/// empty path, so a caller compares the kind with its own. `None` for a
+/// file outside `unusable/`, for `unusable/` itself, and for a numbered
+/// name spelled otherwise than a copy spells it.
+pub fn in_set_aside(file: &str) -> Option<(&str, &str, u64)> {
+    let rest = file.strip_prefix(RECOVERY_SET_ASIDE)?.strip_prefix('/')?;
+    let (component, under) = rest.split_once('/').unwrap_or((rest, ""));
+    let (kind, n) = numbered_kind(component)?;
+    (!kind.is_empty()).then_some((kind, under, n))
+}
 
 /// Refuse a wipe of the editor recovery store at `dir` while it holds any
 /// record, in use or set aside, or any part of it cannot be read, and, with
@@ -149,9 +188,10 @@ pub const RECOVERY_SET_ASIDE: &str = "unusable";
 /// read may be an artifact a person wants, and is listed. Only a regular
 /// file is a journal, as only one is a record: a directory, a link or a
 /// special file at a journal's name is skipped and holds nothing back. Under
-/// [`RECOVERY_SET_ASIDE`] every file is listed, since each has to be removed
-/// by hand. The text of the error names each document once
-/// ([`group_held_files`]).
+/// [`RECOVERY_SET_ASIDE`] every file is listed, a numbered directory of a
+/// kind's included, since each has to be removed by hand. The text of the
+/// error names each document once for its live files and once for its
+/// set-aside ones ([`group_held_files`]).
 pub fn refuse_over_unsaved_text(dir: &Path, drafts: Option<&Path>) -> Result<()> {
     let mut records = Vec::new();
     let mut unreadable = Vec::new();
@@ -207,7 +247,8 @@ pub struct HeldGroup {
     /// The file the group is named by: its first file.
     pub name: String,
     /// Every file of the group, store-relative: a document's records, then
-    /// its journals, each with no `~N` first and then by `N`.
+    /// its journals, each with no number first and then by its number
+    /// (`~N`, or the numbered set-aside directory it is in).
     pub files: Vec<String>,
 }
 
@@ -219,20 +260,22 @@ enum DocumentFile {
 }
 
 /// The store-relative `files` by document, sorted by name: a document's
-/// record and journal that spell the same path in one directory under
-/// `documents/`, live or set aside (`<path>.json`, `<path>.json~N`,
-/// `<path>.journal`, `<path>.journal~N`), are one group with all its files,
-/// named by its record where it has one. Every other file, a drawing's
-/// record included, is a group of its own.
+/// record and journal that spell the same path under `documents/`, either
+/// live or set aside (`<path>.json`, `<path>.json~N`, `<path>.journal`,
+/// `<path>.journal~N`, and the same names under a numbered documents
+/// directory, `documents~N/`, numbered N: [`in_set_aside`]), are one group
+/// with all its files, named by its record where it has one. Every other file, a
+/// drawing's record included, is a group of its own.
 pub fn group_held_files(files: &[String]) -> Vec<HeldGroup> {
-    let mut documents: std::collections::BTreeMap<&str, Vec<(DocumentFile, u64, &str)>> =
+    type Parts<'a> = Vec<(DocumentFile, u64, &'a str)>;
+    let mut documents: std::collections::BTreeMap<(&str, &str), Parts<'_>> =
         std::collections::BTreeMap::new();
     let mut groups = Vec::new();
     for file in files {
         match document_file(file) {
-            Some((path, which, number)) => {
+            Some((top, path, which, number)) => {
                 documents
-                    .entry(path)
+                    .entry((top, path))
                     .or_default()
                     .push((which, number, file.as_str()));
             }
@@ -256,33 +299,37 @@ pub fn group_held_files(files: &[String]) -> Vec<HeldGroup> {
     groups
 }
 
-/// The store-relative `file` as a document's file: the path its name
-/// spells (its directory and the name before `.json` or `.journal`), which
-/// file it is, and its number, 1 for a name with no `~N`. `None` for a file
-/// outside a documents directory or of another name.
-fn document_file(file: &str) -> Option<(&str, DocumentFile, u64)> {
-    let in_documents = [RECOVERY_RECORDS, RECOVERY_SET_ASIDE]
-        .into_iter()
-        .any(|top| {
-            file.strip_prefix(top)
-                .and_then(|rest| rest.strip_prefix('/'))
-                .and_then(|rest| rest.strip_prefix(DOCUMENTS))
-                .is_some_and(|rest| rest.starts_with('/'))
-        });
-    if !in_documents {
-        return None;
-    }
-    let (name, number) = match file.rsplit_once('~') {
+/// The store-relative `file` as a document's file: whether it is live
+/// ([`RECOVERY_RECORDS`]) or set aside ([`RECOVERY_SET_ASIDE`]), the path its
+/// name spells under its documents directory (the name before `.json` or
+/// `.journal`), which file it is, and its number: N for a name with `~N`,
+/// the directory's number for one in a numbered documents directory set
+/// aside ([`in_set_aside`]), 1 for any other. `None` for a file outside a
+/// documents directory or of another name.
+fn document_file(file: &str) -> Option<(&'static str, &str, DocumentFile, u64)> {
+    let (top, path, directory) = match in_set_aside(file) {
+        Some((DOCUMENTS, path, n)) => (RECOVERY_SET_ASIDE, path, n),
+        Some(_) => return None,
+        None => (
+            RECOVERY_RECORDS,
+            file.strip_prefix(RECOVERY_RECORDS)?
+                .strip_prefix('/')?
+                .strip_prefix(DOCUMENTS)?
+                .strip_prefix('/')?,
+            1,
+        ),
+    };
+    let (name, number) = match path.rsplit_once('~') {
         Some((name, n)) if !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()) => {
             (name, n.parse().ok()?)
         }
-        _ => (file, 1),
+        _ => (path, directory),
     };
     if let Some(path) = name.strip_suffix(".json") {
-        return Some((path, DocumentFile::Record, number));
+        return Some((top, path, DocumentFile::Record, number));
     }
     name.strip_suffix(".journal")
-        .map(|path| (path, DocumentFile::Journal, number))
+        .map(|path| (top, path, DocumentFile::Journal, number))
 }
 
 /// The record beside the live journal `file`: `v1/documents/<path>.json`
@@ -683,9 +730,9 @@ fn open_regular(parent: &Dir, leaf: &OsStr, rel: &str) -> Result<Option<cap_std:
 /// The bytes a copy reads, hashes and writes at a time.
 const COPY_CHUNK: usize = 64 * 1024;
 
-/// How many names a copy tries, `to` and then `to~2` up to `to~N`, before
-/// it refuses, so a file system that answers every create with "exists"
-/// cannot hold the call.
+/// How many names a copy tries, `to` and then its second up to its Nth
+/// ([`SidecarStore::copy_aside`]), before it refuses, so a file system that
+/// answers every create with "exists" cannot hold the call.
 const COPY_NAMES_MAX: u32 = 10_000;
 
 /// What a stat of an open file says moves when the file is written: its
@@ -807,6 +854,40 @@ struct Source<'a> {
     rel: &'a str,
     file: cap_std::fs::File,
     first: Marks,
+}
+
+/// Where a copy's exclusive create made its file
+/// ([`SidecarStore::create_free`]): the directory's handle and the
+/// store-relative names of the directories on the way to it, the file's
+/// store-relative name, its leaf, and its handle.
+struct Free {
+    parent: Arc<Dir>,
+    dirs: Vec<OsString>,
+    rel: String,
+    name: OsString,
+    file: std::fs::File,
+}
+
+/// The directories of a copy's Nth name where `~N` after its leaf is too
+/// long for the file system: `dirs` with `~N` after the second of them, the
+/// kind's directory, so `unusable/documents` becomes `unusable/documents~2`
+/// and the leaf, which is the source's own and so a name the file system
+/// holds, is unchanged. A kind's directory with `~N` is no kind and holds
+/// no record, journal or document's copy of its own name, and a listing of
+/// a set-aside file tells its document by the path under the first two
+/// directories, as for one under `unusable/documents` ([`in_set_aside`]).
+/// `None` where `dirs` has fewer than two.
+fn numbered_kind_dirs(dirs: &[&OsStr], n: u32) -> Option<Vec<OsString>> {
+    let (first, rest) = dirs.split_first()?;
+    let (kind, rest) = rest.split_first()?;
+    let mut numbered = kind.to_os_string();
+    numbered.push(format!("~{n}"));
+    Some(
+        [first.to_os_string(), numbered]
+            .into_iter()
+            .chain(rest.iter().map(|dir| dir.to_os_string()))
+            .collect(),
+    )
 }
 
 /// The file a copy created: its directory, its store-relative name, its leaf
@@ -1611,8 +1692,14 @@ impl SidecarStore {
     /// tried by an exclusive create relative to its directory's handle once
     /// the making walk has anchored the directories on the way, so a name
     /// that holds anything is skipped, never opened, replaced or taken for
-    /// the copy. In this order: the source's stat is taken through its
-    /// handle; its bytes are streamed into the new file and hashed
+    /// the copy. Where the file system refuses the leaf of `to~N` as too
+    /// long, the Nth name is `to` with `~N` after its second component
+    /// instead (`unusable/documents/x.md.json` becomes
+    /// `unusable/documents~2/x.md.json`), tried the same way: its leaf is
+    /// the leaf of `to`, so a source of that leaf, which the file system
+    /// holds, finds a new name however long its leaf is. In this order: the
+    /// source's stat is taken through its handle; its bytes are streamed
+    /// into the new file and hashed
     /// (SHA-256); the stat is taken again through the same handle and must
     /// equal the first in length, modification time and change time, and
     /// the bytes streamed must be that length, else the source was written
@@ -1738,12 +1825,14 @@ impl SidecarStore {
     /// `to`, as [`copy_aside`](Self::copy_aside) describes, and remember it
     /// when it is `Done`.
     fn copy_new(&self, mut source: Source<'_>, to: &Path, buf: &mut [u8]) -> Outcome<String> {
-        let created = split_leaf(to).and_then(|(dirs, leaf)| {
-            let (parent, dir_rel) = self.walk_making(&dirs)?;
-            let (rel, name, file) = self.create_free(&parent, &dir_rel, leaf)?;
-            Ok((parent, rel, name, file))
-        });
-        let (parent, rel, name, file) = match created {
+        let created = split_leaf(to).and_then(|(dirs, leaf)| self.create_free(&dirs, leaf));
+        let Free {
+            parent,
+            dirs,
+            rel,
+            name,
+            file,
+        } = match created {
             Ok(created) => created,
             Err(error) => return Outcome::NotDone(error),
         };
@@ -1768,9 +1857,8 @@ impl SidecarStore {
         let filled = self
             .fill_copy(&mut source, &made, dest, buf)
             .and_then(|filled| {
-                let named =
-                    split_leaf(to).is_ok_and(|(dirs, _)| self.still_named(&dirs, &made.parent));
-                if named {
+                let dirs: Vec<&OsStr> = dirs.iter().map(OsString::as_os_str).collect();
+                if self.still_named(&dirs, &made.parent) {
                     Ok(filled)
                 } else {
                     Err(moved_away(&made.rel))
@@ -1797,24 +1885,65 @@ impl SidecarStore {
     }
 
     /// Create, exclusively and without following a link, the first free
-    /// name of `leaf`, `leaf~2`, `leaf~3` and so on, in `parent`, the
-    /// store's directory at `dir_rel`. A name that holds anything fails its
-    /// create and is skipped. Answers the store-relative name, the leaf and
-    /// the new file's handle; an error means no file was created.
-    fn create_free(
-        &self,
-        parent: &Dir,
-        dir_rel: &str,
-        leaf: &OsStr,
-    ) -> Result<(String, OsString, std::fs::File)> {
+    /// name of a copy at the store-relative directories `dirs` and leaf
+    /// `leaf`, each in its directory's handle once the making walk has
+    /// anchored the directories on the way: `leaf` in `dirs`, then the Nth
+    /// name for N from 2, which is `leaf~N` in `dirs` where the file system
+    /// takes that leaf and, where it refuses it as too long
+    /// (`ErrorKind::InvalidFilename`, as a look at a name it refuses
+    /// answers), `leaf` itself in `dirs` with `~N` after their second
+    /// component ([`numbered_kind_dirs`]). A name that holds anything fails its
+    /// create and is skipped. Answers where the file was made; an error means
+    /// no file was created.
+    fn create_free(&self, dirs: &[&OsStr], leaf: &OsStr) -> Result<Free> {
+        let (parent, dir_rel) = self.walk_making(dirs)?;
         for n in 1..=COPY_NAMES_MAX {
             let mut name = leaf.to_os_string();
             if n > 1 {
                 name.push(format!("~{n}"));
             }
-            let rel = child_rel(dir_rel, &name);
-            match reach!(self.root(), &rel, CopyCreate).and_then(|()| create_new(parent, &name)) {
-                Ok(file) => return Ok((rel, name, file)),
+            let rel = child_rel(&dir_rel, &name);
+            match reach!(self.root(), &rel, CopyCreate).and_then(|()| create_new(&parent, &name)) {
+                Ok(file) => {
+                    return Ok(Free {
+                        parent,
+                        dirs: dirs.iter().map(|dir| dir.to_os_string()).collect(),
+                        rel,
+                        name,
+                        file,
+                    })
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) if n > 1 && error.kind() == io::ErrorKind::InvalidFilename => {}
+                Err(error) => {
+                    return Err(ChanError::io_with_context(
+                        error,
+                        format!("creating the copy {rel}"),
+                    ))
+                }
+            }
+            let Some(other) = numbered_kind_dirs(dirs, n) else {
+                return Err(ChanError::Io(format!(
+                    "no free name for a copy at {}: {rel} is too long and it has no second \
+                     directory to number",
+                    child_rel(&dir_rel, leaf)
+                )));
+            };
+            let walked: Vec<&OsStr> = other.iter().map(OsString::as_os_str).collect();
+            let (other_parent, other_rel) = self.walk_making(&walked)?;
+            let rel = child_rel(&other_rel, leaf);
+            match reach!(self.root(), &rel, CopyCreate)
+                .and_then(|()| create_new(&other_parent, leaf))
+            {
+                Ok(file) => {
+                    return Ok(Free {
+                        parent: other_parent,
+                        dirs: other,
+                        rel,
+                        name: leaf.to_os_string(),
+                        file,
+                    })
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
                     return Err(ChanError::io_with_context(
@@ -1826,7 +1955,7 @@ impl SidecarStore {
         }
         Err(ChanError::Io(format!(
             "no free name for a copy at {}",
-            child_rel(dir_rel, leaf)
+            child_rel(&dir_rel, leaf)
         )))
     }
 
@@ -3283,6 +3412,230 @@ mod tests {
         assert_eq!(copy_name(again.copy_aside(FROM, TO)), numbered(3));
         assert!(seen.take().contains(&at(&numbered(3), Stage::CopyCreate)));
         assert_eq!(std::fs::read(records.join(numbered(3))).unwrap(), b"RECORD");
+    }
+
+    /// A file's bytes and its modification time, for telling that a copy
+    /// stayed as it was.
+    fn as_it_is(path: &Path) -> (Vec<u8>, std::time::SystemTime) {
+        let bytes = std::fs::read(path).unwrap();
+        let modified = std::fs::symlink_metadata(path).unwrap().modified().unwrap();
+        (bytes, modified)
+    }
+
+    /// A record and a journal whose own leaf is at the file system's name
+    /// limit, 255 bytes, with the store-relative name of each.
+    fn at_the_name_limit() -> [String; 2] {
+        [
+            format!("{}.md.json", "r".repeat(247)),
+            format!("{}.md.journal", "j".repeat(244)),
+        ]
+    }
+
+    /// A copy whose leaf is at the file system's name limit has a first
+    /// name that fits and no `~2`. Copied again by a store that made no copy
+    /// (as after a kill between the copy and the source's removal), its
+    /// second name is the same leaf under `unusable/documents~2` in place of
+    /// `unusable/documents`, and the first copy stays as it was: so for a
+    /// record and for a journal.
+    #[test]
+    fn a_copy_whose_numbered_leaf_is_too_long_takes_the_numbered_kind_directory() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        let mut firsts = Vec::new();
+        for leaf in at_the_name_limit() {
+            let (from, to) = (
+                format!("v1/documents/{leaf}"),
+                format!("unusable/documents/{leaf}"),
+            );
+            write(&store, &from, leaf.as_bytes());
+            assert_eq!(copy_name(store.copy_aside(&from, &to)), to);
+            let looked = std::fs::symlink_metadata(records.join(format!("{to}~2")));
+            assert!(
+                matches!(&looked, Err(error) if error.kind() == io::ErrorKind::InvalidFilename),
+                "{leaf}: its leaf with ~2 is too long: {looked:?}"
+            );
+            firsts.push((from, to.clone(), as_it_is(&records.join(&to))));
+        }
+
+        let again = SidecarStore::open(records.clone(), dir.path(), 1 << 20).unwrap();
+        let copied: Vec<String> = firsts
+            .iter()
+            .map(|(from, to, _)| match again.copy_aside(from, to) {
+                CopyAside::Done(name) => name,
+                other => format!("{other:?}"),
+            })
+            .collect();
+
+        let others: Vec<String> = at_the_name_limit()
+            .iter()
+            .map(|leaf| format!("unusable/documents~2/{leaf}"))
+            .collect();
+        assert_eq!(copied, others, "each copy is done at its second name");
+        for ((from, to, first), other) in firsts.iter().zip(&others) {
+            assert_eq!(
+                std::fs::read(records.join(other)).unwrap(),
+                std::fs::read(records.join(from)).unwrap(),
+                "{other}: the second copy holds the source"
+            );
+            assert_eq!(
+                as_it_is(&records.join(to)),
+                *first,
+                "{to}: the first copy stays as it was"
+            );
+        }
+    }
+
+    /// The spellings of a set-aside kind's directory: a number is read only
+    /// as a copy writes one, decimal, with no leading zero, 2 or more, so
+    /// no other name is taken for a numbered copy's; the kind itself is not
+    /// checked.
+    #[test]
+    fn a_numbered_kind_directory_is_read_only_as_a_copy_spells_it() {
+        let read = in_set_aside;
+        // Every number a copy can write reads as that number, past one digit
+        // and up to the bound on a copy's names, so its document is told.
+        assert_eq!(
+            read("unusable/documents~2/a.md.json"),
+            Some(("documents", "a.md.json", 2))
+        );
+        assert_eq!(
+            read("unusable/documents~10/a.md.json"),
+            Some(("documents", "a.md.json", 10))
+        );
+        assert_eq!(
+            read("unusable/documents~10000/a.md.json"),
+            Some(("documents", "a.md.json", 10_000))
+        );
+        // Past that bound no copy is made, and reading one there as its
+        // document's copy still names it under that document.
+        assert_eq!(
+            read("unusable/documents~10001/a.md.json"),
+            Some(("documents", "a.md.json", 10_001))
+        );
+        // No copy writes these: none is taken for a numbered copy, and the
+        // wipe guard, whose listing holds every file under `unusable/`, still
+        // counts each.
+        for other in [
+            "unusable/documents~0/a.md.json",
+            "unusable/documents~1/a.md.json",
+            "unusable/documents~01/a.md.json",
+            "unusable/documents~/a.md.json",
+            "unusable/documents~x/a.md.json",
+            "unusable/documents~2~3/a.md.json",
+            "unusable/documents~99999999999999999999999/a.md.json",
+        ] {
+            assert_eq!(read(other), None, "{other}");
+        }
+        // The kind is not checked: a caller compares it with its own, so a
+        // name that is no kind matches none.
+        assert_eq!(
+            read("unusable/notes~2/a.md.json"),
+            Some(("notes", "a.md.json", 2))
+        );
+        assert_eq!(read("unusable/a.md.json"), Some(("a.md.json", "", 1)));
+        // Outside `unusable/`, and `unusable/` itself, is no set-aside file.
+        assert_eq!(read("unusable/"), None);
+        assert_eq!(read("v1/documents/a.md.json"), None);
+        assert_eq!(read("unusable~2/documents/a.md.json"), None);
+    }
+
+    /// A copy whose leaf has room for `~N` takes `to~2` as its second name,
+    /// never the numbered kind directory.
+    #[test]
+    fn a_copy_whose_numbered_leaf_fits_takes_it() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        let leaf = format!("{}.md.json", "s".repeat(92));
+        assert_eq!(leaf.len(), 100);
+        let (from, to) = (
+            format!("v1/documents/{leaf}"),
+            format!("unusable/documents/{leaf}"),
+        );
+        write(&store, &from, b"held");
+        assert_eq!(copy_name(store.copy_aside(&from, &to)), to);
+        let again = SidecarStore::open(records.clone(), dir.path(), 1 << 20).unwrap();
+        assert_eq!(copy_name(again.copy_aside(&from, &to)), format!("{to}~2"));
+        assert!(!records.join("unusable/documents~2").exists());
+    }
+
+    /// Where the numbered kind directory of a copy's second name holds a
+    /// file at its leaf already, the copy goes on to the third name, and the
+    /// file found there stays as it was.
+    #[test]
+    fn a_copys_numbered_kind_directory_already_taken_goes_on_to_the_next_number() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        let [leaf, _] = at_the_name_limit();
+        let (from, to) = (
+            format!("v1/documents/{leaf}"),
+            format!("unusable/documents/{leaf}"),
+        );
+        write(&store, &from, b"held");
+        assert_eq!(copy_name(store.copy_aside(&from, &to)), to);
+        let taken = records.join(format!("unusable/documents~2/{leaf}"));
+        std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+        std::fs::write(&taken, b"earlier").unwrap();
+        let found = as_it_is(&taken);
+
+        let again = SidecarStore::open(records.clone(), dir.path(), 1 << 20).unwrap();
+        let copied = again.copy_aside(&from, &to);
+
+        assert_eq!(copy_name(copied), format!("unusable/documents~3/{leaf}"));
+        assert_eq!(as_it_is(&taken), found, "the file found stays as it was");
+    }
+
+    /// A document's copies in a numbered documents directory hold a wipe
+    /// back as those in `unusable/documents/` do, and the guard's words name
+    /// the document once: beside a copy in `unusable/documents/`, and alone
+    /// once that copy is removed.
+    #[test]
+    fn copies_in_a_numbered_kind_directory_hold_a_wipe_back_and_name_their_document_once() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        let [leaf, _] = at_the_name_limit();
+        let (from, to) = (
+            format!("v1/documents/{leaf}"),
+            format!("unusable/documents/{leaf}"),
+        );
+        let document = leaf.trim_end_matches(".json");
+        write(&store, &from, b"held");
+        assert_eq!(copy_name(store.copy_aside(&from, &to)), to);
+        let again = SidecarStore::open(records.clone(), dir.path(), 1 << 20).unwrap();
+        let other = copy_name(again.copy_aside(&from, &to));
+        assert_eq!(other, format!("unusable/documents~2/{leaf}"));
+        again.remove(&from).unwrap();
+
+        for (case, held) in [
+            (
+                "beside a copy in unusable/documents/",
+                vec![to.clone(), other.clone()],
+            ),
+            ("alone", vec![other.clone()]),
+        ] {
+            if held.len() == 1 {
+                std::fs::remove_file(records.join(&to)).unwrap();
+            }
+            let error = match refuse_over_unsaved_text(&records, None) {
+                Err(error) => error,
+                Ok(()) => panic!("{case}: the wipe is refused"),
+            };
+            let ChanError::UnsavedRecoveryText {
+                records: listed, ..
+            } = &error
+            else {
+                panic!("{case}: refused over unsaved text: {error:?}");
+            };
+            assert_eq!(*listed, held, "{case}: every copy holds the wipe back");
+            let groups = group_held_files(listed);
+            assert_eq!(groups.len(), 1, "{case}: one document: {groups:?}");
+            assert_eq!(groups[0].files, held, "{case}: its files, by number");
+            let text = error.to_string();
+            assert_eq!(
+                text.matches(document).count(),
+                1,
+                "{case}: the document is named once: {text}"
+            );
+        }
     }
 
     /// A copy aside of a record that is absent, under a directory that is
