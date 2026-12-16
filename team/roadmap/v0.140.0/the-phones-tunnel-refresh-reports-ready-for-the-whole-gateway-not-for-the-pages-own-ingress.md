@@ -23,4 +23,11 @@ After a wake, a page on a gateway with two WireGuard ingresses becomes ready whe
 - With two ingresses, one silent: a page on the answering ingress is ready as soon as it answers; a page on the silent one gets the can't-reload answer at the bound.
 - A second Retry on the healthy ingress while the other stays silent answers without a fresh full wait.
 
-Next: design.
+## Built
+
+- Merged on `main` at `2a2a68b6d` (`mobile/common/src/{wireguard,mobile_auth,state}.rs`, `mobile/design.md`).
+- Per-ingress WireGuard refresh readiness (`mobile/common/src/wireguard.rs`) resolves the page's verified HTTP(S) origin with `ConnectProxy` route ordering parity (including manual DNS and empty-protection fail-closed handling), tracks per-owner claim/warm lifetimes without gateway-wide sibling cancellation, preserves `partial_deadline` on join so a second Retry on a healthy ingress does not start a fresh 12 s wait, clears retry claims on failure to preserve error backoff, and keeps desired route policy separate from live started tunnels so unchanged partial or unsupported gateways do not synthesize `PolicyChanged` eviction.
+- Scoped recovery workers (`mobile/common/src/mobile_auth.rs`, `mobile/common/src/state.rs`) bind each command to its registered job and entry foreground/suspend generation, fence gateway and listener recovery events under `recovery_event_lock` with unlocked WebView URL lookups, commit roster-poll suspension before spawning listener retries, validate expected suspend epochs inside listener proof, and keep untargeted gateway-wide events `affectsCurrentPage: false`.
+- Verified with `cargo fmt --all --check`, `clippy` and `rustdoc` with warnings denied, 622 passing `chan-mobile` tests under the socket sentinel (including red-before-fix and 26 mutation checks), and independent cross-model reviews. No real-device run recorded yet; optional device confirmation stays alongside the iPad/mobile closeout reading.
+
+Next: landed.

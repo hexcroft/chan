@@ -135,7 +135,7 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 | [a late board push over Source text][drawlate] | not started | design |
 | [the Windows claim readings][winclaimread] | part read | continue |
 | [phone release-build hardening][phonehardening] | part built | credential, device reading |
-| [page-scoped tunnel ready][pageready] | not started | design |
+| [page-scoped tunnel ready][pageready] | built | landed |
 | [Tailscale range overlap][tsoverlap] | not started | read |
 | [a sign-in token revoke cuts the owner][accountrevoke] | not started | design |
 
