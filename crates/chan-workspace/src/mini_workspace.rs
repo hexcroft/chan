@@ -466,8 +466,8 @@ impl MiniWorkspace {
     /// link: a capability open follows a link that stays inside the root,
     /// which under a `/` root can lead to any directory, so an ancestor
     /// swapped for one after the look above would otherwise be followed.
-    /// The ancestors on the way are only passed through, and on Linux and
-    /// Android their opens ask no read permission, so an ancestor this
+    /// The ancestors on the way are only passed through, and on Linux,
+    /// Android and FreeBSD their opens ask no read permission, so an ancestor this
     /// process may search but not list, as a directory above a home
     /// directory can be, does not stop the promotion. The parent's own name
     /// is opened readable, since the promotion stages in and syncs it; a
@@ -1753,7 +1753,7 @@ mod tests {
     /// but not listable; it is put back to `0755` when the fixture drops,
     /// before the temporary directory is removed, an assertion's unwind
     /// included.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     struct SearchOnly {
         shared: PathBuf,
         docs: PathBuf,
@@ -1762,7 +1762,7 @@ mod tests {
         _base: tempfile::TempDir,
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     impl SearchOnly {
         fn new() -> Self {
             let base = tempfile::tempdir().unwrap();
@@ -1820,7 +1820,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     impl Drop for SearchOnly {
         fn drop(&mut self) {
             let _ = self.set_shared_mode(0o755);
@@ -1831,7 +1831,7 @@ mod tests {
     /// above a home directory often is. A direct write into `docs` by path
     /// succeeds, so the facade resolves the target and the promotion lands:
     /// passing through an ancestor asks nothing of it but search.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     #[test]
     fn draft_promotion_passes_through_an_ancestor_it_may_search_but_not_list() {
         let fx = SearchOnly::new();
@@ -1859,7 +1859,7 @@ mod tests {
     /// `shared` becomes searchable but not listable once the promotion has
     /// published, so only the last check's reopen of the target's parent
     /// walks through it; that reopen passes through and the promotion lands.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     #[test]
     fn draft_promotion_last_check_passes_through_an_ancestor_it_may_search_but_not_list() {
         use std::cell::Cell;

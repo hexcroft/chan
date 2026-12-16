@@ -1076,8 +1076,8 @@ fn open_real_dir_with(
 /// wherever it points, and a directory this process may search but not
 /// list is passed through. `.` is `root` itself. For any other path the
 /// answer is good only for opening and looking at names inside it, and
-/// must not be listed or synced: on Linux and Android it is an `O_PATH`
-/// handle, of a directory that may grant no read. `rel` is relative and
+/// must not be listed or synced: on Linux, Android and FreeBSD it is an
+/// `O_PATH` handle, of a directory that may grant no read. `rel` is relative and
 /// holds only names and `.`; anything else is `ErrorKind::InvalidInput`.
 pub(crate) fn open_lookup_base(root: &Dir, rel: &Path) -> std::io::Result<Dir> {
     let mut dir = root.try_clone()?;

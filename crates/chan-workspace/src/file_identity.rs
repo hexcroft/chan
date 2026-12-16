@@ -361,7 +361,8 @@ pub(crate) fn open_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Resul
 }
 
 /// [`open_dir_at`] for a directory only passed through on the way to a name
-/// inside it, with the same answers. On Linux and Android the handle is
+/// inside it, with the same answers. On Linux, Android and FreeBSD, where
+/// `cap_std`'s own directory open is an `O_PATH` one too, the handle is
 /// opened with `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, which asks
 /// no permission of the directory itself, only the search of `parent` that
 /// any open by name asks, so a directory this process may search but not
@@ -371,7 +372,7 @@ pub(crate) fn open_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Resul
 /// `O_PATH` descriptor fail with `EBADF`, and the directory may grant no
 /// read at all. Everywhere else this is [`open_dir_at`] itself.
 pub(crate) fn pass_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Result<Option<Dir>> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     {
         use rustix::fs::OFlags;
         open_dir_with(
@@ -381,7 +382,7 @@ pub(crate) fn pass_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Resul
             OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         )
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
     {
         open_dir_at(parent, leaf, node)
     }
@@ -742,7 +743,7 @@ mod tests {
     /// refused by [`open_dir_at`] and opened by the pass-through open, whose
     /// handle then looks at a name inside it and opens it.
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     fn a_pass_through_open_asks_only_search_permission() {
         use std::os::unix::fs::PermissionsExt as _;
 
