@@ -723,10 +723,12 @@ impl<'a> TargetParent<'a> {
     }
 }
 
-/// A draft copied into a private stage beside its promotion target. It holds
-/// no handle of the stage or of anything below it: where an open directory
-/// cannot be moved or removed, such a handle would refuse the publication of
-/// the staged tree, or leave the stage behind when the guard removes it.
+/// A draft copied into a private stage beside its promotion target. Its
+/// stage guard holds one handle, the stage directory's own, and removes the
+/// stage with it when it drops; nothing below the stage is held once staging
+/// returns: where an open directory cannot be moved or removed, a handle of
+/// the staged tree or of anything in it would refuse the publication of the
+/// staged tree, or leave the stage behind when the guard removes it.
 struct StagedDraft {
     /// Removes the stage directory, and what is still in it, when it drops.
     _stage: fs_ops::AtomicWriteStage,
