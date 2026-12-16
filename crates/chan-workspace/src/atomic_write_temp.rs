@@ -112,13 +112,17 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
                 OpenOptions::new().read(true).write(true).create_new(true),
             )
         })?;
-        let made = match file_identity::node_of(&file) {
+        let identity = file_identity::node_of(&file);
+        #[cfg(all(test, unix))]
+        let identity = identity_faults::take(&name).map_or(identity, Err);
+        let made = match identity {
             Ok(made) => made,
             Err(error) => {
-                drop(file);
-                if let Err(cleanup) = parent.remove_file(&name) {
-                    tracing::warn!(?name, ?cleanup, "atomic write temporary cleanup failed");
-                }
+                // Without the identity nothing can tell that the name still
+                // holds the file just made, and removing it by name could
+                // remove another writer's file. The temporary keeps its
+                // reserved name, which listings skip.
+                tracing::warn!(?name, %error, "atomic write temporary left in place: its identity could not be read");
                 return Err(error);
             }
         };
@@ -222,6 +226,31 @@ impl<P: Deref<Target = Dir>> Drop for AtomicWriteTemp<P> {
                 tracing::warn!(?name, ?error, "atomic write temporary cleanup failed");
             }
         }
+    }
+}
+
+/// Test-only: a failure of the next identity read of a temporary made on
+/// this thread, right after its exclusive create. The fault runs with the
+/// temporary's name, where another writer's swap of the name is staged, and
+/// answers the error the read fails with.
+#[cfg(all(test, unix))]
+mod identity_faults {
+    use std::cell::RefCell;
+    use std::io;
+
+    type Fault = Box<dyn FnOnce(&str) -> io::Error>;
+
+    thread_local! {
+        static NEXT: RefCell<Option<Fault>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn fail_next(fault: impl FnOnce(&str) -> io::Error + 'static) {
+        NEXT.with(|next| *next.borrow_mut() = Some(Box::new(fault)));
+    }
+
+    pub(super) fn take(name: &str) -> Option<io::Error> {
+        let fault = NEXT.with(|next| next.borrow_mut().take());
+        fault.map(|fault| fault(name))
     }
 }
 
@@ -413,6 +442,40 @@ mod tests {
             assert_eq!(dir.read(&name).unwrap(), b"theirs", "close {close}");
             assert_eq!(dir.entries().unwrap().count(), 1, "close {close}");
         }
+    }
+
+    /// A temporary whose identity cannot be read after its exclusive create
+    /// cannot tell that its name still holds the file it made, so it leaves
+    /// the name: another file renamed over it there survives.
+    #[test]
+    #[cfg(unix)]
+    fn a_temporary_whose_identity_cannot_be_read_leaves_its_name() {
+        let (root, dir) = fixture();
+        let faulted = std::rc::Rc::new(std::cell::RefCell::new(None));
+        identity_faults::fail_next({
+            let (faulted, root) = (std::rc::Rc::clone(&faulted), root.path().to_path_buf());
+            move |name| {
+                *faulted.borrow_mut() = Some(name.to_string());
+                std::fs::write(root.join("theirs"), b"theirs").unwrap();
+                std::fs::rename(root.join("theirs"), root.join(name)).unwrap();
+                io::Error::other("injected identity failure")
+            }
+        });
+
+        let error = match AtomicWriteTemp::new(&dir, AtomicWriteDestination::Create) {
+            Ok(_) => panic!("the temporary was made without its identity"),
+            Err(error) => error,
+        };
+
+        let name = faulted.borrow().clone().expect("the identity fault ran");
+        assert_eq!(error.to_string(), "injected identity failure");
+        let names: Vec<_> = dir
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, std::slice::from_ref(&name));
+        assert_eq!(dir.read(&name).unwrap(), b"theirs");
     }
 
     #[test]

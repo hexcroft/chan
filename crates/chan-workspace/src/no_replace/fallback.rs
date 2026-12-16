@@ -79,6 +79,25 @@ fn unlink_private(dir: &Dir, leaf: &OsStr) {
     }
 }
 
+/// Remove the stage name `leaf` of a published file only while it still
+/// holds the staged file `made`, looked at without following a link; the
+/// caller keeps `made` alive until this returns. Another writer can put its
+/// own entry at the name while the publication runs, and that entry is left
+/// with a warning: the publication still succeeds, with at most a private
+/// name left behind. What stays open is the window between this look and the
+/// unlink, two adjacent calls.
+fn remove_stage(dir: &Dir, leaf: &OsStr, made: NodeId) {
+    match file_identity::file_at(dir, leaf) {
+        Ok(Some(now)) if now.node() == made => unlink_private(dir, leaf),
+        Ok(_) => {
+            tracing::warn!(name = ?leaf, "a published stage's name holds another writer's entry, left in place");
+        }
+        Err(error) => {
+            tracing::warn!(name = ?leaf, %error, "a published stage's name could not be looked at, left in place");
+        }
+    }
+}
+
 fn exists(leaf: &OsStr) -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -100,7 +119,8 @@ fn eperm_over_taken(error: &io::Error, to_dir: &Dir, to_leaf: &OsStr) -> bool {
 /// new name; `Ok(Some(_))` identifies the copy that has it. `made` is the
 /// file the stage name must still be for the copy to read it, and `verify`
 /// asks the copy to read the destination back before it counts as placed.
-/// The stage name is removed on success only when `unlink_stage` says so.
+/// The stage name is removed on success only when `unlink_stage` says so,
+/// and only while it still holds `made`.
 pub(super) fn publish_file(
     ends: &Ends<'_>,
     made: NodeId,
@@ -109,8 +129,11 @@ pub(super) fn publish_file(
 ) -> io::Result<Option<FileId>> {
     match link(ends.from_dir, ends.from_leaf, ends.to_dir, ends.to_leaf) {
         Ok(()) => {
+            let _ = hook!(Linked);
             if unlink_stage {
-                unlink_private(ends.from_dir, ends.from_leaf);
+                // The destination's link keeps `made` alive, so no other
+                // file can have its identity at the stage name meanwhile.
+                remove_stage(ends.from_dir, ends.from_leaf, made);
             }
             Ok(None)
         }
@@ -216,10 +239,12 @@ fn copy_exclusive(
         written.len,
         verify.then(|| written.digest()),
     )?;
-    drop(source);
     if unlink_stage {
-        unlink_private(ends.from_dir, ends.from_leaf);
+        remove_stage(ends.from_dir, ends.from_leaf, made);
     }
+    // Held open past the look at the stage name, so no other file can have
+    // the staged file's identity there.
+    drop(source);
     Ok(copy)
 }
 

@@ -685,6 +685,9 @@ pub(crate) mod hooks {
         /// Each hard link the fallback makes, before it is made. An error
         /// answered here is the link's own answer.
         Link,
+        /// A file publication's link arm, with the stage linked to the
+        /// destination and the stage name not yet removed.
+        Linked,
         /// A file move, with both ends looked at and nothing touched.
         MoveChecked,
         /// A file move, after the link probe and before the detach.

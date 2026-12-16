@@ -953,6 +953,74 @@ mod unix {
         assert_no_reserved(tmp.path());
     }
 
+    /// Another writer puts its own file at the stage name while the copy
+    /// runs: the copy publishes the staged file it holds open, and leaves the
+    /// other file at the stage name.
+    #[test]
+    fn the_copy_arm_leaves_another_file_put_at_the_stage_name_while_it_copies() {
+        for tracked in [false, true] {
+            let _forced = hooks::force(Arm::Copy);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let stage = tmp.path().join(".stage");
+            stdfs::write(&stage, "staged").unwrap();
+            let rival = Rc::new(Cell::new(0));
+            let swapped = at(Point::Copy, {
+                let (rival, stage) = (Rc::clone(&rival), stage.clone());
+                move || {
+                    rival.set(replace_by_rename(&stage, "rival")?);
+                    Ok(())
+                }
+            });
+
+            publish_stage_file(&dir, tracked).unwrap();
+
+            assert!(swapped.get(), "tracked {tracked}");
+            assert_eq!(
+                snapshot(tmp.path()),
+                tree(&[(".stage", "rival"), ("out.txt", "staged")]),
+                "tracked {tracked}"
+            );
+            assert_eq!(ino(&stage), rival.get(), "tracked {tracked}");
+            assert_no_reserved(tmp.path());
+        }
+    }
+
+    /// Another writer puts its own file at the stage name right after the
+    /// link arm linked the staged file to the destination: the staged file
+    /// keeps the destination name, and the other file the stage name.
+    #[test]
+    fn the_link_arm_leaves_another_file_put_at_the_stage_name_after_its_link() {
+        for tracked in [false, true] {
+            let _forced = hooks::force(Arm::Link);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let (stage, out) = (tmp.path().join(".stage"), tmp.path().join("out.txt"));
+            stdfs::write(&stage, "staged").unwrap();
+            let staged = ino(&stage);
+            let rival = Rc::new(Cell::new(0));
+            let swapped = at(Point::Linked, {
+                let (rival, stage) = (Rc::clone(&rival), stage.clone());
+                move || {
+                    rival.set(replace_by_rename(&stage, "rival")?);
+                    Ok(())
+                }
+            });
+
+            publish_stage_file(&dir, tracked).unwrap();
+
+            assert!(swapped.get(), "tracked {tracked}");
+            assert_eq!(
+                snapshot(tmp.path()),
+                tree(&[(".stage", "rival"), ("out.txt", "staged")]),
+                "tracked {tracked}"
+            );
+            assert_eq!((ino(&out), nlink(&out)), (staged, 1), "tracked {tracked}");
+            assert_eq!(ino(&stage), rival.get(), "tracked {tracked}");
+            assert_no_reserved(tmp.path());
+        }
+    }
+
     #[test]
     fn the_copy_arm_refuses_a_stage_name_that_now_holds_another_file() {
         let _forced = hooks::force(Arm::Copy);
