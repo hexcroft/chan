@@ -2858,7 +2858,9 @@ fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> Loa
             return LoadedRecovery::default();
         }
         Ok(WorkspacePath::Missing) => {
-            match recovery::keep_as_draft(workspace, &record, &record.authority.content) {
+            // A drawing's load tells of its draft once it returns, from the
+            // notice the keep answers.
+            match recovery::keep_as_draft(workspace, &record, &record.authority.content, |_| {}) {
                 Ok(draft) => return LoadedRecovery::told(KeptNotice::of(draft)),
                 Err(error) => tracing::warn!(
                     path,
@@ -7812,6 +7814,64 @@ mod tests {
         };
         assert_eq!(draft, "recovered-d-b");
         assert!(!scene_record_exists(&fx, "d/b.excalidraw"));
+    }
+
+    /// A write to a recovered drawing's draft through the draft file facade
+    /// that meets the open's load between its keep of the draft and the
+    /// removal of the record (made at the record's unlink, as a page's save
+    /// then) is refused: the draft is held against writes until the record
+    /// is gone, and holds the recovered drawing when it goes.
+    #[tokio::test]
+    async fn a_drawing_draft_write_before_its_records_removal_is_refused() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("d/b.excalidraw", &seed)]);
+        leave_dirty_scene_record(&fx, "d/b.excalidraw", elem("x", 2, 2, "a1")).await;
+        std::fs::remove_file(fx.root.path().join("d/b.excalidraw")).unwrap();
+        let written = Arc::new(Mutex::new(None));
+        let writing = {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let (workspace, written) = (Arc::clone(&fx.workspace), Arc::clone(&written));
+            stages::observe(move |at, named, reached| {
+                if at == root.as_path()
+                    && named == "v1/scenes/d/b.excalidraw.json"
+                    && reached == Stage::Unlink
+                {
+                    let attempt = workspace.draft_id("recovered-d-b").and_then(|id| {
+                        let _pin = workspace.pin_draft("recovered-d-b", &id)?;
+                        workspace.draft_files()?.write_text(
+                            "recovered-d-b/recovered-d-b.excalidraw",
+                            &id,
+                            "edited",
+                        )
+                    });
+                    *written.lock().unwrap() = Some(attempt);
+                }
+                Ok(())
+            })
+        };
+        let restarted = Arc::new(SceneRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        drop(writing);
+        let written = written.lock().unwrap().take();
+        assert!(
+            !scene_record_exists(&fx, "d/b.excalidraw"),
+            "the record goes"
+        );
+        let kept = std::fs::read_to_string(
+            fx.workspace
+                .drafts_dir()
+                .join("recovered-d-b/recovered-d-b.excalidraw"),
+        )
+        .unwrap();
+        assert!(
+            Scene::parse(&kept).is_ok(),
+            "the draft holds the recovered drawing: {kept}"
+        );
+        assert!(
+            matches!(written, Some(Err(ChanError::StaleDraft { .. }))),
+            "the write at the record's removal is refused: {written:?}"
+        );
     }
 
     /// The warning that a drawing's recovery became a conflict lasts while

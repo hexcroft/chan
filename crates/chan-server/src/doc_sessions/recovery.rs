@@ -1889,37 +1889,57 @@ fn draft_primary(kind: RecoveryKind, name: &str) -> String {
 
 /// Keep `text`, the text of `record` whose file is gone (a document's
 /// journal replayed over it, or the record's own text), as a draft named
-/// after its path, and then remove the record and, for a document, its
-/// journal. Returns the notice that names the draft.
+/// after its path, tell of the draft through `told` as soon as it is proven,
+/// and then, with the draft held against writes, remove the record and, for
+/// a document, its journal. Returns the notice `told` was given.
 ///
 /// The draft is kept by [`Workspace::keep_recovered_draft`]: a name another
 /// draft holds is tried again with a number, also when that draft holds this
 /// very text, since a draft found on disk is never proof; only a draft this
 /// workspace object published there is synced again instead of a second
-/// copy. Only a proven draft (`Proven`: every sync returned success and a
+/// copy. A draft not proven (`Proven`: every sync returned success and a
 /// look after them found the draft's directory, marker and primary to be the
-/// ones synced) lets the pair go, record first, its removal `Done` before the
-/// journal's; a draft not proven, or any error, keeps the pair and is the
-/// error, so the caller holds the text in a session. A removal that is not
-/// `Done` keeps the pair too, for the next load in this process to prove its
-/// draft again. A write to the draft through the draft file facade between
-/// the keep's last look and the pair's removal is not ordered with either.
+/// ones synced), or any error, keeps the pair and is the error, so the
+/// caller holds the text in a session.
+///
+/// A proven draft is told of before its pair's removal is tried, whatever
+/// that removal then answers, so a removal that half lands (its unlink took,
+/// its directory's sync failed) leaves no draft holding the text untold. A
+/// later load that proves the same draft tells of it again, which replaces
+/// the notice ([`crate::collab_sessions::keep_notices`]).
+///
+/// The pair then goes only while the draft is held against writes: the
+/// draft's lifecycle is begun ([`Workspace::begin_draft_lifecycle`]), which
+/// waits for the reads and writes pinned through the draft file facade to
+/// end and refuses new ones; the draft is kept again under it, which proves
+/// the same draft with no second copy or answers that it changed since; and
+/// only a draft proven again lets the pair go, record first, its removal
+/// `Done` before the journal's. A lifecycle that cannot be begun
+/// (`BusyDraft`: a pin held past the wait), a second keep that is not
+/// `Proven`, and a removal that is not `Done` keep the pair and are the
+/// error; after a removal that is not `Done` the next load in this process
+/// proves the draft again. The hold ends when this returns, an unwind
+/// included, and never retires the draft. While it lasts, a page's save or
+/// read of that one draft is refused, for as long as the removal takes: a
+/// removal that never returns (a store on a dead mount) holds the draft for
+/// the life of the process, since a held lifecycle has no timeout.
 pub(crate) fn keep_as_draft(
-    workspace: &Workspace,
+    workspace: &std::sync::Arc<Workspace>,
     record: &RecoveryRecord,
     text: &str,
+    told: impl FnOnce(RecoveryNotice),
 ) -> Result<RecoveryNotice, ChanError> {
     let path = record.path.as_str();
     let base = draft_name(record.kind, path);
     let mut tries = std::iter::once(base.clone())
         .chain((2..=DRAFT_NAME_TRIES + 1).map(|n| format!("{base}-{n}")));
-    let (draft, draft_id) = loop {
+    let (draft, primary, draft_id) = loop {
         let Some(name) = tries.next() else {
             return Err(ChanError::PathAlreadyExists(base));
         };
         let primary = draft_primary(record.kind, &name);
         match workspace.keep_recovered_draft(&name, &primary, text) {
-            Ok(RecoveredDraft::Proven { id }) => break (name, id),
+            Ok(RecoveredDraft::Proven { id }) => break (name, primary, id),
             Ok(RecoveredDraft::Unproven { id, error }) => {
                 tracing::warn!(
                     path,
@@ -1939,6 +1959,22 @@ pub(crate) fn keep_as_draft(
         draft,
         "kept a recovered text whose file is gone as a draft"
     );
+    let notice = RecoveryNotice::Draft {
+        path: path.to_string(),
+        draft: draft.clone(),
+        draft_id: draft_id.clone(),
+    };
+    told(notice.clone());
+    let _held = workspace.begin_draft_lifecycle(&draft, &draft_id)?;
+    match workspace.keep_recovered_draft(&draft, &primary, text) {
+        Ok(RecoveredDraft::Proven { id }) if id == draft_id => {}
+        Ok(RecoveredDraft::Proven { .. }) | Err(ChanError::PathAlreadyExists(_)) => {
+            return Err(ChanError::Io(format!(
+                "draft `{draft}` changed before it was held; the record stays"
+            )));
+        }
+        Ok(RecoveredDraft::Unproven { error, .. }) | Err(error) => return Err(error),
+    }
     let store = workspace.editor_sessions()?;
     store
         .remove_reported(&recovery_path(record.kind, path)?)
@@ -1946,11 +1982,7 @@ pub(crate) fn keep_as_draft(
     if record.kind == RecoveryKind::Document {
         remove_journal(store, path);
     }
-    Ok(RecoveryNotice::Draft {
-        path: path.to_string(),
-        draft,
-        draft_id,
-    })
+    Ok(notice)
 }
 
 /// Write `record` in one pass under [`record_budget`] of its write budget.
@@ -4206,7 +4238,7 @@ mod tests {
                     },
                 );
                 let text = TEXTS[2];
-                assert!(keep_as_draft(&workspace, &record, text).is_err());
+                assert!(keep_as_draft(&workspace, &record, text, |_| {}).is_err());
                 assert_eq!(failed.load(Ordering::SeqCst), 1, "the hook fired");
                 assert!(
                     live(&workspace, "json").is_some() && live(&workspace, "journal").is_some()
@@ -4217,7 +4249,7 @@ mod tests {
                     std::fs::write(&first, "edited").unwrap();
                 }
 
-                let notice = keep_as_draft(&workspace, &record, text).unwrap();
+                let notice = keep_as_draft(&workspace, &record, text, |_| {}).unwrap();
                 let RecoveryNotice::Draft { draft, .. } = notice else {
                     panic!("a draft notice: {notice:?}");
                 };
@@ -4242,6 +4274,116 @@ mod tests {
                     (None, None)
                 );
             }
+        }
+
+        /// Write `text` to the draft `name`'s primary through the draft file
+        /// facade, as a page's save does: pinned for the write by the
+        /// draft's lifetime ID `id`.
+        fn write_draft(
+            workspace: &Arc<Workspace>,
+            name: &str,
+            id: &str,
+            text: &str,
+        ) -> Result<(), ChanError> {
+            let _pin = workspace.pin_draft(name, id)?;
+            workspace
+                .draft_files()?
+                .write_text(&format!("{name}/draft.md"), id, text)
+        }
+
+        /// The names of the drafts of `workspace`.
+        fn draft_names(workspace: &Workspace) -> Vec<String> {
+            workspace
+                .list_drafts()
+                .unwrap()
+                .into_iter()
+                .map(|draft| draft.name)
+                .collect()
+        }
+
+        /// A draft written through the draft file facade once its keep
+        /// proved it and before its hold began, as by a page told of it, is
+        /// not proven again under the hold: the pair stays. The next keep
+        /// makes another draft, proven and held, and the pair goes.
+        #[test]
+        fn a_draft_written_before_its_hold_began_keeps_the_pair() {
+            let (_config, _root, workspace) = fixture();
+            let record = named(Some(ID));
+            put(&workspace, Some(&record), Some(&journal_over(ID, &TEXTS).0));
+            let text = TEXTS[2];
+            let mut written = None;
+            let kept = keep_as_draft(&workspace, &record, text, |notice| {
+                if let RecoveryNotice::Draft {
+                    draft, draft_id, ..
+                } = notice
+                {
+                    written = Some(write_draft(&workspace, &draft, &draft_id, "edited"));
+                }
+            });
+            assert!(
+                matches!(written, Some(Ok(()))),
+                "the write before the hold is taken: {written:?}"
+            );
+            assert!(kept.is_err(), "{kept:?}");
+            assert!(
+                live(&workspace, "json").is_some() && live(&workspace, "journal").is_some(),
+                "the pair stays"
+            );
+            let first = workspace.drafts_dir().join("recovered-a.md/draft.md");
+            assert_eq!(std::fs::read_to_string(&first).unwrap(), "edited");
+
+            let notice = keep_as_draft(&workspace, &record, text, |_| {}).unwrap();
+            let RecoveryNotice::Draft { draft, .. } = notice else {
+                panic!("a draft notice: {notice:?}");
+            };
+            assert_eq!(draft, "recovered-a.md-2");
+            let made = workspace.drafts_dir().join("recovered-a.md-2/draft.md");
+            assert_eq!(std::fs::read_to_string(made).unwrap(), text);
+            assert_eq!(
+                (live(&workspace, "json"), live(&workspace, "journal")),
+                (None, None)
+            );
+        }
+
+        /// A draft whose lifecycle cannot be begun, a read or write through
+        /// the draft file facade pinning it past the wait (`BusyDraft`),
+        /// keeps the pair. Once the pin goes, the next keep proves the same
+        /// draft, makes no second, and the pair goes.
+        #[test]
+        fn a_draft_whose_hold_cannot_begin_keeps_the_pair() {
+            let (_config, _root, workspace) = fixture();
+            let record = named(Some(ID));
+            put(&workspace, Some(&record), Some(&journal_over(ID, &TEXTS).0));
+            let text = TEXTS[2];
+            let mut pinned = None;
+            let kept = keep_as_draft(&workspace, &record, text, |notice| {
+                if let RecoveryNotice::Draft {
+                    draft, draft_id, ..
+                } = notice
+                {
+                    pinned = Some(workspace.pin_draft(&draft, &draft_id));
+                }
+            });
+            assert!(matches!(pinned, Some(Ok(_))), "the draft was pinned");
+            assert!(matches!(kept, Err(ChanError::BusyDraft { .. })), "{kept:?}");
+            assert!(
+                live(&workspace, "json").is_some() && live(&workspace, "journal").is_some(),
+                "the pair stays"
+            );
+            drop(pinned);
+
+            let notice = keep_as_draft(&workspace, &record, text, |_| {}).unwrap();
+            let RecoveryNotice::Draft { draft, .. } = notice else {
+                panic!("a draft notice: {notice:?}");
+            };
+            assert_eq!(
+                (draft.as_str(), draft_names(&workspace)),
+                ("recovered-a.md", vec!["recovered-a.md".to_string()])
+            );
+            assert_eq!(
+                (live(&workspace, "json"), live(&workspace, "journal")),
+                (None, None)
+            );
         }
     }
 }

@@ -5638,7 +5638,7 @@ fn replayed_over(mut record: RecoveryRecord, head: Option<journal::Replayed>) ->
 /// The drafts it keeps and the files it sets aside are told of in
 /// `notices` before it returns. Blocking.
 fn load_pair(
-    workspace: &Workspace,
+    workspace: &Arc<Workspace>,
     path: &str,
     loader: Loader,
     notices: &Mutex<Vec<KeptNotice>>,
@@ -5718,7 +5718,8 @@ fn load_pair(
                 return Loaded::Left;
             }
             Loader::Open(GoneFiles::Draft) => {
-                match recovery::keep_as_draft(workspace, &record, &record.authority.content) {
+                match recovery::keep_as_draft(workspace, &record, &record.authority.content, |_| {})
+                {
                     Ok(draft) => {
                         tell(notices, vec![KeptNotice::of(draft)]);
                         return Loaded::NoPair {
@@ -5878,12 +5879,13 @@ fn sweep_pair(workspace: &Workspace, path: &str) -> Outcome<()> {
 
 /// The load of a pair whose replayed text or baseline a session cannot be
 /// admitted holding: no session is built from it, and its text is kept as
-/// a draft, which removes the pair once the draft is proven. An open that
+/// a draft, which removes the pair once the draft is proven and, held
+/// against writes, proven again ([`recovery::keep_as_draft`]). An open that
 /// keeps no draft ([`GoneFiles::Leave`]) leaves the pair, and so does a
 /// draft not proven, which refuses the load: a session an attach built from
 /// the file could write over the pair.
 fn keep_unadmitted(
-    workspace: &Workspace,
+    workspace: &Arc<Workspace>,
     record: RecoveryRecord,
     loader: Loader,
     notices: &Mutex<Vec<KeptNotice>>,
@@ -5901,7 +5903,7 @@ fn keep_unadmitted(
         path,
         "a recovered document's text is past what its record can hold; kept as a draft"
     );
-    match recovery::keep_as_draft(workspace, &record, &record.authority.content) {
+    match recovery::keep_as_draft(workspace, &record, &record.authority.content, |_| {}) {
         Ok(draft) => {
             tell(notices, vec![KeptNotice::of(draft)]);
             Loaded::NoPair {
@@ -5925,19 +5927,20 @@ fn keep_unadmitted(
 /// pair. The pair is read and set right for its class as every load does
 /// ([`recovery::load`]); then a pair that holds unwritten text is replayed
 /// and its text kept as a draft ([`recovery::keep_as_draft`]: the draft
-/// proven, then the record's removal `Done`, then the journal's) and the
-/// draft told of, and a record that holds nothing unwritten (clean, removed,
-/// the empty record, an older release's marker) is swept with no draft.
-/// Only then is the mark cleared, and a session is built from the file as
-/// where no pair holds text. A load that cannot go on, and a draft not kept,
-/// refuse the load and leave the mark for the next.
+/// proven, then, held against writes and proven again, the record's removal
+/// `Done`, then the journal's) and the draft told of, and a record that
+/// holds nothing unwritten (clean, removed, the empty record, an older
+/// release's marker) is swept with no draft. Only then is the mark cleared,
+/// and a session is built from the file as where no pair holds text. A load
+/// that cannot go on, and a draft not kept, refuse the load and leave the
+/// mark for the next.
 ///
 /// An open that keeps no draft ([`GoneFiles::Leave`]: an Everything reset's,
 /// which wipes the drafts) does not load the path: its pair and its mark
 /// stay, and the reset's look at the store names the path where its pair
 /// holds unwritten text ([`recovery::unsettled`]).
 fn load_marked(
-    workspace: &Workspace,
+    workspace: &Arc<Workspace>,
     path: &str,
     loader: Loader,
     notices: &Mutex<Vec<KeptNotice>>,
@@ -5972,7 +5975,7 @@ fn load_marked(
             ) =>
         {
             let record = replayed_over(record, loaded.head);
-            match recovery::keep_as_draft(workspace, &record, &record.authority.content) {
+            match recovery::keep_as_draft(workspace, &record, &record.authority.content, |_| {}) {
                 Ok(draft) => {
                     tell(notices, vec![KeptNotice::of(draft)]);
                     RecordSlot::absent()
@@ -6030,7 +6033,7 @@ fn build_from_file(path: &str, seed: Seed, slot: RecordSlot) -> Result<DocSessio
 /// The load of an attach's job ([`load_pair`]): the session the pair
 /// settled on, or the file's where no pair holds text for one. Blocking.
 fn attach_load(
-    ws: &Workspace,
+    ws: &Arc<Workspace>,
     path: &str,
     notices: &Mutex<Vec<KeptNotice>>,
 ) -> Result<DocSession, AttachError> {
@@ -16033,7 +16036,8 @@ mod tests {
         // The first open's draft, as `keep_as_draft` made it, with the record
         // still in place.
         let first =
-            recovery::keep_as_draft(&fx.workspace, &record, &record.authority.content).unwrap();
+            recovery::keep_as_draft(&fx.workspace, &record, &record.authority.content, |_| {})
+                .unwrap();
         recovery::store(&fx.workspace, &record).unwrap();
         let RecoveryNotice::Draft { draft: made, .. } = first else {
             panic!("a draft notice");
@@ -16603,6 +16607,154 @@ mod tests {
                         if path == "a.md" && draft == "recovered-a.md"
                 ),
                 "{notices:?}"
+            );
+        }
+
+        /// Write `text` to the draft `name`'s primary through the draft file
+        /// facade, as a page's save does: pinned for the write by the
+        /// draft's lifetime ID. On the blocking pool.
+        async fn write_draft(
+            workspace: &Arc<Workspace>,
+            name: &str,
+            text: &str,
+        ) -> Result<(), ChanError> {
+            let (workspace, name, text) =
+                (Arc::clone(workspace), name.to_string(), text.to_string());
+            tokio::task::spawn_blocking(move || {
+                let id = workspace.draft_id(&name)?;
+                let _pin = workspace.pin_draft(&name, &id)?;
+                workspace
+                    .draft_files()?
+                    .write_text(&format!("{name}/draft.md"), &id, &text)
+            })
+            .await
+            .unwrap()
+        }
+
+        /// The primary of the draft `name` in `fx`.
+        fn draft_text(fx: &Fixture, name: &str) -> String {
+            std::fs::read_to_string(fx.workspace.drafts_dir().join(name).join("draft.md")).unwrap()
+        }
+
+        /// An open over a gone file keeps its text as a draft; a write to
+        /// that draft through the draft file facade, started once the draft
+        /// is kept and before the pair's removal (held at the record's
+        /// unlink), is refused: the draft is held against writes until its
+        /// pair is gone, and holds the recovered text when it goes. Once the
+        /// load's job has ended, a write is taken.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_draft_write_between_its_keep_and_its_pairs_removal_is_refused() {
+            let fx = fixture(&[("a.md", "hello")]);
+            leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            let hold = StageHold::new(
+                &fx,
+                Stage::Unlink,
+                "v1/documents/a.md.json",
+                "v1/documents/a.md.json",
+            );
+            let restarted = Arc::new(DocRegistry::new());
+            let loader = {
+                let (registry, workspace) = (Arc::clone(&restarted), Arc::clone(&fx.workspace));
+                tokio::spawn(async move { registry.load_recoveries(&workspace).await })
+            };
+            assert!(
+                hold.entered(),
+                "the load's job reached the record's removal after the draft"
+            );
+            let meanwhile = write_draft(&fx.workspace, "recovered-a.md", "edited").await;
+            hold.release();
+            tokio::time::timeout(GATE_BOUND, loader)
+                .await
+                .expect("the load ended")
+                .unwrap();
+            assert_eq!(
+                (pair_at(&fx, "a.md"), draft_text(&fx, "recovered-a.md")),
+                ((false, false), "helloY".to_string()),
+                "(the pair, the draft) once the pair is gone"
+            );
+            assert!(
+                matches!(meanwhile, Err(ChanError::StaleDraft { .. })),
+                "the write before the pair's removal is refused: {meanwhile:?}"
+            );
+            let later = write_draft(&fx.workspace, "recovered-a.md", "edited").await;
+            assert!(later.is_ok(), "a write once the load ended: {later:?}");
+            assert_eq!(draft_text(&fx, "recovered-a.md"), "edited");
+        }
+
+        /// Leave `a.md`'s dirty pair in `fx`, its text `helloY`, and remove
+        /// its file: the pair of a gone file.
+        async fn a_gone_files_pair(fx: &Fixture) {
+            leave_dirty_record(fx, "a.md", json!([5, [0, "Y"]])).await;
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+        }
+
+        /// The hold on a kept draft ends with the load's job when the job
+        /// unwinds: a panic at the record's removal, under the hold, leaves
+        /// a write to the draft through the draft file facade taken after it.
+        #[tokio::test]
+        async fn a_kept_drafts_hold_ends_with_its_loads_job_panicking() {
+            let fx = fixture(&[("a.md", "hello")]);
+            a_gone_files_pair(&fx).await;
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let panicked = Arc::new(AtomicBool::new(false));
+            let _panicking = {
+                let panicked = Arc::clone(&panicked);
+                stages::observe(move |at, named, reached| {
+                    if at == root.as_path()
+                        && named == "v1/documents/a.md.json"
+                        && reached == Stage::Unlink
+                        && !panicked.swap(true, Ordering::SeqCst)
+                    {
+                        panic!("the load's job panics under the hold");
+                    }
+                    Ok(())
+                })
+            };
+            load_on_blocking(&Arc::new(DocRegistry::new()), &fx.workspace).await;
+            assert!(panicked.load(Ordering::SeqCst), "the job panicked");
+            let later = write_draft(&fx.workspace, "recovered-a.md", "edited").await;
+            assert!(
+                later.is_ok(),
+                "a write after the job unwound is taken: {later:?}"
+            );
+        }
+
+        /// The hold on a kept draft ends with the load's job when its caller
+        /// is cancelled while the job holds the draft: a write through the
+        /// draft file facade is refused meanwhile and taken once the job
+        /// ends.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_kept_drafts_hold_ends_with_its_loads_job_cancelled() {
+            let fx = fixture(&[("a.md", "hello")]);
+            a_gone_files_pair(&fx).await;
+            let restarted = Arc::new(DocRegistry::new());
+            let hold = StageHold::new(
+                &fx,
+                Stage::Unlink,
+                "v1/documents/a.md.json",
+                "v1/documents/a.md.json",
+            );
+            let loader = {
+                let (registry, workspace) = (Arc::clone(&restarted), Arc::clone(&fx.workspace));
+                tokio::spawn(async move { registry.load_recoveries(&workspace).await })
+            };
+            assert!(hold.entered(), "the load's job reached the hold");
+            loader.abort();
+            assert!(loader.await.unwrap_err().is_cancelled());
+            let meanwhile = write_draft(&fx.workspace, "recovered-a.md", "edited").await;
+            assert!(
+                matches!(meanwhile, Err(ChanError::StaleDraft { .. })),
+                "a write while the job holds the draft is refused: {meanwhile:?}"
+            );
+            hold.release();
+            let ended = tokio::time::timeout(GATE_BOUND, restarted.path_locks().lock("a.md")).await;
+            assert!(ended.is_ok(), "the load's job let its path go");
+            drop(ended);
+            let later = write_draft(&fx.workspace, "recovered-a.md", "edited").await;
+            assert!(
+                later.is_ok(),
+                "a write after the job ended is taken: {later:?}"
             );
         }
 
