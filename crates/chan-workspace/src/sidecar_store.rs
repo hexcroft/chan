@@ -28,7 +28,7 @@
 //! a creation makes the directories it needs one at a time, syncing each in
 //! its parent.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -381,18 +381,22 @@ fn holds_text(dir: &Path, top: bool) -> bool {
 pub struct SidecarStore {
     fs: RootedFs,
     /// The directories of the store, by store-relative path, that this store
-    /// has anchored: it synced the directory's parent with success after it
-    /// found or made the directory there, and that parent is anchored or is
-    /// the store's root, so the directory's entry survives a crash (on Unix;
-    /// off Unix a directory sync is no call and nothing is claimed).
+    /// has anchored, each with the directory it anchored there (device and
+    /// inode, or volume and file index): it synced the directory's parent
+    /// with success after it found or made that directory there, and that
+    /// parent is anchored or is the store's root, so the directory's entry
+    /// survives a crash (on Unix; off Unix a directory sync is no call and
+    /// nothing is claimed).
     ///
     /// The memory is sound for the store alone, which is its only writer: the
     /// store removes files and never a directory, and its tree is removed
     /// only as a whole, under the workspace lock, so a directory it anchored
-    /// keeps its entry for as long as the store lives. A directory the walk
-    /// makes again after something else removed it is synced in its parent
-    /// whatever this set says.
-    anchored: Mutex<HashSet<String>>,
+    /// keeps its entry for as long as the store lives. Another program can
+    /// still move one away and put another at its name: a walk counts a
+    /// directory anchored only while its name holds the very directory
+    /// remembered, so it syncs one made or put there in its parent whatever
+    /// the path, and replaces the stale entry once that sync succeeds.
+    anchored: Mutex<HashMap<String, file_identity::NodeId>>,
     /// Every copy this store made that was `Done`
     /// ([`copy_aside`](Self::copy_aside)), for its own life: the only
     /// proof that a file at a live name is preserved. A file found at a
@@ -410,8 +414,8 @@ enum Step {
     /// kind named: refused, never followed.
     NotDir(&'static str),
     /// The directory, opened without following a link and checked to be the
-    /// directory the look saw.
-    Dir(Dir),
+    /// directory the look saw, which it is.
+    Dir(Dir, file_identity::NodeId),
 }
 
 /// How far a walk that only reads found the directories on the way to a
@@ -434,7 +438,7 @@ fn step(parent: &Dir, name: &OsStr) -> io::Result<Step> {
         Err(error) => return Err(error),
     };
     file_identity::open_dir_at(parent, name, node)?
-        .map(Step::Dir)
+        .map(|dir| Step::Dir(dir, node))
         .ok_or_else(|| io::Error::other("the directory changed while it was opened"))
 }
 
@@ -474,6 +478,15 @@ fn holds_no_file(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename
     )
+}
+
+/// The failure of an operation on the store-relative file `rel` whose
+/// directory, opened by its walk, is no longer at its name once the file is
+/// made there: the file is at no name the store knows.
+fn moved_away(rel: &str) -> ChanError {
+    ChanError::Io(format!(
+        "the directory of sidecar record {rel} is no longer at its name"
+    ))
 }
 
 /// The refusal of a walk at the store-relative path `rel`, which holds an
@@ -993,7 +1006,7 @@ impl SidecarStore {
                 ChanError::io_with_context(error, format!("opening the store directory {rel}"))
             })?;
             match found {
-                Step::Dir(dir) => parent = Arc::new(dir),
+                Step::Dir(dir, _) => parent = Arc::new(dir),
                 Step::Absent => {
                     return Ok(Reach::Short {
                         dir: parent,
@@ -1014,10 +1027,11 @@ impl SidecarStore {
     /// `dirs` name as [`walk_existing`](Self::walk_existing) does, making
     /// each absent component alone, one `mkdir` in its parent's handle, and
     /// anchoring every component: each is synced in its parent unless it was
-    /// found and is anchored already, and one the walk made is synced
-    /// whatever the anchored set says. A component enters the set only after
-    /// its parent's sync returned success. Answers the directory and its
-    /// store-relative path; an error leaves nothing at a file's name.
+    /// found and is the very directory anchored at its path already, and one
+    /// the walk made is synced whatever the anchored set says. A component
+    /// enters the set, with its identity, only after its parent's sync
+    /// returned success. Answers the directory and its store-relative path;
+    /// an error leaves nothing at a file's name.
     fn walk_making(&self, dirs: &[&OsStr]) -> Result<(Arc<Dir>, String)> {
         let mut parent = self.fs.dir();
         let mut at = String::new();
@@ -1044,8 +1058,8 @@ impl SidecarStore {
                 }
                 found = open(&parent)?;
             }
-            let dir = match found {
-                Step::Dir(dir) => dir,
+            let (dir, node) = match found {
+                Step::Dir(dir, node) => (dir, node),
                 Step::NotDir(kind) => return Err(not_a_directory(kind, &rel)),
                 Step::Absent => {
                     return Err(ChanError::Io(format!(
@@ -1053,14 +1067,14 @@ impl SidecarStore {
                     )))
                 }
             };
-            if made || !self.is_anchored(&rel) {
+            if made || !self.is_anchored(&rel, node) {
                 reach!(self.root(), &at, WalkSync)
                     .map_err(ChanError::from)
                     .and_then(|()| fs_ops::sync_dir_handle(&parent))
                     .map_err(|error| {
                         ChanError::Io(format!("syncing the store directory {at:?}: {error}"))
                     })?;
-                self.anchor(rel.clone());
+                self.anchor(rel.clone(), node);
             }
             parent = Arc::new(dir);
             at = rel;
@@ -1068,18 +1082,36 @@ impl SidecarStore {
         Ok((parent, at))
     }
 
-    fn is_anchored(&self, rel: &str) -> bool {
+    /// Whether the directory `node` is the one the store anchored at `rel`.
+    fn is_anchored(&self, rel: &str, node: file_identity::NodeId) -> bool {
         self.anchored
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(rel)
+            .get(rel)
+            == Some(&node)
     }
 
-    fn anchor(&self, rel: String) {
+    fn anchor(&self, rel: String, node: file_identity::NodeId) {
         self.anchored
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(rel);
+            .insert(rel, node);
+    }
+
+    /// Whether the store-relative `dirs` name now, by the walk that follows
+    /// no link, the very directory `dir` is, which a walk opened at that
+    /// path: one device and inode, or one volume and file index. Another
+    /// directory there, none, or a look that fails is false. A directory
+    /// that is no longer at its name is no longer anchored there either: the
+    /// next walk finds another one at the path and syncs it.
+    fn still_named(&self, dirs: &[&OsStr], dir: &Dir) -> bool {
+        match self.walk_existing(dirs) {
+            Ok(Reach::Whole { dir: named, .. }) => matches!(
+                (file_identity::dir_node(&named), file_identity::dir_node(dir)),
+                (Ok(now), Ok(opened)) if now == opened
+            ),
+            Ok(Reach::Short { .. }) | Err(_) => false,
+        }
     }
 
     /// Classify a store-relative path through the capability sandbox.
@@ -1113,15 +1145,22 @@ impl SidecarStore {
     ///
     /// In this order: the making walk anchors every directory from the
     /// record's own up to the store's root; the record is streamed into a
-    /// temporary beside its name, which is synced and renamed over the name;
-    /// the record's directory is synced. The directories above the record's
-    /// own are proven by the walk, before the temporary exists.
+    /// temporary made in the very directory the walk opened and anchored,
+    /// never one opened again by the path, which is synced and renamed over
+    /// the name there, only while the path from the store's root still
+    /// names that directory; that directory is synced; and the path, walked
+    /// again without following a link, must still name it. The directories
+    /// above the record's own are proven by the walk, before the temporary
+    /// exists.
     ///
-    /// `Done`: all of it returned success. `NotDone`: the failure came
-    /// before the rename was issued, a failed walk or a failed `feed`
-    /// included, so the name holds what it held. `Unknown`: the rename was
-    /// issued and it, or a later stage, failed, so the name may hold the new
-    /// bytes.
+    /// `Done`: all of it returned success, so the record is in the
+    /// directory the walk anchored, and that directory is at its name.
+    /// `NotDone`: the failure came before the rename was issued, a failed
+    /// walk, a failed `feed` or a path that no longer names the anchored
+    /// directory included, so the name holds what it held. `Unknown`: the
+    /// rename was issued and it, or a later stage, failed, or the anchored
+    /// directory is no longer at its name, so the name may hold the new
+    /// bytes, or the new bytes may be at no name at all.
     pub fn publish_record<F>(&self, rel: &str, kind: AtomicWriteKind, feed: F) -> Outcome<FileStat>
     where
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
@@ -1130,22 +1169,18 @@ impl SidecarStore {
             Ok(path) => path,
             Err(error) => return Outcome::NotDone(error),
         };
-        if let Err(error) = split_leaf(&path).and_then(|(dirs, _)| self.walk_making(&dirs)) {
-            return Outcome::NotDone(error);
-        }
+        let walked = split_leaf(&path).and_then(|(dirs, _)| Ok((self.walk_making(&dirs)?.0, dirs)));
+        let (folder, dirs) = match walked {
+            Ok(walked) => walked,
+            Err(error) => return Outcome::NotDone(error),
+        };
         if let Err(error) = reach!(self.root(), rel, PublishStart) {
             return Outcome::NotDone(ChanError::io_with_context(
                 error,
                 format!("writing sidecar record {rel}"),
             ));
         }
-        let stat = match self.fs.write_atomic_stream_reported(
-            rel,
-            kind,
-            fs_ops::Publication::Replace,
-            fs_ops::Durability::Folder,
-            feed,
-        ) {
+        let stat = match self.fs.write_atomic_stream_into(&folder, rel, kind, feed) {
             Ok(stat) => stat,
             Err(fs_ops::WriteFailure {
                 error,
@@ -1156,13 +1191,16 @@ impl SidecarStore {
                 published: fs_ops::Published::Unknown,
             }) => return Outcome::Unknown(error),
         };
-        match reach!(self.root(), rel, PublishEnd) {
-            Ok(()) => Outcome::Done(stat),
-            Err(error) => Outcome::Unknown(ChanError::io_with_context(
+        if let Err(error) = reach!(self.root(), rel, PublishEnd) {
+            return Outcome::Unknown(ChanError::io_with_context(
                 error,
                 format!("publishing sidecar record {rel}"),
-            )),
+            ));
         }
+        if !self.still_named(&dirs, &folder) {
+            return Outcome::Unknown(moved_away(rel));
+        }
+        Outcome::Done(stat)
     }
 
     /// Open one regular file for synchronous reads of at most
@@ -1366,12 +1404,14 @@ impl SidecarStore {
     /// is created relative to its directory's handle, exclusively and
     /// without following a link, so a creation never truncates a file
     /// another name holds; `first_bytes` are written, the file is synced
-    /// (`sync_all`) and then its directory.
+    /// (`sync_all`) and then its directory; and the path, walked again
+    /// without following a link, must still name the directory the file was
+    /// created in.
     ///
     /// `Done`: all of it returned success. `NotDone`: a stage before the
     /// exclusive create, or the create itself, failed. `Unknown`: the create
-    /// succeeded and a later stage failed; the file is closed and no handle
-    /// is answered.
+    /// succeeded and a later stage failed, or the file's directory is no
+    /// longer at its name; the file is closed and no handle is answered.
     pub fn create_exclusive(&self, rel: &str, first_bytes: &[u8]) -> Outcome<AppendHandle> {
         let path = match fs_ops::validate_rel(rel) {
             Ok(path) => path,
@@ -1404,6 +1444,10 @@ impl SidecarStore {
             return Outcome::Unknown(ChanError::Io(format!(
                 "syncing the directory of sidecar record {rel}: {error}"
             )));
+        }
+        let named = split_leaf(&path).is_ok_and(|(dirs, _)| self.still_named(&dirs, &parent));
+        if !named {
+            return Outcome::Unknown(moved_away(rel));
         }
         Outcome::Done(AppendHandle {
             file: Some(file),
@@ -1555,7 +1599,9 @@ impl SidecarStore {
     /// during the copy; the file is synced, then its directory; then the
     /// copy is read back through a new open of its name, which must be the
     /// file the create made, hold the same length and hash, and still be at
-    /// its name, unchanged, when the read ends.
+    /// its name, unchanged, when the read ends; and the path of its
+    /// directory, walked again without following a link, must still name
+    /// the directory the copy was created in.
     ///
     /// The store remembers each copy of its own that was `Done`. A call
     /// whose source holds, unwritten while it is hashed, exactly the bytes
@@ -1699,7 +1745,18 @@ impl SidecarStore {
             name,
             node,
         };
-        match self.fill_copy(&mut source, &made, dest, buf) {
+        let filled = self
+            .fill_copy(&mut source, &made, dest, buf)
+            .and_then(|filled| {
+                let named =
+                    split_leaf(to).is_ok_and(|(dirs, _)| self.still_named(&dirs, &made.parent));
+                if named {
+                    Ok(filled)
+                } else {
+                    Err(moved_away(&made.rel))
+                }
+            });
+        match filled {
             Ok((content, file)) => {
                 self.copies
                     .lock()
@@ -1917,7 +1974,8 @@ pub mod stages {
         PublishStart,
         /// A record publication's end: the writer answered success, the
         /// record renamed over its name and its directory synced, named by
-        /// the record. A failure here is a failure after the rename.
+        /// the record, before the look that its directory is still at its
+        /// name. A failure here is a failure after the rename.
         PublishEnd,
     }
 
@@ -3427,6 +3485,168 @@ mod tests {
         assert!(matches!(published, Outcome::Unknown(_)), "{published:?}");
         assert!(seen.take().contains(&at(RECORD, Stage::PublishEnd)));
         assert_eq!(std::fs::read(&name).unwrap(), b"newer");
+    }
+
+    /// Move the directory at `name` to `aside` and make a new, empty one at
+    /// its name, as another program could between two steps of the store.
+    #[cfg(unix)]
+    fn move_and_make_again(name: &Path, aside: &Path) -> io::Result<()> {
+        std::fs::rename(name, aside)?;
+        std::fs::create_dir(name)
+    }
+
+    /// An act that moves the directory at `name` to `aside` and makes it
+    /// again the first time `stage` is reached named `rel`.
+    #[cfg(unix)]
+    fn move_once_at(
+        rel: &'static str,
+        stage: Stage,
+        name: PathBuf,
+        aside: PathBuf,
+    ) -> impl Fn(&str, Stage) -> io::Result<()> + Send + Sync + 'static {
+        let once = std::sync::atomic::AtomicBool::new(true);
+        move |at, reached| {
+            if at == rel
+                && reached == stage
+                && once.swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                move_and_make_again(&name, &aside)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// A publication whose record's directory is moved away and made again
+    /// after its walk anchored it is not done: moved at its start, nothing
+    /// is published, in the moved directory or the new one; moved after
+    /// its rename, the record is not at its name and the answer is unknown.
+    /// Either way the next publication walks again, syncs the new
+    /// directory's entry in its parent, and is done there.
+    #[cfg(unix)]
+    #[test]
+    fn a_publication_whose_directory_moved_after_its_walk_is_not_done_and_the_next_one_syncs_it() {
+        for stage in [Stage::PublishStart, Stage::PublishEnd] {
+            let (_dir, store) = store();
+            let documents = store.root().join("v1/documents");
+            let moved = store.root().join("v1/moved");
+            let act = move_once_at(RECORD, stage, documents.clone(), moved.clone());
+            let (seen, _watching) = watch(&store, act);
+            let published = publish(&store, RECORD, b"first");
+            assert!(moved.is_dir(), "{stage:?}: the directory moved");
+            match stage {
+                Stage::PublishStart => {
+                    assert!(
+                        matches!(published, Outcome::NotDone(_)),
+                        "{stage:?}: the publication is not done: {published:?}"
+                    );
+                    assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0, "{stage:?}");
+                }
+                _ => assert!(
+                    matches!(published, Outcome::Unknown(_)),
+                    "{stage:?}: the publication is unknown: {published:?}"
+                ),
+            }
+            assert_eq!(
+                std::fs::read_dir(&documents).unwrap().count(),
+                0,
+                "{stage:?}"
+            );
+            seen.take();
+            done(publish(&store, RECORD, b"second"));
+            assert!(
+                seen.take().contains(&at("v1", Stage::WalkSync)),
+                "{stage:?}: the next walk syncs the new directory's entry"
+            );
+            assert_eq!(
+                std::fs::read(documents.join("a.md.json")).unwrap(),
+                b"second"
+            );
+        }
+    }
+
+    /// A directory the store anchored that another program moved away and
+    /// made again at its name between two publications is not the one the
+    /// store anchored: the next walk syncs its entry in its parent.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_moved_and_made_again_between_publications_is_synced_by_the_next_walk() {
+        let (_dir, store) = store();
+        done(publish(&store, RECORD, b"first"));
+        let documents = store.root().join("v1/documents");
+        move_and_make_again(&documents, &store.root().join("v1/moved")).unwrap();
+        let (seen, _watching) = watch(&store, nothing);
+        done(publish(&store, RECORD, b"second"));
+        assert!(
+            seen.take().contains(&at("v1", Stage::WalkSync)),
+            "the walk syncs the directory made again"
+        );
+        assert_eq!(
+            std::fs::read(documents.join("a.md.json")).unwrap(),
+            b"second"
+        );
+    }
+
+    /// A creation, and a copy, whose directory is moved away and made
+    /// again after its walk anchored it, its file synced in the moved one,
+    /// is unknown: the file is not at its name. The source of the copy
+    /// stays. The next one walks again, syncs the new directory's entry in
+    /// its parent, and is done.
+    #[cfg(unix)]
+    #[test]
+    fn a_creation_or_a_copy_whose_directory_moved_after_its_walk_is_unknown() {
+        {
+            let (_dir, store) = store();
+            let journal = "v1/documents/a.md.journal";
+            let documents = store.root().join("v1/documents");
+            let act = move_once_at(
+                "v1/documents",
+                Stage::DirSync,
+                documents.clone(),
+                store.root().join("v1/moved"),
+            );
+            let (seen, _watching) = watch(&store, act);
+            let created = store.create_exclusive(journal, b"first");
+            assert!(
+                matches!(created, Outcome::Unknown(_)),
+                "the creation is unknown: {created:?}"
+            );
+            assert!(!documents.join("a.md.journal").exists());
+            seen.take();
+            let _handle = done(store.create_exclusive(journal, b"again"));
+            assert!(
+                seen.take().contains(&at("v1", Stage::WalkSync)),
+                "the next creation's walk syncs the new directory's entry"
+            );
+        }
+        {
+            let (_dir, store) = store();
+            let unusable = store.root().join("unusable/documents");
+            write(&store, FROM, b"record");
+            let act = move_once_at(
+                TO,
+                Stage::CopyReadBack,
+                unusable.clone(),
+                store.root().join("unusable/moved"),
+            );
+            let (seen, _watching) = watch(&store, act);
+            let copied = store.copy_aside(FROM, TO);
+            assert!(
+                matches!(copied, CopyAside::Unknown(_)),
+                "the copy is unknown: {copied:?}"
+            );
+            assert!(!unusable.join("a.md.json").exists());
+            assert_eq!(std::fs::read(store.root().join(FROM)).unwrap(), b"record");
+            seen.take();
+            assert_eq!(copy_name(store.copy_aside(FROM, TO)), TO);
+            assert!(
+                seen.take().contains(&at("unusable", Stage::WalkSync)),
+                "the next copy's walk syncs the new directory's entry"
+            );
+            assert_eq!(
+                std::fs::read(unusable.join("a.md.json")).unwrap(),
+                b"record"
+            );
+        }
     }
 
     const JOURNAL: &str = "v1/documents/a.md.journal";

@@ -2440,15 +2440,54 @@ where
         }
         None => dir,
     };
+    stream_and_publish_into(
+        dir,
+        target_dir,
+        rel,
+        destination,
+        kind,
+        limit,
+        validate_utf8,
+        publication,
+        durability,
+        point,
+        feed,
+    )
+}
+
+/// [`stream_and_publish_as`] into `folder`, a handle of the folder `rel`
+/// names under `dir` that the caller opened and holds: no folder is made or
+/// opened by the path, the temporary is made in `folder` and takes its name
+/// there, and only while the path still names `folder` once the temporary
+/// is synced ([`publish_in_named_folder`]). A path that by then names
+/// another folder, or none, publishes nothing and is
+/// [`ChanError::WriteConflict`], [`Published::No`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_and_publish_into<F>(
+    dir: &cap_std::fs::Dir,
+    folder: &cap_std::fs::Dir,
+    rel: &Path,
+    destination: AtomicWriteDestination,
+    kind: AtomicWriteKind,
+    limit: u64,
+    validate_utf8: bool,
+    publication: Publication,
+    durability: Durability,
+    point: &PublishPoint<'_>,
+    feed: F,
+) -> std::result::Result<(), WriteFailure>
+where
+    F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+{
     let leaf = rel
         .file_name()
         .ok_or_else(|| WriteFailure::none(ChanError::PathEmpty))?;
     let preserved = if publication.replaces() {
-        capture_metadata_in(target_dir, Path::new(leaf), None)
+        capture_metadata_in(folder, Path::new(leaf), None)
     } else {
         None
     };
-    let tmp = AtomicWriteTemp::new(target_dir, destination)
+    let tmp = AtomicWriteTemp::new(folder, destination)
         .map_err(|e| WriteFailure::none(map_cap_err(e, rel)))?;
     let mut sink = AtomicStreamSink::new(tmp, kind, limit, validate_utf8);
     feed(&mut sink).map_err(WriteFailure::none)?;
@@ -2466,7 +2505,7 @@ where
         .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
     let tmp = sink.take_temp();
     let ending = Ending::Publish(publication);
-    if publish_in_named_folder(tmp, dir, target_dir, rel, leaf, ending, durability, point)? {
+    if publish_in_named_folder(tmp, dir, folder, rel, leaf, ending, durability, point)? {
         return Ok(());
     }
     Err(WriteFailure::none(ChanError::WriteConflict {

@@ -794,6 +794,52 @@ impl RootedFs {
     where
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
+        self.write_reported_in(None, rel, kind, publication, durability, feed)
+    }
+
+    /// [`write_atomic_stream_reported`](Self::write_atomic_stream_reported),
+    /// replacing the file, into `folder`, the caller's handle of the folder
+    /// `rel` names, which the caller opened and holds: the temporary is made
+    /// in that very folder and takes the name there, never in a folder
+    /// opened again by the path, and only while the path from the root
+    /// still names `folder` once the body is synced. A path that names
+    /// another folder by then, or none, publishes nothing and is
+    /// [`ChanError::WriteConflict`], [`fs_ops::Published::No`]
+    /// ([`fs_ops::stream_and_publish_into`]).
+    pub(crate) fn write_atomic_stream_into<F>(
+        &self,
+        folder: &cap_std::fs::Dir,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.write_reported_in(
+            Some(folder),
+            rel,
+            kind,
+            fs_ops::Publication::Replace,
+            fs_ops::Durability::Folder,
+            feed,
+        )
+    }
+
+    /// The write of both: into `folder` where the caller holds one, else
+    /// into the folder the path names when the write opens it.
+    fn write_reported_in<F>(
+        &self,
+        folder: Option<&cap_std::fs::Dir>,
+        rel: &str,
+        kind: AtomicWriteKind,
+        publication: fs_ops::Publication,
+        durability: fs_ops::Durability,
+        feed: F,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
         use fs_ops::WriteFailure;
         if kind == AtomicWriteKind::Text && !self.editable_text_gate(rel) {
             return Err(WriteFailure::none(ChanError::NotEditableText(
@@ -808,19 +854,35 @@ impl RootedFs {
         };
         let policy = self.write_policy(rel, kind, writable.stat.as_ref().map(|stat| stat.size));
         let (dir, rel_path) = self.resolve_io(rel).map_err(WriteFailure::none)?;
-        fs_ops::stream_and_publish_as(
-            &dir,
-            &rel_path,
-            destination,
-            kind,
-            policy.limit,
-            policy.validate_utf8,
-            publication,
-            durability,
-            &self.root_look(),
-            feed,
-        )
-        .map_err(|failure| WriteFailure {
+        let point = self.root_look();
+        let written = match folder {
+            None => fs_ops::stream_and_publish_as(
+                &dir,
+                &rel_path,
+                destination,
+                kind,
+                policy.limit,
+                policy.validate_utf8,
+                publication,
+                durability,
+                &point,
+                feed,
+            ),
+            Some(folder) => fs_ops::stream_and_publish_into(
+                &dir,
+                folder,
+                &rel_path,
+                destination,
+                kind,
+                policy.limit,
+                policy.validate_utf8,
+                publication,
+                durability,
+                &point,
+                feed,
+            ),
+        };
+        written.map_err(|failure| WriteFailure {
             error: self.write_failed(rel, &policy, failure.error),
             published: failure.published,
         })?;
