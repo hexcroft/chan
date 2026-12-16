@@ -62,7 +62,11 @@
 //!
 //! A path's session is built under that path's lock ([`PathLocks`]), held
 //! from before the disk read through the insert, which a classic write on the
-//! disk path takes around its last check and rename. When a workspace opens,
+//! disk path takes around its last check and rename. The load that builds it
+//! is one job of the blocking pool, which owns the lock's guard from its first
+//! read of the record store to its last write there and hands it back with
+//! its answer: a caller dropped meanwhile lets no other load of the path past
+//! the lock until the job has ended. When a workspace opens,
 //! [`DocRegistry::load_recoveries`] turns the records a previous process left
 //! into detached sessions before the workspace serves a request, so no path
 //! whose text the file lacks is ever treated as free.
@@ -84,8 +88,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chan_workspace::{
-    semantic_write_budget, ChanError, FileStat, WatchEvent, WatchKind, Workspace, WorkspacePath,
-    TEXT_WRITE_LIMIT,
+    semantic_write_budget, ChanError, FileStat, Look, WatchEvent, WatchKind, Workspace,
+    WorkspacePath, TEXT_WRITE_LIMIT,
 };
 use rand::RngCore;
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -198,9 +202,12 @@ pub struct DocRegistry {
     /// The tenant's per-path locks, shared with the drawing registry and
     /// the disk path of the files route.
     path_locks: Arc<PathLocks>,
-    /// What the open-time loads of recovery records recovered as a
-    /// conflict or a draft, for the person to be told.
-    notices: Mutex<Vec<KeptNotice>>,
+    /// What the loads of recovery records recovered as a conflict or a
+    /// draft, and the files they set aside, for the person to be told.
+    /// Shared with each load's blocking job, which tells of its drafts and
+    /// set-aside files itself before it returns, so a load whose caller is
+    /// gone still tells of them.
+    notices: Arc<Mutex<Vec<KeptNotice>>>,
     #[cfg(test)]
     build_gate: Mutex<Option<RecordGate>>,
     #[cfg(test)]
@@ -1043,34 +1050,38 @@ impl DocSession {
         }
     }
 
-    /// The session `record` and the disk settle on. Its record is due for a
-    /// write or a removal at the flusher's next tick whatever state it
-    /// settled in: the record on disk is the previous process's, and a
-    /// session that settled clean, merged or in conflict must not leave it
-    /// as it is.
+    /// The session `record` and the disk settle on, and how it settled. Its
+    /// record is due for a write or a removal at the flusher's next tick
+    /// whatever state it settled in: the record on disk is the previous
+    /// process's, and a session that settled clean, merged or in conflict
+    /// must not leave it as it is.
     fn from_recovery(
         path: &str,
         disk: Option<(String, FileStat)>,
         unreadable_disk: Option<(u64, Option<i64>)>,
         record: RecoveryRecord,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, Settled), String> {
         #[cfg(test)]
         crate::collab_sessions::worked_on::note(path);
-        let mut session = Self::settle_recovery(path, disk, unreadable_disk, record)?;
+        let (mut session, settled) = Self::settle_recovery(path, disk, unreadable_disk, record)?;
         session
             .state
             .get_mut()
             .unwrap_or_else(|error| error.into_inner())
             .recovery_pending = true;
-        Ok(session)
+        Ok((session, settled))
     }
 
+    /// Settle `record`, whose authority is the text and version the pair
+    /// replays to, against the disk: the file read (`disk`), the marker of
+    /// one present but unreadable as text, or neither for a file that is
+    /// gone.
     fn settle_recovery(
         path: &str,
         disk: Option<(String, FileStat)>,
         unreadable_disk: Option<(u64, Option<i64>)>,
         record: RecoveryRecord,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, Settled), String> {
         // `normalize_lf` rewrites nothing exactly when the raw bytes hold no
         // `\r`, so that one predicate also answers whether the normalized text
         // is still byte-for-byte the file. Captured here because the raw string
@@ -1124,7 +1135,10 @@ impl DocSession {
         // An outside edit made while the server was down is merged as the
         // live session merges it (`merge_disk`), with its guards: a file
         // that is present, an empty read that is not the baseline never
-        // merged, and a result within the file's write budget.
+        // merged, and a result within the file's write budget. The merged
+        // text and the disk it takes as its baseline are admitted besides,
+        // since the session will hold them: a merge either would not fit a
+        // record of is not taken, and the record enters the conflict.
         let merged = match &record.lifecycle {
             RecoveryState::Dirty
                 if disk_present
@@ -1139,7 +1153,13 @@ impl DocSession {
                     DiffBudget::OffLock,
                 )
                 .map(normalize_lf)
-                .filter(|merged| disk_budget.is_some_and(|budget| merged.len() as u64 <= budget))
+                .filter(|merged| {
+                    disk_budget.is_some_and(|budget| {
+                        merged.len() as u64 <= budget
+                            && admitted(path, budget, merged)
+                            && admitted(path, budget, &disk_text)
+                    })
+                })
             }
             _ => None,
         };
@@ -1164,15 +1184,21 @@ impl DocSession {
                 path = %path,
                 "document recovery merged an outside edit made while the server was down"
             );
-            let session_state = if merged == disk_text {
-                SessionState::Clean
+            #[cfg(test)]
+            load_merges::note(path);
+            let (session_state, settled) = if merged == disk_text {
+                (SessionState::Clean, Settled::Clean)
             } else {
-                SessionState::Dirty {
-                    since: Instant::now(),
-                }
+                let held = if merged == authority {
+                    Settled::Held
+                } else {
+                    Settled::Merged
+                };
+                let since = Instant::now();
+                (SessionState::Dirty { since }, held)
             };
             authority = merged;
-            return Ok(Self::recovered(
+            let session = Self::recovered(
                 path,
                 authority,
                 version,
@@ -1182,15 +1208,13 @@ impl DocSession {
                 disk_hash,
                 disk_mtime_ns,
                 disk_stat.as_ref().map(|stat| stat.size),
-            ));
+            );
+            return Ok((session, settled));
         }
         let session_state = match record.lifecycle {
             RecoveryState::Clean if disk_present => {
-                return Ok(Self::new(
-                    path,
-                    disk_text,
-                    disk_stat.as_ref().expect("present disk has stat"),
-                ));
+                let stat = disk_stat.as_ref().expect("present disk has stat");
+                return Ok((Self::new(path, disk_text, stat), Settled::Clean));
             }
             RecoveryState::Clean => {
                 return Err("document recovery is clean but the source file is missing".into())
@@ -1246,18 +1270,21 @@ impl DocSession {
                 }
             }
             RecoveryState::Removed if disk_present => {
-                return Ok(Self::new(
-                    path,
-                    disk_text,
-                    disk_stat.as_ref().expect("present disk has stat"),
-                ));
+                let stat = disk_stat.as_ref().expect("present disk has stat");
+                return Ok((Self::new(path, disk_text, stat), Settled::Clean));
             }
             RecoveryState::Removed => {
                 return Err("document recovery source file is still missing".into());
             }
         };
 
-        let baseline = if matches!(session_state, SessionState::Clean) {
+        let clean = matches!(session_state, SessionState::Clean);
+        let baseline = if clean {
+            // The file holds the text, so the session's write budget is the
+            // file's, as one built from the file has: the record's may be
+            // larger, and a push back up to it would be acknowledged and
+            // could never be written.
+            write_budget = disk_budget.unwrap_or(write_budget);
             DurableBaseline {
                 content: disk_text.clone(),
                 content_hash: disk_hash,
@@ -1268,7 +1295,7 @@ impl DocSession {
         } else {
             baseline
         };
-        Ok(Self::recovered(
+        let session = Self::recovered(
             path,
             authority,
             version,
@@ -1278,7 +1305,8 @@ impl DocSession {
             disk_hash,
             disk_mtime_ns,
             disk_stat.as_ref().map(|stat| stat.size),
-        ))
+        );
+        Ok((session, if clean { Settled::Clean } else { Settled::Held }))
     }
 
     /// The object `from_recovery` settled on.
@@ -3054,26 +3082,20 @@ impl Default for DocRegistry {
     }
 }
 
-/// What a session for a path is built from: its recovery record, when it
-/// has one, and the disk.
+/// What a session for a path is built from on the disk.
 struct Seed {
     disk: Option<(String, FileStat)>,
     /// The marker and token of a file present but unreadable as text, read
     /// only beside a record (without one, that file refuses the attach).
     unreadable_disk: Option<(u64, Option<i64>)>,
-    recovery: Option<RecoveryRecord>,
 }
 
-/// Read the disk for a session of `path` beside its `recovery` record: the
-/// seeding read of an attach and of the open-time loader. Blocking.
-fn seed_read(
-    ws: &Workspace,
-    path: &str,
-    recovery: Option<RecoveryRecord>,
-) -> Result<Seed, ChanError> {
+/// Read the disk for a session of `path`, beside a record of it or not:
+/// the seeding read of an attach and of the open-time loader. Blocking.
+fn seed_read(ws: &Workspace, path: &str, beside_record: bool) -> Result<Seed, ChanError> {
     // Beside a record, a path through a file where a directory was names a
     // gone file, as the loader judges it, so the record's text is held.
-    let classified = if recovery.is_some() {
+    let classified = if beside_record {
         recovery::classify_recorded_file(ws, path)?
     } else {
         ws.classify_workspace_path(path)?
@@ -3083,14 +3105,14 @@ fn seed_read(
         WorkspacePath::Regular(stat) | WorkspacePath::Directory(stat) => {
             match ws.read_text_with_stat(path) {
                 Ok(read) => (Some(read), None),
-                Err(error) if recovery.is_some() => (
+                Err(error) if beside_record => (
                     None,
                     Some((unreadable_disk_hash(&stat, &error), stat.mtime_ns)),
                 ),
                 Err(error) => return Err(error),
             }
         }
-        WorkspacePath::Special(kind) if recovery.is_some() => {
+        WorkspacePath::Special(kind) if beside_record => {
             let marker = format!("{UNREADABLE_DISK_MARKER}:special:{kind:?}");
             (None, Some((content_hash(&marker), None)))
         }
@@ -3103,42 +3125,452 @@ fn seed_read(
     Ok(Seed {
         disk,
         unreadable_disk,
-        recovery,
     })
 }
 
-/// The session a first attach of `path` builds from its `seed`: from its
-/// recovery record, merged with the disk as the live path merges, or from
-/// the disk. Blocking.
-fn build_attached(path: &str, seed: Seed) -> Result<DocSession, AttachError> {
-    match seed {
-        Seed {
-            recovery: Some(record),
-            disk,
-            unreadable_disk,
-        } => DocSession::from_recovery(path, disk, unreadable_disk, record)
-            .map_err(AttachError::Task),
-        Seed {
-            recovery: None,
-            disk: Some((text, stat)),
-            ..
-        } => {
-            let session = DocSession::new(path, normalize_lf(text), &stat);
-            // A session whose record could never be written would hold
-            // acknowledged text no restart can recover.
-            if !session.record_fits() {
-                return Err(AttachError::RecordTooLarge);
-            }
-            Ok(session)
-        }
-        Seed {
-            recovery: None,
-            disk: None,
-            ..
-        } => Err(AttachError::Workspace(ChanError::NotFound(format!(
-            "not found: {path}"
-        )))),
+/// Tells a test of each merge with an outside edit a load made for a path,
+/// the merge the line "document recovery merged an outside edit" is logged
+/// for. Keyed by the path alone, so each test names a path no other test
+/// uses.
+#[cfg(test)]
+mod load_merges {
+    use std::collections::HashMap;
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::{LazyLock, Mutex};
+
+    static WATCHERS: LazyLock<Mutex<HashMap<String, Sender<()>>>> = LazyLock::new(Default::default);
+
+    /// Be told of each merge a load makes for `path`.
+    pub(super) fn watch(path: &str) -> Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        WATCHERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(path.to_string(), tx);
+        rx
     }
+
+    pub(super) fn note(path: &str) {
+        if let Some(tx) = WATCHERS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(path)
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// How a load's settle of a pair against its file came out, which says what
+/// the load still owes before the session is served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    /// The file holds the settled text: the pair holds nothing the file
+    /// lacks.
+    Clean,
+    /// The pair holds the settled text, or, in a conflict, the pair holds
+    /// one side and the file the other.
+    Held,
+    /// A merge with an outside edit, whose text neither the pair nor the
+    /// file holds.
+    Merged,
+}
+
+/// Who loads a path's pair, and so what the load does where the two
+/// loaders differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Loader {
+    /// A page's first attach, which serves a session: the pair's, the
+    /// file's where no pair holds text for one, or none, refused.
+    Attach,
+    /// The open of the workspace, which builds a session only from a pair
+    /// that holds text its file lacks, and does with a pair whose file is
+    /// gone what its `GoneFiles` says.
+    Open(GoneFiles),
+}
+
+/// What the load of a path's pair came to.
+enum Loaded {
+    /// The load cannot go on, for this reason; what the store holds is left
+    /// for a later load.
+    Refused(AttachError),
+    /// The open leaves the pair where it is, its text kept by no draft: its
+    /// file is gone, or a session cannot be admitted holding its text, and
+    /// this open keeps no draft ([`GoneFiles::Leave`]).
+    Left,
+    /// No pair holds text a session is built from: the path had none, or
+    /// the load swept it, set it aside or kept its text as a draft. `left`
+    /// where a settled record whose removal was not `Done` is still at its
+    /// name.
+    NoPair { left: bool },
+    /// The session the pair settled on, and how it settled.
+    Built(Box<DocSession>, Settled),
+}
+
+/// Whether a session of `path` may be built holding `text` under
+/// `write_budget`: the record of that text over itself fits, in a record's
+/// worst shape ([`recovery::admits`]).
+fn admitted(path: &str, write_budget: u64, text: &str) -> bool {
+    let frame = RecoveryRecord::new(
+        RecoveryKind::Document,
+        path.to_string(),
+        RecoveryAuthority {
+            content: String::new(),
+            version: 0,
+            write_budget,
+            flushed_mtime_ns: None,
+        },
+        RecoveryBaseline {
+            content: String::new(),
+            content_hash: 0,
+            mtime_ns: None,
+            authority_version: 0,
+        },
+        RecoveryState::Dirty,
+    );
+    recovery::admits(&frame, text)
+}
+
+/// `record` with its journal's replayed `head` as its authority: the head's
+/// text, where a batch changed it, and its version, which a conflict's
+/// version follows as a push into the conflict moves it.
+fn replayed_over(mut record: RecoveryRecord, head: Option<journal::Replayed>) -> RecoveryRecord {
+    let Some(head) = head else {
+        return record;
+    };
+    if let changes::Effect::Changed(applied) = head.text {
+        record.authority.content = applied.text;
+    }
+    record.authority.version = head.version;
+    if let (RecoveryState::Conflicted { conflict }, Some(version)) =
+        (&mut record.lifecycle, head.conflict_version)
+    {
+        conflict.authority_version = version;
+    }
+    record
+}
+
+/// Load `path`'s pair for `loader`: the one load both loaders' jobs run,
+/// under the path's lock, which differ only in what they do with its
+/// answer. In this order:
+///
+/// 1. Read the pair and set the store right for its class
+///    ([`recovery::load`]); an I/O error refuses the load.
+/// 2. Sweep a record that holds nothing unwritten (clean, removed, or an
+///    older release's skipped marker), record then journal, and go on as
+///    with no record.
+/// 3. Admit the texts a session would hold: the replayed head and the
+///    baseline. A pair either is not admitted for keeps its text as a draft
+///    and builds nothing ([`keep_unadmitted`]).
+/// 4. A file that is gone: the open keeps the text as a draft or leaves the
+///    pair, as `GoneFiles` says; an attach, and an open whose draft is not
+///    proven, settle in conflict with the removal.
+/// 5. Settle the head against the file ([`DocSession::from_recovery`]).
+/// 6. A merge whose text neither the pair nor the file holds has its record
+///    published before the session is served ([`record_merge`]).
+/// 7. A pair that settled clean is removed once its file is proven to hold
+///    the settled text on stable storage ([`remove_settled_pair`]); where it
+///    is not, the pair stays.
+///
+/// The drafts it keeps and the files it sets aside are told of in
+/// `notices` before it returns. Blocking.
+fn load_pair(
+    workspace: &Workspace,
+    path: &str,
+    loader: Loader,
+    notices: &Mutex<Vec<KeptNotice>>,
+) -> Loaded {
+    let loaded = match recovery::load(workspace, RecoveryKind::Document, path) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            tracing::warn!(
+                path,
+                %error,
+                "a document recovery record cannot be loaded; left for a later load"
+            );
+            return Loaded::Refused(error.into());
+        }
+    };
+    tell(notices, set_aside_notices(&loaded.aside));
+    let record = match loaded.record {
+        Some(record)
+            if !matches!(
+                record.lifecycle,
+                RecoveryState::Clean | RecoveryState::Removed
+            ) =>
+        {
+            record
+        }
+        None if !loaded.skipped => return Loaded::NoPair { left: false },
+        _ => {
+            return Loaded::NoPair {
+                left: !sweep_pair(workspace, path),
+            }
+        }
+    };
+    let record = replayed_over(record, loaded.head);
+    if !recovery::admits(&record, &record.authority.content)
+        || !recovery::admits(&record, &record.baseline.content)
+    {
+        return keep_unadmitted(workspace, record, loader, notices);
+    }
+    // Only a file the workspace confirms missing, or whose path runs
+    // through a file where a directory was, frees its path into a draft.
+    // One that cannot be looked at keeps its record for a later load; a
+    // directory or a special file at the path loads in conflict with it.
+    match recovery::classify_recorded_file(workspace, path) {
+        Err(error) => {
+            tracing::warn!(
+                path,
+                %error,
+                "the file of a document recovery record cannot be checked; record kept"
+            );
+            return Loaded::Refused(error.into());
+        }
+        Ok(WorkspacePath::Missing) => match loader {
+            Loader::Attach => {}
+            Loader::Open(GoneFiles::Leave) => {
+                tracing::info!(
+                    path,
+                    "the file of a document recovery record is gone; record left for an open \
+                     that keeps it as a draft"
+                );
+                return Loaded::Left;
+            }
+            Loader::Open(GoneFiles::Draft) => {
+                match recovery::keep_as_draft(workspace, &record, &record.authority.content) {
+                    Ok(draft) => {
+                        tell(notices, vec![KeptNotice::of(draft)]);
+                        return Loaded::NoPair { left: false };
+                    }
+                    // No draft to hold the text: the session holds it, in
+                    // conflict with the missing file, as an attach builds it.
+                    Err(error) => tracing::warn!(
+                        path,
+                        %error,
+                        "keeping a recovered document as a draft failed; loading it in conflict"
+                    ),
+                }
+            }
+        },
+        Ok(_) => {}
+    }
+    let seed = match seed_read(workspace, path, true) {
+        Ok(seed) => seed,
+        Err(error) => {
+            tracing::warn!(path, %error, "reading a recovered document failed; record kept");
+            return Loaded::Refused(error.into());
+        }
+    };
+    match DocSession::from_recovery(path, seed.disk, seed.unreadable_disk, record) {
+        Ok((mut session, Settled::Merged)) => match record_merge(workspace, &mut session) {
+            Ok(()) => Loaded::Built(Box::new(session), Settled::Merged),
+            Err(error) => {
+                tracing::warn!(
+                    path,
+                    %error,
+                    "the record of a merge at load could not be written; not served"
+                );
+                Loaded::Refused(AttachError::Workspace(error))
+            }
+        },
+        Ok((mut session, Settled::Clean)) => {
+            let st = session
+                .state
+                .get_mut()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Err(error) = remove_settled_pair(workspace, path, &st.text) {
+                tracing::warn!(
+                    path,
+                    %error,
+                    "a pair that settled clean stays: its file is not proven to hold its text"
+                );
+            }
+            Loaded::Built(Box::new(session), Settled::Clean)
+        }
+        Ok((session, settled)) => Loaded::Built(Box::new(session), settled),
+        Err(error) => {
+            tracing::warn!(path, %error, "a document recovery record does not load; kept");
+            Loaded::Refused(AttachError::Task(error))
+        }
+    }
+}
+
+/// Publish the record of `session`, which a load settled on by merging an
+/// outside edit into a text neither the pair nor the file holds, before the
+/// session is served: the merged text over the file it read as its baseline,
+/// at the merge's version, under a new journal id. Until then the text is
+/// in neither, and a crash would lose a text a page may have been served.
+/// The old journal, which the new record's id voids, is removed after. A
+/// publication that is not `Done` is the error, and the session is not
+/// served: after `NotDone` the store holds the old pair, after `Unknown` the
+/// old pair or the new record whole, and a later load settles each on the
+/// same merged text at the same version.
+fn record_merge(workspace: &Workspace, session: &mut DocSession) -> Result<(), ChanError> {
+    let record = session.record_capture();
+    // The flusher's next tick rewrites the record all the same, as it does
+    // every loaded session's.
+    session
+        .state
+        .get_mut()
+        .unwrap_or_else(|error| error.into_inner())
+        .recovery_pending = true;
+    let Some(record) = record else {
+        return Err(ChanError::Io(
+            "a merged session holds no unwritten text to record".into(),
+        ));
+    };
+    recovery::store_reported(workspace, &record).into_result()?;
+    recovery::remove_void_journal(workspace, &session.path);
+    Ok(())
+}
+
+/// Remove `path`'s pair, which a load settled clean on `text`, the text its
+/// file holds, only once the file is proven to hold it on stable storage:
+/// the pair is the only other copy of that text, and the bytes the load read
+/// may be ones chan did not write and nobody has synced. A look at the file
+/// ([`Workspace::look`]) must be present and its bytes, their line ends
+/// normalised as a session normalises them, must be `text`; then that look
+/// is synced as read ([`chan_workspace::LookedFile::sync_as_read`]: the file
+/// through the handle it was read through, its folder and every directory up
+/// to the workspace's root, then a check that the file was not written since
+/// and that its name still holds it), which off Unix does nothing and proves
+/// nothing; then the record goes, its removal `Done`, then the journal. Any
+/// failure is the error, and the pair stays.
+fn remove_settled_pair(workspace: &Workspace, path: &str, text: &str) -> Result<(), ChanError> {
+    let file = match workspace.look(path) {
+        Look::Present(file) => file,
+        Look::Absent(error) | Look::NoLook(error) | Look::CannotBeRead { error, .. } => {
+            return Err(error)
+        }
+    };
+    let holds = match std::str::from_utf8(file.bytes()) {
+        Ok(read) if read.contains('\r') => normalize_lf(read.to_string()) == text,
+        Ok(read) => read == text,
+        Err(_) => false,
+    };
+    if !holds {
+        return Err(ChanError::Io(format!(
+            "{path} does not hold the text its pair settled on"
+        )));
+    }
+    file.sync_as_read()?;
+    recovery::remove_pair(workspace, path)
+}
+
+/// Sweep `path`'s pair, whose record holds nothing a file lacks: the record,
+/// then the journal. Whether the record's removal is `Done`; one that is not
+/// is logged, and the record stays for a later load.
+fn sweep_pair(workspace: &Workspace, path: &str) -> bool {
+    match recovery::remove_pair(workspace, path) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(path, %error, "sweeping a settled document recovery record failed");
+            false
+        }
+    }
+}
+
+/// The load of a pair whose replayed text or baseline a session cannot be
+/// admitted holding: no session is built from it, and its text is kept as
+/// a draft, which removes the pair once the draft is proven. An open that
+/// keeps no draft ([`GoneFiles::Leave`]) leaves the pair, and so does a
+/// draft not proven, which refuses the load: a session an attach built from
+/// the file could write over the pair.
+fn keep_unadmitted(
+    workspace: &Workspace,
+    record: RecoveryRecord,
+    loader: Loader,
+    notices: &Mutex<Vec<KeptNotice>>,
+) -> Loaded {
+    let path = record.path.as_str();
+    if loader == Loader::Open(GoneFiles::Leave) {
+        tracing::warn!(
+            path,
+            "a recovered document's text is past what its record can hold; record left for an \
+             open that keeps it as a draft"
+        );
+        return Loaded::Left;
+    }
+    tracing::warn!(
+        path,
+        "a recovered document's text is past what its record can hold; kept as a draft"
+    );
+    match recovery::keep_as_draft(workspace, &record, &record.authority.content) {
+        Ok(draft) => {
+            tell(notices, vec![KeptNotice::of(draft)]);
+            Loaded::NoPair { left: false }
+        }
+        Err(error) => {
+            tracing::warn!(
+                path,
+                %error,
+                "keeping a recovered document as a draft failed; record kept"
+            );
+            Loaded::Refused(error.into())
+        }
+    }
+}
+
+/// The session an attach builds from `path`'s file, `seed`, where no pair
+/// holds text for one, admitted as any text a session holds: a session
+/// whose record could never be written would hold acknowledged text no
+/// restart can recover. `left` where a settled record whose removal was not
+/// `Done` is still at its name, which the session's first record step
+/// removes.
+fn build_from_file(path: &str, seed: Seed, left: bool) -> Result<DocSession, AttachError> {
+    let Some((text, stat)) = seed.disk else {
+        return Err(AttachError::Workspace(ChanError::NotFound(format!(
+            "not found: {path}"
+        ))));
+    };
+    let mut session = DocSession::new(path, normalize_lf(text), &stat);
+    if !session.record_fits() {
+        return Err(AttachError::RecordTooLarge);
+    }
+    session
+        .state
+        .get_mut()
+        .unwrap_or_else(|error| error.into_inner())
+        .recovery_pending = left;
+    Ok(session)
+}
+
+/// The load of an attach's job ([`load_pair`]): the session the pair
+/// settled on, or the file's where no pair holds text for one. Blocking.
+fn attach_load(
+    ws: &Workspace,
+    path: &str,
+    notices: &Mutex<Vec<KeptNotice>>,
+) -> Result<DocSession, AttachError> {
+    match load_pair(ws, path, Loader::Attach, notices) {
+        Loaded::Refused(error) => Err(error),
+        Loaded::Left => Err(AttachError::Task(
+            "the document's recovery record is left for a later load".into(),
+        )),
+        Loaded::NoPair { left } => build_from_file(path, seed_read(ws, path, false)?, left),
+        Loaded::Built(session, _) => Ok(*session),
+    }
+}
+
+/// The notices of the files a load set aside.
+fn set_aside_notices(aside: &[recovery::UnusableRecord]) -> Vec<KeptNotice> {
+    aside
+        .iter()
+        .map(|aside| KeptNotice::of(aside.notice()))
+        .collect()
+}
+
+/// Add `fresh` to a registry's `notices`, as [`keep_notices`] keeps them: a
+/// load's job tells of what it did before it returns.
+fn tell(notices: &Mutex<Vec<KeptNotice>>, fresh: Vec<KeptNotice>) {
+    if fresh.is_empty() {
+        return;
+    }
+    keep_notices(
+        &mut notices.lock().unwrap_or_else(|error| error.into_inner()),
+        fresh,
+    );
 }
 
 /// Leave `changes` to the document at `path` of `workspace` confirmed and
@@ -3197,7 +3629,7 @@ impl DocRegistry {
             next_attach_id: AtomicU64::new(1),
             freezes: Arc::default(),
             path_locks,
-            notices: Mutex::new(Vec::new()),
+            notices: Arc::default(),
             #[cfg(test)]
             build_gate: Mutex::new(None),
             #[cfg(test)]
@@ -3371,7 +3803,7 @@ impl DocRegistry {
             // last check. The read itself runs outside every other lock (it
             // enforces the editable-text gate, valid UTF-8, and the size
             // cap).
-            let _path = self.path_locks.lock(path).await;
+            let held = self.path_locks.lock(path).await;
             let removed = self
                 .lock_sessions()
                 .get(path)
@@ -3400,24 +3832,20 @@ impl DocRegistry {
             self.wait_at_read_gate().await;
             let ws = Arc::clone(workspace);
             let read_path = path.to_string();
+            let notices = Arc::clone(&self.notices);
             // The session is built where the disk was read, on the pool: a
             // record's merge with the disk and the record's size check are
             // bounded, not cheap, and a worker of the runtime serves sockets.
-            let (built, set_aside) = tokio::task::spawn_blocking(move || {
-                let loaded = recovery::load(&ws, RecoveryKind::Document, &read_path)?;
-                let seed = seed_read(&ws, &read_path, loaded.record)?;
-                Ok::<_, ChanError>((build_attached(&read_path, seed), loaded.aside))
+            // The job owns the path's lock until its last write and hands it
+            // back with the session: a caller dropped meanwhile (a detach
+            // ends the `select!` an attach is awaited in) lets no other load
+            // of the path past the lock while the job can still write.
+            let (_path, built) = tokio::task::spawn_blocking(move || {
+                let built = attach_load(&ws, &read_path, &notices);
+                (held, built)
             })
             .await
-            .map_err(|e| AttachError::Task(e.to_string()))??;
-            if !set_aside.is_empty() {
-                self.keep_notices(
-                    set_aside
-                        .iter()
-                        .map(|aside| KeptNotice::of(aside.notice()))
-                        .collect(),
-                );
-            }
+            .map_err(|e| AttachError::Task(e.to_string()))?;
             let session = built?;
             #[cfg(test)]
             self.wait_at_build_gate().await;
@@ -3462,8 +3890,12 @@ impl DocRegistry {
     /// dirty or conflicted one becomes a detached session (`detached_at`
     /// stamped, so the reaper and the flusher treat it as any other), built
     /// as `from_recovery` settles it, and the flusher's next tick writes or
-    /// removes its record for that state; one that settles clean is not
-    /// kept. A dirty or conflicted record whose file is confirmed gone
+    /// removes its record for that state; a merge's record is written
+    /// before the session is inserted ([`record_merge`]). One that settles
+    /// clean is not kept, and its pair is removed once its file is proven
+    /// synced ([`remove_settled_pair`]). A pair whose text a session cannot
+    /// be admitted holding is kept as a draft ([`keep_unadmitted`]). A dirty
+    /// or conflicted record whose file is confirmed gone
     /// becomes a draft and is removed, so the text is kept where the person
     /// sees it and a new file at the path starts clean (a path that runs
     /// through a file where a directory was is a file that is gone too), or
@@ -3481,7 +3913,12 @@ impl DocRegistry {
     /// record's filesystem work (its read, its file's, a draft, a removal) a
     /// job of the blocking pool: an attach that holds the path while its own
     /// read waits for a thread of the pool gets one, and the load goes on
-    /// once the attach let the path go, finding its session.
+    /// once the attach let the path go, finding its session. The job owns the
+    /// path's lock until its last write and tells of the drafts it kept and
+    /// the files it set aside before it returns, so an open whose task is
+    /// aborted meanwhile lets no other load of the path past the lock while
+    /// the job can still write, and leaves no draft untold. A conflict is told
+    /// of once its session is in the map.
     pub(crate) async fn load_recoveries_with(&self, workspace: &Arc<Workspace>, gone: GoneFiles) {
         let listed = Arc::clone(workspace);
         let paths = match tokio::task::spawn_blocking(move || {
@@ -3499,29 +3936,41 @@ impl DocRegistry {
                 Vec::new()
             }
         };
-        let mut notices = Vec::new();
         for path in paths {
             if self.get(&path).is_some() {
                 continue;
             }
-            let _path = self.path_locks.lock(&path).await;
+            let held = self.path_locks.lock(&path).await;
             if self.get(&path).is_some() {
                 continue;
             }
             let (loading, at) = (Arc::clone(workspace), path.clone());
-            let loaded =
-                match tokio::task::spawn_blocking(move || load_recovery(&loading, &at, gone)).await
-                {
-                    Ok(loaded) => loaded,
-                    Err(error) => {
-                        tracing::warn!(path, %error, "loading a document recovery record failed");
-                        continue;
-                    }
-                };
-            if let Some(session) = loaded.session {
-                self.lock_sessions().insert(path, Arc::new(session));
+            let notices = Arc::clone(&self.notices);
+            let (_path, session) = match tokio::task::spawn_blocking(move || {
+                let session = load_recovery(&loading, &at, gone, &notices);
+                (held, session)
+            })
+            .await
+            {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    tracing::warn!(path, %error, "loading a document recovery record failed");
+                    continue;
+                }
+            };
+            let Some(session) = session else {
+                continue;
+            };
+            // Told once its session is in the map: the notice of a conflict
+            // no session holds ends at the next read of the notices.
+            let conflict = session.conflict_baseline();
+            self.lock_sessions().insert(path.clone(), Arc::new(session));
+            if let Some(baseline) = conflict {
+                self.keep_notices(vec![KeptNotice {
+                    notice: RecoveryNotice::Conflict { path },
+                    conflict_baseline: Some(baseline),
+                }]);
             }
-            notices.extend(loaded.notice);
         }
         let looked_at = Arc::clone(workspace);
         if let Ok(unusable) = tokio::task::spawn_blocking(move || {
@@ -3529,19 +3978,12 @@ impl DocRegistry {
         })
         .await
         {
-            notices.extend(unusable.iter().map(|aside| KeptNotice::of(aside.notice())));
+            self.keep_notices(set_aside_notices(&unusable));
         }
-        self.keep_notices(notices);
     }
 
     fn keep_notices(&self, notices: Vec<KeptNotice>) {
-        keep_notices(
-            &mut self
-                .notices
-                .lock()
-                .unwrap_or_else(|error| error.into_inner()),
-            notices,
-        );
+        tell(&self.notices, notices);
     }
 
     /// Register an attachment on `session` and enqueue its catch-up.
@@ -4097,131 +4539,27 @@ impl Drop for Leaving {
     }
 }
 
-/// What the load of one record keeps: the session it became, if any, and
-/// what the person is told of it.
-#[derive(Default)]
-struct LoadedRecovery {
-    session: Option<DocSession>,
-    notice: Option<KeptNotice>,
-}
-
-impl LoadedRecovery {
-    fn told(notice: KeptNotice) -> Self {
-        Self {
-            session: None,
-            notice: Some(notice),
+/// [`DocRegistry::load_recoveries_with`] for one path, in the job that owns
+/// its lock, on the blocking pool ([`load_pair`]): the session of a pair that
+/// holds text its file lacks, detached. A pair that settles clean builds
+/// nothing and is removed. The drafts it keeps and the files it sets aside
+/// are told of in `notices` before it returns. The session it builds is the
+/// caller's to insert, under the same lock.
+fn load_recovery(
+    workspace: &Arc<Workspace>,
+    path: &str,
+    gone: GoneFiles,
+    notices: &Mutex<Vec<KeptNotice>>,
+) -> Option<DocSession> {
+    match load_pair(workspace, path, Loader::Open(gone), notices) {
+        Loaded::Refused(_) | Loaded::Left | Loaded::NoPair { .. } => None,
+        Loaded::Built(_, Settled::Clean) => None,
+        Loaded::Built(session, Settled::Held | Settled::Merged) => {
+            session
+                .detached_at
+                .store(now_unix_millis(), Ordering::Relaxed);
+            Some(*session)
         }
-    }
-}
-
-/// [`DocRegistry::load_recoveries_with`] for one path, under its lock, on the
-/// blocking pool: the record's and its file's reads, a draft for a gone file,
-/// a settled record's removal. The session it builds is the caller's to
-/// insert, under the same lock.
-fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> LoadedRecovery {
-    // What this sets aside is told of by the listing of every file set
-    // aside, once every path is loaded.
-    let loaded = match recovery::load(workspace, RecoveryKind::Document, path) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            tracing::warn!(
-                path,
-                %error,
-                "a document recovery record cannot be loaded; left for a later open"
-            );
-            return LoadedRecovery::default();
-        }
-    };
-    let Some(record) = loaded.record else {
-        if loaded.skipped {
-            sweep_record(workspace, RecoveryKind::Document, path);
-        }
-        return LoadedRecovery::default();
-    };
-    if matches!(
-        record.lifecycle,
-        RecoveryState::Clean | RecoveryState::Removed
-    ) {
-        sweep_record(workspace, RecoveryKind::Document, path);
-        return LoadedRecovery::default();
-    }
-    // Only a file the workspace confirms missing, or whose path runs
-    // through a file where a directory was, frees its path into a draft.
-    // One that cannot be looked at keeps its record for a later open; a
-    // directory or a special file at the path loads in conflict with it,
-    // as an attach would build it.
-    match recovery::classify_recorded_file(workspace, path) {
-        Err(error) => {
-            tracing::warn!(
-                path,
-                %error,
-                "the file of a document recovery record cannot be checked; record kept"
-            );
-            return LoadedRecovery::default();
-        }
-        Ok(WorkspacePath::Missing) if gone == GoneFiles::Leave => {
-            tracing::info!(
-                path,
-                "the file of a document recovery record is gone; record left for an open \
-                 that keeps it as a draft"
-            );
-            return LoadedRecovery::default();
-        }
-        Ok(WorkspacePath::Missing) => {
-            // The text the person last had: the journal replayed over the
-            // record, where it replayed a change.
-            let text = match loaded.head.as_ref().map(|head| &head.text) {
-                Some(changes::Effect::Changed(applied)) => applied.text.as_str(),
-                _ => record.authority.content.as_str(),
-            };
-            match recovery::keep_as_draft(workspace, &record, text) {
-                Ok(draft) => return LoadedRecovery::told(KeptNotice::of(draft)),
-                // No draft to hold the text: the session holds it, in
-                // conflict with the missing file, as an attach would build it.
-                Err(error) => tracing::warn!(
-                    path,
-                    %error,
-                    "keeping a recovered document as a draft failed; loading it in conflict"
-                ),
-            }
-        }
-        Ok(_) => {}
-    }
-    let seed = match seed_read(workspace, path, Some(record)) {
-        Ok(seed) => seed,
-        Err(error) => {
-            tracing::warn!(path, %error, "reading a recovered document failed; record kept");
-            return LoadedRecovery::default();
-        }
-    };
-    let record = seed.recovery.expect("the record was read");
-    let session = match DocSession::from_recovery(path, seed.disk, seed.unreadable_disk, record) {
-        Ok(session) => session,
-        Err(error) => {
-            tracing::warn!(path, %error, "a document recovery record does not load; kept");
-            return LoadedRecovery::default();
-        }
-    };
-    let settled = match &session.lock_state().session_state {
-        SessionState::Clean => None,
-        SessionState::Conflicted(conflict) => Some(Some(conflict.baseline_version)),
-        _ => Some(None),
-    };
-    let Some(conflict_baseline) = settled else {
-        sweep_record(workspace, RecoveryKind::Document, path);
-        return LoadedRecovery::default();
-    };
-    session
-        .detached_at
-        .store(now_unix_millis(), Ordering::Relaxed);
-    LoadedRecovery {
-        session: Some(session),
-        notice: conflict_baseline.map(|baseline| KeptNotice {
-            notice: RecoveryNotice::Conflict {
-                path: path.to_string(),
-            },
-            conflict_baseline: Some(baseline),
-        }),
     }
 }
 
@@ -12550,5 +12888,1177 @@ mod tests {
         let record: Value =
             serde_json::from_slice(&std::fs::read(sidecar_record(&fx, "a.md")).unwrap()).unwrap();
         assert_eq!(record["authority"], "alpha local\nbeta\ngamma disk\n");
+    }
+
+    // ---- the load of a pair: its job, its lock, what it tells ------------
+
+    mod pair_load {
+        use super::*;
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+
+        /// A journal id no record of these tests names.
+        const OTHER_ID: &str = "fedcba9876543210fedcba9876543210";
+
+        /// A hold on the first reach of one stage of a record store's
+        /// durable operations: the stage says it is there and waits for its
+        /// release, within ten seconds, so a test that never releases it
+        /// still ends. Every later reach passes. From the hold on, the reads
+        /// of one file of the store are counted.
+        struct StageHold {
+            entered: std::sync::mpsc::Receiver<()>,
+            release: std::sync::mpsc::Sender<()>,
+            reads: Arc<AtomicUsize>,
+            _observing: stages::Observing,
+        }
+
+        impl StageHold {
+            /// Hold the first reach of `stage` named `rel` in `fx`'s record
+            /// store, and count the reads of `read` from then on.
+            fn new(fx: &Fixture, stage: Stage, rel: &'static str, read: &'static str) -> Self {
+                let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+                let (entered_tx, entered) = std::sync::mpsc::channel();
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let (entered_tx, released) = (Mutex::new(entered_tx), Mutex::new(released));
+                let held = AtomicBool::new(false);
+                let reads = Arc::new(AtomicUsize::new(0));
+                let counted = Arc::clone(&reads);
+                let observing = stages::observe(move |at, named, reached| {
+                    if at != root.as_path() {
+                        return Ok(());
+                    }
+                    if reached == Stage::ReadOpen && named == read && held.load(Ordering::SeqCst) {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if reached == stage && named == rel && !held.swap(true, Ordering::SeqCst) {
+                        let _ = entered_tx.lock().unwrap().send(());
+                        let _ = released
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10));
+                    }
+                    Ok(())
+                });
+                Self {
+                    entered,
+                    release,
+                    reads,
+                    _observing: observing,
+                }
+            }
+
+            /// Whether the stage was reached within ten seconds. It blocks
+            /// the calling worker, so a test that uses it runs on a
+            /// multi-threaded runtime.
+            fn entered(&self) -> bool {
+                tokio::task::block_in_place(|| {
+                    self.entered.recv_timeout(Duration::from_secs(10)).is_ok()
+                })
+            }
+
+            /// How many reads of the counted file opened since the hold.
+            fn reads(&self) -> usize {
+                self.reads.load(Ordering::SeqCst)
+            }
+
+            fn release(&self) {
+                let _ = self.release.send(());
+            }
+        }
+
+        /// Where `path`'s journal is in `fx`'s record store.
+        fn journal_file(fx: &Fixture, path: &str) -> std::path::PathBuf {
+            fx.workspace
+                .paths()
+                .editor_sessions
+                .join(format!("v1/documents/{path}.journal"))
+        }
+
+        /// Put `bytes` at `path`'s journal's name in `fx`'s record store, as
+        /// the journal's writer does.
+        fn put_journal(fx: &Fixture, path: &str, bytes: &[u8]) {
+            let made = fx
+                .workspace
+                .editor_sessions()
+                .unwrap()
+                .create_exclusive(&format!("v1/documents/{path}.journal"), bytes);
+            assert!(
+                matches!(made, chan_workspace::sidecar_store::Outcome::Done(_)),
+                "{made:?}"
+            );
+        }
+
+        /// The text an attach of `path` through `registry` serves, or why it
+        /// was refused.
+        fn attach_task(
+            registry: &Arc<DocRegistry>,
+            workspace: &Arc<Workspace>,
+            path: &'static str,
+            window: &'static str,
+        ) -> tokio::task::JoinHandle<Result<String, String>> {
+            let (registry, workspace) = (Arc::clone(registry), Arc::clone(workspace));
+            tokio::spawn(async move {
+                registry
+                    .attach(&workspace, path, window, None)
+                    .await
+                    .map(|handle| handle.session().authority_view().0)
+                    .map_err(|error| error.to_string())
+            })
+        }
+
+        /// A load of `a.md` in `fx` that `start` spawns is held in its job at
+        /// `hold` and its caller cancelled. A second attach of the path does
+        /// not pass the path's lock while that job runs and makes no read of
+        /// the store meanwhile. Answers what the second attach serves once the
+        /// job is released.
+        async fn a_second_attach_once_a_cancelled_loads_job_ends(
+            fx: &Fixture,
+            hold: StageHold,
+            start: impl FnOnce(Arc<DocRegistry>, Arc<Workspace>) -> tokio::task::JoinHandle<()>,
+        ) -> Result<String, String> {
+            let restarted = Arc::new(DocRegistry::new());
+            let first = start(Arc::clone(&restarted), Arc::clone(&fx.workspace));
+            assert!(hold.entered(), "the first load's job reached the hold");
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            let second = attach_task(&restarted, &fx.workspace, "a.md", "w-second");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let meanwhile = (second.is_finished(), hold.reads());
+            hold.release();
+            let served = tokio::time::timeout(GATE_BOUND, second)
+                .await
+                .expect("the second attach ended")
+                .unwrap();
+            assert_eq!(
+                meanwhile,
+                (false, 0),
+                "(finished, store reads) of the second attach while the first load's job ran"
+            );
+            served
+        }
+
+        /// A dirty record of `a.md` with a void journal beside it, and a
+        /// hold of a load's job at that journal's removal.
+        async fn a_pair_with_a_void_journal(fx: &Fixture) -> StageHold {
+            leave_dirty_record(fx, "a.md", json!([5, [0, "Y"]])).await;
+            put_journal(fx, "a.md", &journal::start(OTHER_ID, 1).unwrap());
+            StageHold::new(
+                fx,
+                Stage::Unlink,
+                "v1/documents/a.md.journal",
+                "v1/documents/a.md.json",
+            )
+        }
+
+        fn spawn_attach(
+            registry: Arc<DocRegistry>,
+            workspace: Arc<Workspace>,
+        ) -> tokio::task::JoinHandle<()> {
+            tokio::spawn(async move {
+                let _ = registry.attach(&workspace, "a.md", "w-first", None).await;
+            })
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_cancelled_attachs_job_holds_its_paths_lock_until_its_last_write() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let hold = a_pair_with_a_void_journal(&fx).await;
+            let served =
+                a_second_attach_once_a_cancelled_loads_job_ends(&fx, hold, spawn_attach).await;
+            assert_eq!(served.as_deref(), Ok("helloY"));
+            assert!(
+                !journal_file(&fx, "a.md").exists(),
+                "the first load's job removed the void journal"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_cancelled_opens_job_holds_its_paths_lock_until_its_last_write() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let hold = a_pair_with_a_void_journal(&fx).await;
+            let served = a_second_attach_once_a_cancelled_loads_job_ends(
+                &fx,
+                hold,
+                |registry, workspace| {
+                    tokio::spawn(async move { registry.load_recoveries(&workspace).await })
+                },
+            )
+            .await;
+            assert_eq!(served.as_deref(), Ok("helloY"));
+            assert!(
+                !journal_file(&fx, "a.md").exists(),
+                "the first load's job removed the void journal"
+            );
+        }
+
+        /// An attach held in its job before the publication of its merge's
+        /// record, its caller cancelled: the second attach waits for that
+        /// job, then serves what it published, at the merge's version.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_cancelled_attach_held_at_its_merges_record_holds_its_paths_lock() {
+            let fx = fixture(&[("a.md", MERGE_DISK)]);
+            put_merge_pair(&fx, "a.md");
+            let hold = StageHold::new(
+                &fx,
+                Stage::PublishStart,
+                "v1/documents/a.md.json",
+                "v1/documents/a.md.json",
+            );
+            let served =
+                a_second_attach_once_a_cancelled_loads_job_ends(&fx, hold, spawn_attach).await;
+            assert_eq!(served.as_deref(), Ok(MERGED));
+            assert_eq!(
+                record_on_disk(&fx, "a.md"),
+                (
+                    Some(MERGED.to_string()),
+                    Some(MERGE_DISK.to_string()),
+                    Some(3)
+                ),
+                "the first load's job published the merge's record"
+            );
+        }
+
+        /// A load whose caller is cancelled after its job kept a gone file's
+        /// text as a draft tells of that draft all the same: the next load
+        /// finds no pair to tell of.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_draft_kept_by_a_load_whose_caller_is_cancelled_is_told_of() {
+            let fx = fixture(&[("a.md", "hello")]);
+            leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            let hold = StageHold::new(
+                &fx,
+                Stage::Unlink,
+                "v1/documents/a.md.json",
+                "v1/documents/a.md.json",
+            );
+            let restarted = Arc::new(DocRegistry::new());
+            let loader = {
+                let (registry, workspace) = (Arc::clone(&restarted), Arc::clone(&fx.workspace));
+                tokio::spawn(async move { registry.load_recoveries(&workspace).await })
+            };
+            assert!(
+                hold.entered(),
+                "the load's job reached the record's removal after the draft"
+            );
+            loader.abort();
+            assert!(loader.await.unwrap_err().is_cancelled());
+            hold.release();
+            let ended = tokio::time::timeout(GATE_BOUND, restarted.path_locks().lock("a.md")).await;
+            assert!(ended.is_ok(), "the load's job let its path go");
+            drop(ended);
+            let notices = restarted.recovery_notices();
+            assert!(
+                matches!(
+                    notices.as_slice(),
+                    [RecoveryNotice::Draft { path, draft, .. }]
+                        if path == "a.md" && draft == "recovered-a.md"
+                ),
+                "{notices:?}"
+            );
+        }
+
+        /// The id of the journal the records of these tests name.
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+
+        /// A document's record of `path` at version 1 holding `authority`
+        /// over `baseline`, under `write_budget`, in `lifecycle`, naming the
+        /// journal [`ID`].
+        fn record_of(
+            path: &str,
+            authority: &str,
+            baseline: &str,
+            write_budget: u64,
+            lifecycle: RecoveryState,
+        ) -> RecoveryRecord {
+            RecoveryRecord::new(
+                RecoveryKind::Document,
+                path.to_string(),
+                RecoveryAuthority {
+                    content: authority.to_string(),
+                    version: 1,
+                    write_budget,
+                    flushed_mtime_ns: None,
+                },
+                RecoveryBaseline {
+                    content: baseline.to_string(),
+                    content_hash: content_hash(baseline),
+                    mtime_ns: None,
+                    authority_version: 0,
+                },
+                lifecycle,
+            )
+            .with_journal(ID.to_string())
+        }
+
+        /// The lifecycle of a record at `version` in conflict with a file
+        /// holding `disk`, over `baseline`.
+        fn conflicted(baseline: &str, disk: &str, version: u64) -> RecoveryState {
+            RecoveryState::Conflicted {
+                conflict: RecoveryConflict {
+                    id: "doc-7".to_string(),
+                    baseline_version: content_hash(baseline),
+                    disk_version: content_hash(disk),
+                    authority_version: version,
+                    disk_mtime_ns: None,
+                },
+            }
+        }
+
+        /// The journal of `record`, one batch for each of `texts` in turn,
+        /// and where each batch's frame starts.
+        fn journal_of(record: &RecoveryRecord, texts: &[&str]) -> (Vec<u8>, Vec<usize>) {
+            let version = record.authority.version;
+            let mut bytes = journal::start(ID, version).unwrap();
+            let mut starts = Vec::new();
+            let mut previous = record.authority.content.clone();
+            for (n, next) in texts.iter().enumerate() {
+                starts.push(bytes.len());
+                let update = UpdateJson {
+                    client_id: format!("c{n}"),
+                    changes: changes::replace_diff(&previous, next),
+                };
+                bytes.extend(journal::batch_frame(version + n as u64, &[update], next).unwrap());
+                previous = next.to_string();
+            }
+            (bytes, starts)
+        }
+
+        /// Put `record` and, beside it, `journal` in `fx`'s record store, as
+        /// their writers do.
+        fn put_pair(fx: &Fixture, record: &RecoveryRecord, journal: Option<&[u8]>) {
+            let stored = recovery::store_reported(&fx.workspace, record);
+            assert!(
+                matches!(stored, chan_workspace::sidecar_store::Outcome::Done(())),
+                "{stored:?}"
+            );
+            if let Some(bytes) = journal {
+                put_journal(fx, &record.path, bytes);
+            }
+        }
+
+        /// Whether `path`'s record and its journal are at their names.
+        fn pair_at(fx: &Fixture, path: &str) -> (bool, bool) {
+            (
+                sidecar_record(fx, path).exists(),
+                journal_file(fx, path).exists(),
+            )
+        }
+
+        /// Fail the first reach of `stage` named `rel` in `fx`'s record
+        /// store, counting the failures.
+        fn fail_stage(
+            fx: &Fixture,
+            stage: Stage,
+            rel: &'static str,
+        ) -> (stages::Observing, Arc<AtomicUsize>) {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let fired = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&fired);
+            let observing = stages::observe(move |at, named, reached| {
+                if at == root.as_path()
+                    && named == rel
+                    && reached == stage
+                    && seen.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    return Err(std::io::Error::other("injected failure"));
+                }
+                Ok(())
+            });
+            (observing, fired)
+        }
+
+        /// What an attach of `path` through `registry` answers: the text it
+        /// serves, or its refusal, `not found` for a file that is gone.
+        async fn attached_text(
+            registry: &Arc<DocRegistry>,
+            workspace: &Arc<Workspace>,
+            path: &str,
+        ) -> Result<String, String> {
+            match registry.attach(workspace, path, "w1", None).await {
+                Ok(handle) => Ok(handle.session().authority_view().0),
+                Err(AttachError::Workspace(ChanError::NotFound(_))) => Err("not found".into()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+
+        /// The session of `path` an attach through `registry` builds, or the
+        /// open's, which it loads.
+        async fn loaded(
+            fx: &Fixture,
+            registry: &Arc<DocRegistry>,
+            path: &str,
+            open: bool,
+        ) -> Arc<DocSession> {
+            if open {
+                load_on_blocking(registry, &fx.workspace).await;
+                return registry.get(path).expect("the open loads the pair");
+            }
+            let handle = registry
+                .attach(&fx.workspace, path, "w1", None)
+                .await
+                .expect("the pair attaches");
+            Arc::clone(handle.session())
+        }
+
+        /// The names of the files set aside for documents in `fx`'s store.
+        fn set_aside(fx: &Fixture) -> Vec<String> {
+            let dir = fx
+                .workspace
+                .paths()
+                .editor_sessions
+                .join("unusable/documents");
+            match std::fs::read_dir(dir) {
+                Ok(entries) => entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect(),
+                Err(_) => Vec::new(),
+            }
+        }
+
+        /// A journal whose last frame is torn loads every batch before it,
+        /// at an attach and at an open, and sets nothing aside and tells of
+        /// nothing.
+        #[tokio::test]
+        async fn a_journal_with_a_torn_end_loads_every_batch_before_it_and_tells_nothing() {
+            for open in [false, true] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let record = record_of(
+                    "a.md",
+                    "hello",
+                    "hello",
+                    TEXT_WRITE_LIMIT,
+                    RecoveryState::Dirty,
+                );
+                let (journal, starts) = journal_of(&record, &["hello!", "hello!!", "hello!!!"]);
+                put_pair(&fx, &record, Some(&journal[..starts[2] + 5]));
+                let registry = Arc::new(DocRegistry::new());
+                let session = loaded(&fx, &registry, "a.md", open).await;
+                let (text, version) = {
+                    let st = session.lock_state();
+                    (st.text.clone(), st.version)
+                };
+                assert_eq!((text.as_str(), version), ("hello!!", 3), "open: {open}");
+                assert_eq!(
+                    (registry.recovery_notices(), set_aside(&fx)),
+                    (Vec::new(), Vec::<String>::new()),
+                    "open: {open}"
+                );
+            }
+        }
+
+        /// A 3 MiB document's record with a small batch after it, whose text
+        /// is past the hashed limit and carries no hash: an attach serves the
+        /// batch's text and sets nothing aside.
+        #[tokio::test]
+        async fn a_3_mib_documents_pair_with_a_small_batch_serves_the_batch() {
+            let text = format!("{}\n", "a".repeat(3 * 1024 * 1024 - 1));
+            let edited = format!("b{}", &text[1..]);
+            let fx = fixture(&[]);
+            std::fs::write(fx.root.path().join("a.md"), &text).unwrap();
+            let budget = semantic_write_budget(Some(text.len() as u64));
+            let record = record_of("a.md", &text, &text, budget, RecoveryState::Dirty);
+            let (journal, _) = journal_of(&record, &[edited.as_str()]);
+            put_pair(&fx, &record, Some(&journal));
+            let registry = Arc::new(DocRegistry::new());
+            let session = loaded(&fx, &registry, "a.md", false).await;
+            let (served, version) = {
+                let st = session.lock_state();
+                (st.text == edited, st.version)
+            };
+            assert_eq!((served, version), (true, 2), "(the batch's text, version)");
+            assert_eq!(
+                (registry.recovery_notices(), set_aside(&fx)),
+                (Vec::new(), Vec::<String>::new())
+            );
+        }
+
+        /// A conflicted record with two batches after it attaches in conflict
+        /// at the head's version: its text the head's, its conflict naming
+        /// that version, the record's baseline and the file, which is left as
+        /// it is.
+        #[tokio::test]
+        async fn a_conflicted_pair_attaches_in_conflict_at_the_heads_version() {
+            let fx = fixture(&[("a.md", "one disk\n")]);
+            let record = record_of(
+                "a.md",
+                "one local\n",
+                "one\n",
+                TEXT_WRITE_LIMIT,
+                conflicted("one\n", "one disk\n", 1),
+            );
+            let (journal, _) = journal_of(&record, &["one local!\n", "one local!!\n"]);
+            put_pair(&fx, &record, Some(&journal));
+            let registry = Arc::new(DocRegistry::new());
+            let mut handle = registry
+                .attach(&fx.workspace, "a.md", "w1", None)
+                .await
+                .expect("the pair attaches");
+            let snapshot = drain(&mut handle.take_frames()).remove(0);
+            let conflict = match &handle.session().lock_state().session_state {
+                SessionState::Conflicted(conflict) => Some((
+                    conflict.authority_version,
+                    conflict.baseline_version,
+                    conflict.disk_version,
+                )),
+                _ => None,
+            };
+            assert_eq!(
+                (
+                    snapshot["doc"].as_str(),
+                    snapshot["version"].as_u64(),
+                    snapshot["conflicted"].as_bool()
+                ),
+                (Some("one local!!\n"), Some(3), Some(true)),
+                "{snapshot}"
+            );
+            assert_eq!(
+                conflict,
+                Some((3, content_hash("one\n"), content_hash("one disk\n")))
+            );
+            assert_eq!(fx.workspace.read_text("a.md").unwrap(), "one disk\n");
+        }
+
+        /// A record the previous release wrote, which names no journal and
+        /// holds no intent, loads as before, at an attach and at an open: its
+        /// text, at its version, dirty over its baseline.
+        #[tokio::test]
+        async fn a_record_the_previous_release_wrote_loads_as_before() {
+            for open in [false, true] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let written = json!({
+                    "format": 1, "kind": "document", "path": "a.md",
+                    "authority": "helloY", "authority_version": 1,
+                    "write_budget": TEXT_WRITE_LIMIT, "flushed_mtime_ns": null,
+                    "baseline": {"content": "hello", "content_hash": content_hash("hello"),
+                                 "mtime_ns": null, "authority_version": 0},
+                    "lifecycle": {"state": "dirty"},
+                });
+                fx.workspace
+                    .editor_sessions()
+                    .unwrap()
+                    .write_atomic_stream(
+                        "v1/documents/a.md.json",
+                        chan_workspace::AtomicWriteKind::Bytes,
+                        |sink| sink.write_chunk(written.to_string().as_bytes()),
+                    )
+                    .unwrap();
+                let registry = Arc::new(DocRegistry::new());
+                let session = loaded(&fx, &registry, "a.md", open).await;
+                let st = session.lock_state();
+                assert_eq!(
+                    (st.text.as_str(), st.version, st.session_state.is_dirty()),
+                    ("helloY", 1, true),
+                    "open: {open}"
+                );
+            }
+        }
+
+        /// A clean record and a removed one hold nothing a file lacks: the
+        /// open and an attach each sweep it, record and journal, build
+        /// nothing from it and tell of nothing. Over a file that is gone the
+        /// attach answers not found, and over a present one it opens from the
+        /// file.
+        #[tokio::test]
+        async fn a_clean_or_removed_record_is_swept_by_both_loaders_and_built_from_by_neither() {
+            for state in [RecoveryState::Clean, RecoveryState::Removed] {
+                for present in [true, false] {
+                    for open in [true, false] {
+                        let label = format!("{state:?}, file present: {present}, open: {open}");
+                        let files: &[(&str, &str)] = if present {
+                            &[("a.md", "file text")]
+                        } else {
+                            &[]
+                        };
+                        let fx = fixture(files);
+                        let record = record_of(
+                            "a.md",
+                            "record text",
+                            "record text",
+                            TEXT_WRITE_LIMIT,
+                            state.clone(),
+                        );
+                        let (journal, _) = journal_of(&record, &["record text!"]);
+                        put_pair(&fx, &record, Some(&journal));
+                        let registry = Arc::new(DocRegistry::new());
+                        let served = if open {
+                            load_on_blocking(&registry, &fx.workspace).await;
+                            registry
+                                .get("a.md")
+                                .map(|session| session.authority_view().0)
+                                .ok_or_else(|| "no session".to_string())
+                        } else {
+                            attached_text(&registry, &fx.workspace, "a.md").await
+                        };
+                        let expected = match (open, present) {
+                            (true, _) => Err("no session".to_string()),
+                            (false, true) => Ok("file text".to_string()),
+                            (false, false) => Err("not found".to_string()),
+                        };
+                        assert_eq!(served, expected, "{label}");
+                        assert_eq!(
+                            pair_at(&fx, "a.md"),
+                            (false, false),
+                            "{label}: the pair is swept"
+                        );
+                        assert_eq!(registry.recovery_notices(), Vec::new(), "{label}");
+                    }
+                }
+            }
+        }
+
+        /// A clean record whose removal fails at an attach: over a present
+        /// file the attach opens from it and the flusher's next tick removes
+        /// the record; over a file that is gone it answers not found and the
+        /// record is left.
+        #[tokio::test]
+        async fn a_clean_record_whose_sweep_fails_at_an_attach_is_left_for_the_tick() {
+            for present in [true, false] {
+                let files: &[(&str, &str)] = if present {
+                    &[("a.md", "file text")]
+                } else {
+                    &[]
+                };
+                let fx = fixture(files);
+                let record = record_of(
+                    "a.md",
+                    "record text",
+                    "record text",
+                    TEXT_WRITE_LIMIT,
+                    RecoveryState::Clean,
+                );
+                put_pair(&fx, &record, None);
+                let (failing, fired) = fail_stage(&fx, Stage::Unlink, "v1/documents/a.md.json");
+                let registry = Arc::new(DocRegistry::new());
+                let served = attached_text(&registry, &fx.workspace, "a.md").await;
+                drop(failing);
+                assert_eq!(
+                    fired.load(Ordering::SeqCst),
+                    1,
+                    "present: {present}: the hook fired"
+                );
+                assert!(
+                    sidecar_record(&fx, "a.md").exists(),
+                    "present: {present}: the record whose removal failed is left"
+                );
+                if !present {
+                    assert_eq!(served, Err("not found".to_string()));
+                    continue;
+                }
+                assert_eq!(served, Ok("file text".to_string()));
+                registry.flush_pass(&fx.workspace, &fx.self_writes).await;
+                assert!(
+                    !sidecar_record(&fx, "a.md").exists(),
+                    "the flusher's tick removes the record"
+                );
+            }
+        }
+
+        /// A merge at load whose result and the file it takes as its baseline
+        /// are past what a record can hold, in its worst shape, though within
+        /// the file's write budget, is not taken: the record enters the
+        /// conflict with the file, and the attach succeeds.
+        #[tokio::test]
+        async fn a_load_time_merge_that_is_not_admitted_enters_the_conflict() {
+            let disk = format!("{}\na\nb\n", "\u{1}".repeat(4608 * 1024));
+            let fx = fixture(&[]);
+            std::fs::write(fx.root.path().join("a.md"), &disk).unwrap();
+            let record = record_of(
+                "a.md",
+                "a\n",
+                "a\nb\n",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            put_pair(&fx, &record, None);
+            let registry = Arc::new(DocRegistry::new());
+            let mut handle = registry
+                .attach(&fx.workspace, "a.md", "w1", None)
+                .await
+                .expect("the attach succeeds");
+            let snapshot = drain(&mut handle.take_frames()).remove(0);
+            assert_eq!(
+                (
+                    snapshot["doc"].as_str().map(str::len),
+                    snapshot["conflicted"].as_bool()
+                ),
+                (Some(2), Some(true)),
+                "(the served text's length, conflicted)"
+            );
+            assert_eq!(handle.session().authority_view().0, "a\n");
+            assert!(
+                std::fs::read_to_string(fx.root.path().join("a.md")).unwrap() == disk,
+                "the file is left"
+            );
+        }
+
+        /// A file a session would be built from with no pair, whose record
+        /// would not fit in its worst shape, refuses the attach
+        /// `RecordTooLarge`: with no record, and after a sweep of a clean
+        /// record beside it.
+        #[tokio::test]
+        async fn an_attach_refuses_a_file_it_cannot_admit_with_no_record_or_after_a_sweep() {
+            let text = "\u{1}".repeat(5 * 1024 * 1024);
+            for swept in [false, true] {
+                let fx = fixture(&[]);
+                std::fs::write(fx.root.path().join("big.md"), &text).unwrap();
+                if swept {
+                    let record =
+                        record_of("big.md", "c", "c", TEXT_WRITE_LIMIT, RecoveryState::Clean);
+                    put_pair(&fx, &record, None);
+                }
+                let registry = Arc::new(DocRegistry::new());
+                let refused = registry.attach(&fx.workspace, "big.md", "w1", None).await;
+                assert!(
+                    matches!(refused, Err(AttachError::RecordTooLarge)),
+                    "swept: {swept}: {:?}",
+                    refused.err()
+                );
+                assert!(registry.get("big.md").is_none(), "swept: {swept}");
+                assert!(
+                    !sidecar_record(&fx, "big.md").exists(),
+                    "swept: {swept}: no record is left"
+                );
+            }
+        }
+
+        /// A loaded record whose text, or whose baseline, a record holding it
+        /// over itself could not fit in its worst shape: no session is built
+        /// from it, its text is kept as a draft, the pair goes once the draft
+        /// is proven, and the attach opens from the file.
+        #[tokio::test]
+        async fn a_pair_whose_text_or_baseline_is_not_admitted_is_kept_as_a_draft() {
+            // Each quote escapes to two bytes, so one copy fits the record and
+            // two do not.
+            let big = "\"".repeat(13 * 1024 * 1024);
+            for (label, authority, baseline) in [
+                ("text", big.as_str(), "disk"),
+                ("baseline", "disk!", big.as_str()),
+            ] {
+                let fx = fixture(&[("a.md", "disk")]);
+                let record = record_of(
+                    "a.md",
+                    authority,
+                    baseline,
+                    14 * 1024 * 1024,
+                    RecoveryState::Dirty,
+                );
+                put_pair(&fx, &record, None);
+                let registry = Arc::new(DocRegistry::new());
+                let served = attached_text(&registry, &fx.workspace, "a.md").await;
+                assert!(
+                    served.as_deref() == Ok("disk"),
+                    "{label}: built from the file, not {:?}",
+                    served.map(|text| text.len())
+                );
+                let notices = registry.recovery_notices();
+                let [RecoveryNotice::Draft { path, draft, .. }] = notices.as_slice() else {
+                    panic!("{label}: one draft notice: {notices:?}");
+                };
+                let kept =
+                    std::fs::read_to_string(fx.workspace.drafts_dir().join(draft).join("draft.md"))
+                        .unwrap();
+                assert_eq!(
+                    (path.as_str(), kept == authority),
+                    ("a.md", true),
+                    "{label}"
+                );
+                assert_eq!(
+                    pair_at(&fx, "a.md"),
+                    (false, false),
+                    "{label}: the pair goes"
+                );
+            }
+        }
+
+        /// A pair that settles clean, its file holding its text, takes the
+        /// file's write budget: a record of a 4 MiB budget over a 3 MiB file
+        /// attaches with the 3 MiB file's, so a push past the file's size is
+        /// refused rather than acknowledged and never written.
+        #[tokio::test]
+        async fn a_pair_that_settles_clean_takes_its_files_write_budget() {
+            let text = format!("{}\n", "a".repeat(3 * 1024 * 1024 - 1));
+            let fx = fixture(&[]);
+            std::fs::write(fx.root.path().join("a.md"), &text).unwrap();
+            let record = record_of("a.md", &text, "base", 4 * 1024 * 1024, RecoveryState::Dirty);
+            put_pair(&fx, &record, None);
+            let registry = Arc::new(DocRegistry::new());
+            let handle = registry
+                .attach(&fx.workspace, "a.md", "w1", None)
+                .await
+                .expect("the pair attaches");
+            let (budget, clean, version) = {
+                let st = handle.session().lock_state();
+                (
+                    st.write_budget,
+                    matches!(st.session_state, SessionState::Clean),
+                    st.version,
+                )
+            };
+            assert_eq!(
+                (budget, clean),
+                (semantic_write_budget(Some(text.len() as u64)), true),
+                "(write budget, clean)"
+            );
+            let grown = handle.push(
+                version,
+                None,
+                vec![update("c1", json!([text.len(), [0, "x"]]))],
+            );
+            assert!(grown.is_err(), "a push past the file's size is refused");
+        }
+
+        /// The record base, the file and the merged text of a pair whose
+        /// replayed head ([`put_merge_pair`]) merges with the file into a text
+        /// neither holds.
+        const MERGE_BASE: &str = "alpha\nbeta\ngamma\n";
+        const MERGE_DISK: &str = "alpha\nbeta\ngamma disk\n";
+        const MERGED: &str = "alpha local!\nbeta\ngamma disk\n";
+
+        /// Put a dirty record of `path` over [`MERGE_BASE`] at version 1 and
+        /// its journal of one batch, so the head is at version 2 and a merge
+        /// with [`MERGE_DISK`] at 3. Answers the two files' bytes.
+        fn put_merge_pair(fx: &Fixture, path: &str) -> (Vec<u8>, Vec<u8>) {
+            let record = record_of(
+                path,
+                "alpha local\nbeta\ngamma\n",
+                MERGE_BASE,
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            let (journal, _) = journal_of(&record, &["alpha local!\nbeta\ngamma\n"]);
+            put_pair(fx, &record, Some(&journal));
+            (std::fs::read(sidecar_record(fx, path)).unwrap(), journal)
+        }
+
+        /// The text, the baseline's text and the version of `path`'s record
+        /// in `fx`'s store.
+        fn record_on_disk(
+            fx: &Fixture,
+            path: &str,
+        ) -> (Option<String>, Option<String>, Option<u64>) {
+            let Ok(bytes) = std::fs::read(sidecar_record(fx, path)) else {
+                return (None, None, None);
+            };
+            let record: Value = serde_json::from_slice(&bytes).unwrap();
+            (
+                record["authority"].as_str().map(str::to_string),
+                record["baseline"]["content"].as_str().map(str::to_string),
+                record["authority_version"].as_u64(),
+            )
+        }
+
+        /// A merge at load is served only once its record is published:
+        /// while the publication is held, no attach completes and no session
+        /// of the path is in the registry, so a read of the path is answered
+        /// from the file, which is as it was. Released, the attach serves the
+        /// merged text and the store holds its record; the old journal, void,
+        /// is gone.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_merge_at_load_is_served_only_once_its_record_is_published() {
+            let fx = fixture(&[("a.md", MERGE_DISK)]);
+            put_merge_pair(&fx, "a.md");
+            let hold = StageHold::new(
+                &fx,
+                Stage::PublishStart,
+                "v1/documents/a.md.json",
+                "v1/documents/a.md.json",
+            );
+            let registry = Arc::new(DocRegistry::new());
+            let attach = attach_task(&registry, &fx.workspace, "a.md", "w1");
+            let entered = hold.entered();
+            let meanwhile = (
+                attach.is_finished(),
+                registry.get("a.md").is_some(),
+                fx.workspace.read_text("a.md").unwrap(),
+            );
+            hold.release();
+            let served = tokio::time::timeout(GATE_BOUND, attach)
+                .await
+                .expect("the attach ended")
+                .unwrap();
+            assert_eq!(
+                (entered, meanwhile),
+                (true, (false, false, MERGE_DISK.to_string())),
+                "(the publication was reached, (the attach completed, a session is in the \
+                 registry, the file))"
+            );
+            assert_eq!(served.as_deref(), Ok(MERGED));
+            assert_eq!(
+                record_on_disk(&fx, "a.md"),
+                (
+                    Some(MERGED.to_string()),
+                    Some(MERGE_DISK.to_string()),
+                    Some(3)
+                )
+            );
+            assert!(
+                !journal_file(&fx, "a.md").exists(),
+                "the void journal is removed"
+            );
+        }
+
+        /// A merge's record whose publication is `NotDone` refuses the
+        /// attach: no session is installed, and the pair and the file are as
+        /// they were, byte for byte.
+        #[tokio::test]
+        async fn a_merge_whose_record_is_not_done_refuses_the_attach_and_changes_nothing() {
+            let fx = fixture(&[("a.md", MERGE_DISK)]);
+            let (record, journal) = put_merge_pair(&fx, "a.md");
+            let (failing, fired) = fail_stage(&fx, Stage::PublishStart, "v1/documents/a.md.json");
+            let registry = Arc::new(DocRegistry::new());
+            let attached = attached_text(&registry, &fx.workspace, "a.md").await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "the hook fired");
+            assert!(attached.is_err(), "{attached:?}");
+            assert!(registry.get("a.md").is_none());
+            assert_eq!(
+                (
+                    std::fs::read(sidecar_record(&fx, "a.md")).ok(),
+                    std::fs::read(journal_file(&fx, "a.md")).ok(),
+                    std::fs::read(fx.root.path().join("a.md")).unwrap(),
+                ),
+                (Some(record), Some(journal), MERGE_DISK.as_bytes().to_vec())
+            );
+        }
+
+        /// A merge's record whose publication is `Unknown` after its rename:
+        /// the attach is refused and no session is installed, the store holds
+        /// the new record whole, and the next load serves the merged text at
+        /// the version one merge takes.
+        #[tokio::test]
+        async fn a_merge_whose_record_is_unknown_refuses_the_attach_and_the_next_load_serves_it() {
+            let fx = fixture(&[("a.md", MERGE_DISK)]);
+            put_merge_pair(&fx, "a.md");
+            let (failing, fired) = fail_stage(&fx, Stage::PublishEnd, "v1/documents/a.md.json");
+            let registry = Arc::new(DocRegistry::new());
+            let attached = attached_text(&registry, &fx.workspace, "a.md").await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "the hook fired");
+            assert!(attached.is_err(), "{attached:?}");
+            assert!(registry.get("a.md").is_none());
+            assert_eq!(
+                record_on_disk(&fx, "a.md"),
+                (
+                    Some(MERGED.to_string()),
+                    Some(MERGE_DISK.to_string()),
+                    Some(3)
+                ),
+                "the new record, whole"
+            );
+            let session = loaded(&fx, &registry, "a.md", false).await;
+            let st = session.lock_state();
+            assert_eq!((st.text.as_str(), st.version), (MERGED, 3));
+        }
+
+        /// Copy the tree at `from` into `to`, a plain recursive copy.
+        fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let kind = entry.file_type().unwrap();
+                let target = to.join(entry.file_name());
+                if kind.is_dir() {
+                    copy_tree(&entry.path(), &target);
+                } else if kind.is_file() {
+                    std::fs::copy(entry.path(), &target).unwrap();
+                }
+            }
+        }
+
+        /// After a load that merged, a load over a plain copy of the
+        /// workspace and its record store, by a fresh registry, serves the
+        /// merged text at the first merge's version and merges nothing again.
+        #[tokio::test]
+        async fn a_copy_taken_after_a_merge_at_load_serves_it_with_no_second_merge() {
+            let path = "merged-once.md";
+            let fx = fixture(&[(path, MERGE_DISK)]);
+            put_merge_pair(&fx, path);
+            let merges = load_merges::watch(path);
+            let first = loaded(&fx, &Arc::new(DocRegistry::new()), path, false).await;
+            assert_eq!(first.authority_view().0, MERGED, "fixture: the load merged");
+            let copy = fixture(&[]);
+            std::fs::copy(fx.root.path().join(path), copy.root.path().join(path)).unwrap();
+            copy_tree(
+                &fx.workspace.paths().editor_sessions,
+                &copy.workspace.paths().editor_sessions,
+            );
+            let again = loaded(&copy, &Arc::new(DocRegistry::new()), path, false).await;
+            let (text, version) = {
+                let st = again.lock_state();
+                (st.text.clone(), st.version)
+            };
+            assert_eq!(
+                (text.as_str(), version, merges.try_iter().count()),
+                (MERGED, 3, 1),
+                "(text, version, merges made)"
+            );
+        }
+
+        /// Put a dirty record of `sub/a.md` and its journal of one batch,
+        /// which makes `hello!`, the text the file holds: a pair that
+        /// settles clean.
+        #[cfg(unix)]
+        fn put_clean_pair(fx: &Fixture) {
+            let record = record_of(
+                "sub/a.md",
+                "hello",
+                "base",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            let (journal, _) = journal_of(&record, &["hello!"]);
+            put_pair(fx, &record, Some(&journal));
+        }
+
+        /// The observers of [`watch_syncs_and_removals`], each unregistered
+        /// when it drops.
+        #[cfg(unix)]
+        type Watching = (
+            chan_workspace::fs_ops::durability_hooks::ObserverGuard,
+            stages::Observing,
+        );
+
+        /// Record, in order, the syncs of `sub/a.md` in `fx`, of `sub` and of
+        /// the workspace's root, failing the file's where `fail` says so, and
+        /// every removal in `fx`'s record store.
+        #[cfg(unix)]
+        fn watch_syncs_and_removals(
+            fx: &Fixture,
+            fail: bool,
+        ) -> (Watching, Arc<Mutex<Vec<String>>>) {
+            use chan_workspace::fs_ops::durability_hooks::{self, Op};
+            let root = fx.root.path();
+            let file = durability_hooks::node(&root.join("sub/a.md")).unwrap();
+            let folder = durability_hooks::node(&root.join("sub")).unwrap();
+            let top = durability_hooks::node(root).unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let synced = Arc::clone(&events);
+            let syncs = durability_hooks::observe(move |op| {
+                let name = match op {
+                    Op::SyncFile(node) if *node == file => "sync file",
+                    Op::SyncDir(node) if *node == folder => "sync folder",
+                    Op::SyncDir(node) if *node == top => "sync root",
+                    _ => return Ok(()),
+                };
+                synced.lock().unwrap().push(name.to_string());
+                if fail && name == "sync file" {
+                    return Err(std::io::Error::other("injected sync failure"));
+                }
+                Ok(())
+            });
+            let store = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let removed = Arc::clone(&events);
+            let removals = stages::observe(move |at, rel, stage| {
+                if at == store.as_path() && stage == Stage::Unlink {
+                    removed.lock().unwrap().push(format!("removed {rel}"));
+                }
+                Ok(())
+            });
+            ((syncs, removals), events)
+        }
+
+        /// What a removal of the clean pair of `sub/a.md` meets, in order:
+        /// the syncs of the file, its folder and the root, then the record's
+        /// removal and the journal's.
+        #[cfg(unix)]
+        fn synced_then_removed() -> Vec<String> {
+            [
+                "sync file",
+                "sync folder",
+                "sync root",
+                "removed v1/documents/sub/a.md.json",
+                "removed v1/documents/sub/a.md.journal",
+            ]
+            .map(str::to_string)
+            .to_vec()
+        }
+
+        /// An open over a pair that settles clean, its file holding the
+        /// head's text, builds nothing, and removes the pair only once the
+        /// file, its folder and the workspace's root are synced, the record
+        /// before the journal. With another file renamed over the file's name
+        /// once the look has it open, the pair stays.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_open_removes_a_pair_that_settled_clean_only_once_its_file_is_synced() {
+            for renamed in [false, true] {
+                let fx = fixture(&[("sub/a.md", "hello!")]);
+                put_clean_pair(&fx);
+                let swapped = Arc::new(AtomicBool::new(false));
+                let _swap = renamed.then(|| {
+                    let (dir, swapped) = (fx.root.path().join("sub"), Arc::clone(&swapped));
+                    chan_workspace::look_hooks::before_first_stat(
+                        &fx.workspace.root().join("sub/a.md"),
+                        move || {
+                            std::fs::write(dir.join("a.md.new"), "hello!")?;
+                            std::fs::rename(dir.join("a.md.new"), dir.join("a.md"))?;
+                            swapped.store(true, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                });
+                let (watching, events) = watch_syncs_and_removals(&fx, false);
+                let registry = Arc::new(DocRegistry::new());
+                load_on_blocking(&registry, &fx.workspace).await;
+                drop(watching);
+                let events = events.lock().unwrap().clone();
+                assert!(
+                    registry.get("sub/a.md").is_none(),
+                    "renamed: {renamed}: the open builds nothing"
+                );
+                if !renamed {
+                    assert_eq!(events, synced_then_removed());
+                    assert_eq!(pair_at(&fx, "sub/a.md"), (false, false));
+                    continue;
+                }
+                assert!(
+                    swapped.load(Ordering::SeqCst),
+                    "the rename over the name ran"
+                );
+                assert_eq!(pair_at(&fx, "sub/a.md"), (true, true), "the pair stays");
+                assert!(
+                    !events.iter().any(|event| event.starts_with("removed")),
+                    "{events:?}"
+                );
+            }
+        }
+
+        /// The same in an attach's job, which opens clean from the file: the
+        /// file, its folder and the root are synced before the record's
+        /// removal is issued. Where the file's sync fails, the attach still
+        /// opens clean, its record step owed to the flusher's tick, and the
+        /// pair stays.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_attach_removes_a_pair_that_settled_clean_only_once_its_file_is_synced() {
+            for fail in [false, true] {
+                let fx = fixture(&[("sub/a.md", "hello!")]);
+                put_clean_pair(&fx);
+                let (watching, events) = watch_syncs_and_removals(&fx, fail);
+                let registry = Arc::new(DocRegistry::new());
+                let session = loaded(&fx, &registry, "sub/a.md", false).await;
+                drop(watching);
+                let events = events.lock().unwrap().clone();
+                {
+                    let st = session.lock_state();
+                    assert_eq!(
+                        (
+                            st.text.as_str(),
+                            matches!(st.session_state, SessionState::Clean),
+                            st.recovery_pending
+                        ),
+                        ("hello!", true, true),
+                        "fail: {fail}: (text, clean, record step owed)"
+                    );
+                }
+                if fail {
+                    assert_eq!(events, vec!["sync file".to_string()]);
+                    assert_eq!(pair_at(&fx, "sub/a.md"), (true, true), "the pair stays");
+                } else {
+                    assert_eq!(events, synced_then_removed());
+                    assert_eq!(pair_at(&fx, "sub/a.md"), (false, false));
+                }
+            }
+        }
     }
 }

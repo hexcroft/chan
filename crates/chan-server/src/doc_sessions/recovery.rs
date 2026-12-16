@@ -1124,6 +1124,32 @@ pub(crate) fn remove(
     }
 }
 
+/// Remove `path`'s document pair, which holds no text a session needs: the
+/// record, then its journal once the record's removal is `Done`. A record
+/// whose removal is not `Done` is the error, and its journal stays; a
+/// journal whose removal is not `Done` is logged and left, alone and so
+/// void, for a later load.
+pub(crate) fn remove_pair(workspace: &Workspace, path: &str) -> Result<(), ChanError> {
+    let store = workspace.editor_sessions()?;
+    store
+        .remove_reported(&recovery_path(RecoveryKind::Document, path)?)
+        .into_result()?;
+    remove_journal(store, path);
+    Ok(())
+}
+
+/// Remove `path`'s journal, which the record just published beside it voids
+/// by naming another id. A removal that is not `Done` is logged and leaves
+/// it for a later load, which finds it void.
+pub(crate) fn remove_void_journal(workspace: &Workspace, path: &str) {
+    match workspace.editor_sessions() {
+        Ok(store) => remove_journal(store, path),
+        Err(error) => {
+            tracing::warn!(path, %error, "a document's journal could not be removed; left");
+        }
+    }
+}
+
 /// What a load of a path's record finds, once the store is set right for
 /// it: the record a session is built from, if the path has one it can use,
 /// and what was set aside.
@@ -1779,6 +1805,33 @@ pub(crate) fn fits(record: &RecoveryRecord) -> bool {
         let mut counter = SizeCounter { bytes: 0, budget };
         return serde_json::to_writer(&mut counter, record).is_ok();
     }
+    document_fits(
+        record,
+        budget,
+        &record.authority.content,
+        &record.baseline.content,
+    )
+}
+
+/// Whether a session may be built holding `text`, a document's: the record
+/// of that text over itself, as both its authority and its baseline, fits
+/// [`record_budget`] of `record`'s write budget in `record`'s worst shape
+/// (its path and its conflict's id), as [`fits`] counts it. A session
+/// holding an admitted text can always write its record, whatever the other
+/// copy holds, as long as that copy is admitted too. Sized without writing
+/// or copying anything.
+pub(crate) fn admits(record: &RecoveryRecord, text: &str) -> bool {
+    document_fits(
+        record,
+        record_budget(record.authority.write_budget),
+        text,
+        text,
+    )
+}
+
+/// Whether a document's record in `record`'s worst shape ([`worst_frame`])
+/// holding `authority` over `baseline` serializes within `budget`.
+fn document_fits(record: &RecoveryRecord, budget: u64, authority: &str, baseline: &str) -> bool {
     // The frame holds both texts empty, two quotes each, which the texts'
     // own counts include again.
     let mut counter = SizeCounter {
@@ -1786,8 +1839,8 @@ pub(crate) fn fits(record: &RecoveryRecord) -> bool {
         budget: budget.saturating_add(4),
     };
     serde_json::to_writer(&mut counter, &worst_frame(record)).is_ok()
-        && serde_json::to_writer(&mut counter, &record.authority.content).is_ok()
-        && serde_json::to_writer(&mut counter, &record.baseline.content).is_ok()
+        && serde_json::to_writer(&mut counter, authority).is_ok()
+        && serde_json::to_writer(&mut counter, baseline).is_ok()
 }
 
 /// A document's `record` in the shape whose serialization is the longest a
