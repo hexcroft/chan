@@ -124,7 +124,11 @@ pub use rooted_fs::judged_publish_hooks;
 #[doc(hidden)]
 pub use rooted_fs::list_entry_faults;
 pub use rooted_fs::loaded_text_sha256;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use rooted_fs::look_hooks;
 pub use rooted_fs::StagedWrite;
+pub use rooted_fs::{Look, LookedFile};
 pub use sidecar_store::{SidecarListing, SidecarStore};
 pub use teams::{Member, Position, TeamConfig};
 pub use trash::{TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};

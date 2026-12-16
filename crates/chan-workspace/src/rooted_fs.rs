@@ -1317,6 +1317,188 @@ impl RootedFs {
         Ok(())
     }
 
+    /// Look at the file `rel` names ([`Look`]): absent, no look, cannot be
+    /// read, or present and read whole through one handle between two
+    /// stats that agree. It never follows a final symlink and never blocks
+    /// on a FIFO: the name is classified by a look in its opened folder that
+    /// follows no link, before anything is opened, and then opened without
+    /// following a link and without blocking. The root is checked first, so
+    /// a lost root is never read as an absent file.
+    pub(crate) fn look(&self, rel: &str) -> Look {
+        use std::io::Read;
+
+        // The root's check comes first: a remount it adopts replaces the
+        // handle the look then reads through.
+        if let Err(error) = self.ensure_root_available() {
+            return root_unanswered(error);
+        }
+        let (dir, rel_path) = match self.resolve_io(rel) {
+            Ok(resolved) => resolved,
+            Err(error) => return Look::CannotBeRead { error, stat: None },
+        };
+        let Some(leaf) = rel_path.file_name() else {
+            return Look::CannotBeRead {
+                error: ChanError::PathEmpty,
+                stat: None,
+            };
+        };
+        let folder = match rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => dir.open_dir(parent),
+            None => dir.try_clone(),
+        };
+        let folder = match folder {
+            Ok(folder) => folder,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.absent(map_cap_err(error, &rel_path));
+            }
+            Err(error) => {
+                return Look::CannotBeRead {
+                    error: map_cap_err(error, &rel_path),
+                    stat: None,
+                }
+            }
+        };
+        let named = match folder.symlink_metadata(leaf) {
+            Ok(named) => named,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.absent(map_cap_err(error, &rel_path));
+            }
+            Err(error) => return stat_failed(error, &rel_path, None),
+        };
+        if let Err(error) = regular_file(&named, rel, &rel_path) {
+            return Look::CannotBeRead {
+                error,
+                stat: Some(file_stat_from_cap(&named)),
+            };
+        }
+        let mut file = match open_to_look(&folder, leaf) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.absent(map_cap_err(error, &rel_path));
+            }
+            Err(error) => {
+                return Look::CannotBeRead {
+                    error: map_cap_err(error, &rel_path),
+                    stat: Some(file_stat_from_cap(&named)),
+                }
+            }
+        };
+        let first = match self.look_stat(&file, rel, LookStat::First) {
+            Ok(first) => first,
+            Err(error) => return stat_failed(error, &rel_path, Some(file_stat_from_cap(&named))),
+        };
+        let stat = file_stat_from_cap(&first);
+        if let Err(error) = regular_file(&first, rel, &rel_path) {
+            return Look::CannotBeRead {
+                error,
+                stat: Some(stat),
+            };
+        }
+        let bound = self.look_bound();
+        if stat.size > bound {
+            return Look::CannotBeRead {
+                error: ChanError::Io(format!(
+                    "{rel} holds {} bytes, over the {bound} a look reads",
+                    stat.size
+                )),
+                stat: Some(stat),
+            };
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(stat.size).unwrap_or(0));
+        if let Err(error) = file.by_ref().take(bound + 1).read_to_end(&mut bytes) {
+            return Look::CannotBeRead {
+                error: map_cap_err(error, &rel_path),
+                stat: Some(stat),
+            };
+        }
+        let second = match self.look_stat(&file, rel, LookStat::Second) {
+            Ok(second) => second,
+            Err(error) => return stat_failed(error, &rel_path, Some(stat)),
+        };
+        if second.len() != first.len()
+            || mtime_ns_cap(&second) != mtime_ns_cap(&first)
+            || change_time_cap(&file, &second) != change_time_cap(&file, &first)
+        {
+            return Look::NoLook(ChanError::Io(format!(
+                "{rel} changed while it was looked at: it held {} bytes at the first stat and {} \
+                 at the second; look again once it is quiet",
+                first.len(),
+                second.len()
+            )));
+        }
+        if bytes.len() as u64 != stat.size {
+            return Look::CannotBeRead {
+                error: ChanError::Io(format!(
+                    "{rel} gave {} bytes where its stat announced {}",
+                    bytes.len(),
+                    stat.size
+                )),
+                stat: Some(stat),
+            };
+        }
+        let sniffed = &bytes[..bytes.len().min(fs_ops::TEXT_SNIFF_BYTES)];
+        if !fs_ops::is_editable_text(rel) && !fs_ops::looks_like_text(sniffed) {
+            return Look::CannotBeRead {
+                error: ChanError::NotEditableText(rel.to_string()),
+                stat: Some(stat),
+            };
+        }
+        #[cfg(unix)]
+        let Some(id) = crate::file_identity::FileId::from_metadata(&first) else {
+            return Look::CannotBeRead {
+                error: ChanError::Io(format!("{rel} is not a regular file")),
+                stat: Some(stat),
+            };
+        };
+        let sha256 = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&bytes).into()
+        };
+        Look::Present(LookedFile {
+            rel: rel.to_string(),
+            bytes,
+            sha256,
+            stat,
+            file,
+            folder,
+            leaf: leaf.to_os_string(),
+            #[cfg(unix)]
+            id,
+            top: self.climb_top(),
+        })
+    }
+
+    /// A look's answer for a name found absent: absent while the root still
+    /// answers, and the root's own answer otherwise.
+    fn absent(&self, error: ChanError) -> Look {
+        match self.ensure_root_available() {
+            Ok(()) => Look::Absent(error),
+            Err(lost) => root_unanswered(lost),
+        }
+    }
+
+    /// A stat of the handle a look reads through, met by the test hook set
+    /// for `rel` and `at` first ([`look_hooks`]).
+    fn look_stat(
+        &self,
+        file: &cap_std::fs::File,
+        rel: &str,
+        at: LookStat,
+    ) -> std::io::Result<cap_std::fs::Metadata> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        look_hooks::run(&self.root_path.join(rel), at)?;
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = (rel, at);
+        file.metadata()
+    }
+
+    /// The most bytes a look reads: the larger of the text budget and this
+    /// root's transfer ceiling, so a file any text write or transfer of this
+    /// root may leave is read whole.
+    fn look_bound(&self) -> u64 {
+        std::cmp::max(crate::workspace::TEXT_WRITE_LIMIT, self.transfer_max_bytes)
+    }
+
     /// Atomically write UTF-8 text.
     pub(crate) fn write_text(&self, rel: &str, content: &str) -> Result<()> {
         self.write_atomic_stream(rel, AtomicWriteKind::Text, |sink| {
@@ -2639,6 +2821,208 @@ impl std::fmt::Debug for StagedWrite {
     }
 }
 
+/// What a look at a file found ([`crate::Workspace::look`]).
+#[derive(Debug)]
+pub enum Look {
+    /// Nothing has the name: its open, or its look by name, answered
+    /// not-found, with that error, while the root still answered.
+    Absent(ChanError),
+    /// No look was had: the file changed between the look's two stats, or
+    /// a stat failed because the mount or the root does not answer. The
+    /// caller changes nothing and looks again later.
+    NoLook(ChanError),
+    /// What has the name cannot be read as this file's text: a stat that
+    /// failed otherwise, a folder on the way that cannot be opened, an
+    /// entry that is not a regular file, an open or a read that failed, a
+    /// file over the look's bound, or a path the text gates refuse. `stat`
+    /// is the stat the look had, if any.
+    CannotBeRead {
+        error: ChanError,
+        stat: Option<FileStat>,
+    },
+    /// A regular file, read whole.
+    Present(LookedFile),
+}
+
+/// A regular file a look read whole through one handle, between two stats of
+/// that handle that agree in length, modification time and change time. It
+/// keeps that handle and the handle of the file's folder, for
+/// [`sync_as_read`](Self::sync_as_read).
+pub struct LookedFile {
+    rel: String,
+    bytes: Vec<u8>,
+    sha256: [u8; 32],
+    stat: FileStat,
+    file: cap_std::fs::File,
+    folder: cap_std::fs::Dir,
+    leaf: std::ffi::OsString,
+    /// The file's identity at the first stat: inode, length, modification
+    /// and change time.
+    #[cfg(unix)]
+    id: crate::file_identity::FileId,
+    top: fs_ops::ClimbTop,
+}
+
+impl std::fmt::Debug for LookedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LookedFile")
+            .field("rel", &self.rel)
+            .field("len", &self.bytes.len())
+            .field("stat", &self.stat)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LookedFile {
+    /// The file's bytes as read, unchanged: no UTF-8 check, no line-end
+    /// change. Their length is the stat's size.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The SHA-256 of [`bytes`](Self::bytes).
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    /// The stat of the handle the bytes were read through, as both of the
+    /// look's stats agreed it.
+    pub fn stat(&self) -> &FileStat {
+        &self.stat
+    }
+
+    /// Prove that what was read is on stable storage under its name, in
+    /// this order: the file is synced through the handle it was read
+    /// through (the name is never opened again); then the file's folder,
+    /// and each directory above it up to and with the root, found by a climb
+    /// through `..` from that folder and synced nearest first, a climb that
+    /// does not meet the root failing; then the handle's
+    /// identity must still be the one the read took (the inode, the length,
+    /// and the modification and change times, so no write reached the file
+    /// since), and the name in its folder must still hold that inode. Any
+    /// failure is the error, and the caller takes no change.
+    ///
+    /// Off Unix this does nothing and answers `Ok(())`: no sync of a file
+    /// opened for reading is made there and no directory sync exists, so it
+    /// proves nothing.
+    pub fn sync_as_read(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            #[cfg(any(test, feature = "test-hooks"))]
+            fs_ops::durability_hooks::sync_file(&self.file)
+                .map_err(|error| ChanError::io_with_context(error, "fsync file"))?;
+            self.file
+                .sync_all()
+                .map_err(|error| ChanError::io_with_context(error, "fsync file"))?;
+            fs_ops::sync_dir_observed(&self.folder)?;
+            fs_ops::sync_climb_to(&self.folder, self.top, std::path::Path::new(&self.rel))?;
+            let now = self
+                .file
+                .metadata()
+                .map_err(|error| ChanError::io_with_context(error, "stat the file read"))?;
+            if crate::file_identity::FileId::from_metadata(&now) != Some(self.id) {
+                return Err(ChanError::Io(format!(
+                    "{} was written since it was read",
+                    self.rel
+                )));
+            }
+            let named = match crate::file_identity::file_at(&self.folder, &self.leaf) {
+                Ok(named) => named,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(ChanError::io_with_context(
+                        error,
+                        format!("look at {}", self.rel),
+                    ))
+                }
+            };
+            if named.map(|named| named.node()) != Some(self.id.node()) {
+                return Err(ChanError::Io(format!(
+                    "{} no longer names the file that was read",
+                    self.rel
+                )));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (&self.file, &self.folder, &self.leaf, self.top);
+            Ok(())
+        }
+    }
+}
+
+/// Which of a look's two stats of its handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LookStat {
+    /// Before the bytes are read.
+    First,
+    /// After the bytes are read.
+    Second,
+}
+
+/// A look's answer for a root that did not answer its check: no look where
+/// the mount is unreachable, cannot be read where the root is gone or
+/// replaced.
+fn root_unanswered(error: ChanError) -> Look {
+    match error {
+        ChanError::RootUnavailable { .. } => Look::NoLook(error),
+        error => Look::CannotBeRead { error, stat: None },
+    }
+}
+
+/// A look's answer for a stat that failed with `error`: no look where the
+/// mount does not answer ([`is_transport_error`]), cannot be read otherwise.
+fn stat_failed(error: std::io::Error, rel_path: &std::path::Path, stat: Option<FileStat>) -> Look {
+    if is_transport_error(&error) {
+        return Look::NoLook(map_cap_err(error, rel_path));
+    }
+    Look::CannotBeRead {
+        error: map_cap_err(error, rel_path),
+        stat,
+    }
+}
+
+/// `Ok` for a regular file, and for anything else the refusal a text read
+/// gives it: `not a file` for a directory, `SpecialFile` for the rest.
+fn regular_file(meta: &cap_std::fs::Metadata, rel: &str, rel_path: &std::path::Path) -> Result<()> {
+    let file_type = meta.file_type();
+    if file_type.is_file() && !file_type.is_symlink() {
+        return Ok(());
+    }
+    if file_type.is_dir() {
+        return Err(ChanError::Io(format!("not a file: {rel}")));
+    }
+    Err(ChanError::SpecialFile {
+        kind: describe_cap_file_kind(&file_type).to_string(),
+        path: rel_path.to_path_buf(),
+    })
+}
+
+/// Open `leaf` in `folder` to read it, without following a final symlink
+/// and without blocking on a FIFO put there since it was looked at. Off
+/// Unix the open follows what the capability handle allows.
+fn open_to_look(
+    folder: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+) -> std::io::Result<cap_std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags};
+        let fd = openat(
+            folder,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(cap_std::fs::File::from_std(std::fs::File::from(fd)))
+    }
+    #[cfg(not(unix))]
+    {
+        folder.open(leaf)
+    }
+}
+
 /// A write's budget and UTF-8 rule.
 struct WritePolicy {
     limit: u64,
@@ -2937,6 +3321,84 @@ pub mod judged_publish_hooks {
             .remove(path);
         if let Some(hook) = hook {
             hook();
+        }
+    }
+}
+
+/// A test's step just before one of a look's two stats of its handle
+/// ([`crate::Workspace::look`]): it acts as another program there (writes
+/// the file between the stats), or answers an error that becomes that
+/// stat's failure.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`. A hook is keyed by the file's path under the root
+/// the look goes through ([`crate::Workspace::root`]) and the stat, runs
+/// once, in the next look of that path, and the guard returned removes a
+/// hook no look ran.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod look_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use super::LookStat;
+
+    type Hook = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
+    type Key = (PathBuf, LookStat);
+    static HOOKS: LazyLock<Mutex<HashMap<Key, Hook>>> = LazyLock::new(Default::default);
+
+    /// Removes its hook if no look ran it.
+    pub struct HookGuard(Key);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    fn set(
+        path: &Path,
+        at: LookStat,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        let key = (path.to_path_buf(), at);
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), Box::new(hook));
+        HookGuard(key)
+    }
+
+    /// Run `hook` just before the first stat, which comes before the bytes
+    /// are read, of the next look at `path`.
+    pub fn before_first_stat(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::First, hook)
+    }
+
+    /// Run `hook` just before the second stat, which comes after every byte
+    /// is read, of the next look at `path`.
+    pub fn before_second_stat(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::Second, hook)
+    }
+
+    pub(crate) fn run(path: &Path, at: LookStat) -> std::io::Result<()> {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(path.to_path_buf(), at));
+        match hook {
+            Some(hook) => hook(),
+            None => Ok(()),
         }
     }
 }

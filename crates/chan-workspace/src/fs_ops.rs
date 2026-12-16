@@ -1866,8 +1866,9 @@ pub mod published_dir_sync_faults {
     }
 }
 
-/// A test's view of the syncs and publication calls a streamed write makes,
-/// in the order it makes them, and its faults in them. An observer registered by [`observe`] is called on
+/// A test's view of the syncs and publication calls a streamed write and a
+/// look's sync ([`crate::LookedFile::sync_as_read`]) make, in the order they
+/// make them, and its faults in them. An observer registered by [`observe`] is called on
 /// the thread that makes the operation, synchronously and just before it,
 /// for each directory sync, each file sync and each publication call (the
 /// call that gives the temporary the file's name), with the device and
@@ -2083,10 +2084,15 @@ fn sync_published_folder(folder: &cap_std::fs::Dir) -> Result<()> {
             "fsync dir",
         ));
     }
+    sync_dir_observed(folder)
+}
+
+/// Sync the directory `dir`, meeting the durability seam first.
+pub(crate) fn sync_dir_observed(dir: &cap_std::fs::Dir) -> Result<()> {
     #[cfg(all(unix, any(test, feature = "test-hooks")))]
-    durability_hooks::sync_dir(folder)
+    durability_hooks::sync_dir(dir)
         .map_err(|error| ChanError::io_with_context(error, "fsync dir"))?;
-    sync_dir_handle(folder)
+    sync_dir_handle(dir)
 }
 
 /// How far a publication proves the place of the file it named.
@@ -2239,7 +2245,7 @@ pub(crate) fn climb(from: &cap_std::fs::Dir, top: ClimbTop) -> Climb {
 /// climb that met `top` syncs anything, nearest first. A climb that did not
 /// meet it, and a sync that fails, is the error.
 #[cfg(unix)]
-fn sync_climb_to(folder: &cap_std::fs::Dir, top: ClimbTop, rel: &Path) -> Result<()> {
+pub(crate) fn sync_climb_to(folder: &cap_std::fs::Dir, top: ClimbTop, rel: &Path) -> Result<()> {
     let climb = climb(folder, top);
     match climb.end {
         ClimbEnd::Met => {}
@@ -2261,10 +2267,7 @@ fn sync_climb_to(folder: &cap_std::fs::Dir, top: ClimbTop, rel: &Path) -> Result
         }
     }
     for dir in &climb.dirs {
-        #[cfg(any(test, feature = "test-hooks"))]
-        durability_hooks::sync_dir(dir)
-            .map_err(|error| ChanError::io_with_context(error, "fsync dir"))?;
-        sync_dir_handle(dir)?;
+        sync_dir_observed(dir)?;
     }
     Ok(())
 }

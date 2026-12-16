@@ -27,7 +27,7 @@ use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportSlot, ReportState};
 use crate::rooted_fs::{
-    canonical_posix, describe_cap_file_kind, MoveRefused, PutBack, RootedFs, StagedWrite,
+    canonical_posix, describe_cap_file_kind, Look, MoveRefused, PutBack, RootedFs, StagedWrite,
 };
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
@@ -2578,6 +2578,28 @@ impl Workspace {
     {
         self.fs
             .read_text_with_stat_chunked(rel, chunk_size, on_event)
+    }
+
+    /// Look at the file `rel` names, for a caller that must decide what it
+    /// is while a write's outcome is not known, or prove it synced before
+    /// dropping its own copy. It never follows a final symlink and never
+    /// blocks on a FIFO, and answers one of four things ([`Look`]):
+    ///
+    /// - `Absent`: the open, or the look by name, answered not-found.
+    /// - `NoLook`: the file changed between the look's two stats, or a stat
+    ///   failed because the mount or the root does not answer; no read at
+    ///   all, so the caller changes nothing and looks again later.
+    /// - `CannotBeRead`: every other failure, with its error and the stat
+    ///   when one was had.
+    /// - `Present`: through one handle, its stat, every byte, its stat
+    ///   again, the two agreeing in length, modification and change time;
+    ///   the raw bytes (no UTF-8 check), their SHA-256, that stat, and the
+    ///   handle kept for [`crate::LookedFile::sync_as_read`].
+    ///
+    /// A look reads at most the larger of [`TEXT_WRITE_LIMIT`] and the
+    /// transfer ceiling; a larger file cannot be read.
+    pub fn look(&self, rel: &str) -> Look {
+        self.fs.look(rel)
     }
 
     /// Atomically write UTF-8 text. Editable-text gate applies.
@@ -14271,7 +14293,7 @@ mod reported_write_tests {
     use crate::fs_ops::durability_hooks::{self, Node, ObserverGuard, Op};
     use std::sync::Mutex;
 
-    fn workspace() -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>) {
+    pub(super) fn workspace() -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>) {
         let cfg = tempfile::TempDir::new().unwrap();
         let root = tempfile::TempDir::new().unwrap();
         let library = crate::Library::open_at(cfg.path().join("config.toml")).unwrap();
@@ -14280,18 +14302,18 @@ mod reported_write_tests {
         (cfg, root, workspace)
     }
 
-    fn node(path: &Path) -> Node {
+    pub(super) fn node(path: &Path) -> Node {
         durability_hooks::node(path).unwrap()
     }
 
     /// The operations the seam met on one thread while it lives, in order.
-    struct Seen {
+    pub(super) struct Seen {
         ops: Arc<Mutex<Vec<Op>>>,
         _guard: ObserverGuard,
     }
 
     impl Seen {
-        fn ops(&self) -> Vec<Op> {
+        pub(super) fn ops(&self) -> Vec<Op> {
             self.ops.lock().unwrap().clone()
         }
 
@@ -14341,7 +14363,7 @@ mod reported_write_tests {
         Seen { ops, _guard: guard }
     }
 
-    fn watch(fail: impl Fn(&Op) -> std::io::Result<()> + Send + Sync + 'static) -> Seen {
+    pub(super) fn watch(fail: impl Fn(&Op) -> std::io::Result<()> + Send + Sync + 'static) -> Seen {
         watch_thread(std::thread::current().id(), fail)
     }
 
@@ -14827,5 +14849,266 @@ mod reported_write_tests {
                 (Some(Arm::Copy), "mine".to_string())
             );
         }
+    }
+}
+
+/// The look and its sync of what it read, read at the durability seam.
+#[cfg(all(test, unix))]
+mod look_tests {
+    use super::reported_write_tests::{node, watch, workspace};
+    use super::*;
+    use crate::fs_ops::durability_hooks::Op;
+    use crate::look_hooks;
+    use crate::LookedFile;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+
+    /// Puts a directory's mode back when it drops.
+    struct ModeGuard(PathBuf, u32);
+
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    fn present(look: Look) -> LookedFile {
+        match look {
+            Look::Present(looked) => looked,
+            other => panic!("not present: {other:?}"),
+        }
+    }
+
+    fn mkfifo(path: &Path) -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path =
+            std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// A missing file, and a file whose folder is missing, are absent.
+    #[test]
+    fn a_look_at_a_missing_file_or_folder_is_absent() {
+        let (_cfg, _root, workspace) = workspace();
+        for rel in ["a.md", "nope/a.md"] {
+            let look = workspace.look(rel);
+            assert!(
+                matches!(look, Look::Absent(ChanError::NotFound(_))),
+                "{rel}: {look:?}"
+            );
+        }
+    }
+
+    /// A stat that answers a permission error, and a folder on the way
+    /// that cannot be opened, cannot be read: neither is absent nor no look.
+    #[test]
+    fn a_look_that_meets_a_permission_error_cannot_read() {
+        let (_cfg, root, workspace) = workspace();
+        let locked = root.path().join("locked");
+        std::fs::create_dir_all(locked.join("sub")).unwrap();
+        std::fs::write(locked.join("a.md"), "x").unwrap();
+        std::fs::write(locked.join("sub/a.md"), "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = ModeGuard(locked.clone(), 0o755);
+        if std::fs::read_dir(&locked).is_ok() {
+            eprintln!("SKIPPED: this process reads a 0o000 directory");
+            return;
+        }
+        for rel in ["locked/a.md", "locked/sub/a.md"] {
+            let look = workspace.look(rel);
+            assert!(matches!(look, Look::CannotBeRead { .. }), "{rel}: {look:?}");
+        }
+    }
+
+    /// A symlink, to a file or dangling, a directory and a FIFO at the name
+    /// cannot be read, and the look at the FIFO returns at once.
+    #[test]
+    fn a_look_at_a_link_a_folder_or_a_fifo_cannot_read() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("target.md"), "x").unwrap();
+        std::os::unix::fs::symlink("target.md", root.path().join("link.md")).unwrap();
+        std::os::unix::fs::symlink("gone.md", root.path().join("dangling.md")).unwrap();
+        std::fs::create_dir(root.path().join("dir.md")).unwrap();
+        mkfifo(&root.path().join("fifo.md")).unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let looker = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || {
+                for rel in ["link.md", "dangling.md", "dir.md", "fifo.md"] {
+                    let _ = sent.send((rel, format!("{:?}", workspace.look(rel))));
+                }
+            }
+        });
+        for _ in 0..4 {
+            let (rel, look) = received
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the look returned within its bound");
+            assert!(look.starts_with("CannotBeRead"), "{rel}: {look}");
+        }
+        looker.join().unwrap();
+    }
+
+    /// A write to the file between the look's two stats, after every byte
+    /// was read, is no look.
+    #[test]
+    fn a_look_whose_file_is_written_between_its_stats_is_no_look() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        std::fs::write(&file, "before").unwrap();
+        let wrote = Arc::new(AtomicBool::new(false));
+        let _hook = look_hooks::before_second_stat(&workspace.root().join("a.md"), {
+            let wrote = Arc::clone(&wrote);
+            move || {
+                use std::io::Write as _;
+                let mut same_length = std::fs::OpenOptions::new().write(true).open(&file)?;
+                same_length.write_all(b"BEFORE")?;
+                wrote.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        let look = workspace.look("a.md");
+        assert!(wrote.load(Ordering::SeqCst), "the write did not run");
+        assert!(matches!(look, Look::NoLook(_)), "{look:?}");
+    }
+
+    /// A stat of the look's handle that fails with a transport errno is no
+    /// look.
+    #[test]
+    fn a_look_whose_stat_meets_a_transport_failure_is_no_look() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "x").unwrap();
+        let failed = Arc::new(AtomicBool::new(false));
+        let _hook = look_hooks::before_first_stat(&workspace.root().join("a.md"), {
+            let failed = Arc::clone(&failed);
+            move || {
+                failed.store(true, Ordering::SeqCst);
+                Err(std::io::Error::from_raw_os_error(libc::ESTALE))
+            }
+        });
+        let look = workspace.look("a.md");
+        assert!(
+            failed.load(Ordering::SeqCst),
+            "the failure was not injected"
+        );
+        assert!(matches!(look, Look::NoLook(_)), "{look:?}");
+    }
+
+    /// A present file answers its raw bytes, their SHA-256 and its stat,
+    /// bytes that are not UTF-8 included.
+    #[test]
+    fn a_look_at_a_file_reads_it_whole() {
+        use sha2::{Digest, Sha256};
+        let (_cfg, root, workspace) = workspace();
+        let cases: [(&str, &[u8]); 2] =
+            [("a.md", b"hello\r\nworld"), ("raw.md", &[0xff, 0xfe, b'a'])];
+        for (rel, bytes) in cases {
+            std::fs::write(root.path().join(rel), bytes).unwrap();
+            let looked = present(workspace.look(rel));
+            let sha256: [u8; 32] = Sha256::digest(bytes).into();
+            assert_eq!(
+                (looked.bytes(), looked.sha256(), looked.stat()),
+                (bytes, sha256, &workspace.stat(rel).unwrap()),
+                "{rel}"
+            );
+        }
+    }
+
+    /// Syncing what was read syncs the file through its handle, then its
+    /// folder, then each folder up to the root.
+    #[test]
+    fn syncing_what_was_read_syncs_the_file_then_each_folder_up_to_the_root() {
+        let (_cfg, root, workspace) = workspace();
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("c.md"), "mine").unwrap();
+        let looked = present(workspace.look("a/b/c.md"));
+        let seen = watch(|_| Ok(()));
+        looked.sync_as_read().unwrap();
+        let ops = seen.ops();
+        drop(seen);
+        assert_eq!(
+            ops,
+            vec![
+                Op::SyncFile(node(&b.join("c.md"))),
+                Op::SyncDir(node(&b)),
+                Op::SyncDir(node(&a)),
+                Op::SyncDir(node(root.path())),
+            ]
+        );
+    }
+
+    /// Another file renamed over the name after the look: the sync fails,
+    /// and the file it synced is the one that was read.
+    #[test]
+    fn syncing_what_was_read_fails_once_another_file_has_its_name() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        std::fs::write(&file, "mine").unwrap();
+        let looked = present(workspace.look("a.md"));
+        let read = node(&file);
+        std::fs::write(root.path().join("theirs"), "theirs").unwrap();
+        std::fs::rename(root.path().join("theirs"), &file).unwrap();
+        let seen = watch(|_| Ok(()));
+        let synced = looked.sync_as_read();
+        let files: Vec<Op> = seen
+            .ops()
+            .into_iter()
+            .filter(|op| matches!(op, Op::SyncFile(_)))
+            .collect();
+        drop(seen);
+        assert!(synced.is_err(), "{synced:?}");
+        assert_eq!(files, vec![Op::SyncFile(read)]);
+    }
+
+    /// The file written in place after the look: the sync fails.
+    #[test]
+    fn syncing_what_was_read_fails_once_the_file_was_written() {
+        use std::io::Write as _;
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        std::fs::write(&file, "mine").unwrap();
+        let looked = present(workspace.look("a.md"));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b" and more")
+            .unwrap();
+        let synced = looked.sync_as_read();
+        assert!(
+            matches!(&synced, Err(error) if error.to_string().contains("written since it was read")),
+            "{synced:?}"
+        );
+    }
+
+    /// A folder of the climb whose sync fails: the sync of what was read
+    /// fails.
+    #[test]
+    fn syncing_what_was_read_fails_when_a_folder_above_fails_to_sync() {
+        let (_cfg, root, workspace) = workspace();
+        let a = root.path().join("a");
+        std::fs::create_dir_all(a.join("b")).unwrap();
+        std::fs::write(a.join("b/c.md"), "mine").unwrap();
+        let looked = present(workspace.look("a/b/c.md"));
+        let failing = Op::SyncDir(node(&a));
+        let seen = watch(move |op| {
+            if *op == failing {
+                return Err(std::io::Error::other(
+                    "injected sync failure above the folder",
+                ));
+            }
+            Ok(())
+        });
+        let synced = looked.sync_as_read();
+        drop(seen);
+        assert!(
+            matches!(&synced, Err(error) if error.to_string().contains("injected sync failure above")),
+            "{synced:?}"
+        );
     }
 }
