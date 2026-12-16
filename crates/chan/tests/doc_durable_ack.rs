@@ -17,18 +17,21 @@
 //! alone, since a Windows profile is not found through `HOME`.
 //!
 //! The tests keep the default run short: a few kills each. Another run
-//! sets `CHAN_TEST_DURABLE_ACK_ROUNDS` to the number of kills each test makes.
+//! sets `CHAN_TEST_DURABLE_ACK_ROUNDS` to the number of kills each test makes,
+//! a positive count.
 //! This process reads it, and no server sees it, since a child's `CHAN_*`
 //! namespace is removed. Every round runs to its end and a test fails once,
 //! at its end, naming every round that lost or changed text, so a long run
 //! reports how many of its rounds were red.
 
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::Message;
@@ -85,6 +88,30 @@ const LARGE_PUSHES: usize = 4;
 
 /// The kills after the last large push spread over this span.
 const REWRITE_WINDOW: Duration = Duration::from_millis(400);
+
+/// The large pushes of a rollover round that fill the journal, each
+/// awaited. A round clears the text first, after which the journal holds a
+/// small frame at most: two of these stay within its bound, and the round's
+/// next large push carries it past.
+const FILL_PUSHES: usize = 2;
+
+/// The kills of the rollover arm in a default run.
+const ROLLOVER_KILLS: usize = 6;
+
+/// The shares, in percent, of the time from a rollover push's send to the
+/// start of its record's write, as the last round saw it, after which a
+/// round that kills by a delay kills: from well before the write to its
+/// start.
+const ROLLOVER_SPREAD: [u32; 4] = [50, 75, 90, 100];
+
+/// The time from the send to the write's start assumed before a round has
+/// seen one.
+const FIRST_WRITE_GUESS: Duration = Duration::from_millis(5);
+
+/// The kinds of the warnings a server's workspace info carries about
+/// recovered text: kept in conflict with its file, kept as a draft because
+/// its file is gone, or set aside as unusable.
+const RECOVERY_WARNINGS: [&str; 3] = ["recovered_conflict", "recovered_draft", "unusable_recovery"];
 
 // ---------------------------------------------------------------------------
 // Sandbox and server plumbing.
@@ -204,6 +231,20 @@ impl Live {
     /// Start `chan serve <root>` standalone on an OS-assigned port and
     /// return it once its ready URL is printed.
     async fn spawn(sandbox: &Sandbox, root: &Path, round: Option<usize>) -> Self {
+        Self::spawn_capturing(sandbox, root, round, Transcript::capture).await
+    }
+
+    /// [`Self::spawn`], whose step right after the spawn is `capture`, the
+    /// start of the threads that take the child's output; a test passes one
+    /// that fails. A [`Spawned`] owns the child from its spawn until
+    /// `capture` returns, then a [`Server`] does, so a failure at any point
+    /// kills and reaps it.
+    async fn spawn_capturing(
+        sandbox: &Sandbox,
+        root: &Path,
+        round: Option<usize>,
+        capture: impl FnOnce(&mut Child) -> Transcript,
+    ) -> Self {
         let mut cmd = sandbox.command();
         cmd.arg("serve")
             .arg(root)
@@ -213,9 +254,9 @@ impl Live {
             .arg("--here")
             .arg("--standalone")
             .args(["--port", "0", "--no-browser"]);
-        let mut child = cmd.spawn().expect("spawn chan serve");
-        let out = Transcript::capture(&mut child);
-        let mut server = Server { child, out };
+        let mut spawned = Spawned(Some(cmd.spawn().expect("spawn chan serve")));
+        let out = capture(spawned.child());
+        let mut server = spawned.into_server(out);
         let deadline = Instant::now() + READY_BOUND;
         let line = loop {
             if let Some(line) = server.out.find(READY_URL) {
@@ -239,6 +280,35 @@ impl Live {
             server,
             endpoint: Endpoint::parse(&line),
             round,
+        }
+    }
+}
+
+/// A spawned child that no [`Server`] owns yet. Dropping it kills and reaps
+/// the child, so a failure between the spawn and the handover strands no
+/// server.
+struct Spawned(Option<Child>);
+
+impl Spawned {
+    fn child(&mut self) -> &mut Child {
+        self.0
+            .as_mut()
+            .expect("a spawned child is held until its handover")
+    }
+
+    /// Hand the child to a [`Server`], whose `Drop` kills and reaps it from
+    /// here on.
+    fn into_server(mut self, out: Transcript) -> Server {
+        let child = self.0.take().expect("a spawned child is handed over once");
+        Server { child, out }
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -296,6 +366,68 @@ fn assert_killed(status: ExitStatus, out: &Transcript) {
         "the server's end was not the kill, {status:?}:\n{}",
         out.dump()
     );
+}
+
+/// A failure in the step right after a serve's spawn, the start of the
+/// threads that take its output, kills and reaps the child: once the
+/// failure has ended the spawn, no child of that pid is left to this
+/// process, running or unreaped. Unix alone, where `waitpid` tells a reaped
+/// child from one still to reap.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_right_after_the_spawn_leaves_no_child() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let sandbox = Sandbox::new();
+    let root = sandbox.workspace("notes");
+    let spawned = AtomicU32::new(0);
+    let ended = std::panic::AssertUnwindSafe(Live::spawn_capturing(
+        &sandbox,
+        &root,
+        None,
+        |child: &mut Child| -> Transcript {
+            spawned.store(child.id(), Ordering::SeqCst);
+            panic!("the capture of the child's output fails");
+        },
+    ))
+    .catch_unwind()
+    .await;
+    assert!(ended.is_err(), "the failed capture ends the spawn");
+    let pid = spawned.load(Ordering::SeqCst);
+    assert_ne!(pid, 0, "the failing step met the spawned child");
+    assert_no_child(pid).await;
+}
+
+/// Wait, within [`REAP_BOUND`], until `pid` is no child of this process:
+/// `waitpid` answers `ECHILD` once the child is killed and reaped. A child
+/// still running at the bound, or exited and left unreaped, fails the test,
+/// and is killed and reaped here first, so the failure strands nothing.
+#[cfg(unix)]
+async fn assert_no_child(pid: u32) {
+    use rustix::io::Errno;
+    use rustix::process::{kill_process, waitpid, Pid, Signal, WaitOptions};
+
+    let child = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .expect("a child's pid");
+    let deadline = Instant::now() + REAP_BOUND;
+    loop {
+        match waitpid(Some(child), WaitOptions::NOHANG) {
+            Err(error) if error == Errno::CHILD => return,
+            Err(error) => panic!("waitpid {pid}: {error}"),
+            Ok(Some((_, status))) => {
+                panic!("the child {pid} had exited and was left unreaped: {status:?}")
+            }
+            Ok(None) if Instant::now() < deadline => {}
+            Ok(None) => {
+                let _ = kill_process(child, Signal::KILL);
+                let _ = waitpid(Some(child), WaitOptions::empty());
+                panic!("the child {pid} was still running {REAP_BOUND:?} after the failure");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -497,6 +629,20 @@ impl Run {
         round: usize,
         before_restart: impl FnOnce(&Path),
     ) -> Restart {
+        let (killed_at, dead) = self.kill_server().await;
+        before_restart(&self.root);
+        let snapshot = self.restart(Some(round)).await;
+        Restart {
+            killed_at,
+            dead,
+            snapshot,
+        }
+    }
+
+    /// Kill the server as a crash does and, on the first kill, resolve the
+    /// store while no server runs. Returns the instant of the kill and the
+    /// killed server's output.
+    async fn kill_server(&mut self) -> (Instant, Dead) {
         let killed_at = crash(&mut self.live.server).await;
         let dead = Dead {
             round: self.live.round,
@@ -505,24 +651,31 @@ impl Run {
         if self.store.is_none() {
             self.store = Some(editor_sessions(&self.sandbox, &self.root));
         }
-        before_restart(&self.root);
-        let live = Live::spawn(&self.sandbox, &self.root, Some(round)).await;
+        (killed_at, dead)
+    }
+
+    /// Start a new serve over the same home and root, the restart of
+    /// `round` (`None` before the first round), and attach to the document
+    /// afresh. The restarted server must serve the same document path from
+    /// a new session object. Returns the attach's snapshot.
+    async fn restart(&mut self, round: Option<usize>) -> Value {
+        let label = round.map_or_else(
+            || "before the first round".to_string(),
+            |round| format!("round {round}"),
+        );
+        let live = Live::spawn(&self.sandbox, &self.root, round).await;
         let (page, snapshot) = Page::attach(&live.endpoint).await;
         assert_eq!(
             snapshot["path"], DOC,
-            "round {round}: the restarted server served another document: {snapshot}"
+            "{label}: the restarted server served another document: {snapshot}"
         );
         assert_ne!(
             page.epoch, self.page.epoch,
-            "round {round}: the attach after the restart met the killed server's session"
+            "{label}: the attach after the restart met the killed server's session"
         );
         self.live = live;
         self.page = page;
-        Restart {
-            killed_at,
-            dead,
-            snapshot,
-        }
+        snapshot
     }
 
     fn fail(&mut self, round: Option<usize>, message: String) {
@@ -684,12 +837,38 @@ fn served_text(snapshot: &Value) -> &str {
 
 /// The number of kills a test makes: the environment's, else its own.
 fn rounds(default: usize) -> usize {
-    match std::env::var(ROUNDS_VAR) {
-        Ok(value) => value
-            .trim()
-            .parse()
-            .unwrap_or_else(|_| panic!("{ROUNDS_VAR}={value:?} is not a count")),
-        Err(_) => default,
+    let value = std::env::var_os(ROUNDS_VAR).map(|value| value.to_string_lossy().into_owned());
+    parse_rounds(value.as_deref(), default).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// The count `value` sets, or `default` where it is unset. A count is a
+/// positive whole number: a test of no round would pass having proven
+/// nothing.
+fn parse_rounds(value: Option<&str>, default: usize) -> Result<usize, String> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    match value.trim().parse::<usize>() {
+        Ok(0) => Err(format!(
+            "{ROUNDS_VAR}={value:?} asks for no round, and a test of no round proves nothing"
+        )),
+        Ok(count) => Ok(count),
+        Err(_) => Err(format!("{ROUNDS_VAR}={value:?} is not a positive count")),
+    }
+}
+
+#[test]
+fn a_round_count_is_a_positive_number() {
+    assert_eq!(parse_rounds(None, 4), Ok(4), "unset gives the default");
+    assert_eq!(parse_rounds(Some("1"), 4), Ok(1));
+    assert_eq!(parse_rounds(Some("200"), 4), Ok(200));
+    for refused in ["0", "-1", "many", ""] {
+        let error = parse_rounds(Some(refused), 4)
+            .expect_err(&format!("{ROUNDS_VAR}={refused:?} is refused"));
+        assert!(
+            error.contains(ROUNDS_VAR),
+            "the refusal names the variable: {error}"
+        );
     }
 }
 
@@ -1003,5 +1182,526 @@ async fn large_pushes_past_the_journal_bound_survive_a_kill_across_the_record_re
         run.end().await;
         run.verdict(rounds);
     })
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// A kill while the record is rewritten.
+// ---------------------------------------------------------------------------
+
+/// The store's directory of document records, where a record and its
+/// journal sit side by side.
+fn records_dir(store: &Path) -> PathBuf {
+    store
+        .join(chan_workspace::sidecar_store::RECOVERY_RECORDS)
+        .join("documents")
+}
+
+/// What the test sees of the document's record from outside the server.
+struct RecordLook {
+    /// The record's length and modification time, `None` while no record is
+    /// at its name. A rewrite renames a new file over the name, which
+    /// changes both.
+    stamp: Option<(u64, SystemTime)>,
+    /// The names in the records directory other than the record's and its
+    /// journal's. A record is written into a new file there before it is
+    /// renamed over its name, so a name here that was not there before a
+    /// push is a write that began after it.
+    others: BTreeSet<OsString>,
+}
+
+impl RecordLook {
+    fn take(dir: &Path) -> Self {
+        let record = OsString::from(format!("{DOC}.json"));
+        let journal = OsString::from(format!("{DOC}.journal"));
+        let stamp = match std::fs::symlink_metadata(dir.join(&record)) {
+            Ok(meta) => Some((
+                meta.len(),
+                meta.modified().expect("the record's modification time"),
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("look at the record in {}: {e}", dir.display()),
+        };
+        let others = match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .map(|entry| entry.expect("a records directory entry").file_name())
+                .filter(|name| *name != record && *name != journal)
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+            Err(e) => panic!("read {}: {e}", dir.display()),
+        };
+        Self { stamp, others }
+    }
+
+    /// Whether a new name is beside the record that was not there `before`.
+    fn new_beside(&self, before: &Self) -> bool {
+        !self.others.is_subset(&before.others)
+    }
+
+    /// Whether a name beside the record that was not there `before` holds
+    /// bytes: a write's own file once it fills, and not the empty file a
+    /// write first makes and removes there to prove the directory takes one.
+    fn filling_since(&self, before: &Self, dir: &Path) -> bool {
+        self.others
+            .difference(&before.others)
+            .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| meta.len() > 0))
+    }
+
+    /// The names beside the record that were not there `before`.
+    fn new_names(&self, before: &Self) -> Vec<String> {
+        self.others
+            .difference(&before.others)
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect()
+    }
+}
+
+/// The record at its name: the journal id it names and its text. `None`
+/// while no record is there.
+fn read_record(dir: &Path) -> Option<(Option<String>, String)> {
+    let bytes = match std::fs::read(dir.join(format!("{DOC}.json"))) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("read the record in {}: {e}", dir.display()),
+    };
+    let record: Value = serde_json::from_slice(&bytes).expect("the record is JSON");
+    Some((
+        record["journal"].as_str().map(str::to_string),
+        record["authority"]
+            .as_str()
+            .expect("the record's text")
+            .to_string(),
+    ))
+}
+
+/// Whether `frame` answers the push in flight: its `push-ok`, or a refusal.
+fn answers_the_push(frame: &Value) -> bool {
+    matches!(
+        frame["type"].as_str(),
+        Some("push-ok" | "push-stale" | "error" | "closed" | "removed")
+    )
+}
+
+/// The answer to the push in flight among the frames a killed server sent
+/// before it died, which stay readable on the page's socket until it ends.
+async fn answer_left_on(socket: &mut Socket) -> Option<Value> {
+    loop {
+        let message = tokio::time::timeout(FRAME_BOUND, socket.next())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("the killed server's socket did not end within {FRAME_BOUND:?}")
+            });
+        match message {
+            Some(Ok(Message::Text(text))) => {
+                let frame: Value =
+                    serde_json::from_str(text.as_str()).expect("server frames are JSON");
+                if answers_the_push(&frame) {
+                    return Some(frame);
+                }
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => return None,
+        }
+    }
+}
+
+/// The recovery warnings of the server at `endpoint`, from its workspace
+/// info (`GET /api/workspace`).
+async fn recovery_warnings(client: &reqwest::Client, endpoint: &Endpoint) -> Vec<Value> {
+    let token = endpoint
+        .token
+        .as_deref()
+        .map(|token| format!("?t={token}"))
+        .unwrap_or_default();
+    let url = format!(
+        "http://{}{}/api/workspace{token}",
+        endpoint.authority, endpoint.prefix
+    );
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .expect("GET the workspace info");
+    let status = response.status();
+    let body = response.text().await.expect("the workspace info's body");
+    assert!(
+        status.is_success(),
+        "GET /api/workspace answered {status}: {body}"
+    );
+    let info: Value = serde_json::from_str(&body).expect("the workspace info is JSON");
+    info["warnings"]
+        .as_array()
+        .expect("the workspace info's warnings")
+        .iter()
+        .filter(|warning| {
+            warning["kind"]
+                .as_str()
+                .is_some_and(|kind| RECOVERY_WARNINGS.contains(&kind))
+        })
+        .cloned()
+        .collect()
+}
+
+/// When a rollover round kills the server, counted from the send of the
+/// push that carries the journal past its bound.
+#[derive(Clone, Copy, Debug)]
+enum KillAt {
+    /// As soon as the new record's own file is seen filling beside the
+    /// record, or a new record at its name. The empty file a write first
+    /// makes and removes there does not count: a kill after it and before
+    /// the record's own file leaves nothing of the rewrite in the store.
+    WriteSeen,
+    /// As soon as a new record is seen at its name.
+    RecordSeen,
+    /// After this share, in percent, of the time from the send to the
+    /// write's start that the last round saw.
+    Share(u32),
+    /// Once the push's answer is read, after any rewrite has ended: a
+    /// control's.
+    Answered,
+}
+
+/// The kill of rollover round `round`: by turns as soon as the write is
+/// seen, as soon as the new record is seen, and after a delay from
+/// [`ROLLOVER_SPREAD`].
+fn rollover_kill(round: usize) -> KillAt {
+    match round % 3 {
+        0 => KillAt::WriteSeen,
+        1 => KillAt::RecordSeen,
+        _ => KillAt::Share(ROLLOVER_SPREAD[round / 3 % ROLLOVER_SPREAD.len()]),
+    }
+}
+
+/// Where a rollover round's kill landed, as the store and the page's
+/// socket tell once the server is dead.
+#[derive(Clone, Copy, Debug)]
+enum Landed {
+    /// With nothing of the push's rewrite in the store: the record is the
+    /// one from before the push and no file the rewrite made is left beside
+    /// it. A kill between the rewrite's first step, which makes and removes
+    /// an empty file there, and its next one counts here too.
+    BeforeRewrite,
+    /// While the new record was written: a file the rewrite made is left
+    /// beside the record, and the record is the one from before the push.
+    RecordWriting,
+    /// Once the new record, holding the text with the push and naming a new
+    /// journal id, had taken the record's name, and before the push's answer
+    /// was sent.
+    RecordPublished,
+    /// Once the server had sent the push's answer.
+    AfterAnswer,
+}
+
+/// How many rounds' kills landed where.
+#[derive(Default)]
+struct Landings {
+    before: usize,
+    writing: usize,
+    published: usize,
+    after: usize,
+}
+
+impl Landings {
+    fn count(&mut self, landed: Landed) {
+        match landed {
+            Landed::BeforeRewrite => self.before += 1,
+            Landed::RecordWriting => self.writing += 1,
+            Landed::RecordPublished => self.published += 1,
+            Landed::AfterAnswer => self.after += 1,
+        }
+    }
+
+    /// The kills that landed while the record was being rewritten and the
+    /// push was unanswered.
+    fn in_window(&self) -> usize {
+        self.writing + self.published
+    }
+
+    fn summary(&self, rounds: usize) -> String {
+        format!(
+            "of {rounds} rounds, {} killed before the rewrite, {} in the window ({} while the \
+             new record was written, {} once it had taken the record's name), {} after the answer",
+            self.before,
+            self.in_window(),
+            self.writing,
+            self.published,
+            self.after
+        )
+    }
+}
+
+/// What a rollover round expects the restarted server to serve.
+#[derive(Clone, Copy)]
+enum Expected {
+    /// The text before the push, or it with the push.
+    BeforeOrWith,
+    /// Those texts short of their first character, an acknowledged one,
+    /// which no server that keeps every acknowledged character serves: a
+    /// control's.
+    FirstCharacterDropped,
+}
+
+/// One rollover round: clear the text, fill the journal with awaited large
+/// pushes, send the large push the journal cannot hold, which the server
+/// takes by rewriting the record, and kill at `kill_at` while it is
+/// unanswered. Then read where the kill landed, restart, and check the
+/// served text, its conflict state, the store's set-aside files and the
+/// restarted server's recovery warnings. `write_seen` is the time from the
+/// send to the write's start that the last round saw; this round updates
+/// it.
+async fn rollover_round(
+    run: &mut Run,
+    client: &reqwest::Client,
+    round: usize,
+    kill_at: KillAt,
+    write_seen: &mut Duration,
+    expected: Expected,
+) -> Landed {
+    run.page.clear().await;
+    for push in 0..FILL_PUSHES {
+        let insert = large_insert(round, push, run.page.text.is_empty());
+        run.page.append(&insert).await;
+    }
+    let dir = records_dir(run.store.as_deref().expect("the store is resolved"));
+    let before = RecordLook::take(&dir);
+    let journal_before = read_record(&dir).and_then(|(journal, _)| journal);
+    let acknowledged = run.page.text.clone();
+    let insert = large_insert(round, FILL_PUSHES, false);
+    let with = format!("{acknowledged}{insert}");
+    run.page.send(append_changes(&acknowledged, &insert)).await;
+    let sent = Instant::now();
+    let deadline = match kill_at {
+        KillAt::Share(percent) => Some(sent + *write_seen * percent / 100),
+        _ => None,
+    };
+    // Spin on the store and the socket, so that the kill follows what it
+    // waits for by as little as a look takes.
+    let mut began = None;
+    let mut filling = None;
+    let mut published = None;
+    let mut seen = Vec::new();
+    let mut answer = None;
+    loop {
+        if let Some(message) = run.page.socket.next().now_or_never() {
+            match message {
+                Some(Ok(Message::Text(text))) => {
+                    let frame: Value =
+                        serde_json::from_str(text.as_str()).expect("server frames are JSON");
+                    if answers_the_push(&frame) {
+                        answer = Some(frame);
+                    }
+                }
+                Some(Ok(_)) => {}
+                other => {
+                    panic!("round {round}: the document socket ended before the kill: {other:?}")
+                }
+            }
+        }
+        let look = RecordLook::take(&dir);
+        let at = sent.elapsed();
+        if published.is_none() && look.stamp != before.stamp {
+            published = Some(at);
+        }
+        if began.is_none() && (published.is_some() || look.new_beside(&before)) {
+            began = Some(at);
+            seen = look.new_names(&before);
+        }
+        if filling.is_none() && (published.is_some() || look.filling_since(&before, &dir)) {
+            filling = Some(at);
+        }
+        let due = match kill_at {
+            KillAt::WriteSeen => filling.is_some(),
+            KillAt::RecordSeen => published.is_some(),
+            KillAt::Share(_) => deadline.is_some_and(|deadline| Instant::now() >= deadline),
+            KillAt::Answered => false,
+        };
+        if due || answer.is_some() {
+            break;
+        }
+        assert!(
+            at < FRAME_BOUND,
+            "round {round}: the push past the journal's bound was neither answered nor seen in \
+             the store within {FRAME_BOUND:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+    let (killed_at, _) = run.kill_server().await;
+    let killed = killed_at.duration_since(sent);
+    if answer.is_none() {
+        answer = answer_left_on(&mut run.page.socket).await;
+    }
+    let after = RecordLook::take(&dir);
+    let left = after.new_names(&before);
+    let record_after = read_record(&dir);
+    let record_state = match &record_after {
+        None => "no record".to_string(),
+        Some((journal, _)) if after.stamp == before.stamp && *journal == journal_before => {
+            "the record from before the push".to_string()
+        }
+        Some((journal, text)) if *journal != journal_before && *text == with => {
+            "the push's record".to_string()
+        }
+        Some((journal, text)) => format!(
+            "another record of {} bytes naming {} journal",
+            text.len(),
+            if *journal == journal_before {
+                "the same"
+            } else {
+                "a new"
+            }
+        ),
+    };
+    let landed = match (&answer, record_after) {
+        (Some(_), _) => Landed::AfterAnswer,
+        (None, Some((journal, text))) if journal != journal_before && text == with => {
+            Landed::RecordPublished
+        }
+        (None, _) if after.stamp == before.stamp && after.new_beside(&before) => {
+            Landed::RecordWriting
+        }
+        _ => Landed::BeforeRewrite,
+    };
+    if let Some(began) = began {
+        *write_seen = began;
+    }
+
+    let snapshot = run.restart(Some(round)).await;
+    let served = served_text(&snapshot);
+    let (text_before, text_with) = match expected {
+        Expected::BeforeOrWith => (acknowledged, with),
+        Expected::FirstCharacterDropped => {
+            let short: String = acknowledged.chars().skip(1).collect();
+            let short_with = format!("{short}{insert}");
+            (short, short_with)
+        }
+    };
+    let timing = format!(
+        "{kill_at:?}, killed {killed:?} after the send (write seen begun at {began:?} as \
+         {seen:?}, filling at {filling:?}, new record seen at {published:?}), left {left:?} \
+         beside {record_state}, landed {landed:?}"
+    );
+    let served_as = if served == text_with {
+        "with"
+    } else if served == text_before {
+        "without"
+    } else {
+        let message = format!(
+            "round {round}: the served text is neither the text before the rollover push nor it \
+             with the push, {timing}: {}",
+            compare(&text_before, served)
+        );
+        run.fail(Some(round), message);
+        "neither with nor without"
+    };
+    eprintln!("round {round}: served the text {served_as} the push, {timing}");
+    if let Some(frame) = &answer {
+        if frame["type"] != "push-ok" {
+            let message =
+                format!("round {round}: the rollover push was refused, {timing}: {frame}");
+            run.fail(Some(round), message);
+        } else if served != text_with {
+            let message = format!(
+                "round {round}: the rollover push was answered push-ok before the kill and the \
+                 served text lacks it, {timing}: {}",
+                compare(&text_with, served)
+            );
+            run.fail(Some(round), message);
+        }
+    }
+    if snapshot["conflicted"] != false {
+        let message = format!(
+            "round {round}: the restarted server's snapshot is conflicted ({}), {timing}",
+            snapshot["conflicted"]
+        );
+        run.fail(Some(round), message);
+    }
+    run.check_set_aside(round);
+    let warnings = recovery_warnings(client, &run.live.endpoint).await;
+    if !warnings.is_empty() {
+        let message = format!(
+            "round {round}: the restarted server warns of recovered text, {timing}: {warnings:?}"
+        );
+        run.fail(Some(round), message);
+    }
+    landed
+}
+
+/// Run `rounds` rollover rounds, the kill of each at `kill_at(round)`, each
+/// expecting `expected`; count where the kills landed, and fail the run as
+/// not proving if none landed while the record was being rewritten.
+async fn rollover_run(rounds: usize, kill_at: impl Fn(usize) -> KillAt, expected: Expected) {
+    let mut run = Run::start().await;
+    // The store is read while no server runs, and the first round reads it
+    // before its kill: the first server is killed and restarted first.
+    run.kill_server().await;
+    run.restart(None).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(FRAME_BOUND)
+        .build()
+        .expect("an HTTP client");
+    let mut landings = Landings::default();
+    let mut write_seen = FIRST_WRITE_GUESS;
+    for round in 0..rounds {
+        let landed = rollover_round(
+            &mut run,
+            &client,
+            round,
+            kill_at(round),
+            &mut write_seen,
+            expected,
+        )
+        .await;
+        landings.count(landed);
+    }
+    run.end().await;
+    let summary = landings.summary(rounds);
+    eprintln!("rollover kills: {summary}");
+    if landings.in_window() == 0 {
+        run.fail(
+            None,
+            format!(
+                "no kill landed while the record was being rewritten, so this run does not \
+                 prove a kill there: {summary}"
+            ),
+        );
+    }
+    run.verdict(rounds);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_kill_while_the_record_is_rewritten_serves_the_text_before_or_with_the_push() {
+    let rounds = rounds(ROLLOVER_KILLS);
+    bounded(
+        rounds,
+        rollover_run(rounds, rollover_kill, Expected::BeforeOrWith),
+    )
+    .await;
+}
+
+/// Shows that the rollover arm's text check fails for a text that lost an
+/// acknowledged character: the expected texts lack the first character of
+/// the text before the push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a control of the rollover arm's text check; run it with --ignored"]
+#[should_panic(expected = "is neither the text before the rollover push nor")]
+async fn a_rollover_expectation_short_of_an_acknowledged_character_fails_the_text_check() {
+    bounded(
+        1,
+        rollover_run(1, rollover_kill, Expected::FirstCharacterDropped),
+    )
+    .await;
+}
+
+/// Shows that a rollover run whose kills all follow the push's answer fails
+/// as not proving a kill during the rewrite.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a control of the rollover arm's window count; run it with --ignored"]
+#[should_panic(expected = "no kill landed while the record was being rewritten")]
+async fn a_rollover_run_whose_kills_all_follow_the_answer_fails_as_not_proving() {
+    bounded(
+        2,
+        rollover_run(2, |_| KillAt::Answered, Expected::BeforeOrWith),
+    )
     .await;
 }
