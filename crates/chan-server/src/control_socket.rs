@@ -7736,17 +7736,7 @@ mod tests {
         mode(&records, 0o555);
         let privileged = std::fs::write(root.join("probe"), b"").is_ok()
             || std::fs::write(records.join("probe"), b"").is_ok();
-        doc.push(
-            match state.try_workspace() {
-                Ok(ref workspace) => Ok(workspace),
-                Err(e) => Err(e),
-            },
-            0,
-            None,
-            edit(5, " unkept"),
-        )
-        .await
-        .unwrap();
+        doc.session().apply_replace("c1", "hello unkept").unwrap();
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             handle_unserve(
@@ -7787,9 +7777,14 @@ mod tests {
             "the standalone close answered {answer:?}"
         );
         assert_eq!(
-            (shut, held.as_deref(), pushed.is_ok()),
+            (
+                shut,
+                held.as_deref(),
+                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded))
+            ),
             (false, Some("hello unkept"), true),
-            "(shutdown sent, the held text, the next edit taken)"
+            "(shutdown sent, the held text, the next edit refused not-recorded by the \
+             read-only store, which shows the session was left open and unfrozen)"
         );
     }
 
@@ -7846,20 +7841,7 @@ mod tests {
         mode(&records, 0o555);
         let privileged = std::fs::write(root.join("probe"), b"").is_ok()
             || std::fs::write(records.join("probe"), b"").is_ok();
-        doc.push(
-            match state.try_workspace() {
-                Ok(ref workspace) => Ok(workspace),
-                Err(e) => Err(e),
-            },
-            0,
-            None,
-            vec![crate::doc_sessions::changes::UpdateJson {
-                client_id: "c1".into(),
-                changes: serde_json::from_value(serde_json::json!([5, [0, " unkept"]])).unwrap(),
-            }],
-        )
-        .await
-        .unwrap();
+        doc.session().apply_replace("c1", "hello unkept").unwrap();
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             handle_unserve(
