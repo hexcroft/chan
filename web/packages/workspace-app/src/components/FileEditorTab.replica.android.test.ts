@@ -820,6 +820,36 @@ describe("Find over a commit the IME wrote before CodeMirror's frame", () => {
       });
     });
 
+    // A check the old request's watch queued when the keyboard moved runs
+    // after a newer request is made, and must leave that one alone: it was
+    // asked with the keyboard where it is now. The editor is idle and the
+    // host lets the bar take the keyboard (its tab is the focused pane's
+    // active tab and no owner holds it), so the newer request does what any
+    // idle request does: the find input takes the keyboard from the plain
+    // input, its query selected.
+    test("then left for a plain input, and Find asked for again before the old request's check of the keyboard runs, gives the find input the keyboard", async () => {
+      const at = await askedBeforeRead();
+      const plain = document.createElement("input");
+      document.body.append(plain);
+      let moved;
+      try {
+        await at.frame();
+        plain.focus();
+        moved = { keyboard: keyboard(at), busy: hubOf(at.id)!.busy() };
+        openFind(at.id);
+        flushSync();
+        await at.time(400);
+      } finally {
+        await at.end();
+      }
+
+      const committed = `ab${N}c`;
+      expect({ moved, keyboard: keyboard(at), selected: [at.input.selectionStart, at.input.selectionEnd], ...texts(at.view, at.id) }).toEqual({
+        moved: { keyboard: "INPUT", busy: false },
+        keyboard: "find input", selected: [0, 1], view: committed, tab: committed, hub: committed,
+      });
+    });
+
     // The Computers launcher holds the keyboard from a webview of its own, so
     // nothing in the page moves when it shows: only its owner's answer tells
     // the bar the keyboard went, and that answer is back to yes by the time
@@ -852,7 +882,7 @@ describe("Find over a commit the IME wrote before CodeMirror's frame", () => {
 // a dialog or a cover over the window, so under Search it opens Find on the
 // active file tab. The overlay held the keyboard before Find was asked for,
 // so nothing changes after the request for the bar to hear: only the
-// host's answer at the moment of the focus keeps the keyboard in the
+// host's answer, read as the request is made, keeps the keyboard in the
 // overlay.
 describe("Find asked for while the Search overlay holds the keyboard", () => {
   test.each([["not open", false], ["already open", true]])("with Find %s, leaves the keyboard in the overlay's input", async (_name, openFirst) => {
@@ -919,6 +949,73 @@ describe("Find asked for again, then its pane left and taken back before the req
     const at = document.activeElement;
     const keyboard = at === view.contentDOM ? "editor" : at === target.querySelector(".find-input") ? "find input" : (at?.tagName ?? "none");
     expect({ before, keyboard, bar: target.querySelector(".find-input") !== null }).toEqual({ before: true, keyboard: "editor", bar: true });
+  });
+});
+
+/// Opens the file beside an empty pane with the keyboard in its pane, opens
+/// Find there, and gives the keyboard back to the editor.
+async function findOpenWithEditorFocused(): Promise<{ target: HTMLElement; id: string; other: string; view: EditorView }> {
+  const target = await mountLayout();
+  await openInActivePane(PATH, { mode: "source" });
+  await settle();
+  const id = tabAt(PATH).id;
+  const other = splitPane(PANE, "row", "after", false)!;
+  focusPane(PANE);
+  await frames();
+  openFind(id);
+  await settle();
+  const view = onlyView(target);
+  view.focus();
+  await settle();
+  expect(document.activeElement).toBe(view.contentDOM);
+  return { target, id, other, view };
+}
+
+/// Where the keyboard is: the editor, the find input, or another element.
+function keyboardIn(target: HTMLElement, view: EditorView): string {
+  const at = document.activeElement;
+  if (at === view.contentDOM) return "editor";
+  if (at === target.querySelector(".find-input")) return "find input";
+  return at === document.body ? "body" : (at?.tagName ?? "none");
+}
+
+// Asked for while another pane holds the focus, the request is never armed:
+// the answer was no before it was made, so no change follows for the bar to
+// hear, and the pane coming back before the request's first look must not
+// find a request waiting.
+describe("Find asked for again while another pane holds the focus, which comes back before the request's first look", () => {
+  test("leaves the keyboard in the editor", async () => {
+    const { target, id, other, view } = await findOpenWithEditorFocused();
+    focusPane(other);
+    flushSync();
+    openFind(id);
+    flushSync();
+    focusPane(PANE);
+    flushSync();
+    await settle();
+    await frames();
+
+    expect({ keyboard: keyboardIn(target, view), bar: target.querySelector(".find-input") !== null }).toEqual({ keyboard: "editor", bar: true });
+  });
+});
+
+// The host's answer turns to no after the request is made, in a microtask
+// that runs after the request's tick has flushed and before its first look,
+// with no flush between them, so the bar's effect has not heard it yet: the
+// answer read at the look itself is what keeps the keyboard where it was.
+// The wait is a timer, which lets every queued microtask run in order; a
+// Svelte tick here would flush the effect first.
+describe("Find asked for again, then its pane left after the request's tick and before its first look", () => {
+  test("leaves the keyboard in the editor", async () => {
+    const { target, id, other, view } = await findOpenWithEditorFocused();
+    openFind(id);
+    flushSync();
+    queueMicrotask(() => focusPane(other));
+    await new Promise((r) => setTimeout(r, 0));
+    await settle();
+    await frames();
+
+    expect({ keyboard: keyboardIn(target, view), focused: layout.activePaneId === other }).toEqual({ keyboard: "editor", focused: true });
   });
 });
 

@@ -228,7 +228,12 @@
     if (!input || !find.open) return;
     // Touch tabId so the focus runs on every fresh mount.
     tabId;
-    const ask = { input, nonce: find.focusNonce, dropped: false };
+    const nonce = find.focusNonce;
+    // Asked while the host already says no, the request is not made: no
+    // change follows for the effect below to hear, and an answer that turns
+    // back before the first look must not find a request waiting.
+    if (untrack(() => mayTakeFocus?.() === false)) return;
+    const ask = { input, nonce, dropped: false };
     currentAsk = ask;
     void tick().then(() => focusOnceIdle(ask));
     return dropFocusRequest;
@@ -282,9 +287,8 @@
   // take it from wherever it went, another pane's editor holding an unread
   // commit of its own among them. So the request ends once the keyboard
   // leaves where it was when the wait began, and the host's answer is read
-  // at every look: a request can be made while that answer is already no
-  // (the host sends app.find.open while an overlay holds the keyboard), and
-  // then no change follows for the effect above to hear.
+  // again at every look: it can turn to no after the request is made and
+  // before the effect above has run.
   function focusOnceIdle(ask: FocusAsk, from?: Element | null): void {
     focusTimer = undefined;
     if (!stillAsked(ask)) return;
@@ -296,7 +300,7 @@
     }
     if (busy?.() === true) {
       const at = from === undefined ? document.activeElement : from;
-      if (from === undefined) watchKeyboard(at);
+      if (from === undefined) watchKeyboard(ask, at);
       focusTimer = setTimeout(() => focusOnceIdle(ask, at), SCAN_DEBOUNCE_MS);
       return;
     }
@@ -308,13 +312,13 @@
   /// Ends the waiting request once the keyboard has left `from`, even if it
   /// comes back before the editor is idle. The place is read after the
   /// event, so a window that loses and regains focus, leaving the keyboard
-  /// where it was, ends nothing. The check runs in the turn of the move it
-  /// follows, so a later request it may find current was made in that same
-  /// turn, the keyboard moving as it was asked, and that one ends too.
-  function watchKeyboard(from: Element | null): void {
+  /// where it was, ends nothing. A check ends only the request it watches
+  /// for: a later request, made before the check runs, was asked with the
+  /// keyboard where it is now.
+  function watchKeyboard(ask: FocusAsk, from: Element | null): void {
     const check = (): void => {
       queueMicrotask(() => {
-        if (keyboardLeft(from)) dropFocusRequest();
+        if (currentAsk === ask && keyboardLeft(from)) dropFocusRequest();
       });
     };
     document.addEventListener("focusin", check, true);
