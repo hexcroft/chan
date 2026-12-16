@@ -363,9 +363,10 @@ impl PromotionTarget {
     /// opens from, failing with [`no_replace::moved`] when another writer
     /// moved or replaced the root. The directory that holds the target's
     /// parent is opened with it, and the parent's own name inside that
-    /// without following a link; a parent that is the root is opened by
-    /// `open` alone. That is done now, where a moved root is a write
-    /// conflict, and again for the last check.
+    /// without following a link: for a path other than `.`, `open`'s answer
+    /// is used only to open that name inside it, never listed or synced. A
+    /// parent that is the root is opened by `open` alone. That is done now,
+    /// where a moved root is a write conflict, and again for the last check.
     pub(crate) fn resolve(
         abs: PathBuf,
         rel: &Path,
@@ -1048,6 +1049,17 @@ fn copy_draft_into_existing_dir(
 /// while it is a directory. A link or anything else at the name is
 /// `ErrorKind::NotADirectory`; an absent name is `ErrorKind::NotFound`.
 fn open_real_dir(parent: &Dir, leaf: &OsStr) -> std::io::Result<Dir> {
+    open_real_dir_with(parent, leaf, file_identity::open_dir_at)
+}
+
+/// [`open_real_dir`] with `open` as the open of the directory's handle:
+/// [`file_identity::open_dir_at`] for a handle to work in,
+/// [`file_identity::pass_dir_at`] for one only passed through.
+fn open_real_dir_with(
+    parent: &Dir,
+    leaf: &OsStr,
+    open: fn(&Dir, &OsStr, file_identity::NodeId) -> std::io::Result<Option<Dir>>,
+) -> std::io::Result<Dir> {
     let not_a_directory = || {
         std::io::Error::new(
             std::io::ErrorKind::NotADirectory,
@@ -1055,19 +1067,26 @@ fn open_real_dir(parent: &Dir, leaf: &OsStr) -> std::io::Result<Dir> {
         )
     };
     let node = file_identity::dir_at(parent, leaf)?.ok_or_else(not_a_directory)?;
-    file_identity::open_dir_at(parent, leaf, node)?.ok_or_else(not_a_directory)
+    open(parent, leaf, node)?.ok_or_else(not_a_directory)
 }
 
-/// Open the directory `rel` below `root` one name at a time, each with
-/// [`open_real_dir`], so a link at any component is refused wherever it
-/// points, and `.` is `root` itself. `rel` is relative and holds only names
-/// and `.`; anything else is `ErrorKind::InvalidInput`.
-pub(crate) fn open_real_path(root: &Dir, rel: &Path) -> std::io::Result<Dir> {
+/// Open the directory `rel` below `root` as the base to open a name inside
+/// it from, one name at a time, each as [`open_real_dir`] does but with
+/// [`file_identity::pass_dir_at`]: a link at any component is refused
+/// wherever it points, and a directory this process may search but not
+/// list is passed through. `.` is `root` itself. For any other path the
+/// answer is good only for opening and looking at names inside it, and
+/// must not be listed or synced: on Linux and Android it is an `O_PATH`
+/// handle, of a directory that may grant no read. `rel` is relative and
+/// holds only names and `.`; anything else is `ErrorKind::InvalidInput`.
+pub(crate) fn open_lookup_base(root: &Dir, rel: &Path) -> std::io::Result<Dir> {
     let mut dir = root.try_clone()?;
     for component in rel.components() {
         match component {
             std::path::Component::CurDir => {}
-            std::path::Component::Normal(name) => dir = open_real_dir(&dir, name)?,
+            std::path::Component::Normal(name) => {
+                dir = open_real_dir_with(&dir, name, file_identity::pass_dir_at)?
+            }
             _ => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,

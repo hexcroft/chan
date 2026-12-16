@@ -466,6 +466,12 @@ impl MiniWorkspace {
     /// link: a capability open follows a link that stays inside the root,
     /// which under a `/` root can lead to any directory, so an ancestor
     /// swapped for one after the look above would otherwise be followed.
+    /// The ancestors on the way are only passed through, and on Linux and
+    /// Android their opens ask no read permission, so an ancestor this
+    /// process may search but not list, as a directory above a home
+    /// directory can be, does not stop the promotion. The parent's own name
+    /// is opened readable, since the promotion stages in and syncs it; a
+    /// parent that is the root is the root handle itself.
     /// The promotion works through that parent and opens it again the same
     /// way before the draft is retired, each time after a look that the
     /// root's path still names the root handle; the leaf may be missing,
@@ -503,7 +509,7 @@ impl MiniWorkspace {
         let root_path = self.fs.root().to_path_buf();
         let target = PromotionTarget::resolve(abs, &rel_path, move |parent| {
             RootedFs::ensure_path_names_root(&root_path, &dir)?;
-            crate::drafts::open_real_path(&dir, parent)
+            crate::drafts::open_lookup_base(&dir, parent)
         })?;
         Ok((rel, target))
     }
@@ -1739,6 +1745,154 @@ mod tests {
     fn draft_promotion_keeps_the_draft_when_an_ancestor_becomes_a_link_inside_the_root_before_its_last_check(
     ) {
         ancestor_linked_inside_the_root(LinkedAt::Promoted);
+    }
+
+    /// A facade over a root that is not `/`, with `shared/team/docs` as its
+    /// start directory, and a separate draft store holding the single-file
+    /// draft `untitled`. `shared` is the ancestor a test makes searchable
+    /// but not listable; it is put back to `0755` when the fixture drops,
+    /// before the temporary directory is removed, an assertion's unwind
+    /// included.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    struct SearchOnly {
+        shared: PathBuf,
+        docs: PathBuf,
+        mini: MiniWorkspace,
+        store: crate::draft_store::DraftStore,
+        _base: tempfile::TempDir,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    impl SearchOnly {
+        fn new() -> Self {
+            let base = tempfile::tempdir().unwrap();
+            let root = base.path().join("root");
+            let docs = root.join("shared/team/docs");
+            stdfs::create_dir_all(&docs).unwrap();
+            let mini = MiniWorkspace::open(&root, &docs, 1 << 20).unwrap();
+            let store = crate::draft_store::DraftStore::open(&base.path().join("state")).unwrap();
+            store.create_draft("untitled", "draft.md", "mine").unwrap();
+            Self {
+                shared: root.join("shared"),
+                docs,
+                mini,
+                store,
+                _base: base,
+            }
+        }
+
+        fn set_shared_mode(&self, mode: u32) -> std::io::Result<()> {
+            use std::os::unix::fs::PermissionsExt as _;
+            stdfs::set_permissions(&self.shared, stdfs::Permissions::from_mode(mode))
+        }
+
+        /// Whether this process lists `shared` at mode `0111`, as root or a
+        /// holder of `CAP_DAC_OVERRIDE` does, so no case here can be made.
+        /// Otherwise the listing is refused with `PermissionDenied`.
+        fn lists_a_search_only_directory(&self) -> bool {
+            self.set_shared_mode(0o111).unwrap();
+            let listed = stdfs::read_dir(&self.shared);
+            self.set_shared_mode(0o755).unwrap();
+            match listed {
+                Ok(_) => true,
+                Err(error) => {
+                    assert_eq!(
+                        error.kind(),
+                        std::io::ErrorKind::PermissionDenied,
+                        "control: listing the search-only directory"
+                    );
+                    false
+                }
+            }
+        }
+
+        /// The promotion landed: the target holds the draft's text and the
+        /// draft is retired.
+        fn assert_promoted(&self) {
+            assert_eq!(
+                stdfs::read_to_string(self.docs.join("saved.md")).unwrap(),
+                "mine"
+            );
+            assert!(
+                !self.store.drafts_dir().join("untitled").exists(),
+                "the draft was kept"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    impl Drop for SearchOnly {
+        fn drop(&mut self) {
+            let _ = self.set_shared_mode(0o755);
+        }
+    }
+
+    /// `shared` may be searched but not listed (mode `0111`), as a directory
+    /// above a home directory often is. A direct write into `docs` by path
+    /// succeeds, so the facade resolves the target and the promotion lands:
+    /// passing through an ancestor asks nothing of it but search.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn draft_promotion_passes_through_an_ancestor_it_may_search_but_not_list() {
+        let fx = SearchOnly::new();
+        if fx.lists_a_search_only_directory() {
+            eprintln!("SKIPPED: this process lists a 0o111 directory");
+            return;
+        }
+        fx.set_shared_mode(0o111).unwrap();
+        stdfs::write(fx.docs.join("by-path.txt"), "x")
+            .expect("control: a write by path through the search-only directory");
+
+        let (rel, target) = fx
+            .mini
+            .resolve_write_target("shared/team/docs/saved.md")
+            .unwrap_or_else(|error| panic!("resolution under a search-only ancestor: {error:?}"));
+        let promoted = fx.store.promote_to("untitled", &target, &rel);
+
+        assert!(
+            promoted.is_ok(),
+            "promotion under a search-only ancestor: {promoted:?}"
+        );
+        fx.assert_promoted();
+    }
+
+    /// `shared` becomes searchable but not listable once the promotion has
+    /// published, so only the last check's reopen of the target's parent
+    /// walks through it; that reopen passes through and the promotion lands.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn draft_promotion_last_check_passes_through_an_ancestor_it_may_search_but_not_list() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let fx = SearchOnly::new();
+        if fx.lists_a_search_only_directory() {
+            eprintln!("SKIPPED: this process lists a 0o111 directory");
+            return;
+        }
+        let (rel, target) = fx
+            .mini
+            .resolve_write_target("shared/team/docs/saved.md")
+            .unwrap();
+        let fired = Rc::new(Cell::new(false));
+        crate::no_replace::hooks::at(crate::no_replace::hooks::Point::Promoted, {
+            let fired = Rc::clone(&fired);
+            let shared = fx.shared.clone();
+            move || {
+                use std::os::unix::fs::PermissionsExt as _;
+                fired.set(true);
+                stdfs::set_permissions(shared, stdfs::Permissions::from_mode(0o111))
+            }
+        });
+
+        let promoted = fx.store.promote_to("untitled", &target, &rel);
+
+        assert!(fired.get(), "the mode never changed");
+        assert!(
+            promoted.is_ok(),
+            "last check under a search-only ancestor: {promoted:?}"
+        );
+        fx.assert_promoted();
     }
 
     #[test]

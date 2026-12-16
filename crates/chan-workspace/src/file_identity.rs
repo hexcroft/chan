@@ -336,44 +336,91 @@ pub(crate) fn dir_node(dir: &Dir) -> io::Result<NodeId> {
 /// else.
 pub(crate) fn open_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Result<Option<Dir>> {
     #[cfg(unix)]
-    let dir = {
-        use rustix::fs::{openat, Mode, OFlags};
-        use rustix::io::Errno;
-        let flags = OFlags::RDONLY
-            | OFlags::DIRECTORY
-            | OFlags::NOFOLLOW
-            | OFlags::NONBLOCK
-            | OFlags::CLOEXEC;
-        match openat(parent, leaf, flags, Mode::empty()) {
-            Ok(fd) => Dir::from(fd),
-            Err(errno)
-                if errno == Errno::NOENT || errno == Errno::NOTDIR || names_a_symlink(errno) =>
-            {
-                return Ok(None)
-            }
-            Err(errno) => return Err(errno.into()),
-        }
-    };
+    {
+        use rustix::fs::OFlags;
+        open_dir_with(
+            parent,
+            leaf,
+            node,
+            OFlags::RDONLY
+                | OFlags::DIRECTORY
+                | OFlags::NOFOLLOW
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC,
+        )
+    }
     // The look by name does not follow a link, and the handle is then
     // checked to be what it saw.
     #[cfg(not(unix))]
-    let dir = match dir_at(parent, leaf) {
-        Ok(Some(now)) if now == node => match parent.open_dir(leaf) {
-            Ok(dir) => dir,
-            // The name lost its directory between the look and the open.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None)
-            }
+    {
+        let dir = match dir_at(parent, leaf) {
+            Ok(Some(now)) if now == node => match parent.open_dir(leaf) {
+                Ok(dir) => dir,
+                // The name lost its directory between the look and the open.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(None)
+                }
+                Err(error) => return Err(error),
+            },
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
-        },
-        Ok(_) => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        };
+        Ok((dir_node(&dir)? == node).then_some(dir))
+    }
+}
+
+/// [`open_dir_at`] for a directory only passed through on the way to a name
+/// inside it, with the same answers. On Linux and Android the handle is
+/// opened with `O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, which asks
+/// no permission of the directory itself, only the search of `parent` that
+/// any open by name asks, so a directory this process may search but not
+/// list (mode `0111`) opens. Such a handle is good for opening and looking
+/// at names inside it, and for its own stat, which the check against `node`
+/// reads. It cannot be listed or synced: `getdents` and `fsync` of an
+/// `O_PATH` descriptor fail with `EBADF`, and the directory may grant no
+/// read at all. Everywhere else this is [`open_dir_at`] itself.
+pub(crate) fn pass_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Result<Option<Dir>> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use rustix::fs::OFlags;
+        open_dir_with(
+            parent,
+            leaf,
+            node,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        open_dir_at(parent, leaf, node)
+    }
+}
+
+/// Open `leaf` in `parent` with `flags`, which hold `O_DIRECTORY` and
+/// `O_NOFOLLOW`, and answer the handle only when it is the directory
+/// `node`. A symlink at the name is `Ok(None)`, refused with `ENOTDIR` by
+/// `O_DIRECTORY` or with what [`names_a_symlink`] knows by `O_NOFOLLOW`.
+#[cfg(unix)]
+fn open_dir_with(
+    parent: &Dir,
+    leaf: &OsStr,
+    node: NodeId,
+    flags: rustix::fs::OFlags,
+) -> io::Result<Option<Dir>> {
+    use rustix::fs::{openat, Mode};
+    use rustix::io::Errno;
+    let dir = match openat(parent, leaf, flags, Mode::empty()) {
+        Ok(fd) => Dir::from(fd),
+        Err(errno) if errno == Errno::NOENT || errno == Errno::NOTDIR || names_a_symlink(errno) => {
+            return Ok(None)
+        }
+        Err(errno) => return Err(errno.into()),
     };
     Ok((dir_node(&dir)? == node).then_some(dir))
 }
@@ -637,5 +684,82 @@ mod tests {
             file_at(&dir, OsStr::new("absent")).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    /// The pass-through open answers the directory it is asked for and
+    /// nothing else: not a symlink at the name, even one to that very
+    /// directory, and not another directory.
+    #[test]
+    #[cfg(unix)]
+    fn a_pass_through_open_follows_no_link_and_answers_only_its_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        stdfs::create_dir(tmp.path().join("d")).unwrap();
+        stdfs::create_dir(tmp.path().join("other")).unwrap();
+        std::os::unix::fs::symlink("d", tmp.path().join("l")).unwrap();
+        let node = dir_at(&dir, OsStr::new("d")).unwrap().unwrap();
+
+        let opened = pass_dir_at(&dir, OsStr::new("d"), node).unwrap();
+        assert_eq!(opened.map(|d| dir_node(&d).unwrap()), Some(node));
+        assert!(
+            pass_dir_at(&dir, OsStr::new("l"), node).unwrap().is_none(),
+            "a symlink to the directory"
+        );
+        assert!(
+            pass_dir_at(&dir, OsStr::new("other"), node)
+                .unwrap()
+                .is_none(),
+            "another directory"
+        );
+        assert!(pass_dir_at(&dir, OsStr::new("absent"), node)
+            .unwrap()
+            .is_none());
+    }
+
+    /// A directory this process may search but not list (mode `0111`) is
+    /// refused by [`open_dir_at`] and opened by the pass-through open, whose
+    /// handle then looks at a name inside it and opens it.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn a_pass_through_open_asks_only_search_permission() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// Puts the directory back to `0755` when dropped, an assertion's
+        /// unwind included, so the temporary directory can be removed.
+        struct ModeRestore(std::path::PathBuf);
+        impl Drop for ModeRestore {
+            fn drop(&mut self) {
+                let _ = stdfs::set_permissions(&self.0, stdfs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let shared = tmp.path().join("shared");
+        stdfs::create_dir_all(shared.join("in")).unwrap();
+        let node = dir_at(&dir, OsStr::new("shared")).unwrap().unwrap();
+        let _restore = ModeRestore(shared.clone());
+        stdfs::set_permissions(&shared, stdfs::Permissions::from_mode(0o111)).unwrap();
+        if stdfs::read_dir(&shared).is_ok() {
+            // Root, or a holder of `CAP_DAC_OVERRIDE`, lists it anyway.
+            eprintln!("SKIPPED: this process lists a 0o111 directory");
+            return;
+        }
+        match open_dir_at(&dir, OsStr::new("shared"), node) {
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+            Ok(opened) => panic!("a readable open of a 0o111 directory: {opened:?}"),
+        }
+
+        let passed = pass_dir_at(&dir, OsStr::new("shared"), node)
+            .unwrap()
+            .expect("the search-only directory");
+        assert_eq!(dir_node(&passed).unwrap(), node);
+        let inner = dir_at(&passed, OsStr::new("in"))
+            .unwrap()
+            .expect("the directory inside it");
+        let opened = open_dir_at(&passed, OsStr::new("in"), inner)
+            .unwrap()
+            .expect("the directory inside it, opened");
+        assert_eq!(dir_node(&opened).unwrap(), inner);
     }
 }
