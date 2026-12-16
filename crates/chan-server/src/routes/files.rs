@@ -5276,16 +5276,20 @@ fn workspace_upload_refusal(rel: &str, error: &chan_workspace::ChanError) -> Res
     }
 }
 
-/// The write conflict of an upload of `rel` that published nothing because
-/// the path no longer named what the upload was judged or staged against:
-/// 409 `write_conflict`, in a sentence naming the path, with the time of the
-/// file there now. Both tenants' upload lanes answer it.
+/// The write conflict of an upload of `rel` that did not complete because
+/// the path no longer named what the upload was judged, staged or published
+/// against: 409 `write_conflict`, in a sentence naming the path, with the
+/// time of the file there now. Both tenants' upload lanes answer it. The
+/// sentence does not say that nothing was written: a judged replace that
+/// lost and an upload whose folder moved wrote nothing at the path, but a
+/// create that copied into a destination it made, and lost it to another
+/// writer before the copy was proved, did write there.
 pub(super) fn upload_write_conflict(rel: &str, current_mtime_ns: Option<i64>) -> Response {
     err_code(
         StatusCode::CONFLICT,
         format!(
-            "{rel} changed on disk while the upload was received; the file there was kept and \
-             nothing was written"
+            "{rel} changed on disk while the upload was received; what is there now was kept \
+             and the upload did not complete"
         ),
         "write_conflict",
         WriteConflictBody {

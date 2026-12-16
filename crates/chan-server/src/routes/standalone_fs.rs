@@ -3071,8 +3071,8 @@ mod tests {
                 StatusCode::CONFLICT,
                 Some("write_conflict".to_string()),
                 Some(
-                    "a.bin changed on disk while the upload was received; the file there was \
-                     kept and nothing was written"
+                    "a.bin changed on disk while the upload was received; what is there now \
+                     was kept and the upload did not complete"
                         .to_string(),
                 ),
                 found.map(<[u8]>::to_vec),
