@@ -1679,11 +1679,14 @@ fn draft_primary(kind: RecoveryKind, name: &str) -> String {
 /// draft holds is tried again with a number, also when that draft holds this
 /// very text, since a draft found on disk is never proof; only a draft this
 /// workspace object published there is synced again instead of a second
-/// copy. Only a draft whose every sync returned success (`Proven`) lets the
-/// pair go, record first, its removal `Done` before the journal's; a draft
-/// not proven, or any error, keeps the pair and is the error, so the caller
-/// holds the text in a session. A removal that is not `Done` keeps the pair
-/// too, for the next load in this process to prove its draft again.
+/// copy. Only a proven draft (`Proven`: every sync returned success and a
+/// look after them found the draft's directory, marker and primary to be the
+/// ones synced) lets the pair go, record first, its removal `Done` before the
+/// journal's; a draft not proven, or any error, keeps the pair and is the
+/// error, so the caller holds the text in a session. A removal that is not
+/// `Done` keeps the pair too, for the next load in this process to prove its
+/// draft again. A write to the draft through the draft file facade between
+/// the keep's last look and the pair's removal is not ordered with either.
 pub(crate) fn keep_as_draft(
     workspace: &Workspace,
     record: &RecoveryRecord,

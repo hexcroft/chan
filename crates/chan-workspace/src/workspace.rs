@@ -3345,10 +3345,16 @@ impl Workspace {
     /// holds this very text, and its name is `PathAlreadyExists`.
     ///
     /// [`RecoveredDraft::Proven`](crate::RecoveredDraft::Proven) is the draft
-    /// holding `content` with every sync of this call returned success;
-    /// [`RecoveredDraft::Unproven`](crate::RecoveredDraft::Unproven) holds it
-    /// with a sync failed, so the text is not known to be durable. An error
-    /// publishes nothing.
+    /// holding `content` with every sync of this call returned success and,
+    /// after the last of them, the draft's directory, marker and primary
+    /// found at their names to be the very ones synced, each file unwritten
+    /// since it was read;
+    /// [`RecoveredDraft::Unproven`](crate::RecoveredDraft::Unproven) is a
+    /// sync that failed or a name that changed meanwhile, so the text is not
+    /// known to be durable. An error publishes nothing. A write to the draft
+    /// through the draft file facade ([`Self::draft_files`]) after the call's
+    /// last look is not ordered with it, nor with what the caller removes
+    /// next.
     pub fn keep_recovered_draft(
         &self,
         name: &str,

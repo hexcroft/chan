@@ -70,6 +70,7 @@
 //! facade's capability; this store never resolves target paths.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -79,6 +80,7 @@ use sha2::{Digest, Sha256};
 
 use crate::drafts::{self, DraftInspection, DraftIssue, DraftPromoteReport, DraftRef};
 use crate::error::{ChanError, Result};
+use crate::file_identity::{self, FileId, NodeId};
 use crate::fs_ops;
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 
@@ -178,18 +180,22 @@ struct Published {
 /// that method, in this call or an earlier one.
 #[derive(Debug)]
 pub enum RecoveredDraft {
-    /// Every sync of this call returned success: the text is durable in the
-    /// draft.
+    /// Every sync of this call returned success, and a look at each name
+    /// after the last of them found the draft's directory, its lifetime
+    /// marker and its primary file to be the very ones synced, each file
+    /// unwritten since it was read holding its bytes: the text is durable in
+    /// the draft.
     Proven {
         /// The draft's lifetime ID.
         id: String,
     },
-    /// A sync of this call failed: the text is in the draft and is not known
-    /// to be durable.
+    /// The text is not known to be durable in the draft: a sync of this call
+    /// failed, or a name of the draft changed during the call, so what was
+    /// synced may not be what the name holds.
     Unproven {
         /// The draft's lifetime ID.
         id: String,
-        /// The sync that failed.
+        /// The sync that failed, or the name that changed.
         error: ChanError,
     },
 }
@@ -212,14 +218,22 @@ impl RecoveredDraft {
 
 /// What a name [`DraftStore::keep_recovered`] remembers holds now.
 enum Remembered {
-    /// The draft the keep published, still holding its text, with the first
-    /// of its syncs that failed, if one did.
+    /// The draft the keep published, holding its text when it was read, with
+    /// what proving it answered ([`DraftStore::hold`]).
     Holds(Result<()>),
     /// Nothing has the name.
     Gone,
     /// Something else has it: another draft, the kept one holding other
     /// text, or an entry that cannot be read.
     Changed,
+}
+
+/// A file of a kept draft, holding the bytes the keep expects: the handle
+/// they were read through, and what a look at the file's name saw before it
+/// was opened.
+struct Held {
+    file: std::fs::File,
+    seen: FileId,
 }
 
 /// One sync that makes a published draft durable, named so that the drafts'
@@ -377,13 +391,22 @@ impl DraftStore {
         primary_leaf: &str,
         content: &str,
     ) -> Result<Option<String>> {
-        let published = self.create(name, primary_leaf, content)?;
+        let published = self.create(name, primary_leaf, content, |root, _| {
+            self.sync_new(root, name)
+        })?;
         published.synced.map(|()| published.id)
     }
 
     /// [`create_draft`](Self::create_draft), answering once the publication
-    /// call returned success whatever its syncs answered.
-    fn create(&self, name: &str, primary_leaf: &str, content: &str) -> Result<Published> {
+    /// call returned success whatever its syncs answered. `settle` makes the
+    /// published draft durable ([`publish`](Self::publish)).
+    fn create(
+        &self,
+        name: &str,
+        primary_leaf: &str,
+        content: &str,
+        settle: impl FnOnce(&cap_std::fs::Dir, Option<&str>) -> Result<()>,
+    ) -> Result<Published> {
         drafts::validate_name(name)?;
         drafts::validate_name(primary_leaf)?;
         if self.mode == StoreMode::Workspace
@@ -398,7 +421,7 @@ impl DraftStore {
         std::fs::create_dir(&entry).map_err(stage_error)?;
         let created = self
             .stage(&entry, primary_leaf, content)
-            .and_then(|id| self.publish(&entry, name, id));
+            .and_then(|id| self.publish(&entry, name, id, settle));
         if created.is_err() {
             // A published entry has left this path, so this removes only
             // one that never reached `Drafts/`.
@@ -414,15 +437,24 @@ impl DraftStore {
     /// store object remembers for its life by name and lifetime ID.
     ///
     /// - A remembered name whose draft still carries the remembered ID and
-    ///   whose primary holds exactly `content` makes no second draft: the
-    ///   primary, through the handle its text was read by, the marker, and
-    ///   the publication's directories ([`create_draft`](Self::create_draft))
-    ///   are synced again.
+    ///   whose primary holds exactly `content` makes no second draft: it is
+    ///   synced and proven again ([`hold`](Self::hold)).
     /// - A remembered name whose draft is gone is forgotten and created anew.
     ///   One whose draft carries another ID, holds other text or cannot be
     ///   read is forgotten and is `PathAlreadyExists`.
-    /// - Any other name is created as `create_draft` creates it, and is
-    ///   remembered once its publication returned success.
+    /// - Any other name is created as `create_draft` creates it, except that
+    ///   once its publication returned success the draft is read back by its
+    ///   names, synced and proven as a remembered one is, and it is
+    ///   remembered.
+    ///
+    /// The answer is [`RecoveredDraft::Proven`] only where every sync
+    /// returned success and a look at each name after the last sync found
+    /// the very directory and files that were synced, each file unwritten
+    /// since it was read. A name that changed meanwhile, as a sync that
+    /// failed, is [`RecoveredDraft::Unproven`], and a later keep under the
+    /// name reads it again. A write to the draft after that last look is not
+    /// ordered with this call: a write through the draft file facade takes
+    /// no lock this call holds.
     ///
     /// An error publishes nothing. A name taken by anything this did not
     /// publish is `PathAlreadyExists`, also a draft holding this very text: a
@@ -456,7 +488,20 @@ impl DraftStore {
                 }
             }
         }
-        let published = self.create(name, primary_leaf, content)?;
+        let published = self.create(name, primary_leaf, content, |root, id| {
+            let Some(id) = id else {
+                return Err(ChanError::Io(format!(
+                    "draft `{name}` was published without a lifetime ID"
+                )));
+            };
+            match self.hold(root, name, primary_leaf, id, content) {
+                Remembered::Holds(proven) => proven,
+                Remembered::Gone | Remembered::Changed => Err(changed_while_kept(
+                    name,
+                    "its name no longer holds the draft published",
+                )),
+            }
+        })?;
         let id = published
             .id
             .expect("a workspace draft store writes a lifetime marker");
@@ -464,12 +509,9 @@ impl DraftStore {
         Ok(RecoveredDraft::after(id, published.synced))
     }
 
-    /// What the remembered name `name` holds now, read under the serial lock
-    /// so no discard, promotion or restore moves it meanwhile. Where it is
-    /// the draft with the lifetime ID `id` and its primary `primary_leaf`
-    /// holds exactly `content`, it is synced: the primary through the handle
-    /// its text was read by, then the marker likewise, then the publication's
-    /// directories.
+    /// What the remembered name `name` holds now ([`hold`](Self::hold)),
+    /// read under the serial lock so no discard, promotion or restore moves
+    /// it meanwhile.
     fn remembered(
         &self,
         name: &str,
@@ -479,38 +521,77 @@ impl DraftStore {
     ) -> Result<Remembered> {
         let _serial = self.serial();
         let root = self.open_root()?;
-        let rel = Path::new(DRAFTS_DIR_NAME).join(name);
-        match root.symlink_metadata(&rel) {
-            Ok(meta) if meta.is_dir() => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Remembered::Gone)
-            }
-            Ok(_) | Err(_) => return Ok(Remembered::Changed),
-        }
-        let Ok(draft) = root.open_dir(&rel) else {
-            return Ok(Remembered::Changed);
+        Ok(self.hold(&root, name, primary_leaf, id, content))
+    }
+
+    /// What the draft `name` under the store root `root` holds, each name on
+    /// its way looked at without following a link and opened as what that
+    /// look saw. `Gone`: `Drafts` or the draft's name holds nothing.
+    /// `Changed`: either holds anything but a directory, or the draft's
+    /// marker does not carry the lifetime ID `id`, or its primary
+    /// `primary_leaf` does not hold exactly `content`, or one cannot be read.
+    ///
+    /// Otherwise `Holds`, with what proving the draft answered: the primary
+    /// is synced through the handle its text was read by, then the marker
+    /// likewise, then the publication's directories
+    /// ([`sync_published`](Self::sync_published)), and then each name is
+    /// looked at again ([`still_named`]) and must hold the very directory
+    /// and files that were synced, each file unwritten since it was read. The
+    /// first failure, or the first name that changed, is the error.
+    fn hold(
+        &self,
+        root: &cap_std::fs::Dir,
+        name: &str,
+        primary_leaf: &str,
+        id: &str,
+        content: &str,
+    ) -> Remembered {
+        let named = |parent: &cap_std::fs::Dir, leaf: &str| match named_dir(parent, leaf) {
+            Ok(Some(named)) => Ok(named),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(Remembered::Gone),
+            Ok(None) | Err(_) => Err(Remembered::Changed),
+        };
+        let (drafts_node, drafts) = match named(root, DRAFTS_DIR_NAME) {
+            Ok(named) => named,
+            Err(found) => return found,
+        };
+        let (draft_node, draft) = match named(&drafts, name) {
+            Ok(named) => named,
+            Err(found) => return found,
         };
         let Some(marker) = file_holding(&draft, drafts::WORKSPACE_ID_FILE, format!("{id}\n"))
         else {
-            return Ok(Remembered::Changed);
+            return Remembered::Changed;
         };
         let Some(primary) = file_holding(&draft, primary_leaf, content) else {
-            return Ok(Remembered::Changed);
+            return Remembered::Changed;
         };
         let dir = self.drafts_dir.join(name);
-        let synced = self
+        let proven = self
             .sync_at(Durable::Primary, &dir.join(primary_leaf), || {
-                sync_file_handle(&primary)
+                sync_file_handle(&primary.file)
             })
             .and_then(|()| {
                 self.sync_at(
                     Durable::Marker,
                     &dir.join(drafts::WORKSPACE_ID_FILE),
-                    || sync_file_handle(&marker),
+                    || sync_file_handle(&marker.file),
                 )
             })
-            .and_then(|()| self.sync_published(&root, &draft, name));
-        Ok(Remembered::Holds(synced))
+            .and_then(|()| self.sync_published(root, &draft, name))
+            .and_then(|()| {
+                still_named(
+                    root,
+                    name,
+                    (drafts_node, draft_node),
+                    &draft,
+                    [
+                        (drafts::WORKSPACE_ID_FILE, &marker),
+                        (primary_leaf, &primary),
+                    ],
+                )
+            });
+        Remembered::Holds(proven)
     }
 
     /// Hold `name` for one create.
@@ -554,12 +635,19 @@ impl DraftStore {
     }
 
     /// Move the staging `entry` to `Drafts/<name>` by one publication that
-    /// refuses an existing destination (`no_replace::publish`), then sync
-    /// what it changed ([`sync_published`](Self::sync_published)). An error
-    /// is a publication that did not happen; once it did, the answer is
-    /// [`Published`] with what the syncs answered. The staged files are
-    /// closed by now, which a Windows move of their directory needs.
-    fn publish(&self, entry: &Path, name: &str, id: Option<String>) -> Result<Published> {
+    /// refuses an existing destination (`no_replace::publish`), then run
+    /// `settle` with the store root and the lifetime ID `id`, still under
+    /// the serial lock, to make the draft durable. An error is a publication
+    /// that did not happen; once it did, the answer is [`Published`] with
+    /// what `settle` answered. The staged files are closed by now, which a
+    /// Windows move of their directory needs.
+    fn publish(
+        &self,
+        entry: &Path,
+        name: &str,
+        id: Option<String>,
+        settle: impl FnOnce(&cap_std::fs::Dir, Option<&str>) -> Result<()>,
+    ) -> Result<Published> {
         let _serial = self.serial();
         std::fs::create_dir_all(&self.drafts_dir).map_err(|error| {
             ChanError::io_with_context(
@@ -582,16 +670,23 @@ impl DraftStore {
                 ChanError::io_with_context(error, format!("failed to publish draft `{name}`"))
             }
         })?;
-        let synced = root
-            .open_dir(&published)
+        let synced = settle(&root, id.as_deref());
+        Ok(Published { id, synced })
+    }
+
+    /// Sync what publishing the draft `name` under the store root `root`
+    /// changed ([`sync_published`](Self::sync_published)), through the
+    /// draft's directory opened by its name.
+    fn sync_new(&self, root: &cap_std::fs::Dir, name: &str) -> Result<()> {
+        let draft = root
+            .open_dir(Path::new(DRAFTS_DIR_NAME).join(name))
             .map_err(|error| {
                 ChanError::io_with_context(
                     error,
                     format!("failed to open published draft `{name}`"),
                 )
-            })
-            .and_then(|draft| self.sync_published(&root, &draft, name));
-        Ok(Published { id, synced })
+            })?;
+        self.sync_published(root, &draft, name)
     }
 
     /// The store root as a directory handle.
@@ -882,17 +977,19 @@ fn mint_draft_id() -> String {
 }
 
 /// The regular file `leaf` of `dir`, opened by that name alone, when it holds
-/// exactly `expected`. `None` otherwise, also where the name holds no regular
-/// file or the file cannot be read; its bytes are read only when its length
-/// is `expected`'s.
-fn file_holding(
-    dir: &cap_std::fs::Dir,
-    leaf: &str,
-    expected: impl AsRef<[u8]>,
-) -> Option<std::fs::File> {
+/// exactly `expected`, with what a look at the name without following a link
+/// saw before the open; the file opened must be the one that look saw.
+/// `None` otherwise, also where the name holds no regular file or the file
+/// cannot be read; its bytes are read only when its length is `expected`'s.
+fn file_holding(dir: &cap_std::fs::Dir, leaf: &str, expected: impl AsRef<[u8]>) -> Option<Held> {
     use std::io::Read;
     let expected = expected.as_ref();
-    let mut file = open_regular(dir, leaf).ok()??;
+    let seen = file_identity::file_at(dir, OsStr::new(leaf)).ok()??;
+    let file = cap_std::fs::File::from_std(open_regular(dir, leaf).ok()??);
+    if file_identity::node_of(&file).ok()? != seen.node() {
+        return None;
+    }
+    let mut file = file.into_std();
     let len = u64::try_from(expected.len()).ok()?;
     if file.metadata().ok()?.len() != len {
         return None;
@@ -902,7 +999,87 @@ fn file_holding(
         .take(len.saturating_add(1))
         .read_to_end(&mut held)
         .ok()?;
-    (held == expected).then_some(file)
+    (held == expected).then_some(Held { file, seen })
+}
+
+/// The directory `leaf` of `parent`, looked at by that name without
+/// following a link and opened as the directory that look saw, with its
+/// identity. `Ok(None)` where the name holds anything else, or another
+/// directory by the time it is opened; an absent name is
+/// `ErrorKind::NotFound`.
+fn named_dir(
+    parent: &cap_std::fs::Dir,
+    leaf: &str,
+) -> std::io::Result<Option<(NodeId, cap_std::fs::Dir)>> {
+    let leaf = OsStr::new(leaf);
+    let Some(node) = file_identity::dir_at(parent, leaf)? else {
+        return Ok(None);
+    };
+    Ok(file_identity::open_dir_at(parent, leaf, node)?.map(|dir| (node, dir)))
+}
+
+/// Whether the names of a kept draft still hold what its keep synced, each
+/// looked at again without following a link: `Drafts` under the store root
+/// `root` the directory `dirs.0`, the draft's name `name` in it the
+/// directory `dirs.1`, of which `draft` is a handle, and each of `files` in
+/// it the file the keep read, unwritten since: the same file, length,
+/// modification and change time. A name that holds anything else is the
+/// error.
+fn still_named(
+    root: &cap_std::fs::Dir,
+    name: &str,
+    dirs: (NodeId, NodeId),
+    draft: &cap_std::fs::Dir,
+    files: [(&str, &Held); 2],
+) -> Result<()> {
+    let looked = |error: std::io::Error| {
+        ChanError::io_with_context(error, format!("look at draft `{name}` after its sync"))
+    };
+    let not_found = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let Some(drafts) =
+        file_identity::pass_dir_at(root, OsStr::new(DRAFTS_DIR_NAME), dirs.0).map_err(looked)?
+    else {
+        return Err(changed_while_kept(
+            name,
+            "the drafts directory is not the one synced",
+        ));
+    };
+    match file_identity::dir_at(&drafts, OsStr::new(name)) {
+        Ok(Some(node)) if node == dirs.1 => {}
+        Ok(_) => {
+            return Err(changed_while_kept(
+                name,
+                "its directory is not the one synced",
+            ))
+        }
+        Err(error) if not_found(&error) => {
+            return Err(changed_while_kept(
+                name,
+                "its directory is not the one synced",
+            ))
+        }
+        Err(error) => return Err(looked(error)),
+    }
+    for (leaf, held) in files {
+        let unchanged = match file_identity::file_at(draft, OsStr::new(leaf)) {
+            Ok(now) => now == Some(held.seen),
+            Err(error) if not_found(&error) => false,
+            Err(error) => return Err(looked(error)),
+        };
+        if !unchanged {
+            return Err(changed_while_kept(
+                name,
+                &format!("its file `{leaf}` is not the one synced, unwritten"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The answer for a kept draft whose names no longer hold what its keep
+/// synced.
+fn changed_while_kept(name: &str, what: &str) -> ChanError {
+    ChanError::Io(format!("draft `{name}` changed while it was kept: {what}"))
 }
 
 /// Open `leaf` of `dir` for reading without following a final symlink and
@@ -1458,7 +1635,9 @@ mod tests {
     }
 
     /// A kept draft discarded since is made anew under its name and proven,
-    /// and the new one is what the store remembers.
+    /// its primary and marker synced through the handles they were read back
+    /// by before the publication's directories, and the new one is what the
+    /// store remembers.
     #[test]
     fn a_kept_recovery_discarded_since_is_made_anew_and_proven() {
         let (_root, store) = workspace_store();
@@ -1466,7 +1645,7 @@ mod tests {
             .keep_recovered("recovered-a", "draft.md", RECOVERED)
             .unwrap();
         store.discard("recovered-a").unwrap();
-        let log = record(&store, &CHAIN);
+        let log = record(&store, &KEPT_SYNCS);
 
         let anew = store
             .keep_recovered("recovered-a", "draft.md", RECOVERED)
@@ -1479,6 +1658,8 @@ mod tests {
         assert_eq!(
             steps_of(&log),
             [
+                "primary-syncing",
+                "marker-syncing",
                 "draft-syncing",
                 "drafts-syncing",
                 "staging-syncing",
@@ -1567,6 +1748,196 @@ mod tests {
                 "{label}: {retried:?}"
             );
         }
+    }
+
+    /// Put a new file holding `bytes` at the name `leaf` of the directory
+    /// `dir` by a rename, with the modification time of the file it
+    /// replaces: another file at the name, of the same length and time where
+    /// `bytes` is as long as what it replaces.
+    fn replace_in(dir: &Path, leaf: &str, bytes: &[u8]) -> std::io::Result<()> {
+        let modified = std::fs::symlink_metadata(dir.join(leaf))?.modified()?;
+        let staged = dir.join(format!("{leaf}.replacement"));
+        std::fs::write(&staged, bytes)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&staged)?
+            .set_modified(modified)?;
+        std::fs::rename(&staged, dir.join(leaf))
+    }
+
+    /// Arm `step` of `store` once to run `act`; the flag says `act` ran and
+    /// returned success.
+    fn act_at(
+        store: &DraftStore,
+        step: crate::draft_hold::Step,
+        act: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let acted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::draft_hold::on_step(store.drafts_dir(), step, {
+            let acted = acted.clone();
+            move |_| {
+                act()?;
+                acted.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        acted
+    }
+
+    /// A first keep whose sync of `Drafts` failed: the draft `recovered-a`
+    /// holds the text, unproven.
+    fn kept_unproven(store: &DraftStore) -> RecoveredDraft {
+        let failed = fail_at(store, crate::draft_hold::DRAFTS_SYNCING);
+        let first = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+        assert!(failed.load(Ordering::SeqCst), "the first sync never failed");
+        assert!(
+            matches!(first, RecoveredDraft::Unproven { .. }),
+            "{first:?}"
+        );
+        first
+    }
+
+    fn assert_unproven_as(kept: &RecoveredDraft, id: &str, case: &str) {
+        assert!(
+            matches!(kept, RecoveredDraft::Unproven { id: same, error }
+                if same == id && error.to_string().contains("changed while it was kept")),
+            "{case}: {kept:?}"
+        );
+    }
+
+    /// A kept draft whose primary file is replaced at its name while a keep
+    /// syncs it, by other text or by this very text at the same length and
+    /// modification time, is not proven: the file synced is not the one the
+    /// name holds. The replacement is left as it is. A later keep refuses the
+    /// other text, and proves this text in the file that holds it now,
+    /// without a second draft.
+    #[test]
+    fn a_kept_draft_whose_primary_is_replaced_while_it_is_synced_is_not_proven() {
+        for replacement in ["# changed\n", RECOVERED] {
+            let case = format!("replaced by {replacement:?}");
+            let (_root, store) = workspace_store();
+            let first = kept_unproven(&store);
+            let draft = store.drafts_dir().join("recovered-a");
+            let replaced = act_at(&store, crate::draft_hold::PRIMARY_SYNCING, {
+                let draft = draft.clone();
+                move || replace_in(&draft, "draft.md", replacement.as_bytes())
+            });
+
+            let second = store
+                .keep_recovered("recovered-a", "draft.md", RECOVERED)
+                .unwrap();
+
+            assert!(replaced.load(Ordering::SeqCst), "{case}: never replaced");
+            assert_unproven_as(&second, first.id(), &case);
+            assert_eq!(
+                std::fs::read_to_string(draft.join("draft.md")).unwrap(),
+                replacement,
+                "{case}"
+            );
+            let third = store.keep_recovered("recovered-a", "draft.md", RECOVERED);
+            if replacement == RECOVERED {
+                assert!(
+                    matches!(&third, Ok(RecoveredDraft::Proven { id }) if id == first.id()),
+                    "{case}: {third:?}"
+                );
+            } else {
+                assert_refused(&third.unwrap_err(), "recovered-a");
+            }
+            assert_eq!(names_in(store.drafts_dir()), ["recovered-a"], "{case}");
+        }
+    }
+
+    /// A kept draft whose lifetime marker is replaced at its name, by one
+    /// carrying the same ID, while a keep syncs it is not proven; a later
+    /// keep proves the marker the name holds now.
+    #[test]
+    fn a_kept_draft_whose_marker_is_replaced_while_it_is_synced_is_not_proven() {
+        let (_root, store) = workspace_store();
+        let first = kept_unproven(&store);
+        let draft = store.drafts_dir().join("recovered-a");
+        let marker = format!("{}\n", first.id());
+        let replaced = act_at(&store, crate::draft_hold::MARKER_SYNCING, {
+            let draft = draft.clone();
+            move || replace_in(&draft, drafts::WORKSPACE_ID_FILE, marker.as_bytes())
+        });
+
+        let second = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+
+        assert!(replaced.load(Ordering::SeqCst), "never replaced");
+        assert_unproven_as(&second, first.id(), "the marker");
+        let third = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+        assert!(
+            matches!(&third, RecoveredDraft::Proven { id } if id == first.id()),
+            "{third:?}"
+        );
+    }
+
+    /// A kept draft whose directory is moved away while a keep syncs it, and
+    /// a copy of it, its marker and primary holding the same bytes, put at
+    /// its name, is not proven; a later keep proves the copy. Windows refuses
+    /// to move a directory a handle holds open, so the move is made on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_draft_whose_directory_is_replaced_while_it_is_synced_is_not_proven() {
+        let (root, store) = workspace_store();
+        let first = kept_unproven(&store);
+        let draft = store.drafts_dir().join("recovered-a");
+        let aside = root.path().join("aside");
+        let marker = format!("{}\n", first.id());
+        let replaced = act_at(&store, crate::draft_hold::DRAFT_SYNCING, {
+            let draft = draft.clone();
+            move || {
+                std::fs::rename(&draft, &aside)?;
+                std::fs::create_dir(&draft)?;
+                std::fs::write(draft.join(drafts::WORKSPACE_ID_FILE), marker)?;
+                std::fs::write(draft.join("draft.md"), RECOVERED)
+            }
+        });
+
+        let second = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+
+        assert!(replaced.load(Ordering::SeqCst), "never replaced");
+        assert_unproven_as(&second, first.id(), "the directory");
+        let third = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+        assert!(
+            matches!(&third, RecoveredDraft::Proven { id } if id == first.id()),
+            "{third:?}"
+        );
+    }
+
+    /// The first keep under a name, whose primary file is replaced at its
+    /// name after the publication while the draft's directory is synced, is
+    /// not proven, and the replacement is left as it is.
+    #[test]
+    fn a_first_keep_whose_primary_is_replaced_after_its_publication_is_not_proven() {
+        let (_root, store) = workspace_store();
+        let draft = store.drafts_dir().join("recovered-a");
+        let replaced = act_at(&store, crate::draft_hold::DRAFT_SYNCING, {
+            let draft = draft.clone();
+            move || replace_in(&draft, "draft.md", b"# changed\n")
+        });
+
+        let first = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+
+        assert!(replaced.load(Ordering::SeqCst), "never replaced");
+        let id = store.draft_id("recovered-a").unwrap();
+        assert_unproven_as(&first, &id, "a first keep");
+        assert_eq!(
+            std::fs::read_to_string(draft.join("draft.md")).unwrap(),
+            "# changed\n"
+        );
     }
 
     #[test]
