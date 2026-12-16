@@ -607,7 +607,9 @@ fn create_new(parent: &Dir, leaf: &OsStr) -> io::Result<std::fs::File> {
 
 /// A file of the store that [`SidecarStore::create_exclusive`] made, open
 /// for appends through this handle, the one that created it, and through
-/// nothing else. Dropping it closes the file.
+/// nothing else. Dropping it closes the file. Its appends reach the file
+/// the handle holds: a file another program puts at its name is not seen,
+/// and an append's outcome says nothing of what the name holds.
 ///
 /// An append whose outcome is [`Outcome::Unknown`] closes the file, and the
 /// handle writes and syncs nothing after it: after a failed `fsync` the
@@ -1184,7 +1186,10 @@ impl SidecarStore {
     /// path: one device and inode, or one volume and file index. Another
     /// directory there, none, or a look that fails is false. A directory
     /// that is no longer at its name is no longer anchored there either: the
-    /// next walk finds another one at the path and syncs it.
+    /// next walk finds another one at the path and syncs it. The walk starts
+    /// from the store's root handle, which follows the tree it opened
+    /// wherever that tree is moved, so the store's root replaced at its path
+    /// by another program is not seen.
     fn still_named(&self, dirs: &[&OsStr], dir: &Dir) -> bool {
         match self.walk_existing(dirs) {
             Ok(Reach::Whole { dir: named, .. }) => matches!(
@@ -1235,7 +1240,8 @@ impl SidecarStore {
     /// exists.
     ///
     /// `Done`: all of it returned success, so the record is in the
-    /// directory the walk anchored, and that directory is at its name.
+    /// directory the walk anchored, and that directory is at its name as a
+    /// walk from the store's root handle finds it.
     /// `NotDone`: the failure came before the rename was issued, a failed
     /// walk, a failed `feed` or a path that no longer names the anchored
     /// directory included, so the name holds what it held. `Unknown`: the
@@ -1590,7 +1596,9 @@ impl SidecarStore {
     /// walked again without following a link, still names the directory the
     /// removal looked and unlinked in. A removal always syncs, an absent name
     /// included; where a directory on the way is absent too, it syncs the
-    /// deepest one that exists.
+    /// deepest one that exists and makes no look after that sync, so a
+    /// directory on the way that another program replaces during it, by one
+    /// that holds the name, is not seen.
     ///
     /// `NotDone`: nothing was removed. The name holds something other than a
     /// regular file, which is refused and left; the walk refused a component
@@ -1683,7 +1691,8 @@ impl SidecarStore {
     /// leaving `from` where it is, and answer the store-relative name the
     /// copy has. A caller that sets a file aside removes `from` afterwards,
     /// by [`remove_reported`](Self::remove_reported), and only once this is
-    /// `Done`.
+    /// `Done`; that removal goes by name, so a source another program put at
+    /// `from` since the copy read it is removed unseen.
     ///
     /// The source is reached by the walk that follows no link and opened as
     /// [`read_strict`](Self::read_strict) opens a file. Its bytes are
