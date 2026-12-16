@@ -89,8 +89,10 @@ CHAN_SERVER_WINDOWS_TESTS := \
 
 # The chan-workspace tests that drive native rename races, file identity
 # and the judged replace, a promotion's rollback, model cache publication
-# and recovery, the open-reader replacement and published attributes, and
-# model download TLS and proxy handling.
+# and recovery, the open-reader replacement and published attributes,
+# model download TLS and proxy handling, and the sidecar store's durable
+# operations (creation, append, removal, the verified copy, a record's
+# publication and the wipe guard).
 CHAN_WORKSPACE_WINDOWS_TESTS := \
 	no_replace::tests::the_native_arm_refuses_an_existing_file_or_empty_directory \
 	no_replace::tests::the_native_arm_keeps_a_file_that_lands_at_the_destination_first \
@@ -161,7 +163,27 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	index::embeddings::download::tls_tests::unusable_proxy_takes_precedence_over_certificate_error \
 	fs_ops::tests::atomic_write_replaces_a_file_open_by_another_handle \
 	fs_ops::tests::atomic_write_failure_leaves_no_temporaries \
-	workspace::tests::write_bytes_replaces_a_file_open_by_another_handle
+	workspace::tests::write_bytes_replaces_a_file_open_by_another_handle \
+	sidecar_store::tests::a_strict_read_answers_absent_bytes_or_over_the_bound \
+	sidecar_store::tests::a_first_creation_syncs_each_directory_it_made_then_the_file_then_its_directory \
+	sidecar_store::tests::a_creation_under_anchored_directories_syncs_only_its_files_directory \
+	sidecar_store::tests::a_creation_that_fails_before_its_create_is_not_done_and_leaves_nothing \
+	sidecar_store::tests::a_creation_that_fails_after_its_create_is_unknown \
+	sidecar_store::tests::an_append_is_not_done_before_its_write_and_unknown_after_it \
+	sidecar_store::tests::an_append_after_an_unknown_one_writes_nothing \
+	sidecar_store::tests::the_handle_counts_every_byte_it_wrote \
+	sidecar_store::tests::removing_an_absent_name_syncs_its_directory_and_is_done \
+	sidecar_store::tests::a_removal_under_an_absent_parent_syncs_the_deepest_directory_that_exists \
+	sidecar_store::tests::a_removal_is_not_done_when_its_unlink_fails_and_unknown_when_its_sync_does \
+	sidecar_store::tests::a_copy_aside_anchors_its_directories_then_creates_syncs_and_reads_back \
+	sidecar_store::tests::a_copy_of_a_record_written_during_it_is_not_done \
+	sidecar_store::tests::a_copy_skips_a_found_file_of_its_bytes_and_answers_its_own \
+	sidecar_store::tests::a_copy_that_fails_after_its_create_removes_the_file_it_made \
+	sidecar_store::tests::a_copy_aside_answers_only_a_copy_this_store_made_that_is_still_there \
+	sidecar_store::tests::a_first_record_publication_anchors_every_directory_before_its_temporary_exists \
+	sidecar_store::tests::a_record_publication_that_fails_before_its_rename_is_not_done_and_keeps_the_old_record \
+	sidecar_store::tests::the_guard_holds_back_a_damaged_journal_alone_and_names_it_once \
+	sidecar_store::tests::a_directory_left_at_a_journals_name_holds_nothing_back
 
 # Linux chan-desktop build (AppImage/.deb) runs inside an sdme container so a
 # macOS workstation can produce Linux bundles. DISTRO selects the rootfs +
