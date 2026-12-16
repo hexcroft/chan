@@ -359,17 +359,21 @@ const TAB_TEXT_PROBE_KEY = "chan.tabTextProbe";
 /// the layout holds the tab now, hub or not, for the browser checks. A page
 /// with the flag off has no hub probe, and a check reads a tab's text there
 /// from this one. Installed when a body registers while the check's key is
-/// on, and on no other page.
+/// on, and on no other page. Each call reads the key again and lists nothing
+/// once it is off, so a reference kept from the check's run reads no text
+/// after it.
 function installTabTextProbe(): void {
   const host = globalThis as ProbeHost;
   if (host.__chanTabTextProbe !== undefined) return;
   host.__chanTabTextProbe = {
     tabs: () =>
-      untrack(() =>
-        [...focusProbes.keys()].flatMap((tabId) => {
-          const tab = deps?.liveTab(tabId);
-          return tab === undefined ? [] : [{ tabId, path: tab.path, content: tab.content }];
-        }),
-      ),
+      !readStorageFlag(TAB_TEXT_PROBE_KEY, false)
+        ? []
+        : untrack(() =>
+          [...focusProbes.keys()].flatMap((tabId) => {
+            const tab = deps?.liveTab(tabId);
+            return tab === undefined ? [] : [{ tabId, path: tab.path, content: tab.content }];
+          }),
+        ),
   };
 }

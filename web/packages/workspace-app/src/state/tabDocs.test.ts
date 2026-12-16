@@ -750,4 +750,20 @@ describe("the probe", () => {
     resetTabDocsForTests();
     expect(host.__chanTabTextProbe).toBeUndefined();
   });
+
+  test("for tab text, a reference taken while the check's key is set lists nothing once the key is removed, whatever the tab then holds", async () => {
+    localStorage.removeItem("chan.replica");
+    localStorage.setItem("chan.tabTextProbe", "1");
+    resetLayout([blank(TAB, "notes/a.md")]);
+    await load(TAB, "a text");
+    const unregister = registerFocusProbe(TAB, () => undefined);
+    const kept = host.__chanTabTextProbe!;
+    expect(kept.tabs()).toEqual([{ tabId: TAB, path: "notes/a.md", content: "a text" }]);
+
+    localStorage.removeItem("chan.tabTextProbe");
+    expect(setTabContentByPerson(readTab(TAB)!, "a typed after")).toBe("applied");
+
+    expect({ tab: readTab(TAB)!.content, listed: kept.tabs() }).toEqual({ tab: "a typed after", listed: [] });
+    unregister();
+  });
 });

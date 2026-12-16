@@ -6,9 +6,10 @@
 // the tab the layout holds for that id. A page whose storage has the
 // check-only key `chan.tabTextProbe` on when a file tab's body mounts shows
 // `globalThis.__chanTabTextProbe`, flag on or off, whose `tabs()` lists each
-// mounted file tab's id, path and text as the layout holds the tab; no other
-// page has it. This check drives one flow twice, with the flag on and with
-// it off.
+// mounted file tab's id, path and text as the layout holds the tab while the
+// key is on, and nothing once it is off; no other page has it. This check
+// drives one flow twice, with the flag on and with it off, and at its end
+// takes the key out of storage and the probe off the page.
 //
 // Engine: headless Chrome through puppeteer-core. It says nothing about
 // WebKit.
@@ -48,13 +49,19 @@
 // With the flag on, the tab's hub holds that text too, every hub's key and
 // queue read the same before, in the mode, and after each mode switch, move
 // and Hybrid Nav step, each marker grows the hub's queue, and the page never
-// creates a document socket. Its saves are the editor's autosave (a browser
-// owns Ctrl+S): every PUT of a file must carry exactly the text the probe
-// held for its tab when the page called fetch (a record installed before the
-// page's scripts), and the PUTs Chrome sent must carry the same bodies. With
-// the flag off the page shows no hub probe at any step and the Markdown file
-// attaches a document socket. On both arms each file ends holding its final
-// text.
+// creates a document socket. With the flag off the page shows no hub probe
+// at any step and the Markdown file attaches a document socket.
+//
+// Saves are the editor's autosave (a browser owns Ctrl+S). On both arms a
+// record wrapped round the page's fetch keeps each PUT of a file with the
+// probes' readings at the call, and every such PUT must carry exactly the
+// text the layout held for its tab then: with the flag on, its hub's text
+// and its tab's, from the hub probe; with it off, its one mounted tab's,
+// from the tab text probe, while the page shows no hub probe. A later PUT
+// that writes the right text does not excuse an earlier one. The PUTs
+// Chrome sent must carry the same bodies, and each file ends holding its
+// final text. With the flag on, the notes and the first CSV must each have
+// been saved by PUT, the last PUT carrying the final text.
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -315,6 +322,54 @@ function dragTabToPane(page, path, target) {
   }, path, target);
 }
 
+/// Run in the page: wrap the global fetch to keep, in `window[name]`, each
+/// PUT of a file, its body, and what the hub probe and the tab text probe
+/// read at the moment the page calls fetch for it. The app's transport looks
+/// the global fetch up on every request, so a wrapper put in before the page's
+/// scripts or later, before the flow opens anything, sees each save without
+/// changing it.
+function recordPutCalls(name) {
+  const native = window.fetch.bind(window);
+  const record = (window[name] = []);
+  window.fetch = function (input, init) {
+    try {
+      const method = String(init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+      const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+      const at = url.pathname.indexOf("/api/fs/");
+      if (method === "PUT" && at >= 0) {
+        const hubs = globalThis.__chanReplicaProbe?.hubs() ?? null;
+        const tabs = globalThis.__chanTabTextProbe?.tabs() ?? null;
+        record.push({
+          path: decodeURIComponent(url.pathname.slice(at + "/api/fs/".length)),
+          body: typeof init?.body === "string" ? init.body : null,
+          hubs: hubs ? hubs.map(({ tabId, key, text, content }) => ({ tabId, key, text, content })) : null,
+          tabs: tabs ? tabs.map(({ tabId, path, content }) => ({ tabId, path, content })) : null,
+          at: Date.now(),
+        });
+      }
+    } catch (error) {
+      record.push({ error: String(error), at: Date.now() });
+    }
+    return native(input, init);
+  };
+}
+
+/// The PUTs of files Chrome sends for `page`, with their bodies, from now
+/// until `stop`.
+function recordWire(page) {
+  const puts = [];
+  const listen = (request) => {
+    if (request.method() !== "PUT") return;
+    let url;
+    try { url = new URL(request.url()); } catch { return; }
+    const at = url.pathname.indexOf("/api/fs/");
+    if (at < 0) return;
+    puts.push({ path: decodeURIComponent(url.pathname.slice(at + "/api/fs/".length)), body: request.postData() ?? null, at: Date.now() });
+  };
+  page.on("request", listen);
+  return { puts, stop: () => page.off("request", listen) };
+}
+
 /// A page on a window of its own with the replica flag and the PUT record in
 /// place before any page script runs.
 async function openReplicaWindow(ctx, record, windowId) {
@@ -322,41 +377,8 @@ async function openReplicaWindow(ctx, record, windowId) {
   record.watch(page, "on");
   await page.setViewport({ width: 1400, height: 900 });
   await page.evaluateOnNewDocument((key) => localStorage.setItem(key, "1"), FLAG);
-  // Each PUT of a file, its body, and the probe's hubs at the moment the page
-  // calls fetch for it. The app's transport calls the global fetch on every
-  // request, so wrapping it here sees each save without changing it.
-  await page.evaluateOnNewDocument((name) => {
-    const native = window.fetch.bind(window);
-    const record = (window[name] = []);
-    window.fetch = function (input, init) {
-      try {
-        const method = String(init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-        const url = new URL(input instanceof Request ? input.url : String(input), location.href);
-        const at = url.pathname.indexOf("/api/fs/");
-        if (method === "PUT" && at >= 0) {
-          const hubs = globalThis.__chanReplicaProbe?.hubs() ?? null;
-          record.push({
-            path: decodeURIComponent(url.pathname.slice(at + "/api/fs/".length)),
-            body: typeof init?.body === "string" ? init.body : null,
-            hubs: hubs ? hubs.map(({ tabId, key, text }) => ({ tabId, key, text })) : null,
-            at: Date.now(),
-          });
-        }
-      } catch (error) {
-        record.push({ error: String(error), at: Date.now() });
-      }
-      return native(input, init);
-    };
-  }, PUT_RECORD);
-  const wire = [];
-  page.on("request", (request) => {
-    if (request.method() !== "PUT") return;
-    let url;
-    try { url = new URL(request.url()); } catch { return; }
-    const at = url.pathname.indexOf("/api/fs/");
-    if (at < 0) return;
-    wire.push({ path: decodeURIComponent(url.pathname.slice(at + "/api/fs/".length)), body: request.postData() ?? null, at: Date.now() });
-  });
+  await page.evaluateOnNewDocument(recordPutCalls, PUT_RECORD);
+  const wire = recordWire(page).puts;
   const traffic = await recordTraffic(page);
   const url = new URL(ctx.serverUrl);
   url.searchParams.set("w", windowId);
@@ -368,8 +390,11 @@ async function openReplicaWindow(ctx, record, windowId) {
 
 /// Every PUT the page made: the bodies Chrome sent equal the bodies the page
 /// handed fetch, path by path and in order, and each body equals the text the
-/// probe held for that file's tab at the call.
-function putFailures(wire, calls, tabIds) {
+/// layout held for that file's tab at the call. With the flag on that is the
+/// text of the tab's hub and of the tab beside it in the hub probe; with it
+/// off, the text the tab text probe lists for the one mounted tab at the
+/// path, and the page shows no hub probe.
+function putFailures(wire, calls, arm) {
   const failures = [];
   for (const call of calls) if (call.error) failures.push(`the PUT record failed: ${call.error}`);
   const made = calls.filter((call) => !call.error);
@@ -382,14 +407,23 @@ function putFailures(wire, calls, tabIds) {
     }
   }
   for (const put of made) {
-    const tabId = tabIds[put.path];
+    if (!arm.flagOn) {
+      if (put.hubs !== null) failures.push(`the page showed a hub probe when the PUT of ${put.path} was made: ${JSON.stringify(put.hubs)}`);
+      const held = (put.tabs ?? []).filter((tab) => tab.path === put.path);
+      if (held.length !== 1) failures.push(`the tab text probe listed ${held.length} tab(s) for ${put.path} when its PUT was made: ${JSON.stringify(put.tabs)}`);
+      else if (held[0].content !== put.body) failures.push(`a PUT of ${put.path} carried ${JSON.stringify(put.body)} while its tab held ${JSON.stringify(held[0].content)}`);
+      continue;
+    }
+    const tabId = arm.tabIds[put.path];
     if (!tabId) {
       failures.push(`a PUT of ${put.path}, which the check did not open`);
       continue;
     }
     const hub = hubOf(put.hubs, tabId);
     if (!hub) failures.push(`the probe listed no hub for ${put.path} when its PUT was made: ${JSON.stringify(put.hubs)}`);
-    else if (hub.text !== put.body) failures.push(`a PUT of ${put.path} carried ${JSON.stringify(put.body)} while the probe held ${JSON.stringify(hub.text)}`);
+    else if (hub.text !== put.body || hub.content !== put.body) {
+      failures.push(`a PUT of ${put.path} carried ${JSON.stringify(put.body)} while its hub held ${JSON.stringify(hub.text)} and its tab ${JSON.stringify(hub.content)}`);
+    }
   }
   return failures;
 }
@@ -633,20 +667,19 @@ async function runFlow(ctx, record, pages, dir, arm) {
   if (disk(notes) !== notesText()) failures.push(`the notes file reads ${JSON.stringify(disk(notes))}`);
   if (disk(tableA) !== tableAWant) failures.push(`the first CSV file reads ${JSON.stringify(disk(tableA))}`);
   if (disk(tableB) !== tableBSeed) failures.push(`the second CSV file reads ${JSON.stringify(disk(tableB))}`);
+  // Each PUT, on either arm, carried the text its tab held when it was made.
+  out.calls = await page.evaluate((key) => window[key] ?? null, PUT_RECORD);
+  check(Array.isArray(out.calls), "the page's PUT record is missing");
+  failures.push(...putFailures(arm.wire, out.calls, arm));
+  const putsOf = (path) => out.calls.filter((put) => put.path === path);
+  out.putCounts = Object.fromEntries([notes, tableA, tableB].map((path) => [path, putsOf(path).length]));
   if (flagOn) {
-    // Each PUT carried its tab's hub text.
-    out.calls = await page.evaluate((key) => window[key] ?? null, PUT_RECORD);
-    check(Array.isArray(out.calls), "the page's PUT record is missing");
-    failures.push(...putFailures(arm.wire, out.calls, arm.tabIds));
-    const putsOf = (path) => out.calls.filter((put) => put.path === path);
     if (putsOf(notes).length === 0) failures.push("the notes were never saved by PUT");
     if (putsOf(tableA).length === 0) failures.push("the first CSV was never saved by PUT");
     if (putsOf(notes).at(-1)?.body !== notesText()) failures.push(`the last PUT of the notes carried ${JSON.stringify(putsOf(notes).at(-1)?.body)}`);
     if (putsOf(tableA).at(-1)?.body !== tableAWant) failures.push(`the last PUT of the first CSV carried ${JSON.stringify(putsOf(tableA).at(-1)?.body)}`);
-    out.putCounts = Object.fromEntries([notes, tableA, tableB].map((path) => [path, putsOf(path).length]));
   } else {
     out.sockets = traffic.socketsFor(notes);
-    out.puts = Object.fromEntries([notes, tableA, tableB].map((path) => [path, traffic.putsFor(path)]));
     if (out.sockets < 1) failures.push(`no document socket opened for ${notes}: ${JSON.stringify(traffic.summary(notes))}`);
   }
   check(failures.length === 0, `flag ${name}, the saves: ${failures.join("; ")}`);
@@ -696,10 +729,16 @@ async function flagOffArm(ctx, record, pages, dir, result) {
   }, TAB_TEXT_KEY, FLAG);
   check(out.before.flag === null && out.before.hubProbe === "undefined" && out.before.tabProbe === "undefined" && out.before.bodies === 0,
     `flag off: the page is not an ordinary one with no file tab before the arm: ${JSON.stringify(out.before)}`);
+  // The page has loaded, so the PUT record goes in now, before the flow
+  // opens anything to save.
+  await page.evaluate(recordPutCalls, PUT_RECORD);
+  const wire = recordWire(page);
+  out.wire = wire.puts;
   const traffic = await recordTraffic(page);
   try {
-    await runFlow(ctx, record, pages, dir, { name: "off", flagOn: false, page, traffic, windowId, out, tabIds: {} });
+    await runFlow(ctx, record, pages, dir, { name: "off", flagOn: false, page, traffic, wire: wire.puts, windowId, out, tabIds: {} });
   } finally {
+    wire.stop();
     await traffic.detach();
   }
 }
@@ -735,7 +774,8 @@ export default {
         tabs: Object.fromEntries(await Promise.all(open.map(async ([label, page]) => [label,
           await page.evaluate(() => globalThis.__chanTabTextProbe?.tabs() ?? null).catch((e) => String(e))]))),
         panes: Object.fromEntries(await Promise.all(open.map(async ([label, page]) => [label, await readPanes(page).catch((e) => String(e))]))),
-        calls: on && !on.isClosed() ? await on.evaluate((key) => window[key] ?? null, PUT_RECORD).catch((e) => String(e)) : null,
+        calls: Object.fromEntries(await Promise.all(open.map(async ([label, page]) => [label,
+          await page.evaluate((key) => window[key] ?? null, PUT_RECORD).catch((e) => String(e))]))),
       };
       throw error;
     } finally {
@@ -744,7 +784,12 @@ export default {
         await page.evaluate((key) => localStorage.removeItem(key), FLAG).catch(() => {});
         await page.close().catch(() => {});
       }
-      await ctx.page.evaluate((key) => localStorage.removeItem(key), TAB_TEXT_KEY).catch(() => {});
+      // With its key out of storage the tab text probe lists nothing, and
+      // with the global gone the page holds no probe a later reader can call.
+      await ctx.page.evaluate((key) => {
+        localStorage.removeItem(key);
+        delete globalThis.__chanTabTextProbe;
+      }, TAB_TEXT_KEY).catch(() => {});
       rmSync(join(ctx.workspaceDir, dir), { recursive: true, force: true });
     }
   },
