@@ -783,7 +783,7 @@ impl RootedFs {
     /// root's check and the final stat after it are
     /// [`fs_ops::Published::Unknown`]. `durability` says what is synced
     /// after the file's folder.
-    fn write_atomic_stream_reported<F>(
+    pub(crate) fn write_atomic_stream_reported<F>(
         &self,
         rel: &str,
         kind: AtomicWriteKind,

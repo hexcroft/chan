@@ -16,9 +16,10 @@
 //! can tell a store it saw whole from one that may hold records it did not
 //! see.
 //!
-//! A layer that must tell another party what reached the disk creates,
-//! appends to, removes and sets aside a file through the store's durable
-//! operations, each of which answers an [`Outcome`], and reads one back with
+//! A layer that must tell another party what reached the disk publishes a
+//! record ([`SidecarStore::publish_record`]), and creates, appends to,
+//! removes and sets aside a file, through the store's durable operations,
+//! each of which answers an [`Outcome`], and reads one back with
 //! [`SidecarStore::read_strict`]. A file is set aside by a verified copy
 //! that leaves its source ([`SidecarStore::copy_aside`]). Each reaches its file's directory by a walk
 //! from the store's root that follows no link, one directory at a time, and
@@ -880,6 +881,64 @@ impl SidecarStore {
         self.fs.write_atomic_stream(rel, kind, feed)
     }
 
+    /// Atomically replace one record from caller-fed chunks, as
+    /// [`write_atomic_stream`](Self::write_atomic_stream) does, and answer
+    /// what is known of it.
+    ///
+    /// In this order: the making walk anchors every directory from the
+    /// record's own up to the store's root; the record is streamed into a
+    /// temporary beside its name, which is synced and renamed over the name;
+    /// the record's directory is synced. The directories above the record's
+    /// own are proven by the walk, before the temporary exists.
+    ///
+    /// `Done`: all of it returned success. `NotDone`: the failure came
+    /// before the rename was issued, a failed walk or a failed `feed`
+    /// included, so the name holds what it held. `Unknown`: the rename was
+    /// issued and it, or a later stage, failed, so the name may hold the new
+    /// bytes.
+    pub fn publish_record<F>(&self, rel: &str, kind: AtomicWriteKind, feed: F) -> Outcome<FileStat>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        let path = match fs_ops::validate_rel(rel) {
+            Ok(path) => path,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        if let Err(error) = split_leaf(&path).and_then(|(dirs, _)| self.walk_making(&dirs)) {
+            return Outcome::NotDone(error);
+        }
+        if let Err(error) = reach!(self.root(), rel, PublishStart) {
+            return Outcome::NotDone(ChanError::io_with_context(
+                error,
+                format!("writing sidecar record {rel}"),
+            ));
+        }
+        let stat = match self.fs.write_atomic_stream_reported(
+            rel,
+            kind,
+            fs_ops::Publication::Replace,
+            fs_ops::Durability::Folder,
+            feed,
+        ) {
+            Ok(stat) => stat,
+            Err(fs_ops::WriteFailure {
+                error,
+                published: fs_ops::Published::No,
+            }) => return Outcome::NotDone(error),
+            Err(fs_ops::WriteFailure {
+                error,
+                published: fs_ops::Published::Unknown,
+            }) => return Outcome::Unknown(error),
+        };
+        match reach!(self.root(), rel, PublishEnd) {
+            Ok(()) => Outcome::Done(stat),
+            Err(error) => Outcome::Unknown(ChanError::io_with_context(
+                error,
+                format!("publishing sidecar record {rel}"),
+            )),
+        }
+    }
+
     /// Open one regular file for synchronous reads of at most
     /// [`BINARY_STREAM_CHUNK_SIZE`](crate::BINARY_STREAM_CHUNK_SIZE) bytes on
     /// the caller's thread.
@@ -1571,6 +1630,14 @@ pub mod stages {
         /// A copy's read-back of its file through a new open of its name,
         /// named by the copy.
         CopyReadBack,
+        /// A record publication's start, its directories anchored and
+        /// nothing of the record written yet, named by the record. A failure
+        /// here writes nothing.
+        PublishStart,
+        /// A record publication's end: the writer answered success, the
+        /// record renamed over its name and its directory synced, named by
+        /// the record. A failure here is a failure after the rename.
+        PublishEnd,
     }
 
     type Observer = Arc<dyn Fn(&Path, &str, Stage) -> io::Result<()> + Send + Sync>;
@@ -2856,6 +2923,156 @@ mod tests {
         assert!(writes > 1, "{writes}");
         assert_eq!(writes, bytes.len().div_ceil(COPY_CHUNK));
         assert!(std::fs::read(records.join(TO)).unwrap() == bytes);
+    }
+
+    const RECORD: &str = "v1/documents/a.md.json";
+
+    fn publish(store: &SidecarStore, rel: &str, bytes: &'static [u8]) -> Outcome<FileStat> {
+        store.publish_record(rel, AtomicWriteKind::Bytes, |sink| sink.write_chunk(bytes))
+    }
+
+    /// The first publication of a record three new directories down makes
+    /// and anchors every directory up to the store's root while the record's
+    /// directory holds nothing, so before its temporary exists; a second one
+    /// anchors nothing again and syncs the record's directory alone.
+    #[test]
+    fn a_first_record_publication_anchors_every_directory_before_its_temporary_exists() {
+        const DEEP: &str = "v1/documents/a/b/c.md.json";
+        let (_dir, store) = store();
+        let folder = store.root().join("v1/documents/a/b");
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let (looked, entries) = (folder.clone(), Arc::clone(&held));
+        let (seen, _watching) = watch(&store, move |_, stage| {
+            if matches!(stage, Stage::WalkSync | Stage::PublishStart) {
+                let names = std::fs::read_dir(&looked).map_or(0, |names| names.count());
+                entries.lock().unwrap().push(names);
+            }
+            Ok(())
+        });
+        done(publish(&store, DEEP, b"first"));
+        assert_eq!(
+            seen.take(),
+            vec![
+                at("v1", Stage::WalkMkdir),
+                at("", Stage::WalkSync),
+                at("v1/documents", Stage::WalkMkdir),
+                at("v1", Stage::WalkSync),
+                at("v1/documents/a", Stage::WalkMkdir),
+                at("v1/documents", Stage::WalkSync),
+                at("v1/documents/a/b", Stage::WalkMkdir),
+                at("v1/documents/a", Stage::WalkSync),
+                at(DEEP, Stage::PublishStart),
+                at(DEEP, Stage::PublishEnd),
+            ]
+        );
+        assert_eq!(*held.lock().unwrap(), vec![0; 5]);
+        assert_eq!(std::fs::read(folder.join("c.md.json")).unwrap(), b"first");
+
+        #[cfg(unix)]
+        let (synced, _observing) = {
+            use crate::fs_ops::durability_hooks::{self, Op};
+            let dirs: Vec<(durability_hooks::Node, &str)> = [
+                "",
+                "v1",
+                "v1/documents",
+                "v1/documents/a",
+                "v1/documents/a/b",
+            ]
+            .into_iter()
+            .map(|rel| {
+                (
+                    durability_hooks::node(&store.root().join(rel)).unwrap(),
+                    rel,
+                )
+            })
+            .collect();
+            let synced = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&synced);
+            let observing = durability_hooks::observe(move |op| {
+                if let Op::SyncDir(node) = op {
+                    if let Some((_, rel)) = dirs.iter().find(|(dir, _)| dir == node) {
+                        log.lock().unwrap().push(rel.to_string());
+                    }
+                }
+                Ok(())
+            });
+            (synced, observing)
+        };
+        done(publish(&store, DEEP, b"second"));
+        assert_eq!(
+            seen.take(),
+            vec![at(DEEP, Stage::PublishStart), at(DEEP, Stage::PublishEnd)]
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec!["v1/documents/a/b".to_string()]
+        );
+        assert_eq!(std::fs::read(folder.join("c.md.json")).unwrap(), b"second");
+    }
+
+    /// A publication that fails before its rename is issued is not done and
+    /// leaves the old record at its name: at the walk's sync, at its start,
+    /// and in its `feed`.
+    #[test]
+    fn a_record_publication_that_fails_before_its_rename_is_not_done_and_keeps_the_old_record() {
+        let (_dir, store) = store();
+        let name = store.root().join(RECORD);
+        write(&store, RECORD, b"old");
+        for (rel, stage) in [("", Stage::WalkSync), (RECORD, Stage::PublishStart)] {
+            let (seen, _watching) = watch(&store, fail_at(rel, stage));
+            let published = publish(&store, RECORD, b"new");
+            assert!(
+                matches!(published, Outcome::NotDone(_)),
+                "{stage:?}: {published:?}"
+            );
+            assert!(seen.take().contains(&at(rel, stage)), "{stage:?}");
+            assert_eq!(std::fs::read(&name).unwrap(), b"old", "{stage:?}");
+        }
+        let fed = std::sync::atomic::AtomicBool::new(false);
+        let published = store.publish_record(RECORD, AtomicWriteKind::Bytes, |sink| {
+            fed.store(true, std::sync::atomic::Ordering::SeqCst);
+            sink.write_chunk(b"part")?;
+            Err(ChanError::Io("the feed failed".to_string()))
+        });
+        assert!(fed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(matches!(published, Outcome::NotDone(_)), "{published:?}");
+        assert_eq!(std::fs::read(&name).unwrap(), b"old");
+    }
+
+    /// A publication whose rename was issued and a later stage failed is
+    /// unknown, the new bytes at the name: at the sync of the record's
+    /// directory, and at its end.
+    #[test]
+    fn a_record_publication_that_fails_after_its_rename_is_unknown() {
+        let (_dir, store) = store();
+        let name = store.root().join(RECORD);
+        write(&store, RECORD, b"old");
+        #[cfg(unix)]
+        {
+            use crate::fs_ops::durability_hooks::{self, Op};
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let folder = durability_hooks::node(name.parent().unwrap()).unwrap();
+            let fired = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&fired);
+            let observing = durability_hooks::observe(move |op| match op {
+                Op::SyncDir(node) if *node == folder => {
+                    flag.store(true, Ordering::SeqCst);
+                    Err(io::Error::other("injected failure"))
+                }
+                _ => Ok(()),
+            });
+            let published = publish(&store, RECORD, b"new");
+            drop(observing);
+            assert!(fired.load(Ordering::SeqCst));
+            assert!(matches!(published, Outcome::Unknown(_)), "{published:?}");
+            assert_eq!(std::fs::read(&name).unwrap(), b"new");
+        }
+        let (seen, _watching) = watch(&store, fail_at(RECORD, Stage::PublishEnd));
+        let published = publish(&store, RECORD, b"newer");
+        assert!(matches!(published, Outcome::Unknown(_)), "{published:?}");
+        assert!(seen.take().contains(&at(RECORD, Stage::PublishEnd)));
+        assert_eq!(std::fs::read(&name).unwrap(), b"newer");
     }
 
     /// Opening a store to read it creates nothing where there is none.
