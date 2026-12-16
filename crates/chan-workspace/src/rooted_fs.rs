@@ -1685,7 +1685,13 @@ impl RootedFs {
     /// whatever it holds, is `PathAlreadyExists`, before the editable-text
     /// gate is asked of a free name, which refuses one that is not text by
     /// its name as `NotEditableText`. An empty file is then made by an
-    /// exclusive create. Content is never written over a claim: it is
+    /// exclusive create, after the `judged_publish_hooks` hook of `rel` runs
+    /// and only while the root path still names the root handle the create
+    /// resolved ([`root_path_names`](Self::root_path_names)), as
+    /// [`create_dir_new`](Self::create_dir_new) makes its leaf: where it
+    /// does not, nothing is made and the answer is a write's
+    /// ([`settle`](Self::settle)). The folders above it are made before that
+    /// look. Content is never written over a claim: it is
     /// written and synced in a temporary beside the target, which takes the
     /// name only where nothing has it ([`fs_ops::Publication::CreateNew`]),
     /// so a reader sees no file or the whole content, except where the
@@ -1695,7 +1701,11 @@ impl RootedFs {
     /// way an entry that took the name after the preflight, however
     /// recently, is kept untouched and the answer is `PathAlreadyExists`;
     /// content whose folder is not the one the path names when it publishes
-    /// is [`ChanError::WriteConflict`].
+    /// is [`ChanError::WriteConflict`]. Empty or not, a file made through
+    /// the root handle after the root path stopped naming it is not reported
+    /// as made: the create answers what
+    /// [`ensure_root_available`](Self::ensure_root_available) says of the
+    /// root.
     pub(crate) fn create_text_new(&self, rel: &str, content: &str) -> Result<()> {
         // A capability directory can outlive a root renamed or unlinked away.
         // Never create parents or claim a name inside that unreachable
@@ -1719,17 +1729,27 @@ impl RootedFs {
             }
         }
         if content.is_empty() {
+            (self.publish_step(rel))();
+            // The root handle reaches its tree however that tree was moved,
+            // so a name claimed through it once the root path names another
+            // directory would land outside the root.
+            match self.root_path_names(&dir) {
+                Ok(true) => {}
+                named => return self.settle(rel, named),
+            }
             let mut options = cap_std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(all(test, unix))]
             create_claim::reached();
-            return match dir.open_with(&rel_path, &options) {
-                Ok(_) => Ok(()),
+            match dir.open_with(&rel_path, &options) {
+                Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Err(ChanError::PathAlreadyExists(rel.to_string()))
+                    return Err(ChanError::PathAlreadyExists(rel.to_string()));
                 }
-                Err(error) => Err(map_cap_err(error, &rel_path)),
-            };
+                Err(error) => return Err(map_cap_err(error, &rel_path)),
+            }
+            // The root can still move between the look and the claim.
+            return self.ensure_root_available();
         }
         let result = fs_ops::create_stream_in(
             &dir,
@@ -4331,6 +4351,39 @@ mod create_text_new_tests {
         );
     }
 
+    /// The claim goes through the root handle, which reaches the tree
+    /// wherever it was moved: an empty file made after the root path stopped
+    /// naming that tree is not reported as made.
+    #[test]
+    fn an_empty_create_whose_root_moves_away_at_its_claim_answers_the_root_missing() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let root = parent.path().join("ws");
+        std::fs::create_dir(&root).expect("create root");
+        let fs = RootedFs::open(root.clone(), 1 << 20).expect("open rooted fs");
+        let old = parent.path().join("ws-old");
+        let claimed = Rc::new(Cell::new(false));
+        create_claim::set({
+            let (claimed, root, old) = (Rc::clone(&claimed), root.clone(), old.clone());
+            move || {
+                claimed.set(true);
+                std::fs::rename(root, old).expect("rename root away");
+            }
+        });
+
+        let result = fs.create_text_new("new.md", "");
+
+        assert!(claimed.get(), "the create must reach its claim");
+        assert!(
+            matches!(result, Err(ChanError::WorkspaceRootMissing(_))),
+            "a create whose root moved away before its claim must answer missing: {result:?}"
+        );
+        assert_eq!(
+            entries(&old),
+            vec![old.join("new.md")],
+            "the claim went through the moved tree, so only the answer can tell"
+        );
+    }
+
     #[test]
     fn a_parent_symlink_escaping_the_root_is_a_symlink_escape() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -5283,7 +5336,8 @@ mod create_and_judged_tests {
     }
 
     /// How a write whose workspace root is replaced under it writes: "mine"
-    /// into a file, or, for a directory create, a new directory.
+    /// into a file, an empty file for an empty text create, or, for a
+    /// directory create, a new directory.
     #[cfg(unix)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum RootedWrite {
@@ -5292,18 +5346,20 @@ mod create_and_judged_tests {
         StagedJudged,
         StreamedCreate,
         TextCreate,
+        EmptyTextCreate,
         StreamedReplace,
         DirectoryCreate,
     }
 
     #[cfg(unix)]
     impl RootedWrite {
-        const ALL: [Self; 7] = [
+        const ALL: [Self; 8] = [
             Self::StagedCreate,
             Self::StagedReplace,
             Self::StagedJudged,
             Self::StreamedCreate,
             Self::TextCreate,
+            Self::EmptyTextCreate,
             Self::StreamedReplace,
             Self::DirectoryCreate,
         ];
@@ -5317,8 +5373,9 @@ mod create_and_judged_tests {
         }
 
         /// Write at `rel` through `rooted`, `feed` streaming the body; a
-        /// text create has no body to stream and writes "mine", and a
-        /// directory create makes a directory.
+        /// text create has no body to stream and writes "mine", an empty
+        /// text create writes nothing, and a directory create makes a
+        /// directory.
         fn write<F>(self, rooted: &RootedFs, rel: &str, feed: F) -> Result<()>
         where
             F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
@@ -5344,6 +5401,7 @@ mod create_and_judged_tests {
                 }
                 Self::StreamedCreate => rooted.create_atomic_stream(rel, BYTES, feed).map(drop),
                 Self::TextCreate => rooted.create_text_new(rel, "mine"),
+                Self::EmptyTextCreate => rooted.create_text_new(rel, ""),
                 Self::StreamedReplace => rooted.write_atomic_stream(rel, BYTES, feed).map(drop),
                 Self::DirectoryCreate => rooted.create_dir_new(rel),
             }
