@@ -297,10 +297,11 @@ pub struct DocSession {
 struct PushHooks {
     /// Called by a push's job between two updates of its fold.
     between_updates: Mutex<Option<Box<dyn FnMut() + Send>>>,
-    /// Holds the next push between its step's `Done` and its commit's state
-    /// lock.
+    /// Holds the next push or whole-text write between its step's `Done` and
+    /// its commit's state lock.
     commit: Mutex<Option<RecordGate>>,
-    /// Called with the path where the next push lets go of the slot.
+    /// Called with the path where the next push or whole-text write lets go
+    /// of the slot.
     released: Mutex<Option<ReleaseHook>>,
     /// What the folds of pushes walked on the blocking pool, for the push to
     /// hand to its caller's thread ([`changes::add_walk_counts`]).
@@ -1056,6 +1057,26 @@ impl SlotHeld {
             mark.disarm();
         }
     }
+
+    /// Take in what a push's step answered ([`RecordSlot::took`]), `before`
+    /// the version the slot held before it. Known `NotDone`, the step is
+    /// settled and the slot holds that version again; `Unknown`, the slot is
+    /// unsettled and the step's mark stays armed. Either is why the step is
+    /// not recorded.
+    fn took_step(&mut self, ran: PushRan, before: Option<u64>) -> Result<(), NotRecorded> {
+        match self.slot.took(ran) {
+            Ok(()) => Ok(()),
+            Err(Missed::NotDone(error)) => {
+                self.push_settled();
+                self.slot.recorded_version = before;
+                Err(NotRecorded::new(error, self.slot.fault.clone()))
+            }
+            Err(Missed::Unknown(error)) => {
+                self.slot.holds = Holds::Unsettled;
+                Err(NotRecorded::new(error, self.slot.fault.clone()))
+            }
+        }
+    }
 }
 
 /// A test's hook on the release of a push's hold on its slot, called with
@@ -1139,7 +1160,7 @@ struct PushJob {
     word: Arc<JobWord>,
     deadline: Instant,
     /// The head the batch is based on: its text, UTF-16 length and version,
-    /// and the session's write budget.
+    /// and the session's write limit ([`DocState::write_limit`]).
     text: String,
     len16: u64,
     version: u64,
@@ -1329,6 +1350,32 @@ impl PushJob {
             text: next,
             updates,
         }))
+    }
+
+    /// Run the job on the blocking pool and wait for it until its deadline
+    /// (step 6 of a push), then abandon it; a caller dropped meanwhile
+    /// abandons it too. A job that landed as the deadline came is awaited,
+    /// and the commit's clock refuses its step. `Err` where nothing came back
+    /// in time.
+    async fn landed(self) -> Result<JobEnd, NotRecorded> {
+        let (word, deadline) = (Arc::clone(&self.word), self.deadline);
+        let _abandon = Abandon(Arc::clone(&word));
+        let mut running = tokio::task::spawn_blocking(move || self.run());
+        let end = match tokio::time::timeout_at(deadline.into(), &mut running).await {
+            Ok(end) => end,
+            Err(_) => {
+                if word.abandon() != JobState::Landed {
+                    return Err(NotRecorded::new(
+                        "the step did not land by the deadline",
+                        None,
+                    ));
+                }
+                // It landed as the deadline came: its end is on its way, and
+                // the commit's clock refuses it.
+                running.await
+            }
+        };
+        end.map_err(|error| NotRecorded::new(format!("the step's job failed: {error}"), None))
     }
 }
 
@@ -1768,6 +1815,13 @@ impl DocState {
         self.flush_failures = 0;
         self.last_flush_error = None;
     }
+
+    /// The largest text the session admits from a push or a whole-text
+    /// write, and the limit a classic write is told ([`DocSession::http_write_view`]):
+    /// the session's write budget.
+    fn write_limit(&self) -> u64 {
+        self.write_budget
+    }
 }
 
 /// A registered attachment. Dropping it detaches: the outbox and
@@ -1844,6 +1898,42 @@ pub enum PushError {
     /// by what the server then holds.
     #[error("the edit was not recorded, so it was not applied")]
     NotRecorded,
+}
+
+/// Why a whole-text write of a document applied nothing, beside the answers
+/// the session's judgment of it gives ([`DocSession::apply_http_replace`]).
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum HttpWriteError {
+    /// The text the write makes is over the session's write limit, or its
+    /// record over itself would not fit in its worst shape: refused before
+    /// any I/O.
+    #[error(transparent)]
+    Apply(#[from] ApplyError),
+    /// The write was not recorded, so nothing of it was applied: its record
+    /// slot was not taken by its deadline, the slot's repair was not done
+    /// (it failed, or did not end by the deadline), or its step did not
+    /// commit. Once its step's I/O began the store may hold it, so no
+    /// judgment's own answer is given, and the write is not judged again by
+    /// anything else that holds its path.
+    #[error("the write was not recorded, so it was not applied")]
+    Unrecorded,
+}
+
+/// Why a step that carries new text was not recorded, for the log: what
+/// ended it, and the first error its slot noted since its last publication
+/// or removal that was `Done`.
+struct NotRecorded {
+    why: String,
+    fault: Option<String>,
+}
+
+impl NotRecorded {
+    fn new(why: impl Into<String>, fault: Option<String>) -> Self {
+        Self {
+            why: why.into(),
+            fault,
+        }
+    }
 }
 
 /// Where a reconnecting client asks to resume: the version it has
@@ -2788,6 +2878,88 @@ impl DocSession {
         }
     }
 
+    /// This session's record slot, awaited until `deadline` for a step that
+    /// carries new text (a push's, a whole-text write's); none where it was
+    /// not free by then. Taken with no state lock held.
+    async fn slot_by(self: &Arc<Self>, deadline: Instant) -> Option<SlotHeld> {
+        let slot = Arc::clone(&self.record_slot).lock_owned();
+        let slot = tokio::time::timeout_at(deadline.into(), slot).await.ok()?;
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut held = SlotHeld::new(slot, Arc::clone(self));
+        #[cfg(test)]
+        {
+            held.at_release = self.push_hooks.at_release(&self.path);
+        }
+        Some(held)
+    }
+
+    /// `held`, its slot repaired first where it is unsettled, with the record
+    /// step under the guard it holds ([`Self::step_held`]), within
+    /// `deadline`: a step that carries new text starts only over a settled
+    /// slot. `Err` where the repair is not `Done` by then.
+    async fn repaired_by(
+        self: &Arc<Self>,
+        held: SlotHeld,
+        workspace: &Arc<Workspace>,
+        deadline: Instant,
+    ) -> Result<SlotHeld, NotRecorded> {
+        if !held.slot.unsettled() {
+            return Ok(held);
+        }
+        let repair = self.step_held(held, workspace, Recording::Owed);
+        match tokio::time::timeout_at(deadline.into(), repair).await {
+            Ok((Some(held), Ok(()))) if !held.slot.unsettled() => Ok(held),
+            Ok((Some(held), _)) => Err(NotRecorded::new(
+                "the pair's repair is not done",
+                held.slot.fault.clone(),
+            )),
+            Ok((None, _)) => Err(NotRecorded::new("the pair's repair failed", None)),
+            Err(_) => Err(NotRecorded::new(
+                "the pair was not repaired by the deadline",
+                None,
+            )),
+        }
+    }
+
+    /// Commit `updates`, whose step is `Done`, under the state lock `st` and
+    /// the slot `held`: the text the batch makes where it changed it
+    /// (`text`), each update's version and log entry, one that changes
+    /// nothing included, the dirty mark and the updates fanned to every
+    /// attachment; then the step settled with its mark disarmed, and the
+    /// slot at the new head.
+    fn commit_stepped(
+        &self,
+        st: &mut DocState,
+        held: &mut SlotHeld,
+        text: Option<changes::Applied>,
+        updates: Vec<UpdateJson>,
+    ) {
+        let base = st.version;
+        if let Some(applied) = text {
+            st.text = applied.text;
+            st.len16 = applied.len16;
+        }
+        let entries: Vec<Arc<LoggedUpdate>> = updates
+            .into_iter()
+            .map(|update| {
+                let cost = changeset_cost(&update.changes) + update.client_id.len();
+                Arc::new(LoggedUpdate {
+                    client_id: update.client_id,
+                    changes: update.changes,
+                    cost,
+                })
+            })
+            .collect();
+        let frame = updates_frame(&self.epoch, base, entries.iter());
+        for entry in entries {
+            st.append_log(entry);
+        }
+        st.mark_dirty();
+        st.fan(&frame);
+        held.push_settled();
+        held.slot.recorded_version = Some(st.version);
+    }
+
     #[cfg(test)]
     async fn wait_at_record_gate(&self) {
         let gate = self
@@ -2854,8 +3026,9 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
     }
 
-    /// Hold this session's next push whose step is `Done` at its gate, once
-    /// its job's result is back and before the state lock of its commit.
+    /// Hold this session's next push or whole-text write whose step is
+    /// `Done` at its gate, once its job's result is back and before the state
+    /// lock of its commit.
     #[cfg(test)]
     pub(crate) fn test_hold_next_push_commit(&self, gate: RecordGate) {
         *self
@@ -2865,9 +3038,9 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
     }
 
-    /// Call `hook` with this session's path where its next push lets go of
-    /// the slot: once `SlotHeld`'s own drop has run and before the guard is
-    /// released, whichever way the push ends.
+    /// Call `hook` with this session's path where its next push or
+    /// whole-text write lets go of the slot: once `SlotHeld`'s own drop has
+    /// run and before the guard is released, whichever way it ends.
     #[cfg(test)]
     pub(crate) fn test_on_next_push_release(&self, hook: impl FnOnce(&str) + Send + 'static) {
         *self
@@ -3059,7 +3232,7 @@ impl DocSession {
             epoch: Some(self.epoch.clone()),
             conflict_mtime_ns: st.session_state.conflict_disk_mtime_ns(),
             conflict_disk_side: st.session_state.conflict_disk_side(),
-            write_budget: st.write_budget,
+            write_budget: st.write_limit(),
         }
     }
 
@@ -3111,11 +3284,40 @@ impl DocSession {
     /// PUT must instead direct the caller to explicit resolution
     /// without mutating authority.
     ///
-    /// The update is diffed off the state lock against the authority the
-    /// write's preconditions were checked on, and everything is checked
-    /// again under the lock before it commits. A write that names the version
-    /// it read is stale once an update lands while it diffs; one that names
-    /// its base hash is judged by the text alone, as at its first look.
+    /// A changed text is recorded before it is applied, as a push is
+    /// ([`DocAttachHandle::push`]), its step a push's of one `$http` update,
+    /// and settled by `deadline`, which the route counts from the moment it
+    /// has read the whole body. In this order:
+    ///
+    /// 1. The judgment ([`Self::http_replace_refusal`]) under the state lock,
+    ///    then the update diffed off every lock against the text it judged.
+    /// 2. The record slot, awaited until the deadline; then the freeze and
+    ///    the close again, before any I/O; then the repair of an unsettled
+    ///    slot within the deadline.
+    /// 3. Under the state lock, the whole judgment again, and the diff reused
+    ///    where the version is still its own, or made again under the lock.
+    ///    A write that names the version it read is stale once an update
+    ///    landed while it diffed; one that names its base hash is judged by
+    ///    the text alone, as at its first look.
+    /// 4. The step, in a push's job with the slot's guard and the step's
+    ///    mark armed: the next text admitted first, then a delta where the
+    ///    pair is current and the batch's frame fits the journal, else the
+    ///    record step.
+    /// 5. `Done`: under the state lock, the whole judgment a third time, with
+    ///    the write's own arrival and preconditions, the head the step was
+    ///    built on, and the deadline not passed; with all of them the commit
+    ///    and the fan in that same hold. Else nothing commits, the slot is
+    ///    unsettled and the mark stays armed.
+    ///
+    /// The judgment a third time, since an attach answered with a snapshot
+    /// stamps its fence with no slot, the session's file time moves without
+    /// it, and the fence is the one check that refuses a write naming a base
+    /// hash once the text is back at that base. Every judgment of 1 to 3
+    /// answers its own outcome, and nothing of the write is in the store
+    /// then; a slot not had by the deadline, a repair that is not done
+    /// (failed or late), or a step that did not commit, answers
+    /// [`HttpWriteError::Unrecorded`] and nothing else, whatever the third
+    /// judgment found, since the store may hold the write.
     ///
     /// A write that names no file token, the session holding no file time,
     /// is held against what its route found at the path
@@ -3163,12 +3365,14 @@ impl DocSession {
     /// and a write applied here would give the session text the file lacks
     /// while that other write publishes the path, or answer 200 over no file.
     pub(crate) async fn apply_http_replace(
-        &self,
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
         client_id: &str,
         new_text: &str,
         preconditions: WritePreconditions,
         editors: &Freezes,
-    ) -> Result<HttpReplaceOutcome, ApplyError> {
+        deadline: Instant,
+    ) -> Result<HttpReplaceOutcome, HttpWriteError> {
         // The body enters the authority as every other text does, its line
         // ends LF ([`normalize_lf`]): a CR would reach every page, and an
         // unchanged save that spells the lines with CRLF is the text itself.
@@ -3196,32 +3400,124 @@ impl DocSession {
         let prepared = self
             .diff_off_lock(version, authority, new_text.to_owned(), client_id)
             .await;
-        let mut st = self.lock_state();
-        if let Some(refused) = self.http_replace_refusal(&st, new_text, &preconditions, editors)? {
-            return Ok(refused);
-        }
-        if new_text == st.text {
-            return Ok(HttpReplaceOutcome::Applied {
-                version: st.version,
-            });
-        }
-        let changes = match prepared {
-            Some(prepared) if prepared.version == st.version => prepared.changes,
-            // When the blocking task failed (it panicked, or the runtime is
-            // shutting down), or when the version moved and the write still
-            // passed above: only a base hash admits a write over another
-            // version, and only while the text is back at that base, so this
-            // diffs the text the write replaces.
-            _ => synthetic_changes(&st.text, new_text, client_id, DiffBudget::UnderLock),
+
+        let Some(held) = self.slot_by(deadline).await else {
+            return Err(self.unrecorded(NotRecorded::new(
+                "the record slot was not free by the deadline",
+                None,
+            )));
         };
-        self.replace_locked(&mut st, client_id, new_text.to_owned(), changes);
-        st.mark_dirty();
-        // No record holds this text until the write that follows records
-        // it: a close in between keeps the session rather than let it go.
-        st.recovery_pending = true;
-        Ok(HttpReplaceOutcome::Applied {
-            version: st.version,
-        })
+        // A freeze or a close that began while the write waited for the slot
+        // refuses it before the repair writes anything.
+        if editors.held() {
+            return Ok(HttpReplaceOutcome::Frozen);
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return Ok(HttpReplaceOutcome::Closed);
+        }
+        let held = self
+            .repaired_by(held, workspace, deadline)
+            .await
+            .map_err(|missed| self.unrecorded(missed))?;
+
+        let job = {
+            let st = self.lock_state();
+            if let Some(refused) =
+                self.http_replace_refusal(&st, new_text, &preconditions, editors)?
+            {
+                return Ok(refused);
+            }
+            if new_text == st.text {
+                return Ok(HttpReplaceOutcome::Applied {
+                    version: st.version,
+                });
+            }
+            let changes = match prepared {
+                Some(prepared) if prepared.version == st.version => prepared.changes,
+                // When the blocking task failed (it panicked, or the runtime
+                // is shutting down), or when the version moved and the write
+                // still passed above: only a base hash admits a write over
+                // another version, and only while the text is back at that
+                // base, so this diffs the text the write replaces.
+                _ => synthetic_changes(&st.text, new_text, client_id, DiffBudget::UnderLock),
+            };
+            PushJob {
+                current: held.slot.current(&st),
+                record: Box::new(pushed_record(&self.path, &st, st.version.saturating_add(1))),
+                text: st.text.clone(),
+                len16: st.len16,
+                version: st.version,
+                budget: st.write_limit(),
+                updates: vec![UpdateJson {
+                    client_id: client_id.to_owned(),
+                    changes,
+                }],
+                held,
+                workspace: Arc::clone(workspace),
+                word: Arc::new(JobWord::new()),
+                deadline,
+            }
+        };
+        let version = job.version;
+        let end = job.landed().await;
+        #[cfg(test)]
+        changes::add_walk_counts(self.push_hooks.take_walked());
+        let Stepped {
+            mut held,
+            ran,
+            before,
+            text,
+            updates,
+        } = match end {
+            Ok(JobEnd::Stepped(stepped)) => *stepped,
+            Ok(JobEnd::Refused(_, PushError::Apply(error))) => {
+                return Err(HttpWriteError::Apply(error));
+            }
+            Ok(JobEnd::Refused(held, _)) => {
+                let fault = held.slot.fault.clone();
+                return Err(self.unrecorded(NotRecorded::new(
+                    "the step was not ready by the deadline",
+                    fault,
+                )));
+            }
+            Ok(JobEnd::Abandoned) => {
+                return Err(self.unrecorded(NotRecorded::new("the step was abandoned", None)));
+            }
+            Err(missed) => return Err(self.unrecorded(missed)),
+        };
+        held.took_step(ran, before)
+            .map_err(|missed| self.unrecorded(missed))?;
+
+        #[cfg(test)]
+        self.push_hooks.wait_at_commit().await;
+        let mut st = self.lock_state();
+        let judged = self.http_replace_refusal(&st, new_text, &preconditions, editors);
+        if !matches!(judged, Ok(None)) || st.version != version || Instant::now() >= deadline {
+            // The step is in the store and the write is not committed.
+            held.slot.holds = Holds::Unsettled;
+            drop(st);
+            let fault = held.slot.fault.clone();
+            return Err(self.unrecorded(NotRecorded::new(
+                "the step landed once the write was judged otherwise or the deadline passed",
+                fault,
+            )));
+        }
+        self.commit_stepped(&mut st, &mut held, text, updates);
+        let version = st.version;
+        drop(st);
+        drop(held);
+        Ok(HttpReplaceOutcome::Applied { version })
+    }
+
+    /// Refuse a whole-text write as not recorded, logging why.
+    fn unrecorded(&self, missed: NotRecorded) -> HttpWriteError {
+        tracing::warn!(
+            path = self.path,
+            why = missed.why,
+            fault = missed.fault.as_deref(),
+            "a whole-text write was not recorded and is refused"
+        );
+        HttpWriteError::Unrecorded
     }
 
     /// The answer an HTTP replacement gets from the session as it stands
@@ -3311,10 +3607,10 @@ impl DocSession {
                 }
             }
         }
-        if new_text.len() as u64 > st.write_budget {
+        if new_text.len() as u64 > st.write_limit() {
             return Err(ApplyError::DocTooLarge {
                 bytes: new_text.len() as u64,
-                limit: st.write_budget,
+                limit: st.write_limit(),
             });
         }
         Ok(None)
@@ -4290,34 +4586,14 @@ impl DocAttachHandle {
             }
         };
 
-        let slot = Arc::clone(&self.session.record_slot).lock_owned();
-        let Ok(slot) = tokio::time::timeout_at(deadline.into(), slot).await else {
+        let Some(held) = self.session.slot_by(deadline).await else {
             return Err(self.not_recorded("the record slot was not free by the deadline", None));
         };
-        let mut held = SlotHeld::new(slot, Arc::clone(&self.session));
-        #[cfg(test)]
-        {
-            held.at_release = self.session.push_hooks.at_release(&self.session.path);
-        }
         self.check(epoch)?;
-        if held.slot.unsettled() {
-            let repair = self.session.step_held(held, &workspace, Recording::Owed);
-            held = match tokio::time::timeout_at(deadline.into(), repair).await {
-                Ok((Some(held), Ok(()))) if !held.slot.unsettled() => held,
-                Ok((Some(held), _)) => {
-                    let fault = held.slot.fault.clone();
-                    return Err(self.not_recorded("the pair's repair is not done", fault));
-                }
-                Ok((None, _)) => {
-                    return Err(self.not_recorded("the pair's repair failed", None));
-                }
-                Err(_) => {
-                    return Err(
-                        self.not_recorded("the pair was not repaired by the deadline", None)
-                    );
-                }
-            };
-        }
+        let held = match self.session.repaired_by(held, &workspace, deadline).await {
+            Ok(held) => held,
+            Err(missed) => return Err(self.not_recorded(&missed.why, missed.fault)),
+        };
 
         let word = Arc::new(JobWord::new());
         let job = {
@@ -4348,28 +4624,16 @@ impl DocAttachHandle {
                 text: st.text.clone(),
                 len16: st.len16,
                 version: st.version,
-                budget: st.write_budget,
+                budget: st.write_limit(),
                 updates,
                 held,
                 workspace,
-                word: Arc::clone(&word),
+                word,
                 deadline,
             }
         };
         let version = job.version;
-        let _abandon = Abandon(Arc::clone(&word));
-        let mut running = tokio::task::spawn_blocking(move || job.run());
-        let end = match tokio::time::timeout_at(deadline.into(), &mut running).await {
-            Ok(end) => end,
-            Err(_) => {
-                if word.abandon() != JobState::Landed {
-                    return Err(self.not_recorded("the step did not land by the deadline", None));
-                }
-                // It landed as the deadline came: its end is on its way, and
-                // the commit's clock refuses it below.
-                running.await
-            }
-        };
+        let end = job.landed().await;
         #[cfg(test)]
         changes::add_walk_counts(self.session.push_hooks.take_walked());
         let stepped = match end {
@@ -4382,9 +4646,7 @@ impl DocAttachHandle {
             Ok(JobEnd::Abandoned) => {
                 return Err(self.not_recorded("the step was abandoned", None));
             }
-            Err(error) => {
-                return Err(self.not_recorded(&format!("the push's job failed: {error}"), None));
-            }
+            Err(missed) => return Err(self.not_recorded(&missed.why, missed.fault)),
         };
         let Stepped {
             mut held,
@@ -4393,19 +4655,8 @@ impl DocAttachHandle {
             text,
             updates,
         } = stepped;
-        match held.slot.took(ran) {
-            Ok(()) => {}
-            Err(Missed::NotDone(error)) => {
-                held.push_settled();
-                held.slot.recorded_version = before;
-                let fault = held.slot.fault.clone();
-                return Err(self.not_recorded(&error, fault));
-            }
-            Err(Missed::Unknown(error)) => {
-                held.slot.holds = Holds::Unsettled;
-                let fault = held.slot.fault.clone();
-                return Err(self.not_recorded(&error, fault));
-            }
+        if let Err(missed) = held.took_step(ran, before) {
+            return Err(self.not_recorded(&missed.why, missed.fault));
         }
 
         #[cfg(test)]
@@ -4422,32 +4673,8 @@ impl DocAttachHandle {
                 fault,
             ));
         }
-        // Every update takes its version and its log entry, one that changes
-        // nothing included; the text is replaced only when one changed it.
-        let base = st.version;
-        if let Some(applied) = text {
-            st.text = applied.text;
-            st.len16 = applied.len16;
-        }
-        let entries: Vec<Arc<LoggedUpdate>> = updates
-            .into_iter()
-            .map(|update| {
-                let cost = changeset_cost(&update.changes) + update.client_id.len();
-                Arc::new(LoggedUpdate {
-                    client_id: update.client_id,
-                    changes: update.changes,
-                    cost,
-                })
-            })
-            .collect();
-        let frame = updates_frame(&self.session.epoch, base, entries.iter());
-        for entry in entries {
-            st.append_log(entry);
-        }
-        st.mark_dirty();
-        st.fan(&frame);
-        held.push_settled();
-        held.slot.recorded_version = Some(st.version);
+        self.session
+            .commit_stepped(&mut st, &mut held, text, updates);
         let ok = serialize(&ServerFrame::PushOk {
             version: st.version,
             epoch: self.session.epoch.clone(),
@@ -5293,6 +5520,13 @@ impl DocRegistry {
             .unwrap_or_else(|error| error.into_inner());
         #[cfg(not(test))]
         PUSH_RECORD_DEADLINE
+    }
+
+    /// The deadline of a whole-text write whose body the route had read whole
+    /// at `read`: a push's length from then, as a push's clock starts once
+    /// its whole frame is read ([`DocSession::apply_http_replace`]).
+    pub(crate) fn write_deadline(&self, read: Instant) -> Instant {
+        read + self.push_deadline()
     }
 
     /// Settle every push from now on within `deadline` in place of
@@ -7142,10 +7376,12 @@ pub(crate) async fn characterization_http_trace(
     let precondition_required = outcome(
         session
             .apply_http_replace(
+                &workspace,
                 "$http",
                 "local",
                 WritePreconditions::default(),
                 &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             )
             .await
             .expect("precondition outcome"),
@@ -7154,6 +7390,7 @@ pub(crate) async fn characterization_http_trace(
     let stale = outcome(
         session
             .apply_http_replace(
+                &workspace,
                 "$http",
                 "local",
                 WritePreconditions {
@@ -7162,6 +7399,7 @@ pub(crate) async fn characterization_http_trace(
                     ..WritePreconditions::default()
                 },
                 &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             )
             .await
             .expect("stale outcome"),
@@ -7174,10 +7412,12 @@ pub(crate) async fn characterization_http_trace(
     let conflicted = outcome(
         session
             .apply_http_replace(
+                &workspace,
                 "$http",
                 "local",
                 WritePreconditions::default(),
                 &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             )
             .await
             .expect("conflict outcome"),
@@ -7880,7 +8120,14 @@ mod tests {
         for at_path in [PathLook::NotLooked, PathLook::File { mtime_ns: Some(7) }] {
             let outcome = ha
                 .session()
-                .apply_http_replace("$http", "mine", named(at_path), &Freezes::default())
+                .apply_http_replace(
+                    &fx.workspace,
+                    "$http",
+                    "mine",
+                    named(at_path),
+                    &Freezes::default(),
+                    Instant::now() + PUSH_RECORD_DEADLINE,
+                )
                 .await
                 .unwrap();
             answers.push(shape(outcome));
@@ -7903,10 +8150,12 @@ mod tests {
         let outcome = ha
             .session()
             .apply_http_replace(
+                &fx.workspace,
                 "$http",
                 "mine",
                 named(PathLook::NoFile),
                 &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -7929,10 +8178,12 @@ mod tests {
         let outcome = ha
             .session()
             .apply_http_replace(
+                &fx.workspace,
                 "$http",
                 "ONE\ntwo\nthreE\n",
                 current_preconditions(ha.session()),
                 &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -7989,7 +8240,14 @@ mod tests {
         });
         let new = "one\ntwo\nthree\nfour\n";
         let outcome = session
-            .apply_http_replace("$http", new, preconditions, &Freezes::default())
+            .apply_http_replace(
+                &fx.workspace,
+                "$http",
+                new,
+                preconditions,
+                &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
+            )
             .await
             .unwrap();
         let st = session.lock_state();
@@ -8097,10 +8355,12 @@ mod tests {
         let outcome = tokio::time::timeout(
             Duration::from_secs(30),
             ha.session().apply_http_replace(
+                &fx.workspace,
                 WRITER,
                 "one\nTWO\nthree\n",
                 current_preconditions(ha.session()),
                 &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             ),
         )
         .await
@@ -8144,10 +8404,12 @@ mod tests {
         let outcome = ha
             .session()
             .apply_http_replace(
+                &fx.workspace,
                 "$http",
                 "one\nTWO\nthree\n",
                 current_preconditions(ha.session()),
                 &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -8432,13 +8694,17 @@ mod tests {
         let (ha, mut rx) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rx);
 
+        // The step of a 2 MiB text can outlast a push's deadline in a test
+        // build; the log of its hunks is what this reads.
         let outcome = ha
             .session()
             .apply_http_replace(
+                &fx.workspace,
                 "$http",
                 &new,
                 current_preconditions(ha.session()),
                 &Freezes::default(),
+                Instant::now() + Duration::from_secs(60),
             )
             .await
             .unwrap();
@@ -8474,10 +8740,12 @@ mod tests {
         let outcome = ha
             .session()
             .apply_http_replace(
+                &fx.workspace,
                 "$http",
                 &new,
                 current_preconditions(ha.session()),
                 &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -10768,6 +11036,7 @@ mod tests {
         let view = reaped.http_write_view();
         let outcome = reaped
             .apply_http_replace(
+                &fx.workspace,
                 "$http",
                 "zombie",
                 WritePreconditions {
@@ -10777,6 +11046,7 @@ mod tests {
                     ..WritePreconditions::default()
                 },
                 fx.registry.freezes(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             )
             .await;
         let _ = reaped.persist_record(&fx.workspace).await;
@@ -11284,6 +11554,7 @@ mod tests {
         let view = session.http_write_view();
         let write = session
             .apply_http_replace(
+                &fx.workspace,
                 "$http",
                 "zombie",
                 WritePreconditions {
@@ -11293,6 +11564,7 @@ mod tests {
                     ..WritePreconditions::default()
                 },
                 fx.registry.freezes(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             )
             .await;
         let reload = session
@@ -14368,22 +14640,24 @@ mod tests {
         );
     }
 
-    /// The same for the text a classic write gave the session through the
-    /// files route, which commits its own update after its off-lock diff: no
-    /// record holds it until the write that follows records it, and a close
-    /// with no workspace to write a record to keeps the session.
+    /// The text a classic write gave the session through the files route is
+    /// recorded at its commit, before any reader is served it: a close with
+    /// no workspace to write a record to has nothing to keep and lets the
+    /// session go, and a load over a copy of the store serves the text.
     #[tokio::test]
-    async fn a_classic_writes_text_is_kept_by_a_close_until_a_record_holds_it() {
+    async fn a_classic_writes_text_is_recorded_at_its_commit_so_a_close_lets_its_session_go() {
         let fx = fixture(&[("a.md", "hello")]);
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
         let session = handle.session();
         let outcome = session
             .apply_http_replace(
+                &fx.workspace,
                 "$http",
                 "replaced",
                 current_preconditions(session),
                 &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -14395,12 +14669,16 @@ mod tests {
             .registry
             .close_all("shutdown", None, &fx.self_writes)
             .await;
+        let copy = crashed_copy(&fx);
         assert_eq!(
-            fx.registry
-                .get("a.md")
-                .map(|session| session.http_read_view().content),
-            Some("replaced".to_string()),
-            "the close let go of text no record holds"
+            (
+                fx.registry
+                    .get("a.md")
+                    .map(|session| session.http_read_view().content),
+                served(&copy, "a.md").await.1
+            ),
+            (None, json!("replaced")),
+            "(the session after the close, what a copy of the store serves)"
         );
     }
 
@@ -15126,15 +15404,24 @@ mod tests {
             ..WritePreconditions::default()
         };
         let at_the_instant = session
-            .apply_http_replace("c1", "helloY", arriving(fence), &Freezes::default())
+            .apply_http_replace(
+                &fx.workspace,
+                "c1",
+                "helloY",
+                arriving(fence),
+                &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
+            )
             .await
             .unwrap();
         let after = session
             .apply_http_replace(
+                &fx.workspace,
                 "c1",
                 "helloY",
                 arriving(fence + Duration::from_nanos(1)),
                 &Freezes::default(),
+                Instant::now() + PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -20317,6 +20604,697 @@ mod tests {
                 ),
                 ("Ok(())".to_string(), 1, 0, json!("helloXY")),
                 "(the push, the record's publications, the journal's creations, a copy's text)"
+            );
+        }
+    }
+
+    // ---- a whole-text write is recorded before it is applied ---------------
+
+    mod whole_text_step {
+        use super::pair_load::{fail_stage, StageHold};
+        use super::record_slot::{pair_on_disk, seen, slot_line};
+        use super::*;
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+
+        const RECORD: &str = "v1/documents/a.md.json";
+
+        /// A write's answer as a test compares it.
+        fn answer(written: Result<HttpReplaceOutcome, HttpWriteError>) -> String {
+            match written {
+                Ok(HttpReplaceOutcome::Applied { version }) => format!("applied at {version}"),
+                Ok(HttpReplaceOutcome::Frozen) => "frozen".to_string(),
+                Ok(HttpReplaceOutcome::Closed) => "closed".to_string(),
+                Ok(HttpReplaceOutcome::Stale { .. }) => "stale".to_string(),
+                Ok(_) => "another answer".to_string(),
+                Err(error) => format!("{error:?}"),
+            }
+        }
+
+        /// The preconditions of a write whose page read `base` from the
+        /// session now: its version, its object and the base hash of `base`,
+        /// no file token, arrived now.
+        fn based_on(session: &DocSession, base: &str) -> WritePreconditions {
+            let view = session.http_write_view();
+            WritePreconditions {
+                authority_version: Some(view.authority_version),
+                authority_epoch: view.epoch,
+                base_sha256: Some(chan_workspace::loaded_text_sha256(base)),
+                arrived: Some(Instant::now()),
+                ..WritePreconditions::default()
+            }
+        }
+
+        /// What `handle`'s push of `text` at the end of its session's text,
+        /// at `base`, answers, as its Debug form.
+        async fn append(handle: &DocAttachHandle, fx: &Fixture, base: u64, text: &str) -> String {
+            let end = handle
+                .session()
+                .http_read_view()
+                .content
+                .encode_utf16()
+                .count();
+            let pushed = handle
+                .push(
+                    Ok(&fx.workspace),
+                    base,
+                    None,
+                    vec![update("c1", json!([end, [0, text]]))],
+                )
+                .await;
+            format!("{:?}", pushed.map(|_| ()))
+        }
+
+        /// Whether `a.md` is marked in `fx`'s store.
+        fn marked(fx: &Fixture) -> bool {
+            recovery::marked(&fx.workspace, "a.md")
+        }
+
+        /// `session`'s write of `helloY` under `preconditions`, spawned with
+        /// its record step held at the store's seam: the hold, and the task,
+        /// which answers as [`answer`] does.
+        fn write_held(
+            fx: &Arc<Fixture>,
+            session: &Arc<DocSession>,
+            preconditions: WritePreconditions,
+        ) -> (StageHold, tokio::task::JoinHandle<String>) {
+            let hold = StageHold::new(fx, Stage::PublishStart, RECORD, RECORD);
+            let writing = {
+                let (fx, session) = (Arc::clone(fx), Arc::clone(session));
+                tokio::spawn(
+                    async move { answer(write(&fx, &session, "helloY", preconditions).await) },
+                )
+            };
+            (hold, writing)
+        }
+
+        /// What the task of [`write_held`] answered, within the test's bound.
+        async fn answered(writing: tokio::task::JoinHandle<String>) -> String {
+            tokio::time::timeout(GATE_BOUND, writing)
+                .await
+                .expect("the write ends once its step is let go")
+                .unwrap()
+        }
+
+        /// `wait`'s output, within the test's bound: a wait that does not end
+        /// fails the test as `what`.
+        async fn bounded<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+            tokio::time::timeout(GATE_BOUND, wait)
+                .await
+                .unwrap_or_else(|_| panic!("{what} did not end within the test's bound"))
+        }
+
+        /// What hears each time a whole-text write of `session` is past its
+        /// first judgment and its diff: the next thing it waits for is the
+        /// record slot.
+        fn past_its_diff(session: &DocSession) -> mpsc::UnboundedReceiver<()> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            on_off_lock_diff(session, move |_| {
+                let _ = tx.send(());
+            });
+            rx
+        }
+
+        /// Whether `rx` heard within the test's bound.
+        async fn heard(rx: &mut mpsc::UnboundedReceiver<()>) -> bool {
+            tokio::time::timeout(GATE_BOUND, rx.recv())
+                .await
+                .is_ok_and(|heard| heard.is_some())
+        }
+
+        /// The client of each update of each `batch` frame of `a.md`'s
+        /// journal in `fx`'s store, frame by frame.
+        fn journal_batches(fx: &Fixture) -> Vec<Vec<String>> {
+            let bytes =
+                std::fs::read(super::pair_load::journal_file(fx, "a.md")).unwrap_or_default();
+            chan_workspace::journal_frames::walk(&bytes)
+                .payloads
+                .iter()
+                .filter_map(|payload| serde_json::from_slice::<Value>(payload).ok())
+                .filter(|frame| frame["k"] == "batch")
+                .map(|frame| {
+                    frame["updates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|update| update["clientID"].as_str().unwrap_or("").to_string())
+                        .collect()
+                })
+                .collect()
+        }
+
+        /// What a test notes of the store's stages, in order.
+        type Reached = Arc<Mutex<Vec<(Stage, String)>>>;
+
+        /// Note every stage `fx`'s store reaches until the guard drops.
+        fn reached(fx: &Fixture) -> (stages::Observing, Reached) {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let noted = Arc::new(Mutex::new(Vec::new()));
+            let noting = Arc::clone(&noted);
+            let observing = stages::observe(move |at, rel, stage| {
+                if at == root.as_path() {
+                    noting.lock().unwrap().push((stage, rel.to_string()));
+                }
+                Ok(())
+            });
+            (observing, noted)
+        }
+
+        /// The text of each draft of `fx`, by name.
+        fn drafts(fx: &Fixture) -> Vec<(String, String)> {
+            let Ok(names) = std::fs::read_dir(fx.workspace.drafts_dir()) else {
+                return Vec::new();
+            };
+            let mut drafts: Vec<(String, String)> = names
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter_map(|name| {
+                    let primary = fx.workspace.drafts_dir().join(&name).join("draft.md");
+                    std::fs::read_to_string(primary)
+                        .ok()
+                        .map(|text| (name, text))
+                })
+                .collect();
+            drafts.sort();
+            drafts
+        }
+
+        /// The frame types `rx` holds now, in order.
+        fn kinds(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+            drain(rx)
+                .iter()
+                .map(|frame| frame["type"].as_str().unwrap_or("").to_string())
+                .collect()
+        }
+
+        /// The text a load over a copy of `fx` taken now serves for `a.md`.
+        async fn loaded_copy(fx: &Fixture) -> Value {
+            let copy = crashed_copy(fx);
+            served(&copy, "a.md").await.1
+        }
+
+        /// What `session`'s whole-text write of `text` under `preconditions`
+        /// answers, settled within the registry's deadline from now, as the
+        /// route's is once it has read the body.
+        async fn write(
+            fx: &Fixture,
+            session: &Arc<DocSession>,
+            text: &str,
+            preconditions: WritePreconditions,
+        ) -> Result<HttpReplaceOutcome, HttpWriteError> {
+            session
+                .apply_http_replace(
+                    &fx.workspace,
+                    "$http",
+                    text,
+                    preconditions,
+                    fx.registry.freezes(),
+                    fx.registry.write_deadline(Instant::now()),
+                )
+                .await
+        }
+
+        /// While a whole-text write's step is held in the store nothing of
+        /// the write is served: no update is queued to an attachment, and an
+        /// attach, a pull and an HTTP read serve the text before it. Once the
+        /// step lands the write commits, and a copy of the store loads it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_whole_text_write_is_recorded_before_its_fan_out() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+            let (hb, mut rxb) = attach(&fx, "a.md", "w2", None).await;
+            drain(&mut rxa);
+            drain(&mut rxb);
+            let session = Arc::clone(ha.session());
+            let hold = StageHold::new(&fx, Stage::PublishStart, RECORD, RECORD);
+            let writing = {
+                let (fx, session) = (Arc::clone(&fx), Arc::clone(&session));
+                tokio::spawn(async move {
+                    let preconditions = current_preconditions(&session);
+                    write(&fx, &session, "helloY", preconditions)
+                        .await
+                        .is_ok_and(|outcome| {
+                            matches!(outcome, HttpReplaceOutcome::Applied { version: 1 })
+                        })
+                })
+            };
+            let entered = hold.entered();
+            hb.pull(0, Some("another object"));
+            let pulled = drain(&mut rxb);
+            let (_hc, attached) = bounded("an attach", served(&fx, "a.md")).await;
+            let while_held = (
+                entered,
+                kinds(&mut rxa),
+                pulled
+                    .iter()
+                    .map(|frame| (frame["type"].clone(), frame["doc"].clone()))
+                    .collect::<Vec<_>>(),
+                attached,
+                session.http_read_view().content,
+            );
+            hold.release();
+            let applied = tokio::time::timeout(Duration::from_secs(10), writing)
+                .await
+                .expect("the write ends once its step is let go")
+                .unwrap();
+            assert_eq!(
+                (
+                    while_held,
+                    applied,
+                    kinds(&mut rxa),
+                    kinds(&mut rxb),
+                    session.http_read_view().content,
+                    loaded_copy(&fx).await
+                ),
+                (
+                    (
+                        true,
+                        vec![],
+                        vec![(json!("snapshot"), json!("hello"))],
+                        json!("hello"),
+                        "hello".to_string()
+                    ),
+                    true,
+                    vec!["updates".to_string()],
+                    vec!["updates".to_string()],
+                    "helloY".to_string(),
+                    json!("helloY")
+                ),
+                "(while the step is held (it is held, the writer's page's frames, a pull, an \
+                 attach, an HTTP read), applied at version 1, then both pages' frames, the \
+                 HTTP read and a copy of the store)"
+            );
+        }
+
+        /// A write of `helloY` that names its base hash, held in its step
+        /// while a fresh attach is served `hello`, commits nothing once the
+        /// step lands: the attach's fence refuses it at the commit, it is not
+        /// recorded, the text stays `hello`, the slot is unsettled and the
+        /// path is marked. A copy of the store taken while the step is held
+        /// loads `hello`, and one taken once it landed, before the slot's
+        /// repair, loads `helloY`: nothing else. The page's own push of `Y`
+        /// then lands once.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_write_held_across_a_snapshot_attach_commits_nothing_and_the_pages_y_lands_once()
+        {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+            drain(&mut rxa);
+            let session = Arc::clone(ha.session());
+            let (hold, writing) = write_held(&fx, &session, based_on(&session, "hello"));
+            let entered = hold.entered();
+            let copy_held = loaded_copy(&fx).await;
+            let (_hb, attached) = bounded("an attach", served(&fx, "a.md")).await;
+            hold.release();
+            let refused = (
+                answered(writing).await,
+                session.http_read_view().content,
+                kinds(&mut rxa),
+                seen(&session),
+                marked(&fx),
+            );
+            let copy_landed = loaded_copy(&fx).await;
+            let pushed = append(&ha, &fx, 0, "Y").await;
+            assert_eq!(
+                (
+                    (entered, copy_held, attached),
+                    refused,
+                    copy_landed,
+                    (
+                        pushed,
+                        session.http_read_view().content,
+                        kinds(&mut rxa),
+                        marked(&fx),
+                        loaded_copy(&fx).await
+                    )
+                ),
+                (
+                    (true, json!("hello"), json!("hello")),
+                    (
+                        "Unrecorded".to_string(),
+                        "hello".to_string(),
+                        vec![],
+                        slot_line("unsettled", "none", None, false, false, false) + ", in flight",
+                        true
+                    ),
+                    json!("helloY"),
+                    (
+                        "Ok(())".to_string(),
+                        "helloY".to_string(),
+                        vec!["updates".to_string(), "push-ok".to_string()],
+                        false,
+                        json!("helloY")
+                    )
+                ),
+                "((the step held, a copy then, the attach), (the write's answer, the text, the \
+                 page's frames, the slot, marked), a copy once it landed, (the page's push, the \
+                 text, its frames, marked, a copy))"
+            );
+        }
+
+        /// The control: a fresh attach after a whole-text write committed is
+        /// served the write's text.
+        #[tokio::test]
+        async fn an_attach_after_a_whole_text_writes_commit_is_served_its_text() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            let written = answer(write(&fx, &session, "helloY", based_on(&session, "hello")).await);
+            let (_hb, attached) = bounded("an attach", served(&fx, "a.md")).await;
+            assert_eq!(
+                (written, attached, marked(&fx), loaded_copy(&fx).await),
+                (
+                    "applied at 1".to_string(),
+                    json!("helloY"),
+                    false,
+                    json!("helloY")
+                ),
+                "(the write's answer, the attach after it, marked, a copy)"
+            );
+        }
+
+        /// A write that names the file token and no base hash, held in its
+        /// step while the session's file time moves, commits nothing once the
+        /// step lands: the commit's judgment refuses it, the text stays
+        /// `hello` and the path is marked. The page's push of `Y` then lands
+        /// once.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_write_held_while_the_file_time_moves_commits_nothing_and_the_pages_y_lands_once()
+        {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+            drain(&mut rxa);
+            let session = Arc::clone(ha.session());
+            let (hold, writing) = write_held(&fx, &session, current_preconditions(&session));
+            let entered = hold.entered();
+            let moved = {
+                let mut st = session.lock_state();
+                st.flushed_mtime_ns = st.flushed_mtime_ns.map(|ns| ns + 1);
+                st.flushed_mtime_ns.is_some()
+            };
+            hold.release();
+            let refused = (
+                answered(writing).await,
+                session.http_read_view().content,
+                kinds(&mut rxa),
+                marked(&fx),
+            );
+            let pushed = append(&ha, &fx, 0, "Y").await;
+            assert_eq!(
+                (
+                    (entered, moved),
+                    refused,
+                    (pushed, session.http_read_view().content, marked(&fx))
+                ),
+                (
+                    (true, true),
+                    ("Unrecorded".to_string(), "hello".to_string(), vec![], true),
+                    ("Ok(())".to_string(), "helloY".to_string(), false)
+                ),
+                "((the step held, the file time moved), (the write's answer, the text, the \
+                 page's frames, marked), (the page's push, the text, marked))"
+            );
+        }
+
+        /// A freeze set while a whole-text write waits for an unsettled slot
+        /// (past its first judgment and its diff, the slot held by the test)
+        /// refuses it as frozen before the slot's repair writes anything: the
+        /// store's seam sees no stage, the text and the slot stay.
+        #[tokio::test]
+        async fn a_freeze_set_while_a_write_waits_for_an_unsettled_slot_refuses_it_before_the_repair(
+        ) {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            assert_eq!(
+                answer(write(&fx, &session, "helloX", based_on(&session, "hello")).await),
+                "applied at 1",
+                "fixture: recorded"
+            );
+            session.test_mark_record_pending();
+            let slot = bounded("the slot", Arc::clone(&session.record_slot).lock_owned()).await;
+            let mut parked = past_its_diff(&session);
+            let (observing, noted) = reached(&fx);
+            let writing = {
+                let (fx, session) = (Arc::clone(&fx), Arc::clone(&session));
+                tokio::spawn(async move {
+                    let preconditions = based_on(&session, "helloX");
+                    answer(write(&fx, &session, "helloXY", preconditions).await)
+                })
+            };
+            let waiting = heard(&mut parked).await && !writing.is_finished();
+            let freeze = fx.registry.freeze();
+            drop(slot);
+            let written = answered(writing).await;
+            drop(observing);
+            drop(freeze);
+            assert_eq!(
+                (
+                    waiting,
+                    written,
+                    noted.lock().unwrap().clone(),
+                    session.http_read_view().content,
+                    seen(&session)
+                ),
+                (
+                    true,
+                    "frozen".to_string(),
+                    vec![],
+                    "helloX".to_string(),
+                    slot_line("unsettled", "none", Some(1), false, false, false)
+                ),
+                "(the write waiting for the slot, its answer, the store's stages reached, the \
+                 text, the slot)"
+            );
+        }
+
+        /// A whole-text write whose step is `Done` before its deadline and
+        /// held past it before its commit commits nothing: it is not
+        /// recorded, the text and both pages' frames are as before, the slot
+        /// is unsettled with the step in flight, and the path is marked.
+        #[tokio::test]
+        async fn a_done_held_past_the_deadline_before_a_writes_commit_commits_nothing() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            fx.registry.test_set_push_deadline(Duration::from_secs(1));
+            let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+            let (_hb, mut rxb) = attach(&fx, "a.md", "w2", None).await;
+            drain(&mut rxa);
+            drain(&mut rxb);
+            let session = Arc::clone(ha.session());
+            let (entered, at_commit) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            session.test_hold_next_push_commit(RecordGate {
+                entered,
+                release: released,
+            });
+            let started = Instant::now();
+            let writing = {
+                let (fx, session) = (Arc::clone(&fx), Arc::clone(&session));
+                tokio::spawn(async move {
+                    let preconditions = current_preconditions(&session);
+                    answer(write(&fx, &session, "helloY", preconditions).await)
+                })
+            };
+            let held = tokio::time::timeout(Duration::from_secs(5), at_commit)
+                .await
+                .is_ok();
+            let in_time = started.elapsed() < Duration::from_secs(1);
+            tokio::time::sleep_until((started + Duration::from_millis(1200)).into()).await;
+            let _ = release.send(());
+            let written = answered(writing).await;
+            assert_eq!(
+                (
+                    held,
+                    in_time,
+                    written,
+                    session.http_read_view().content,
+                    kinds(&mut rxa),
+                    kinds(&mut rxb),
+                    seen(&session),
+                    marked(&fx)
+                ),
+                (
+                    true,
+                    true,
+                    "Unrecorded".to_string(),
+                    "hello".to_string(),
+                    vec![],
+                    vec![],
+                    slot_line("unsettled", "none", None, false, false, false) + ", in flight",
+                    true
+                ),
+                "(the write held before its commit, its Done before the deadline, its answer, \
+                 the text, both pages' frames, the slot, marked)"
+            );
+        }
+
+        /// A whole-text write whose task is aborted while its step writes:
+        /// the step lands with nobody to take it, the slot is left in flight
+        /// and the path marked. Once the clean session is closed for good,
+        /// its repair failing, a new registry of the same process does not
+        /// serve the write's text: it is kept as a draft, the pair removed,
+        /// the mark cleared, and the file's `hello` served.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_write_aborted_while_its_step_writes_is_not_served_by_a_later_session() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            let (hold, writing) = write_held(&fx, &session, current_preconditions(&session));
+            let entered = hold.entered();
+            writing.abort();
+            let cancelled = writing.await.unwrap_err().is_cancelled();
+            hold.release();
+            drop(bounded("the slot", session.record_slot.lock()).await);
+            let left = (seen(&session), marked(&fx));
+            let (failing, failed) = fail_stage(&fx, Stage::Unlink, RECORD);
+            let closed = bounded(
+                "the close",
+                fx.registry.close_all_at_shutdown(
+                    Some(&fx.workspace),
+                    &fx.self_writes,
+                    StopKind::Close,
+                ),
+            )
+            .await;
+            drop(failing);
+            let later = Arc::new(DocRegistry::new());
+            let served_later = tokio::time::timeout(
+                GATE_BOUND,
+                later.attach(&fx.workspace, "a.md", "w-later", None),
+            )
+            .await
+            .expect("the attach ends")
+            .map(|mut handle| drain(&mut handle.take_frames()).remove(0)["doc"].clone())
+            .map_err(|error| error.to_string());
+            assert_eq!(
+                (
+                    (entered, cancelled, left),
+                    (failed.load(Ordering::SeqCst), closed.lost),
+                    (
+                        served_later,
+                        drafts(&fx),
+                        pair_on_disk(&fx, "a.md"),
+                        marked(&fx)
+                    )
+                ),
+                (
+                    (
+                        true,
+                        true,
+                        (
+                            slot_line("absent", "none", None, false, false, false) + ", in flight",
+                            true
+                        )
+                    ),
+                    (1, vec![]),
+                    (
+                        Ok(json!("hello")),
+                        vec![("recovered-a.md".to_string(), "helloY".to_string())],
+                        (None, false),
+                        false
+                    )
+                ),
+                "((the step held, the write cancelled, (the slot, marked) once the job let go), \
+                 (the close's failed repairs, its losses), (what a later session serves, the \
+                 drafts, the pair, marked))"
+            );
+        }
+
+        /// A whole-text write that waits for an unsettled slot (past its first
+        /// judgment and its diff, the slot held by the test) while the session
+        /// is closed under the slot, as every close closes it, answers that
+        /// the session closed, so the route judges it again by what holds the
+        /// path now. The check right after the slot meets the close before
+        /// the repair, which a closed session does not run: nothing is written
+        /// and the slot stays as it was.
+        #[tokio::test]
+        async fn a_close_met_while_a_write_waits_for_an_unsettled_slot_answers_closed() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            session.test_mark_record_pending();
+            let slot = bounded("the slot", Arc::clone(&session.record_slot).lock_owned()).await;
+            let mut parked = past_its_diff(&session);
+            let (observing, noted) = reached(&fx);
+            let writing = {
+                let (fx, session) = (Arc::clone(&fx), Arc::clone(&session));
+                tokio::spawn(async move {
+                    let preconditions = based_on(&session, "hello");
+                    answer(write(&fx, &session, "helloY", preconditions).await)
+                })
+            };
+            let waiting = heard(&mut parked).await && !writing.is_finished();
+            {
+                let _st = session.lock_state();
+                session.closed.store(true, Ordering::SeqCst);
+            }
+            drop(slot);
+            let written = answered(writing).await;
+            drop(observing);
+            assert_eq!(
+                (
+                    waiting,
+                    written,
+                    noted.lock().unwrap().clone(),
+                    session.http_read_view().content,
+                    seen(&session)
+                ),
+                (
+                    true,
+                    "closed".to_string(),
+                    vec![],
+                    "hello".to_string(),
+                    slot_line("unsettled", "none", None, false, false, false)
+                ),
+                "(the write waiting for the slot, its answer, the store's stages reached, the \
+                 text, the slot)"
+            );
+        }
+
+        /// A whole-text write over a pair that is current, its journal the
+        /// slot's own (a push took the record step, the next created the
+        /// journal), takes the delta step: one batch frame, its update the
+        /// write's client's, is appended to that journal, and the record is
+        /// left as it was. A copy of the workspace and the store loaded by a
+        /// fresh registry replays the batch and serves the write's text.
+        #[tokio::test]
+        async fn a_whole_text_write_over_a_current_pair_appends_its_batch_to_the_journal() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            assert_eq!(
+                (
+                    append(&ha, &fx, 0, "X").await,
+                    append(&ha, &fx, 1, "Y").await,
+                    journal_batches(&fx).len()
+                ),
+                ("Ok(())".to_string(), "Ok(())".to_string(), 1),
+                "fixture: a record step, then a journal created with its first batch"
+            );
+            let record_at = fx
+                .workspace
+                .paths()
+                .editor_sessions
+                .join("v1/documents/a.md.json");
+            let record = std::fs::read(&record_at).unwrap();
+            let written =
+                answer(write(&fx, &session, "helloXYZ", based_on(&session, "helloXY")).await);
+            let copy = crashed_copy(&fx);
+            assert_eq!(
+                (
+                    written,
+                    std::fs::read(&record_at).unwrap() == record,
+                    journal_batches(&fx),
+                    bounded("an attach of the copy", served(&copy, "a.md"))
+                        .await
+                        .1
+                ),
+                (
+                    "applied at 3".to_string(),
+                    true,
+                    vec![vec!["c1".to_string()], vec!["$http".to_string()]],
+                    json!("helloXYZ")
+                ),
+                "(the write's answer, the record unchanged, the journal's batches by client, \
+                 what a copy serves)"
             );
         }
     }
