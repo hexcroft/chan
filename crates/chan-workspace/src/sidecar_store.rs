@@ -1505,9 +1505,11 @@ impl SidecarStore {
     ///
     /// `Done`: the unlink succeeded, or the name was already absent, or the
     /// file system refuses it as too long and so it holds nothing, and then
-    /// the sync of the name's directory returned success. A removal always
-    /// syncs, an absent name included; where a directory on the way is
-    /// absent too, it syncs the deepest one that exists.
+    /// the sync of the name's directory returned success, and the path,
+    /// walked again without following a link, still names the directory the
+    /// removal looked and unlinked in. A removal always syncs, an absent name
+    /// included; where a directory on the way is absent too, it syncs the
+    /// deepest one that exists.
     ///
     /// `NotDone`: nothing was removed. The name holds something other than a
     /// regular file, which is refused and left; the walk refused a component
@@ -1515,8 +1517,9 @@ impl SidecarStore {
     /// nothing still finds the entry.
     ///
     /// `Unknown`: anything else, as an unlink that succeeded followed by a
-    /// sync that failed, or an unlink that failed followed by a look that
-    /// cannot say.
+    /// sync that failed, an unlink that failed followed by a look that cannot
+    /// say, or a directory the removal worked in that is no longer at its
+    /// path, so the directory there now may hold a file at the name.
     pub fn remove_reported(&self, rel: &str) -> Outcome<()> {
         let path = match fs_ops::validate_rel(rel) {
             Ok(path) => path,
@@ -1527,7 +1530,14 @@ impl SidecarStore {
             Err(error) => return Outcome::NotDone(error),
         };
         match self.walk_existing(&dirs) {
-            Ok(Reach::Whole { dir, rel: dir_rel }) => self.remove_in(&dir, &dir_rel, rel, leaf),
+            Ok(Reach::Whole { dir, rel: dir_rel }) => {
+                match self.remove_in(&dir, &dir_rel, rel, leaf) {
+                    Outcome::Done(()) if !self.still_named(&dirs, &dir) => {
+                        Outcome::Unknown(moved_away(rel))
+                    }
+                    removed => removed,
+                }
+            }
             Ok(Reach::Short { dir, rel: dir_rel }) => self.sync_removal(&dir, &dir_rel),
             Err(error) => Outcome::NotDone(error),
         }
@@ -3722,6 +3732,56 @@ mod tests {
                 b"record"
             );
         }
+    }
+
+    /// A removal whose record's directory is moved away and made again,
+    /// with another file at the record's name, between its walk and its
+    /// unlink is unknown: it unlinked in the directory its walk reached,
+    /// which is no longer at its path, and the file in the new one is still
+    /// there. The next removal walks again and is done.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_whose_directory_moved_after_its_walk_is_unknown_and_the_next_one_is_done() {
+        let (_dir, store) = store();
+        write(&store, RECORD, b"first");
+        let documents = store.root().join("v1/documents");
+        let moved = store.root().join("v1/moved");
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let act = {
+            let (documents, moved, fired) = (documents.clone(), moved.clone(), Arc::clone(&fired));
+            move |at: &str, reached: Stage| {
+                if at == RECORD
+                    && reached == Stage::Unlink
+                    && fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+                {
+                    move_and_make_again(&documents, &moved)?;
+                    std::fs::write(documents.join("a.md.json"), b"theirs")?;
+                }
+                Ok(())
+            }
+        };
+        let (_seen, _watching) = watch(&store, act);
+        let removed = store.remove_reported(RECORD);
+        assert!(
+            matches!(removed, Outcome::Unknown(_)),
+            "the removal is unknown: {removed:?}"
+        );
+        assert_eq!(
+            std::fs::read(documents.join("a.md.json")).unwrap(),
+            b"theirs",
+            "the file in the new directory stays"
+        );
+        assert!(
+            !moved.join("a.md.json").exists(),
+            "the walked directory's file is removed"
+        );
+        done(store.remove_reported(RECORD));
+        assert!(!documents.join("a.md.json").exists(), "the next removal");
+        assert_eq!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "both removals reached their unlink"
+        );
     }
 
     const JOURNAL: &str = "v1/documents/a.md.journal";
