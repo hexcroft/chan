@@ -63,7 +63,12 @@ const RECOVERY_FORMAT: u8 = 1;
 /// configured in the tens of gigabytes. Pointing this at the transfer ceiling
 /// would turn a corrupt or hostile record into a multi-gigabyte allocation the
 /// moment a user opens a file. Do not unify the two constants.
-const RECOVERY_RECORD_LIMIT: u64 = 50 * 1024 * 1024;
+///
+/// It is the workspace's own record limit, which also bounds what the
+/// editor-session store writes to one file and what a look reads, so that a
+/// record this reader accepts is one the store publishes and the text it
+/// holds is one a look reads, whatever the transfer ceiling is.
+const RECOVERY_RECORD_LIMIT: u64 = chan_workspace::workspace::RECOVERY_RECORD_LIMIT;
 
 /// Slack over the two escaped copies of the text a record carries: the
 /// field names, the numbers and the conflict's ids.
@@ -2200,6 +2205,81 @@ mod tests {
             std::fs::read(&place).ok(),
             Some(before),
             "the older record stays byte for byte"
+        );
+    }
+
+    /// A workspace whose transfer ceiling is `cap` bytes.
+    fn fixture_with_transfer_cap(
+        cap: u64,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        std::sync::Arc<Workspace>,
+    ) {
+        let config = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let config_path = config.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!("workspaces = []\n[transfer]\nmax_bytes = {cap}\n"),
+        )
+        .unwrap();
+        let library = chan_workspace::Library::open_at(config_path).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        (config, root, workspace)
+    }
+
+    /// Under a transfer ceiling of 1024 bytes, a document's record of a
+    /// 2048-byte text that both admission checks pass is published `Done`:
+    /// the ceiling bounds transfers, not a record. A record over its own
+    /// limit is still refused `NotDone` with nothing written, and an upload
+    /// over the ceiling is still refused.
+    #[test]
+    fn a_record_is_bounded_by_its_own_limit_not_the_transfer_ceiling() {
+        let (_config, _root, workspace) = fixture_with_transfer_cap(1024);
+        let head = "h".repeat(2048);
+        let admitted = record(
+            head.clone(),
+            head.clone(),
+            chan_workspace::TEXT_WRITE_LIMIT,
+            RecoveryState::Dirty,
+        );
+        assert!(fits(&admitted) && admits(&admitted, &head));
+
+        let published = store_reported(&workspace, &admitted);
+
+        assert!(matches!(published, Outcome::Done(())), "{published:?}");
+        let loaded = load(&workspace, RecoveryKind::Document, "a.md")
+            .unwrap()
+            .record
+            .expect("the record");
+        assert_eq!(loaded.authority.content, head);
+        let documents = workspace.paths().editor_sessions.join("v1/documents");
+        let before = std::fs::read(documents.join("a.md.json")).unwrap();
+        let over = record(
+            "local".into(),
+            "b".repeat(200_000),
+            1024,
+            RecoveryState::Dirty,
+        );
+        assert!(!fits(&over));
+        assert!(matches!(
+            store_reported(&workspace, &over),
+            Outcome::NotDone(ChanError::WriteTooLarge { .. })
+        ));
+        let names: Vec<String> = std::fs::read_dir(&documents)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.md.json"]);
+        assert_eq!(std::fs::read(documents.join("a.md.json")).unwrap(), before);
+        let refused = workspace
+            .write_bytes("upload.bin", &[0u8; 2048])
+            .unwrap_err();
+        assert!(
+            matches!(refused, ChanError::WriteTooLarge { limit: 1024, .. }),
+            "{refused:?}"
         );
     }
 

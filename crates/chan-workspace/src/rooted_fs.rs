@@ -1396,7 +1396,9 @@ impl RootedFs {
                 stat: Some(stat),
             };
         }
-        let bound = self.look_bound();
+        // Every text a document session can hold is within the record
+        // limit, whatever the transfer ceiling is.
+        let bound = crate::workspace::RECOVERY_RECORD_LIMIT;
         if stat.size > bound {
             return Look::CannotBeRead {
                 error: ChanError::Io(format!(
@@ -1498,13 +1500,6 @@ impl RootedFs {
         #[cfg(not(any(test, feature = "test-hooks")))]
         let _ = (rel, at);
         file.metadata()
-    }
-
-    /// The most bytes a look reads: the larger of the text budget and this
-    /// root's transfer ceiling, so a file any text write or transfer of this
-    /// root may leave is read whole.
-    fn look_bound(&self) -> u64 {
-        std::cmp::max(crate::workspace::TEXT_WRITE_LIMIT, self.transfer_max_bytes)
     }
 
     /// Atomically write UTF-8 text.

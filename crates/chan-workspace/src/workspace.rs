@@ -50,6 +50,16 @@ pub use listed_files::ListedFiles;
 /// chunked reads, but are not buffered or incrementally indexed.
 pub const TEXT_WRITE_LIMIT: u64 = 2 * 1024 * 1024;
 
+/// The largest editor-session recovery record a reader accepts, the most the
+/// editor-session store ([`Workspace::editor_sessions`]) writes to one file
+/// whole, and the most a look ([`Workspace::look`]) reads. A record is read
+/// whole into memory, so this is an allocation bound, and it deliberately
+/// does not track the transfer ceiling, which a person sets for uploads and
+/// transfers. A document session holds a text only once the record of that
+/// text over itself fits under it, so every text a session can hold is
+/// within it, whatever the transfer ceiling is.
+pub const RECOVERY_RECORD_LIMIT: u64 = 50 * 1024 * 1024;
+
 /// Chunk size for streaming editable text reads. Large enough to amortize
 /// syscalls, small enough that the editor can paint early on large files.
 pub const TEXT_READ_CHUNK_SIZE: usize = 64 * 1024;
@@ -2229,7 +2239,9 @@ impl Workspace {
     /// ([`WorkspacePaths::editor_sessions`]) and outside the workspace's own
     /// tree. Opened, and its directory created, on first use, with every
     /// directory above the store's own up to and with the chan home synced,
-    /// so the store's root survives a crash.
+    /// so the store's root survives a crash. A write of one of its files
+    /// whole is bounded by [`RECOVERY_RECORD_LIMIT`], never by the transfer
+    /// ceiling; each writer bounds its own record within that.
     pub fn editor_sessions(&self) -> Result<&crate::SidecarStore> {
         if let Some(store) = self.editor_sessions.get() {
             return Ok(store);
@@ -2246,7 +2258,7 @@ impl Workspace {
         let store = crate::SidecarStore::open(
             self.paths.editor_sessions.clone(),
             home,
-            self.fs.transfer_max_bytes(),
+            RECOVERY_RECORD_LIMIT,
         )?;
         Ok(self.editor_sessions.get_or_init(|| store))
     }
@@ -2608,8 +2620,10 @@ impl Workspace {
     ///   the raw bytes (no UTF-8 check), their SHA-256, that stat, and the
     ///   handle kept for [`crate::LookedFile::sync_as_read`].
     ///
-    /// A look reads at most the larger of [`TEXT_WRITE_LIMIT`] and the
-    /// transfer ceiling; a larger file cannot be read.
+    /// A look reads at most [`RECOVERY_RECORD_LIMIT`], whatever the transfer
+    /// ceiling is: a document session holds only a text whose record fits
+    /// that, so a look reads every text a session can hold. A larger file
+    /// cannot be read.
     pub fn look(&self, rel: &str) -> Look {
         self.fs.look(rel)
     }
@@ -6726,7 +6740,7 @@ mod tests {
     /// A workspace whose effective transfer ceiling is `cap`, so a boundary
     /// test can cross it without writing gigabytes. The ceiling is
     /// configuration now, which is exactly what makes this possible.
-    fn fixture_with_transfer_cap(cap: u64) -> (TempDir, TempDir, Arc<Workspace>) {
+    pub(super) fn fixture_with_transfer_cap(cap: u64) -> (TempDir, TempDir, Arc<Workspace>) {
         let cfg = TempDir::new().unwrap();
         let workspace_dir = TempDir::new().unwrap();
         let config_path = cfg.path().join("config.toml");
@@ -15124,6 +15138,32 @@ mod look_tests {
             "the failure was not injected"
         );
         assert!(matches!(look, Look::NoLook(_)), "{look:?}");
+    }
+
+    /// Under a transfer ceiling of 1024 bytes, a text of 3 MiB, over the
+    /// text write limit, that a write rewrote at its size is looked at whole
+    /// and its look is synced: the ceiling bounds transfers, not a look. An
+    /// upload over the ceiling is still refused.
+    #[test]
+    fn a_look_reads_a_text_over_the_transfer_ceiling() {
+        let (_cfg, root, workspace) = super::tests::fixture_with_transfer_cap(1024);
+        let size = 3 * 1024 * 1024;
+        assert!(size > TEXT_WRITE_LIMIT as usize);
+        std::fs::write(root.path().join("big.md"), "a".repeat(size)).unwrap();
+        let rewritten = "b".repeat(size);
+        workspace.write_text("big.md", &rewritten).unwrap();
+
+        let looked = present(workspace.look("big.md"));
+
+        assert_eq!(looked.bytes(), rewritten.as_bytes());
+        looked.sync_as_read().unwrap();
+        let refused = workspace
+            .write_bytes("upload.bin", &[0u8; 2048])
+            .unwrap_err();
+        assert!(
+            matches!(refused, ChanError::WriteTooLarge { limit: 1024, .. }),
+            "{refused:?}"
+        );
     }
 
     /// A present file answers its raw bytes, their SHA-256 and its stat,
