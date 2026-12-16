@@ -69,7 +69,7 @@
 //! `Workspace::promote_draft`), with the target's parent opened through the
 //! facade's capability; this store never resolves target paths.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -137,6 +137,13 @@ pub struct DraftStore {
     /// Names being created, which [`Self::next_untitled_name`] skips so two
     /// creators in this process never build the same name at once.
     reserved: Mutex<HashSet<String>>,
+    /// Each draft [`Self::keep_recovered`] published, by name, with its
+    /// lifetime ID, for the life of this store object: the only drafts it
+    /// ever takes as holding a recovered text. Held for the whole of a keep,
+    /// so two keeps take turns. Boxed so that a store stays small beside the
+    /// error string a workspace keeps in its place when the store cannot
+    /// open.
+    kept: Box<Mutex<HashMap<String, String>>>,
 }
 
 /// A name held for one create, from its check to its publish or failure.
@@ -166,10 +173,63 @@ struct Published {
     synced: Result<()>,
 }
 
+/// What [`crate::Workspace::keep_recovered_draft`] answers once the draft it
+/// keeps holds the text: a draft this workspace object published through
+/// that method, in this call or an earlier one.
+#[derive(Debug)]
+pub enum RecoveredDraft {
+    /// Every sync of this call returned success: the text is durable in the
+    /// draft.
+    Proven {
+        /// The draft's lifetime ID.
+        id: String,
+    },
+    /// A sync of this call failed: the text is in the draft and is not known
+    /// to be durable.
+    Unproven {
+        /// The draft's lifetime ID.
+        id: String,
+        /// The sync that failed.
+        error: ChanError,
+    },
+}
+
+impl RecoveredDraft {
+    fn after(id: String, synced: Result<()>) -> Self {
+        match synced {
+            Ok(()) => Self::Proven { id },
+            Err(error) => Self::Unproven { id, error },
+        }
+    }
+
+    /// The draft's lifetime ID.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Proven { id } | Self::Unproven { id, .. } => id,
+        }
+    }
+}
+
+/// What a name [`DraftStore::keep_recovered`] remembers holds now.
+enum Remembered {
+    /// The draft the keep published, still holding its text, with the first
+    /// of its syncs that failed, if one did.
+    Holds(Result<()>),
+    /// Nothing has the name.
+    Gone,
+    /// Something else has it: another draft, the kept one holding other
+    /// text, or an entry that cannot be read.
+    Changed,
+}
+
 /// One sync that makes a published draft durable, named so that the drafts'
 /// test seam has a step for each.
 #[derive(Clone, Copy)]
 enum Durable {
+    /// A kept recovery's primary file.
+    Primary,
+    /// A kept recovery's lifetime marker.
+    Marker,
     /// The draft's own directory.
     Draft,
     /// The drafts directory.
@@ -184,6 +244,8 @@ enum Durable {
 impl Durable {
     fn step(self) -> crate::draft_hold::Step {
         match self {
+            Self::Primary => crate::draft_hold::PRIMARY_SYNCING,
+            Self::Marker => crate::draft_hold::MARKER_SYNCING,
             Self::Draft => crate::draft_hold::DRAFT_SYNCING,
             Self::Drafts => crate::draft_hold::DRAFTS_SYNCING,
             Self::Staging => crate::draft_hold::STAGING_SYNCING,
@@ -247,6 +309,7 @@ impl DraftStore {
             mode,
             write_serial: Mutex::new(()),
             reserved: Mutex::new(HashSet::new()),
+            kept: Box::new(Mutex::new(HashMap::new())),
         };
         store.sweep_expired();
         drafts::sweep_staging(&store.staging_dir, STAGING_MAX_AGE);
@@ -342,6 +405,112 @@ impl DraftStore {
             let _ = std::fs::remove_dir_all(&entry);
         }
         created
+    }
+
+    /// Keep `content`, the text of a document whose file is gone, as the
+    /// workspace draft `name` with the primary file `primary_leaf`, and say
+    /// whether this call proved it durable. The only drafts this ever takes
+    /// as holding the text are the ones it published itself, which this
+    /// store object remembers for its life by name and lifetime ID.
+    ///
+    /// - A remembered name whose draft still carries the remembered ID and
+    ///   whose primary holds exactly `content` makes no second draft: the
+    ///   primary, through the handle its text was read by, the marker, and
+    ///   the publication's directories ([`create_draft`](Self::create_draft))
+    ///   are synced again.
+    /// - A remembered name whose draft is gone is forgotten and created anew.
+    ///   One whose draft carries another ID, holds other text or cannot be
+    ///   read is forgotten and is `PathAlreadyExists`.
+    /// - Any other name is created as `create_draft` creates it, and is
+    ///   remembered once its publication returned success.
+    ///
+    /// An error publishes nothing. A name taken by anything this did not
+    /// publish is `PathAlreadyExists`, also a draft holding this very text: a
+    /// draft found on disk is never taken as proof, synced or written here.
+    pub(crate) fn keep_recovered(
+        &self,
+        name: &str,
+        primary_leaf: &str,
+        content: &str,
+    ) -> Result<RecoveredDraft> {
+        if self.mode != StoreMode::Workspace {
+            return Err(ChanError::Io(
+                "standalone drafts have no workspace lifetime ID".into(),
+            ));
+        }
+        drafts::validate_name(name)?;
+        drafts::validate_name(primary_leaf)?;
+        if primary_leaf.eq_ignore_ascii_case(drafts::WORKSPACE_ID_FILE) {
+            return Err(ChanError::ProtectedPath(primary_leaf.to_string()));
+        }
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(id) = kept.get(name).cloned() {
+            match self.remembered(name, primary_leaf, &id, content)? {
+                Remembered::Holds(synced) => return Ok(RecoveredDraft::after(id, synced)),
+                Remembered::Gone => {
+                    kept.remove(name);
+                }
+                Remembered::Changed => {
+                    kept.remove(name);
+                    return Err(ChanError::PathAlreadyExists(name.to_string()));
+                }
+            }
+        }
+        let published = self.create(name, primary_leaf, content)?;
+        let id = published
+            .id
+            .expect("a workspace draft store writes a lifetime marker");
+        kept.insert(name.to_string(), id.clone());
+        Ok(RecoveredDraft::after(id, published.synced))
+    }
+
+    /// What the remembered name `name` holds now, read under the serial lock
+    /// so no discard, promotion or restore moves it meanwhile. Where it is
+    /// the draft with the lifetime ID `id` and its primary `primary_leaf`
+    /// holds exactly `content`, it is synced: the primary through the handle
+    /// its text was read by, then the marker likewise, then the publication's
+    /// directories.
+    fn remembered(
+        &self,
+        name: &str,
+        primary_leaf: &str,
+        id: &str,
+        content: &str,
+    ) -> Result<Remembered> {
+        let _serial = self.serial();
+        let root = self.open_root()?;
+        let rel = Path::new(DRAFTS_DIR_NAME).join(name);
+        match root.symlink_metadata(&rel) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Remembered::Gone)
+            }
+            Ok(_) | Err(_) => return Ok(Remembered::Changed),
+        }
+        let Ok(draft) = root.open_dir(&rel) else {
+            return Ok(Remembered::Changed);
+        };
+        let Some(marker) = file_holding(&draft, drafts::WORKSPACE_ID_FILE, format!("{id}\n"))
+        else {
+            return Ok(Remembered::Changed);
+        };
+        let Some(primary) = file_holding(&draft, primary_leaf, content) else {
+            return Ok(Remembered::Changed);
+        };
+        let dir = self.drafts_dir.join(name);
+        let synced = self
+            .sync_at(Durable::Primary, &dir.join(primary_leaf), || {
+                sync_file_handle(&primary)
+            })
+            .and_then(|()| {
+                self.sync_at(
+                    Durable::Marker,
+                    &dir.join(drafts::WORKSPACE_ID_FILE),
+                    || sync_file_handle(&marker),
+                )
+            })
+            .and_then(|()| self.sync_published(&root, &draft, name));
+        Ok(Remembered::Holds(synced))
     }
 
     /// Hold `name` for one create.
@@ -712,6 +881,69 @@ fn mint_draft_id() -> String {
     format!("v1:{:x}", digest.finalize())
 }
 
+/// The regular file `leaf` of `dir`, opened by that name alone, when it holds
+/// exactly `expected`. `None` otherwise, also where the name holds no regular
+/// file or the file cannot be read; its bytes are read only when its length
+/// is `expected`'s.
+fn file_holding(
+    dir: &cap_std::fs::Dir,
+    leaf: &str,
+    expected: impl AsRef<[u8]>,
+) -> Option<std::fs::File> {
+    use std::io::Read;
+    let expected = expected.as_ref();
+    let mut file = open_regular(dir, leaf).ok()??;
+    let len = u64::try_from(expected.len()).ok()?;
+    if file.metadata().ok()?.len() != len {
+        return None;
+    }
+    let mut held = Vec::with_capacity(expected.len());
+    file.by_ref()
+        .take(len.saturating_add(1))
+        .read_to_end(&mut held)
+        .ok()?;
+    (held == expected).then_some(file)
+}
+
+/// Open `leaf` of `dir` for reading without following a final symlink and
+/// without blocking on a FIFO put there; `None` when it is not a regular
+/// file.
+#[cfg(unix)]
+fn open_regular(dir: &cap_std::fs::Dir, leaf: &str) -> std::io::Result<Option<std::fs::File>> {
+    use rustix::fs::{openat, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = std::fs::File::from(openat(dir, leaf, flags, Mode::empty())?);
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// Open `leaf` of `dir` for reading; `None` unless the name, looked at
+/// without following a link after the open, is the regular file opened.
+#[cfg(not(unix))]
+fn open_regular(dir: &cap_std::fs::Dir, leaf: &str) -> std::io::Result<Option<std::fs::File>> {
+    use crate::file_identity::{file_at, node_of};
+    let file = dir.open(leaf)?;
+    let opened = node_of(&file)?;
+    let named = file_at(dir, std::ffi::OsStr::new(leaf))?;
+    Ok(named
+        .is_some_and(|named| named.node() == opened)
+        .then(|| file.into_std()))
+}
+
+/// Flush `file`'s contents and metadata through its handle. Off Unix nothing
+/// is flushed: the handle is opened for reading, which Windows does not flush,
+/// so its `Ok(())` says only that nothing failed, as `fs_ops::sync_file`'s
+/// does there.
+#[cfg(unix)]
+fn sync_file_handle(file: &std::fs::File) -> Result<()> {
+    file.sync_all()
+        .map_err(|error| ChanError::io_with_context(error, "fsync draft file"))
+}
+
+#[cfg(not(unix))]
+fn sync_file_handle(_file: &std::fs::File) -> Result<()> {
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -987,6 +1219,353 @@ mod tests {
                 );
                 assert_eq!(staged(&store), Vec::<String>::new(), "{case}");
             }
+        }
+    }
+
+    /// Every sync step of a kept recovery whose remembered draft holds its
+    /// text, in the order a store reaches them.
+    const KEPT_SYNCS: [crate::draft_hold::Step; 6] = [
+        crate::draft_hold::PRIMARY_SYNCING,
+        crate::draft_hold::MARKER_SYNCING,
+        crate::draft_hold::DRAFT_SYNCING,
+        crate::draft_hold::DRAFTS_SYNCING,
+        crate::draft_hold::STAGING_SYNCING,
+        crate::draft_hold::ROOT_SYNCING,
+    ];
+
+    const RECOVERED: &str = "# the only copy\n";
+
+    /// The names of what `log` recorded, in order.
+    fn steps_of(log: &Mutex<Vec<Reached>>) -> Vec<&'static str> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|reached| reached.0)
+            .collect()
+    }
+
+    /// Fail `step` of `store` once with an injected error; the flag says it
+    /// was reached.
+    fn fail_at(
+        store: &DraftStore,
+        step: crate::draft_hold::Step,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        crate::draft_hold::on_step(store.drafts_dir(), step, {
+            let failed = failed.clone();
+            move |_| {
+                failed.store(true, Ordering::SeqCst);
+                Err(std::io::Error::other(format!("injected at {step}")))
+            }
+        });
+        failed
+    }
+
+    /// Each entry of the directory `dir`, sorted by name, with its bytes and
+    /// its modification time, and the directory's own modification time.
+    fn snapshot(
+        dir: &Path,
+    ) -> (
+        std::time::SystemTime,
+        Vec<(String, Vec<u8>, std::time::SystemTime)>,
+    ) {
+        let entries = names_in(dir)
+            .into_iter()
+            .map(|name| {
+                let path = dir.join(&name);
+                let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                (name, std::fs::read(&path).unwrap(), modified)
+            })
+            .collect();
+        (std::fs::metadata(dir).unwrap().modified().unwrap(), entries)
+    }
+
+    /// The access time of each entry of the directory `dir`, sorted by name,
+    /// read by a look that reads no file.
+    fn accessed(dir: &Path) -> Vec<std::time::SystemTime> {
+        names_in(dir)
+            .into_iter()
+            .map(|name| {
+                std::fs::metadata(dir.join(name))
+                    .unwrap()
+                    .accessed()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn assert_refused(refused: &ChanError, name: &str) {
+        assert!(
+            matches!(refused, ChanError::PathAlreadyExists(ref taken) if taken == name),
+            "{refused:?}"
+        );
+    }
+
+    /// A keep whose publication succeeded and whose sync after it failed is
+    /// unproven; the next keep under the name in the same store makes no
+    /// second draft, syncs that draft again and is proven.
+    #[test]
+    fn a_kept_recovery_whose_sync_failed_is_unproven_and_its_next_keep_proves_the_same_draft() {
+        let (_root, store) = workspace_store();
+        let failed = fail_at(&store, crate::draft_hold::DRAFTS_SYNCING);
+
+        let first = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+
+        assert!(failed.load(Ordering::SeqCst), "the sync never failed");
+        let RecoveredDraft::Unproven { id, error } = first else {
+            panic!("a keep whose sync failed is not unproven: {first:?}");
+        };
+        assert!(
+            error.to_string().contains("injected at drafts-syncing"),
+            "{error:?}"
+        );
+        let draft = store.drafts_dir().join("recovered-a");
+        assert_eq!(
+            std::fs::read_to_string(draft.join("draft.md")).unwrap(),
+            RECOVERED
+        );
+        let log = record(&store, &KEPT_SYNCS);
+
+        let second = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+
+        assert!(
+            matches!(&second, RecoveredDraft::Proven { id: again } if *again == id),
+            "{second:?} after {id}"
+        );
+        assert_eq!(names_in(store.drafts_dir()), ["recovered-a"]);
+        assert_eq!(store.draft_id("recovered-a").unwrap(), id);
+        assert_eq!(
+            steps_of(&log),
+            [
+                "primary-syncing",
+                "marker-syncing",
+                "draft-syncing",
+                "drafts-syncing",
+                "staging-syncing",
+                "root-syncing",
+            ]
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log[0].1, draft.join("draft.md"));
+        assert_eq!(log[1].1, draft.join(drafts::WORKSPACE_ID_FILE));
+        assert_eq!(staged(&store), Vec::<String>::new());
+    }
+
+    /// A kept draft whose primary was edited between two keeps, even to text
+    /// of the same length, is refused and left as it is, and is not taken on
+    /// a later keep either; the next name gets a draft of its own.
+    #[test]
+    fn a_kept_recovery_whose_draft_was_edited_is_refused_and_the_next_name_gets_a_new_draft() {
+        let (_root, store) = workspace_store();
+        let first = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+        let RecoveredDraft::Proven { id } = first else {
+            panic!("{first:?}");
+        };
+        let draft = store.drafts_dir().join("recovered-a");
+        let edited = "# edited by you\n";
+        assert_eq!(edited.len(), RECOVERED.len());
+        std::fs::write(draft.join("draft.md"), edited).unwrap();
+        let before = snapshot(&draft);
+        let log = record(&store, &KEPT_SYNCS);
+
+        for keep in ["the first keep after the edit", "a later keep"] {
+            let refused = store
+                .keep_recovered("recovered-a", "draft.md", RECOVERED)
+                .unwrap_err();
+
+            assert_refused(&refused, "recovered-a");
+            assert_eq!(snapshot(&draft), before, "{keep} touched the edited draft");
+            assert_eq!(steps_of(&log), Vec::<&str>::new(), "{keep} synced");
+        }
+        let next = store
+            .keep_recovered("recovered-a-2", "draft.md", RECOVERED)
+            .unwrap();
+
+        let RecoveredDraft::Proven { id: other } = next else {
+            panic!("{next:?}");
+        };
+        assert_ne!(other, id);
+        assert_eq!(
+            names_in(store.drafts_dir()),
+            ["recovered-a", "recovered-a-2"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.drafts_dir().join("recovered-a-2/draft.md")).unwrap(),
+            RECOVERED
+        );
+        assert_eq!(
+            std::fs::read_to_string(draft.join("draft.md")).unwrap(),
+            edited
+        );
+    }
+
+    /// A draft another store object over the same root published under the
+    /// name, holding this very text, is not this store's: the keep is
+    /// refused, the draft is left as it is, and nothing is synced.
+    #[test]
+    fn a_draft_another_store_kept_with_this_text_is_refused_and_left_as_it_is() {
+        let root = TempDir::new().unwrap();
+        let state = root.path().join("state");
+        let earlier = DraftStore::open_workspace(&state).unwrap();
+        let kept = earlier
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+        assert!(matches!(kept, RecoveredDraft::Proven { .. }), "{kept:?}");
+        drop(earlier);
+        let store = DraftStore::open_workspace(&state).unwrap();
+        let draft = store.drafts_dir().join("recovered-a");
+        let before = snapshot(&draft);
+        let times = accessed(&draft);
+        let log = record(&store, &KEPT_SYNCS);
+
+        let refused = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap_err();
+
+        assert_refused(&refused, "recovered-a");
+        assert_eq!(accessed(&draft), times, "the draft found was read");
+        assert_eq!(snapshot(&draft), before);
+        assert_eq!(steps_of(&log), Vec::<&str>::new());
+        assert_eq!(names_in(store.drafts_dir()), ["recovered-a"]);
+        assert_eq!(staged(&store), Vec::<String>::new());
+    }
+
+    /// A draft `create_draft` made under the name, holding this very text, is
+    /// not a kept recovery.
+    #[test]
+    fn a_draft_create_draft_made_with_this_text_is_not_a_kept_recovery() {
+        let (_root, store) = workspace_store();
+        store
+            .create_draft("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+        let draft = store.drafts_dir().join("recovered-a");
+        let before = snapshot(&draft);
+        let log = record(&store, &KEPT_SYNCS);
+
+        let refused = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap_err();
+
+        assert_refused(&refused, "recovered-a");
+        assert_eq!(snapshot(&draft), before);
+        assert_eq!(steps_of(&log), Vec::<&str>::new());
+    }
+
+    /// A kept draft discarded since is made anew under its name and proven,
+    /// and the new one is what the store remembers.
+    #[test]
+    fn a_kept_recovery_discarded_since_is_made_anew_and_proven() {
+        let (_root, store) = workspace_store();
+        let first = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+        store.discard("recovered-a").unwrap();
+        let log = record(&store, &CHAIN);
+
+        let anew = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+
+        let RecoveredDraft::Proven { id } = &anew else {
+            panic!("{anew:?}");
+        };
+        assert_ne!(id, first.id());
+        assert_eq!(
+            steps_of(&log),
+            [
+                "draft-syncing",
+                "drafts-syncing",
+                "staging-syncing",
+                "root-syncing"
+            ]
+        );
+        assert_eq!(store.draft_id("recovered-a").unwrap(), *id);
+        assert_eq!(
+            std::fs::read_to_string(store.drafts_dir().join("recovered-a/draft.md")).unwrap(),
+            RECOVERED
+        );
+        assert_eq!(store.trash_list().unwrap().len(), 1);
+        let again = store
+            .keep_recovered("recovered-a", "draft.md", RECOVERED)
+            .unwrap();
+        assert!(
+            matches!(&again, RecoveredDraft::Proven { id: same } if same == id),
+            "{again:?}"
+        );
+    }
+
+    /// A keep that fails while its draft is staged, or at the publication
+    /// itself, publishes nothing and remembers nothing, and a retry creates
+    /// the draft.
+    #[test]
+    fn a_kept_recovery_that_fails_before_its_publication_publishes_and_remembers_nothing() {
+        use crate::no_replace::hooks::{self, Arm, Point};
+        let staging = [
+            crate::draft_hold::DIRECTORY_MADE,
+            crate::draft_hold::MARKER_WRITTEN,
+            crate::draft_hold::PRIMARY_WRITTEN,
+        ];
+        for case in staging.map(Some).into_iter().chain([None]) {
+            let label = case.map_or("the publication", |step| step.name());
+            let _arm = hooks::force(Arm::Native);
+            let (_root, store) = workspace_store();
+            let failed = match case {
+                Some(step) => fail_at(&store, step),
+                None => {
+                    let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    hooks::at(Point::Publish, {
+                        let failed = failed.clone();
+                        move || {
+                            failed.store(true, Ordering::SeqCst);
+                            Err(std::io::Error::other("injected at the publication"))
+                        }
+                    });
+                    failed
+                }
+            };
+
+            let error = store
+                .keep_recovered("recovered-a", "draft.md", RECOVERED)
+                .unwrap_err();
+
+            assert!(failed.load(Ordering::SeqCst), "{label}: never reached");
+            assert!(
+                error.to_string().contains("injected at"),
+                "{label}: {error:?}"
+            );
+            assert!(
+                !matches!(error, ChanError::PathAlreadyExists(_)),
+                "{label}: {error:?}"
+            );
+            assert!(
+                store.list().unwrap().is_empty(),
+                "{label}: a draft is listed"
+            );
+            if store.drafts_dir().exists() {
+                assert_eq!(
+                    names_in(store.drafts_dir()),
+                    Vec::<String>::new(),
+                    "{label}"
+                );
+            }
+            assert_eq!(staged(&store), Vec::<String>::new(), "{label}");
+            assert!(
+                !store.kept.lock().unwrap().contains_key("recovered-a"),
+                "{label}: a failed keep is remembered"
+            );
+            let retried = store
+                .keep_recovered("recovered-a", "draft.md", RECOVERED)
+                .unwrap();
+            assert!(
+                matches!(retried, RecoveredDraft::Proven { .. }),
+                "{label}: {retried:?}"
+            );
         }
     }
 

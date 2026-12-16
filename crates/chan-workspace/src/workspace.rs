@@ -3324,6 +3324,30 @@ impl Workspace {
         Ok(id.expect("a workspace draft store writes a lifetime marker"))
     }
 
+    /// Keep `content`, the text of a document whose file is gone, as the
+    /// draft `name` with the primary file `primary_leaf`, for a caller about
+    /// to remove the only other copy of that text. The only draft this takes
+    /// as holding the text is one this workspace object published through
+    /// this method, which a later call under the name syncs again instead of
+    /// making a second; a draft found on disk is never proof, also when it
+    /// holds this very text, and its name is `PathAlreadyExists`.
+    ///
+    /// [`RecoveredDraft::Proven`](crate::RecoveredDraft::Proven) is the draft
+    /// holding `content` with every sync of this call returned success;
+    /// [`RecoveredDraft::Unproven`](crate::RecoveredDraft::Unproven) holds it
+    /// with a sync failed, so the text is not known to be durable. An error
+    /// publishes nothing.
+    pub fn keep_recovered_draft(
+        &self,
+        name: &str,
+        primary_leaf: &str,
+        content: &str,
+    ) -> Result<crate::RecoveredDraft> {
+        self.ensure_root_available()?;
+        self.draft_store()?
+            .keep_recovered(name, primary_leaf, content)
+    }
+
     /// Create an empty draft directory with its lifetime marker in the
     /// sidecar, leaving the user root alone. Until a primary file exists in
     /// it the draft lists as broken, so production creates a draft through
@@ -11059,6 +11083,52 @@ mod tests {
             !root_path.exists(),
             "draft creation recreated the deleted workspace root"
         );
+    }
+
+    /// A kept recovered draft is proven again by the workspace object that
+    /// made it, and is not taken by the next workspace object over the same
+    /// sidecar, though it holds the very text.
+    #[test]
+    fn a_kept_recovered_draft_is_taken_by_the_workspace_object_that_made_it_alone() {
+        let cfg = TempDir::new().unwrap();
+        let workspace_dir = TempDir::new().unwrap();
+        let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(workspace_dir.path()).unwrap();
+        let workspace = lib.open_workspace(workspace_dir.path()).unwrap();
+        let text = "# recovered\n";
+
+        let kept = workspace
+            .keep_recovered_draft("recovered-notes", "draft.md", text)
+            .unwrap();
+        let again = workspace
+            .keep_recovered_draft("recovered-notes", "draft.md", text)
+            .unwrap();
+
+        let crate::RecoveredDraft::Proven { id } = &kept else {
+            panic!("{kept:?}");
+        };
+        assert!(
+            matches!(&again, crate::RecoveredDraft::Proven { id: same } if same == id),
+            "{again:?}"
+        );
+        assert_eq!(workspace.draft_id("recovered-notes").unwrap(), *id);
+        drop(workspace);
+        let reopened = lib.open_workspace(workspace_dir.path()).unwrap();
+        let refused = reopened
+            .keep_recovered_draft("recovered-notes", "draft.md", text)
+            .unwrap_err();
+        assert!(
+            matches!(refused, ChanError::PathAlreadyExists(ref name) if name == "recovered-notes"),
+            "{refused:?}"
+        );
+        let drafts: Vec<String> = reopened
+            .list_drafts()
+            .unwrap()
+            .into_iter()
+            .map(|draft| draft.name)
+            .collect();
+        assert_eq!(drafts, ["recovered-notes"]);
+        assert_eq!(reopened.draft_id("recovered-notes").unwrap(), *id);
     }
 
     #[test]

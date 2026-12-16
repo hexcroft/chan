@@ -60,6 +60,13 @@ pub const PRIMARY_WRITTEN: Step = Step("primary-written");
 /// A promotion has written its target and is about to remove the directory
 /// the step names. Reached inside the store's serial lock.
 pub const SOURCE_REMOVING: Step = Step("source-removing");
+/// A kept recovery found the draft it published still holding its text, and
+/// is about to sync the primary file the step names through the handle it
+/// read the text by.
+pub const PRIMARY_SYNCING: Step = Step("primary-syncing");
+/// A kept recovery is about to sync the lifetime marker the step names
+/// through the handle it read the marker by.
+pub const MARKER_SYNCING: Step = Step("marker-syncing");
 /// A draft is in `Drafts/`, and its own directory, the step's, is about to be
 /// synced.
 pub const DRAFT_SYNCING: Step = Step("draft-syncing");
@@ -71,11 +78,13 @@ pub const STAGING_SYNCING: Step = Step("staging-syncing");
 /// directories, is about to be synced.
 pub const ROOT_SYNCING: Step = Step("root-syncing");
 
-const STEPS: [Step; 8] = [
+const STEPS: [Step; 10] = [
     DIRECTORY_MADE,
     MARKER_WRITTEN,
     PRIMARY_WRITTEN,
     SOURCE_REMOVING,
+    PRIMARY_SYNCING,
+    MARKER_SYNCING,
     DRAFT_SYNCING,
     DRAFTS_SYNCING,
     STAGING_SYNCING,
