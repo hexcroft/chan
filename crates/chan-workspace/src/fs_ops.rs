@@ -2415,8 +2415,8 @@ fn write_xattrs_via_fd(
 }
 
 /// Fsync a cap-std `Dir` so a fresh dirent inside it becomes
-/// durable. On Windows this is a no-op (NTFS commits dirent changes
-/// through the journal as part of the rename itself).
+/// durable. Off Unix nothing is synced, and the `not(unix)` variant says
+/// what its `Ok(())` does and does not tell a caller.
 ///
 /// `O_PATH` quirk: `Dir::open_ambient_dir` opens directories with
 /// `O_PATH` wherever cap-primitives has it, and `target_o_path` in
@@ -2470,6 +2470,11 @@ pub(crate) fn sync_dir_handle(dir: &cap_std::fs::Dir) -> Result<()> {
     Ok(())
 }
 
+/// Off Unix no directory is flushed: this does nothing, and its `Ok(())`
+/// says only that nothing failed. A caller may not conclude from it that a
+/// name made or moved in `dir` is on stable storage: the name rests on the
+/// filesystem's own journaling, which this call does not force, and a
+/// file's contents are flushed only where the caller syncs the file itself.
 #[cfg(not(unix))]
 pub(crate) fn sync_dir_handle(_dir: &cap_std::fs::Dir) -> Result<()> {
     Ok(())
