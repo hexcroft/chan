@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 use cap_std::fs::{Dir, OpenOptions, OpenOptionsExt as _};
 
-use super::{Ends, MoveError, Refusal};
+use super::{lost_after_create, Ends, Loss, MoveError, Refusal};
 use crate::file_identity::{self, FileId, NodeId};
 use crate::fs_ops::{claim_hidden, with_fresh_name};
 
@@ -160,8 +160,10 @@ pub(super) fn publish_file(
 /// the created file, the file is as long as what was copied and, when
 /// `verify` asks, it reads back as the stage's bytes with no change while it
 /// is read. A failed proof keeps the stage and leaves the destination as it
-/// is: `ErrorKind::NotFound` for a name removed, `ErrorKind::AlreadyExists`
-/// for one that is not this publication's.
+/// is, and is [`lost_after_create`]: this call made the name and exposed
+/// bytes there, so it is never answered as a taken name or a missing path.
+/// The exclusive create's own `ErrorKind::AlreadyExists` is the taken name,
+/// with nothing published.
 fn copy_exclusive(
     ends: &Ends<'_>,
     made: NodeId,
@@ -400,6 +402,8 @@ fn remove_partial(
 /// `digest` when one is given, without changing while it is read, and the
 /// name still holds it. The name is looked at last, so the window in which
 /// another writer can take it before the stage is removed is the shortest.
+/// A destination written by another writer, replaced or removed is
+/// [`lost_after_create`]; another error of the proof is answered as it is.
 fn prove_copy(
     ends: &Ends<'_>,
     target: &mut cap_std::fs::File,
@@ -407,15 +411,6 @@ fn prove_copy(
     copied: u64,
     digest: Option<Sha256Sum>,
 ) -> io::Result<FileId> {
-    let not_ours = |what: &str| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "destination {what} while it was written: {}",
-                ends.to_leaf.display()
-            ),
-        )
-    };
     let before = match read_back(target, copied, digest)? {
         Readback::Same(before) => before,
         Readback::NotAFile => {
@@ -425,21 +420,17 @@ fn prove_copy(
             ))
         }
         Readback::Length | Readback::Bytes => {
-            return Err(not_ours("was written by another writer"))
+            return Err(lost_after_create(ends.to_leaf, Loss::Written))
         }
     };
     match ends.to_dir.symlink_metadata(ends.to_leaf) {
         Ok(meta) if meta.file_type().is_file() && NodeId::from_metadata(&meta) == created => {
             Ok(before)
         }
-        Ok(_) => Err(not_ours("was replaced")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "destination was removed while it was written: {}",
-                ends.to_leaf.display()
-            ),
-        )),
+        Ok(_) => Err(lost_after_create(ends.to_leaf, Loss::Replaced)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(lost_after_create(ends.to_leaf, Loss::Removed))
+        }
         Err(error) => Err(error),
     }
 }

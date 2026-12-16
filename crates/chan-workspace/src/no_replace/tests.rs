@@ -448,6 +448,21 @@ mod unix {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
     }
 
+    /// A destination the publication created and wrote, and that was no
+    /// longer its own when it was proved: never a taken name, which reads
+    /// as nothing published, nor a missing path.
+    fn assert_lost(error: &io::Error) {
+        assert!(was_lost_after_create(error), "{error}");
+        assert!(
+            !matches!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::NotFound
+            ),
+            "{:?}: {error}",
+            error.kind()
+        );
+    }
+
     #[test]
     fn each_fallback_arm_refuses_an_existing_file_or_directory_of_either_kind() {
         for arm in [Arm::Link, Arm::Copy] {
@@ -667,7 +682,7 @@ mod unix {
             let error = publish_stage_file(&dir, tracked).unwrap_err();
 
             assert!(replaced.get(), "tracked {tracked}");
-            assert_taken(&error);
+            assert_lost(&error);
             assert_eq!(ino(&out), theirs.get(), "tracked {tracked}");
             assert_eq!(
                 snapshot(tmp.path()),
@@ -693,12 +708,13 @@ mod unix {
             let error = publish_stage_file(&dir, tracked).unwrap_err();
 
             assert!(removed.get(), "tracked {tracked}");
-            assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+            assert_lost(&error);
             assert_eq!(
                 snapshot(tmp.path()),
                 tree(&[(".stage", "staged")]),
                 "tracked {tracked}"
             );
+            assert_no_reserved(tmp.path());
         }
     }
 
@@ -724,7 +740,7 @@ mod unix {
             let error = publish_stage_file(&dir, tracked).unwrap_err();
 
             assert!(wrote.get(), "tracked {tracked}");
-            assert_taken(&error);
+            assert_lost(&error);
             // The copy wrote its six bytes over the start of theirs; the
             // mixed file is left where it is, and the stage keeps its bytes.
             assert_eq!(
@@ -733,6 +749,67 @@ mod unix {
                 "tracked {tracked}"
             );
             assert_no_reserved(tmp.path());
+        }
+    }
+
+    /// A create that made and wrote its destination through the copy arm,
+    /// and lost it while it copied, exposed bytes at the name: for either
+    /// kind of create it is a write conflict naming the file there now, never
+    /// a taken name, which callers read as nothing published, nor a missing
+    /// path.
+    #[test]
+    fn a_create_that_loses_its_copied_destination_is_a_write_conflict() {
+        use crate::fs_ops::{self, AtomicWriteDestination, AtomicWriteKind, Publication};
+
+        for publication in [Publication::CreateNew, Publication::CreateOnly] {
+            for replaced in [true, false] {
+                let case = format!("{publication:?}, replaced {replaced}");
+                let _forced = hooks::force(Arm::Copy);
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = open(&tmp);
+                let out = tmp.path().join("out.txt");
+                let lost = at(Point::Copy, {
+                    let out = out.clone();
+                    move || {
+                        if replaced {
+                            replace_by_rename(&out, "theirs").map(drop)
+                        } else {
+                            stdfs::remove_file(&out)
+                        }
+                    }
+                });
+
+                let result = fs_ops::atomic_write_stream_in(
+                    &dir,
+                    Path::new("out.txt"),
+                    AtomicWriteDestination::Create,
+                    AtomicWriteKind::Bytes,
+                    64,
+                    false,
+                    publication,
+                    |sink| sink.write_chunk(b"mine"),
+                );
+
+                assert!(lost.get(), "{case}");
+                let theirs = replaced.then(|| {
+                    let modified = meta(&out).modified().unwrap();
+                    let since = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+                    i64::try_from(since.as_nanos()).unwrap()
+                });
+                match result {
+                    Err(crate::ChanError::WriteConflict { current_mtime_ns }) => {
+                        assert_eq!(current_mtime_ns, theirs, "{case}");
+                    }
+                    other => panic!("{case}: {other:?}"),
+                }
+                let left = if replaced {
+                    tree(&[("out.txt", "theirs")])
+                } else {
+                    tree(&[])
+                };
+                assert_eq!(snapshot(tmp.path()), left, "{case}");
+                assert_no_reserved(tmp.path());
+            }
         }
     }
 
@@ -755,7 +832,7 @@ mod unix {
 
             assert!(rewrote.get(), "tracked {tracked}");
             if tracked {
-                assert_taken(&published.unwrap_err());
+                assert_lost(&published.unwrap_err());
                 assert_eq!(
                     snapshot(tmp.path()),
                     tree(&[(".stage", "staged"), ("out.txt", "THEIRS")])
@@ -782,8 +859,8 @@ mod unix {
         let error = published(&dir, Path::new(".stage"), Path::new("tree")).unwrap_err();
 
         assert!(rewrote.get());
-        assert_taken(&error);
-        assert_eq!(taken_child(&error), Some(Path::new("tree/a.txt")));
+        assert_lost(&error);
+        assert_eq!(taken_child(&error), None);
         assert_eq!(
             snapshot(&tmp.path().join("tree")),
             tree(&[("a.txt", "THEIRS")])
@@ -822,8 +899,8 @@ mod unix {
         .unwrap_err();
 
         assert!(wrote.get());
-        assert_taken(&error);
-        assert_eq!(taken_child(&error), Some(Path::new("out/a.txt")));
+        assert_lost(&error);
+        assert_eq!(taken_child(&error), None);
         // The copy wrote its one byte over the start of theirs.
         assert_eq!(
             snapshot(&dest),

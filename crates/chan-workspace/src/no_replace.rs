@@ -150,7 +150,10 @@ impl<'a> PrivateStage<'a> {
 /// with `ErrorKind::AlreadyExists` when `to` exists. On success the stage
 /// name is gone: the entry has the new name, or a directory published without
 /// the native call was installed child by child and its stage removed. On
-/// failure the stage is left for its owner to remove.
+/// failure the stage is left for its owner to remove. A file copied into a
+/// destination this call created, which another writer replaced, wrote or
+/// removed before the copy was proved, is [`was_lost_after_create`]: bytes
+/// were exposed at the name, so it is not a taken name.
 pub(crate) fn publish(dir: &Dir, stage: PrivateStage<'_>, to: &Path) -> io::Result<()> {
     publish_as(dir, &stage, dir, to, false).map(drop)
 }
@@ -464,6 +467,73 @@ pub(crate) fn was_moved(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<install::Moved>())
+}
+
+/// How a destination a publication created and wrote stopped being its own.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the Unix copy arm loses one")
+)]
+enum Loss {
+    /// Another entry has the name.
+    Replaced,
+    /// The file has another length or other bytes than were written.
+    Written,
+    /// Nothing has the name.
+    Removed,
+}
+
+/// The error payload of [`lost_after_create`].
+#[derive(Debug)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the Unix copy arm loses one")
+)]
+struct LostAfterCreate {
+    leaf: PathBuf,
+    loss: Loss,
+}
+
+impl std::fmt::Display for LostAfterCreate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let how = match self.loss {
+            Loss::Replaced => "was replaced",
+            Loss::Written => "was written by another writer",
+            Loss::Removed => "was removed",
+        };
+        write!(
+            f,
+            "destination {how} after this publication created and wrote it: {}",
+            self.leaf.display()
+        )
+    }
+}
+
+impl std::error::Error for LostAfterCreate {}
+
+/// The error for a destination `leaf` that a publication created by an
+/// exclusive create and wrote, and that was no longer its own when it was
+/// proved: replaced, written by another writer, or removed, as `loss` says.
+/// The name was free when it was created and bytes were exposed there, so
+/// this is never `ErrorKind::AlreadyExists`, which callers read as a taken
+/// name and nothing published, nor `ErrorKind::NotFound`.
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the Unix copy arm loses one")
+)]
+fn lost_after_create(leaf: &OsStr, loss: Loss) -> io::Error {
+    io::Error::other(LostAfterCreate {
+        leaf: PathBuf::from(leaf),
+        loss,
+    })
+}
+
+/// Whether `error` is a [`lost_after_create`] one.
+pub(crate) fn was_lost_after_create(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<LostAfterCreate>())
 }
 
 /// The child a directory publication found taken, when it was not the

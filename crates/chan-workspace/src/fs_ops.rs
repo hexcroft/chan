@@ -1577,12 +1577,18 @@ pub(crate) enum Publication {
     /// Only where nothing has the name, by the rename that refuses an
     /// existing destination: a file another program put there since the
     /// caller's look is kept, and the write is [`ChanError::WriteConflict`]
-    /// naming that file's time.
+    /// naming that file's time. So is a destination the write created and
+    /// copied into, where the filesystem has neither that rename nor hard
+    /// links, that another writer replaced, wrote or removed before the copy
+    /// was proved.
     CreateOnly,
     /// Only where nothing has the name, as [`CreateOnly`](Self::CreateOnly)
     /// publishes, for a write that creates a new entry: whatever has the
     /// name by then, of any kind, is kept and the write is
-    /// [`ChanError::PathAlreadyExists`] naming the path.
+    /// [`ChanError::PathAlreadyExists`] naming the path. A destination the
+    /// write created and copied into, and lost to another writer before the
+    /// copy was proved, exposed bytes at the name, so it is
+    /// [`ChanError::WriteConflict`] instead, never a taken name.
     CreateNew,
 }
 
@@ -1595,7 +1601,15 @@ impl Publication {
         self == Self::Replace
     }
 
-    /// Rename `tmp`, made in `parent`, to `leaf` there.
+    /// Rename `tmp`, made in `parent`, to `leaf` there. A create whose name
+    /// was taken published nothing: [`ChanError::WriteConflict`] for
+    /// [`CreateOnly`](Self::CreateOnly), [`ChanError::PathAlreadyExists`]
+    /// for [`CreateNew`](Self::CreateNew). A create that made the
+    /// destination and copied into it, and lost it to another writer before
+    /// the copy was proved (replaced, written or removed), did expose bytes
+    /// at the name: it is [`ChanError::WriteConflict`] for either create,
+    /// naming the time of the regular file at the name now, and never a
+    /// taken name or a missing path.
     fn publish<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         self,
         tmp: AtomicWriteTemp<P>,
@@ -1609,6 +1623,11 @@ impl Publication {
         };
         match published {
             Ok(()) => Ok(()),
+            Err(error) if crate::no_replace::was_lost_after_create(&error) => {
+                Err(ChanError::WriteConflict {
+                    current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
+                })
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match self {
                 Self::CreateOnly => Err(ChanError::WriteConflict {
                     current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
