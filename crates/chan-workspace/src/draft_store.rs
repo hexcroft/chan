@@ -231,10 +231,21 @@ impl DraftStore {
     /// a creator elsewhere by design; the create refuses the loser, who
     /// retries with a re-resolved name.
     pub fn next_untitled_name(&self) -> Result<String> {
+        self.next_untitled_name_by(|name| self.name_held(name))
+    }
+
+    /// [`next_untitled_name`](Self::next_untitled_name) with `held` as the
+    /// look that asks the filesystem for a name. The listing of the drafts
+    /// directory answers first, but by exact spelling only, so a name it
+    /// calls free is free only once `held`, the look the create itself
+    /// takes, finds nothing under it: on a case-insensitive filesystem
+    /// `untitled` is taken by an entry spelled `Untitled`.
+    fn next_untitled_name_by(&self, held: impl Fn(&str) -> bool) -> Result<String> {
         let occupied = drafts::occupied_names(&self.drafts_dir)?;
         let reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-        let taken =
-            |name: &str| occupied.contains(std::ffi::OsStr::new(name)) || reserved.contains(name);
+        let taken = |name: &str| {
+            occupied.contains(std::ffi::OsStr::new(name)) || reserved.contains(name) || held(name)
+        };
         if !taken("untitled") {
             return Ok("untitled".to_string());
         }
@@ -292,8 +303,7 @@ impl DraftStore {
     fn reserve(&self, name: &str) -> Result<Reservation<'_>> {
         let _serial = self.serial();
         let mut reserved = self.reserved.lock().unwrap_or_else(PoisonError::into_inner);
-        if reserved.contains(name) || std::fs::symlink_metadata(self.drafts_dir.join(name)).is_ok()
-        {
+        if reserved.contains(name) || self.name_held(name) {
             return Err(ChanError::PathAlreadyExists(name.to_string()));
         }
         reserved.insert(name.to_string());
@@ -301,6 +311,14 @@ impl DraftStore {
             store: self,
             name: name.to_string(),
         })
+    }
+
+    /// Whether the drafts directory holds an entry under `name`, whatever
+    /// the entry is, asked of the filesystem by that name without following
+    /// a link. A case-insensitive filesystem answers for every spelling of
+    /// an entry's name.
+    fn name_held(&self, name: &str) -> bool {
+        std::fs::symlink_metadata(self.drafts_dir.join(name)).is_ok()
     }
 
     /// Write a draft's marker (a workspace store's) and its primary file
@@ -863,6 +881,28 @@ mod tests {
             .map(|draft| draft.name)
             .collect();
         assert_eq!(listed, ["untitled-1"]);
+    }
+
+    /// On a case-insensitive filesystem a name that differs from an entry's
+    /// only by case is taken: the create's own look by that name finds the
+    /// entry and refuses it. Name allocation asks the filesystem the same
+    /// way, so it offers the next name, not one every create would refuse.
+    /// The filesystems here are case-sensitive, so the look is one that
+    /// answers as a case-insensitive directory holding `Untitled` would.
+    #[test]
+    fn a_name_the_filesystem_holds_under_another_spelling_is_not_offered() {
+        let (_t, store) = store();
+        std::fs::create_dir_all(store.drafts_dir().join("Untitled")).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let folded = |name: &str| {
+            asked.borrow_mut().push(name.to_string());
+            name.eq_ignore_ascii_case("Untitled")
+        };
+
+        let offered = store.next_untitled_name_by(folded).unwrap();
+
+        assert_eq!(offered, "untitled-1");
+        assert_eq!(asked.borrow().first().map(String::as_str), Some("untitled"));
     }
 
     #[test]
