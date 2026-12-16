@@ -5304,36 +5304,16 @@ impl Default for DocRegistry {
 /// What a session for a path is built from on the disk.
 struct Seed {
     disk: Option<(String, FileStat)>,
-    /// The marker and token of a file present but unreadable as text, read
-    /// only beside a record (without one, that file refuses the attach).
-    unreadable_disk: Option<(u64, Option<i64>)>,
 }
 
-/// Read the disk for a session of `path`, beside a record of it or not:
-/// the seeding read of an attach and of the open-time loader. Blocking.
-fn seed_read(ws: &Workspace, path: &str, beside_record: bool) -> Result<Seed, ChanError> {
-    // Beside a record, a path through a file where a directory was names a
-    // gone file, as the loader judges it, so the record's text is held.
-    let classified = if beside_record {
-        recovery::classify_recorded_file(ws, path)?
-    } else {
-        ws.classify_workspace_path(path)?
-    };
-    let (disk, unreadable_disk) = match classified {
-        WorkspacePath::Missing => (None, None),
-        WorkspacePath::Regular(stat) | WorkspacePath::Directory(stat) => {
-            match ws.read_text_with_stat(path) {
-                Ok(read) => (Some(read), None),
-                Err(error) if beside_record => (
-                    None,
-                    Some((unreadable_disk_hash(&stat, &error), stat.mtime_ns)),
-                ),
-                Err(error) => return Err(error),
-            }
-        }
-        WorkspacePath::Special(kind) if beside_record => {
-            let marker = format!("{UNREADABLE_DISK_MARKER}:special:{kind:?}");
-            (None, Some((content_hash(&marker), None)))
+/// Read the disk for a session of `path` built from its file where no pair
+/// holds text for one: an attach's seeding read. A file present but not
+/// readable as text refuses the attach. Blocking.
+fn seed_read(ws: &Workspace, path: &str) -> Result<Seed, ChanError> {
+    let disk = match ws.classify_workspace_path(path)? {
+        WorkspacePath::Missing => None,
+        WorkspacePath::Regular(_) | WorkspacePath::Directory(_) => {
+            Some(ws.read_text_with_stat(path)?)
         }
         WorkspacePath::Special(_) => {
             return Err(ChanError::Io(
@@ -5341,10 +5321,161 @@ fn seed_read(ws: &Workspace, path: &str, beside_record: bool) -> Result<Seed, Ch
             ));
         }
     };
-    Ok(Seed {
-        disk,
-        unreadable_disk,
-    })
+    Ok(Seed { disk })
+}
+
+/// A pair's file as its load found it, which the pair settles against.
+enum PairFile {
+    /// Gone: its path classified missing ([`recovery::classify_recorded_file`]).
+    Gone,
+    /// There, but not read as text: the hash a conflict holds of it as its
+    /// disk side, and the file's time where it has one.
+    Unreadable(u64, Option<i64>),
+    /// Read whole by one look: its text, and the look, which holds the stat
+    /// that text was read under and is what a pair that settles clean on the
+    /// text syncs before it goes ([`remove_settled_pair`]).
+    Read(String, Box<chan_workspace::LookedFile>),
+}
+
+/// How many looks at a pair's file a load makes, in all, while each finds
+/// the file changing under it (`Look::NoLook`), before it refuses. With
+/// [`LOOK_AGAIN_AFTER`] it bounds what a load spends on a file another
+/// program keeps writing (a sync client, a checkout, an autosave): this
+/// many reads of the file and a pause between each two, in the load's job,
+/// which holds the path's lock meanwhile.
+const LOOKS_AT_A_FILE: usize = 3;
+
+/// The pause between two looks at a pair's file that was changing
+/// ([`LOOKS_AT_A_FILE`]).
+const LOOK_AGAIN_AFTER: Duration = Duration::from_millis(50);
+
+/// Look at `path`'s file, classified as `classified`, for its pair to settle
+/// against. A regular file is looked at ([`Workspace::look`]: one open, a
+/// stat, the read, and a second stat of that handle that must agree) until
+/// one look is not `NoLook`, at most [`LOOKS_AT_A_FILE`] times with
+/// [`LOOK_AGAIN_AFTER`] between them, and what that one look found is all
+/// the pair settles on:
+///
+/// - `Present`, its bytes UTF-8: [`PairFile::Read`], those bytes as text,
+///   and the look, whose stat the session's write budget is taken from.
+/// - `Present` with bytes that are not UTF-8, and `CannotBeRead`:
+///   [`PairFile::Unreadable`], hashed from the look's stat (the
+///   classification's where the look had none) and its failure. Bytes that
+///   are not UTF-8 fail as a text read of the file fails them, so the hash
+///   is the one the reconcile makes of that file.
+/// - `NoLook` (the file changed between the look's stats, or its mount does
+///   not answer) at every look: the last look's error, and nothing settles.
+/// - `Absent` (the file went since its path was classified): an error at
+///   once, not looked at again, and nothing settles.
+///
+/// A directory at the path is given to a text read
+/// ([`Workspace::read_text_with_stat`]), as the reconcile gives it, and is
+/// [`PairFile::Unreadable`], hashed from the classification's stat and that
+/// read's refusal; where the read succeeds instead, a file having taken the
+/// directory's place since the classification, what it read is dropped and
+/// the error is that the path changed. A special file is its marker, with no
+/// read, and a gone file is [`PairFile::Gone`]. Blocking.
+fn look_beside_record(
+    ws: &Workspace,
+    path: &str,
+    classified: &WorkspacePath,
+) -> Result<PairFile, ChanError> {
+    let unreadable = |stat: &FileStat, error: &ChanError| {
+        PairFile::Unreadable(unreadable_disk_hash(stat, error), stat.mtime_ns)
+    };
+    match classified {
+        WorkspacePath::Missing => Ok(PairFile::Gone),
+        WorkspacePath::Regular(classified_stat) => match look_until_stable(ws, path) {
+            Look::Present(file) => {
+                let mut text = String::new();
+                match std::io::Read::read_to_string(&mut file.bytes(), &mut text) {
+                    Ok(_) => Ok(PairFile::Read(text, Box::new(file))),
+                    Err(error) => Ok(unreadable(file.stat(), &ChanError::from(error))),
+                }
+            }
+            Look::CannotBeRead { error, stat } => {
+                Ok(unreadable(stat.as_ref().unwrap_or(classified_stat), &error))
+            }
+            Look::NoLook(error) => Err(error),
+            Look::Absent(error) => Err(ChanError::Io(format!(
+                "{path} went while it was looked at ({error}); look again once it is quiet"
+            ))),
+        },
+        WorkspacePath::Directory(stat) => match ws.read_text_with_stat(path) {
+            Err(error) => Ok(unreadable(stat, &error)),
+            Ok(_) => Err(ChanError::Io(format!(
+                "{path} became a file while it was looked at; look again once it is quiet"
+            ))),
+        },
+        WorkspacePath::Special(kind) => {
+            let marker = format!("{UNREADABLE_DISK_MARKER}:special:{kind:?}");
+            Ok(PairFile::Unreadable(content_hash(&marker), None))
+        }
+    }
+}
+
+/// A test's step between a load's classification of a pair's file as a
+/// regular file and its first look at it ([`look_until_stable`]): another
+/// program acting there. Keyed by the file's path under the workspace's
+/// root, run once, in the next load of that path; the guard removes a hook
+/// no load ran.
+#[cfg(test)]
+mod classed_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
+
+    /// Removes its hook if no load ran it.
+    pub(super) struct HookGuard(PathBuf);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Run `hook` once, between the next load's classification of `path`
+    /// and its first look at it.
+    pub(super) fn set(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(path.to_path_buf(), Box::new(hook));
+        HookGuard(path.to_path_buf())
+    }
+
+    pub(super) fn run(path: &Path) {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(path);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+/// Look at `path`'s file until a look is not `NoLook`, at most
+/// [`LOOKS_AT_A_FILE`] times with [`LOOK_AGAIN_AFTER`] between them, and
+/// answer that look, or the last. Blocking.
+fn look_until_stable(ws: &Workspace, path: &str) -> Look {
+    #[cfg(test)]
+    classed_hooks::run(&ws.root().join(path));
+    let mut look = ws.look(path);
+    for _ in 1..LOOKS_AT_A_FILE {
+        if !matches!(look, Look::NoLook(_)) {
+            break;
+        }
+        std::thread::sleep(LOOK_AGAIN_AFTER);
+        look = ws.look(path);
+    }
+    look
 }
 
 /// Tells a test of each merge with an outside edit a load made for a path,
@@ -5490,12 +5621,19 @@ fn replayed_over(mut record: RecoveryRecord, head: Option<journal::Replayed>) ->
 ///    proven, settle in conflict with the removal. An open whose keep of the
 ///    draft answered an error starts its session's slot unsettled
 ///    ([`RecordSlot::draft_not_kept`]): the record may be gone.
-/// 5. Settle the head against the file ([`DocSession::from_recovery`]).
+/// 5. Settle the head against the file as one look at it found it
+///    ([`look_beside_record`], [`DocSession::from_recovery`]): the look's
+///    bytes are what the settle decides from and its stat is what the
+///    session's write budget is taken from. A look that is not stable is
+///    made again, a bounded number of times, and the pair settles on the
+///    first stable one. A file that changes during every look, or a look
+///    that finds gone a file its path was classified as holding, settles
+///    nothing and refuses the load, the pair kept.
 /// 6. A merge whose text neither the pair nor the file holds has its record
 ///    published before the session is served ([`record_merge`]).
-/// 7. A pair that settled clean is removed once its file is proven to hold
-///    the settled text on stable storage ([`remove_settled_pair`]); where it
-///    is not, the pair stays.
+/// 7. A pair that settled clean is removed once the file that look read is
+///    proven on stable storage, with no second read of it
+///    ([`remove_settled_pair`]); where it is not, the pair stays.
 ///
 /// The drafts it keeps and the files it sets aside are told of in
 /// `notices` before it returns. Blocking.
@@ -5557,7 +5695,8 @@ fn load_pair(
     // through a file where a directory was, frees its path into a draft.
     // One that cannot be looked at keeps its record for a later load; a
     // directory or a special file at the path loads in conflict with it.
-    let draft_not_kept = match recovery::classify_recorded_file(workspace, path) {
+    let classified = match recovery::classify_recorded_file(workspace, path) {
+        Ok(classified) => classified,
         Err(error) => {
             tracing::warn!(
                 path,
@@ -5566,7 +5705,9 @@ fn load_pair(
             );
             return Loaded::Refused(error.into());
         }
-        Ok(WorkspacePath::Missing) => match loader {
+    };
+    let draft_not_kept = match classified {
+        WorkspacePath::Missing => match loader {
             Loader::Attach => false,
             Loader::Open(GoneFiles::Leave) => {
                 tracing::info!(
@@ -5597,12 +5738,19 @@ fn load_pair(
                 }
             }
         },
-        Ok(_) => false,
+        _ => false,
     };
-    let seed = match seed_read(workspace, path, true) {
-        Ok(seed) => seed,
+    let (disk, unreadable_disk, looked) = match look_beside_record(workspace, path, &classified) {
+        Ok(PairFile::Gone) => (None, None, None),
+        Ok(PairFile::Unreadable(hash, mtime_ns)) => (None, Some((hash, mtime_ns)), None),
+        Ok(PairFile::Read(text, file)) => (Some((text, file.stat().clone())), None, Some(file)),
         Err(error) => {
-            tracing::warn!(path, %error, "reading a recovered document failed; record kept");
+            tracing::warn!(
+                path,
+                %error,
+                "a recovered document's file changed while it was looked at, or cannot be looked \
+                 at; record kept"
+            );
             return Loaded::Refused(error.into());
         }
     };
@@ -5613,7 +5761,7 @@ fn load_pair(
     } else {
         slot
     };
-    match DocSession::from_recovery(path, seed.disk, seed.unreadable_disk, record) {
+    match DocSession::from_recovery(path, disk, unreadable_disk, record) {
         Ok((mut session, Settled::Merged)) => match record_merge(workspace, &mut session) {
             Ok(()) => Loaded::Built(Box::new(session), Settled::Merged),
             Err(error) => {
@@ -5626,11 +5774,14 @@ fn load_pair(
             }
         },
         Ok((mut session, Settled::Clean)) => {
-            let st = session
-                .state
-                .get_mut()
-                .unwrap_or_else(|error| error.into_inner());
-            let slot = match remove_settled_pair(workspace, path, &st.text) {
+            // Only a file a look read gives a settle a file to be clean on.
+            let removed = match looked {
+                Some(file) => remove_settled_pair(workspace, path, *file),
+                None => Err(ChanError::Io(format!(
+                    "{path} settled clean on no file a look read"
+                ))),
+            };
+            let slot = match removed {
                 Ok(removed) => slot.removed_at_load(removed),
                 Err(error) => {
                     tracing::warn!(
@@ -5686,40 +5837,29 @@ fn record_merge(workspace: &Workspace, session: &mut DocSession) -> Result<(), C
     Ok(())
 }
 
-/// Remove `path`'s pair, which a load settled clean on `text`, the text its
-/// file holds, only once the file is proven to hold it on stable storage:
-/// the pair is the only other copy of that text, and the bytes the load read
-/// may be ones chan did not write and nobody has synced. A look at the file
-/// ([`Workspace::look`]) must be present and its bytes, their line ends
-/// normalised as a session normalises them, must be `text`; then that look
-/// is synced as read ([`chan_workspace::LookedFile::sync_as_read`]: the file
-/// through the handle it was read through, its folder and every directory up
-/// to the workspace's root, then a check that the file was not written since
-/// and that its name still holds it), which off Unix does nothing and proves
-/// nothing; then the record goes, then the journal once the record's removal
-/// is `Done`. A failure before the removal is the error, and the pair stays;
-/// the answer is what the record's removal answered.
+/// Remove `path`'s pair, which a load settled clean on the text `file` read,
+/// only once that file is proven to hold it on stable storage: the pair is
+/// the only other copy of that text, and the bytes the look read may be ones
+/// chan did not write and nobody has synced. `file` is the load's one look
+/// at the file ([`look_beside_record`]), whose bytes the pair settled on and
+/// whose stat the session's write budget was taken from, and the file is not
+/// read again: that look is synced as read
+/// ([`chan_workspace::LookedFile::sync_as_read`]: the file through the
+/// handle it was read through, its folder and every directory up to the
+/// workspace's root, then a check that the file was not written since it
+/// was read and that its path, resolved again from the workspace's root as
+/// the look resolved it, still leads to the folder the look read in and
+/// names the file that was read). So what the sync proves is that the very
+/// bytes the pair settled on, not a later read of the path, are on stable
+/// storage under it; off Unix it does nothing and proves nothing. Then the
+/// record goes, then the journal once the record's removal is `Done`. A
+/// failure before the removal is the error, and the pair stays; the answer
+/// is what the record's removal answered.
 fn remove_settled_pair(
     workspace: &Workspace,
     path: &str,
-    text: &str,
+    file: chan_workspace::LookedFile,
 ) -> Result<Outcome<()>, ChanError> {
-    let file = match workspace.look(path) {
-        Look::Present(file) => file,
-        Look::Absent(error) | Look::NoLook(error) | Look::CannotBeRead { error, .. } => {
-            return Err(error)
-        }
-    };
-    let holds = match std::str::from_utf8(file.bytes()) {
-        Ok(read) if read.contains('\r') => normalize_lf(read.to_string()) == text,
-        Ok(read) => read == text,
-        Err(_) => false,
-    };
-    if !holds {
-        return Err(ChanError::Io(format!(
-            "{path} does not hold the text its pair settled on"
-        )));
-    }
     file.sync_as_read()?;
     Ok(recovery::remove_pair(workspace, path))
 }
@@ -5899,7 +6039,7 @@ fn attach_load(
         Loaded::Left => Err(AttachError::Task(
             "the document's recovery record is left for a later load".into(),
         )),
-        Loaded::NoPair { slot } => build_from_file(path, seed_read(ws, path, false)?, slot),
+        Loaded::NoPair { slot } => build_from_file(path, seed_read(ws, path)?, slot),
         Loaded::Built(session, _) => Ok(*session),
     }
 }
@@ -6287,7 +6427,8 @@ impl DocRegistry {
     /// with it. A record the reader cannot use, by what it holds, is set
     /// aside ([`recovery::set_aside`]). One the read fails on for an I/O
     /// error, one whose file cannot be looked at (a mount that does not
-    /// answer, a directory the process may not search), and one in a
+    /// answer, a directory the process may not search) or changed while the
+    /// load looked at it, and one in a
     /// directory of the store that cannot be listed, is left for a later
     /// open. Recoveries that became a conflict or a draft, and every
     /// record set aside, are added to [`Self::recovery_notices`].
@@ -16465,6 +16606,38 @@ mod tests {
             );
         }
 
+        /// A file that goes between the load's classification of its path and
+        /// its look is not taken for a gone file: the attach is refused with
+        /// an error that is not "not found", the pair stays, and nothing is
+        /// built.
+        #[tokio::test]
+        async fn a_file_gone_after_its_classification_refuses_the_load() {
+            let fx = fixture(&[("a.md", "hello")]);
+            leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
+            let pair = pair_at(&fx, "a.md");
+            assert!(pair.0, "fixture: the record is there");
+            let removed = Arc::new(AtomicBool::new(false));
+            let _removing = {
+                let (file, removed) = (fx.root.path().join("a.md"), Arc::clone(&removed));
+                classed_hooks::set(&fx.workspace.root().join("a.md"), move || {
+                    std::fs::remove_file(file).unwrap();
+                    removed.store(true, Ordering::SeqCst);
+                })
+            };
+            let registry = Arc::new(DocRegistry::new());
+            let attached = attached_text(&registry, &fx.workspace, "a.md").await;
+            assert!(
+                removed.load(Ordering::SeqCst),
+                "the file went after its classification"
+            );
+            assert!(
+                matches!(&attached, Err(reason) if reason != "not found"),
+                "the attach is refused, not as not found: {attached:?}"
+            );
+            assert_eq!(pair_at(&fx, "a.md"), pair, "the pair stays");
+            assert!(registry.get("a.md").is_none(), "nothing is built");
+        }
+
         /// The id of the journal the records of these tests name.
         pub(super) const ID: &str = "0123456789abcdef0123456789abcdef";
 
@@ -17368,6 +17541,338 @@ mod tests {
                 } else {
                     assert_eq!(events, synced_then_removed());
                     assert_eq!(pair_at(&fx, "sub/a.md"), (false, false));
+                }
+            }
+        }
+
+        /// A text of 3 MiB, past the text write limit, so a file holding it
+        /// has a write budget of its own size.
+        fn three_mib_text() -> String {
+            format!("{}\n", "a".repeat(3 * 1024 * 1024 - 1))
+        }
+
+        /// A file resized during every look the load makes, grown or shrunk
+        /// once each look has read it, settles nothing: after exactly
+        /// [`LOOKS_AT_A_FILE`] looks the load is refused and the pair stays,
+        /// so an attach is refused and an open builds nothing, where the pair,
+        /// in conflict, would build a session against any text read.
+        #[tokio::test]
+        async fn a_pair_whose_file_is_resized_while_it_is_looked_at_settles_nothing() {
+            let text = "file text";
+            for (resize, step) in [("grown", 1), ("shrunk", -1)] {
+                for open in [true, false] {
+                    let label = format!("{resize}, open: {open}");
+                    let fx = fixture(&[]);
+                    let file = fx.root.path().join("a.md");
+                    std::fs::write(&file, text).unwrap();
+                    let record = record_of(
+                        "a.md",
+                        "pair text",
+                        "base",
+                        TEXT_WRITE_LIMIT,
+                        conflicted("base", "other", 1),
+                    );
+                    put_pair(&fx, &record, None);
+                    let (looks, _looking) = at_every_look(&fx, "a.md", move |look| {
+                        let size = text.len() as isize + step * look as isize;
+                        std::fs::write(&file, "b".repeat(size as usize))
+                    });
+                    let registry = Arc::new(DocRegistry::new());
+                    let attached = tokio::time::timeout(GATE_BOUND, async {
+                        if open {
+                            load_on_blocking(&registry, &fx.workspace).await;
+                            None
+                        } else {
+                            Some(attached_text(&registry, &fx.workspace, "a.md").await)
+                        }
+                    })
+                    .await
+                    .expect("the load ends");
+                    assert_eq!(
+                        looks.load(Ordering::SeqCst),
+                        LOOKS_AT_A_FILE,
+                        "{label}: the looks before the load is refused"
+                    );
+                    assert!(
+                        attached.as_ref().is_none_or(Result::is_err),
+                        "{label}: the attach is refused, not served: {attached:?}"
+                    );
+                    assert_eq!(
+                        registry
+                            .get("a.md")
+                            .map(|session| session.authority_view().0),
+                        None,
+                        "{label}: no session is installed"
+                    );
+                    assert_eq!(
+                        pair_at(&fx, "a.md"),
+                        (true, false),
+                        "{label}: the pair stays"
+                    );
+                }
+            }
+        }
+
+        /// A file rewritten between the load's classification of its path and
+        /// its look settles on what the look read: the pair, whose text the
+        /// look found, settles clean with the write budget of the look's
+        /// stat, not of the size the file had before, and goes.
+        #[tokio::test]
+        async fn a_pair_settles_on_the_stat_of_the_look_that_read_its_file() {
+            let text = three_mib_text();
+            let fx = fixture(&[]);
+            let file = fx.root.path().join("a.md");
+            std::fs::write(&file, "b".repeat(4 * 1024 * 1024)).unwrap();
+            let record = record_of("a.md", &text, "base", 4 * 1024 * 1024, RecoveryState::Dirty);
+            put_pair(&fx, &record, None);
+            let rewritten = Arc::new(AtomicBool::new(false));
+            let _rewrite = {
+                let (rewritten, written) = (Arc::clone(&rewritten), text.clone());
+                chan_workspace::look_hooks::before_first_stat(
+                    &fx.workspace.root().join("a.md"),
+                    move || {
+                        std::fs::write(&file, written)?;
+                        rewritten.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+            };
+            let registry = Arc::new(DocRegistry::new());
+            let handle = registry
+                .attach(&fx.workspace, "a.md", "w1", None)
+                .await
+                .expect("the pair attaches");
+            let (budget, clean) = {
+                let st = handle.session().lock_state();
+                (
+                    st.write_budget,
+                    matches!(st.session_state, SessionState::Clean),
+                )
+            };
+            assert!(
+                rewritten.load(Ordering::SeqCst),
+                "the file was rewritten before the look's first stat"
+            );
+            assert_eq!(
+                (budget, clean),
+                (semantic_write_budget(Some(text.len() as u64)), true),
+                "(write budget, clean)"
+            );
+            assert_eq!(pair_at(&fx, "a.md"), (false, false), "the pair goes");
+        }
+
+        /// A file that is not UTF-8 beside a dirty pair settles in conflict
+        /// with the marker the reconcile makes of that file: the hash of its
+        /// stat and of the failure a text read of it gives.
+        #[tokio::test]
+        async fn a_file_that_is_not_utf8_settles_in_conflict_with_the_reconciles_marker() {
+            let fx = fixture(&[]);
+            std::fs::write(fx.root.path().join("a.md"), [0xff, 0xfe]).unwrap();
+            let record = record_of(
+                "a.md",
+                "pair text",
+                "base",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            put_pair(&fx, &record, None);
+            let failed = fx
+                .workspace
+                .read_text_with_stat("a.md")
+                .expect_err("the file is not UTF-8");
+            let marker = unreadable_disk_hash(&fx.workspace.stat("a.md").unwrap(), &failed);
+            let session = loaded(&fx, &Arc::new(DocRegistry::new()), "a.md", false).await;
+            let st = session.lock_state();
+            let SessionState::Conflicted(conflict) = &st.session_state else {
+                panic!("the pair settles in conflict: {:?}", st.session_state);
+            };
+            assert_eq!(
+                (st.text.as_str(), conflict.disk_version),
+                ("pair text", marker),
+                "(text, the conflict's disk side)"
+            );
+        }
+
+        /// A file that changes during one look the load makes, rewritten in
+        /// place once that look has read it, is looked at again: the pair
+        /// settles on the next look, which is stable, with the write budget of
+        /// that look's stat, and that look is what is synced, once, before the
+        /// pair goes.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_pair_whose_file_changes_during_one_look_settles_on_the_next() {
+            use chan_workspace::fs_ops::durability_hooks::{self, Op};
+            let text = three_mib_text();
+            let fx = fixture(&[]);
+            let file = fx.root.path().join("a.md");
+            std::fs::write(&file, "b".repeat(4 * 1024 * 1024)).unwrap();
+            let record = record_of("a.md", &text, "base", 4 * 1024 * 1024, RecoveryState::Dirty);
+            put_pair(&fx, &record, None);
+            let node = durability_hooks::node(&file).unwrap();
+            let (looks, _looking) = at_every_look(&fx, "a.md", {
+                let (file, text) = (file.clone(), text.clone());
+                move |look| {
+                    if look == 1 {
+                        std::fs::write(&file, &text)?;
+                    }
+                    Ok(())
+                }
+            });
+            let synced = Arc::new(AtomicUsize::new(0));
+            let _syncs = {
+                let synced = Arc::clone(&synced);
+                durability_hooks::observe(move |op| {
+                    if *op == Op::SyncFile(node) {
+                        synced.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                })
+            };
+            let registry = Arc::new(DocRegistry::new());
+            let handle = registry
+                .attach(&fx.workspace, "a.md", "w1", None)
+                .await
+                .expect("the pair attaches");
+            let (budget, clean) = {
+                let st = handle.session().lock_state();
+                (
+                    st.write_budget,
+                    matches!(st.session_state, SessionState::Clean),
+                )
+            };
+            assert_eq!(looks.load(Ordering::SeqCst), 2, "the looks at the file");
+            assert_eq!(
+                (budget, clean),
+                (semantic_write_budget(Some(text.len() as u64)), true),
+                "(write budget, clean)"
+            );
+            assert_eq!(synced.load(Ordering::SeqCst), 1, "the syncs of the file");
+            assert_eq!(pair_at(&fx, "a.md"), (false, false), "the pair goes");
+        }
+
+        /// What a test runs at every look ([`at_every_look`]).
+        type LookAct = Arc<dyn Fn(usize) -> std::io::Result<()> + Send + Sync>;
+
+        /// The guards of the hooks [`at_every_look`] arms.
+        type Looking = Arc<Mutex<Vec<chan_workspace::look_hooks::HookGuard>>>;
+
+        /// Run `act` with the look's number, from 1, just before the second
+        /// stat of every look at `path` in `fx`, which comes once the look
+        /// has read the file, while the guards live; answers how many looks
+        /// read the file.
+        fn at_every_look(
+            fx: &Fixture,
+            path: &str,
+            act: impl Fn(usize) -> std::io::Result<()> + Send + Sync + 'static,
+        ) -> (Arc<AtomicUsize>, Looking) {
+            let looks = Arc::new(AtomicUsize::new(0));
+            let guards: Looking = Arc::new(Mutex::new(Vec::new()));
+            arm_look(
+                fx.workspace.root().join(path),
+                Arc::new(act),
+                Arc::clone(&looks),
+                Arc::downgrade(&guards),
+            );
+            (looks, guards)
+        }
+
+        /// Arm the hook of [`at_every_look`] for the next look at `at`; the
+        /// hook arms the one after it before it acts.
+        fn arm_look(
+            at: std::path::PathBuf,
+            act: LookAct,
+            looks: Arc<AtomicUsize>,
+            guards: std::sync::Weak<Mutex<Vec<chan_workspace::look_hooks::HookGuard>>>,
+        ) {
+            let Some(kept) = guards.upgrade() else {
+                return;
+            };
+            let next_at = at.clone();
+            let guard = chan_workspace::look_hooks::before_second_stat(&at, move || {
+                let look = looks.fetch_add(1, Ordering::SeqCst) + 1;
+                arm_look(next_at, Arc::clone(&act), looks, guards);
+                act(look)
+            });
+            kept.lock().unwrap().push(guard);
+        }
+
+        /// A pair that settles clean is proven by the look its settlement
+        /// read, in both loaders: the whole load makes one look at the file,
+        /// and the file synced is the one that look read. With another file
+        /// renamed over the name once the look has it open, the file synced
+        /// is still the one read, never the new one, and the pair stays.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_pair_that_settles_clean_is_synced_as_its_one_look_read_it() {
+            use chan_workspace::fs_ops::durability_hooks::{self, Op};
+            for swapped in [false, true] {
+                for open in [false, true] {
+                    let label = format!("swapped: {swapped}, open: {open}");
+                    let fx = fixture(&[("sub/a.md", "hello!")]);
+                    put_clean_pair(&fx);
+                    let read = durability_hooks::node(&fx.root.path().join("sub/a.md")).unwrap();
+                    let swapped_in = Arc::new(Mutex::new(None));
+                    let _swap = swapped.then(|| {
+                        let (dir, swapped_in) =
+                            (fx.root.path().join("sub"), Arc::clone(&swapped_in));
+                        chan_workspace::look_hooks::before_first_stat(
+                            &fx.workspace.root().join("sub/a.md"),
+                            move || {
+                                std::fs::write(dir.join("a.md.new"), "hello!")?;
+                                std::fs::rename(dir.join("a.md.new"), dir.join("a.md"))?;
+                                *swapped_in.lock().unwrap() =
+                                    Some(durability_hooks::node(&dir.join("a.md"))?);
+                                Ok(())
+                            },
+                        )
+                    });
+                    let synced = Arc::new(Mutex::new(Vec::new()));
+                    let _syncs = {
+                        let (synced, swapped_in) = (Arc::clone(&synced), Arc::clone(&swapped_in));
+                        durability_hooks::observe(move |op| {
+                            if let Op::SyncFile(node) = op {
+                                if *node == read || Some(*node) == *swapped_in.lock().unwrap() {
+                                    synced.lock().unwrap().push(*node);
+                                }
+                            }
+                            Ok(())
+                        })
+                    };
+                    let (looks, _looking) = at_every_look(&fx, "sub/a.md", |_| Ok(()));
+                    let registry = Arc::new(DocRegistry::new());
+                    let served = if open {
+                        load_on_blocking(&registry, &fx.workspace).await;
+                        registry
+                            .get("sub/a.md")
+                            .map(|session| session.authority_view().0)
+                    } else {
+                        attached_text(&registry, &fx.workspace, "sub/a.md")
+                            .await
+                            .ok()
+                    };
+                    let expected = (!open).then(|| "hello!".to_string());
+                    assert_eq!(served, expected, "{label}: what the load serves");
+                    assert_eq!(
+                        swapped_in.lock().unwrap().is_some(),
+                        swapped,
+                        "{label}: the rename over the name ran"
+                    );
+                    assert_eq!(
+                        looks.load(Ordering::SeqCst),
+                        1,
+                        "{label}: the looks at the file in the whole load"
+                    );
+                    assert_eq!(
+                        *synced.lock().unwrap(),
+                        vec![read],
+                        "{label}: the files synced"
+                    );
+                    let pair = if swapped {
+                        (true, true)
+                    } else {
+                        (false, false)
+                    };
+                    assert_eq!(pair_at(&fx, "sub/a.md"), pair, "{label}: the pair");
                 }
             }
         }
