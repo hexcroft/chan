@@ -261,7 +261,16 @@ function paneView(target: HTMLElement, paneId: string): EditorView {
 /// Holds every animation frame asked for from now on: `run` runs the ones
 /// held as one frame would, and those they ask for wait for the next `run`;
 /// `restore` runs what is left and gives the frames back to the page.
-function holdFrames(): { run(): void; restore(): void } {
+///
+/// A frame asked for before the hold stays on the page's own clock, and an
+/// await that yields to the event loop (fake timers' async advance does) can
+/// run it whenever real time passes, which under load is often: CodeMirror's
+/// measure is such a frame, and it reads the DOM input at once, an unread
+/// commit included. So the hold, once it catches every new frame, waits for
+/// two of the page's frames: jsdom runs every frame asked for before them,
+/// and the second comes a full frame after the first, past the 10 ms
+/// CodeMirror takes to update for a focus change made before the hold.
+async function holdFrames(): Promise<{ run(): void; restore(): void }> {
   const real = { request: globalThis.requestAnimationFrame, cancel: globalThis.cancelAnimationFrame };
   const held = new Map<number, FrameRequestCallback>();
   // Apart from any handle the page gave out before the hold.
@@ -280,6 +289,7 @@ function holdFrames(): { run(): void; restore(): void } {
     const now = performance.now();
     for (const callback of due) callback(now);
   };
+  for (let i = 0; i < 2; i += 1) await new Promise((r) => real.request(() => r(undefined)));
   return {
     run,
     restore() {
@@ -680,7 +690,7 @@ describe("Find over a commit the IME wrote before CodeMirror's frame", () => {
         await vi.waitFor(() => expect(painted(view)).toHaveLength(1));
       });
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      const held = holdFrames();
+      const held = await holdFrames();
       const preedit = textHolding(view, "nih");
       preedit.data = preedit.data.replace("nih", N);
       view.contentDOM.dispatchEvent(new CompositionEvent("compositionend", { data: N }));
