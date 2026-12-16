@@ -605,11 +605,15 @@ impl RootedFs {
     /// staged, and stat the file it became, as
     /// [`write_atomic_stream`](Self::write_atomic_stream) ends, only into the
     /// folder its path names when it publishes, looked at after the body is
-    /// synced and after the `judged_publish_hooks` hook of the target runs.
-    /// A folder moved or replaced since the body was staged publishes
-    /// nothing, neither where the folder went nor at the path: the write
-    /// conflict, naming the time of the file at the path now, since the path
-    /// no longer names the file the body was staged beside. A
+    /// synced and after the `judged_publish_hooks` hook of the target runs,
+    /// and only while the root path still names the root the commit goes
+    /// through. A folder moved or replaced since the body was staged
+    /// publishes nothing, neither where the folder went nor at the path: the
+    /// write conflict, naming the time of the file at the path now, since
+    /// the path no longer names the file the body was staged beside. A root
+    /// moved or replaced publishes nothing either, and the write answers
+    /// what [`ensure_root_available`](Self::ensure_root_available) says of
+    /// the root. A
     /// [`fs_ops::Publication::CreateOnly`] commit is that conflict too where
     /// an entry has the file's name by its rename; a
     /// [`fs_ops::Publication::CreateNew`] commit is `PathAlreadyExists`
@@ -645,7 +649,9 @@ impl RootedFs {
     }
 
     /// The answer of a staged write's commit, `committed` being whether its
-    /// folder was still named and it published.
+    /// root and folder were still named and it published: a commit that
+    /// published nothing answers the root's loss first, where the root is
+    /// lost, and the write conflict otherwise.
     fn settle_commit(&self, rel: &str, committed: Result<bool>) -> Result<FileStat> {
         match committed {
             Ok(true) => {}
@@ -731,9 +737,11 @@ impl RootedFs {
     /// file as `publication` says: a
     /// [`fs_ops::Publication::CreateOnly`] write is
     /// [`ChanError::WriteConflict`] where an entry has the file's name by
-    /// its rename, which keeps that entry. Any write whose folder is not
-    /// the one its path names once the body is synced publishes nothing
-    /// and is `WriteConflict` too.
+    /// its rename, which keeps that entry. Any write whose root or folder
+    /// is not the one named once the body is synced publishes nothing: the
+    /// root's loss where the root is lost
+    /// ([`ensure_root_available`](Self::ensure_root_available)), and
+    /// `WriteConflict` otherwise.
     pub(crate) fn write_atomic_stream_as<F>(
         &self,
         rel: &str,
@@ -755,7 +763,7 @@ impl RootedFs {
         };
         let policy = self.write_policy(rel, kind, writable.stat.as_ref().map(|stat| stat.size));
         let (dir, rel_path) = self.resolve_io(rel)?;
-        fs_ops::atomic_write_stream_in(
+        fs_ops::stream_and_publish_in(
             &dir,
             &rel_path,
             destination,
@@ -763,6 +771,7 @@ impl RootedFs {
             policy.limit,
             policy.validate_utf8,
             publication,
+            &self.root_look(),
             feed,
         )
         .map_err(|error| self.write_failed(rel, &policy, error))?;
@@ -858,16 +867,89 @@ impl RootedFs {
         error
     }
 
-    /// What a write of `rel` runs at its publish point, after its body is
-    /// synced and before its last look at the folder its path names: the
-    /// test hook set for the target's path in `judged_publish_hooks`, and
-    /// nothing outside tests.
-    fn publish_point<'a>(&'a self, rel: &'a str) -> impl Fn() + 'a {
+    /// What a write of `rel` runs first at its publish point, and an
+    /// exclusive directory create just before its `mkdir`: the test hook set
+    /// for the target's path in `judged_publish_hooks`, and nothing outside
+    /// tests.
+    fn publish_step<'a>(&'a self, rel: &'a str) -> impl Fn() + 'a {
         move || {
             #[cfg(any(test, feature = "test-hooks"))]
             judged_publish_hooks::run(&self.root_path.join(rel));
             #[cfg(not(any(test, feature = "test-hooks")))]
             let _ = (self, rel);
+        }
+    }
+
+    /// What a write of `rel` meets at its publish point, after its body is
+    /// synced and before its last look at the folder its path names:
+    /// [`publish_step`](Self::publish_step), then the look of
+    /// [`root_look`](Self::root_look).
+    fn publish_point<'a>(&'a self, rel: &'a str) -> fs_ops::PublishPoint<'a> {
+        fs_ops::PublishPoint {
+            step: Box::new(self.publish_step(rel)),
+            ..self.root_look()
+        }
+    }
+
+    /// A publish point with no step and the look of
+    /// [`root_path_names`](Self::root_path_names), for the one-phase replace,
+    /// which runs no test hook.
+    fn root_look(&self) -> fs_ops::PublishPoint<'_> {
+        fs_ops::PublishPoint {
+            step: Box::new(|| {}),
+            root_named: Box::new(|dir: &cap_std::fs::Dir| self.root_path_names(dir)),
+        }
+    }
+
+    /// Whether the root path names `dir` now, by a look at the path that
+    /// does not follow a final link: the root handle a write resolved at its
+    /// start, compared with that handle itself and not with the one this
+    /// root holds now, which [`revalidate`](Self::revalidate) can replace
+    /// while the write still goes through the old one. Unix looks at the
+    /// path itself (`lstat`); Windows looks at the final name in the opened
+    /// parent, and a path with no final name there (a drive root) cannot be
+    /// renamed or replaced and names its directory. A look that fails is
+    /// the root's error ([`root_error`]).
+    fn root_path_names(&self, dir: &cap_std::fs::Dir) -> Result<bool> {
+        #[cfg(unix)]
+        {
+            use cap_std::fs::MetadataExt as _;
+            use std::os::unix::fs::MetadataExt as _;
+
+            let looked = std::fs::symlink_metadata(&self.root_path)
+                .map_err(|error| root_error(&self.root_path, &error))?;
+            if !looked.file_type().is_dir() {
+                return Ok(false);
+            }
+            let held = dir
+                .dir_metadata()
+                .map_err(|error| root_error(&self.root_path, &error))?;
+            Ok((looked.dev(), looked.ino()) == (held.dev(), held.ino()))
+        }
+        #[cfg(windows)]
+        {
+            let (Some(parent), Some(leaf)) = (self.root_path.parent(), self.root_path.file_name())
+            else {
+                return Ok(true);
+            };
+            let parent = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            let parent = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
+                .map_err(|error| root_error(&self.root_path, &error))?;
+            let named = crate::file_identity::dir_at(&parent, leaf)
+                .map_err(|error| root_error(&self.root_path, &error))?;
+            let held = crate::file_identity::dir_node(dir)
+                .map_err(|error| root_error(&self.root_path, &error))?;
+            Ok(named == Some(held))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            // No identity to compare, as `fs_ops::same_dir` has none here.
+            let _ = dir;
+            Ok(true)
         }
     }
 
@@ -1669,7 +1751,7 @@ impl RootedFs {
                     .map_err(|error| map_cap_err(error, &rel_path))?;
             }
         }
-        (self.publish_point(rel))();
+        (self.publish_step(rel))();
         match dir.create_dir(&rel_path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -2618,10 +2700,11 @@ pub mod list_entry_faults {
 }
 
 /// A test's step at the publish point of a write: once a staged or streamed
-/// write's body is synced, just before its last look at the folder its path
-/// names, which comes just before a judged replace looks at its target for
-/// the last time and before a create or a replace renames its temporary onto
-/// the name; and just before an exclusive directory create makes its leaf.
+/// write's body is synced, just before its last looks at the root and at the
+/// folder its path names, which come just before a judged replace looks at
+/// its target for the last time and before a create or a replace renames
+/// its temporary onto the name; and just before an exclusive directory
+/// create makes its leaf.
 /// A test puts an entry at the path there, changes the file, or moves its
 /// folder, to play a program that acts after every earlier look.
 /// Distinct from [`crate::workspace::cas_write_hooks`], which runs inside a
@@ -5094,6 +5177,204 @@ mod create_and_judged_tests {
             expected.push(swap_kept(form));
         }
         assert_eq!(answers, expected);
+    }
+
+    /// How a write whose workspace root is replaced under it writes "mine".
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum RootedWrite {
+        StagedCreate,
+        StagedReplace,
+        StagedJudged,
+        StreamedCreate,
+        TextCreate,
+        StreamedReplace,
+    }
+
+    #[cfg(unix)]
+    impl RootedWrite {
+        const ALL: [Self; 6] = [
+            Self::StagedCreate,
+            Self::StagedReplace,
+            Self::StagedJudged,
+            Self::StreamedCreate,
+            Self::TextCreate,
+            Self::StreamedReplace,
+        ];
+
+        /// Whether the write replaces a file already at its path.
+        fn replaces(self) -> bool {
+            matches!(
+                self,
+                Self::StagedReplace | Self::StagedJudged | Self::StreamedReplace
+            )
+        }
+
+        /// Write at `rel` through `rooted`, `feed` streaming the body; a
+        /// text create has no body to stream and writes "mine".
+        fn write<F>(self, rooted: &RootedFs, rel: &str, feed: F) -> Result<()>
+        where
+            F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+        {
+            const BYTES: AtomicWriteKind = AtomicWriteKind::Bytes;
+            match self {
+                Self::StagedCreate => {
+                    let staged = rooted.stage_create_stream(rel, BYTES, feed)?;
+                    rooted
+                        .commit_staged(staged, fs_ops::Publication::CreateNew)
+                        .map(drop)
+                }
+                Self::StagedReplace => {
+                    let staged = rooted.stage_atomic_stream(rel, BYTES, feed)?;
+                    rooted
+                        .commit_staged(staged, fs_ops::Publication::Replace)
+                        .map(drop)
+                }
+                Self::StagedJudged => {
+                    let judgment = rooted.judge_file(rel)?;
+                    let staged = rooted.stage_atomic_stream(rel, BYTES, feed)?;
+                    rooted.commit_staged_judged(staged, judgment).map(drop)
+                }
+                Self::StreamedCreate => rooted.create_atomic_stream(rel, BYTES, feed).map(drop),
+                Self::TextCreate => rooted.create_text_new(rel, "mine"),
+                Self::StreamedReplace => rooted.write_atomic_stream(rel, BYTES, feed).map(drop),
+            }
+        }
+    }
+
+    /// Every entry under `dir` by its path there, with the bytes of each
+    /// file as text; nothing for a `dir` that is not there.
+    #[cfg(unix)]
+    fn tree(dir: &Path) -> Vec<(String, Option<String>)> {
+        let mut out = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(next) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&next) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.expect("entry").path();
+                let rel = path
+                    .strip_prefix(dir)
+                    .expect("under the dir")
+                    .to_string_lossy()
+                    .into_owned();
+                if path.is_dir() {
+                    out.push((rel, None));
+                    pending.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).expect("read a file");
+                    out.push((rel, Some(String::from_utf8_lossy(&bytes).into_owned())));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Another program renames the root of `rooted` to `moved` and makes a
+    /// new directory at the root's path. With `adopt`, `rooted` then holds
+    /// the new directory's handle as [`RootedFs::revalidate`] holds the
+    /// handle of a root remounted at its path, put in place as `revalidate`
+    /// puts it: a rename cannot give the new directory the old one's inode,
+    /// which is what lets `revalidate` adopt it.
+    #[cfg(unix)]
+    fn replace_root(rooted: &RootedFs, moved: &Path, adopt: bool) {
+        std::fs::rename(rooted.root(), moved).expect("move the root aside");
+        std::fs::create_dir(rooted.root()).expect("make a new root");
+        if adopt {
+            let handle = RootedFs::open_root_handle(rooted.root()).expect("open the new root");
+            *rooted.root.write().unwrap_or_else(|e| e.into_inner()) = handle;
+        }
+    }
+
+    /// A write publishes only while the configured root path still names
+    /// the root handle the write resolved at its start: a root renamed aside
+    /// once the body is in, with a new directory made at its path, gains
+    /// nothing and loses nothing, staged or in one call, created, replaced
+    /// or judged, at the root's top or in a folder, and the new directory
+    /// stays empty. The swap is made at the publish point, or, for the
+    /// one-phase replace, which has none, as its body streams. The write
+    /// answers what the root check says of the root, missing; where the
+    /// root has taken up the new directory's handle, as for a remount, the
+    /// root check passes and the write is the write conflict.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_whose_root_is_replaced_before_it_publishes_publishes_nothing() {
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for write in RootedWrite::ALL {
+            for rel in ["a.md", "notes/a.md"] {
+                for adopt in [false, true] {
+                    let parent = tempfile::tempdir().expect("tempdir");
+                    let root = parent.path().join("ws");
+                    std::fs::create_dir_all(root.join("notes")).expect("make the root");
+                    if write.replaces() {
+                        std::fs::write(root.join(rel), "old").expect("write old");
+                    }
+                    let before = tree(&root);
+                    let rooted =
+                        Arc::new(RootedFs::open(root.clone(), 1 << 20).expect("open rooted fs"));
+                    let moved = parent.path().join("moved");
+                    let swapped = Arc::new(AtomicBool::new(false));
+                    let swap = {
+                        let (rooted, moved) = (Arc::clone(&rooted), moved.clone());
+                        let swapped = Arc::clone(&swapped);
+                        move || {
+                            replace_root(&rooted, &moved, adopt);
+                            swapped.store(true, Ordering::SeqCst);
+                        }
+                    };
+
+                    let result = if write == RootedWrite::StreamedReplace {
+                        write.write(&rooted, rel, move |sink: &mut dyn AtomicWriteSink| {
+                            sink.write_chunk(b"mine")?;
+                            swap();
+                            Ok(())
+                        })
+                    } else {
+                        let _guard = judged_publish_hooks::set(&root.join(rel), swap);
+                        write.write(&rooted, rel, write_chunk("mine"))
+                    };
+
+                    let answer = match &result {
+                        Err(ChanError::WorkspaceRootMissing(path)) if *path == root => {
+                            "root missing".to_string()
+                        }
+                        Err(ChanError::WriteConflict { .. }) => "write conflict".to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    answers.push((
+                        write,
+                        rel,
+                        adopt,
+                        fired(&swapped),
+                        answer,
+                        tree(&moved),
+                        tree(&root),
+                    ));
+                    expected.push((
+                        write,
+                        rel,
+                        adopt,
+                        true,
+                        if adopt {
+                            "write conflict"
+                        } else {
+                            "root missing"
+                        }
+                        .to_string(),
+                        before,
+                        Vec::new(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(
+            answers, expected,
+            "(the write, its path, the new root adopted, the swap ran, the answer, the moved \
+             tree, the tree at the root path)"
+        );
     }
 
     /// A create reads no mode from what has its name: an entry there when

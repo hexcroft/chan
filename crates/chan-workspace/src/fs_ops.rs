@@ -1549,7 +1549,7 @@ fn utf8_sequence_width(first: u8) -> Option<usize> {
 
 /// Publish complete bytes without replacing any existing destination entry,
 /// as [`create_stream_in`] publishes them, with nothing run at the publish
-/// point.
+/// point and no root to look at ([`PublishPoint::unrooted`]).
 #[cfg(test)]
 pub(crate) fn atomic_create_in(
     dir: &cap_std::fs::Dir,
@@ -1564,9 +1564,43 @@ pub(crate) fn atomic_create_in(
         AtomicWriteKind::Bytes,
         limit,
         validate_utf8,
-        &|| {},
+        &PublishPoint::unrooted(),
         |sink| sink.write_chunk(content),
     )
+}
+
+/// The look at the root a [`PublishPoint`] makes, given the root handle a
+/// write resolved at its start.
+pub(crate) type RootLook<'a> = dyn Fn(&cap_std::fs::Dir) -> Result<bool> + 'a;
+
+/// What a publication meets once its temporary is synced, before its last
+/// look at the folder its path names ([`publish_in_named_folder`]): a step,
+/// then a look at the root the write began in.
+pub(crate) struct PublishPoint<'a> {
+    /// Runs first. A test plays another program here, acting after every
+    /// earlier look; nothing outside tests.
+    pub(crate) step: Box<dyn Fn() + 'a>,
+    /// Whether the root the writer is configured with still names `dir`,
+    /// the root handle the write resolved at its start, through which its
+    /// folders are reached. A root renamed away or replaced is still
+    /// reached through that handle, so a publication through it would land
+    /// in a tree the writer's root no longer names: `Ok(false)` or an error
+    /// publishes nothing.
+    pub(crate) root_named: Box<RootLook<'a>>,
+}
+
+impl PublishPoint<'static> {
+    /// No step, and a root look that always passes: for a directory opened
+    /// on its own, which has no configured root path that could name
+    /// another directory. Only tests publish so; every writer with a root
+    /// publishes through [`crate::rooted_fs::RootedFs`], which looks at it.
+    #[cfg(test)]
+    pub(crate) fn unrooted() -> Self {
+        Self {
+            step: Box::new(|| {}),
+            root_named: Box::new(|_: &cap_std::fs::Dir| Ok(true)),
+        }
+    }
 }
 
 /// How a write's temporary takes its target's name.
@@ -1786,15 +1820,20 @@ impl Ending {
     }
 }
 
-/// The end every publication shares, once its temporary is synced:
-/// `at_publish` runs, then the folder `rel` names under `dir` must be the
-/// folder the temporary was made in, and only then does `ending` judge the
-/// leaf or take the name in `parent` (that folder's handle), which is
-/// synced after. A path that by then names another folder, none, or an
-/// entry that is not a folder publishes nothing and answers `Ok(false)`:
-/// the temporary is removed through the handle it was made under, and
-/// nothing else in either folder is touched. What stays open is the step
-/// between this look and the rename.
+/// The end every publication shares, in this order: the temporary is
+/// synced (by the caller), the step of `point` runs, the root look of
+/// `point` asks whether the configured root still names `dir`, the folder
+/// `rel` names under `dir` must be the folder the temporary was made in,
+/// and only then does `ending` judge the leaf or take the name in `parent`
+/// (that folder's handle), which is synced after. The root is looked at
+/// first because `dir` reaches its tree however that tree was moved: a
+/// root renamed away still holds the folder the temporary was made in. A
+/// root no longer named, or a path that by then names another folder,
+/// none, or an entry that is not a folder, publishes nothing and answers
+/// `Ok(false)` (a root look that fails answers its error): the temporary
+/// is removed through the handle it was made under, and nothing else in
+/// either folder is touched. What stays open is the step between the
+/// looks and the rename.
 fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     tmp: AtomicWriteTemp<P>,
     dir: &cap_std::fs::Dir,
@@ -1802,10 +1841,10 @@ fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     rel: &Path,
     leaf: &std::ffi::OsStr,
     ending: Ending,
-    at_publish: &dyn Fn(),
+    point: &PublishPoint<'_>,
 ) -> Result<bool> {
-    at_publish();
-    if named_folder(dir, rel, tmp.parent())?.is_none() {
+    (point.step)();
+    if !(point.root_named)(dir)? || named_folder(dir, rel, tmp.parent())?.is_none() {
         drop(tmp);
         return Ok(false);
     }
@@ -1849,6 +1888,10 @@ fn named_folder(
     Ok(same.then_some(named))
 }
 
+/// [`stream_and_publish_in`] with nothing run at the publish point and no
+/// root to look at ([`PublishPoint::unrooted`]), for a directory opened on
+/// its own.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn atomic_write_stream_in<F>(
     dir: &cap_std::fs::Dir,
@@ -1871,16 +1914,16 @@ where
         limit,
         validate_utf8,
         publication,
-        &|| {},
+        &PublishPoint::unrooted(),
         feed,
     )
 }
 
-/// Create `rel` under `dir` from `feed`, as [`atomic_write_stream_in`]
+/// Create `rel` under `dir` from `feed`, as [`stream_and_publish_in`]
 /// writes, published [`Publication::CreateNew`]: the body is complete and
 /// synced in a temporary beside the target before the name is taken, and an
 /// entry that has the name by then is kept and the write is
-/// [`ChanError::PathAlreadyExists`]. `at_publish` runs just before the last
+/// [`ChanError::PathAlreadyExists`]. `point` is met just before the last
 /// look at the folder the path names and the publication.
 pub(crate) fn create_stream_in<F>(
     dir: &cap_std::fs::Dir,
@@ -1888,7 +1931,7 @@ pub(crate) fn create_stream_in<F>(
     kind: AtomicWriteKind,
     limit: u64,
     validate_utf8: bool,
-    at_publish: &dyn Fn(),
+    point: &PublishPoint<'_>,
     feed: F,
 ) -> Result<()>
 where
@@ -1902,19 +1945,19 @@ where
         limit,
         validate_utf8,
         Publication::CreateNew,
-        at_publish,
+        point,
         feed,
     )
 }
 
 /// Stream `feed` into a temporary in the folder `rel` names under `dir`,
-/// sync it and publish it as `publication` says, in one call
-/// ([`publish_in_named_folder`]). A body whose folder is not the one the
-/// path names by then publishes nothing and is
+/// sync it and publish it as `publication` says, in one call, meeting
+/// `point` first ([`publish_in_named_folder`]). A body whose root or folder
+/// is not the one named by then publishes nothing and is
 /// [`ChanError::WriteConflict`], naming the time of the regular file at the
 /// path then, if one is.
 #[allow(clippy::too_many_arguments)]
-fn stream_and_publish_in<F>(
+pub(crate) fn stream_and_publish_in<F>(
     dir: &cap_std::fs::Dir,
     rel: &Path,
     destination: AtomicWriteDestination,
@@ -1922,7 +1965,7 @@ fn stream_and_publish_in<F>(
     limit: u64,
     validate_utf8: bool,
     publication: Publication,
-    at_publish: &dyn Fn(),
+    point: &PublishPoint<'_>,
     feed: F,
 ) -> Result<()>
 where
@@ -1964,7 +2007,7 @@ where
         .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
     let tmp = sink.take_temp();
     let ending = Ending::Publish(publication);
-    if publish_in_named_folder(tmp, dir, target_dir, rel, leaf, ending, at_publish)? {
+    if publish_in_named_folder(tmp, dir, target_dir, rel, leaf, ending, point)? {
         return Ok(());
     }
     Err(ChanError::WriteConflict {
@@ -1973,7 +2016,7 @@ where
 }
 
 /// A streamed write held in its temporary beside its target, not yet
-/// published: [`atomic_write_stream_in`] in two steps, so its caller can do
+/// published: [`stream_and_publish_in`] in two steps, so its caller can do
 /// what must come between the body and the publication (take a lock, judge
 /// the write) on another thread. Dropping it unpublished removes the
 /// temporary.
@@ -1984,7 +2027,7 @@ pub(crate) struct StagedStream {
 }
 
 /// Stream `feed` into a temporary beside `rel` under `dir`, as
-/// [`atomic_write_stream_in`] does, and stop short of publishing it.
+/// [`stream_and_publish_in`] does, and stop short of publishing it.
 pub(crate) fn stage_atomic_stream_in<F>(
     dir: &cap_std::fs::Dir,
     rel: &Path,
@@ -2025,15 +2068,16 @@ where
 
 impl StagedStream {
     /// Publish the staged temporary over its target, as
-    /// [`atomic_write_stream_in`] ends (its metadata, fsync, the rename and
+    /// [`stream_and_publish_in`] ends (its metadata, fsync, the rename and
     /// the directory's fsync), only into the folder it was made in, and only
     /// while that is the folder the target's path names under `dir`: looked
     /// at before the metadata is read, and again after the fsync and after
-    /// `at_publish` runs, just before the publication. A folder moved or
-    /// replaced since the body was staged (renamed aside with another put at
-    /// its path, moved out of the root, removed, a file put in its place)
-    /// publishes nothing and answers `Ok(false)`; the dropped temporary is
-    /// removed where it is. The target's mode and extended attributes are
+    /// `point` is met, just before the publication, where the root that
+    /// `dir` is must still be named too ([`publish_in_named_folder`]). A
+    /// root or a folder moved or replaced since the body was staged (renamed
+    /// aside with another put at its path, moved out of the root, removed, a
+    /// file put in its place) publishes nothing and answers `Ok(false)`; the
+    /// dropped temporary is removed where it is. The target's mode and extended attributes are
     /// read here, from the file the commit replaces, so a change to them
     /// while the body streamed is kept. A [`Publication::CreateOnly`] or
     /// [`Publication::CreateNew`] commit takes the name only where nothing
@@ -2042,31 +2086,32 @@ impl StagedStream {
         self,
         dir: &cap_std::fs::Dir,
         publication: Publication,
-        at_publish: &dyn Fn(),
+        point: &PublishPoint<'_>,
     ) -> Result<bool> {
-        self.commit_as(dir, Ending::Publish(publication), at_publish)
+        self.commit_as(dir, Ending::Publish(publication), point)
     }
 
     /// [`commit_in`](Self::commit_in) for a replace judged before its body
     /// streamed: the temporary replaces the target only while the target is
     /// still the file `judgment` saw, unwritten, which is looked at after the
-    /// temporary's fsync and after `at_publish` runs. A folder no longer
-    /// named answers `Ok(false)` as there; a target that is not the judged
-    /// file is [`ChanError::WriteConflict`], with the temporary removed.
+    /// temporary's fsync and after `point` is met. A root or a folder no
+    /// longer named answers `Ok(false)` as there; a target that is not the
+    /// judged file is [`ChanError::WriteConflict`], with the temporary
+    /// removed.
     pub(crate) fn commit_judged_in(
         self,
         dir: &cap_std::fs::Dir,
         judgment: FileJudgment,
-        at_publish: &dyn Fn(),
+        point: &PublishPoint<'_>,
     ) -> Result<bool> {
-        self.commit_as(dir, Ending::Judged(judgment), at_publish)
+        self.commit_as(dir, Ending::Judged(judgment), point)
     }
 
     fn commit_as(
         self,
         dir: &cap_std::fs::Dir,
         ending: Ending,
-        at_publish: &dyn Fn(),
+        point: &PublishPoint<'_>,
     ) -> Result<bool> {
         // This early look keeps the metadata from being read in a folder
         // the path does not name; the look that decides is the one after
@@ -2085,7 +2130,7 @@ impl StagedStream {
             .sync_all()
             .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
         let parent = tmp.parent().try_clone().map_err(|e| map_cap_err(e, &rel))?;
-        publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, at_publish)
+        publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, point)
     }
 }
 
@@ -2929,7 +2974,7 @@ mod tests {
         .unwrap();
         assert!(
             staged
-                .commit_in(&dir, Publication::Replace, &|| {})
+                .commit_in(&dir, Publication::Replace, &PublishPoint::unrooted())
                 .unwrap(),
             "the write commits"
         );
