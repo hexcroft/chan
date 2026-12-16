@@ -27,6 +27,15 @@ import {
   type FindOptions,
   type FindRange,
 } from "./find";
+import {
+  cmDrainInput,
+  cmInputPending,
+  fallbackCounting,
+  newInputWatch,
+  noteComposing,
+  noteFrame,
+} from "../state/replica/cmInput";
+import { mirrored } from "../state/replica/mirror";
 
 export type ChanTheme = "light" | "dark";
 
@@ -241,6 +250,78 @@ export function makeFindAdapter(getView: () => EditorView | undefined): FindAdap
 /// Marks a change of an editor's document that the tab's text made, applied
 /// from outside the editor (`applyExternal`): no edit of the person's.
 export const externalValue = Annotation.define<boolean>();
+
+/// Marks a change of an editor's document that a live session dispatches
+/// itself (its seed, its replace and replay at an attach): no edit of the
+/// person's, so a count of local edits skips it.
+export const sessionChange = Annotation.define<boolean>();
+
+/// Whether `tr` is the person's own edit of the view's document: a change
+/// no peer update (`Transaction.remote`), outside value (`externalValue`),
+/// live session (`sessionChange`) or hub (`mirrored`) brought into it.
+export function isLocalEdit(tr: Transaction): boolean {
+  return (
+    tr.docChanged &&
+    tr.annotation(Transaction.remote) !== true &&
+    tr.annotation(externalValue) !== true &&
+    tr.annotation(sessionChange) !== true &&
+    tr.annotation(mirrored) !== true
+  );
+}
+
+/// One editor's watch on the input its view has not read, as the hub keeps
+/// one for each view it holds (`state/replica/mirror.ts`): the composition
+/// ends it saw, and the frames counted since, which close the timed window
+/// that stands in for a CodeMirror internal the reading cannot find.
+export interface ViewInputWatch {
+  /// Records whether the view composes; called at every view update, so an
+  /// end is seen even when nothing else reads the view.
+  note(view: EditorView): void;
+  /// Has the view read, now, the input CodeMirror still holds, and answers
+  /// whether some stays unread (`cmInputPending`).
+  drain(view: EditorView): boolean;
+  /// Stops counting frames, for a view that goes.
+  stop(): void;
+}
+
+export function createViewInputWatch(): ViewInputWatch {
+  const watch = newInputWatch();
+  let frame: { win: Window; handle: number } | null = null;
+  let stopped = false;
+  // One frame at a time, on the view's own window, while the window is in
+  // use: a view's pending state is read many times in one frame.
+  function countFrames(view: EditorView): void {
+    if (stopped || frame !== null || !fallbackCounting(view, watch)) return;
+    const win = view.dom.ownerDocument.defaultView ?? window;
+    // A frame that runs before its handle is returned (a test's synchronous
+    // frame) leaves nothing to cancel.
+    let ran = false;
+    const handle = win.requestAnimationFrame(() => {
+      ran = true;
+      frame = null;
+      noteFrame(watch);
+      countFrames(view);
+    });
+    if (!ran) frame = { win, handle };
+  }
+  function note(view: EditorView): void {
+    noteComposing(view, watch, Date.now());
+    countFrames(view);
+  }
+  return {
+    note,
+    drain(view) {
+      cmDrainInput(view);
+      note(view);
+      return cmInputPending(view, watch, Date.now());
+    },
+    stop() {
+      stopped = true;
+      if (frame !== null) frame.win.cancelAnimationFrame(frame.handle);
+      frame = null;
+    },
+  };
+}
 
 export function createValueSync(): {
   onDocChanged(

@@ -303,7 +303,14 @@ describe("on a tab with text the server does not hold", () => {
   test("a mounted editor's buffered input is committed first, and is what the save writes", async () => {
     const seen = traffic();
     const tab = seat(fileTab({ id: "draft", path: DRAFT }));
-    const forget = registerPendingEditFlush(tab.id, () => setTabContent(tab, "drawn"));
+    const commit = (): void => setTabContent(tab, "drawn");
+    const forget = registerPendingEditFlush(tab.id, {
+      send: commit,
+      hold: () => {
+        commit();
+        return false;
+      },
+    });
 
     command(DOWNLOAD).run();
     forget();
@@ -314,9 +321,10 @@ describe("on a tab with text the server does not hold", () => {
   test("an editor that cannot commit its input refuses both and says so", async () => {
     const seen = traffic();
     const tab = seat(fileTab({ id: "draft", path: DRAFT }));
-    const forget = registerPendingEditFlush(tab.id, () => {
+    const fail = (): never => {
       throw new Error("scene export failed");
-    });
+    };
+    const forget = registerPendingEditFlush(tab.id, { send: fail, hold: fail });
 
     for (const id of [DOWNLOAD, EXPORT]) {
       ui.status = null;
@@ -334,7 +342,13 @@ describe("on a tab with text the server does not hold", () => {
   test("a file that is no draft is neither committed nor saved, and both start at once", async () => {
     const seen = traffic();
     const tab = seat(fileTab({ id: "note", path: "notes/a.md", content: "typed", saved: "older" }));
-    const commit = vi.fn(() => setTabContent(tab, "typed more"));
+    const commit = {
+      send: vi.fn(() => setTabContent(tab, "typed more")),
+      hold: vi.fn(() => {
+        setTabContent(tab, "typed more");
+        return false;
+      }),
+    };
     const forget = registerPendingEditFlush(tab.id, commit);
 
     command(DOWNLOAD).run();
@@ -344,7 +358,8 @@ describe("on a tab with text the server does not hold", () => {
     expect(seen, "both left inside the call, with no write").toEqual(["download notes/a.md", "export notes/a.md"]);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(seen, "and no write came after").toEqual(["download notes/a.md", "export notes/a.md"]);
-    expect(commit, "the editor's buffered input was not committed").not.toHaveBeenCalled();
+    expect(commit.send, "the editor's buffered input was not committed").not.toHaveBeenCalled();
+    expect(commit.hold, "nor held").not.toHaveBeenCalled();
     expect([tab.content, tab.saved]).toEqual(["typed", "older"]);
   });
 

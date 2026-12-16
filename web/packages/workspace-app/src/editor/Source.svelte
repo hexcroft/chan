@@ -20,7 +20,9 @@
   import { currentPreferences, effectiveHybridSurfaceTheme } from "../state/store.svelte";
   import {
     createValueSync,
+    createViewInputWatch,
     findField,
+    isLocalEdit,
     makeFindAdapter,
     makeThemeCompartment,
   } from "./base";
@@ -36,7 +38,6 @@
   import { rightClickNoSelect } from "./right_click_no_select";
   import * as clip from "./clipboard";
   import { externalUrlAtCoords as resolveExternalUrlAtCoords } from "./external_links";
-  import { cmDrainInput } from "../state/replica/cmInput";
 
   // Editor density follows the user's line_spacing pref. Same hook
   // the Wysiwyg side uses, exposed here as a `data-density` attribute
@@ -61,6 +62,7 @@
     extraExtensions = [],
     valueSync = true,
     onCaretChange,
+    onLocalEdit,
     onSubmit,
     surface = "editor",
   }: {
@@ -99,6 +101,10 @@
     /// seed the state once, at mount, with nothing dispatched. Default true.
     valueSync?: boolean;
     onCaretChange?: (from: number, to: number) => void;
+    /// Called once for each transaction of the person's own that changes
+    /// the document (`isLocalEdit`), never for one a peer, a session, the
+    /// bound value or a hub brought.
+    onLocalEdit?: () => void;
     /// Chat-style send chord. When wired, plain Enter calls this
     /// (Shift+Enter still inserts a newline via CM6 default). The
     /// file editor's source view leaves it unset so Enter keeps
@@ -125,6 +131,7 @@
 
   let host: HTMLDivElement | undefined;
   let view: EditorView | undefined;
+  const inputWatch = createViewInputWatch();
 
   /// Focus frames requested and not yet run. One that ran after the editor
   /// is destroyed would ask a host that no longer exists whether it may take
@@ -248,12 +255,15 @@
 
   /// Has the view read, now, the DOM input CodeMirror still holds: on
   /// Android a composition's commit waits for the next frame. The host calls
-  /// it before a move of the tab, whose copy must hold that input. It reads
-  /// untracked, so an effect that drains does not come to follow the text
-  /// and caret the read writes.
-  export function drainInput(): void {
+  /// it before a move of the tab, whose copy must hold that input, and
+  /// before a recovery copy is written, which must not claim to hold input
+  /// the view could not read: true while some stays unread, false with no
+  /// view. It reads untracked, so an effect that drains does not come to
+  /// follow the text and caret the read writes.
+  export function drainInput(): boolean {
     const v = view;
-    if (v) untrack(() => cmDrainInput(v));
+    if (!v) return false;
+    return untrack(() => inputWatch.drain(v));
   }
 
   /// Every view update throws away the DOM input CodeMirror has not read
@@ -347,6 +357,8 @@
         findField,
         rightClickNoSelect(),
         EditorView.updateListener.of((u) => {
+          inputWatch.note(u.view);
+          if (onLocalEdit) for (const tr of u.transactions) if (isLocalEdit(tr)) onLocalEdit();
           if (valueSync) sync.onDocChanged(u, (s) => (value = s));
           if (u.selectionSet && onCaretChange) {
             const sel = u.state.selection.main;
@@ -490,6 +502,7 @@
     focusFrames.clear();
     // What the view has not read yet reaches the tab before the view goes.
     drainInput();
+    inputWatch.stop();
     view?.destroy();
   });
 

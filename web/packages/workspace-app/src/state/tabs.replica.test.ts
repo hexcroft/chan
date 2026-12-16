@@ -25,6 +25,7 @@ import { editorToolsPrefs } from "./editorTools.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import type { Mirror } from "./replica/mirror";
 import { loadReplica, queueOf } from "./replica/replica";
+import { localEditRevision } from "./recoveryCopies.svelte";
 import { resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
 import {
   beginMissingFileReopen,
@@ -183,6 +184,55 @@ describe("the person's whole-text write", () => {
     expect(setTabContentByPerson(readTab(TAB)!, "a\r\nb\r\nc")).toBe("applied");
 
     expect({ doc: tabDocFor(TAB), content: readTab(TAB)!.content }).toEqual({ doc: "legacy", content: "a\r\nb\r\nc" });
+  });
+});
+
+describe("the person's edit of a hub tab with no view, counted for the tab's lifetime", () => {
+  const counted = (): number => localEditRevision(readTab(TAB)!.tabLifetimeId);
+
+  test("a whole-text write that changes the text moves the count; one of the text the hub holds, and one refused, do not", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "abc");
+    const before = counted();
+    const same = { result: setTabContentByPerson(readTab(TAB)!, "abc"), count: counted() };
+    const changed = { result: setTabContentByPerson(readTab(TAB)!, "abcd"), count: counted() };
+    openView(hub).ime.composing = true;
+    const refused = { result: setTabContentByPerson(readTab(TAB)!, "xyz"), count: counted() };
+
+    expect({ same, changed, refused, text: hub.text() }).toEqual({
+      same: { result: "applied", count: before },
+      changed: { result: "applied", count: before + 1 },
+      refused: { result: "refused", count: before + 1 },
+      text: "abcd",
+    });
+  });
+
+  test("a strip that deletes whitespace moves the count; one with nothing to delete does not", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "a  \nb");
+    const before = counted();
+    const stripped = { result: stripTabTrailingWhitespace(readTab(TAB)!), count: counted() };
+    const again = { result: stripTabTrailingWhitespace(readTab(TAB)!), count: counted() };
+
+    expect({ stripped, again, text: hub.text() }).toEqual({
+      stripped: { result: "applied", count: before + 1 },
+      again: { result: "applied", count: before + 1 },
+      text: "a\nb",
+    });
+  });
+
+  test("an engine step the hub takes moves nothing", async () => {
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "ab");
+    const before = counted();
+    hub.applyStep({
+      replica: loadReplica({ workspaceWindow: true, draft: false, editableText: true, content: "abc", authorityEpoch: null,
+        authorityVersion: null, mtimeNs: null, maxEditableBytes: CAP }, "engine"),
+      viewChange: ChangeSet.of({ from: 2, insert: "c" }, 2),
+      outcome: "applied",
+    });
+
+    expect({ text: readTab(TAB)!.content, count: counted() }).toEqual({ text: "abc", count: before });
   });
 });
 

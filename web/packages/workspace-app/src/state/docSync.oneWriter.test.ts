@@ -33,7 +33,7 @@ import {
   dismissConflict, DOC_SAVE_SENTENCES, enterPaneMode, forceReloadFromDisk, isDirty, isDocSavePaused, isDocUnflushed,
   liveFileTabById, overwriteConflictedTab, overwriteDiskConflict, ownMoveIsOut, refreshTabFromDisk, registerPendingEditFlush,
   reconcileLayout, rekeyTabsForRename, reloadConflictedTab, reloadTabFromDisk, reorderTab, saveMissingTabHere, saveTab,
-  scheduleAutosave, scheduleMissingFileCheck, serializeLayout, type FileTab, type SerLeaf, type Tab,
+  scheduleAutosave, scheduleMissingFileCheck, serializeLayout, type FileTab, type PendingEditFlush, type SerLeaf, type Tab,
 } from "./tabs.svelte";
 import { commandById } from "./commands";
 // The editor's commands register at load, "Remove trailing whitespace" among them.
@@ -62,6 +62,14 @@ function lf(text: string): string {
 /// based on, made as that layer makes it: none where it hands none.
 function baseSha256(loaded: string | null | undefined): string | null {
   return loaded == null ? null : sha256(lf(loaded));
+}
+
+/// An editor whose input cannot be committed: its send and its hold throw.
+function failingCommit(message = "editor commit failed"): PendingEditFlush {
+  const fail = (): never => {
+    throw new Error(message);
+  };
+  return { send: fail, hold: fail };
 }
 
 type Update = { clientID: string; changes: unknown };
@@ -3518,7 +3526,7 @@ describe("the unsaved mark ends only where the text is known written, the person
     await micro();
     // The editor's text cannot be committed to the tab: what it holds is
     // not known, whatever the tab's text says.
-    const unregister = registerPendingEditFlush("writer", () => { throw new Error("editor commit failed"); });
+    const unregister = registerPendingEditFlush("writer", failingCommit("editor commit failed"));
     authority.attach(socket); await socket.drain();
     unregister();
     expect({ choice: session.firstAttachChoicePending(), reason: writer().doc?.choiceReason, ...marks() }).toEqual({
@@ -3657,7 +3665,7 @@ describe("one teardown for every end of a session, and the one test for a text k
     const socket = last();
     mount(readTab("writer")!, session);
     await micro();
-    const unregister = registerPendingEditFlush("writer", () => { throw new Error("editor commit failed"); });
+    const unregister = registerPendingEditFlush("writer", failingCommit("editor commit failed"));
     authority.attach(socket); await socket.drain();
     unregister();
     expect({ choice: session.firstAttachChoicePending(), ...marks() }).toEqual({
@@ -5595,7 +5603,7 @@ describe("nothing stamps a tab no editor carries", () => {
     // A frame the page cannot apply: it dials again for a snapshot, from the
     // same object at the same text.
     f.socket.inbound.push({ type: "updates", version: 9, epoch: f.authority.epoch, updates: [] });
-    const unregister = registerPendingEditFlush("writer", () => { throw new Error("editor commit failed"); });
+    const unregister = registerPendingEditFlush("writer", failingCommit("editor commit failed"));
     await f.socket.drain();
     await redial(f);
     unregister();
@@ -6545,7 +6553,7 @@ describe("Overwrite names the server's text only once it has attached", () => {
   }
 
   test.each([
-    ["the editor's commit fails", (_f: Fixture) => registerPendingEditFlush("writer", () => { throw new Error("editor commit failed"); })],
+    ["the editor's commit fails", (_f: Fixture) => registerPendingEditFlush("writer", failingCommit("editor commit failed"))],
     ["the editor's history cannot be mapped", (f: Fixture) => {
       const before = f.view.state;
       const update = EditorState.prototype.update;
@@ -8417,7 +8425,7 @@ describe("an attach, a snapshot and a push's answer, pinned where a reviewer's m
     f.authority.lose(f.socket);
     f.authority.take("helloY");
     await f.observerSocket.drain();
-    const unregister = registerPendingEditFlush("writer", () => { throw new Error("the commit failed"); });
+    const unregister = registerPendingEditFlush("writer", failingCommit("the commit failed"));
     try {
       await vi.advanceTimersByTimeAsync(500);
       await redial(f);

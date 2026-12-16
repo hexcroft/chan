@@ -11,7 +11,7 @@
 // the Svelte development build throws, turns it red.
 
 import { undo } from "@codemirror/commands";
-import { EditorState } from "@codemirror/state";
+import { ChangeSet, EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
@@ -101,7 +101,8 @@ import "../state/commands/install";
 import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { bufferKey } from "../state/editorBuffer";
 import type { Mirror } from "../state/replica/mirror";
-import { queueOf } from "../state/replica/replica";
+import { loadReplica, queueOf } from "../state/replica/replica";
+import { localEditRevision } from "../state/recoveryCopies.svelte";
 import { resetSceneSyncForTests, sceneSessionFor } from "../state/sceneSync.svelte";
 import { refreshWorkspace, teardown } from "../state/store.svelte";
 import { configureTabDocs, resetTabDocsForTests, retireTabDoc, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
@@ -1213,6 +1214,36 @@ describe("a table of a hub tab", () => {
     }).toEqual({ banner: false, text: copy, content: copy, cell: "plum", queued: { seqs: [1], clients: 1 } });
   });
 
+  test("a cell commit, with no editor on the hub, moves the count of the tab's lifetime once", async () => {
+    const target = await mountLayout();
+    const id = await open("data/t.csv");
+    const before = localEditRevision(live(id).tabLifetimeId);
+    const editors = hubOf(id).views().length;
+    target.querySelector<HTMLButtonElement>('button[data-cell="1:1"]')!.click();
+    await settle();
+    const input = target.querySelector<HTMLInputElement>(".csv-table input")!;
+    input.value = "5";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle();
+
+    expect({ editors, text: hubOf(id).text(), count: localEditRevision(live(id).tabLifetimeId) }).toEqual({
+      editors: 0, text: "name,qty\napple,5\npear,2\n", count: before + 1,
+    });
+  });
+
+  test("the whitespace command, with no editor on the hub, moves the count of the tab's lifetime once", async () => {
+    await mountLayout();
+    const id = await open("data/w.tsv");
+    const before = localEditRevision(live(id).tabLifetimeId);
+    commandById("app.editor.stripTrailingWs")!.run();
+    await settle();
+
+    expect({ editors: hubOf(id).views().length, content: live(id).content, count: localEditRevision(live(id).tabLifetimeId) }).toEqual({
+      editors: 0, content: "name\tqty\napple\t1\n", count: before + 1,
+    });
+  });
+
   test("the whitespace command on a TSV whose rows end in empty fields strips them through the hub, as the text helper does", async () => {
     const target = await mountLayout();
     const id = await open("data/w.tsv");
@@ -1222,6 +1253,31 @@ describe("a table of a hub tab", () => {
 
     expect({ text: hubOf(id).text(), content: live(id).content, queued: queued(hubOf(id)), columns: target.querySelectorAll(".csv-table thead th").length }).toEqual({
       text: stripTrailingWhitespaceText(original), content: "name\tqty\napple\t1\n", queued: { seqs: [1], clients: 1 }, columns: 2,
+    });
+  });
+});
+
+describe("the person's edits in a hub's view, counted for the tab's lifetime", () => {
+  test.each(["source", "wysiwyg"] as const)("in %s, typing moves the count, and an engine step the hub brings into the view does not", async (mode) => {
+    await mountLayout();
+    const id = await open(PATH, { mode });
+    const view = hubView(id);
+    const before = localEditRevision(live(id).tabLifetimeId);
+    const text = hubOf(id).text();
+    hubOf(id).applyStep({
+      replica: loadReplica({ workspaceWindow: true, draft: false, editableText: true, content: `Y${text}`, authorityEpoch: null,
+        authorityVersion: null, mtimeNs: null, maxEditableBytes: 1 << 21 }, "engine"),
+      viewChange: ChangeSet.of({ from: 0, insert: "Y" }, text.length),
+      outcome: "applied",
+    });
+    await settle();
+    const stepped = { view: view.state.doc.toString().startsWith("Y"), count: localEditRevision(live(id).tabLifetimeId) };
+    place(view, view.state.doc.length);
+    type(view, "z");
+    await settle();
+
+    expect({ stepped, typed: localEditRevision(live(id).tabLifetimeId) }).toEqual({
+      stepped: { view: true, count: before }, typed: before + 1,
     });
   });
 });

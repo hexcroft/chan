@@ -64,10 +64,19 @@ import {
   scheduleMissingFileCheck,
   type FileTab,
   type LeafNode,
+  type PendingEditFlush,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { draftPath } from "../__tests__/drafts";
 import { fileTab as harnessFileTab, readTab, resetLayout } from "../__tests__/tabs";
+
+/// An editor whose input cannot be committed: its send and its hold throw.
+function failingCommit(message = "editor commit failed"): PendingEditFlush {
+  const fail = (): never => {
+    throw new Error(message);
+  };
+  return { send: fail, hold: fail };
+}
 
 // ---- fake socket ------------------------------------------------------------
 
@@ -550,9 +559,7 @@ describe("attach", () => {
     resetLayout([tab]);
     const live = readTab(tab.id)!;
     const { sock, view, cleanup } = await attached(live, "hello there");
-    const unregister = registerPendingEditFlush(live.id, () => {
-      throw new Error("editor commit failed");
-    });
+    const unregister = registerPendingEditFlush(live.id, failingCommit());
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await reloadConflictedTab();
     await flushMicro();
@@ -853,9 +860,7 @@ describe("attach", () => {
 
   test("a throwing editor commit cannot send a first-snapshot push", async () => {
     const tab = fileTab({ content: "hello!", saved: "hello" });
-    const unregister = registerPendingEditFlush(tab.id, () => {
-      throw new Error("editor commit failed");
-    });
+    const unregister = registerPendingEditFlush(tab.id, failingCommit());
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const session = acquireDocSession(tab)!;
     const { cleanup } = mountEditor(tab, session);

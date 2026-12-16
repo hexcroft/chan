@@ -144,8 +144,12 @@ describe("DisconnectOverlay on mobile", () => {
   test("Reload flushes unsaved editor edits before recovery and again at the reload boundary", async () => {
     mobileWindow("lib-dev-1");
     const order: string[] = [];
-    const unregister = registerPendingEditFlush("tab-1", () => {
-      order.push("flush");
+    const unregister = registerPendingEditFlush("tab-1", {
+      send: () => order.push("send"),
+      hold: () => {
+        order.push("hold");
+        return false;
+      },
     });
     invoke.mockImplementation(async (cmd: string) => {
       if (cmd === "native_vocabulary") return MOBILE_VOCAB;
@@ -157,7 +161,7 @@ describe("DisconnectOverlay on mobile", () => {
       button(target, "Reload")!.click();
       await settle();
 
-      expect(order).toEqual(["flush", "mobile_recover_connection", "flush", "reload_window"]);
+      expect(order).toEqual(["hold", "mobile_recover_connection", "hold", "reload_window"]);
     } finally {
       unregister();
     }

@@ -5,7 +5,7 @@
 // in order at the reload boundary without blocking reload on failure, without
 // writing into a discarded window, and only after mobile recovery succeeds.
 
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from "vitest";
 import { json, recordRequests, stopRecordingRequests } from "../__tests__/fetch";
 import { fileTab, resetLayout } from "../__tests__/tabs";
 import { sessionWindowId } from "../api/client";
@@ -26,6 +26,12 @@ import {
 } from "./store.svelte";
 import { __resetWindowLifecycle } from "./windowLifecycle.svelte";
 import { registerPendingEditFlush } from "./tabs.svelte";
+
+/// An editor's flush whose send and hold each record their calls; the hold
+/// reads all of the input.
+function editorFlush(): { send: Mock<() => void>; hold: Mock<() => boolean> } {
+  return { send: vi.fn(), hold: vi.fn(() => false) };
+}
 
 type W = Window & typeof globalThis & { __TAURI_INTERNALS__?: unknown };
 
@@ -86,8 +92,12 @@ afterEach(() => {
 describe("windowReload departure hooks", () => {
   test("flushes editor edits, layout hash, and keepalive session PUT in order before reload_window", async () => {
     const order: string[] = [];
-    const unregisterEdit = registerPendingEditFlush("t1", () => {
-      order.push("editor-flush");
+    const unregisterEdit = registerPendingEditFlush("t1", {
+      send: () => order.push("editor-send"),
+      hold: () => {
+        order.push("editor-hold");
+        return false;
+      },
     });
     const replaceSpy = vi.spyOn(window.history, "replaceState").mockImplementation((...args) => {
       order.push("hash-persist");
@@ -113,7 +123,7 @@ describe("windowReload departure hooks", () => {
       scheduleSessionSave();
       await reloadWindow();
 
-      expect(order).toEqual(["editor-flush", "hash-persist", "session-put", "reload_window"]);
+      expect(order).toEqual(["editor-hold", "hash-persist", "session-put", "reload_window"]);
       const putCall = fetchSpy.mock.calls.find(
         ([input, init]) => String(input).includes("/api/session") && init?.method === "PUT",
       );
@@ -171,8 +181,12 @@ describe("windowReload departure hooks", () => {
   test("on mobile, skips session exit flush when recovery rejects and runs it after recovery resolves before reload_window", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const order: string[] = [];
-    const unregisterEdit = registerPendingEditFlush("t1", () => {
-      order.push("editor-flush");
+    const unregisterEdit = registerPendingEditFlush("t1", {
+      send: () => order.push("editor-send"),
+      hold: () => {
+        order.push("editor-hold");
+        return false;
+      },
     });
     stopRecordingRequests();
     const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -213,7 +227,7 @@ describe("windowReload departure hooks", () => {
 
       // Rejected recovery: pre-recovery editor flush runs, session PUT does NOT run.
       await expect(reloadWindow()).rejects.toThrow("tunnel offline");
-      expect(order).toEqual(["native_vocabulary", "editor-flush", "mobile_recover_connection"]);
+      expect(order).toEqual(["native_vocabulary", "editor-hold", "mobile_recover_connection"]);
       expect(sessionStorage.getItem(`chan.layout.ownReload:${sessionWindowId()}`)).toBeNull();
 
       // Resolved recovery ("recovered"): session PUT runs after recovery and before reload_window.
@@ -221,9 +235,9 @@ describe("windowReload departure hooks", () => {
       order.length = 0;
       await reloadWindow();
       expect(order).toEqual([
-        "editor-flush",
+        "editor-hold",
         "mobile_recover_connection",
-        "editor-flush",
+        "editor-hold",
         "session-put",
         "reload_window",
       ]);
@@ -234,9 +248,9 @@ describe("windowReload departure hooks", () => {
       resetLayout([fileTab({ id: "t2", path: "notes/b.md", content: "next", saved: "next" })]);
       await reloadWindow();
       expect(order).toEqual([
-        "editor-flush",
+        "editor-hold",
         "mobile_recover_connection",
-        "editor-flush",
+        "editor-hold",
         "session-put",
         "reload_window",
       ]);
@@ -249,8 +263,8 @@ describe("windowReload departure hooks", () => {
   test.each(["mobile-tauri", "browser"] as const)(
     "a library-discarded window never reloads, runs recovery, or writes on exit (%s)",
     async (mode) => {
-      const editorFlush = vi.fn();
-      const unregisterEdit = registerPendingEditFlush("t1", editorFlush);
+      const flush = editorFlush();
+      const unregisterEdit = registerPendingEditFlush("t1", flush);
       const replaceSpy = vi.spyOn(window.history, "replaceState");
       const storageWrites = vi.spyOn(Storage.prototype, "setItem");
       const invoke = vi.fn(async (cmd: string): Promise<unknown> => {
@@ -289,7 +303,8 @@ describe("windowReload departure hooks", () => {
 
         await reloadWindow();
 
-        expect(editorFlush).not.toHaveBeenCalled();
+        expect(flush.hold).not.toHaveBeenCalled();
+        expect(flush.send).not.toHaveBeenCalled();
         expect(invoke).not.toHaveBeenCalled();
         expect(locationReload).not.toHaveBeenCalled();
         expect(replaceSpy).not.toHaveBeenCalled();
@@ -305,8 +320,8 @@ describe("windowReload departure hooks", () => {
   );
 
   test("window_discarded arriving during mobile_recover_connection cancels departure hooks and reload", async () => {
-    const editorFlush = vi.fn();
-    const unregisterEdit = registerPendingEditFlush("t1", editorFlush);
+    const flush = editorFlush();
+    const unregisterEdit = registerPendingEditFlush("t1", flush);
     let finishRecovery!: () => void;
     const invoke = vi.fn(async (cmd: string): Promise<unknown> => {
       if (cmd === "native_vocabulary") {
@@ -334,7 +349,7 @@ describe("windowReload departure hooks", () => {
       const pending = reloadWindow();
       await vi.waitFor(() => expect(finishRecovery).toBeDefined());
       // Pre-recovery editor flush ran before discard arrived.
-      expect(editorFlush).toHaveBeenCalledTimes(1);
+      expect(flush.hold).toHaveBeenCalledTimes(1);
 
       // Library discard arrives while recovery is in flight.
       onWatchEvent({
@@ -348,7 +363,7 @@ describe("windowReload departure hooks", () => {
       await pending;
 
       // No departure editor flush, no session write, no ownReload, no reload_window.
-      expect(editorFlush).toHaveBeenCalledTimes(1);
+      expect(flush.hold).toHaveBeenCalledTimes(1);
       expect(invoke.mock.calls.some(([cmd]) => cmd === "reload_window")).toBe(false);
       expect(locationReload).not.toHaveBeenCalled();
       expect(sessionRequests("PUT")).toHaveLength(0);
@@ -359,8 +374,8 @@ describe("windowReload departure hooks", () => {
   });
 
   test("direct pre-recovery and departure reload hooks write nothing after window_discarded", () => {
-    const editorFlush = vi.fn();
-    const unregisterEdit = registerPendingEditFlush("t1", editorFlush);
+    const flush = editorFlush();
+    const unregisterEdit = registerPendingEditFlush("t1", flush);
     const replaceSpy = vi.spyOn(window.history, "replaceState");
     const storageWrites = vi.spyOn(Storage.prototype, "setItem");
 
@@ -380,7 +395,8 @@ describe("windowReload departure hooks", () => {
       runPreRecoveryFlushHooks();
       runBeforeReloadHooks();
 
-      expect(editorFlush).not.toHaveBeenCalled();
+      expect(flush.hold).not.toHaveBeenCalled();
+      expect(flush.send).not.toHaveBeenCalled();
       expect(replaceSpy).not.toHaveBeenCalled();
       expect(storageWrites).not.toHaveBeenCalled();
       expect(sessionRequests("PUT")).toHaveLength(0);
@@ -390,8 +406,8 @@ describe("windowReload departure hooks", () => {
   });
 
   test("window_discarded arriving while native_vocabulary is pending cancels recovery, hooks, and reload", async () => {
-    const editorFlush = vi.fn();
-    const unregisterEdit = registerPendingEditFlush("t1", editorFlush);
+    const flush = editorFlush();
+    const unregisterEdit = registerPendingEditFlush("t1", flush);
     const vocabResolvers: Array<(v: unknown) => void> = [];
     const invoke = vi.fn(async (cmd: string): Promise<unknown> => {
       if (cmd === "native_vocabulary") {
@@ -427,7 +443,8 @@ describe("windowReload departure hooks", () => {
       for (const resolve of vocabResolvers.splice(0)) resolve(vocab);
       await pending;
 
-      expect(editorFlush).not.toHaveBeenCalled();
+      expect(flush.hold).not.toHaveBeenCalled();
+      expect(flush.send).not.toHaveBeenCalled();
       expect(invoke.mock.calls.some(([cmd]) => cmd === "mobile_recover_connection")).toBe(false);
       expect(invoke.mock.calls.some(([cmd]) => cmd === "reload_window")).toBe(false);
       expect(locationReload).not.toHaveBeenCalled();
@@ -440,8 +457,8 @@ describe("windowReload departure hooks", () => {
 
   test("window_discarded arriving while mobile_recover_connection rejects settles quietly without throwing or reloading", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const editorFlush = vi.fn();
-    const unregisterEdit = registerPendingEditFlush("t1", editorFlush);
+    const flush = editorFlush();
+    const unregisterEdit = registerPendingEditFlush("t1", flush);
     let rejectRecovery!: (err: Error) => void;
     const invoke = vi.fn(async (cmd: string): Promise<unknown> => {
       if (cmd === "native_vocabulary") {
@@ -468,7 +485,7 @@ describe("windowReload departure hooks", () => {
       scheduleSessionSave();
       const pending = reloadWindow();
       await vi.waitFor(() => expect(rejectRecovery).toBeDefined());
-      expect(editorFlush).toHaveBeenCalledTimes(1);
+      expect(flush.hold).toHaveBeenCalledTimes(1);
 
       onWatchEvent({
         type: "window_command",
@@ -480,7 +497,7 @@ describe("windowReload departure hooks", () => {
       rejectRecovery(new Error("tunnel offline"));
       await expect(pending).resolves.toBeUndefined();
 
-      expect(editorFlush).toHaveBeenCalledTimes(1);
+      expect(flush.hold).toHaveBeenCalledTimes(1);
       expect(warnSpy).not.toHaveBeenCalled();
       expect(invoke.mock.calls.some(([cmd]) => cmd === "reload_window")).toBe(false);
       expect(locationReload).not.toHaveBeenCalled();

@@ -193,6 +193,7 @@
   } from "../state/tabMenu.svelte";
   import { mayFocus } from "../state/keyboardOwner.svelte";
   import { registerFocusProbe, replicaFlagOn, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
+  import { bumpLocalEdit } from "../state/recoveryCopies.svelte";
   // The Editor right-click menu carries no Open Inspector entry (the
   // pane chrome context menu has it) and no window-reload entry
   // (Cmd+R). Its reload row is different: it force-adopts the on-disk
@@ -342,19 +343,32 @@
     | {
         focusCanvas: () => void;
         flushPendingEdits: () => void;
+        holdPendingEdits: () => void;
         restoreOverScene: (json: string) => "not-live" | "applied" | "nothing-newer" | "unreadable";
       }
     | undefined = $state();
   // A text editor's buffered input is what CodeMirror has not read yet: an
   // Android commit waits for its next frame, and a move tears the editor
-  // down after it has copied the tab.
+  // down after it has copied the tab. A hold takes the same input into the
+  // tab with nothing sent, for a recovery copy written while the page
+  // hides, and says whether an editor still holds input it could not read.
   $effect(() =>
-    registerPendingEditFlush(tab.id, () => {
-      canvasRef?.flushPendingEdits();
-      wysiwygRef?.drainInput();
-      sourceRef?.drainInput();
+    registerPendingEditFlush(tab.id, {
+      send: () => {
+        canvasRef?.flushPendingEdits();
+        wysiwygRef?.drainInput();
+        sourceRef?.drainInput();
+      },
+      hold: () => {
+        canvasRef?.holdPendingEdits();
+        const wysiwygUnread = wysiwygRef?.drainInput() === true;
+        const sourceUnread = sourceRef?.drainInput() === true;
+        return wysiwygUnread || sourceUnread;
+      },
     }),
   );
+  // The person's own edit in an editor or a board of this tab.
+  const countLocalEdit = () => bumpLocalEdit(tab.tabLifetimeId);
 
   let ExcalidrawCanvas =
     $state<typeof import("../editor/ExcalidrawCanvas.svelte").default | null>(null);
@@ -2216,6 +2230,7 @@
                 extraExtensions={hubExtensions}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}
+                onLocalEdit={countLocalEdit}
                 onSelectionChange={() => (selVer = selVer + 1)}
                 currentPath={tab.path}
                 onWikiClick={openWikiTarget}
@@ -2233,6 +2248,7 @@
                 extraExtensions={docExtensions}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}
+                onLocalEdit={countLocalEdit}
                 onCaretChange={(from, to) => setTabCaret(tab, from, to)}
                 onSelectionChange={() => (selVer = selVer + 1)}
                 currentPath={tab.path}
@@ -2282,16 +2298,14 @@
     {:else if tab.mode === "table"}
       <!-- Tabular renderer (CSV / TSV). Cell commits flow back
            through the bound value prop; the autosave debouncer
-           picks them up like any other text edit. A hub's tab takes
-           a commit as the person's write, which the hub queues once:
-           table mode has no view of it. No body menu, so a cell and
-           its edit input keep the browser's own. -->
+           picks them up like any other text edit. A commit is the
+           person's write, counted as their edit; a hub's tab takes it
+           through the hub, which queues it once: table mode has no
+           view of it. No body menu, so a cell and its edit input keep
+           the browser's own. -->
       <div class="editor-host" role="presentation">
         <CsvTable
-          bind:value={
-            () => tab.content,
-            (content) => (hub ? setTabContentByPerson(tab, content) : setTabContent(tab, content))
-          }
+          bind:value={() => tab.content, (content) => setTabContentByPerson(tab, content)}
           delimiter={csvDelimiter(tab.path)}
           readonly={readOnly}
         />
@@ -2310,6 +2324,7 @@
             content={tab.content}
             dark={effectiveHybridSurfaceTheme("editor") === "dark"}
             onSceneChange={(json) => setTabContent(tab, json)}
+            onLocalEdit={countLocalEdit}
             session={sceneSession}
             readonly={readOnly}
             loaded={!tab.loading}
@@ -2344,6 +2359,7 @@
                 syntaxHighlight={tab.syntaxHighlight}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}
+                onLocalEdit={countLocalEdit}
               />
             {:else}
               <Source
@@ -2357,6 +2373,7 @@
                 syntaxHighlight={tab.syntaxHighlight}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}
+                onLocalEdit={countLocalEdit}
                 onCaretChange={(from, to) => setTabCaret(tab, from, to)}
               />
             {/if}

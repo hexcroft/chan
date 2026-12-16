@@ -14,6 +14,7 @@ import { applySessionRoster } from "../state/session.svelte";
 import { ApiError } from "../api/errors";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { bufferKey, SESSION_ID } from "../state/editorBuffer";
+import { localEditRevision } from "../state/recoveryCopies.svelte";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { installEditorDom } from "../__tests__/wysiwyg";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
@@ -1355,6 +1356,18 @@ describe("a live drawing", () => {
     await vi.waitFor(() => expect(tab.content).toContain('"stroke"'));
 
     expect({ atAck, dirty: isDirty(tab) }).toEqual({ atAck: false, dirty: false });
+  });
+
+  test("a peer's edit moves no count of the tab's lifetime, and a stroke the board offers moves it", async () => {
+    const { tab, board, socket } = await attachedDrawing();
+    const before = localEditRevision(tab.tabLifetimeId);
+    socket.frame({ type: "update", version: 2, elements: [PEER] });
+    await vi.waitFor(() => expect(tab.content).toContain('"peer"'));
+    const peer = localEditRevision(tab.tabLifetimeId);
+    board.stroke(STROKE);
+    await vi.waitFor(() => expect(socket.pushes()).toHaveLength(1));
+
+    expect({ peer, stroked: localEditRevision(tab.tabLifetimeId) > before }).toEqual({ peer: before, stroked: true });
   });
 
   test("a stroke on the wire keeps the drawing unsaved through a peer's edit until its ack", async () => {

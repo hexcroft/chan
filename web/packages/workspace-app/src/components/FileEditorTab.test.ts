@@ -1218,7 +1218,7 @@ describe("a menu row and its command", () => {
     });
     vi.spyOn(fileOps, "downloadPathWithProgress").mockImplementation((path) => void seen.push(`download ${path}`));
     vi.mocked(exportPathToPdf).mockImplementation(async (path) => void seen.push(`export ${path}`));
-    const commit = vi.fn();
+    const commit = { send: vi.fn(), hold: vi.fn(() => false) };
     const forget = registerPendingEditFlush(tab.id, commit);
     const details = target.querySelector<HTMLElement>("aside.inspector.right")!;
     /// Opens the caret menu and presses the action of the command `id`.
@@ -1242,7 +1242,8 @@ describe("a menu row and its command", () => {
     forget();
 
     expect(seen, "both left inside the press, with no write").toEqual(["download notes/plan.md", "export notes/plan.md"]);
-    expect(commit, "the editor was not asked to commit its input").not.toHaveBeenCalled();
+    expect(commit.send, "the editor was not asked to commit its input").not.toHaveBeenCalled();
+    expect(commit.hold, "nor to hold it").not.toHaveBeenCalled();
     expect(tab.content === tab.saved, "nothing was saved").toBe(false);
   });
 
