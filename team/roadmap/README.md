@@ -121,15 +121,15 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 | --- | --- | --- |
 | [iPad hardware keyboard shortcuts][ipadkeys] | built | owner |
 | [program resume through OSC 7577][resume7577] | not started | design |
-| [creates and uploads that replace][filesafety] | part built | salvage |
+| [creates and uploads that replace][filesafety] | built | landed |
 | [rename compares two versions][renameversions] | part built | build last |
-| [a push acked before it is durable][durableack] | not started | measure |
+| [a push acked before it is durable][durableack] | not started | build |
 | [version and id end with the object][lineage] | not started | build |
 | [lost answers settled by inference][settlement] | not started | build |
 | [edits live in an editor mount][replica] | part built | build |
-| [one recovery copy per file][recoverycopy] | not started | measure |
+| [one recovery copy per file][recoverycopy] | not started | review |
 | [a late classic save doubles][latesave] | not started | build |
-| [closes do not ask the page][closeask] | not started | read |
+| [closes do not ask the page][closeask] | not started | review |
 | [writers around a live session][pathgate] | not started | build |
 | [drawings on the envelope][drawepoch] | parked | after documents |
 | [a late board push over Source text][drawlate] | not started | design |

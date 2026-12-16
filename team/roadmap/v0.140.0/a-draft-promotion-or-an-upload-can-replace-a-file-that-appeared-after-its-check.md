@@ -35,3 +35,12 @@ No create, promotion or upload replaces a file it did not judge.
 3. On a filesystem without the native call, the link-and-unlink arm and the exclusive-create arm each refuse a taken name.
 4. An upload waits behind a classic write that holds the path, and refuses when the file at the path is no longer the one it judged.
 5. Each rule has a test shown red with the rule removed.
+
+## Built
+
+- Merged on `main` at `8d6bcc4dc` (`crates/chan-workspace/src/{no_replace*,file_identity,fs_ops,atomic_write_temp,draft_store,drafts,rooted_fs,mini_workspace,workspace,contacts/*}.rs`, `crates/chan-server/src/{bulk_transfer,control_socket,error,window_bus,routes/{attachments,files,standalone_drafts,standalone_fs,team_config,transfer}}.rs`, `crates/chan-workspace/design.md`, `crates/chan-server/design.md`, `Makefile`).
+- Added the full no-replace fallback chain (`crates/chan-workspace/src/no_replace/{fallback,install}.rs`) behind native `renameat2`/`renamex_np`/`MoveFileExW`: hard link plus unlink, then exclusive create written in place with verified-digest partial cleanup (`remove_partial` guarding the initial stat and verifying SHA-256 readback plus `FileId` before unlinking).
+- Routed single-file and directory draft promotions (`drafts.rs`, `draft_store.rs`, `mini_workspace.rs`, `workspace.rs`), create-only writes (`fs_ops.rs`, `rooted_fs.rs`), and the full creating-route inventory (`routes/{files,attachments,transfer,team_config,standalone_fs,standalone_drafts}.rs`, `bulk_transfer.rs`, `control_socket.rs`) through no-replace publication, with root-swap identity checks (`ensure_path_names_root`), per-component no-follow ancestor traversal (`O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` on Linux, Android, and FreeBSD; single-handle reparse-safe directory open on Windows), and path-locked identity-checked text uploads.
+- Verified with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo doc --locked -D warnings`, `cargo build --no-default-features`, `x86_64-pc-windows-gnu` test clippy, `x86_64-unknown-freebsd` library and test checks, 4,708 passing Rust tests (`70/70` Windows selection) under the socket sentinel, red-before-fix and mutation checks across each rule, and independent cross-model reviews. Native Windows 11 VM execution (including whole-directory promotion) and real `sshfs` mount verification stay queued ahead of release closeout.
+
+Next: landed.
