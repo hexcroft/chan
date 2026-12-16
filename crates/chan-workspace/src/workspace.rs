@@ -14755,4 +14755,77 @@ mod reported_write_tests {
         assert_eq!(ops, expected);
         assert_eq!(std::fs::read_to_string(sub.join("c.md")).unwrap(), "mine");
     }
+
+    /// The reported create stops at the hard link. With the arms forced past
+    /// the link it publishes nothing and never creates the file at its
+    /// name; forced to the link it publishes by the link. The plain write
+    /// forced past the link still copies into place.
+    #[test]
+    fn a_reported_create_never_copies_into_place() {
+        use crate::no_replace::hooks::{self, Arm, Point};
+        let (_cfg, root, workspace) = workspace();
+        let _ = hooks::file_arm();
+        {
+            let _forced = hooks::force(Arm::Copy);
+            let created = Arc::new(AtomicBool::new(false));
+            hooks::at(Point::Created, {
+                let created = Arc::clone(&created);
+                move || {
+                    created.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            let result = workspace.write_text_if_unchanged_reported("a.md", None, None, "mine");
+            assert!(
+                matches!(
+                    &result,
+                    Err(WriteFailure {
+                        error: ChanError::NoReplaceUnsupported { path },
+                        published: Published::No,
+                    }) if path == Path::new("a.md")
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                (
+                    created.load(Ordering::SeqCst),
+                    hooks::file_arm(),
+                    entries(root.path())
+                ),
+                (false, None, Vec::<String>::new()),
+                "(an exclusive create, the arm that placed a file, the entries)"
+            );
+        }
+        {
+            let _forced = hooks::force(Arm::Link);
+            let stat = workspace
+                .write_text_if_unchanged_reported("b.md", None, None, "mine")
+                .unwrap();
+            assert_eq!(
+                (
+                    hooks::file_arm(),
+                    std::fs::read_to_string(root.path().join("b.md")).unwrap(),
+                    stat
+                ),
+                (
+                    Some(Arm::Link),
+                    "mine".to_string(),
+                    workspace.stat("b.md").unwrap()
+                )
+            );
+        }
+        {
+            let _forced = hooks::force(Arm::Copy);
+            workspace
+                .write_text_if_unchanged("c.md", None, None, "mine")
+                .unwrap();
+            assert_eq!(
+                (
+                    hooks::file_arm(),
+                    std::fs::read_to_string(root.path().join("c.md")).unwrap()
+                ),
+                (Some(Arm::Copy), "mine".to_string())
+            );
+        }
+    }
 }

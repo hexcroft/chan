@@ -179,6 +179,19 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
         Ok(())
     }
 
+    /// [`publish_new`](Self::publish_new) by an arm that shows the whole
+    /// file at once or nothing ([`crate::no_replace::publish_whole`]): where
+    /// the filesystem has neither the no-replace rename nor hard links
+    /// nothing is made at `leaf`, and the temporary is removed as it drops.
+    pub(super) fn publish_new_whole(mut self, leaf: &OsStr) -> io::Result<()> {
+        let name = self.name.as_ref().expect("temporary owns its name");
+        let stage = crate::no_replace::PrivateStage::created_as(Path::new(name), self.as_file())?;
+        drop(self.file.take());
+        crate::no_replace::publish_whole(&self.parent, stage, Path::new(leaf))?;
+        self.name = None;
+        Ok(())
+    }
+
     /// [`publish_new`](Self::publish_new), answering what it placed, for a
     /// caller that may have to take it back
     /// ([`crate::no_replace::publish_tracked`]).

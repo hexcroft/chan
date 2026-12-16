@@ -155,7 +155,25 @@ impl<'a> PrivateStage<'a> {
 /// removed before the copy was proved, is [`was_lost_after_create`]: bytes
 /// were exposed at the name, so it is not a taken name.
 pub(crate) fn publish(dir: &Dir, stage: PrivateStage<'_>, to: &Path) -> io::Result<()> {
-    publish_as(dir, &stage, dir, to, false).map(drop)
+    publish_as(dir, &stage, dir, to, false, FileArms::All).map(drop)
+}
+
+/// [`publish`] for a file stage whose name must show nothing or the whole
+/// file, never a part of it: the native call, or a hard link and an unlink
+/// of the stage name, and never the copy into an exclusively created file.
+/// Where the filesystem has neither, nothing is made at `to`, the stage is
+/// left for its owner, and the error is [`has_no_whole_arm`].
+pub(crate) fn publish_whole(dir: &Dir, stage: PrivateStage<'_>, to: &Path) -> io::Result<()> {
+    publish_as(dir, &stage, dir, to, false, FileArms::Whole).map(drop)
+}
+
+/// Which arms a file publication may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileArms {
+    /// Every arm, the copy into an exclusively created file last.
+    All,
+    /// The native call and the hard link, which show the whole file at once.
+    Whole,
 }
 
 /// [`publish`], answering what it exposed so that a caller publishing several
@@ -163,7 +181,7 @@ pub(crate) fn publish(dir: &Dir, stage: PrivateStage<'_>, to: &Path) -> io::Resu
 /// ([`Placed::withdraw`]) when a later one fails, or when what it published
 /// could not be made durable.
 pub(crate) fn publish_tracked(dir: &Dir, stage: PrivateStage<'_>, to: &Path) -> io::Result<Placed> {
-    publish_as(dir, &stage, dir, to, true)
+    publish_as(dir, &stage, dir, to, true, FileArms::All)
 }
 
 /// [`publish_tracked`] with the stage under one handle and the destination
@@ -175,7 +193,7 @@ pub(crate) fn publish_tracked_into(
     to_dir: &Dir,
     to: &Path,
 ) -> io::Result<Placed> {
-    publish_as(stage_dir, &stage, to_dir, to, true)
+    publish_as(stage_dir, &stage, to_dir, to, true, FileArms::All)
 }
 
 fn publish_as(
@@ -184,6 +202,7 @@ fn publish_as(
     to_base: &Dir,
     to: &Path,
     track: bool,
+    arms: FileArms,
 ) -> io::Result<Placed> {
     let (from_parent, from_leaf) = split(stage_dir, stage.rel)?;
     let (to_parent, to_leaf) = split(to_base, to)?;
@@ -196,13 +215,13 @@ fn publish_as(
         to_leaf,
     };
     if stage.known_file {
-        return publish_file(&ends, stage, to, track);
+        return publish_file(&ends, stage, to, track, arms);
     }
     let kind = from_dir.symlink_metadata(from_leaf)?.file_type();
     if kind.is_dir() {
         publish_dir(stage_dir, &ends, stage.rel, to_base, to, track)
     } else if kind.is_file() {
-        publish_file(&ends, stage, to, track)
+        publish_file(&ends, stage, to, track, arms)
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -219,6 +238,7 @@ fn publish_file(
     stage: &PrivateStage<'_>,
     to: &Path,
     track: bool,
+    arms: FileArms,
 ) -> io::Result<Placed> {
     // What the stage is comes from this one look, taken before the entry is
     // exposed: afterwards another writer may have put something else at the
@@ -246,7 +266,10 @@ fn publish_file(
         Native::Unsupported => {
             #[cfg(unix)]
             {
-                if let Some(copy) = fallback::publish_file(ends, staged.node(), true, track)? {
+                if arms == FileArms::Whole {
+                    fallback::publish_file_linked(ends, staged.node())?;
+                } else if let Some(copy) = fallback::publish_file(ends, staged.node(), true, track)?
+                {
                     return Ok(if track {
                         Placed::file(to, copy)
                     } else {
@@ -256,6 +279,7 @@ fn publish_file(
             }
             #[cfg(not(unix))]
             {
+                let _ = arms;
                 return Err(no_arm());
             }
         }
@@ -536,6 +560,45 @@ pub(crate) fn was_lost_after_create(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<LostAfterCreate>())
+}
+
+/// The error payload of [`no_whole_arm`].
+#[derive(Debug)]
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the Unix fallback lacks a whole arm")
+)]
+struct NoWholeArm(PathBuf);
+
+impl std::fmt::Display for NoWholeArm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this filesystem has neither a no-replace rename nor hard links, so {} cannot be \
+             published whole; nothing was made at the name",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for NoWholeArm {}
+
+/// The error for a file [`publish_whole`] could not publish at `leaf`: the
+/// filesystem has neither the native call nor hard links, and nothing was
+/// made at the name. Its kind is `ErrorKind::Unsupported`.
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "only the Unix fallback lacks a whole arm")
+)]
+fn no_whole_arm(leaf: &OsStr) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, NoWholeArm(PathBuf::from(leaf)))
+}
+
+/// Whether `error` is a [`no_whole_arm`] one.
+pub(crate) fn has_no_whole_arm(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<NoWholeArm>())
 }
 
 /// The child a directory publication found taken, when it was not the

@@ -1698,19 +1698,34 @@ impl Publication {
     /// this write: [`Published::No`] only for a create the name refused as
     /// taken, which exposed nothing; [`Published::Unknown`] for every other
     /// failure of the call, a replacing rename's included.
+    ///
+    /// A create under [`Durability::ToTop`] takes the name by an arm that
+    /// shows the whole file at once (the native call or a hard link) and
+    /// never copies into place: where the filesystem has neither, nothing
+    /// is made at the name and the write is
+    /// [`ChanError::NoReplaceUnsupported`], [`Published::No`].
     fn publish<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         self,
         tmp: AtomicWriteTemp<P>,
         parent: &cap_std::fs::Dir,
         leaf: &std::ffi::OsStr,
         rel: &Path,
+        durability: Durability,
     ) -> std::result::Result<(), WriteFailure> {
-        let published = match self {
-            Self::Replace => tmp.replace(leaf),
-            Self::CreateOnly | Self::CreateNew => tmp.publish_new(leaf),
+        let published = match (self, durability) {
+            (Self::Replace, _) => tmp.replace(leaf),
+            (Self::CreateOnly | Self::CreateNew, Durability::Folder) => tmp.publish_new(leaf),
+            (Self::CreateOnly | Self::CreateNew, Durability::ToTop(_)) => {
+                tmp.publish_new_whole(leaf)
+            }
         };
         match published {
             Ok(()) => Ok(()),
+            Err(error) if crate::no_replace::has_no_whole_arm(&error) => {
+                Err(WriteFailure::none(ChanError::NoReplaceUnsupported {
+                    path: rel.to_path_buf(),
+                }))
+            }
             Err(error) if crate::no_replace::was_lost_after_create(&error) => {
                 Err(WriteFailure::unknown(ChanError::WriteConflict {
                     current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
@@ -1999,9 +2014,10 @@ impl Ending {
         parent: &cap_std::fs::Dir,
         leaf: &std::ffi::OsStr,
         rel: &Path,
+        durability: Durability,
     ) -> std::result::Result<(), WriteFailure> {
         match self {
-            Self::Publish(publication) => publication.publish(tmp, parent, leaf, rel),
+            Self::Publish(publication) => publication.publish(tmp, parent, leaf, rel, durability),
             Self::Judged(judgment) => publish_judged(tmp, judgment, parent, leaf, rel),
         }
     }
@@ -2050,7 +2066,7 @@ fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     #[cfg(all(unix, any(test, feature = "test-hooks")))]
     durability_hooks::publish(parent, leaf)
         .map_err(|error| WriteFailure::unknown(map_cap_err(error, rel)))?;
-    ending.publish(tmp, parent, leaf, rel)?;
+    ending.publish(tmp, parent, leaf, rel, durability)?;
     sync_published_folder(parent).map_err(WriteFailure::unknown)?;
     durability
         .sync_above(parent, rel)
@@ -2082,7 +2098,9 @@ pub(crate) enum Durability {
     /// `top`, met by a [`climb`] from the folder the file was named in; a
     /// climb that does not meet `top` fails the write with nothing above
     /// the folder synced. Off Unix nothing above the folder is synced and
-    /// no climb is made: a directory sync is no call there.
+    /// no climb is made: a directory sync is no call there. A create takes
+    /// its name whole or not at all, never by a copy into place
+    /// ([`Publication::publish`]).
     ToTop(ClimbTop),
 }
 
