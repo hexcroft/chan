@@ -14,11 +14,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
 use tokio::sync::{oneshot, Notify};
 use uuid::Uuid;
 
@@ -175,6 +174,19 @@ pub(crate) fn can_fit_phase_in_cli_deadline(
 /// prepare request carrying `deadHostBackstopMs`.
 pub(crate) fn backstop_commit_deadline_from(earliest_disarm_sent: Instant) -> Instant {
     earliest_disarm_sent + Duration::from_millis(BACKSTOP_COMMIT_WINDOW_MS)
+}
+
+/// Record the earliest send timestamp of any finalize request carrying
+/// `deadHostBackstopMs` so the post-disarm commit window starts when the first
+/// backstop-bearing request is dispatched.
+pub(crate) fn record_backstop_send(
+    earliest: &mut Option<Instant>,
+    detail: &ClosePreflightFinalizeDetail,
+    sent_at: Instant,
+) {
+    if detail.dead_host_backstop_ms.is_some() {
+        *earliest = Some(earliest.map_or(sent_at, |prev| prev.min(sent_at)));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2063,20 +2075,6 @@ pub(crate) fn dispatch_resume_and_restore_with(
     }
 }
 
-/// Dispatch `resume_and_restore` to every prepared window still open in `app`.
-pub(crate) fn dispatch_resume_and_restore_all<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    prepared: &[PreparedTarget],
-) {
-    dispatch_resume_and_restore_with(prepared, |label, detail| {
-        if let Some(window) = app.get_webview_window(label) {
-            dispatch_finalize_event(&window, detail)
-        } else {
-            Ok(())
-        }
-    });
-}
-
 /// Summary inputs for rendering a consolidated multi-window confirmation dialog.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MultiWindowPromptSummary {
@@ -2235,6 +2233,14 @@ impl ClaimKind {
     }
 }
 
+/// Lifecycle state of an active window claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimInvalidation {
+    Active,
+    Destroyed,
+    Navigated,
+}
+
 /// Exclusive ownership token held on one window during close preflight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WindowClaim {
@@ -2243,7 +2249,13 @@ pub(crate) struct WindowClaim {
     pub native_incarnation: u64,
     pub document_id: Option<String>,
     pub started_gen: u64,
-    pub invalidated: bool,
+    pub invalidation: ClaimInvalidation,
+}
+
+#[derive(Default)]
+struct WindowClaimsInner {
+    map: HashMap<String, WindowClaim>,
+    deferred_last_window_exit: bool,
 }
 
 /// Leaf-locked table of active exclusive window claims.
@@ -2252,7 +2264,8 @@ pub(crate) struct WindowClaim {
 /// locked, callers MUST lock `shutdown` before `window_claims`.
 #[derive(Default)]
 pub(crate) struct WindowClaims {
-    claims: Mutex<HashMap<String, WindowClaim>>,
+    inner: Mutex<WindowClaimsInner>,
+    on_non_quit_drained: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// RAII guard that releases every claim it acquired on drop if still owned by
@@ -2275,10 +2288,25 @@ impl WindowClaimGuard {
             return;
         }
         self.active = false;
-        let mut map = lock_or_recover(&self.claims.claims);
-        for label in &self.labels {
-            if map.get(label).is_some_and(|c| c.op_id == self.op_id) {
-                map.remove(label);
+        let fire_deferred = {
+            let mut inner = lock_or_recover(&self.claims.inner);
+            for label in &self.labels {
+                if inner.map.get(label).is_some_and(|c| c.op_id == self.op_id) {
+                    inner.map.remove(label);
+                }
+            }
+            if inner.deferred_last_window_exit
+                && !inner.map.values().any(|claim| !claim.kind.is_quit())
+            {
+                inner.deferred_last_window_exit = false;
+                true
+            } else {
+                false
+            }
+        };
+        if fire_deferred {
+            if let Some(callback) = self.claims.on_non_quit_drained.get() {
+                callback();
             }
         }
     }
@@ -2291,19 +2319,39 @@ impl Drop for WindowClaimGuard {
 }
 
 impl WindowClaims {
+    /// Register the callback invoked outside the claims lock once the last
+    /// non-quit claim drains after a deferred last-window exit request.
+    pub(crate) fn set_on_non_quit_drained<F>(&self, callback: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let _ = self.on_non_quit_drained.set(Arc::new(callback));
+    }
+
     /// Whether any active non-quit claim is currently held.
     pub(crate) fn has_non_quit_claim(&self) -> bool {
-        let map = lock_or_recover(&self.claims);
-        map.values().any(|claim| !claim.kind.is_quit())
+        let inner = lock_or_recover(&self.inner);
+        inner.map.values().any(|claim| !claim.kind.is_quit())
     }
 
     /// Deterministic first claimed label belonging to a non-quit operation.
     pub(crate) fn first_non_quit_claim_label(&self) -> Option<String> {
-        let map = lock_or_recover(&self.claims);
-        map.iter()
+        let inner = lock_or_recover(&self.inner);
+        inner
+            .map
+            .iter()
             .filter(|(_, claim)| !claim.kind.is_quit())
             .map(|(label, _)| label.clone())
             .min()
+    }
+
+    /// Whether `label` is currently held by `op_id` and was cleanly destroyed
+    /// without navigating first.
+    pub(crate) fn is_destroyed_for_op(&self, op_id: Uuid, label: &str) -> bool {
+        let inner = lock_or_recover(&self.inner);
+        inner.map.get(label).is_some_and(|claim| {
+            claim.op_id == op_id && claim.invalidation == ClaimInvalidation::Destroyed
+        })
     }
 
     /// Acquire an exclusive claim on one window label.
@@ -2343,11 +2391,11 @@ impl WindowClaims {
         &self,
         entries: Vec<(String, WindowClaim)>,
     ) -> Result<Vec<String>, Vec<String>> {
-        let mut map = lock_or_recover(&self.claims);
+        let mut inner = lock_or_recover(&self.inner);
         let mut conflicts = Vec::new();
         let mut seen = HashSet::new();
         for (label, _) in &entries {
-            if map.contains_key(label) || !seen.insert(label.clone()) {
+            if inner.map.contains_key(label) || !seen.insert(label.clone()) {
                 conflicts.push(label.clone());
             }
         }
@@ -2359,7 +2407,7 @@ impl WindowClaims {
         let mut labels = Vec::with_capacity(entries.len());
         for (label, claim) in entries {
             labels.push(label.clone());
-            map.insert(label, claim);
+            inner.map.insert(label, claim);
         }
         Ok(labels)
     }
@@ -2372,22 +2420,26 @@ impl WindowClaims {
         incarnation: u64,
         new_started_gen: u64,
     ) -> bool {
-        let mut map = lock_or_recover(&self.claims);
-        if let Some(claim) = map.get_mut(label) {
+        let mut inner = lock_or_recover(&self.inner);
+        if let Some(claim) = inner.map.get_mut(label) {
             if claim.native_incarnation == incarnation && claim.started_gen != new_started_gen {
-                claim.invalidated = true;
+                claim.invalidation = ClaimInvalidation::Navigated;
                 return true;
             }
         }
         false
     }
 
-    /// Mark an active claim invalidated when `label` is destroyed.
+    /// Mark an active claim invalidated when `label` is destroyed. Only
+    /// transitions `Active -> Destroyed` so a prior navigation invalidation is
+    /// never masked by a subsequent destroy.
     pub(crate) fn invalidate_for_destroy(&self, label: &str, incarnation: Option<u64>) -> bool {
-        let mut map = lock_or_recover(&self.claims);
-        if let Some(claim) = map.get_mut(label) {
-            if incarnation.is_none_or(|inc| claim.native_incarnation == inc) {
-                claim.invalidated = true;
+        let mut inner = lock_or_recover(&self.inner);
+        if let Some(claim) = inner.map.get_mut(label) {
+            if incarnation.is_none_or(|inc| claim.native_incarnation == inc)
+                && claim.invalidation == ClaimInvalidation::Active
+            {
+                claim.invalidation = ClaimInvalidation::Destroyed;
                 return true;
             }
         }
@@ -2401,20 +2453,60 @@ impl WindowClaims {
         op_id: Uuid,
         expected: &[(String, u64, u64)],
     ) -> Result<(), String> {
-        let map = lock_or_recover(&self.claims);
+        let inner = lock_or_recover(&self.inner);
         for (label, inc, started_gen) in expected {
-            let Some(claim) = map.get(label) else {
+            let Some(claim) = inner.map.get(label) else {
                 return Err(format!("claim missing for window {label}"));
             };
             if claim.op_id != op_id {
                 return Err(format!("claim for window {label} belongs to another op"));
             }
-            if claim.invalidated {
+            if claim.invalidation != ClaimInvalidation::Active {
                 return Err(format!("claim for window {label} was invalidated"));
             }
             if claim.native_incarnation != *inc || claim.started_gen != *started_gen {
                 return Err(format!(
                     "window {label} identity changed during close preflight"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify quit claims while permitting shrink-only inventory changes.
+    ///
+    /// Every label still in `live_eligible_labels` must remain `Active` with
+    /// matching `(op_id, native_incarnation, started_gen)` (rejecting
+    /// navigation or same-label replacement). Labels absent from
+    /// `live_eligible_labels` are permitted iff owned by `op_id` and cleanly
+    /// destroyed (or no longer live without a navigation invalidation).
+    pub(crate) fn verify_quit_claims_shrink_only(
+        &self,
+        op_id: Uuid,
+        expected_claimed: &[(String, u64, u64)],
+        live_eligible_labels: &[String],
+    ) -> Result<(), String> {
+        let live_set: HashSet<&str> = live_eligible_labels.iter().map(String::as_str).collect();
+        let inner = lock_or_recover(&self.inner);
+        for (label, inc, started_gen) in expected_claimed {
+            let Some(claim) = inner.map.get(label) else {
+                return Err(format!("claim missing for window {label}"));
+            };
+            if claim.op_id != op_id {
+                return Err(format!("claim for window {label} belongs to another op"));
+            }
+            if claim.native_incarnation != *inc || claim.started_gen != *started_gen {
+                return Err(format!(
+                    "window {label} identity changed during close preflight"
+                ));
+            }
+            if live_set.contains(label.as_str()) {
+                if claim.invalidation != ClaimInvalidation::Active {
+                    return Err(format!("claim for window {label} was invalidated"));
+                }
+            } else if claim.invalidation == ClaimInvalidation::Navigated {
+                return Err(format!(
+                    "claim for window {label} was invalidated by navigation"
                 ));
             }
         }
@@ -3030,6 +3122,29 @@ impl ShutdownCoordinator {
         action: ShutdownTargetAction,
         keep_promised: bool,
     ) -> Result<ShutdownTargetAction, QuitStartBlocked> {
+        self.try_begin_direct_draining_inner(claims, action, keep_promised, false)
+    }
+
+    /// Transition an idle `Running` coordinator directly into `Draining` on a
+    /// last-window exit, atomically arming `deferred_last_window_exit` under
+    /// `shutdown -> window_claims` when a non-quit claim is still draining so
+    /// releasing the last non-quit claim retries exit without a lost wakeup.
+    pub(crate) fn try_begin_last_window_direct_draining(
+        &mut self,
+        claims: &WindowClaims,
+        action: ShutdownTargetAction,
+        keep_promised: bool,
+    ) -> Result<ShutdownTargetAction, QuitStartBlocked> {
+        self.try_begin_direct_draining_inner(claims, action, keep_promised, true)
+    }
+
+    fn try_begin_direct_draining_inner(
+        &mut self,
+        claims: &WindowClaims,
+        action: ShutdownTargetAction,
+        keep_promised: bool,
+        defer_if_non_quit_blocked: bool,
+    ) -> Result<ShutdownTargetAction, QuitStartBlocked> {
         match &self.phase {
             ShutdownPhase::Exiting { .. } => Err(QuitStartBlocked::AlreadyExiting),
             ShutdownPhase::Draining { .. } => Err(QuitStartBlocked::AlreadyDraining),
@@ -3039,11 +3154,21 @@ impl ShutdownCoordinator {
                 focus_label: active.focus_label.clone(),
             }),
             ShutdownPhase::Running { active_quit: None } => {
-                if claims.has_non_quit_claim() {
-                    return Err(QuitStartBlocked::NonQuitClaim {
-                        holder_label: claims.first_non_quit_claim_label(),
-                    });
+                let mut inner = lock_or_recover(&claims.inner);
+                if inner.map.values().any(|claim| !claim.kind.is_quit()) {
+                    if defer_if_non_quit_blocked {
+                        inner.deferred_last_window_exit = true;
+                    }
+                    let holder_label = inner
+                        .map
+                        .iter()
+                        .filter(|(_, claim)| !claim.kind.is_quit())
+                        .map(|(label, _)| label.clone())
+                        .min();
+                    return Err(QuitStartBlocked::NonQuitClaim { holder_label });
                 }
+                inner.deferred_last_window_exit = false;
+                drop(inner);
                 self.phase = ShutdownPhase::Draining {
                     action,
                     keep_promised,
@@ -3052,6 +3177,63 @@ impl ShutdownCoordinator {
                 Ok(action)
             }
         }
+    }
+
+    /// Atomically commit a single-window claimed shutdown (such as
+    /// `terminal-exec`) directly from `Running { active_quit: None }` into
+    /// `Draining` under strict `shutdown -> window_claims` lock order without
+    /// releasing the window claim before `Draining` takes effect.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_commit_claimed_direct_draining(
+        &mut self,
+        claims: &WindowClaims,
+        op_id: Uuid,
+        expected_claimed: &[(String, u64, u64)],
+        prepared: &[PreparedTarget],
+        backstop_deadline: Option<Instant>,
+        now: Instant,
+        action: ShutdownTargetAction,
+        keep_promised: bool,
+    ) -> Result<ShutdownTargetAction, String> {
+        if !matches!(self.phase, ShutdownPhase::Running { active_quit: None }) {
+            return Err("shutdown or quit already in progress".to_string());
+        }
+        verify_commit_gate(prepared, false, None, backstop_deadline, now)
+            .map_err(|err| format!("commit gate refused direct shutdown: {err:?}"))?;
+
+        let mut inner = lock_or_recover(&claims.inner);
+        for (label, inc, started_gen) in expected_claimed {
+            let Some(claim) = inner.map.get(label) else {
+                return Err(format!("claim missing for window {label}"));
+            };
+            if claim.op_id != op_id {
+                return Err(format!("claim for window {label} belongs to another op"));
+            }
+            if claim.invalidation != ClaimInvalidation::Active {
+                return Err(format!("claim for window {label} was invalidated"));
+            }
+            if claim.native_incarnation != *inc || claim.started_gen != *started_gen {
+                return Err(format!(
+                    "window {label} identity changed during close preflight"
+                ));
+            }
+        }
+        if inner
+            .map
+            .values()
+            .any(|claim| !claim.kind.is_quit() && claim.op_id != op_id)
+        {
+            return Err("another close or hide is in progress".to_string());
+        }
+        inner.deferred_last_window_exit = false;
+        drop(inner);
+
+        self.phase = ShutdownPhase::Draining {
+            action,
+            keep_promised,
+            macos_terminate_replies_pending: 0,
+        };
+        Ok(action)
     }
 
     /// Record the window label currently hosting or parenting the active quit
@@ -3111,11 +3293,24 @@ impl ShutdownCoordinator {
             _ => return Err(QuitCommitRefusal::NotActiveQuit),
         };
 
-        verify_commit_gate(prepared, false, cli_deadline, backstop_commit_deadline, now)
-            .map_err(QuitCommitRefusal::GateRefused)?;
+        let live_set: HashSet<&str> = live_eligible_labels.iter().map(String::as_str).collect();
+        let surviving_prepared: Vec<PreparedTarget> = prepared
+            .iter()
+            .filter(|target| live_set.contains(target.label.as_str()))
+            .cloned()
+            .collect();
+
+        verify_commit_gate(
+            &surviving_prepared,
+            false,
+            cli_deadline,
+            backstop_commit_deadline,
+            now,
+        )
+        .map_err(QuitCommitRefusal::GateRefused)?;
 
         claims
-            .verify_claims(op_id, expected_claimed)
+            .verify_quit_claims_shrink_only(op_id, expected_claimed, live_eligible_labels)
             .map_err(QuitCommitRefusal::ClaimInvalidated)?;
 
         let claimed_set: HashSet<&str> = expected_claimed
@@ -3327,8 +3522,13 @@ where
             raise_label,
             notify_busy,
         } => {
-            if notify_busy || raise_label.is_some() {
-                on_cancel_busy(raise_label);
+            if (notify_busy || raise_label.is_some())
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    on_cancel_busy(raise_label);
+                }))
+                .is_err()
+            {
+                tracing::error!("panic caught inside macOS terminate busy callback");
             }
         }
         MacTerminateDecision::TerminateLater {
@@ -3338,10 +3538,45 @@ where
         } => {
             if start_quit {
                 if let Some(op_id) = op_id {
-                    on_start_quit(op_id);
+                    struct StartQuitRollback<'a> {
+                        shutdown: &'a Mutex<ShutdownCoordinator>,
+                        op_id: Uuid,
+                        armed: bool,
+                    }
+                    impl Drop for StartQuitRollback<'_> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                let mut guard = lock_or_recover(self.shutdown);
+                                let _ = guard.cancel_active_quit(self.op_id);
+                            }
+                        }
+                    }
+                    let mut rollback = StartQuitRollback {
+                        shutdown,
+                        op_id,
+                        armed: true,
+                    };
+                    let started =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            on_start_quit(op_id);
+                        }));
+                    if started.is_ok() {
+                        rollback.armed = false;
+                        return code;
+                    }
+                    drop(rollback);
+                    tracing::error!(
+                        "panic caught starting macOS quit preflight; cancelling termination"
+                    );
+                    return 0;
                 }
-            } else if op_id.is_some() {
-                on_focus_active(focus_label);
+            } else if op_id.is_some()
+                && std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    on_focus_active(focus_label);
+                }))
+                .is_err()
+            {
+                tracing::error!("panic caught inside macOS terminate focus callback");
             }
         }
     }
@@ -4634,7 +4869,7 @@ mod tests {
                     native_incarnation: 1,
                     document_id: Some("doc-local::w-1".to_string()),
                     started_gen: 1,
-                    invalidated: false,
+                    invalidation: ClaimInvalidation::Active,
                 },
             )
             .unwrap();
@@ -4677,7 +4912,7 @@ mod tests {
                     native_incarnation: 2,
                     document_id: None,
                     started_gen: 1,
-                    invalidated: false,
+                    invalidation: ClaimInvalidation::Active,
                 },
             )
             .unwrap();
@@ -4789,7 +5024,7 @@ mod tests {
                     native_incarnation: 1,
                     document_id: Some("doc-local::w-1".to_string()),
                     started_gen: 1,
-                    invalidated: false,
+                    invalidation: ClaimInvalidation::Active,
                 },
             )
             .unwrap();
@@ -5207,5 +5442,219 @@ mod tests {
         assert!(admission.clear_connecting_atomic("ds-dup", fence_b.token, &connecting));
         assert!(!connecting.lock().unwrap().contains("ds-dup"));
         assert!(!admission.is_devserver_fence_current("ds-dup", None, fence_b));
+    }
+
+    #[test]
+    fn deferred_last_window_exit_retries_once_when_last_non_quit_claim_drains() {
+        let claims = Arc::new(WindowClaims::default());
+        let drained_calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&drained_calls);
+        claims.set_on_non_quit_drained(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let mut shutdown = ShutdownCoordinator::default();
+        let op_id = Uuid::new_v4();
+        let guard = claims
+            .claim_single(
+                "local::w-last".to_string(),
+                WindowClaim {
+                    op_id,
+                    kind: ClaimKind::SingleHide,
+                    native_incarnation: 1,
+                    document_id: Some("doc-last".to_string()),
+                    started_gen: 1,
+                    invalidation: ClaimInvalidation::Active,
+                },
+            )
+            .expect("claim last window");
+
+        // Graceful keep hide holds its claim across native Destroyed until the
+        // destroy barrier settles; last-window direct draining must arm the
+        // deferred retry atomically under shutdown -> claims.
+        assert!(claims.invalidate_for_destroy("local::w-last", Some(1)));
+        assert_eq!(
+            shutdown.try_begin_last_window_direct_draining(
+                &claims,
+                ShutdownTargetAction::Exit(0),
+                true,
+            ),
+            Err(QuitStartBlocked::NonQuitClaim {
+                holder_label: Some("local::w-last".to_string()),
+            })
+        );
+        assert_eq!(drained_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            shutdown.phase(),
+            &ShutdownPhase::Running { active_quit: None }
+        );
+
+        // Releasing the last non-quit claim fires the callback exactly once.
+        drop(guard);
+        assert_eq!(drained_calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent non-quit claim drain without another deferred exit request
+        // does not fire again.
+        let second = claims
+            .claim_single(
+                "local::w-other".to_string(),
+                WindowClaim {
+                    op_id: Uuid::new_v4(),
+                    kind: ClaimKind::SingleClose,
+                    native_incarnation: 2,
+                    document_id: None,
+                    started_gen: 0,
+                    invalidation: ClaimInvalidation::Active,
+                },
+            )
+            .expect("second claim");
+        drop(second);
+        assert_eq!(drained_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn shrink_only_quit_claims_allow_destroyed_and_reject_navigated_or_replaced() {
+        let claims = Arc::new(WindowClaims::default());
+        let op_id = Uuid::new_v4();
+        let _guard = claims
+            .claim_batch(vec![
+                (
+                    "local::w-a".to_string(),
+                    WindowClaim {
+                        op_id,
+                        kind: ClaimKind::Quit,
+                        native_incarnation: 1,
+                        document_id: Some("doc-a".to_string()),
+                        started_gen: 1,
+                        invalidation: ClaimInvalidation::Active,
+                    },
+                ),
+                (
+                    "local::w-b".to_string(),
+                    WindowClaim {
+                        op_id,
+                        kind: ClaimKind::Quit,
+                        native_incarnation: 2,
+                        document_id: Some("doc-b".to_string()),
+                        started_gen: 1,
+                        invalidation: ClaimInvalidation::Active,
+                    },
+                ),
+            ])
+            .expect("quit batch claim");
+        let expected = vec![
+            ("local::w-a".to_string(), 1, 1),
+            ("local::w-b".to_string(), 2, 1),
+        ];
+
+        // Clean destroy of w-b while w-b is absent from live_eligible succeeds.
+        assert!(claims.invalidate_for_destroy("local::w-b", Some(2)));
+        assert!(claims
+            .verify_quit_claims_shrink_only(op_id, &expected, &["local::w-a".to_string()])
+            .is_ok());
+
+        // Same-label replacement (w-b appears in live_eligible while claim is Destroyed) fails.
+        assert!(claims
+            .verify_quit_claims_shrink_only(
+                op_id,
+                &expected,
+                &["local::w-a".to_string(), "local::w-b".to_string()],
+            )
+            .is_err());
+
+        // Navigation on w-a fails both when live and even if destroyed afterward.
+        assert!(claims.invalidate_for_navigation("local::w-a", 1, 2));
+        assert!(!claims.invalidate_for_destroy("local::w-a", Some(1)));
+        assert!(claims
+            .verify_quit_claims_shrink_only(op_id, &expected, &["local::w-a".to_string()])
+            .is_err());
+        assert!(claims
+            .verify_quit_claims_shrink_only(op_id, &expected, &[])
+            .is_err());
+    }
+
+    #[test]
+    fn macos_dispatch_panic_safety_rolls_back_active_quit_without_reply() {
+        let claims = Arc::new(WindowClaims::default());
+        let shutdown = Arc::new(Mutex::new(ShutdownCoordinator::default()));
+
+        // Panic inside on_start_quit rolls back active_quit to None and returns
+        // NSTerminateCancel (0) without sending a spurious AppKit reply.
+        let code = dispatch_macos_should_terminate(
+            &shutdown,
+            &claims,
+            Uuid::new_v4(),
+            |_op_id| panic!("simulated start-quit panic"),
+            |_| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            shutdown.lock().unwrap().phase(),
+            &ShutdownPhase::Running { active_quit: None }
+        );
+
+        // Panic inside on_focus_active while coalescing an active quit does not
+        // wedge active_quit or lose the pending reply count.
+        let active_op = Uuid::new_v4();
+        shutdown
+            .lock()
+            .unwrap()
+            .try_begin_quit_preflight(&claims, active_op, ShutdownTargetAction::Exit(0))
+            .expect("begin quit preflight");
+        let code = dispatch_macos_should_terminate(
+            &shutdown,
+            &claims,
+            Uuid::new_v4(),
+            |_| unreachable!(),
+            |_label| panic!("simulated focus panic"),
+            |_| unreachable!(),
+        );
+        assert_eq!(code, 2);
+        let reply_count = Arc::new(AtomicUsize::new(0));
+        let rc = Arc::clone(&reply_count);
+        let mac_claim = MacTerminateClaim::with_reply_hook(
+            Arc::clone(&shutdown),
+            active_op,
+            move |should_terminate| {
+                assert!(!should_terminate);
+                rc.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        mac_claim.cancel_now();
+        assert_eq!(reply_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            shutdown.lock().unwrap().phase(),
+            &ShutdownPhase::Running { active_quit: None }
+        );
+
+        // Panic inside on_cancel_busy still returns NSTerminateCancel (0).
+        let busy_guard = claims
+            .claim_single(
+                "local::w-busy".to_string(),
+                WindowClaim {
+                    op_id: Uuid::new_v4(),
+                    kind: ClaimKind::SingleClose,
+                    native_incarnation: 1,
+                    document_id: None,
+                    started_gen: 0,
+                    invalidation: ClaimInvalidation::Active,
+                },
+            )
+            .expect("busy claim");
+        let code = dispatch_macos_should_terminate(
+            &shutdown,
+            &claims,
+            Uuid::new_v4(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            |_label| panic!("simulated cancel-busy panic"),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            shutdown.lock().unwrap().phase(),
+            &ShutdownPhase::Running { active_quit: None }
+        );
+        drop(busy_guard);
     }
 }

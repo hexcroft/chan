@@ -86,7 +86,6 @@ impl LastWindowState {
 
     /// Every label that currently holds at least one unsettled close or hide
     /// reservation.
-    #[cfg(test)]
     pub(crate) fn pending_labels(&self) -> HashSet<String> {
         self.pending_closing_labels
             .iter()
@@ -286,7 +285,6 @@ pub(crate) fn put_away(state: &AppState) -> HashSet<String> {
 }
 
 /// [`put_away`] unioned with labels already reserved in `pending`.
-#[cfg(test)]
 pub(crate) fn put_away_with_pending(
     state: &AppState,
     pending: &LastWindowState,
@@ -329,14 +327,26 @@ pub(crate) fn read_close<R: Runtime>(
 }
 
 /// Ask the rule about `gesture` on `label` given an already-collected list of
-/// shown window labels.
+/// shown window labels, excluding any labels currently reserved in
+/// `state.last_window_gate`.
 pub(crate) fn check_with_shown(
     shown: &[String],
     state: &AppState,
     label: &str,
     gesture: Gesture,
 ) -> Result<(), String> {
-    if !shown.iter().any(|shown| shown == label) {
+    let gone = {
+        let gate = state
+            .last_window_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        put_away_with_pending(state, &gate)
+    };
+    let effective: Vec<&String> = shown
+        .iter()
+        .filter(|candidate| !gone.contains(candidate.as_str()))
+        .collect();
+    if !effective.iter().any(|shown| shown.as_str() == label) {
         return Ok(());
     }
     if gesture == Gesture::Hide && label.starts_with("control-terminal-") {
@@ -350,7 +360,7 @@ pub(crate) fn check_with_shown(
         Gesture::Close => own_sessions(state, embedded, label),
     };
     let reading = Reading {
-        others_shown: shown.len() - 1,
+        others_shown: effective.len() - 1,
         live: embedded.live_terminal_sessions(),
         own,
     };
@@ -370,7 +380,14 @@ pub(crate) fn check<R: Runtime>(
     label: &str,
     gesture: Gesture,
 ) -> Result<(), String> {
-    let shown = shown_windows(app, state);
+    let gone = {
+        let gate = state
+            .last_window_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        put_away_with_pending(state, &gate)
+    };
+    let shown = shown_windows_excluding(app, &gone);
     check_with_shown(&shown, state, label, gesture)
 }
 
@@ -411,6 +428,8 @@ pub(crate) fn reserve_with_shown(
     gesture: Gesture,
 ) -> Result<(Option<Reading>, CloseReservation), String> {
     let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gone = put_away_with_pending(state, &guard);
+    gone.extend(buried.iter().cloned());
     let (live, own) = state
         .embedded()
         .map(|embedded| {
@@ -422,7 +441,7 @@ pub(crate) fn reserve_with_shown(
         })
         .unwrap_or((0, 0));
     let (reading, token) =
-        guard.check_and_reserve_close(shown, buried, label, gesture, live, own)?;
+        guard.check_and_reserve_close(shown, &gone, label, gesture, live, own)?;
     drop(guard);
     Ok((
         reading,

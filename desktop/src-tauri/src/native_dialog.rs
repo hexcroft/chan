@@ -788,6 +788,135 @@ fn run_unconfirmed_alert(
     map_macos_alert_response(response, &button_map)
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn build_gtk_warning_dialog(title: &str, message: &str) -> gtk::MessageDialog {
+    use gtk::prelude::*;
+
+    let dialog = gtk::MessageDialog::new(
+        None::<&gtk::Window>,
+        gtk::DialogFlags::MODAL,
+        gtk::MessageType::Warning,
+        gtk::ButtonsType::Ok,
+        title,
+    );
+    dialog.set_title(title);
+    dialog.set_secondary_text(Some(message));
+    if let Some(accessible) = dialog.accessible() {
+        // Override GtkMessageDialog's stock level name ("Warning") so AT-SPI
+        // reports the actual dialog title.
+        accessible.set_name(title);
+    }
+    dialog.set_default_response(gtk::ResponseType::Ok);
+    dialog.set_position(gtk::WindowPosition::Center);
+    dialog
+}
+
+/// Show a modal single-OK native warning dialog that does not depend on any
+/// open WebView or launcher panel, blocking until the user dismisses it.
+pub(crate) fn show_warning_blocking(title: &str, message: &str) {
+    #[cfg(windows)]
+    {
+        let _ = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(title)
+            .set_description(message)
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let _ = run_native_alert(mtm, title, message, "OK", None);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let title = title.to_owned();
+        let message = message.to_owned();
+        crate::macos_terminate::macos_dispatch_main_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                let _ = run_native_alert(mtm, &title, &message, "OK", None);
+            } else {
+                tracing::warn!(title, message, "native warning dialog ran off main thread");
+            }
+            let _ = tx.send(());
+        });
+        let _ = rx.recv();
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gtk::prelude::*;
+
+        if !gtk::is_initialized() {
+            tracing::warn!(title, message, "GTK unavailable for native warning dialog");
+            return;
+        }
+        if gtk::is_initialized_main_thread() {
+            let dialog = build_gtk_warning_dialog(title, message);
+            dialog.show_all();
+            dialog.present();
+            let response = dialog.run();
+            if response != gtk::ResponseType::DeleteEvent {
+                // SAFETY: `dialog.run()` has returned and `dialog` is not
+                // accessed again after destruction.
+                unsafe {
+                    dialog.destroy();
+                }
+            }
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let title = title.to_owned();
+        let message = message.to_owned();
+        gtk::glib::MainContext::default().invoke(move || {
+            let dialog = build_gtk_warning_dialog(&title, &message);
+            let pending = Rc::new(RefCell::new(Some(tx)));
+
+            let pending_for_response = Rc::clone(&pending);
+            dialog.connect_response(move |dialog, response| {
+                if let Some(tx) = pending_for_response.borrow_mut().take() {
+                    if response != gtk::ResponseType::DeleteEvent {
+                        // SAFETY: GTK's async dialog pattern; `pending` is
+                        // already drained so `connect_destroy` is a no-op and
+                        // `dialog` is not accessed again after destruction.
+                        unsafe {
+                            dialog.destroy();
+                        }
+                    }
+                    let _ = tx.send(());
+                }
+            });
+
+            let pending_for_destroy = pending;
+            dialog.connect_destroy(move |_| {
+                if let Some(tx) = pending_for_destroy.borrow_mut().take() {
+                    let _ = tx.send(());
+                }
+            });
+
+            dialog.show_all();
+            dialog.present();
+        });
+        let _ = rx.recv();
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        windows,
+        target_os = "linux",
+        target_os = "freebsd"
+    )))]
+    {
+        tracing::warn!(
+            title,
+            message,
+            "native warning dialog unavailable on this platform"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

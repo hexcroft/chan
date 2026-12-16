@@ -158,8 +158,14 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
         secondary_label: &str,
     ) -> impl Future<Output = bool> + Send;
 
-    #[allow(dead_code)]
     fn show_warning(&self, title: &str, message: &str) -> impl Future<Output = ()> + Send;
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn restore_update_ready_ui(
+        &self,
+        state: &Arc<AppState>,
+        version: &str,
+    ) -> impl Future<Output = ()> + Send;
 
     fn notify_host_event(&self, state: &AppState, event: HostNotice);
 
@@ -197,7 +203,6 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
 
     fn register_webview2_windows_on_main(&self, state: &AppState);
 
-    #[cfg_attr(not(windows), allow(dead_code))]
     fn retire_webview2_tokens_on_main(&self);
 
     fn stop_all_embedded(&self, state: &AppState) -> impl Future<Output = ()> + Send;
@@ -266,6 +271,10 @@ impl PreflightPageHost for tauri::AppHandle {
     }
 
     fn hide_launcher_and_focus(&self, label: &str) {
+        if label == crate::terminal_mode::WINDOW_LABEL {
+            crate::terminal_mode::raise_terminal_exec(self);
+            return;
+        }
         let app_ui = self.clone();
         let lbl_ui = label.to_string();
         let _ = self.run_on_main_thread(move || {
@@ -445,16 +454,56 @@ impl DesktopActionHost for tauri::AppHandle {
     }
 
     fn show_warning(&self, title: &str, message: &str) -> impl Future<Output = ()> + Send {
-        let app = self.clone();
         let title = title.to_string();
         let message = message.to_string();
         async move {
-            use tauri_plugin_dialog::DialogExt;
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            app.dialog().message(message).title(title).show(move |_| {
-                let _ = tx.send(());
-            });
-            let _ = rx.await;
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                crate::native_dialog::show_warning_blocking(&title, &message);
+            })
+            .await;
+        }
+    }
+
+    fn restore_update_ready_ui(
+        &self,
+        state: &Arc<AppState>,
+        version: &str,
+    ) -> impl Future<Output = ()> + Send {
+        let app = self.clone();
+        let state = Arc::clone(state);
+        let version = version.to_string();
+        async move {
+            let app_check = app.clone();
+            let open = crate::window_ops::on_main(&app, move || {
+                app_check
+                    .webview_windows()
+                    .into_keys()
+                    .filter(|l| last_window::keeps_chan_running(l))
+                    .count()
+            })
+            .await
+            .unwrap_or(0);
+            if open == 0 {
+                if let Err(err) = crate::ensure_boot_window_for_host(Arc::clone(&state)).await {
+                    tracing::warn!(
+                        error = %err,
+                        "restoring a window after postponed update failed"
+                    );
+                }
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            crate::notify_desktop_update_ready(&app, &version, false);
+            gateway::emit_notice(
+                &app,
+                "warning",
+                "desktop",
+                "desktop",
+                "chan-desktop",
+                "Update postponed",
+                &format!(
+                    "Chan {version} update was postponed because browser storage flush could not be verified. Restart when you are ready to try again."
+                ),
+            );
         }
     }
 
@@ -829,6 +878,7 @@ pub(crate) mod test_driver {
         single_prompt_bodies: Mutex<Vec<(String, String, String)>>,
         multi_prompt_choices: Mutex<VecDeque<UnconfirmedCloseChoice>>,
         multi_prompt_hook: Mutex<Option<MultiPromptHandler>>,
+        multi_prompt_parents: Mutex<Vec<Option<String>>>,
         confirm_choices: Mutex<VecDeque<bool>>,
         confirm_hook: Mutex<Option<ConfirmHandler>>,
         on_main_hook: Mutex<Option<OnMainHook>>,
@@ -847,6 +897,7 @@ pub(crate) mod test_driver {
         hidden_control_terminals: Mutex<Vec<String>>,
         notices: Mutex<Vec<HostNotice>>,
         warnings: Mutex<Vec<(String, String)>>,
+        restored_update_ui: Mutex<Vec<String>>,
         remote_discards: Mutex<Vec<(String, String, u64, chan_server::CloseOpPolicy)>>,
         tmux_detaches: Mutex<Vec<RecordedTmuxDetach>>,
         reaped_control_terminals: Mutex<Vec<String>>,
@@ -884,6 +935,7 @@ pub(crate) mod test_driver {
                     single_prompt_bodies: Mutex::new(Vec::new()),
                     multi_prompt_choices: Mutex::new(VecDeque::new()),
                     multi_prompt_hook: Mutex::new(None),
+                    multi_prompt_parents: Mutex::new(Vec::new()),
                     confirm_choices: Mutex::new(VecDeque::new()),
                     confirm_hook: Mutex::new(None),
                     on_main_hook: Mutex::new(None),
@@ -902,6 +954,7 @@ pub(crate) mod test_driver {
                     hidden_control_terminals: Mutex::new(Vec::new()),
                     notices: Mutex::new(Vec::new()),
                     warnings: Mutex::new(Vec::new()),
+                    restored_update_ui: Mutex::new(Vec::new()),
                     remote_discards: Mutex::new(Vec::new()),
                     tmux_detaches: Mutex::new(Vec::new()),
                     reaped_control_terminals: Mutex::new(Vec::new()),
@@ -1177,6 +1230,28 @@ pub(crate) mod test_driver {
             self.inner.warnings.lock().unwrap().clone()
         }
 
+        pub(crate) fn restored_update_ui(&self) -> Vec<String> {
+            self.inner.restored_update_ui.lock().unwrap().clone()
+        }
+
+        pub(crate) fn multi_prompt_parents(&self) -> Vec<Option<String>> {
+            self.inner.multi_prompt_parents.lock().unwrap().clone()
+        }
+
+        pub(crate) fn focused_labels(&self) -> Vec<String> {
+            self.inner.focused_labels.lock().unwrap().clone()
+        }
+
+        pub(crate) fn reloaded_in_page(&self) -> Vec<String> {
+            self.inner.reloaded_in_page.lock().unwrap().clone()
+        }
+
+        /// Simulate a native window being destroyed externally without going
+        /// through `close_window_graceful` or `destroy_window`.
+        pub(crate) fn destroy_window_externally(&self, label: &str) {
+            self.remove_window_and_notify_destroyed(label);
+        }
+
         pub(crate) fn is_window_visible(&self, label: &str) -> Option<bool> {
             self.inner
                 .windows
@@ -1425,12 +1500,17 @@ pub(crate) mod test_driver {
 
         fn prompt_multi_window_unconfirmed(
             &self,
-            _parent_label: Option<&str>,
+            parent_label: Option<&str>,
             _title: &str,
             summary: &MultiWindowPromptSummary,
             _confirm_label: &str,
         ) -> impl Future<Output = UnconfirmedCloseChoice> + Send {
             let driver = self.clone();
+            self.inner
+                .multi_prompt_parents
+                .lock()
+                .unwrap()
+                .push(parent_label.map(str::to_string));
             let summary = summary.clone();
             async move {
                 let hook = driver.inner.multi_prompt_hook.lock().unwrap().clone();
@@ -1525,7 +1605,13 @@ pub(crate) mod test_driver {
             label: &str,
             gesture: last_window::Gesture,
         ) -> Result<(), String> {
-            let gone = last_window::put_away(state);
+            let gone = {
+                let gate = state
+                    .last_window_gate
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                last_window::put_away_with_pending(state, &gate)
+            };
             let shown = self.shown_labels_excluding(&gone);
             last_window::check_with_shown(&shown, state, label, gesture)
         }
@@ -1649,6 +1735,27 @@ pub(crate) mod test_driver {
                 .lock()
                 .unwrap()
                 .push((title.to_string(), message.to_string()));
+            std::future::ready(())
+        }
+
+        fn restore_update_ready_ui(
+            &self,
+            _state: &Arc<AppState>,
+            version: &str,
+        ) -> impl Future<Output = ()> + Send {
+            self.inner
+                .restored_update_ui
+                .lock()
+                .unwrap()
+                .push(version.to_string());
+            self.inner
+                .notices
+                .lock()
+                .unwrap()
+                .push(HostNotice::UpdateReady {
+                    version: version.to_string(),
+                    installed: false,
+                });
             std::future::ready(())
         }
 

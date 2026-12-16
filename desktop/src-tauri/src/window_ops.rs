@@ -498,6 +498,7 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                         initial_transfer,
                         "Hide without these edits",
                         claim.op_id(),
+                        Some(Gesture::Hide),
                         Some(retired.clone()),
                     )
                     .await
@@ -531,6 +532,7 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                     let prepared_for_commit = outcome.prepared.clone();
                     let keep_promised = outcome.keep_promised;
                     let backstop_deadline = outcome.backstop_commit_deadline;
+                    let pre_reserved = outcome.pre_reserved;
                     let retired_commit = retired.clone();
 
                     enum HideCommitStep {
@@ -662,21 +664,24 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                                     ));
                                 }
                             }
-                            let mut reservation = match app_commit.last_window_reserve(
-                                &state_commit,
-                                &label_commit,
-                                Gesture::Hide,
-                            ) {
-                                Ok((_, res)) => res,
-                                Err(err) => {
-                                    if let Some(p) = prepared_for_commit.as_ref() {
-                                        crate::dispatch_resume_and_restore_host(
-                                            &app_commit,
-                                            std::slice::from_ref(p),
-                                        );
+                            let mut reservation = match pre_reserved {
+                                Some(res) => res,
+                                None => match app_commit.last_window_reserve(
+                                    &state_commit,
+                                    &label_commit,
+                                    Gesture::Hide,
+                                ) {
+                                    Ok((_, res)) => res,
+                                    Err(err) => {
+                                        if let Some(p) = prepared_for_commit.as_ref() {
+                                            crate::dispatch_resume_and_restore_host(
+                                                &app_commit,
+                                                std::slice::from_ref(p),
+                                            );
+                                        }
+                                        return HideCommitStep::Aborted(Err(err));
                                     }
-                                    return HideCommitStep::Aborted(Err(err));
-                                }
+                                },
                             };
                             if let Some(p) = prepared_for_commit.as_ref() {
                                 crate::emit_commit_point_on_main(
@@ -933,6 +938,7 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
                         ActiveTransferKind::None,
                         "Close without these edits",
                         claim.op_id(),
+                        Some(Gesture::Close),
                         Some(retired.clone()),
                     )
                     .await
@@ -999,6 +1005,9 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
                     .and_then(|o| o.backstop_commit_deadline);
                 let keep_promised = preflight_outcome.as_ref().is_some_and(|o| o.keep_promised)
                     || policy == CloseOpPolicy::ForceDrainOnly;
+                let pre_reserved = preflight_outcome
+                    .as_mut()
+                    .and_then(|o| o.pre_reserved.take());
                 let retired_gate = retired.clone();
 
                 let expected_claimed_gate = expected_claimed.clone();
@@ -1074,21 +1083,24 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
                             );
                         }
                         let reservation = if expected_target != ExpectedNativeTarget::Absent {
-                            match app_gate.last_window_reserve(
-                                &state_gate,
-                                &label_gate,
-                                Gesture::Close,
-                            ) {
-                                Ok((_, res)) => Some(res),
-                                Err(err) => {
-                                    if let Some(p) = prepared_for_gate.as_ref() {
-                                        crate::dispatch_resume_and_restore_host(
-                                            &app_gate,
-                                            std::slice::from_ref(p),
-                                        );
+                            match pre_reserved {
+                                Some(res) => Some(res),
+                                None => match app_gate.last_window_reserve(
+                                    &state_gate,
+                                    &label_gate,
+                                    Gesture::Close,
+                                ) {
+                                    Ok((_, res)) => Some(res),
+                                    Err(err) => {
+                                        if let Some(p) = prepared_for_gate.as_ref() {
+                                            crate::dispatch_resume_and_restore_host(
+                                                &app_gate,
+                                                std::slice::from_ref(p),
+                                            );
+                                        }
+                                        return ControlMainGate::Aborted(err);
                                     }
-                                    return ControlMainGate::Aborted(err);
-                                }
+                                },
                             }
                         } else {
                             None
@@ -1321,6 +1333,7 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
                     initial_transfer,
                     "Close without these edits",
                     claim.op_id(),
+                    Some(Gesture::Close),
                     Some(retired.clone()),
                 )
                 .await
@@ -1374,6 +1387,9 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
                 .and_then(|o| o.backstop_commit_deadline);
             let keep_promised = preflight_outcome.as_ref().is_some_and(|o| o.keep_promised)
                 || policy == CloseOpPolicy::ForceDrainOnly;
+            let pre_reserved = preflight_outcome
+                .as_mut()
+                .and_then(|o| o.pre_reserved.take());
             let retired_gate = retired.clone();
 
             let expected_claimed_gate = expected_claimed.clone();
@@ -1443,18 +1459,24 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
                         return CloseMainGate::Rerun;
                     }
                     let reservation = if expected_target != ExpectedNativeTarget::Absent {
-                        match app_gate.last_window_reserve(&state_gate, &label_gate, Gesture::Close)
-                        {
-                            Ok((_, res)) => Some(res),
-                            Err(err) => {
-                                if let Some(p) = prepared_for_gate.as_ref() {
-                                    crate::dispatch_resume_and_restore_host(
-                                        &app_gate,
-                                        std::slice::from_ref(p),
-                                    );
+                        match pre_reserved {
+                            Some(res) => Some(res),
+                            None => match app_gate.last_window_reserve(
+                                &state_gate,
+                                &label_gate,
+                                Gesture::Close,
+                            ) {
+                                Ok((_, res)) => Some(res),
+                                Err(err) => {
+                                    if let Some(p) = prepared_for_gate.as_ref() {
+                                        crate::dispatch_resume_and_restore_host(
+                                            &app_gate,
+                                            std::slice::from_ref(p),
+                                        );
+                                    }
+                                    return CloseMainGate::Aborted(err);
                                 }
-                                return CloseMainGate::Aborted(err);
-                            }
+                            },
                         }
                     } else {
                         None

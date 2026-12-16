@@ -250,7 +250,7 @@ fn try_claim_single_close(
             native_incarnation,
             document_id,
             started_gen,
-            invalidated: false,
+            invalidation: crate::close_preflight::ClaimInvalidation::Active,
         },
     )
 }
@@ -1039,7 +1039,7 @@ mod tests {
                     native_incarnation: 0,
                     document_id: None,
                     started_gen: 0,
-                    invalidated: false,
+                    invalidation: crate::close_preflight::ClaimInvalidation::Active,
                 },
             )
             .expect("disconnect claim");
