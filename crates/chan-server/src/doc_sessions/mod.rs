@@ -108,7 +108,7 @@ use crate::self_writes::{
 };
 use crate::state::WorkspaceCellLock;
 use changes::{
-    changeset_cost, Applied, ApplyError, ChangeSetJson, ChangedLines, DiffBudget, UpdateJson,
+    changeset_cost, ApplyError, ChangeSetJson, ChangedLines, DiffBudget, Folded, UpdateJson,
 };
 
 /// Update-log ring caps. Attached clients never need the log (their
@@ -2913,26 +2913,23 @@ impl DocAttachHandle {
             return Ok(());
         }
 
-        // All-or-nothing: apply the whole batch against locals; only
-        // then commit.
-        let mut applied: Option<Applied> = None;
-        for update in &updates {
-            let (text, len16) = match &applied {
-                Some(a) => (a.text.as_str(), a.len16),
-                None => (st.text.as_str(), st.len16),
-            };
-            applied = Some(changes::apply_with_limit(
-                text,
-                len16,
-                &update.changes,
-                st.write_budget,
-            )?);
-        }
+        // All-or-nothing: fold the whole batch over the authority text, which
+        // an update that changes nothing neither reads nor copies; only then
+        // commit.
+        let changed = match changes::fold(&st.text, st.len16, &updates, st.write_budget, || true)? {
+            Folded::Unchanged => None,
+            Folded::Changed(applied) => Some(applied),
+            Folded::Stopped => unreachable!("a fold that always goes on never stops"),
+        };
 
-        if let Some(a) = applied {
+        // Every update takes its version and its log entry, one that changes
+        // nothing included; the text is replaced only when one changed it.
+        if !updates.is_empty() {
             let base = st.version;
-            st.text = a.text;
-            st.len16 = a.len16;
+            if let Some(applied) = changed {
+                st.text = applied.text;
+                st.len16 = applied.len16;
+            }
             let entries: Vec<Arc<LoggedUpdate>> = updates
                 .into_iter()
                 .map(|update| {
@@ -7517,6 +7514,53 @@ mod tests {
             .push(0, None, vec![update("$disk", json!([3]))])
             .unwrap_err();
         assert!(matches!(err, PushError::ReservedClientId(_)));
+    }
+
+    /// A batch of whole-document retains changes nothing, yet each update
+    /// takes its version and its log entry and is fanned, and the push neither
+    /// reads nor copies the text.
+    #[tokio::test]
+    async fn a_push_of_whole_retains_over_2_mib_logs_and_fans_each_without_a_pass() {
+        // Just under 2 MiB of one-, two-, three- and four-byte chars.
+        let text = "ab\u{e9}\u{6f22}\u{1f600}\n".repeat(TEXT_WRITE_LIMIT as usize / 12);
+        let fx = fixture(&[("a.md", text.as_str())]);
+        let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+        let (_hb, mut rxb) = attach(&fx, "a.md", "w2", None).await;
+        drain(&mut rxa);
+        drain(&mut rxb);
+        let len16 = changes::utf16_len(&text);
+        let batch: Vec<UpdateJson> = (0..513).map(|_| update("c1", json!([len16]))).collect();
+
+        changes::take_walk_counts();
+        ha.push(0, None, batch).unwrap();
+        assert_eq!(
+            changes::take_walk_counts(),
+            changes::WalkCounts::default(),
+            "the push read or copied the text"
+        );
+
+        {
+            let st = ha.session().lock_state();
+            assert!(st.text == text, "the text is the one the push met");
+            assert_eq!(st.len16, len16);
+            assert_eq!(st.version, 513);
+            assert_eq!(st.log.len(), DOC_LOG_MAX_UPDATES.min(513));
+            assert_eq!(st.log_base + st.log.len() as u64, 513);
+            assert!(st
+                .log
+                .iter()
+                .all(|entry| entry.changes.sections == [Section::Retain(len16)]));
+            assert!(st.session_state.is_dirty());
+            assert!(st.recovery_pending);
+        }
+        let a_frames = drain(&mut rxa);
+        assert_eq!(types(&a_frames), ["updates", "push-ok"]);
+        assert_eq!(a_frames[0]["version"], 0);
+        assert_eq!(a_frames[0]["updates"].as_array().unwrap().len(), 513);
+        assert_eq!(a_frames[1]["version"], 513);
+        let b_frames = drain(&mut rxb);
+        assert_eq!(types(&b_frames), ["updates"]);
+        assert_eq!(b_frames[0]["updates"].as_array().unwrap().len(), 513);
     }
 
     #[tokio::test]

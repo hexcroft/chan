@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::ops::Range;
 
+#[cfg(test)]
 use chan_workspace::TEXT_WRITE_LIMIT;
 use serde::de::{self, SeqAccess, Visitor};
 use serde::ser::SerializeSeq;
@@ -94,24 +95,112 @@ pub fn utf16_len(s: &str) -> u64 {
     s.encode_utf16().count() as u64
 }
 
-/// Apply one change set to `doc` in a single forward pass.
-///
-/// `doc_len16` is the caller's cached UTF-16 length of `doc`; the
-/// section totals are validated against it before any text work, and
-/// the walk itself re-verifies against the real bytes. Pure: `doc` is
-/// never modified, so a failed apply leaves the caller's text exactly
-/// as it was.
-pub fn apply(doc: &str, doc_len16: u64, cs: &ChangeSetJson) -> Result<Applied, ApplyError> {
-    apply_with_limit(doc, doc_len16, cs, TEXT_WRITE_LIMIT)
+/// What one change set does to a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Effect {
+    /// It inserts and deletes nothing: the text is the one it was given,
+    /// neither read nor copied.
+    Unchanged,
+    /// The text it makes.
+    Changed(Applied),
 }
 
-/// Apply one change set under a caller-supplied semantic write budget.
-pub fn apply_with_limit(
+/// What a batch of updates folded over a text answers when none fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Folded {
+    /// No update inserted or deleted anything: the text is the one given.
+    Unchanged,
+    /// The text the batch makes.
+    Changed(Applied),
+    /// Asked between two updates, the caller said not to go on. Nothing of
+    /// the batch is answered.
+    Stopped,
+}
+
+/// Apply one change set to `doc` under the text write limit, for tests: the
+/// text it makes, or a copy of `doc` where it changes nothing.
+#[cfg(test)]
+pub fn apply(doc: &str, doc_len16: u64, cs: &ChangeSetJson) -> Result<Applied, ApplyError> {
+    Ok(
+        match apply_with_limit(doc, doc_len16, cs, TEXT_WRITE_LIMIT)? {
+            Effect::Unchanged => Applied {
+                text: doc.to_owned(),
+                len16: doc_len16,
+            },
+            Effect::Changed(applied) => applied,
+        },
+    )
+}
+
+/// Apply one change set to `doc` under the semantic write budget `limit`.
+///
+/// `doc_len16` is the caller's cached UTF-16 length of `doc`. Exactly two
+/// change sets insert and delete nothing: one retain of the whole of it, and
+/// no section at all over an empty text. Either is [`Effect::Unchanged`]
+/// with no pass over the text, as long as that length is plausible for
+/// `doc`'s bytes; a text already past `limit` is still too large. Every
+/// other change set, and these where the length is not plausible, is walked
+/// once: the section totals are validated against `doc_len16` before any
+/// text work, and the walk re-verifies them against the real bytes. Pure:
+/// `doc` is never modified, so a failed apply leaves the caller's text
+/// exactly as it was.
+pub(crate) fn apply_with_limit(
     doc: &str,
     doc_len16: u64,
     cs: &ChangeSetJson,
     limit: u64,
-) -> Result<Applied, ApplyError> {
+) -> Result<Effect, ApplyError> {
+    let keeps_all = match cs.sections.as_slice() {
+        [] => doc_len16 == 0,
+        [Section::Retain(n)] => *n == doc_len16,
+        _ => false,
+    };
+    // A char is one to four bytes and one or two units, never more than
+    // three bytes a unit, so a length outside these bounds is not this
+    // text's. Read in O(1); the walk finds the truth.
+    let bytes = doc.len() as u64;
+    let plausible = doc_len16 <= bytes && doc_len16.saturating_mul(3) >= bytes;
+    if keeps_all && plausible {
+        if bytes > limit {
+            return Err(ApplyError::DocTooLarge { bytes, limit });
+        }
+        return Ok(Effect::Unchanged);
+    }
+    walk(doc, doc_len16, cs, limit).map(Effect::Changed)
+}
+
+/// Fold `updates` over `doc`, whose UTF-16 length is `doc_len16`, in order
+/// and each under `limit`, all or nothing: the first failure is the answer.
+///
+/// One working text, `doc` until an update changes it, is replaced only by
+/// an update that does, so a batch that changes nothing ends with `doc`
+/// itself, never read or copied. Between two updates `go_on` is asked
+/// whether to go on, and where it says no the answer is [`Folded::Stopped`].
+pub(crate) fn fold(
+    doc: &str,
+    doc_len16: u64,
+    updates: &[UpdateJson],
+    limit: u64,
+    mut go_on: impl FnMut() -> bool,
+) -> Result<Folded, ApplyError> {
+    let mut changed: Option<Applied> = None;
+    for (at, update) in updates.iter().enumerate() {
+        if at > 0 && !go_on() {
+            return Ok(Folded::Stopped);
+        }
+        let (text, len16) = match &changed {
+            Some(applied) => (applied.text.as_str(), applied.len16),
+            None => (doc, doc_len16),
+        };
+        if let Effect::Changed(applied) = apply_with_limit(text, len16, &update.changes, limit)? {
+            changed = Some(applied);
+        }
+    }
+    Ok(changed.map_or(Folded::Unchanged, Folded::Changed))
+}
+
+/// The text `cs` makes of `doc`, in one forward pass that copies it.
+fn walk(doc: &str, doc_len16: u64, cs: &ChangeSetJson, limit: u64) -> Result<Applied, ApplyError> {
     // Saturating: an overflowing total cannot equal any real document
     // length (len16 <= 2 * byte length < u64::MAX).
     let span = cs
@@ -130,6 +219,8 @@ pub fn apply_with_limit(
     }
 
     let mut out = String::with_capacity(doc.len());
+    #[cfg(test)]
+    count_walk(|counts| counts.allocations += 1);
     let mut out_len16 = 0u64;
     let mut byte = 0usize;
     let mut pos16 = 0u64;
@@ -157,6 +248,11 @@ pub fn apply_with_limit(
             }
         }
     }
+    #[cfg(test)]
+    count_walk(|counts| {
+        counts.scanned += byte as u64;
+        counts.copied += out.len() as u64;
+    });
     // The span pre-check makes this reachable only when `doc_len16`
     // disagrees with `doc` itself (a caller bug); report the truth.
     if byte != doc.len() {
@@ -177,21 +273,57 @@ pub fn apply_with_limit(
     })
 }
 
-/// Apply a batch of updates in order, all-or-nothing: the first
-/// failure aborts the batch, and because the whole path is pure the
-/// caller's document is untouched unless every update applied.
-// The session's push path applies per-update against its working copy;
-// this batch form serves the reference and route tests.
-#[allow(dead_code)]
+/// Fold a batch of updates in order under the text write limit, all or
+/// nothing, for tests: the text the batch makes, or a copy of `doc` where it
+/// changes nothing.
+#[cfg(test)]
 pub fn apply_all(doc: &str, doc_len16: u64, updates: &[UpdateJson]) -> Result<Applied, ApplyError> {
-    let mut applied = Applied {
-        text: doc.to_owned(),
-        len16: doc_len16,
-    };
-    for update in updates {
-        applied = apply(&applied.text, applied.len16, &update.changes)?;
+    match fold(doc, doc_len16, updates, TEXT_WRITE_LIMIT, || true)? {
+        Folded::Unchanged => Ok(Applied {
+            text: doc.to_owned(),
+            len16: doc_len16,
+        }),
+        Folded::Changed(applied) => Ok(applied),
+        Folded::Stopped => unreachable!("a fold that always goes on never stops"),
     }
-    Ok(applied)
+}
+
+/// What the walk did on this thread since the last [`take_walk_counts`]: the
+/// bytes of texts it scanned, the bytes it wrote into outputs and the outputs
+/// it allocated. Kept per thread, as the walk runs on its caller's, so tests
+/// running in parallel each read their own.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WalkCounts {
+    pub(crate) scanned: u64,
+    pub(crate) copied: u64,
+    pub(crate) allocations: u64,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WALK_COUNTS: std::cell::Cell<WalkCounts> = const {
+        std::cell::Cell::new(WalkCounts {
+            scanned: 0,
+            copied: 0,
+            allocations: 0,
+        })
+    };
+}
+
+/// This thread's walk counts, which start again from zero.
+#[cfg(test)]
+pub(crate) fn take_walk_counts() -> WalkCounts {
+    WALK_COUNTS.with(std::cell::Cell::take)
+}
+
+#[cfg(test)]
+fn count_walk(count: impl FnOnce(&mut WalkCounts)) {
+    WALK_COUNTS.with(|cell| {
+        let mut counts = cell.get();
+        count(&mut counts);
+        cell.set(counts);
+    });
 }
 
 /// Express `old -> new` as a minimal whole-document replace: trim the
@@ -1156,6 +1288,223 @@ mod tests {
         assert_eq!(
             apply_all("", 0, &updates),
             Err(ApplyError::LengthMismatch { span: 9, doc: 2 })
+        );
+    }
+
+    // ---- what a change set that changes nothing costs ----
+
+    /// A text of exactly `bytes` bytes: one-, two-, three- and four-byte chars
+    /// and newlines, then ASCII to the length.
+    fn mixed_text(bytes: usize) -> String {
+        const PIECE: &str = "ab\u{e9}\u{6f22}\u{1f600}\n";
+        let mut text = PIECE.repeat(bytes / PIECE.len());
+        text.push_str(&"x".repeat(bytes - text.len()));
+        text
+    }
+
+    fn retain(n: u64) -> ChangeSetJson {
+        ChangeSetJson {
+            sections: vec![Section::Retain(n)],
+        }
+    }
+
+    /// `n` units retained, then `line` inserted.
+    fn append(n: u64, line: &str) -> ChangeSetJson {
+        ChangeSetJson {
+            sections: vec![
+                Section::Retain(n),
+                Section::Edit {
+                    del: 0,
+                    lines: vec![line.to_owned()],
+                },
+            ],
+        }
+    }
+
+    fn update_of(changes: ChangeSetJson) -> UpdateJson {
+        UpdateJson {
+            client_id: "c1".into(),
+            changes,
+        }
+    }
+
+    #[test]
+    fn a_whole_retain_and_the_empty_change_set_cost_no_pass() {
+        let text = mixed_text(1 << 20);
+        let len16 = utf16_len(&text);
+        take_walk_counts();
+        assert_eq!(
+            apply_with_limit(&text, len16, &retain(len16), TEXT_WRITE_LIMIT),
+            Ok(Effect::Unchanged)
+        );
+        assert_eq!(take_walk_counts(), WalkCounts::default());
+        assert_eq!(
+            apply_with_limit("", 0, &ChangeSetJson::default(), TEXT_WRITE_LIMIT),
+            Ok(Effect::Unchanged)
+        );
+        assert_eq!(take_walk_counts(), WalkCounts::default());
+
+        // The counts see a walk: an insert at the end of the same text scans
+        // it whole and copies it into one output.
+        let outcome = apply_with_limit(&text, len16, &append(len16, "!"), TEXT_WRITE_LIMIT);
+        let counts = take_walk_counts();
+        assert!(
+            matches!(&outcome, Ok(Effect::Changed(applied))
+                if applied.text.strip_suffix('!') == Some(text.as_str())
+                    && applied.len16 == len16 + 1),
+            "the insert's outcome"
+        );
+        assert_eq!(
+            counts,
+            WalkCounts {
+                scanned: text.len() as u64,
+                copied: text.len() as u64 + 1,
+                allocations: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn two_retains_whose_edge_splits_a_surrogate_pair_are_walked() {
+        let doc = "a\u{1f600}b"; // units: 'a' | high | low | 'b'
+        assert_eq!(
+            apply_with_limit(doc, 4, &parse("[2,2]"), TEXT_WRITE_LIMIT),
+            Err(ApplyError::SplitSurrogate { at: 2 })
+        );
+        // Two retains that split nothing are walked as well, into a copy.
+        take_walk_counts();
+        assert_eq!(
+            apply_with_limit(doc, 4, &parse("[1,3]"), TEXT_WRITE_LIMIT),
+            Ok(Effect::Changed(Applied {
+                text: doc.to_owned(),
+                len16: 4,
+            }))
+        );
+        assert_eq!(take_walk_counts().allocations, 1);
+    }
+
+    #[test]
+    fn a_retain_shorter_than_the_text_is_a_length_mismatch() {
+        assert_eq!(
+            apply_with_limit("abc", 3, &retain(2), TEXT_WRITE_LIMIT),
+            Err(ApplyError::LengthMismatch { span: 2, doc: 3 })
+        );
+        assert_eq!(
+            apply_with_limit("abc", 3, &ChangeSetJson::default(), TEXT_WRITE_LIMIT),
+            Err(ApplyError::LengthMismatch { span: 0, doc: 3 })
+        );
+    }
+
+    #[test]
+    fn a_whole_retain_over_a_text_past_its_limit_is_too_large() {
+        assert_eq!(
+            apply_with_limit("abcdef", 6, &retain(6), 5),
+            Err(ApplyError::DocTooLarge { bytes: 6, limit: 5 })
+        );
+        assert_eq!(
+            apply_with_limit("abcdef", 6, &retain(6), 6),
+            Ok(Effect::Unchanged)
+        );
+    }
+
+    #[test]
+    fn a_whole_retain_with_an_implausible_cached_length_is_walked() {
+        // Far longer than the bytes allow: the walk runs out of text.
+        assert_eq!(
+            apply_with_limit("abc", 1_000_000, &retain(1_000_000), TEXT_WRITE_LIMIT),
+            Err(ApplyError::LengthMismatch {
+                span: 1_000_000,
+                doc: 3
+            })
+        );
+        // Far shorter: the walk ends before the text does.
+        assert_eq!(
+            apply_with_limit("abcdefghij", 2, &retain(2), TEXT_WRITE_LIMIT),
+            Err(ApplyError::LengthMismatch { span: 2, doc: 10 })
+        );
+        // No section over a text a stale length calls empty.
+        assert_eq!(
+            apply_with_limit("abc", 0, &ChangeSetJson::default(), TEXT_WRITE_LIMIT),
+            Err(ApplyError::LengthMismatch { span: 0, doc: 3 })
+        );
+    }
+
+    #[test]
+    fn whole_retains_over_2_mib_fold_unchanged_without_a_pass() {
+        let text = mixed_text(TEXT_WRITE_LIMIT as usize);
+        let len16 = utf16_len(&text);
+        let updates: Vec<UpdateJson> = (0..513).map(|_| update_of(retain(len16))).collect();
+        let mut asked = 0;
+        take_walk_counts();
+        let folded = fold(&text, len16, &updates, TEXT_WRITE_LIMIT, || {
+            asked += 1;
+            true
+        });
+        assert_eq!(take_walk_counts(), WalkCounts::default());
+        assert_eq!(folded, Ok(Folded::Unchanged));
+        assert_eq!(asked, 512, "asked between each two updates");
+    }
+
+    #[test]
+    fn a_batch_that_changes_its_middle_update_walks_once() {
+        let text = mixed_text(64 * 1024);
+        let len16 = utf16_len(&text);
+        let updates = [
+            retain(len16),
+            append(len16, "!"),
+            retain(len16 + 1),
+            retain(len16 + 1),
+        ]
+        .map(update_of);
+        take_walk_counts();
+        let folded = fold(&text, len16, &updates, TEXT_WRITE_LIMIT, || true);
+        let counts = take_walk_counts();
+        assert!(
+            matches!(&folded, Ok(Folded::Changed(applied))
+                if applied.text.strip_suffix('!') == Some(text.as_str())
+                    && applied.len16 == len16 + 1),
+            "the batch's text"
+        );
+        assert_eq!(
+            counts,
+            WalkCounts {
+                scanned: text.len() as u64,
+                copied: text.len() as u64 + 1,
+                allocations: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_fold_asks_whether_to_go_on_between_two_updates_only() {
+        let updates = [append(0, "a"), append(1, "b")].map(update_of);
+        let changed_to = |text: &str| -> Result<Folded, ApplyError> {
+            Ok(Folded::Changed(Applied {
+                text: text.into(),
+                len16: utf16_len(text),
+            }))
+        };
+        // One update: nothing to ask.
+        assert_eq!(
+            fold("", 0, &updates[..1], TEXT_WRITE_LIMIT, || false),
+            changed_to("a")
+        );
+        // Two: asked once, before the second, and a no stops the batch.
+        let mut asked = 0;
+        let stopped = fold("", 0, &updates, TEXT_WRITE_LIMIT, || {
+            asked += 1;
+            false
+        });
+        assert_eq!(stopped, Ok(Folded::Stopped));
+        assert_eq!(asked, 1);
+        assert_eq!(
+            fold("", 0, &updates, TEXT_WRITE_LIMIT, || true),
+            changed_to("ab")
+        );
+        // No update changes nothing.
+        assert_eq!(
+            fold("x", 1, &[], TEXT_WRITE_LIMIT, || false),
+            Ok(Folded::Unchanged)
         );
     }
 
