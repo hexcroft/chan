@@ -659,6 +659,44 @@ describe("narrowPerHunk around live preedits", () => {
   });
 });
 
+describe("a split composition beside text a change only inserts or deletes", () => {
+  // `ni` at [1, 3) and `ka` at [6, 8) of one composition in `anib\nxkay`.
+  const SPLIT = tagged("c", [1, 3], [6, 8]);
+
+  test.each([
+    ["inserts inside `ni`", "anYib\nZnikaW", [2, [0, "Y"], 3, [1, "Zni"], 2, [1, "W"]], "aYb\nZniW"],
+    ["inserts inside `ni` and drops the second line's `ni`", "anYib\nZkaW", [2, [0, "Y"], 3, [1, "Z"], 2, [1, "W"]], "aYb\nZW"],
+    ["inserts after `ni`", "anibY\nZnikaW", [4, [0, "Y"], 1, [1, "Zni"], 2, [1, "W"]], "abY\nZniW"],
+  ])("a first line whose change only %s leaves each piece of `ni` where it stands, and `ka` is kept with it", (_how, to, json, left) => {
+    const change = textChange("anib\nxkay", to, SPLIT);
+    expect(change.toJSON()).toEqual(json);
+    expect(change.apply(doc("anib\nxkay")).toString()).toBe(to);
+    expect(cancelled("anib\nxkay", change, SPLIT)).toBe(left);
+  });
+
+  test("a piece the change only deletes from is not searched for elsewhere, so the composition is not placed", () => {
+    const change = textChange("anib\nxkay", "anb\nZnikaW", SPLIT);
+    expect(change.toJSON()).toEqual([2, [1], 2, [4, "ZnikaW"]]);
+    expect(cancelled("anib\nxkay", change, SPLIT)).toBe("ab\nZnikaW");
+  });
+
+  // `Y` inserted inside `nih`, then `hb` to `Qh`.
+  const TWO = (): ChangeSet => ChangeSet.of([{ from: 2, insert: "Y" }, { from: 3, to: 5, insert: "Qh" }], 5);
+
+  test("a hunk that only inserts inside a composition does not count as a second hunk touching it", () => {
+    const spans = tagged("c", [1, 4]);
+    const narrowed = narrowPerHunk(TWO(), doc("anihb"), spans);
+    expect(narrowed.toJSON()).toEqual([2, [0, "Y"], 1, [0, "Q"], 1, [1]]);
+    expect(narrowed.apply(doc("anihb")).toString()).toBe("anYiQh");
+    expect(cancelled("anihb", narrowed, spans)).toBe("aYQ");
+  });
+
+  // A guard: an untagged preedit was never counted across hunks.
+  test("naming no composition, the same change keeps `h` as well", () => {
+    expect(narrowPerHunk(TWO(), doc("anihb"), [{ from: 1, to: 4 }]).toJSON()).toEqual([2, [0, "Y"], 1, [0, "Q"], 1, [1]]);
+  });
+});
+
 describe("deletesOnly", () => {
   test("is true for deletions and an empty change and false once a hunk inserts", () => {
     expect(deletesOnly(ChangeSet.of([{ from: 0, to: 2 }, { from: 3, to: 4 }], 5))).toBe(true);

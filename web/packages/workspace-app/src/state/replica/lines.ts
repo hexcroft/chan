@@ -155,7 +155,9 @@ export interface PreeditSpan extends Span {
 ///   of its own, are kept there as they stand, and the texts between are
 ///   changed on their own, so the composition's end replaces them in
 ///   place; a span the change above leaves untouched counts where that
-///   change puts it;
+///   change puts it, text it inserts inside a span splitting the span, and
+///   a composition with a span it deletes from without replacing is not
+///   placed;
 /// - found in no such way, or in more than one, it tells no occurrence
 ///   apart, so the change replaces each of its spans it meets with the
 ///   text that takes its place: the end then lands beside that text, no
@@ -208,13 +210,15 @@ export function narrowPerHunk(change: ChangeSet, oldDoc: Text, preedits: readonl
 }
 
 /// The compositions of `preedits` that more than one hunk of `change`
-/// deletes from or inserts inside.
+/// deletes from. A hunk that only inserts deletes none of a composition's
+/// characters and keeps the rest of it in order, so it does not count.
 function acrossHunks(change: ChangeSet, preedits: readonly PreeditSpan[]): Set<unknown> {
   const hunkOf = new Map<unknown, number>();
   const out = new Set<unknown>();
   let hunk = 0;
   change.iterChanges((fromA, toA) => {
     hunk += 1;
+    if (fromA === toA) return;
     for (const s of preedits) {
       if (s.composition === undefined || fromA >= s.to || toA <= s.from) continue;
       const seen = hunkOf.get(s.composition);
@@ -288,8 +292,9 @@ function pushKeeping(specs: Spec[], at: number, a: string, b: string, preedits: 
   }
   const base: Spec[] = [];
   pushLines(base, 0, a, b);
-  const hit = preedits.filter((p) => replaces(base, p));
-  const kept = hit.length === 0 ? [] : keptSpans(base, a, b, preedits, hit);
+  const spans = cutAtInsertions(base, preedits);
+  const hit = spans.filter((p) => replaces(base, p));
+  const kept = hit.length === 0 ? [] : keptSpans(base, a, b, spans, hit);
   if (kept.length === 0) {
     pushAbsorbing(specs, at, base, a, b, hit);
     return;
@@ -297,11 +302,28 @@ function pushKeeping(specs: Spec[], at: number, a: string, b: string, preedits: 
   let fromA = 0;
   let fromB = 0;
   for (const k of kept) {
-    pushBetween(specs, at, a.slice(fromA, k.span.from), b.slice(fromB, k.at), fromA, preedits);
+    pushBetween(specs, at, a.slice(fromA, k.span.from), b.slice(fromB, k.at), fromA, spans);
     fromA = k.span.to;
     fromB = k.at + k.span.to - k.span.from;
   }
-  pushBetween(specs, at, a.slice(fromA), b.slice(fromB), fromA, preedits);
+  pushBetween(specs, at, a.slice(fromA), b.slice(fromB), fromA, spans);
+}
+
+/// `preedits` cut at every insertion of `base` inside one, so the pieces
+/// either side of the inserted text each stand where `base` puts them,
+/// as the composition's own characters still do.
+function cutAtInsertions(base: readonly Spec[], preedits: readonly LiveSpan[]): LiveSpan[] {
+  const out: LiveSpan[] = [];
+  for (const p of preedits) {
+    let from = p.from;
+    for (const h of base) {
+      if (h.from !== h.to || h.from <= from || h.from >= p.to) continue;
+      out.push({ ...p, from, to: h.from });
+      from = h.from;
+    }
+    out.push({ ...p, from });
+  }
+  return out;
 }
 
 /// Whether a hunk of `base` deletes some of `p`'s characters and inserts
@@ -367,11 +389,14 @@ function keptSpans(base: readonly Spec[], a: string, b: string, preedits: readon
 /// exactly one placement puts each span's text there in order, each in
 /// text of its own, between the spans `kept` holds on either side of it;
 /// null otherwise. A span no hunk of `base` touches is where `base` puts
-/// it. The earliest placement and the latest bound every other, so the
-/// placement is the only one when they are the same.
+/// it, and one `base` only deletes from is the composition's no longer, so
+/// the composition is not placed: searched, its text could be found in
+/// another writer's. The earliest placement and the latest bound every
+/// other, so the placement is the only one when they are the same.
 function placement(base: readonly Spec[], a: string, b: string, spans: readonly Span[], kept: readonly Kept[]): number[] | null {
   const texts = spans.map((s) => a.slice(s.from, s.to));
   const fixed = spans.map((s) => standsAt(base, s));
+  if (spans.some((s, i) => fixed[i] === null && !replaces(base, s))) return null;
   const lo: number[] = [];
   const hi: number[] = [];
   for (const s of spans) {

@@ -351,14 +351,14 @@ describe("file installs", () => {
 
 type Composing = { hub: Mirror; composing: EditorView; ime: { composing: boolean } };
 
-/// A hub on `ab` attached to its server, a view composing `preedit` at 1,
-/// and that preedit pushed: T is the preedit between `a` and `b`, `anihb`
-/// by default.
-function pushed(preedit = "nih"): { v: Composing; updates: UpdateJson[] } {
-  const { hub } = newHub("ab");
+/// A hub on `text` (`ab` by default) attached to its server, a view
+/// composing `preedit` at 1, and that preedit pushed: T is `anihb` by
+/// default.
+function pushed(preedit = "nih", text = "ab"): { v: Composing; updates: UpdateJson[] } {
+  const { hub } = newHub(text);
   hub.applyStep(beginAttach(hub.replica()));
   hub.applyStep(noteHello(hub.replica(), ["lineage"]));
-  hub.applyStep(applyReset(hub.replica(), { type: "snapshot", epoch: "L", version: 0, reset: "first", landed: 0, doc: "ab" }));
+  hub.applyStep(applyReset(hub.replica(), { type: "snapshot", epoch: "L", version: 0, reset: "first", landed: 0, doc: text }));
   const composing = open(hub);
   const ime = seam(composing);
   ime.composing = true;
@@ -882,6 +882,70 @@ describe("a split composition that two hunks of one change touch is placed in ne
         expectInStep(v.hub, expected);
       });
     }
+  }
+});
+
+describe("a split composition beside text a change only inserts or deletes", () => {
+  /// `nika` composed and pushed on `ay`, and a peer's `b\nx` inserted
+  /// between `ni` and `ka`: T is `anib\nxkay`.
+  function split(): Composing {
+    const { v, updates } = pushed("nika", "ay");
+    echo(v.hub, updates);
+    peerUpdate(v.hub, ChangeSet.of({ from: 3, insert: "b\nx" }, 6));
+    expect(v.hub.text()).toBe("anib\nxkay");
+    return v;
+  }
+
+  // The first line's change only inserts inside `ni` or only deletes from
+  // it, while the second replaces the text around `ka`. `ni` split by `Y`
+  // stands where the change puts its pieces, so the composition is placed
+  // with `ka`; `ni` the change deletes from is no longer the composition's,
+  // so nothing of it is searched for on the second line.
+  const LINES: Array<[string, string, string]> = [
+    ["anYib\nZnikaW", `a${J}Yb\nZniW`, "aYb\nZniW"],
+    ["anb\nZnikaW", `a${J}b\nZnikaW`, "ab\nZnikaW"],
+    ["anYib\nZkaW", `a${J}Yb\nZW`, "aYb\nZW"],
+  ];
+  for (const [then, change] of PEER_LINES) {
+    for (const [line, committed, cancelled] of LINES) {
+      for (const [ending, commit, expected] of [["commit", J, committed], ["cancel", "", cancelled]] as const) {
+        test(`${JSON.stringify(line)} by ${then}: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+          const v = split();
+          change(v.hub, line);
+          expect(v.hub.text()).toBe(line);
+          await end(v, 1, 5, commit);
+          expectInStep(v.hub, expected);
+        });
+      }
+    }
+  }
+
+  // A guard: text inserted after `ni`, not inside it, leaves `ni` whole
+  // where it stands.
+  for (const [then, change] of PEER_LINES) {
+    for (const [ending, commit, expected] of [["commit", J, `a${J}bY\nZniW`], ["cancel", "", "abY\nZniW"]] as const) {
+      test(`"anibY\\nZnikaW" by ${then} keeps ni where it stands: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+        const v = split();
+        change(v.hub, "anibY\nZnikaW");
+        expect(v.hub.text()).toBe("anibY\nZnikaW");
+        await end(v, 1, 5, commit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+
+  // A live update in two hunks: `Y` inserted inside `nih`, then `hb` to
+  // `Qh`. The insertion takes none of the composition, so only the second
+  // hunk touches it and keeps `h` where `Qh` holds it once.
+  for (const [ending, commit, expected] of [["commit", J, `a${J}YQ`], ["cancel", "", "aYQ"]] as const) {
+    test(`"anYiQh" by a peer's live update in two hunks, the first only inserting: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+      const { v, updates } = pushed();
+      echo(v.hub, updates);
+      peerUpdate(v.hub, ChangeSet.of([{ from: 2, insert: "Y" }, { from: 3, to: 5, insert: "Qh" }], 5));
+      expect(v.hub.text()).toBe("anYiQh");
+      await end(v, 1, 4, commit);
+      expectInStep(v.hub, expected);
+    });
   }
 });
 
