@@ -8,39 +8,47 @@
 // and Web Locks, open the same document with the page's `chan.docsync` flag
 // off, so each saves by autosave PUTs. The writer page types a marker and its
 // autosave PUT is held in the browser (a devtools Fetch interception), so it
-// stays unsaved and its recovery entry, stamped as written under its load
-// lock, stays in storage. The reader page is clean. With the writer open, the
-// reader opens the file, takes a write to the file from outside through its
-// changed-on-disk Reload, and closes and reopens its tab: it must show no
-// recovery offer, and the writer's entry must still be stored after each.
-// The writer page is then closed through the browser (not waited out): the
-// reader, without a reload, must offer the entry as left by an earlier page
-// load, and Restore must put the writer's text in its editor.
+// stays unsaved and its recovery copy stays in storage, under its protected
+// key (`chan:recovery:<root>:f:<path>:<id>`, `lock: true`) while the page
+// holds the copy id's Web Lock (`chan:copy:<id>`). The reader page is clean.
+// With the writer open, the reader opens the file, takes a write to the file
+// from outside through its changed-on-disk Reload, and closes and reopens its
+// tab: it must show no recovery offer, and the writer's copy must still be
+// stored, at the same key, generation and text, after each. The writer page
+// is then closed through the browser (not waited out): the reader, without a
+// reload, must offer the copy as left by an earlier page load, and Restore
+// must put the writer's text in its editor.
+//
+// A copy is read from the stored values, never from a substring of the key
+// (the key's root and path are percent-encoded). Only a current copy counts,
+// as only a current copy is offered: one that no other copy names in `preds`
+// at its generation and that no later generation of its history replaced.
 //
 // The looked-first leg opens both pages clean before anything is written, so
-// the reader's decision finds no entry. The writer then types (its autosave
-// held as above) and its page is closed: the reader, told of the entry only
+// the reader's decision finds no copy. The writer then types (its autosave
+// held as above) and its page is closed: the reader, told of the copy only
 // by the `storage` event, must offer it without a reload.
 //
 // The insecure leg launches a second Chrome that maps a hostname to the
 // loopback address (`--host-resolver-rules`), so the same server is reached
 // at an http origin that is not a secure context and has no Web Locks. The
-// writer's entry there carries no stamp; the reader must offer it in the
-// words that say this page cannot tell whether the writer is still open,
-// keep it through a Reload, and still say so after the writer closes. A
-// browser that cannot be launched a second time leaves the leg unread, and
-// the check skips after the secure legs pass.
+// writer's copy there is written under an unprotected key of its generation
+// (`...:<id>~<gen>`, `lock: false`); the reader must offer it in the words
+// that say this page cannot tell whether the writer is still open, keep it
+// through a Reload, and still say so after the writer closes. A browser that
+// cannot be launched a second time leaves the leg unread, and the check skips
+// after the secure legs pass.
 //
-// A reader's own save is not a leg: the classic autosave waits 800 ms and
-// the recovery write 500 ms, so a reader that typed has stored its own entry
-// (the shared-entry rule) before its save, and no save command bypasses
-// that. The unit suites cover a save inside the debounce.
+// A reader's own save is not a leg: a tab writes and removes only the copies
+// of its own copy id, so the reader's edits and saves never reach the
+// writer's key. The unit suites cover that.
 //
-// Mutation: with the offer test back to "another page load's text differs
-// from the file" (no liveness), the reader shows the banner at its first
-// open and the "no offer while the writer is open" assertion fails; with the
-// clean transition back to an unconditional clear, the entry is gone after
-// the reader's Reload.
+// Mutation: with a protected copy offered without first claiming its lock,
+// the reader shows the banner at its first open and the "no offer while the
+// writer is open" assertion fails; with a reader's clean transition removing
+// every copy of its path, the kept assertion fails after the reader's Reload:
+// the writer's key is gone, or the writer has written it again at another
+// generation.
 
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -55,6 +63,9 @@ const RESTORE = "Restore copy (may overwrite others' edits)";
 const EARLIER_LOAD = "A recovery copy from an earlier page load";
 const UNKNOWN = "this page cannot tell whether the window that wrote it is still open";
 const INSECURE_HOST = "chan-recovery-insecure.test";
+const RECOVERY_PREFIX = "chan:recovery:";
+/// What a kept copy must still hold, each compared with the writer's copy.
+const KEPT_FIELDS = ["key", "id", "history", "gen", "lock", "text"];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -77,21 +88,80 @@ async function typeAtEndOfFirstLine(page, text) {
   await page.keyboard.type(text);
 }
 
-/// The recovery entry stored for `doc` in the page's origin, or null.
-function readEntry(page, doc) {
-  return page.evaluate((path) => {
+/// The key the app stores `copy` under: root and path part percent-encoded,
+/// a protected copy under its id alone, an unprotected one under its id and
+/// generation.
+function copyKeyOf(copy) {
+  const tail = copy.lock ? copy.id : `${copy.id}~${copy.gen}`;
+  return `${RECOVERY_PREFIX}${encodeURIComponent(copy.root)}:${copy.draft ? "d" : "f"}:${encodeURIComponent(copy.part)}:${tail}`;
+}
+
+/// The one current recovery copy of the file `path` among `stored` (the
+/// `[key, value]` pairs of one origin's localStorage), its value with its
+/// `key`; null when there is none. A copy another copy names in `preds` at
+/// its generation, or below the highest generation of its history, is
+/// superseded and never offered, so it is not the copy. One writer leaves
+/// one current copy; more than one throws.
+export function theCopy(stored, path) {
+  const copies = [];
+  for (const [key, raw] of stored) {
+    if (!key.startsWith(RECOVERY_PREFIX)) continue;
+    let value;
+    try {
+      value = JSON.parse(raw ?? "null");
+    } catch {
+      continue;
+    }
+    if (value?.format !== 2 || typeof value.history !== "string" || !Number.isSafeInteger(value.gen)) continue;
+    copies.push({ ...value, key });
+  }
+  const named = new Set();
+  const top = new Map();
+  for (const c of copies) {
+    for (const p of Array.isArray(c.preds) ? c.preds : []) named.add(`${p?.key}#${p?.gen}`);
+    top.set(c.history, Math.max(top.get(c.history) ?? -1, c.gen));
+  }
+  const current = copies.filter(
+    (c) => c.draft === false && c.part === path && !named.has(`${c.key}#${c.gen}`) && c.gen === top.get(c.history),
+  );
+  if (current.length > 1) throw new Error(`${current.length} current copies of ${path}: ${JSON.stringify(current.map((c) => c.key))}`);
+  return current[0] ?? null;
+}
+
+/// The current recovery copy of `doc` in the page's origin, or null.
+async function readCopy(page, doc) {
+  const stored = await page.evaluate((prefix) => {
+    const pairs = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
-      if (!key?.startsWith("chan:editor-buffer:")) continue;
-      try {
-        const entry = JSON.parse(localStorage.getItem(key) ?? "null");
-        if (entry?.path === path) return entry;
-      } catch {
-        // Not an entry this check reads.
-      }
+      if (key?.startsWith(prefix)) pairs.push([key, localStorage.getItem(key)]);
     }
-    return null;
-  }, doc);
+    return pairs;
+  }, RECOVERY_PREFIX);
+  return theCopy(stored, doc);
+}
+
+/// Why `copy` is not a whole format-2 text copy, or null. Every field a
+/// check compares must be present: two copies that both lack one would
+/// otherwise compare equal.
+function textCopyProblem(copy) {
+  if (!copy) return "no copy";
+  if (copy.format !== 2 || copy.kind !== "text") return `not a format-2 text copy (format ${copy.format}, kind ${copy.kind})`;
+  for (const field of ["key", "id", "history", "text", "root", "part"]) {
+    if (typeof copy[field] !== "string") return `its ${field} is not a string`;
+  }
+  if (!Number.isSafeInteger(copy.gen) || typeof copy.lock !== "boolean") return "its gen or lock is missing";
+  return null;
+}
+
+/// Throws unless `copy` is a text copy in the key form `form`: "protected"
+/// (written while the page held the id's lock, `lock: true`, the key its id
+/// alone) or "unprotected" (`lock: false`, the key its id and generation).
+export function assertForm(copy, form, label) {
+  let problem = textCopyProblem(copy);
+  if (!problem && copy.lock !== (form === "protected")) problem = `lock is ${copy.lock}`;
+  if (!problem && copy.key !== copyKeyOf(copy)) problem = `stored under ${copy.key}, not ${copyKeyOf(copy)}`;
+  if (problem) throw new Error(`${label} is not ${form}: ${problem}: ${JSON.stringify(copy)}`);
 }
 
 /// The active editor tab's recovery offer: its text, or null when there is
@@ -140,15 +210,22 @@ async function openPage(newPage, serverUrl, windowId, doc) {
 }
 
 /// The writer: type `marker` into the open document, hold its autosave, and
-/// wait for its recovery entry.
-async function makeWriterDirty(writer, doc, marker) {
+/// wait for its current copy to hold the marker. A page with Web Locks may
+/// write an unprotected key before its lock is granted, so with `locks` the
+/// wait is for the copy written under the lock.
+async function makeWriterDirty(writer, doc, marker, locks) {
   writer.hold.on = true;
   await typeAtEndOfFirstLine(writer.page, ` ${marker}`);
   await waitFor("the writer's autosave, held", 15_000, () => writer.hold.held.length > 0 || null);
-  return waitFor("the writer's recovery entry", 15_000, async () => {
-    const entry = await readEntry(writer.page, doc);
-    return entry?.content?.includes(marker) ? entry : null;
-  });
+  let last = null;
+  try {
+    return await waitFor("the writer's recovery copy", 15_000, async () => {
+      last = await readCopy(writer.page, doc);
+      return last?.text?.includes(marker) && (!locks || last.lock === true) ? last : null;
+    });
+  } catch (error) {
+    throw new Error(`${error.message}; last read ${JSON.stringify(last)}`);
+  }
 }
 
 /// Write the file from outside and take it into the clean reader through its
@@ -171,9 +248,14 @@ async function assertNoOffer(page, label) {
   if (offer !== null) throw new Error(`${label}: the reader offers the live writer's text: ${JSON.stringify(offer)}`);
 }
 
-function assertKept(entry, writerEntry, label) {
-  if (!entry || entry.sessionId !== writerEntry.sessionId || entry.content !== writerEntry.content) {
-    throw new Error(`${label}: the writer's entry did not survive: ${JSON.stringify({ entry, writer: writerEntry })}`);
+/// Throws unless `copy`, read after a reader's step, is the writer's copy as
+/// it was written: the same key, id, history, generation, key form and text.
+export function assertKept(copy, writerCopy, label) {
+  const writerProblem = textCopyProblem(writerCopy);
+  if (writerProblem) throw new Error(`${label}: the writer's copy to compare is unreadable: ${writerProblem}`);
+  const problem = textCopyProblem(copy) ?? (KEPT_FIELDS.filter((f) => copy[f] !== writerCopy[f]).join(", ") || null);
+  if (problem) {
+    throw new Error(`${label}: the writer's copy did not survive (${problem}): ${JSON.stringify({ copy, writer: writerCopy })}`);
   }
 }
 
@@ -190,27 +272,27 @@ async function secureLegs(ctx, result) {
     result.secure = await writer.page.evaluate(() => ({ isSecureContext, locks: "locks" in navigator }));
     if (!result.secure.locks) throw new Error(`the loopback origin has no Web Locks: ${JSON.stringify(result.secure)}`);
     const marker = `W${RUN}`;
-    const writerEntry = await makeWriterDirty(writer, doc, marker);
-    result.writerEntry = { liveness: writerEntry.liveness ?? null, chars: writerEntry.content.length };
-    if (writerEntry.liveness !== "lock") throw new Error(`the writer's entry carries no liveness stamp: ${JSON.stringify(writerEntry)}`);
+    const writerCopy = await makeWriterDirty(writer, doc, marker, true);
+    assertForm(writerCopy, "protected", "the writer's copy");
+    result.writerCopy = { lock: writerCopy.lock, gen: writerCopy.gen, chars: writerCopy.text.length };
 
     Object.assign(reader, await openPage(newPage, ctx.serverUrl, `recovery-reader-${RUN}`, doc));
     await waitFor("the reader's document", 30_000, async () => (await readEditor(reader.page)) === seed || null);
     await assertNoOffer(reader.page, "open");
-    assertKept(await readEntry(reader.page, doc), writerEntry, "open");
+    assertKept(await readCopy(reader.page, doc), writerCopy, "open");
 
     const peerText = `recovery peer ${RUN}\n\nsecond line\n`;
     await peerUpdate(ctx, reader, file, peerText);
     await assertNoOffer(reader.page, "peer update");
-    assertKept(await readEntry(reader.page, doc), writerEntry, "peer update");
+    assertKept(await readCopy(reader.page, doc), writerCopy, "peer update");
 
     await reader.page.evaluate(() => window.dispatchEvent(new CustomEvent("chan:command", { detail: { name: "app.tab.close" } })));
     await waitFor("the reader's tab closed", 15_000, async () => (await readEditor(reader.page)) === null || null);
-    assertKept(await readEntry(reader.page, doc), writerEntry, "tab close");
+    assertKept(await readCopy(reader.page, doc), writerCopy, "tab close");
     await openFileTab(reader.page, doc);
     await waitFor("the reader's reopened document", 30_000, async () => (await readEditor(reader.page)) === peerText || null);
     await assertNoOffer(reader.page, "reopen");
-    assertKept(await readEntry(reader.page, doc), writerEntry, "reopen");
+    assertKept(await readCopy(reader.page, doc), writerCopy, "reopen");
     await ctx.shot("360-reader-while-writer-open", reader.page);
 
     await writer.cdp.detach().catch(() => {});
@@ -242,11 +324,11 @@ async function lookedFirstLeg(ctx, result) {
     await waitFor("the looked-first writer's document", 30_000, async () => (await readEditor(writer.page)) === seed || null);
     reader = await openPage(newPage, ctx.serverUrl, `recovery-first-reader-${RUN}`, doc);
     await waitFor("the looked-first reader's document", 30_000, async () => (await readEditor(reader.page)) === seed || null);
-    const before = await readEntry(reader.page, doc);
-    if (before !== null) throw new Error(`an entry existed before the writer typed: ${JSON.stringify(before)}`);
+    const before = await readCopy(reader.page, doc);
+    if (before !== null) throw new Error(`a copy existed before the writer typed: ${JSON.stringify(before)}`);
     const marker = `F${RUN}`;
-    const writerEntry = await makeWriterDirty(writer, doc, marker);
-    if (writerEntry.liveness !== "lock") throw new Error(`the writer's entry carries no liveness stamp: ${JSON.stringify(writerEntry)}`);
+    const writerCopy = await makeWriterDirty(writer, doc, marker, true);
+    assertForm(writerCopy, "protected", "the looked-first writer's copy");
     await assertNoOffer(reader.page, "looked first, writer open");
     await writer.cdp.detach().catch(() => {});
     await writer.page.close({ runBeforeUnload: false });
@@ -293,8 +375,8 @@ async function insecureLeg(ctx, result) {
       throw new Error(`the mapped origin is a secure context or has Web Locks: ${JSON.stringify(result.insecure)}`);
     }
     const marker = `I${RUN}`;
-    const writerEntry = await makeWriterDirty(writer, doc, marker);
-    if (writerEntry.liveness !== undefined) throw new Error(`an entry written without Web Locks carries a stamp: ${JSON.stringify(writerEntry)}`);
+    const writerCopy = await makeWriterDirty(writer, doc, marker, false);
+    assertForm(writerCopy, "unprotected", "the copy written without Web Locks");
 
     const reader = await openPage(newPage, insecureUrl.href, `recovery-insecure-reader-${RUN}`, doc);
     await waitFor("the insecure reader's document", 30_000, async () => (await readEditor(reader.page)) === seed || null);
@@ -304,7 +386,7 @@ async function insecureLeg(ctx, result) {
     }
     const peerText = `recovery insecure peer ${RUN}\n\nsecond line\n`;
     await peerUpdate(ctx, reader, file, peerText);
-    assertKept(await readEntry(reader.page, doc), writerEntry, "insecure peer update");
+    assertKept(await readCopy(reader.page, doc), writerCopy, "insecure peer update");
     await writer.cdp.detach().catch(() => {});
     await writer.page.close({ runBeforeUnload: false });
     await sleep(1_500);
