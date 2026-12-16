@@ -151,6 +151,14 @@ impl FileJudgment {
     pub(crate) fn still_holds(&self, current: &FileId) -> bool {
         self.id.same_file_unwritten(current)
     }
+
+    /// The judged file's metadata now, read from the judgment's own handle
+    /// (`fstat`): the judged file whatever holds its name, read even where
+    /// the file cannot be opened for reading.
+    #[cfg(unix)]
+    pub(crate) fn held_metadata(&self) -> io::Result<std::fs::Metadata> {
+        self._handle.metadata()
+    }
 }
 
 /// Why the entry at a name is not a file a judgment can be made of.

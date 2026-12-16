@@ -1806,6 +1806,15 @@ impl Ending {
         }
     }
 
+    /// The judgment of a judged replace, whose file the replace takes its
+    /// mode and attributes from.
+    fn judgment(&self) -> Option<&FileJudgment> {
+        match self {
+            Self::Publish(_) => None,
+            Self::Judged(judgment) => Some(judgment),
+        }
+    }
+
     fn publish<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         self,
         tmp: AtomicWriteTemp<P>,
@@ -1989,7 +1998,7 @@ where
     };
     let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?;
     let preserved = if publication.replaces() {
-        capture_metadata_in(target_dir, Path::new(leaf))
+        capture_metadata_in(target_dir, Path::new(leaf), None)
     } else {
         None
     };
@@ -2094,10 +2103,12 @@ impl StagedStream {
     /// [`commit_in`](Self::commit_in) for a replace judged before its body
     /// streamed: the temporary replaces the target only while the target is
     /// still the file `judgment` saw, unwritten, which is looked at after the
-    /// temporary's fsync and after `point` is met. A root or a folder no
-    /// longer named answers `Ok(false)` as there; a target that is not the
-    /// judged file is [`ChanError::WriteConflict`], with the temporary
-    /// removed.
+    /// temporary's fsync and after `point` is met. The mode and extended
+    /// attributes it takes over are the judged file's alone, whatever holds
+    /// the name while they are read ([`capture_metadata_in`]). A root or a
+    /// folder no longer named answers `Ok(false)` as there; a target that is
+    /// not the judged file is [`ChanError::WriteConflict`], with the
+    /// temporary removed.
     pub(crate) fn commit_judged_in(
         self,
         dir: &cap_std::fs::Dir,
@@ -2121,7 +2132,7 @@ impl StagedStream {
         };
         let Self { tmp, rel, leaf } = self;
         let preserved = if ending.replaces() {
-            capture_metadata_in(&named, Path::new(&leaf))
+            capture_metadata_in(&named, Path::new(&leaf), ending.judgment())
         } else {
             None
         };
@@ -2216,28 +2227,49 @@ pub(crate) fn map_cap_err(err: std::io::Error, rel: &Path) -> ChanError {
     ChanError::from(err)
 }
 
-/// The mode and extended attributes of the regular file `leaf`, one name in
-/// `dir`, for a replace to take over. The mode comes from a look at the name
-/// that opens nothing (`lstat` through `dir`), so a file this process cannot
-/// open for reading keeps its mode, as the rename that replaces it needs no
-/// read permission; a name that is not a regular file there, a symlink
-/// included, captures nothing, as an absent file does. The attributes come
-/// from a descriptor opened without following a final symlink and without
-/// blocking (`O_NONBLOCK`), so a FIFO put at the name after the look cannot
-/// hold the caller, and only when that descriptor is a regular file with the
-/// device and inode the look saw. An open that fails, or that finds another
-/// entry, gives no attributes and the looked-at mode. Platforms without
+/// The mode and extended attributes a replace of `leaf`, one name in `dir`,
+/// takes over: those of the file `judged` judged, for a judged replace, and
+/// otherwise those of the regular file at the name.
+///
+/// A judged replace reads the mode from the judgment's own handle (`fstat`),
+/// so another file that holds the name while the metadata is captured gives
+/// none of it, and a judged file this process cannot open for reading keeps
+/// its mode. A plain replace reads it from a look at the name that opens
+/// nothing (`lstat` through `dir`), so such a file keeps its mode too, as the
+/// rename that replaces it needs no read permission; a name that is not a
+/// regular file there, a symlink included, captures nothing, as an absent
+/// file does.
+///
+/// The attributes come from a descriptor of the name opened without
+/// following a final symlink and without blocking (`O_NONBLOCK`), so a FIFO
+/// put at the name meanwhile cannot hold the caller, and only when that
+/// descriptor is a regular file with the device and inode the mode was read
+/// from: the judged file's, or the look's. An open that fails, or that finds
+/// another entry, gives no attributes and keeps the mode. Platforms without
 /// extended attributes capture the mode alone.
 #[cfg(unix)]
-fn capture_metadata_in(dir: &cap_std::fs::Dir, leaf: &Path) -> Option<PreservedMeta> {
+fn capture_metadata_in(
+    dir: &cap_std::fs::Dir,
+    leaf: &Path,
+    judged: Option<&FileJudgment>,
+) -> Option<PreservedMeta> {
     use cap_std::fs::MetadataExt as _;
     use rustix::fs::{openat, Mode, OFlags};
     use std::os::unix::fs::MetadataExt as _;
 
-    let looked = dir.symlink_metadata(leaf).ok()?;
-    if !looked.is_file() || looked.file_type().is_symlink() {
-        return None;
-    }
+    let (mode, node) = match judged {
+        Some(judgment) => {
+            let held = judgment.held_metadata().ok()?;
+            (held.mode(), (held.dev(), held.ino()))
+        }
+        None => {
+            let looked = dir.symlink_metadata(leaf).ok()?;
+            if !looked.is_file() || looked.file_type().is_symlink() {
+                return None;
+            }
+            (looked.mode(), (looked.dev(), looked.ino()))
+        }
+    };
     #[cfg(test)]
     capture_window::open();
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
@@ -2246,26 +2278,26 @@ fn capture_metadata_in(dir: &cap_std::fs::Dir, leaf: &Path) -> Option<PreservedM
         .map(std::fs::File::from)
         .filter(|file| {
             file.metadata().is_ok_and(|opened| {
-                opened.file_type().is_file()
-                    && (opened.dev(), opened.ino()) == (looked.dev(), looked.ino())
+                opened.file_type().is_file() && (opened.dev(), opened.ino()) == node
             })
         })
         .map(|file| read_xattrs_via_fd(&file, leaf))
         .unwrap_or_default();
-    Some(PreservedMeta {
-        mode: looked.mode(),
-        xattrs,
-    })
+    Some(PreservedMeta { mode, xattrs })
 }
 
 #[cfg(not(unix))]
-fn capture_metadata_in(_dir: &cap_std::fs::Dir, _leaf: &Path) -> Option<PreservedMeta> {
+fn capture_metadata_in(
+    _dir: &cap_std::fs::Dir,
+    _leaf: &Path,
+    _judged: Option<&FileJudgment>,
+) -> Option<PreservedMeta> {
     None
 }
 
-/// Test-only step in `capture_metadata_in` between its look at the name and
+/// Test-only step in `capture_metadata_in` between its read of the mode and
 /// the open it reads attributes through, so a test can put another entry at
-/// the name after the look; the step runs once, on the thread that set it.
+/// the name after that read; the step runs once, on the thread that set it.
 #[cfg(all(test, unix))]
 mod capture_window {
     use std::cell::RefCell;
@@ -3091,7 +3123,7 @@ mod tests {
             }
         });
 
-        let captured = capture_metadata_in(&dir, Path::new("a.txt"))
+        let captured = capture_metadata_in(&dir, Path::new("a.txt"), None)
             .map(|meta| (format!("{:o}", meta.mode & 0o777), meta.xattrs));
 
         assert_eq!(
@@ -3120,7 +3152,7 @@ mod tests {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let xattr_set = xattr::set(&path, "user.chan.test", b"kept").is_ok();
         let regular =
-            capture_metadata_in(&dir, Path::new("a.txt")).expect("a regular file's metadata");
+            capture_metadata_in(&dir, Path::new("a.txt"), None).expect("a regular file's metadata");
         assert_eq!(format!("{:o}", regular.mode & 0o777), "640");
         // tmpfs or a sandbox may refuse user.* attributes; the mode still
         // shows the capture read the file.
@@ -3150,7 +3182,7 @@ mod tests {
                     swapped.store(true, Ordering::SeqCst);
                 });
                 let _ = sent.send(
-                    capture_metadata_in(&dir, Path::new("a.txt"))
+                    capture_metadata_in(&dir, Path::new("a.txt"), None)
                         .map(|meta| (format!("{:o}", meta.mode & 0o777), meta.xattrs.len())),
                 );
             }
@@ -3171,6 +3203,185 @@ mod tests {
                 panic!("capturing metadata blocked on a FIFO swapped in before its open");
             }
         }
+    }
+
+    /// A judged replace takes its mode and extended attributes only from
+    /// the file it judged: another file (another mode, another attribute)
+    /// that holds the name when the commit captures the metadata gives
+    /// neither, though the judged file is back at the name for the commit's
+    /// last look and the replace lands. The judged file comes back at the
+    /// capture's open, which then reads the judged file's attributes, or at
+    /// the publish point, after the capture, which then takes none.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_judged_replace_takes_its_mode_and_attributes_only_from_the_judged_file() {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::rc::Rc;
+
+        let mode = |path: &Path| {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            format!("{mode:o}")
+        };
+        let attributes = |path: &Path| {
+            let mut names: Vec<String> = xattr::list(path)
+                .unwrap()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("user.chan."))
+                .collect();
+            names.sort();
+            names
+        };
+        let mut answers = Vec::new();
+        let mut expected = Vec::new();
+        for back_at_capture in [true, false] {
+            let root = TempDir::new().unwrap();
+            let path = root.path().join("a.txt");
+            let (judged_aside, other_aside) = (
+                root.path().join("judged.aside"),
+                root.path().join("other.aside"),
+            );
+            std::fs::write(&path, "judged").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let with_attributes = xattr::set(&path, "user.chan.judged", b"judged").is_ok();
+            if !with_attributes {
+                eprintln!(
+                    "skipped the attribute half: the test directory takes no user.* attribute"
+                );
+            }
+            let dir = cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority())
+                .unwrap();
+            let judgment =
+                crate::file_identity::judge(&dir, std::ffi::OsStr::new("a.txt")).unwrap();
+            let staged = stage_atomic_stream_in(
+                &dir,
+                Path::new("a.txt"),
+                AtomicWriteDestination::Replace,
+                AtomicWriteKind::Bytes,
+                1024,
+                false,
+                |sink| sink.write_chunk(b"mine"),
+            )
+            .unwrap();
+            // Another file holds the name once the body is staged.
+            std::fs::rename(&path, &judged_aside).unwrap();
+            let other = root.path().join("other.txt");
+            std::fs::write(&other, "other").unwrap();
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o604)).unwrap();
+            if with_attributes {
+                xattr::set(&other, "user.chan.other", b"other").unwrap();
+            }
+            std::fs::rename(&other, &path).unwrap();
+            let put_back = {
+                let (path, judged_aside, other_aside) =
+                    (path.clone(), judged_aside.clone(), other_aside.clone());
+                move || {
+                    std::fs::rename(&path, &other_aside).unwrap();
+                    std::fs::rename(&judged_aside, &path).unwrap();
+                }
+            };
+            let (at_capture, at_publish) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+            let point = PublishPoint {
+                step: Box::new({
+                    let (at_publish, put_back) = (Rc::clone(&at_publish), put_back.clone());
+                    move || {
+                        at_publish.set(true);
+                        if !back_at_capture {
+                            put_back();
+                        }
+                    }
+                }),
+                ..PublishPoint::unrooted()
+            };
+            capture_window::set({
+                let at_capture = Rc::clone(&at_capture);
+                move || {
+                    at_capture.set(true);
+                    if back_at_capture {
+                        put_back();
+                    }
+                }
+            });
+
+            let committed = staged.commit_judged_in(&dir, judgment, &point);
+
+            answers.push((
+                back_at_capture,
+                at_capture.get(),
+                at_publish.get(),
+                committed.map_err(|error| error.to_string()),
+                std::fs::read_to_string(&path).unwrap(),
+                mode(&path),
+                attributes(&path),
+            ));
+            expected.push((
+                back_at_capture,
+                true,
+                true,
+                Ok(true),
+                "mine".to_string(),
+                "640".to_string(),
+                if with_attributes && back_at_capture {
+                    vec!["user.chan.judged".to_string()]
+                } else {
+                    Vec::new()
+                },
+            ));
+        }
+        assert_eq!(
+            answers, expected,
+            "(the judged file back at the capture's open, the capture step ran, the publish \
+             step ran, published, the text, the mode and the user attributes of the file)"
+        );
+    }
+
+    /// A judged replace keeps the mode of a judged file this process cannot
+    /// open for reading: the judgment opens it for its identity alone, and
+    /// the mode is read from that handle.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_judged_replace_keeps_the_mode_of_a_judged_file_this_process_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("a.bin");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).unwrap();
+        if std::fs::File::open(&path).is_ok() {
+            // A process that reads a mode 0200 file (root) cannot show what
+            // this pins.
+            eprintln!("skipped: this process can read a mode 0200 file");
+            return;
+        }
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        let judgment = crate::file_identity::judge(&dir, std::ffi::OsStr::new("a.bin")).unwrap();
+        let staged = stage_atomic_stream_in(
+            &dir,
+            Path::new("a.bin"),
+            AtomicWriteDestination::Replace,
+            AtomicWriteKind::Bytes,
+            1024,
+            false,
+            |sink| sink.write_chunk(b"new"),
+        )
+        .unwrap();
+
+        let committed = staged
+            .commit_judged_in(&dir, judgment, &PublishPoint::unrooted())
+            .map_err(|error| error.to_string());
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            (
+                committed,
+                format!("{mode:o}"),
+                std::fs::read_to_string(&path).unwrap()
+            ),
+            (Ok(true), "200".to_string(), "new".to_string()),
+            "(published, the mode after the judged replace, the text)"
+        );
     }
 
     #[test]
