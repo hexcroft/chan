@@ -1242,48 +1242,25 @@ fn apply_register_transition(
     }
 }
 
-fn buffer_android_boot_ipc(pending: &mut PendingNavigationTicket, event: BootIpcEvent) -> bool {
-    let PendingNavPhase::AndroidStartedUnproven {
-        load_seq,
-        started_url,
-    } = &pending.phase
-    else {
-        return false;
-    };
-    let seq = *load_seq;
-    let url = started_url.clone();
-    match &mut pending.buffered_boot_ipc {
-        Some(buf) if buf.load_seq == seq && same_url_ignoring_fragment(&buf.started_url, &url) => {
-            buf.events.push(event);
-        }
-        slot => {
-            *slot = Some(BufferedBootIpc {
-                started_url: url,
-                load_seq: seq,
-                events: vec![event],
-            });
-        }
-    }
-    true
-}
-
 /// Record a `native_vocabulary` boot IPC observation on `"main"`.
 ///
-/// Buffers the observation while an Android navigation is in
-/// `AndroidStartedUnproven`, ignores it during an uncommitted `Dispatched`
-/// navigation so the outgoing document is never tainted, and applies it
-/// monotonically to `committed.document_support` on remote pages.
+/// Buffers the observation while an Android load is active before commit (for
+/// both native-dispatched and organic reloads), ignores it during an
+/// uncommitted `Dispatched` navigation so the outgoing document is never
+/// tainted, and applies it monotonically to `committed.document_support` on
+/// remote pages.
 pub(crate) fn record_native_vocabulary(
     state: &AppState,
     preflight_protocol: Option<u32>,
 ) -> DocumentSupport {
     let (result, notify) = {
         let mut nav = lock_or_recover(&state.navigation_lock);
-        if let Some(pending) = nav.pending.as_mut() {
-            buffer_android_boot_ipc(
-                pending,
-                BootIpcEvent::NativeVocabulary { preflight_protocol },
-            );
+        if let Some(buf) = nav.android_active_load.as_mut() {
+            buf.events
+                .push(BootIpcEvent::NativeVocabulary { preflight_protocol });
+            return nav.committed.document_support.clone();
+        }
+        if nav.pending.is_some() {
             return nav.committed.document_support.clone();
         }
         if nav
@@ -1323,21 +1300,19 @@ pub(crate) fn close_preflight_register_impl(
     }
     let (committed_gen, notify) = {
         let mut nav = lock_or_recover(&state.navigation_lock);
-        if let Some(pending) = nav.pending.as_mut() {
-            if buffer_android_boot_ipc(
-                pending,
-                BootIpcEvent::ClosePreflightRegister {
-                    document_id,
-                    protocol_version,
-                    recovery_listener_ready,
-                    acknowledged_replacement_generation,
-                },
-            ) {
-                return Ok(PageBridgeRegistration {
-                    replacement_generation: 0,
-                    latest_ready_sequence: None,
-                });
-            }
+        if let Some(buf) = nav.android_active_load.as_mut() {
+            buf.events.push(BootIpcEvent::ClosePreflightRegister {
+                document_id,
+                protocol_version,
+                recovery_listener_ready,
+                acknowledged_replacement_generation,
+            });
+            return Ok(PageBridgeRegistration {
+                replacement_generation: 0,
+                latest_ready_sequence: None,
+            });
+        }
+        if nav.pending.is_some() {
             return Err("navigation in progress".to_string());
         }
         match apply_register_transition(
@@ -2907,7 +2882,6 @@ pub(crate) fn stage_pending_navigation_core(
         nav.next_dispatch_id = nav.next_dispatch_id.saturating_add(1);
         let dispatch_id = nav.next_dispatch_id;
         nav.navigation_epoch = nav.navigation_epoch.saturating_add(1);
-        let navigation_epoch = nav.navigation_epoch;
         let from_committed_gen = nav.committed.committed_gen;
 
         let prev = nav.pending.take();
@@ -2932,7 +2906,12 @@ pub(crate) fn stage_pending_navigation_core(
         drop(prev);
 
         let target_selected_wireguard = meta.target_selected_wireguard.take().map(|spec| {
-            crate::wireguard::Selected::new(spec.id, spec.origin, spec.generation, navigation_epoch)
+            crate::wireguard::Selected::for_pending(
+                spec.id,
+                spec.origin,
+                spec.generation,
+                dispatch_id,
+            )
         });
 
         state.close_preflight.retire_active();
@@ -2950,7 +2929,7 @@ pub(crate) fn stage_pending_navigation_core(
             departure_tx: meta.departure_tx.take(),
             left_listening_launcher,
             phase: PendingNavPhase::Dispatched,
-            buffered_boot_ipc: None,
+            target_revoked: false,
         });
 
         StagedDispatch {
@@ -3011,14 +2990,46 @@ fn transport_seed_for_remote(
     }
 }
 
+/// Check whether an observed URL proves arrival at `pending`'s intended
+/// destination rather than an unrelated or reverted page.
+fn pending_target_matches_url(
+    state: &AppState,
+    pending: &PendingNavigationTicket,
+    url: &url::Url,
+    old_committed_url: Option<&url::Url>,
+) -> bool {
+    if pending.target_revoked {
+        return false;
+    }
+    if is_loopback_launcher_url(state, &pending.target_url) {
+        is_loopback_launcher_url(state, url) && state.listeners_proved.load(Ordering::Acquire)
+    } else if pending.target_computers_error_page {
+        *url == crate::computers_unavailable_url()
+    } else if let Some((origin, _)) = pending.target_last_remote_origin.as_ref() {
+        crate::navigation::http_origin(url).as_deref() == Some(origin.as_str())
+            && !old_committed_url.is_some_and(|committed| {
+                should_infer_url_revert(&pending.target_url, committed, url)
+            })
+    } else {
+        #[cfg(test)]
+        {
+            same_url_ignoring_fragment(&pending.target_url, url)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+}
+
 /// Apply a proven document replacement on `"main"` (iOS `PageLoadEvent::Started`,
 /// Android `onPageCommitVisible` / `onPageFinished`, or mock test commit).
 ///
-/// Enforces the symmetric Android `load_seq` guard, updates `committed.url`
-/// from the post-redirect `committed_url` after `main_may_show`, replays
-/// matching Android buffered boot IPC, signals `departure_tx(true)`, updates
-/// `main_transport_state` under `recovery_event_lock -> main_transport_state`,
-/// and clears any stale `back_request`.
+/// Enforces monotonic Android `load_seq` deduplication, revalidates live remote
+/// ownership before promoting staged remote state, binds `departure_tx(true)`
+/// to arrival at the pending destination, replays matching Android buffered
+/// boot IPC, updates `main_transport_state` under `recovery_event_lock ->
+/// main_transport_state`, and clears any stale `back_request`.
 pub(crate) fn apply_commit_navigation_core(
     state: &AppState,
     committed_url: &url::Url,
@@ -3033,6 +3044,7 @@ pub(crate) fn apply_commit_navigation_core(
         off_list,
         departure_tx,
         departure_ok,
+        rollback_show_card,
         notify,
         transport_seed,
         replayed_recovery_acks,
@@ -3040,7 +3052,11 @@ pub(crate) fn apply_commit_navigation_core(
     ) = {
         let mut nav = lock_or_recover(&state.navigation_lock);
         if let Some(seq) = android_load_seq {
-            if nav.committed.last_committed_android_load_seq == Some(seq) {
+            if nav
+                .committed
+                .last_committed_android_load_seq
+                .is_some_and(|last| seq <= last)
+            {
                 return CommitNavigationResult {
                     committed: false,
                     #[cfg(test)]
@@ -3051,22 +3067,60 @@ pub(crate) fn apply_commit_navigation_core(
             nav.committed.last_committed_android_load_seq = Some(seq);
         }
 
+        let old_committed_url = nav.committed.url.clone();
+        let old_committed_remote = nav.committed.last_remote_origin.clone();
+        let pending_remote_owned = |p: &PendingNavigationTicket| -> bool {
+            if p.target_revoked {
+                return false;
+            }
+            match p.target_last_remote_origin.as_ref() {
+                Some((origin, devserver_id)) => {
+                    url_origin.as_deref() == Some(origin.as_str())
+                        && (state
+                            .devservers
+                            .entry_for_origin(origin)
+                            .is_some_and(|(owner, _)| owner == *devserver_id)
+                            || old_committed_remote.as_ref()
+                                == Some(&(origin.clone(), devserver_id.clone())))
+                }
+                None => true,
+            }
+        };
+
         let pending_allowed = nav.pending.as_ref().is_some_and(|p| {
-            let matches_remote = p
-                .target_last_remote_origin
-                .as_ref()
-                .is_some_and(|(origin, _)| url_origin.as_deref() == Some(origin.as_str()));
-            let matches_proved_launcher = is_loopback_launcher_url(state, &p.target_url)
-                && is_loopback_launcher_url(state, committed_url)
-                && state.listeners_proved.load(Ordering::Acquire);
-            #[cfg(test)]
-            let matches_exact_non_launcher_target = !is_loopback_launcher_url(state, committed_url)
-                && same_url_ignoring_fragment(&p.target_url, committed_url);
-            #[cfg(not(test))]
-            let matches_exact_non_launcher_target = false;
-            matches_remote || matches_proved_launcher || matches_exact_non_launcher_target
+            if p.target_revoked {
+                false
+            } else if is_loopback_launcher_url(state, &p.target_url) {
+                is_loopback_launcher_url(state, committed_url)
+                    && state.listeners_proved.load(Ordering::Acquire)
+            } else if p.target_computers_error_page {
+                *committed_url == crate::computers_unavailable_url()
+            } else if p.target_last_remote_origin.is_some() {
+                pending_remote_owned(p)
+            } else {
+                #[cfg(test)]
+                {
+                    same_url_ignoring_fragment(&p.target_url, committed_url)
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            }
         });
         let allowed = may_show_now || pending_allowed;
+
+        let buffered = match android_load_seq {
+            Some(seq) => match nav.android_active_load.as_ref() {
+                Some(active) if active.load_seq == seq => nav.android_active_load.take(),
+                Some(active) if active.load_seq < seq => {
+                    nav.android_active_load = None;
+                    None
+                }
+                _ => None,
+            },
+            None => None,
+        };
 
         nav.committed.committed_gen = nav.committed.committed_gen.saturating_add(1);
         let new_committed_gen = nav.committed.committed_gen;
@@ -3079,13 +3133,17 @@ pub(crate) fn apply_commit_navigation_core(
         let notify = Arc::clone(&nav.committed.support_notify);
 
         if !allowed {
-            let departure_tx = pending.and_then(|mut p| p.departure_tx.take());
+            let (departure_tx, rollback_show_card) = match pending {
+                Some(mut p) => (p.departure_tx.take(), p.pending_show_card_written),
+                None => (None, false),
+            };
             (
                 new_committed_gen,
                 nav_epoch,
                 true,
                 departure_tx,
                 false,
+                rollback_show_card,
                 notify,
                 None,
                 Vec::new(),
@@ -3093,24 +3151,43 @@ pub(crate) fn apply_commit_navigation_core(
             )
         } else {
             let mut departure_tx = None;
+            let mut departure_ok = false;
+            let mut rollback_show_card = false;
             let mut transport_seed = None;
-            let mut buffered = None;
             let mut reseed_remote = None;
 
-            if let Some(mut p) = pending {
+            let matches_pending = pending.as_ref().is_some_and(|p| {
+                pending_target_matches_url(state, p, committed_url, old_committed_url.as_ref())
+                    && pending_remote_owned(p)
+            });
+
+            if matches_pending {
+                let mut p = pending.expect("matches_pending implies Some");
                 // Record the committed (post-redirect) URL rather than
                 // target_url.
                 nav.committed.url = Some(committed_url.clone());
-                nav.committed.selected_wireguard = p.target_selected_wireguard.take();
+                nav.committed.last_committed_dispatch_id = Some(p.dispatch_id);
+                let mut selected_wg = p.target_selected_wireguard.take();
+                if let Some(sel) = selected_wg.as_mut() {
+                    sel.mark_committed(new_committed_gen);
+                }
+                nav.committed.selected_wireguard = selected_wg;
                 nav.committed.last_remote_origin = p.target_last_remote_origin.take();
                 nav.committed.computers_error_page = p.target_computers_error_page;
                 departure_tx = p.departure_tx.take();
+                departure_ok = true;
                 transport_seed = p.target_transport_seed.take();
-                buffered = p.buffered_boot_ipc.take();
             } else {
-                let prev_origin = nav
-                    .committed
-                    .url
+                if let Some(mut p) = pending {
+                    // A superseding allowed URL committed instead of pending's
+                    // target: abort pending departure proof and roll back any
+                    // launcher card staged for it.
+                    departure_tx = p.departure_tx.take();
+                    departure_ok = false;
+                    rollback_show_card = p.pending_show_card_written;
+                }
+                nav.committed.last_committed_dispatch_id = None;
+                let prev_origin = old_committed_url
                     .as_ref()
                     .and_then(crate::navigation::http_origin);
                 nav.committed.url = Some(committed_url.clone());
@@ -3133,8 +3210,27 @@ pub(crate) fn apply_commit_navigation_core(
                         nav.committed.last_remote_origin = None;
                         nav.committed.selected_wireguard = None;
                     }
+                    if nav.committed.last_remote_origin.is_none() {
+                        if let Some(origin) = url_origin.as_deref() {
+                            if let Some((owner_id, _)) = state.devservers.entry_for_origin(origin) {
+                                nav.committed.last_remote_origin =
+                                    Some((origin.to_string(), owner_id.clone()));
+                                reseed_remote = Some((origin.to_string(), owner_id));
+                            }
+                        }
+                    } else if let Some((origin, id)) = nav.committed.last_remote_origin.clone() {
+                        if url_origin.as_deref() == Some(origin.as_str()) {
+                            if let Some(sel) = nav.committed.selected_wireguard.as_mut() {
+                                sel.mark_committed(new_committed_gen);
+                            }
+                            reseed_remote = Some((origin, id));
+                        }
+                    }
                 } else if let Some((origin, id)) = nav.committed.last_remote_origin.clone() {
                     if url_origin.as_deref() == Some(origin.as_str()) {
+                        if let Some(sel) = nav.committed.selected_wireguard.as_mut() {
+                            sel.mark_committed(new_committed_gen);
+                        }
                         reseed_remote = Some((origin, id));
                     }
                 }
@@ -3142,8 +3238,7 @@ pub(crate) fn apply_commit_navigation_core(
 
             let mut recovery_acks: Vec<Option<u64>> = Vec::new();
             if let Some(buf) = buffered {
-                let matches_load = android_load_seq.is_some_and(|seq| buf.load_seq == seq)
-                    && same_url_ignoring_fragment(&buf.started_url, committed_url);
+                let matches_load = same_url_ignoring_fragment(&buf.started_url, committed_url);
                 if matches_load && !is_non_editable_mobile_url(state, committed_url) {
                     for event in buf.events {
                         match event {
@@ -3183,7 +3278,8 @@ pub(crate) fn apply_commit_navigation_core(
                 nav_epoch,
                 false,
                 departure_tx,
-                true,
+                departure_ok,
+                rollback_show_card,
                 notify,
                 transport_seed,
                 recovery_acks,
@@ -3194,6 +3290,9 @@ pub(crate) fn apply_commit_navigation_core(
 
     if let Some(tx) = departure_tx {
         let _ = tx.send(departure_ok);
+    }
+    if rollback_show_card {
+        lock_or_recover(&state.pending_show_card).take();
     }
     notify.notify_waiters();
 
@@ -3703,6 +3802,7 @@ pub fn on_android_webview_attached<R: tauri::Runtime>(app: &tauri::AppHandle<R>)
         nav.committed.document_support = DocumentSupport::Unregistered;
         nav.committed.launcher_listening = false;
         nav.committed.last_committed_android_load_seq = None;
+        nav.android_active_load = None;
         let old = nav.pending.take();
         state.close_preflight.retire_active();
         (Arc::clone(&nav.committed.support_notify), old)
@@ -3734,11 +3834,29 @@ pub fn on_android_activity_destroyed<R: tauri::Runtime>(app: &tauri::AppHandle<R
     reset_back_request_if_stale(state.inner(), None);
 }
 
+fn apply_android_page_started_core(state: &AppState, load_seq: u64, started_url: url::Url) {
+    let mut nav = lock_or_recover(&state.navigation_lock);
+    nav.android_active_load = Some(BufferedBootIpc {
+        started_url: started_url.clone(),
+        load_seq,
+        events: Vec::new(),
+    });
+    let old_committed_url = nav.committed.url.clone();
+    if let Some(pending) = nav.pending.as_mut() {
+        if pending_target_matches_url(state, pending, &started_url, old_committed_url.as_ref()) {
+            pending.phase = PendingNavPhase::AndroidStartedUnproven {
+                load_seq,
+                started_url,
+            };
+        }
+    }
+}
+
 /// Handle Android `WebViewClient.onPageStarted` (unproven replacement).
 ///
-/// Transitions a pending navigation to `AndroidStartedUnproven` without
-/// mutating `CommittedDocumentState`, clearing `recovery_op`, or retiring
-/// committed document support.
+/// Opens a per-load boot IPC buffer for both native-dispatched and organic
+/// reloads, and transitions `pending` to `AndroidStartedUnproven` only when
+/// the started URL matches the pending destination.
 pub fn on_android_page_started<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     load_seq: u64,
@@ -3750,18 +3868,7 @@ pub fn on_android_page_started<R: tauri::Runtime>(
     let Some(state) = app.try_state::<Arc<AppState>>() else {
         return;
     };
-    let mut nav = lock_or_recover(&state.navigation_lock);
-    if let Some(pending) = nav.pending.as_mut() {
-        pending.phase = PendingNavPhase::AndroidStartedUnproven {
-            load_seq,
-            started_url: started_url.clone(),
-        };
-        pending.buffered_boot_ipc = Some(BufferedBootIpc {
-            started_url,
-            load_seq,
-            events: Vec::new(),
-        });
-    }
+    apply_android_page_started_core(state.inner(), load_seq, started_url);
 }
 
 /// Handle Android `WebViewClient.onPageCommitVisible` (proven document
@@ -3777,16 +3884,31 @@ pub fn on_android_commit_visible<R: tauri::Runtime>(
     let Some(state) = app.try_state::<Arc<AppState>>() else {
         return;
     };
+    let ignore = {
+        let nav = lock_or_recover(&state.navigation_lock);
+        nav.committed
+            .last_committed_android_load_seq
+            .is_some_and(|last| load_seq <= last)
+            || matches!(
+                nav.pending.as_ref().map(|pending| &pending.phase),
+                Some(PendingNavPhase::AndroidStartedUnproven {
+                    load_seq: started_seq,
+                    ..
+                }) if load_seq < *started_seq
+            )
+    };
+    if ignore {
+        return;
+    }
     crate::commit_navigation(app, state.inner(), &committed_url, Some(load_seq));
 }
 
 /// Handle Android `WebViewClient.onPageFinished` before Wry's page-load
 /// callback runs.
 ///
-/// Honors the symmetric `last_committed_android_load_seq` guard so a load
-/// already committed by `onPageCommitVisible` never double-bumps
-/// `committed_gen`, and excludes equal-target reloads from `Dispatched` URL
-/// revert inference.
+/// Rejects stale or already-committed `load_seq` values and delayed outgoing
+/// finishes so a late finish from the departing document never proves arrival
+/// at the pending target or double-bumps `committed_gen`.
 pub fn on_android_page_finished<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     load_seq: u64,
@@ -3807,33 +3929,74 @@ pub fn on_android_page_finished<R: tauri::Runtime>(
 
     let action = {
         let nav = lock_or_recover(&state.navigation_lock);
-        if nav.committed.last_committed_android_load_seq == Some(load_seq) {
+        if nav
+            .committed
+            .last_committed_android_load_seq
+            .is_some_and(|last| load_seq <= last)
+        {
             Action::Ignore
         } else {
             match nav.pending.as_ref() {
                 Some(pending) => match &pending.phase {
                     PendingNavPhase::AndroidStartedUnproven {
                         load_seq: started_seq,
-                        ..
-                    } if load_seq >= *started_seq => Action::Commit,
-                    PendingNavPhase::AndroidStartedUnproven { .. } => Action::Ignore,
-                    PendingNavPhase::Dispatched => {
-                        if let Some(committed) = nav.committed.url.as_ref() {
-                            if should_infer_url_revert(
-                                &pending.target_url,
-                                committed,
-                                &finished_url,
-                            ) {
-                                Action::FailPending(pending.dispatch_id)
+                        started_url,
+                    } => {
+                        if load_seq < *started_seq {
+                            Action::Ignore
+                        } else if load_seq == *started_seq {
+                            if nav.committed.url.as_ref().is_some_and(|committed| {
+                                should_infer_url_revert(
+                                    &pending.target_url,
+                                    committed,
+                                    &finished_url,
+                                )
+                            }) {
+                                Action::Ignore
+                            } else if same_url_ignoring_fragment(&finished_url, started_url)
+                                || pending_target_matches_url(
+                                    state.inner(),
+                                    pending,
+                                    &finished_url,
+                                    nav.committed.url.as_ref(),
+                                )
+                            {
+                                Action::Commit
                             } else {
                                 Action::Ignore
                             }
+                        } else if nav.android_active_load.as_ref().is_some_and(|active| {
+                            active.load_seq == load_seq
+                                && same_url_ignoring_fragment(&active.started_url, &finished_url)
+                        }) {
+                            Action::Commit
+                        } else {
+                            Action::Ignore
+                        }
+                    }
+                    PendingNavPhase::Dispatched => {
+                        if nav.committed.url.as_ref().is_some_and(|committed| {
+                            should_infer_url_revert(&pending.target_url, committed, &finished_url)
+                        }) {
+                            Action::FailPending(pending.dispatch_id)
                         } else {
                             Action::Ignore
                         }
                     }
                 },
-                None => Action::Commit,
+                None => {
+                    if nav.committed.url.as_ref().is_some_and(|committed| {
+                        same_url_ignoring_fragment(committed, &finished_url)
+                    }) && nav
+                        .android_active_load
+                        .as_ref()
+                        .is_none_or(|active| active.load_seq != load_seq)
+                    {
+                        Action::Ignore
+                    } else {
+                        Action::Commit
+                    }
+                }
             }
         }
     };
@@ -3852,8 +4015,8 @@ pub fn on_android_page_finished<R: tauri::Runtime>(
 /// Handle Android `WebViewClient.onReceivedError` for the main frame.
 ///
 /// Retains `pending` and `pending.recovery_op` while Wry is retrying
-/// `ERROR_CONNECT`; fails the matching pending navigation when `retrying` is
-/// false.
+/// `ERROR_CONNECT`; clears the matching per-load boot IPC buffer and fails the
+/// matching pending navigation when `retrying` is false.
 pub fn on_android_main_frame_error<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     load_seq: u64,
@@ -3875,9 +4038,22 @@ pub fn on_android_main_frame_error<R: tauri::Runtime>(
     };
     let parsed_url = url.and_then(|raw| url::Url::parse(raw).ok());
     let failed_dispatch_id = {
-        let nav = lock_or_recover(&state.navigation_lock);
-        if nav.committed.last_committed_android_load_seq == Some(load_seq) {
+        let mut nav = lock_or_recover(&state.navigation_lock);
+        if nav
+            .committed
+            .last_committed_android_load_seq
+            .is_some_and(|last| load_seq <= last)
+        {
             return;
+        }
+        if nav.android_active_load.as_ref().is_some_and(|active| {
+            active.load_seq == load_seq
+                || (load_seq >= active.load_seq
+                    && parsed_url
+                        .as_ref()
+                        .is_some_and(|u| same_url_ignoring_fragment(u, &active.started_url)))
+        }) {
+            nav.android_active_load = None;
         }
         nav.pending.as_ref().and_then(|pending| {
             let matches = match &pending.phase {
@@ -4124,14 +4300,7 @@ mod tests {
         .unwrap();
         assert_eq!(staged.committed_gen, 0);
 
-        {
-            let mut nav = lock_or_recover(&state.navigation_lock);
-            let pending = nav.pending.as_mut().unwrap();
-            pending.phase = PendingNavPhase::AndroidStartedUnproven {
-                load_seq: 7,
-                started_url: target.clone(),
-            };
-        }
+        apply_android_page_started_core(&state, 7, target.clone());
 
         // Boot IPC arriving between onPageStarted and commit is buffered.
         assert_eq!(
@@ -4147,9 +4316,72 @@ mod tests {
             (1, DocumentSupport::LegacyBootIpc)
         );
 
-        // Late duplicate commit for the same load_seq is ignored.
+        // Late duplicate and older stale load_seq commits are ignored.
         let dup = apply_commit_navigation_core(&state, &target, Some(7));
         assert!(!dup.committed);
+        let stale = apply_commit_navigation_core(&state, &target, Some(6));
+        assert!(!stale.committed);
         assert_eq!(state.committed_gen(), 1);
+    }
+
+    #[test]
+    fn android_organic_reload_buffers_boot_ipc_without_tainting_outgoing_and_replays_once() {
+        let (_dir, state) = test_state();
+        let page: url::Url = "https://box.example/app?w=1".parse().unwrap();
+        state.devservers.set(
+            "dev-1".into(),
+            crate::devserver::direct_conn("https://box.example", "tok").unwrap(),
+        );
+        state.set_committed_url_for_test(Some(page.clone()));
+        state
+            .set_committed_last_remote_origin(Some(("https://box.example".into(), "dev-1".into())));
+        close_preflight_register_impl(&state, "doc-old".into(), 1, true, None).unwrap();
+        let gen_before = state.committed_gen();
+
+        // Organic reload (no pending ticket): onPageStarted opens a per-load
+        // buffer so early boot IPC never taints the outgoing document.
+        assert!(!state.has_pending_navigation());
+        apply_android_page_started_core(&state, 10, page.clone());
+        let reg = close_preflight_register_impl(&state, "doc-new".into(), 1, true, None).unwrap();
+        assert_eq!(
+            reg,
+            PageBridgeRegistration {
+                replacement_generation: 0,
+                latest_ready_sequence: None,
+            }
+        );
+        assert_eq!(
+            state.document_support_snapshot(),
+            (
+                gen_before,
+                DocumentSupport::Registered {
+                    document_id: "doc-old".into(),
+                    protocol_version: 1,
+                }
+            ),
+            "organic reload boot IPC must not mutate outgoing document_support before commit"
+        );
+
+        // Committing load 10 advances committed_gen and replays the buffered
+        // registration once onto the newly committed document.
+        let committed = apply_commit_navigation_core(&state, &page, Some(10));
+        assert!(committed.committed && !committed.off_list);
+        assert_eq!(committed.committed_gen, gen_before + 1);
+        assert_eq!(
+            state.document_support_snapshot(),
+            (
+                gen_before + 1,
+                DocumentSupport::Registered {
+                    document_id: "doc-new".into(),
+                    protocol_version: 1,
+                }
+            )
+        );
+        assert!(
+            lock_or_recover(&state.navigation_lock)
+                .android_active_load
+                .is_none(),
+            "buffered boot IPC must be drained after replaying once"
+        );
     }
 }

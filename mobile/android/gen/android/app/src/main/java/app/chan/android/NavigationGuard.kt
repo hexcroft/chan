@@ -41,6 +41,11 @@ internal class NavigationGuard(
     @Volatile private var lastInterceptedUrl: String? = null
     @Volatile private var pendingUrlRedirect: String? = null
     @Volatile private var lastErroredUrl: String? = null
+    // UI-thread-confined load history binding delayed commit/finish/error
+    // callbacks back to the load sequence that started their URL.
+    private var currentStartedSeq: Long = 0L
+    private var currentStartedUrl: String? = null
+    private val startedLoads = ArrayDeque<Pair<Long, String>>(MAX_STARTED_LOADS)
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         if (!request.isForMainFrame) return !allowed(request)
@@ -65,7 +70,13 @@ internal class NavigationGuard(
     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
         val seq = ++loadSeq
         lastErroredUrl = null
+        currentStartedSeq = seq
+        currentStartedUrl = url
         if (url != null) {
+            if (startedLoads.size >= MAX_STARTED_LOADS) {
+                startedLoads.removeFirst()
+            }
+            startedLoads.addLast(seq to url)
             onStarted(seq, url)
         }
         delegate.onPageStarted(view, url, favicon)
@@ -74,7 +85,7 @@ internal class NavigationGuard(
     override fun onPageCommitVisible(view: WebView, url: String?) {
         delegate.onPageCommitVisible(view, url)
         if (url != null && url != lastErroredUrl) {
-            onCommitVisible(loadSeq, url)
+            onCommitVisible(resolveSeqForUrl(url), url)
         }
     }
 
@@ -82,7 +93,7 @@ internal class NavigationGuard(
         // Notify native code before wry's onPageFinished so Tauri's Finished
         // hook observes the committed document state for this load.
         if (url != null && url != lastErroredUrl) {
-            onFinished(loadSeq, url)
+            onFinished(resolveSeqForUrl(url), url)
         }
         delegate.onPageFinished(view, url)
         if (url != null && home(url)) view.clearHistory()
@@ -100,14 +111,36 @@ internal class NavigationGuard(
 
     internal fun recordMainFrameError(reqUrl: String?, errorCode: Int, forward: () -> Unit = {}) {
         val retrying = errorCode == ERROR_CONNECT && reqUrl != null && reqUrl != lastInterceptedUrl
-        if (retrying) {
-            pendingUrlRedirect = reqUrl
-        } else {
+        if (!retrying) {
             lastErroredUrl = reqUrl
         }
         forward()
-        onMainFrameError(loadSeq, reqUrl, errorCode, retrying)
+        // Arm pendingUrlRedirect after forwarding so a synchronous intercept
+        // triggered inside wry's onReceivedError mirrors RustWebViewClient.
+        if (retrying) {
+            pendingUrlRedirect = reqUrl
+        }
+        onMainFrameError(reqUrl?.let(::resolveSeqForUrl) ?: loadSeq, reqUrl, errorCode, retrying)
     }
+
+    internal fun hasPendingUrlRedirect(): Boolean = pendingUrlRedirect != null
+
+    private fun resolveSeqForUrl(url: String): Long {
+        val currentUrl = currentStartedUrl
+        if (currentUrl != null && sameUrlIgnoringFragment(currentUrl, url)) {
+            return currentStartedSeq
+        }
+        for (index in startedLoads.lastIndex downTo 0) {
+            val entry = startedLoads[index]
+            if (sameUrlIgnoringFragment(entry.second, url)) {
+                return entry.first
+            }
+        }
+        return currentStartedSeq
+    }
+
+    private fun sameUrlIgnoringFragment(a: String, b: String): Boolean =
+        a.substringBefore('#') == b.substringBefore('#')
 
     // A 204 ends a navigation with the current document still in place.
     private fun noContent() = WebResourceResponse(
@@ -118,4 +151,8 @@ internal class NavigationGuard(
         emptyMap(),
         ByteArrayInputStream(ByteArray(0)),
     )
+
+    companion object {
+        private const val MAX_STARTED_LOADS = 8
+    }
 }

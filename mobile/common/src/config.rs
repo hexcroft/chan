@@ -1944,20 +1944,29 @@ impl GatewayRegistry for GatewayConfigRegistry {
         gw.wireguard_protection = prepared.protection.clone();
         let gw = gw.clone();
         store.save(&cfg).map_err(|e| e.to_string())?;
-        if let Some(fabric) = self.manager.fabric.get() {
+        let reconciled = if let Some(fabric) = self.manager.fabric.get() {
             self.manager
                 .invalidate_transport(id, fabric.route_change(id, &prepared, gw.enabled));
             fabric.reconcile(&gw, prepared)?;
-            self.manager.notify_transport_reconciled(id);
-        }
+            true
+        } else {
+            false
+        };
         if previous.as_deref() != gw.wireguard.as_deref() {
             self.manager.clear_discovery_error(id);
         }
-        Ok(Some(entry_from_gateway(
+        let entry = entry_from_gateway(
             &gw,
             self.manager.view(id),
             self.manager.fabric.get().map(Arc::as_ref),
-        )))
+        );
+        // Release the config store before notifying transport_reconciled so
+        // recovery listeners never acquire recovery_event_lock under store.
+        drop(store);
+        if reconciled {
+            self.manager.notify_transport_reconciled(id);
+        }
+        Ok(Some(entry))
     }
 
     fn remove(&self, id: &str) -> Result<bool, String> {
@@ -2071,12 +2080,14 @@ pub(crate) async fn generate_wireguard_key(
         }
         return Err(error.to_string());
     }
-    if let Some(fabric) = manager.fabric.get() {
+    let reconciled = if let Some(fabric) = manager.fabric.get() {
         let prepared = crate::wireguard::prepare(&gw);
         manager.invalidate_transport(id, fabric.route_change(id, &prepared, gw.enabled));
         fabric.reconcile(&gw, prepared)?;
-        manager.notify_transport_reconciled(id);
-    }
+        true
+    } else {
+        false
+    };
     for key in previous {
         if !key_referenced(&cfg, &dir, &key.path) {
             if let Err(error) = crate::wireguard_keys::remove_owned(&dir, id, &key) {
@@ -2084,7 +2095,12 @@ pub(crate) async fn generate_wireguard_key(
             }
         }
     }
+    // Release the config store before notifying transport_reconciled so
+    // recovery listeners never acquire recovery_event_lock under store.
     drop(guard);
+    if reconciled {
+        manager.notify_transport_reconciled(id);
+    }
     tracing::info!(gateway = %id, "gateway WireGuard key generated");
     Ok(WireguardKeyOutcome::Generated(Box::new(
         entry_from_gateway(&gw, manager.view(id), manager.fabric.get().map(Arc::as_ref)),
@@ -5960,5 +5976,128 @@ mod tests {
         );
         reg.conns.remove(&plain);
         assert_eq!(reg.list()[0].connection_health, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gateway_update_and_key_gen_release_locks_before_transport_reconciled() {
+        let id = "gw-1a2b3c4d";
+
+        // Part 1: GatewayConfigRegistry::update releases store before transport_reconciled.
+        {
+            let home = tempfile::tempdir().unwrap();
+            let store = store_with_gateway(home.path(), id, "https://id.example");
+            let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+            let fabric = crate::wireguard::Fabric::bind().await.unwrap();
+            fabric.set_capability(Ok(()));
+            assert!(state.gateway_manager.fabric.set(fabric).is_ok());
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<(bool, bool)>();
+            let hook_state = Arc::clone(&state);
+            assert!(state
+                .gateway_manager
+                .transport_reconciled
+                .set(Arc::new(move |_| {
+                    let store_free = hook_state.store.try_lock().is_ok();
+                    let gw_free = hook_state.gateway_manager.try_lock_state_for_test();
+                    let _ = entered_tx.send((store_free, gw_free));
+                    let _events = hook_state.recovery_event_lock.lock().unwrap();
+                }))
+                .is_ok());
+
+            let registry = GatewayConfigRegistry::new(
+                Arc::clone(&state.store),
+                Arc::clone(&state.gateway_remove_hook),
+                Arc::clone(&state.gateway_manager),
+            );
+            let events_guard = state.recovery_event_lock.lock().unwrap();
+            let worker = std::thread::spawn(move || {
+                registry.update(
+                    id,
+                    GatewayInput {
+                        url: String::new(),
+                        label: Some("renamed".into()),
+                        wireguard: None,
+                    },
+                )
+            });
+
+            let (store_free, gw_free) = entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("update must reach transport_reconciled while recovery_event_lock is held");
+            assert!(
+                store_free,
+                "store must be released before transport_reconciled in update"
+            );
+            assert!(
+                gw_free,
+                "gateway_manager.state must be released before transport_reconciled in update"
+            );
+            assert!(state.store.try_lock().is_ok());
+            assert!(state.gateway_manager.try_lock_state_for_test());
+
+            drop(events_guard);
+            let updated = worker.join().expect("update worker did not panic").unwrap();
+            assert_eq!(updated.expect("gateway exists").label, "renamed");
+        }
+
+        // Part 2: generate_wireguard_key releases store before transport_reconciled.
+        {
+            let (origin, server) = discovery_stub(Some(wireguard_entry())).await;
+            let home = tempfile::tempdir().unwrap();
+            let store = store_with_gateway(home.path(), id, &origin);
+            let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+            let fabric = crate::wireguard::Fabric::bind().await.unwrap();
+            fabric.set_capability(Ok(()));
+            assert!(state.gateway_manager.fabric.set(fabric).is_ok());
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<(bool, bool)>();
+            let hook_state = Arc::clone(&state);
+            assert!(state
+                .gateway_manager
+                .transport_reconciled
+                .set(Arc::new(move |_| {
+                    let store_free = hook_state.store.try_lock().is_ok();
+                    let gw_free = hook_state.gateway_manager.try_lock_state_for_test();
+                    let _ = entered_tx.send((store_free, gw_free));
+                    let _events = hook_state.recovery_event_lock.lock().unwrap();
+                }))
+                .is_ok());
+
+            let events_guard = state.recovery_event_lock.lock().unwrap();
+            let worker_state = Arc::clone(&state);
+            let worker = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(generate_wireguard_key(
+                    &worker_state.store,
+                    &worker_state.gateway_manager,
+                    id,
+                ))
+            });
+
+            let (store_free, gw_free) = entered_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("generate_wireguard_key must reach transport_reconciled while recovery_event_lock is held");
+            assert!(
+                store_free,
+                "store must be released before transport_reconciled in generate_wireguard_key"
+            );
+            assert!(
+                gw_free,
+                "gateway_manager.state must be released before transport_reconciled in generate_wireguard_key"
+            );
+            assert!(state.store.try_lock().is_ok());
+            assert!(state.gateway_manager.try_lock_state_for_test());
+
+            drop(events_guard);
+            let outcome = worker
+                .join()
+                .expect("generate_wireguard_key worker did not panic")
+                .unwrap();
+            assert!(matches!(outcome, WireguardKeyOutcome::Generated(_)));
+            server.abort();
+        }
     }
 }

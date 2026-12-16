@@ -3215,8 +3215,14 @@ fn retry_listeners<R: tauri::Runtime>(
     command_superseded: Option<&std::sync::atomic::AtomicBool>,
     pause_polls: bool,
 ) -> bool {
+    enum RetryDecision {
+        Stale,
+        AlreadyRunning(CancellationToken),
+        Spawned(CancellationToken),
+    }
+
     let generation = ticket.unwrap_or(expected_suspend_epoch);
-    let cancel = {
+    let decision = {
         let _events = state.recovery_event_lock.lock().unwrap();
         if (require_foreground
             && state
@@ -3234,31 +3240,45 @@ fn retry_listeners<R: tauri::Runtime>(
                 .is_some_and(|(fabric, ticket)| fabric.resume_ticket() != ticket)
             || command_superseded.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
         {
-            return false;
+            RetryDecision::Stale
+        } else {
+            let mut slot = state.listener_recovery.lock().unwrap();
+            if let Some((old, cancel)) = slot.as_ref() {
+                if *old == generation && !cancel.is_cancelled() {
+                    RetryDecision::AlreadyRunning(cancel.clone())
+                } else {
+                    if let Some((_, old)) = slot.take() {
+                        old.cancel();
+                    }
+                    let cancel = CancellationToken::new();
+                    *slot = Some((generation, cancel.clone()));
+                    RetryDecision::Spawned(cancel)
+                }
+            } else {
+                let cancel = CancellationToken::new();
+                *slot = Some((generation, cancel.clone()));
+                RetryDecision::Spawned(cancel)
+            }
         }
-        let mut slot = state.listener_recovery.lock().unwrap();
-        if slot
-            .as_ref()
-            .is_some_and(|(old, cancel)| *old == generation && !cancel.is_cancelled())
-        {
-            drop(slot);
-            if pause_polls {
+    };
+    // Pause background polls outside recovery_event_lock to keep the recovery
+    // event domain disjoint from gateway_manager.state, and re-check the token
+    // so a raced foreground resume cannot have polls re-paused.
+    if pause_polls {
+        match &decision {
+            RetryDecision::AlreadyRunning(token) | RetryDecision::Spawned(token)
+                if !token.is_cancelled() =>
+            {
                 crate::gateway::set_roster_poll_suspended(state, true);
                 state.devserver_feed.set_focused(false);
             }
-            return true;
+            _ => {}
         }
-        if let Some((_, old)) = slot.take() {
-            old.cancel();
-        }
-        let cancel = CancellationToken::new();
-        *slot = Some((generation, cancel.clone()));
-        drop(slot);
-        if pause_polls {
-            crate::gateway::set_roster_poll_suspended(state, true);
-            state.devserver_feed.set_focused(false);
-        }
-        cancel
+    }
+    let cancel = match decision {
+        RetryDecision::Stale => return false,
+        RetryDecision::AlreadyRunning(_) => return true,
+        RetryDecision::Spawned(cancel) => cancel,
     };
     let app = app.clone();
     let state = Arc::clone(state);
@@ -4498,6 +4518,7 @@ mod tests {
         let window =
             crate::runtime_capability::tests::window_at(&app, "main", "https://example.invalid/");
         let conn = crate::devserver::direct_conn("https://box.tail1234.ts.net", "tok").unwrap();
+        state.devservers.set("direct-1".into(), conn.clone());
         let page: url::Url = "https://box.tail1234.ts.net/notes/index.html?w=w-1"
             .parse()
             .unwrap();
@@ -10980,5 +11001,82 @@ mod tests {
                 .ingress_instance,
             Some(live_instance)
         );
+    }
+
+    #[tokio::test]
+    async fn retry_listeners_releases_recovery_event_lock_before_pausing_polls() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        // Hold gateway_manager.state while retry_listeners(..., pause_polls = true)
+        // runs on a worker thread. The worker installs its listener_recovery slot
+        // under recovery_event_lock, releases recovery_event_lock, and then blocks
+        // on gateway_manager.state inside set_roster_poll_suspended.
+        let gw_guard = state.gateway_manager.lock_state_for_test();
+        let app_handle = app.handle().clone();
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || {
+            retry_listeners(&app_handle, &worker_state, Some(0), 0, false, None, true)
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while state.listener_recovery.lock().unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retry_listeners did not install listener_recovery slot before timeout"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Give the worker a moment to exit the recovery_event_lock scope and
+        // park on gateway_manager.state.
+        let mut released = false;
+        while std::time::Instant::now() < deadline {
+            if state.recovery_event_lock.try_lock().is_ok() {
+                released = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            released,
+            "recovery_event_lock must be released while retry_listeners waits on gateway_manager.state"
+        );
+        assert!(
+            !worker.is_finished(),
+            "retry_listeners must still be waiting on gateway_manager.state"
+        );
+
+        drop(gw_guard);
+        assert!(worker.join().expect("worker did not panic"));
+        assert!(crate::gateway::is_roster_poll_suspended(&state));
+
+        // Repeat for the AlreadyRunning path (same generation): holding
+        // gateway_manager.state still leaves recovery_event_lock free, and a
+        // raced cancellation before pausing skips re-pausing polls.
+        crate::gateway::set_roster_poll_suspended(&state, false);
+        let gw_guard = state.gateway_manager.lock_state_for_test();
+        let app_handle = app.handle().clone();
+        let worker_state = Arc::clone(&state);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let worker2 = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            retry_listeners(&app_handle, &worker_state, Some(0), 0, false, None, true)
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Wait until worker2 is parked on gateway_manager.state (after dropping
+        // recovery_event_lock). Acquiring recovery_event_lock succeeds without
+        // blocking against gw_guard.
+        let _events = state.recovery_event_lock.lock().unwrap();
+        drop(_events);
+        drop(gw_guard);
+        assert!(worker2.join().expect("worker2 did not panic"));
+        assert!(crate::gateway::is_roster_poll_suspended(&state));
+
+        state.cancel_listener_recovery();
     }
 }

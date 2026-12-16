@@ -215,7 +215,22 @@ impl GatewayManager {
             reconciled(id);
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn try_lock_state_for_test(&self) -> bool {
+        self.state.try_lock().is_ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_state_for_test(&self) -> GatewayStateLockGuard<'_> {
+        GatewayStateLockGuard(self.state.lock().unwrap())
+    }
 }
+
+#[cfg(test)]
+pub(crate) struct GatewayStateLockGuard<'a>(
+    #[allow(dead_code)] std::sync::MutexGuard<'a, GatewayState>,
+);
 
 #[derive(Default)]
 struct GatewayState {
@@ -1306,7 +1321,7 @@ fn publish_discovery<R: tauri::Runtime>(
     }
     let (title, msg) = match result {
         Ok(discovery) => {
-            if let Some(fabric) = state.gateway_manager.fabric.get() {
+            let reconciled = if let Some(fabric) = state.gateway_manager.fabric.get() {
                 let mut config = store.get().map_err(|error| error.to_string())?;
                 let gateway = config
                     .gateways
@@ -1327,9 +1342,19 @@ fn publish_discovery<R: tauri::Runtime>(
                     fabric.route_change(gateway_id, &prepared, gateway.enabled),
                 );
                 fabric.reconcile(&gateway, prepared)?;
+                true
+            } else {
+                false
+            };
+            // Drop both locks before transport_reconciled notifies recovery listeners
+            // so the store -> gateway_manager.state domain stays disjoint from
+            // recovery_event_lock.
+            drop(live);
+            drop(store);
+            if reconciled {
                 state
                     .gateway_manager
-                    .notify_transport_reconciled(&gateway.id);
+                    .notify_transport_reconciled(gateway_id);
             }
             return Ok(Some(discovery));
         }
@@ -4433,6 +4458,76 @@ pub(crate) mod tests {
         assert!(!fixture.attempt.credentials_kept());
         assert!(auth::load_gateway_pat(&origin).unwrap().is_none());
         assert_eq!(revoking.available_permits(), 0, "exactly one revoke");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn publish_discovery_releases_store_and_gateway_state_before_transport_reconciled() {
+        let (origin, server) = spawn_gateway_stub(false).await;
+        let (_dir, state) = pat_load_test_state(&origin);
+        let fabric = crate::wireguard::Fabric::bind().await.unwrap();
+        fabric.set_capability(Ok(()));
+        assert!(state.gateway_manager.fabric.set(fabric).is_ok());
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<(bool, bool)>();
+        let state_for_hook = Arc::clone(&state);
+        assert!(state
+            .gateway_manager
+            .transport_reconciled
+            .set(Arc::new(move |_| {
+                let store_free = state_for_hook.store.try_lock().is_ok();
+                let gw_free = state_for_hook.gateway_manager.try_lock_state_for_test();
+                let _ = entered_tx.send((store_free, gw_free));
+                let _events = state_for_hook.recovery_event_lock.lock().unwrap();
+            }))
+            .is_ok());
+
+        let attempt = begin_connect(&state, "gw-keychain")
+            .unwrap()
+            .expect("connect attempt admitted");
+        let discovery = devserver::discover_gateway(&origin).await;
+        let app = tauri::test::mock_app();
+
+        // Hold recovery_event_lock while publish_discovery runs on a worker
+        // thread so transport_reconciled blocks on it after releasing store
+        // and gateway_manager.state.
+        let events_guard = state.recovery_event_lock.lock().unwrap();
+        let app_handle = app.handle().clone();
+        let worker_state = Arc::clone(&state);
+        let worker = std::thread::spawn(move || {
+            publish_discovery(
+                &app_handle,
+                &worker_state,
+                "gw-keychain",
+                "test",
+                &attempt.attempt,
+                discovery,
+            )
+        });
+
+        let (store_free, gw_free) = entered_rx.recv_timeout(Duration::from_secs(5)).expect(
+            "publish_discovery must reach transport_reconciled while recovery_event_lock is held",
+        );
+        assert!(
+            store_free,
+            "store must be released before transport_reconciled"
+        );
+        assert!(
+            gw_free,
+            "gateway_manager.state must be released before transport_reconciled"
+        );
+        assert!(
+            state.store.try_lock().is_ok(),
+            "store must stay free while transport_reconciled waits on recovery_event_lock"
+        );
+        assert!(
+            state.gateway_manager.try_lock_state_for_test(),
+            "gateway_manager.state must stay free while transport_reconciled waits on recovery_event_lock"
+        );
+
+        drop(events_guard);
+        let outcome = worker.join().expect("worker did not panic").unwrap();
+        assert!(outcome.is_some());
         server.abort();
     }
 }

@@ -74,7 +74,8 @@ pub(crate) struct PageTransportState {
 }
 
 /// WireGuard selection inputs staged before dispatch so the stamped
-/// `navigation_epoch` matches the epoch atomically claimed at dispatch time.
+/// `dispatch_id` and promoted `committed_gen` bind stop guards to the exact
+/// navigation that owns the selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StagedWireguardSelection {
     pub id: String,
@@ -155,7 +156,7 @@ pub(crate) struct PendingNavigationTicket {
     pub departure_tx: Option<tokio::sync::oneshot::Sender<bool>>,
     pub left_listening_launcher: bool,
     pub phase: PendingNavPhase,
-    pub buffered_boot_ipc: Option<BufferedBootIpc>,
+    pub target_revoked: bool,
 }
 
 /// Committed document state for `"main"`, mutated only at boot or on proven
@@ -171,6 +172,7 @@ pub(crate) struct CommittedDocumentState {
     pub support_notify: Arc<tokio::sync::Notify>,
     pub launcher_listening: bool,
     pub last_committed_android_load_seq: Option<u64>,
+    pub last_committed_dispatch_id: Option<u64>,
 }
 
 impl Default for CommittedDocumentState {
@@ -185,6 +187,7 @@ impl Default for CommittedDocumentState {
             support_notify: Arc::new(tokio::sync::Notify::new()),
             launcher_listening: false,
             last_committed_android_load_seq: None,
+            last_committed_dispatch_id: None,
         }
     }
 }
@@ -193,6 +196,7 @@ impl Default for CommittedDocumentState {
 pub(crate) struct NavigationState {
     pub committed: CommittedDocumentState,
     pub pending: Option<PendingNavigationTicket>,
+    pub android_active_load: Option<BufferedBootIpc>,
     pub navigation_epoch: u64,
     pub next_dispatch_id: u64,
     pub native_incarnation: u64,
@@ -203,6 +207,7 @@ impl Default for NavigationState {
         Self {
             committed: CommittedDocumentState::default(),
             pending: None,
+            android_active_load: None,
             navigation_epoch: 0,
             next_dispatch_id: 0,
             native_incarnation: 1,
@@ -668,6 +673,10 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|selected| selected.id == id)
             {
+                // Clear staged remote ownership so a late commit before
+                // stop_selected runs on the main thread is treated as off_list.
+                pending.target_last_remote_origin = None;
+                pending.target_revoked = true;
                 pending.target_selected_wireguard.take()
             } else {
                 None

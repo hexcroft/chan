@@ -212,6 +212,40 @@ class NavigationGuardTest {
         assertTrue(driver.calls.contains("cb:finished 2 $remote"))
     }
 
+    @Test
+    fun lateFinishedForOutgoingPageKeepsOriginalLoadSeq() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        driver.guard.onPageStarted(driver.page, remote, null)
+        driver.guard.onPageCommitVisible(driver.page, remote)
+        driver.guard.onPageStarted(driver.page, launcher, null)
+        driver.guard.onPageFinished(driver.page, remote)
+        driver.guard.onPageCommitVisible(driver.page, launcher)
+        driver.guard.onPageFinished(driver.page, launcher)
+        assertTrue(driver.calls.contains("cb:finished 1 $remote"))
+        assertFalse(driver.calls.contains("cb:finished 2 $remote"))
+        assertTrue(driver.calls.contains("cb:commit 2 $launcher"))
+        assertTrue(driver.calls.contains("cb:finished 2 $launcher"))
+    }
+
+    @Test
+    fun errorConnectSetsPendingUrlRedirectAfterForwardingToWry() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true, allowRemote = true)
+        driver.load(launcher, main = true)
+        driver.guard.onPageStarted(driver.page, remote, null)
+        driver.guard.recordMainFrameError(remote, WebViewClient.ERROR_CONNECT) {
+            driver.load(remote, main = true)
+        }
+        assertTrue(driver.guard.hasPendingUrlRedirect())
+        // Consuming pendingUrlRedirect on the next request leaves lastInterceptedUrl
+        // on remote rather than overwriting it with launcher.
+        driver.load(launcher, main = true)
+        assertFalse(driver.guard.hasPendingUrlRedirect())
+        driver.guard.recordMainFrameError(launcher, WebViewClient.ERROR_CONNECT)
+        assertTrue(
+            driver.calls.contains("cb:error 1 $launcher ${WebViewClient.ERROR_CONNECT} true"),
+        )
+    }
+
     private fun response() = WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(ByteArray(0)))
 
     private class Request(val target: String, private val main: Boolean) : WebResourceRequest {
@@ -229,18 +263,20 @@ class NavigationGuardTest {
         served: WebResourceResponse? = null,
         recordCallbacks: Boolean = false,
         provideRequestUrl: Boolean = false,
+        allowRemote: Boolean = false,
     ) {
         val calls = mutableListOf<String>()
         val asked = mutableListOf<String>()
         val page = Page(calls)
         private val wry = Wry(calls, overrides, served)
-        val guard = if (recordCallbacks || provideRequestUrl) {
+        val guard = if (recordCallbacks || provideRequestUrl || allowRemote) {
             NavigationGuard(
                 wry,
                 allowed = { request ->
                     val target = (request as Request).target
                     asked += target
-                    target.startsWith("http://127.0.0.1:4000/")
+                    target.startsWith("http://127.0.0.1:4000/") ||
+                        (allowRemote && target.startsWith("https://devserver.example/"))
                 },
                 home = { it == "http://127.0.0.1:4000/" },
                 onStarted = { seq, url -> if (recordCallbacks) calls += "cb:started $seq $url" },

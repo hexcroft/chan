@@ -368,37 +368,104 @@ pub(crate) fn filter_main<R: tauri::Runtime>(
     })
 }
 
-/// Send `"main"` home when it shows a page of `retired`, the connection `id`
-/// just lost, and nothing on the list still serves that origin: to the
-/// launcher when its listener is proved, else to the native Computers page.
-/// The origin is off the list now, so the page could no longer move within
-/// it. With no connection left to retire, the page is the one native code
-/// last opened for `id`, still up after a reconnect's teardown. The shown
-/// page comes from the recorded URL, never the WebView's getter, so this may
-/// run on any thread. A WireGuard-selected page is left to
-/// [`crate::wireguard::stop_selected`], which also stops the platform's load.
+/// Send `"main"` home (or evict a pending direct navigation) when `id` retires
+/// and nothing on the list still serves that origin.
+///
+/// Resolves the retired origin across `retired`, `committed.last_remote_origin`,
+/// and `pending.target_last_remote_origin` under `navigation_lock`. A WireGuard
+/// selection is left to [`crate::wireguard::stop_selected`]. When only a pending
+/// direct load matches, fails that dispatch and stops the provisional load
+/// without disturbing an unrelated committed page; when the committed page
+/// matches, stops any matching provisional load and navigates home.
 pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
     id: &str,
     retired: Option<&DevserverConn>,
 ) {
-    let origin = match retired {
-        Some(retired) => crate::devserver::conn_base_origin(retired),
-        None => match state.last_remote_origin_snapshot() {
-            Some((origin, held)) if held == id => origin,
-            _ => return,
-        },
+    let retired_origin = retired.map(crate::devserver::conn_base_origin);
+    let (origin, committed_matches, pending_matches, pending_dispatch_id, has_selected_wg) = {
+        let nav = state
+            .navigation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let origin = retired_origin
+            .or_else(|| {
+                nav.committed
+                    .last_remote_origin
+                    .as_ref()
+                    .and_then(|(origin, held)| (held == id).then(|| origin.clone()))
+            })
+            .or_else(|| {
+                nav.pending
+                    .as_ref()
+                    .and_then(|pending| pending.target_last_remote_origin.as_ref())
+                    .and_then(|(origin, held)| (held == id).then(|| origin.clone()))
+            });
+        let Some(origin) = origin else {
+            return;
+        };
+        let committed_matches = nav.committed.url.as_ref().and_then(http_origin).as_deref()
+            == Some(origin.as_str())
+            || nav
+                .committed
+                .last_remote_origin
+                .as_ref()
+                .is_some_and(|(o, held)| o == &origin && held == id);
+        let pending_matches = nav.pending.as_ref().is_some_and(|pending| {
+            http_origin(&pending.target_url).as_deref() == Some(origin.as_str())
+                || pending
+                    .target_last_remote_origin
+                    .as_ref()
+                    .is_some_and(|(o, held)| o == &origin && held == id)
+        });
+        let pending_dispatch_id = pending_matches
+            .then(|| nav.pending.as_ref().map(|pending| pending.dispatch_id))
+            .flatten();
+        let has_selected_wg = nav
+            .committed
+            .selected_wireguard
+            .as_ref()
+            .is_some_and(|selected| selected.id == id)
+            || nav
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.target_selected_wireguard.as_ref())
+                .is_some_and(|selected| selected.id == id);
+        (
+            origin,
+            committed_matches,
+            pending_matches,
+            pending_dispatch_id,
+            has_selected_wg,
+        )
     };
     if main_origin_allowed(state, &origin) {
         return;
     }
-    let shown = state.committed_url().as_ref().and_then(http_origin);
-    if shown.as_deref() != Some(origin.as_str()) {
+    if (!committed_matches && !pending_matches) || has_selected_wg {
         return;
     }
-    if state.has_selected_wireguard_for(id) {
+    let stop_provisional = || {
+        if let Some(platform) = state.platform.get().cloned() {
+            if let Err(error) = app.run_on_main_thread(move || {
+                if let Err(error) = platform.stop_webview_loading("main") {
+                    tracing::warn!(%error, "stopping retired pending WebView load failed");
+                }
+            }) {
+                tracing::warn!(%error, "dispatching stop for retired pending WebView load failed");
+            }
+        }
+    };
+    if pending_matches && !committed_matches {
+        if let Some(dispatch_id) = pending_dispatch_id {
+            crate::fail_pending_navigation(app, state, dispatch_id);
+        }
+        stop_provisional();
         return;
+    }
+    if pending_matches {
+        stop_provisional();
     }
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -1999,5 +2066,157 @@ mod tests {
         let rows = store.lock().unwrap().get().unwrap().devservers;
         assert_eq!(rows.len(), 1);
         assert!(rows[0].url.contains(":8787"), "{}", rows[0].url);
+    }
+
+    #[tokio::test]
+    async fn pending_direct_destination_removed_before_commit_fails_pending_stops_load_and_rejects_late_commit(
+    ) {
+        let (dir, state) = test_state();
+        let home = proved_launcher(&dir, &state).await;
+        let fake = Arc::new(crate::platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let origin_b = "https://direct-b.tail1234.ts.net";
+        let page_b = url(&format!("{origin_b}/notes/index.html?w=w-b"));
+        let conn_b = direct_conn(origin_b, "tok-b").unwrap();
+        state.devservers.set("direct-b".into(), conn_b.clone());
+
+        let (app, main) = app_showing(&state, home.as_str());
+        state.set_defer_mock_commit_for_test(true);
+
+        // Stage a pending direct navigation to B without committing yet.
+        let (dep_tx, dep_rx) = tokio::sync::oneshot::channel();
+        let staged = crate::close_preflight::stage_pending_navigation_core(
+            &state,
+            page_b.clone(),
+            crate::state::NavigationClaim::Force,
+            crate::state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin_b.into(), "direct-b".into())),
+                departure_tx: Some(dep_tx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(state.has_pending_navigation());
+        let _ = staged;
+
+        // Full teardown while B is still pending clears nav.pending, stops the
+        // WebView load, and signals departure_tx(false) without disturbing home.
+        crate::teardown_devserver_connection(app.handle(), &state, "direct-b").await;
+        assert!(!state.has_pending_navigation());
+        assert!(!dep_rx.await.unwrap());
+        assert!(
+            fake.calls.lock().unwrap().iter().any(|c| c == "stop:main"),
+            "full teardown of a pending direct destination must invoke stop:main"
+        );
+        assert_eq!(state.committed_url(), Some(home.clone()));
+        assert_eq!(state.last_remote_origin_snapshot(), None);
+
+        // Even if a late commit for B races after dev-b is removed while a
+        // pending ticket still pointed to B, commit treats B as off_list,
+        // refuses to promote target_last_remote_origin, and sends main home.
+        let (late_tx, late_rx) = tokio::sync::oneshot::channel();
+        let _late_staged = crate::close_preflight::stage_pending_navigation_core(
+            &state,
+            page_b.clone(),
+            crate::state::NavigationClaim::Force,
+            crate::state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin_b.into(), "direct-b".into())),
+                departure_tx: Some(late_tx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res = crate::close_preflight::apply_commit_navigation_core(&state, &page_b, None);
+        assert!(res.off_list, "removed direct destination must be off_list");
+        assert!(!late_rx.await.unwrap());
+        assert_ne!(
+            state.last_remote_origin_snapshot(),
+            Some((origin_b.into(), "direct-b".into()))
+        );
+
+        // Drive the full commit_navigation wrapper so send_main_home runs.
+        state.set_defer_mock_commit_for_test(false);
+        let _late_staged2 = crate::close_preflight::stage_pending_navigation_core(
+            &state,
+            page_b.clone(),
+            crate::state::NavigationClaim::Force,
+            crate::state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin_b.into(), "direct-b".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::commit_navigation(app.handle(), &state, &page_b, None);
+        assert_eq!(main.url().unwrap(), home);
+        assert_eq!(state.committed_url(), Some(home));
+        assert_eq!(state.last_remote_origin_snapshot(), None);
+    }
+
+    #[tokio::test]
+    async fn reconnect_in_place_keeps_committed_direct_origin_parked_and_commits_reconnect() {
+        let (dir, state) = test_state();
+        proved_launcher(&dir, &state).await;
+        let conn = direct_conn(DEVSERVER, "tok-1").unwrap();
+        state.devservers.set("tail".into(), conn);
+        let (app, main) = app_showing(&state, DEVSERVER_PAGE);
+        crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
+
+        // Reconnect teardown (stop_wireguard_page = false) removes the live
+        // connection while keeping committed parked on (DEVSERVER, "tail").
+        crate::teardown_devserver_connection_with_page_stop(app.handle(), &state, "tail", false)
+            .await;
+        assert!(!state.devservers.is_connected("tail"));
+        assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
+        assert_eq!(
+            state.last_remote_origin_snapshot(),
+            Some((DEVSERVER.into(), "tail".into()))
+        );
+
+        // Even before devservers is repopulated, a pending reload/reconnect
+        // targeting the already-parked (DEVSERVER, "tail") is allowed in place.
+        let (dep_tx, dep_rx) = tokio::sync::oneshot::channel();
+        let _staged = crate::close_preflight::stage_pending_navigation_core(
+            &state,
+            url(DEVSERVER_PAGE),
+            crate::state::NavigationClaim::Force,
+            crate::state::StagedNavigationMeta {
+                target_last_remote_origin: Some((DEVSERVER.into(), "tail".into())),
+                departure_tx: Some(dep_tx),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let res = crate::close_preflight::apply_commit_navigation_core(
+            &state,
+            &url(DEVSERVER_PAGE),
+            None,
+        );
+        assert!(res.committed && !res.off_list);
+        assert!(dep_rx.await.unwrap());
+        assert_eq!(state.committed_url(), Some(url(DEVSERVER_PAGE)));
+        assert_eq!(
+            state.last_remote_origin_snapshot(),
+            Some((DEVSERVER.into(), "tail".into()))
+        );
+
+        // Re-registering the fresh connection and navigating in place succeeds.
+        let fresh = direct_conn(DEVSERVER, "tok-2").unwrap();
+        state.devservers.set("tail".into(), fresh.clone());
+        crate::wireguard::navigate(
+            app.handle(),
+            &state,
+            "tail",
+            &fresh,
+            main.clone(),
+            url(DEVSERVER_PAGE),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
+        assert_eq!(
+            state.last_remote_origin_snapshot(),
+            Some((DEVSERVER.into(), "tail".into()))
+        );
     }
 }

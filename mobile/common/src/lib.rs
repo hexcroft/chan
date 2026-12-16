@@ -3905,13 +3905,14 @@ mod tests {
         show_computers_unavailable(&main, &state);
         assert_eq!(current_page(&state), 3, "the Computers error page");
         let conn = devserver::DevserverConn {
-            https: false,
+            https: true,
             host: "example.com".into(),
             port: 443,
             token: String::new(),
             name: "remote".into(),
             gateway: None,
         };
+        state.devservers.set("gw:remote".into(), conn.clone());
         wireguard::navigate(
             app.handle(),
             &state,
@@ -3954,13 +3955,14 @@ mod tests {
         let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
         state.set_committed_url_for_test(Some(home.clone()));
         let conn = devserver::DevserverConn {
-            https: false,
+            https: true,
             host: "example.com".into(),
             port: 443,
             token: String::new(),
             name: "remote".into(),
             gateway: None,
         };
+        state.devservers.set("gw:remote".into(), conn.clone());
 
         wireguard::navigate(
             app.handle(),
@@ -12166,5 +12168,244 @@ mod tests {
         })
         .await
         .expect("subsequent Back press presents prompt after prior platform error");
+    }
+
+    #[tokio::test]
+    async fn android_close_window_late_outgoing_finish_and_error_aborts_delete_and_restores_page() {
+        use std::sync::atomic::AtomicUsize;
+
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits_r = Arc::clone(&delete_hits);
+        let router = axum::Router::new().route(
+            "/api/library/windows/{wid}",
+            axum::routing::delete(move || {
+                let hits = Arc::clone(&delete_hits_r);
+                async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let origin_a = format!("http://{addr}");
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        state.devservers.set(
+            "dev-a".into(),
+            devserver::direct_conn(&origin_a, "tok-a").unwrap(),
+        );
+        state.devserver_feed.register_windows(
+            "dev-a".into(),
+            Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                sample_remote_record("lib-a", "w-a", chan_server::WindowKind::Workspace),
+            ]))),
+        );
+        let remote_a: url::Url = format!("{origin_a}/notes?w=w-a&lib=lib-a").parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote_a.as_str());
+        state.set_committed_url_for_test(Some(remote_a.clone()));
+        state.set_committed_last_remote_origin(Some((origin_a.clone(), "dev-a".into())));
+        close_preflight::close_preflight_register_impl(&state, "doc-a".into(), 1, true, None)
+            .unwrap();
+        let gen_a = state.committed_gen();
+
+        state.set_defer_mock_commit_for_test(true);
+        *state.uncommitted_bound_for_test.lock().unwrap() = Some(std::time::Duration::from_secs(5));
+
+        let mut preflight_rx = state.close_preflight.tap_preflight_events();
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+        let state_responder = Arc::clone(&state);
+        let responder = tokio::spawn(async move {
+            let ev = preflight_rx.recv().await.unwrap();
+            close_preflight::close_preflight_ack_impl(&state_responder, &ev.request_id, "doc-a")
+                .unwrap();
+            close_preflight::close_preflight_report_impl(
+                &state_responder,
+                clean_preflight_report(&ev.request_id, "doc-a", "clean", 1),
+            )
+            .unwrap();
+            let freeze = finalize_rx.recv().await.unwrap();
+            assert_eq!(
+                freeze.action,
+                close_preflight::FinalizeAction::FreezeAndVerify
+            );
+            close_preflight::close_preflight_finalized_impl(
+                &state_responder,
+                close_preflight::ClosePreflightFinalized {
+                    operation_id: freeze.operation_id,
+                    request_id: freeze.request_id,
+                    document_id: "doc-a".into(),
+                    status: close_preflight::FinalizeStatus::FrozenOk,
+                    short_lease_disarmed: true,
+                    verified_targets: Vec::new(),
+                    updated_report: None,
+                    reasons: Vec::new(),
+                },
+            )
+            .unwrap();
+            // Consume informational commit_point, then await resume_and_restore.
+            let commit_pt = finalize_rx.recv().await.unwrap();
+            assert_eq!(
+                commit_pt.action,
+                close_preflight::FinalizeAction::CommitPoint
+            );
+            finalize_rx
+        });
+
+        let dispatch_wait = state.pending_dispatch_notify.notified();
+        let main_for_close = main.clone();
+        let state_for_close = Arc::clone(&state);
+        let close_task = tokio::spawn(async move {
+            request_close_window_impl(&main_for_close, &state_for_close).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), dispatch_wait)
+            .await
+            .expect("close staged pending departure to Computers");
+
+        let mut finalize_rx = responder.await.unwrap();
+
+        // Android starts load 2 for Computers, then a late Finish for outgoing
+        // page A arrives (even with seq 2), followed by a terminal ERROR_CONNECT
+        // on Computers. The late finish must not commit or trigger DELETE A.
+        on_android_page_started(app.handle(), 2, home.as_str());
+        on_android_page_finished(app.handle(), 2, remote_a.as_str());
+        assert!(
+            state.has_pending_navigation(),
+            "late outgoing finish must not complete pending Computers departure"
+        );
+        assert_eq!(state.committed_url(), Some(remote_a.clone()));
+        assert_eq!(state.committed_gen(), gen_a);
+        assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+
+        on_android_main_frame_error(app.handle(), 2, Some(home.as_str()), -6, false);
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+            .await
+            .expect("close returns StayedOnPage after terminal main-frame error")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome,
+            close_preflight::MobileLeaveOutcome::stayed("departure_failed")
+        );
+        assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+        assert_eq!(state.committed_url(), Some(remote_a));
+        assert_eq!(state.committed_gen(), gen_a);
+
+        let restore = tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+            .await
+            .expect("expected resume_and_restore after failed departure")
+            .expect("finalize channel open");
+        assert_eq!(
+            restore.action,
+            close_preflight::FinalizeAction::ResumeAndRestore
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn superseding_allowed_url_committing_during_close_window_aborts_delete_on_android_and_ios(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits_r = Arc::clone(&delete_hits);
+        let router = axum::Router::new().route(
+            "/api/library/windows/{wid}",
+            axum::routing::delete(move || {
+                let hits = Arc::clone(&delete_hits_r);
+                async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let origin_a = format!("http://{addr}");
+        let origin_b = "https://other-allowed.example";
+        let remote_a: url::Url = format!("{origin_a}/notes?w=w-a&lib=lib-a").parse().unwrap();
+        let remote_b: url::Url = format!("{origin_b}/notes?w=w-b&lib=lib-b").parse().unwrap();
+
+        for is_android in [false, true] {
+            let (_dir, state) = test_state();
+            let (_library, _notify) = install_test_embedded(&state).await;
+            state.listeners_proved.store(true, Ordering::Release);
+            let app = runtime_capability::tests::mock_mobile_app();
+            app.manage(Arc::clone(&state));
+            state.devservers.set(
+                "dev-a".into(),
+                devserver::direct_conn(&origin_a, "tok-a").unwrap(),
+            );
+            state.devservers.set(
+                "dev-b".into(),
+                devserver::direct_conn(origin_b, "tok-b").unwrap(),
+            );
+            state.devserver_feed.register_windows(
+                "dev-a".into(),
+                Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                    sample_remote_record("lib-a", "w-a", chan_server::WindowKind::Workspace),
+                ]))),
+            );
+            let main = runtime_capability::tests::window_at(&app, "main", remote_a.as_str());
+            state.set_committed_url_for_test(Some(remote_a.clone()));
+            state.set_committed_last_remote_origin(Some((origin_a.clone(), "dev-a".into())));
+            close_preflight::record_native_vocabulary(&state, None);
+
+            state.set_defer_mock_commit_for_test(true);
+            *state.uncommitted_bound_for_test.lock().unwrap() =
+                Some(std::time::Duration::from_secs(5));
+
+            let dispatch_wait = state.pending_dispatch_notify.notified();
+            let main_for_close = main.clone();
+            let state_for_close = Arc::clone(&state);
+            let close_task = tokio::spawn(async move {
+                request_close_window_impl(&main_for_close, &state_for_close).await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), dispatch_wait)
+                .await
+                .expect("close staged pending departure to Computers");
+
+            // While close-window is waiting for Computers to commit, an
+            // unrelated allowed URL B commits instead.
+            if is_android {
+                on_android_page_started(app.handle(), 3, remote_b.as_str());
+                on_android_commit_visible(app.handle(), 3, remote_b.as_str());
+            } else {
+                commit_navigation(app.handle(), &state, &remote_b, None);
+            }
+
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+                .await
+                .expect("close finishes after superseding commit")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                outcome,
+                close_preflight::MobileLeaveOutcome::stayed("departure_failed"),
+                "superseding allowed commit must abort close-window departure (android={is_android})"
+            );
+            assert_eq!(
+                delete_hits.load(Ordering::Acquire),
+                0,
+                "superseding allowed commit must send zero DELETE A (android={is_android})"
+            );
+            assert_eq!(state.committed_url(), Some(remote_b.clone()));
+            assert_eq!(
+                state.last_remote_origin_snapshot(),
+                Some((origin_b.into(), "dev-b".into()))
+            );
+            assert!(!state.is_computers_error_page());
+        }
+
+        server.abort();
     }
 }

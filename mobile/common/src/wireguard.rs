@@ -2528,17 +2528,28 @@ pub(crate) struct Selected {
     pub(crate) id: String,
     origin: String,
     generation: u64,
-    navigation_epoch: u64,
+    dispatch_id: Option<u64>,
+    committed_gen: Option<u64>,
 }
 
 impl Selected {
-    pub(crate) fn new(id: String, origin: String, generation: u64, navigation_epoch: u64) -> Self {
+    pub(crate) fn for_pending(
+        id: String,
+        origin: String,
+        generation: u64,
+        dispatch_id: u64,
+    ) -> Self {
         Self {
             id,
             origin,
             generation,
-            navigation_epoch,
+            dispatch_id: Some(dispatch_id),
+            committed_gen: None,
         }
+    }
+
+    pub(crate) fn mark_committed(&mut self, committed_gen: u64) {
+        self.committed_gen = Some(committed_gen);
     }
 
     fn can_stop(&self, state: &crate::AppState) -> bool {
@@ -2547,13 +2558,23 @@ impl Selected {
                 .navigation_lock
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            nav.navigation_epoch == self.navigation_epoch
-                && nav.committed.selected_wireguard.is_none()
+            let no_selection = nav.committed.selected_wireguard.is_none()
                 && nav
                     .pending
                     .as_ref()
                     .and_then(|pending| pending.target_selected_wireguard.as_ref())
-                    .is_none()
+                    .is_none();
+            let binding_matches = if let Some(sel_gen) = self.committed_gen {
+                nav.committed.committed_gen == sel_gen
+            } else if let Some(sel_dispatch) = self.dispatch_id {
+                nav.pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.dispatch_id == sel_dispatch)
+                    || nav.committed.last_committed_dispatch_id == Some(sel_dispatch)
+            } else {
+                false
+            };
+            no_selection && binding_matches
         };
         nav_matches && state.native_policy_generation(&self.id) != self.generation
     }
@@ -2561,12 +2582,13 @@ impl Selected {
 
 #[cfg(test)]
 pub(crate) fn select_for_test(state: &crate::AppState, id: &str, origin: &str) {
-    let navigation_epoch = state.navigation_epoch();
+    let committed_gen = state.committed_gen();
     state.set_selected_wireguard_for_test(Some(Selected {
         id: id.to_string(),
         origin: origin.to_string(),
         generation: state.native_policy_generation(id),
-        navigation_epoch,
+        dispatch_id: None,
+        committed_gen: Some(committed_gen),
     }));
 }
 
@@ -3075,7 +3097,8 @@ pub(crate) mod tests {
             id: "old".into(),
             origin: origin.into(),
             generation: state.native_policy_generation("old"),
-            navigation_epoch: state.navigation_epoch(),
+            dispatch_id: None,
+            committed_gen: Some(state.committed_gen()),
         };
         state.bump_native_policy_generation("old");
         assert!(selected.can_stop(&state));
@@ -3088,13 +3111,14 @@ pub(crate) mod tests {
         .build()
         .unwrap();
         let conn = crate::devserver::DevserverConn {
-            https: false,
+            https: true,
             host: "tenant.private.example".into(),
             port: 443,
             token: String::new(),
             name: "plain".into(),
             gateway: None,
         };
+        state.devservers.set("plain".into(), conn.clone());
         navigate(
             app.handle(),
             &state,
@@ -3108,6 +3132,79 @@ pub(crate) mod tests {
         .unwrap();
         assert!(state.selected_wireguard_snapshot().is_none());
         assert!(!selected.can_stop(&state));
+    }
+
+    #[tokio::test]
+    async fn wireguard_can_stop_survives_cancelled_async_leave_and_stops_on_policy_revoke() {
+        use tauri::Manager;
+        let (_dir, state) = crate::gateway::tests::pat_load_test_state("https://id.example");
+        let fake = Arc::new(crate::platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let dir = tempfile::tempdir().unwrap();
+        let library = chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap();
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(library).await;
+        assert!(state.embedded.set(embedded).is_ok());
+        state
+            .listeners_proved
+            .store(true, std::sync::atomic::Ordering::Release);
+        let home = crate::mobile_auth::mobile_launcher_url(&state).unwrap();
+
+        let origin = "https://tenant.private.example";
+        let page: url::Url = format!("{origin}/notes?w=w-1").parse().unwrap();
+        state.devservers.set(
+            "gw:wg".into(),
+            crate::devserver::direct_conn(origin, "tok").unwrap(),
+        );
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let main = crate::runtime_capability::tests::window_at(&app, "main", page.as_str());
+
+        let policy_gen = state.native_policy_generation("gw:wg");
+        let _staged = crate::close_preflight::stage_pending_navigation_core(
+            &state,
+            page.clone(),
+            crate::state::NavigationClaim::Force,
+            crate::state::StagedNavigationMeta {
+                target_selected_wireguard: Some(crate::state::StagedWireguardSelection {
+                    id: "gw:wg".into(),
+                    origin: origin.into(),
+                    generation: policy_gen,
+                }),
+                target_last_remote_origin: Some((origin.into(), "gw:wg".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let committed = crate::close_preflight::apply_commit_navigation_core(&state, &page, None);
+        assert!(committed.committed && !committed.off_list);
+        let gen_after_commit = state.committed_gen();
+        let epoch_after_commit = state.navigation_epoch();
+
+        // Simulate an async leave that bumped navigation_epoch and then
+        // stayed on the page without replacing committed_gen.
+        let _leave_ticket = state.claim_async_leave_ticket();
+        assert_eq!(state.committed_gen(), gen_after_commit);
+        assert_eq!(state.navigation_epoch(), epoch_after_commit + 1);
+
+        let selected_snapshot = state
+            .selected_wireguard_snapshot()
+            .expect("WireGuard selection stays attached to committed page");
+        state.bump_native_policy_generation("gw:wg");
+        state.devservers.remove("gw:wg");
+
+        // Verify stop_selected removes the selection, passes can_stop despite
+        // the bumped navigation_epoch, stops the WebView load, and goes home.
+        stop_selected(app.handle(), &state, "gw:wg");
+        assert!(
+            selected_snapshot.committed_gen == Some(gen_after_commit),
+            "promoted selection must bind to committed_gen"
+        );
+        assert!(
+            fake.calls.lock().unwrap().iter().any(|c| c == "stop:main"),
+            "revoked WireGuard page must invoke stop:main after cancelled async leave"
+        );
+        assert_eq!(main.url().unwrap(), home);
+        assert_eq!(state.committed_url(), Some(home));
     }
 
     #[tokio::test]
