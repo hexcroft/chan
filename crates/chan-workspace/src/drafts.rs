@@ -667,16 +667,19 @@ fn install_error(error: std::io::Error, published: &Path, rel: &str) -> ChanErro
 /// Make what a promotion published final, then retire its draft. Each
 /// receipt is settled through `base`, the handle it was published under,
 /// which checks it is still where it was placed and syncs the directories it
-/// placed; then `base` itself is synced. A merge names in `target` the
-/// directory it published into, which must still have the target's name in
-/// its parent. Last, the target's parent path must still lead to the
-/// directory the promotion worked in, or the report would name a path that
-/// holds something else. A failure of any of these takes the publication
-/// back through `base`, exactly what was placed and nothing another writer
-/// put beside or inside it, and keeps the draft: a moved or replaced
-/// directory is a write conflict, and a failed sync is its own error. A
-/// draft is removed only once the copy that replaces it is where the report
-/// says and would survive a crash.
+/// placed; then `base` itself is synced. After that last sync nothing is
+/// written or synced: a merge names in `target` the directory it published
+/// into, which must still have the target's name in its parent; every
+/// receipt is confirmed, each entry it placed looked at again as the settle
+/// looked at it, since another writer can remove, replace or change one
+/// while the directories are synced; and last, the target's parent path
+/// must still lead to the directory the promotion worked in, or the report
+/// would name a path that holds something else. A failure of any of these
+/// takes the publication back through `base`, exactly what was placed and
+/// nothing another writer put beside or inside it, and keeps the draft: a
+/// moved, replaced or changed entry is a write conflict, and a failed sync
+/// is its own error. A draft is removed only once the copy that replaces it
+/// is where the report says and would survive a crash.
 fn finish_promotion(
     scan: &DraftScan,
     target_rel: &str,
@@ -692,11 +695,16 @@ fn finish_promotion(
             receipt.settle(base)?;
         }
         no_replace::sync_dir(base)?;
+        #[cfg(test)]
+        steps::reached(steps::Step::Synced)?;
         if let Some(target) = target {
             if !matches!(file_identity::dir_at(&parent.dir, parent.leaf), Ok(Some(now)) if now == target)
             {
                 return Err(no_replace::moved(parent.abs.join(parent.leaf)));
             }
+        }
+        for receipt in &placed {
+            receipt.confirm(base)?;
         }
         let named = file_identity::dir_at_path(parent.abs).ok().flatten();
         if named != Some(file_identity::dir_node(&parent.dir)?) {
@@ -1123,6 +1131,44 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Test-only points inside a promotion, per thread, where a test acts as
+/// another writer. A hook runs once, the next time this thread reaches its
+/// step, and an error it answers fails the promotion there.
+#[cfg(test)]
+pub(crate) mod steps {
+    use std::cell::RefCell;
+    use std::io;
+
+    /// A point inside a promotion.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Step {
+        /// Every directory the promotion makes durable is synced, and what
+        /// it placed has not been looked at a last time.
+        Synced,
+    }
+
+    type Hook = Box<dyn FnOnce() -> io::Result<()>>;
+
+    thread_local! {
+        static HOOKS: RefCell<Vec<(Step, Hook)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Run `hook` once, the next time this thread reaches `step`. Hooks set
+    /// for one step run in the order they were set, one per visit.
+    pub(crate) fn at(step: Step, hook: impl FnOnce() -> io::Result<()> + 'static) {
+        HOOKS.with(|hooks| hooks.borrow_mut().push((step, Box::new(hook))));
+    }
+
+    pub(super) fn reached(step: Step) -> io::Result<()> {
+        let hook = HOOKS.with(|hooks| {
+            let mut hooks = hooks.borrow_mut();
+            let index = hooks.iter().position(|(at, _)| *at == step)?;
+            Some(hooks.remove(index).1)
+        });
+        hook.map_or(Ok(()), |hook| hook())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1229,6 +1275,7 @@ mod tests {
         /// A promotion that failed retires nothing: the draft still holds
         /// every file with its bytes.
         fn assert_draft_kept(&self, files: &[(&str, &str)], case: &str) {
+            assert!(self.draft.abs.is_dir(), "{case}: the draft was retired");
             assert_eq!(snapshot(&self.draft.abs), tree(files), "{case}: draft");
         }
 
@@ -1805,6 +1852,139 @@ mod tests {
         fx.assert_nothing_staged("merge");
     }
 
+    /// Set `hook` at the promotion's `step` and answer a flag it raises when
+    /// it runs.
+    fn at_step(
+        step: steps::Step,
+        hook: impl FnOnce() -> std::io::Result<()> + 'static,
+    ) -> Rc<Cell<bool>> {
+        let fired = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&fired);
+        steps::at(step, move || {
+            flag.set(true);
+            hook()
+        });
+        fired
+    }
+
+    /// Promote the draft of `fx`, which holds `files`, to `target` while
+    /// another writer does `change` right after the promotion's last
+    /// directory sync, before anything else is checked: the promotion is a
+    /// write conflict, the draft is kept, and `notes/` holds `kept`.
+    fn refused_after_the_last_sync(
+        fx: &Fixture,
+        files: &[(&str, &str)],
+        target: &str,
+        change: impl FnOnce() -> std::io::Result<()> + 'static,
+        kept: &[(&str, &str)],
+        case: &str,
+    ) {
+        let changed = at_step(steps::Step::Synced, change);
+
+        let result = fx.promote(target);
+
+        assert!(changed.get(), "{case}: the other writer never acted");
+        fx.assert_draft_kept(files, case);
+        match result {
+            Ok(report) => panic!("{case}: the promotion finished: {report:?}"),
+            Err(error) => assert_conflict(&error, case),
+        }
+        assert_eq!(snapshot(&fx.at("notes")), tree(kept), "{case}");
+        fx.assert_nothing_staged(case);
+    }
+
+    #[test]
+    fn a_single_file_promotion_whose_file_is_removed_after_the_last_sync_keeps_the_draft() {
+        let fx = Fixture::new(&NOTE);
+        let placed = fx.at("notes/note.md");
+        refused_after_the_last_sync(
+            &fx,
+            &NOTE,
+            "notes/note.md",
+            move || fs::remove_file(placed),
+            &[],
+            "removed",
+        );
+    }
+
+    #[test]
+    fn a_single_file_promotion_whose_file_is_replaced_after_the_last_sync_keeps_both_files() {
+        let fx = Fixture::new(&NOTE);
+        refused_after_the_last_sync(
+            &fx,
+            &NOTE,
+            "notes/note.md",
+            replace_file(fx.at("notes/note.md"), "theirs"),
+            &[("note.md", "theirs")],
+            "replaced",
+        );
+    }
+
+    #[test]
+    fn a_new_directory_promotion_whose_directory_is_moved_or_replaced_after_the_last_sync_keeps_the_draft(
+    ) {
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        let (bundle, moved) = (fx.at("notes/bundle"), fx.at("notes/moved"));
+        refused_after_the_last_sync(
+            &fx,
+            &NOTE_WITH_MEDIA,
+            "notes/bundle",
+            move || fs::rename(bundle, moved),
+            &[("moved", "/")],
+            "moved away",
+        );
+
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        refused_after_the_last_sync(
+            &fx,
+            &NOTE_WITH_MEDIA,
+            "notes/bundle",
+            replace_directory(fx.at("notes/bundle"), fx.at("notes/moved")),
+            &[("bundle", "/"), ("moved", "/")],
+            "replaced",
+        );
+    }
+
+    #[test]
+    fn a_new_directory_promotion_whose_inner_file_is_replaced_after_the_last_sync_keeps_the_draft()
+    {
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        refused_after_the_last_sync(
+            &fx,
+            &NOTE_WITH_MEDIA,
+            "notes/bundle",
+            replace_file(fx.at("notes/bundle/image.png"), "theirs"),
+            &[("bundle/image.png", "theirs")],
+            "inner file",
+        );
+    }
+
+    #[test]
+    fn a_merge_whose_placed_child_is_removed_or_replaced_after_the_last_sync_keeps_the_draft() {
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        fs::write(fx.at("notes/keep.txt"), "kept").unwrap();
+        let placed = fx.at("notes/image.png");
+        refused_after_the_last_sync(
+            &fx,
+            &NOTE_WITH_MEDIA,
+            "notes",
+            move || fs::remove_file(placed),
+            &[("keep.txt", "kept")],
+            "child file removed",
+        );
+
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        fs::write(fx.at("notes/keep.txt"), "kept").unwrap();
+        refused_after_the_last_sync(
+            &fx,
+            &NOTE_WITH_MEDIA,
+            "notes",
+            replace_directory(fx.at("notes/media"), fx.at("notes/moved")),
+            &[("keep.txt", "kept"), ("media", "/"), ("moved", "/")],
+            "child directory replaced",
+        );
+    }
+
     /// Forces the arms without the native call, which only Unix has.
     #[cfg(unix)]
     mod unix {
@@ -2053,6 +2233,70 @@ mod tests {
             assert_conflict(&result.unwrap_err(), "fifo");
             assert_eq!(snapshot(&fx.at("saved")), tree(&[]));
             fx.assert_draft_kept(&NOTE, "fifo");
+        }
+
+        /// Move the change time of the file at `path` and nothing else: its
+        /// mode is set again to what it is until the change time reads
+        /// differently, since a coarse clock can leave it on the same tick.
+        fn touch_change_time(path: &Path) -> std::io::Result<()> {
+            use std::os::unix::fs::MetadataExt as _;
+            let before = fs::symlink_metadata(path)?;
+            for _ in 0..400 {
+                fs::set_permissions(path, before.permissions())?;
+                let now = fs::symlink_metadata(path)?;
+                if (now.ctime(), now.ctime_nsec()) != (before.ctime(), before.ctime_nsec()) {
+                    assert_eq!(
+                        (now.len(), now.mtime(), now.mtime_nsec()),
+                        (before.len(), before.mtime(), before.mtime_nsec())
+                    );
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::io::Error::other("the change time never moved"))
+        }
+
+        /// A placed file whose mode is set after the last sync is no longer
+        /// known to be the file placed, though its length and modification
+        /// time are: the promotion is refused, and the rollback, which judges
+        /// by the change time too, leaves the file where it is.
+        #[test]
+        fn a_single_file_promotion_whose_file_changes_after_the_last_sync_by_its_change_time_alone_keeps_the_draft(
+        ) {
+            let fx = Fixture::new(&NOTE);
+            let placed = fx.at("notes/note.md");
+            refused_after_the_last_sync(
+                &fx,
+                &NOTE,
+                "notes/note.md",
+                move || touch_change_time(&placed),
+                &[("note.md", "mine")],
+                "change time",
+            );
+        }
+
+        /// The settle judges a placed file by its change time too, so a file
+        /// whose change time moved before the settle is refused there,
+        /// before any directory is synced.
+        #[test]
+        fn a_placed_file_whose_change_time_moved_before_the_settle_is_refused_before_any_sync() {
+            let fx = Fixture::new(&NOTE);
+            let changed = at(Point::Promoted, {
+                let placed = fx.at("notes/note.md");
+                move || touch_change_time(&placed)
+            });
+            let syncs = hooks::watch_syncs(None);
+
+            let result = fx.promote("notes/note.md");
+
+            assert!(changed.get(), "the other writer never acted");
+            assert_eq!(syncs.synced(), Vec::new(), "a directory was synced");
+            fx.assert_draft_kept(&NOTE, "settle");
+            match result {
+                Ok(report) => panic!("the promotion finished: {report:?}"),
+                Err(error) => assert_conflict(&error, "settle"),
+            }
+            assert_eq!(snapshot(&fx.at("notes")), tree(&[("note.md", "mine")]));
         }
 
         #[test]

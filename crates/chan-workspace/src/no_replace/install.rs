@@ -15,7 +15,10 @@
 //! another writer can rename the directory away and put another at its name,
 //! and a name-based walk would then check, sync or withdraw the other
 //! writer's directory. [`Placed::settle`] is the check and the sync a caller
-//! runs before it treats a publication as final.
+//! runs before it treats a publication as final, and [`Placed::confirm`] the
+//! same check without a sync, which a caller runs after its last sync, right
+//! before it acts on the publication being final. Both judge a placed file as
+//! the rollback does: by its length, modification time and change time.
 
 use std::ffi::OsStr;
 use std::io;
@@ -402,13 +405,29 @@ impl Placed {
     /// opened from its parent's handle without following a link, starting at
     /// the handle held for the top, is the directory made, and every file
     /// placed, looked at through its parent's handle, is the file placed,
-    /// unwritten; each of those directories is synced after what is below
-    /// it, and the top last. Syncing the directory that holds the top-level
-    /// name is the caller's. A mismatch is a [`super::moved`] error naming
-    /// the path, and nothing after it is synced; so is a file publication
-    /// that could not be identified right after it was placed. At most one
-    /// handle per level of the tree is open at a time.
+    /// with its length, modification time and change time as they were;
+    /// each of those directories is synced after what is below it, and the
+    /// top last. Syncing the directory that holds the top-level name is the
+    /// caller's. A mismatch is a [`super::moved`] error naming the path, and
+    /// nothing after it is synced; so is a file publication that could not
+    /// be identified right after it was placed. At most one handle per level
+    /// of the tree is open at a time.
     pub(crate) fn settle(&self, base: &Dir) -> io::Result<()> {
+        self.walk(base, Pass::Settle)
+    }
+
+    /// [`settle`](Self::settle)'s check alone, reading and syncing nothing
+    /// else: the last look a caller takes, after every sync it runs, before
+    /// it acts on the publication being final. Another writer can remove,
+    /// replace or change a placed entry while the directories are synced,
+    /// after the settle looked at it.
+    pub(crate) fn confirm(&self, base: &Dir) -> io::Result<()> {
+        self.walk(base, Pass::Confirm)
+    }
+
+    /// Look at everything this publication placed, through `base` and the
+    /// handles held below the top, and sync what `pass` syncs.
+    fn walk(&self, base: &Dir, pass: Pass) -> io::Result<()> {
         let moved = || super::moved(self.to.clone());
         let (parent, leaf) = match &self.top {
             Top::Nothing => return Ok(()),
@@ -418,18 +437,14 @@ impl Placed {
         let parent = parent.as_ref().unwrap_or(base);
         match &self.top {
             Top::Nothing | Top::Unproven => Ok(()),
-            Top::File(file) => match file_at(parent, leaf) {
-                Ok(Some(now)) if now.same_file_unwritten(file) => Ok(()),
-                Ok(_) => Err(moved()),
-                Err(error) => Err(gone_or(error, moved)),
-            },
+            Top::File(file) => still_placed(parent, leaf, file, moved),
             Top::Dir(placed) => {
                 if !matches!(dir_at(parent, leaf), Ok(Some(now)) if now == placed.node) {
                     return Err(moved());
                 }
                 let top = placed.handle.as_ref().ok_or_else(moved)?;
-                placed.settle_below(top, Path::new(""), &self.to)?;
-                super::sync_dir(top)
+                placed.walk_below(top, Path::new(""), &self.to, pass)?;
+                pass.sync(top)
             }
         }
     }
@@ -479,20 +494,49 @@ impl Placed {
     }
 }
 
+/// Which of [`Placed::settle`] and [`Placed::confirm`] a walk is.
+#[derive(Clone, Copy)]
+enum Pass {
+    Settle,
+    Confirm,
+}
+
+impl Pass {
+    /// Sync a placed directory once what is below it was looked at, when
+    /// this pass syncs.
+    fn sync(self, dir: &Dir) -> io::Result<()> {
+        match self {
+            Self::Settle => super::sync_dir(dir),
+            Self::Confirm => Ok(()),
+        }
+    }
+}
+
+/// Whether `leaf` in `parent`, looked at without following a link, is still
+/// the file `placed` with every mark as it was: the rollback's test, so that
+/// what a pass accepts the rollback would still know as this publication's.
+fn still_placed(
+    parent: &Dir,
+    leaf: &OsStr,
+    placed: &FileId,
+    moved: impl FnOnce() -> io::Error,
+) -> io::Result<()> {
+    match file_at(parent, leaf) {
+        Ok(Some(now)) if now == *placed => Ok(()),
+        Ok(_) => Err(moved()),
+        Err(error) => Err(gone_or(error, moved)),
+    }
+}
+
 impl PlacedDir {
-    /// [`Placed::settle`] below the folder `here`, which is open as
+    /// [`Placed::walk`] below the folder `here`, which is open as
     /// `here_dir`.
-    fn settle_below(&self, here_dir: &Dir, here: &Path, to: &Path) -> io::Result<()> {
+    fn walk_below(&self, here_dir: &Dir, here: &Path, to: &Path, pass: Pass) -> io::Result<()> {
         for (rel, file) in &self.files {
             if parent_of(rel) != here {
                 continue;
             }
-            let moved = || super::moved(to.join(rel));
-            match file_at(here_dir, leaf_of(rel)?) {
-                Ok(Some(now)) if now.same_file_unwritten(file) => {}
-                Ok(_) => return Err(moved()),
-                Err(error) => return Err(gone_or(error, moved)),
-            }
+            still_placed(here_dir, leaf_of(rel)?, file, || super::moved(to.join(rel)))?;
         }
         for (rel, node) in &self.dirs {
             if parent_of(rel) != here {
@@ -500,8 +544,8 @@ impl PlacedDir {
             }
             let child = open_dir_at(here_dir, leaf_of(rel)?, *node)?
                 .ok_or_else(|| super::moved(to.join(rel)))?;
-            self.settle_below(&child, rel, to)?;
-            super::sync_dir(&child)?;
+            self.walk_below(&child, rel, to, pass)?;
+            pass.sync(&child)?;
         }
         Ok(())
     }
@@ -631,7 +675,7 @@ fn withdraw_dir(parent: &Dir, leaf: &OsStr, label: &Path, node: &NodeId) {
 }
 
 fn withdraw_file(parent: &Dir, leaf: &OsStr, label: &Path, file: &FileId) {
-    if !matches!(file_at(parent, leaf), Ok(Some(now)) if now == *file) {
+    if still_placed(parent, leaf, file, || super::moved(label.to_path_buf())).is_err() {
         tracing::warn!(path = %label.display(), "published file kept: it was changed or replaced");
         return;
     }
