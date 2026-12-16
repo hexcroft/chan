@@ -1129,7 +1129,7 @@ impl DevserverRegistry for DevserverConfigRegistry {
         }
         // Row dropped: reap any live connection/windows so the HTTP DELETE
         // matches the Tauri command's teardown. The store lock is already
-        // released above -- the teardown locks the other AppState maps, never
+        // released above: the teardown locks the other AppState maps, never
         // the store. A no-op when the devserver wasn't connected.
         if let Some(hook) = self.on_remove.get() {
             std::mem::drop(hook(id));

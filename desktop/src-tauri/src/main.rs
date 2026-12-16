@@ -13974,7 +13974,7 @@ pub(crate) async fn run_app_shutdown_preflight<D: preflight_driver::DesktopActio
     mac_claim.cancel_now();
 }
 
-/// Eval a `chan:command` dispatch on `window`'s webview -- the same
+/// Eval a `chan:command` dispatch on `window`'s webview, the same
 /// CustomEvent bridge the SPA's own key chords ride, so a native menu
 /// row and its in-app twin cannot drift.
 fn eval_chan_command(window: &tauri::WebviewWindow, command: &str) {
@@ -14002,7 +14002,7 @@ fn dispatch_to_focused_workspace(app: &tauri::AppHandle, command: &str) {
     eval_chan_command(&w, command);
 }
 
-/// Route File ▸ New Terminal (Cmd+T) by the focused window's kind:
+/// Route File > New Terminal (Cmd+T) by the focused window's kind:
 /// macOS-only, where the single global menubar serves every window (the
 /// off-mac shapes carry per-window items that need no focus routing).
 ///
@@ -14036,7 +14036,7 @@ fn handle_new_terminal(app: &tauri::AppHandle) {
     }
 }
 
-/// Route File ▸ Close Window by the focused window's kind, mirroring
+/// Route File > Close Window by the focused window's kind, mirroring
 /// `handle_new_terminal`. macOS binds Cmd+W; Linux/Windows bind Ctrl+Alt+W
 /// (plain Ctrl+W stays a terminal readline chord there, and Ctrl+Shift+W
 /// is tab close).
@@ -16499,10 +16499,10 @@ mod tests {
         // devserver's library_id (from `wait_for_devserver`'s info) before any
         // window snapshot exists. Seeding it must make `library_id_of` resolve
         // immediately so the launcher's `DevserverEntry` carries the real id from
-        // the FIRST render and groups the control row under its parent devserver  --
+        // the FIRST render and groups the control row under its parent devserver,
         // instead of apart from it until a later window syncs the mapping.
         let feed = DevserverFeed::default();
-        // No window snapshot yet → unresolvable without the seed.
+        // No window snapshot yet -> unresolvable without the seed.
         assert_eq!(feed.library_id_of("ds-1"), None);
         feed.seed_library_id("ds-1".to_string(), "lib-abc123".to_string());
         assert_eq!(feed.library_id_of("ds-1"), Some("lib-abc123".to_string()));
@@ -16899,7 +16899,7 @@ mod tests {
         feed.set_color("ds-1".to_string(), Some("#ff8800".to_string()));
         assert_eq!(feed.pane_color(lib), Some("#ff8800".to_string()));
         // A genuine clear (the devserver dropped its colour) still
-        // propagates -- a null push removes the cache so new windows fall
+        // propagates: a null push removes the cache so new windows fall
         // back to the accent. The web live-apply side ignores every null and
         // keeps its current colour, but the desktop cache must reflect a real
         // clear, so the eager seed must not blanket-ignore nulls.
@@ -17066,8 +17066,8 @@ mod tests {
         // A gateway-rostered devserver registers its conn under a SYNTHESIZED
         // id (`gw:<8hex>:<owner>:<devserver_id>`) that never lives in the
         // persisted `cfg.devservers` vec, so the close/discard paths must
-        // resolve the owning conn from the window feed -- where the rostered
-        // id is the registration key -- or the DELETE silently never fires and
+        // resolve the owning conn from the window feed (where the rostered
+        // id is the registration key), or the DELETE silently never fires and
         // the record reconciles back open as a new window.
         let feed = DevserverFeed::default();
         let rostered = "gw:9f2c1a44:alice:9e314b8e58ea";

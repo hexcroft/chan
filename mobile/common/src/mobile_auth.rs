@@ -1347,7 +1347,7 @@ pub(crate) async fn prepare_open_existing_window<R: tauri::Runtime>(
     })
 }
 
-/// Commit a previously prepared remote-window navigation through
+/// Commit a prepared remote-window navigation through
 /// `wireguard::navigate_guarded`.
 pub(crate) async fn commit_prepared_remote_nav<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -11028,7 +11028,7 @@ mod tests {
             );
         }
 
-        // Late v0.140 registration receives the pending generation and keeps
+        // Late preflight registration receives the pending generation and keeps
         // acknowledged_generation unadvanced until explicit JS ACK.
         let reg = crate::close_preflight::close_preflight_register_impl(
             &state,
@@ -11142,7 +11142,7 @@ mod tests {
             assert!(events[0]["replacementGeneration"].is_null());
         }
 
-        // Part B: positive LegacyBootIpc test -- Ok(()) emit advances
+        // Part B: positive LegacyBootIpc test; Ok(()) emit advances
         // acknowledged_generation so a subsequent healthy Ready does not redial.
         crate::commit_navigation(app.handle(), &state, &page_url, None);
         assert_eq!(

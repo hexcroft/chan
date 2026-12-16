@@ -169,7 +169,7 @@ pub enum DesktopWindowOp {
     },
     /// Tear down any live connection and remove a registered devserver by id.
     /// Replies `Ok(true)` when a row was removed and `Ok(false)` when none
-    /// existed. Inert without a desktop attached -- the route then answers
+    /// existed. Inert without a desktop attached; the route then answers
     /// [`NO_DESKTOP`].
     RemoveDevserver {
         id: String,
@@ -256,7 +256,7 @@ pub enum DesktopWindowOp {
     },
     /// Tear down any live connection and remove a configured gateway by id.
     /// Replies `Ok(true)` when a row was removed and `Ok(false)` when none
-    /// existed. Inert without a desktop attached -- the route then answers
+    /// existed. Inert without a desktop attached; the route then answers
     /// [`NO_DESKTOP`].
     RemoveGateway {
         id: String,

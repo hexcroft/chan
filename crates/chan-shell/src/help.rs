@@ -2051,9 +2051,9 @@ SIDE EFFECTS:
 CAUTIONS:
   `rm` is destructive and has no undo: the saved layout is gone, so
   the window cannot be reopened. Use `hide` when you want it back.
-  Unforced `rm` of a window with live terminals is REFUSED --
-  "window <id> has N live terminal session(s); re-run with --force
-  to remove them" -- locally, headless, and on a connected devserver
+  Unforced `rm` of a window with live terminals is REFUSED
+  ("window <id> has N live terminal session(s); re-run with --force
+  to remove them"), locally, headless, and on a connected devserver
   alike, so a removal never kills a running agent by surprise.
   `cs window hide` and `cs window rm` confirm unconfirmed edits
   interactively when needed, waiting until answered or the caller

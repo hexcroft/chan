@@ -1625,13 +1625,13 @@ fn on_close_requested(
     // window with an in-flight upload/download must never close
     // silently and kill the transfer. A LOCAL window reports its
     // count through the embedded host (keyed on the `?w=` session
-    // id), and its red-dot close DESTROYS it -- so it runs the
+    // id), and its red-dot close DESTROYS it, so it runs the
     // unified edit + active-transfer preflight instead of a
     // transfer-only dialog. A connected-DEVSERVER window's transfer
     // lives in the remote SPA + server, surfaced via the
     // `active_transfer` feed bit (cached, keyed by composite label);
     // its red-dot close only HIDES it (the transfer keeps running in
-    // the live webview), so that prompt is "Hide" vs "Keep open" --
+    // the live webview), so that prompt is "Hide" vs "Keep open":
     // the desktop never cancels a remote transfer (the user does,
     // from the SPA).
     if state

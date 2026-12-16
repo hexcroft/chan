@@ -934,7 +934,7 @@ pub async fn watch_loop<F, S, C>(
                     WatchLoopStop::CloseWindows => {
                         surface.retire(stop);
                         // Disconnect: reconcile to empty so the library's native
-                        // windows close (detach, NOT reap -- the library keeps its set
+                        // windows close (detach, NOT reap: the library keeps its set
                         // server-side, so a reconnect restores them). A no-op if
                         // nothing was opened.
                         if let Some(library_id) = &library_id {

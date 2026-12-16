@@ -158,7 +158,7 @@ pub trait MobilePlatform: Send + Sync + 'static {
         Err("native back confirmation is unavailable on this platform".to_string())
     }
 
-    /// Dismiss a previously presented native Back confirmation alert for
+    /// Dismiss a presented native Back confirmation alert for
     /// `request_id` after navigation or destruction invalidates the prompt.
     fn dismiss_back_confirm(&self, request_id: u64) {
         let _ = request_id;

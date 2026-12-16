@@ -3883,7 +3883,7 @@ pub fn request_back_to_computers<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     });
 }
 
-/// Settle a previously presented native Back confirmation alert for
+/// Settle a presented native Back confirmation alert for
 /// `request_id`.
 pub fn settle_back_confirm<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,

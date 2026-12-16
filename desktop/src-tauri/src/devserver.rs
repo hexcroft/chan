@@ -2544,7 +2544,7 @@ pub(crate) async fn discard_library_window_with_policy(
 /// `DELETE /api/library/windows/{window_id}`: discard a devserver window's
 /// registry record. The server drops the row, PERSISTS the removal
 /// (`save_best_effort`), and fires the watch so every client's reconcile closes
-/// the window. The devserver analog of the local `embedded.discard_window` -- a
+/// the window. The devserver analog of the local `embedded.discard_window`: a
 /// closed devserver window must DELETE its record, else it survives server-side
 /// and reopens (empty) on restart. A 404 (already gone) is success.
 pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Result<(), String> {
