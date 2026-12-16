@@ -206,6 +206,59 @@ describe("the strip a save writes back", () => {
     expect(strip.apply(Text.of(["a  ", "\tb\t"])).toString()).toBe("a\n\tb");
   });
 
+  // A line separator or a paragraph separator ends a line for the strip but
+  // not for the editor, so the two runs it deletes sit on one editor line.
+  test.each([
+    ["a line feed", "\n"],
+    ["a line separator", "\u2028"],
+    ["a paragraph separator", "\u2029"],
+  ])("while a view composes, deletes the runs before %s and at the end as one held deletion: the write, saved, the tab and the hub hold the same text", async (_what, sep) => {
+    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "a\nb");
+    expect(setTabContentByPerson(readTab(TAB)!, `a ${sep}nihb `)).toBe("applied");
+    openView(hub).ime.composing = true;
+    const before = queueOf(hub.replica());
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+
+    await saveTab(readTab(TAB)!);
+
+    const stripped = `a${sep}nihb`;
+    const t = readTab(TAB)!;
+    const after = queueOf(hub.replica());
+    expect({ put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content, text: hub.text(), dirty: isDirty(t),
+      kept: after.slice(0, before.length), strip: after.slice(before.length).map((u) => u.changes.toJSON()) }).toEqual({
+      put: [stripped], saved: stripped, content: stripped, text: stripped, dirty: false,
+      kept: before, strip: [[1, [1], 5, [1]]],
+    });
+  });
+
+  // The preedit is the composition's until it ends, and its trailing space
+  // is no whitespace of the file's yet: a strip that would delete it is
+  // refused whole, and the save writes the text the tab holds.
+  test("while a view composes a preedit that ends in a space, writes the text unstripped, and the write, saved, the tab and the hub hold the same text", async () => {
+    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "a\nb");
+    expect(setTabContentByPerson(readTab(TAB)!, "a \nb")).toBe("applied");
+    const { view, ime } = openView(hub);
+    ime.composing = true;
+    view.dispatch({ changes: { from: view.state.doc.length, insert: "ni " }, userEvent: "input.type.compose" });
+    const before = queueOf(hub.replica());
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 3, mtime_ns: "3000" });
+
+    await saveTab(readTab(TAB)!);
+
+    const held = "a \nbni ";
+    const t = readTab(TAB)!;
+    expect({ put: write.mock.calls.map((call) => call[1]), saved: t.saved, content: t.content, text: hub.text(), view: view.state.doc.toString(),
+      dirty: isDirty(t), queue: queueOf(hub.replica()) }).toEqual({
+      put: [held], saved: held, content: held, text: held, view: held, dirty: false, queue: before,
+    });
+  });
+
+  // The strip lands before the write goes out, so the write sends the text
+  // the tab holds; the commit lands over the stripped text after it.
   test("is not written over a commit that lands while the save is out: saved is the text sent, the hub and the tab keep the commit, and the tab is dirty", async () => {
     editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
     resetLayout([blank(TAB)]);
@@ -216,7 +269,8 @@ describe("the strip a save writes back", () => {
     ime.composing = true;
     let answer!: (r: { mtime: number; mtime_ns: string }) => void;
     const write = vi.spyOn(api, "write").mockReturnValue(new Promise((resolve) => (answer = resolve)));
-    // Every text the tab holds from the save on, to show no strip landed.
+    // Every text the tab holds from the save on: the strip at once, then the
+    // commit over it.
     const texts: string[] = [];
     const saving = saveTab(readTab(TAB)!);
     texts.push(readTab(TAB)!.content);
@@ -228,14 +282,17 @@ describe("the strip a save writes back", () => {
     answer({ mtime: 3, mtime_ns: "3000" });
     await saving;
     texts.push(readTab(TAB)!.content);
+    // The view, which held the strip while it composed, takes it at its
+    // release: a frame, then a zero timeout.
+    await new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0)));
 
-    const committed = "a  \n\tb\tx";
+    const committed = "a\n\tbx";
     const t = readTab(TAB)!;
     expect(write.mock.calls.map((call) => call[1])).toEqual(["a\n\tb"]);
     expect({ saved: t.saved, token: t.savedMtimeNs, text: hub.text(), content: t.content, view: view.state.doc.toString(), dirty: isDirty(t), texts,
       queued: queue(hub).length }).toEqual({
       saved: "a\n\tb", token: "3000", text: committed, content: committed, view: committed, dirty: true,
-      texts: ["a  \n\tb\t", committed, committed], queued: 2,
+      texts: ["a\n\tb", committed, committed], queued: 3,
     });
   });
 });

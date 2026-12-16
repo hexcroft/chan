@@ -31,7 +31,7 @@ import {
   renderedCaretForSourceCaret,
   sourceCaretForRenderedCaret,
 } from "../editor/caret_mapping";
-import { stripTrailingWhitespaceText } from "../editor/tools";
+import { stripTrailingWhitespaceText, trailingWhitespaceChange } from "../editor/tools";
 import { parseSlidesSpec } from "../editor/slides";
 import { forgetLinkKinds } from "../editor/widgets/wikilink";
 import { dirsAbove } from "../graph/indexingSpine";
@@ -4024,6 +4024,9 @@ async function loadTabContent(
   // The text the load was asked over: the tab's when the load began, or the
   // earlier text its caller names.
   let began: string | undefined;
+  // Whether a view of the tab's hub was still composing, or held input it
+  // could not read, as the load began.
+  let typing = false;
   // What the status line calls this load.
   const verb = reopen ? "Re-open" : "Reload";
   // Set once this load has ended, whichever way. A transport that ignores
@@ -4057,8 +4060,22 @@ async function loadTabContent(
       if (!isExcalidraw(start.path)) releaseDocSessionForTab(tabId, true);
       kept = holdsBuffer(start);
       began = askedOver ?? start.content;
-      start.loading = true;
-      start.loadProgress = { loadedBytes: 0, totalBytes: null };
+      // The read-only state the load starts updates the hub's views, which
+      // throws away the input CodeMirror has not read yet (on Android a
+      // composition's commit waits for the next frame), so the views read it
+      // first. What they read came after the load was asked for, over the
+      // text before it, so the install keeps it as text typed during the
+      // read. Input still in progress after that (a view composing, or one
+      // that could not read) leaves the tab writable under it: the load
+      // reads, and ends as a busy hub ends an install, "edited" with
+      // nothing installed.
+      const hub = hubFor(tabId);
+      hub?.drainInput();
+      typing = hub?.busy() === true;
+      if (!typing) {
+        start.loading = true;
+        start.loadProgress = { loadedBytes: 0, totalBytes: null };
+      }
       start.error = null;
     }
     progressed();
@@ -4074,7 +4091,7 @@ async function loadTabContent(
           return;
         }
         progressed();
-        t.loadProgress = {
+        if (!typing) t.loadProgress = {
           loadedBytes: 0,
           totalBytes: meta.size ?? null,
         };
@@ -4086,7 +4103,7 @@ async function loadTabContent(
           return;
         }
         progressed();
-        t.loadProgress = progress;
+        if (!typing) t.loadProgress = progress;
       },
     }))]);
     const t = live();
@@ -4109,6 +4126,9 @@ async function loadTabContent(
       fileBackUnderText(t, path);
       return "kept";
     }
+    // A load that began over input in progress was never the tab's to take,
+    // however that input has ended since.
+    if (typing) return editedWhileReading();
     if (reopen) {
       // A re-open moves the tab only together with an install.
       if (hubFor(t.id)?.busy()) return editedWhileReading();
@@ -8408,9 +8428,18 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   const path = live.path;
   const sourceContent = live.content;
   const stripOnSave = editorToolsPrefs.stripTrailingWhitespaceOnSave;
-  const content = stripOnSave
-    ? stripTrailingWhitespaceText(sourceContent)
-    : sourceContent;
+  // A hub's tab takes the strip before the write, as the person's change of
+  // exactly the runs the strip deletes, so the write sends the text the tab
+  // then holds: the stripped text, or, where the hub refuses the change (it
+  // would delete a character of a live preedit), the text as it is. A legacy
+  // tab sends the stripped text and takes it once the write lands.
+  const stripHub = stripOnSave ? hubFor(live.id) : undefined;
+  if (stripHub !== undefined) stripHub.personChange(trailingWhitespaceChange(stripHub.text()));
+  const content = stripHub !== undefined
+    ? live.content
+    : stripOnSave
+      ? stripTrailingWhitespaceText(sourceContent)
+      : sourceContent;
   const expectedMtimeNs = live.savedMtimeNs ?? null;
   const expectedMtime = live.savedMtime;
   const authorityVersion = live.authorityVersion ?? null;
@@ -8532,12 +8561,10 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
       );
       return null;
     }
-    if (stripOnSave && content !== sourceContent && done.content === sourceContent) {
-      // A hub's tab takes the strip as the person's edit, which only deletes
-      // and so lands even over a composition, where the text is rebased.
-      const hub = hubFor(done.id);
-      if (hub !== undefined) hub.personWrite(content);
-      else done.content = content;
+    // A tab that took a hub while the write was out is written only through
+    // it, so it keeps its text and reads unsaved.
+    if (stripOnSave && stripHub === undefined && content !== sourceContent && done.content === sourceContent && hubFor(done.id) === undefined) {
+      done.content = content;
     }
     done.saved = content;
     done.savedMtime = r.mtime ?? null;

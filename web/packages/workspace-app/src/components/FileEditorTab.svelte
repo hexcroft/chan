@@ -345,7 +345,16 @@
         restoreOverScene: (json: string) => "not-live" | "applied" | "nothing-newer" | "unreadable";
       }
     | undefined = $state();
-  $effect(() => registerPendingEditFlush(tab.id, () => canvasRef?.flushPendingEdits()));
+  // A text editor's buffered input is what CodeMirror has not read yet: an
+  // Android commit waits for its next frame, and a move tears the editor
+  // down after it has copied the tab.
+  $effect(() =>
+    registerPendingEditFlush(tab.id, () => {
+      canvasRef?.flushPendingEdits();
+      wysiwygRef?.drainInput();
+      sourceRef?.drainInput();
+    }),
+  );
 
   let ExcalidrawCanvas =
     $state<typeof import("../editor/ExcalidrawCanvas.svelte").default | null>(null);

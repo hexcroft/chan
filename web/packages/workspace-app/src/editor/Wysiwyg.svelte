@@ -3,8 +3,8 @@
   // editor-cm6/design.md spec #1; rendered appearance is a pure
   // decoration layer built from @lezer/markdown's syntax tree.
 
-  import { onDestroy, onMount } from "svelte";
-  import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
+  import { onDestroy, onMount, untrack } from "svelte";
+  import { Compartment, EditorState, Prec, type Extension, type StateEffect } from "@codemirror/state";
   import { EditorView, drawSelection, keymap, placeholder } from "@codemirror/view";
   import { history, historyKeymap } from "@codemirror/commands";
   import { editorDefaultKeymap } from "./editorKeymap";
@@ -86,6 +86,7 @@
     toggleCodeBlocks,
     trailingWhitespaceHighlight,
   } from "./tools";
+  import { cmDrainInput } from "../state/replica/cmInput";
 
   let {
     value = $bindable(""),
@@ -436,6 +437,23 @@
   export function removeTrailingWhitespaceInEditor(): boolean {
     if (!view) return false;
     return removeTrailingWhitespace(view);
+  }
+  /// Has the view read, now, the DOM input CodeMirror still holds: on
+  /// Android a composition's commit waits for the next frame. The host calls
+  /// it before a move of the tab, whose copy must hold that input. It reads
+  /// untracked, so an effect that drains does not come to follow the text
+  /// and caret the read writes.
+  export function drainInput(): void {
+    const v = view;
+    if (v) untrack(() => cmDrainInput(v));
+  }
+  /// Every view update throws away the DOM input CodeMirror has not read
+  /// yet, so a reconfigure, which nothing typed asked for, has the view read
+  /// it first.
+  function reconfigure(effects: StateEffect<unknown> | readonly StateEffect<unknown>[]): void {
+    if (!view) return;
+    drainInput();
+    view.dispatch({ effects });
   }
   export function toggleCodeBlocksInEditor(): boolean {
     if (!view) return false;
@@ -858,6 +876,9 @@
   onDestroy(() => {
     for (const handle of focusFrames) cancelAnimationFrame(handle);
     focusFrames.clear();
+    // What the view has not read yet reaches the tab before the view goes,
+    // and before a bubble's dismissal updates it.
+    drainInput();
     if (activeBubble) activeBubble.dismiss();
     overlayLifetime?.destroy();
     view?.destroy();
@@ -887,34 +908,31 @@
 
   $effect(() => {
     if (!view) return;
+    drainInput();
     theme.reconfigure(view, effectiveHybridSurfaceTheme(surface));
   });
 
   $effect(() => {
     if (!view) return;
-    view.dispatch({
-      effects: trailingWhitespace.reconfigure(
+    reconfigure(
+      trailingWhitespace.reconfigure(
         highlightTrailingWhitespace ? trailingWhitespaceHighlight() : [],
       ),
-    });
+    );
   });
 
   // Reconfigure editability when the readonly prop flips. Runs in its
-  // own effect so theme reconfigs don't bundle with it.
+  // own effect so theme reconfigs don't bundle with it. A tab that starts
+  // loading turns read-only here, possibly in the frame between an IME's
+  // commit and CodeMirror's read of it.
   $effect(() => {
     if (!view) return;
-    view.dispatch({
-      effects: editableCompartment.reconfigure(
-        EditorView.editable.of(!readonly),
-      ),
-    });
+    reconfigure(editableCompartment.reconfigure(EditorView.editable.of(!readonly)));
   });
 
   $effect(() => {
     if (!view) return;
-    view.dispatch({
-      effects: extraExtensionsCompartment.reconfigure(extraExtensions),
-    });
+    reconfigure(extraExtensionsCompartment.reconfigure(extraExtensions));
   });
 
   /// Build the write-side extension bundle. Inline edit bubbles
@@ -970,11 +988,11 @@
     if (!view) return;
     // Also dismiss any open bubble at the moment of the flip; a
     // stale handle held across a reconfigure can't be dismissed
-    // through the keymap anymore.
+    // through the keymap anymore. The dismissal updates the view, so
+    // the view reads its pending input first.
+    drainInput();
     closeActiveBubble();
-    view.dispatch({
-      effects: writeSideCompartment.reconfigure(writeSideExtensions(readonly)),
-    });
+    reconfigure(writeSideCompartment.reconfigure(writeSideExtensions(readonly)));
   });
 
   /// Scroll to a zero-based source line selected in the outline.

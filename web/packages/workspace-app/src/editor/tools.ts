@@ -11,7 +11,7 @@ import {
   foldedRanges,
   unfoldEffect,
 } from "@codemirror/language";
-import { RangeSetBuilder, type Extension } from "@codemirror/state";
+import { ChangeSet, RangeSetBuilder, type Extension } from "@codemirror/state";
 
 const trailingWhitespaceMark = Decoration.mark({
   class: "cm-trailing-whitespace",
@@ -53,19 +53,38 @@ export function trailingWhitespaceHighlight(): Extension {
   return [plugin] as Extension;
 }
 
+/// The runs of spaces and tabs that end a line of `text`, in order: what a
+/// strip deletes, and all it deletes. A line ends where a multiline end
+/// anchor matches, before "\n", "\r", U+2028 or U+2029, so a line that a
+/// separator splits loses the run before the separator too. The whitespace
+/// command, the save and `removeTrailingWhitespace` all strip by these
+/// ranges.
+export function trailingWhitespaceRanges(text: string): Array<{ from: number; to: number }> {
+  const ranges: Array<{ from: number; to: number }> = [];
+  const run = /[ \t]+$/gm;
+  for (let m = run.exec(text); m !== null; m = run.exec(text)) {
+    ranges.push({ from: m.index, to: m.index + m[0].length });
+  }
+  return ranges;
+}
+
 export function stripTrailingWhitespaceText(text: string): string {
-  return text.replace(/[ \t]+$/gm, "");
+  let out = "";
+  let at = 0;
+  for (const { from, to } of trailingWhitespaceRanges(text)) {
+    out += text.slice(at, from);
+    at = to;
+  }
+  return out + text.slice(at);
+}
+
+/// The strip of `text` as one change over it that only deletes.
+export function trailingWhitespaceChange(text: string): ChangeSet {
+  return ChangeSet.of(trailingWhitespaceRanges(text), text.length);
 }
 
 export function removeTrailingWhitespace(view: EditorView): boolean {
-  const changes: Array<{ from: number; to: number; insert: string }> = [];
-  const lineCount = view.state.doc.lines;
-  for (let n = 1; n <= lineCount; n++) {
-    const line = view.state.doc.line(n);
-    const match = /[ \t]+$/.exec(line.text);
-    if (!match) continue;
-    changes.push({ from: line.from + match.index, to: line.to, insert: "" });
-  }
+  const changes = trailingWhitespaceRanges(view.state.doc.toString());
   if (changes.length === 0) return false;
   view.dispatch({ changes });
   return true;

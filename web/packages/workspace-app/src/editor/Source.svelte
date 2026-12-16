@@ -8,8 +8,8 @@
   //   - theme: app theme flips (light <-> dark).
   //   - language: syntax-highlight toggle + per-tab path change.
 
-  import { onDestroy, onMount } from "svelte";
-  import { Compartment, EditorState, type Extension, Prec } from "@codemirror/state";
+  import { onDestroy, onMount, untrack } from "svelte";
+  import { Compartment, EditorState, type Extension, Prec, type StateEffect } from "@codemirror/state";
   import { EditorView, keymap, lineNumbers, placeholder } from "@codemirror/view";
   import {
     history,
@@ -36,6 +36,7 @@
   import { rightClickNoSelect } from "./right_click_no_select";
   import * as clip from "./clipboard";
   import { externalUrlAtCoords as resolveExternalUrlAtCoords } from "./external_links";
+  import { cmDrainInput } from "../state/replica/cmInput";
 
   // Editor density follows the user's line_spacing pref. Same hook
   // the Wysiwyg side uses, exposed here as a `data-density` attribute
@@ -245,6 +246,25 @@
     }
   }
 
+  /// Has the view read, now, the DOM input CodeMirror still holds: on
+  /// Android a composition's commit waits for the next frame. The host calls
+  /// it before a move of the tab, whose copy must hold that input. It reads
+  /// untracked, so an effect that drains does not come to follow the text
+  /// and caret the read writes.
+  export function drainInput(): void {
+    const v = view;
+    if (v) untrack(() => cmDrainInput(v));
+  }
+
+  /// Every view update throws away the DOM input CodeMirror has not read
+  /// yet, so a reconfigure, which nothing typed asked for, has the view read
+  /// it first.
+  function reconfigure(effects: StateEffect<unknown> | readonly StateEffect<unknown>[]): void {
+    if (!view) return;
+    drainInput();
+    view.dispatch({ effects });
+  }
+
   export function removeTrailingWhitespaceInEditor(): boolean {
     if (!view) return false;
     return removeTrailingWhitespace(view);
@@ -402,7 +422,7 @@
     if (!view || request !== languageRequest) return;
     if (target.key === lastLanguageKey) return;
     lastLanguageKey = target.key;
-    view.dispatch({ effects: language.reconfigure(target.extension) });
+    reconfigure(language.reconfigure(target.extension));
   }
 
   async function resolveLanguage(): Promise<{ extension: Extension; key: string }> {
@@ -466,6 +486,8 @@
   onDestroy(() => {
     for (const handle of focusFrames) cancelAnimationFrame(handle);
     focusFrames.clear();
+    // What the view has not read yet reaches the tab before the view goes.
+    drainInput();
     view?.destroy();
   });
 
@@ -488,6 +510,7 @@
   // theme flips.
   $effect(() => {
     if (!view) return;
+    drainInput();
     theme.reconfigure(view, effectiveHybridSurfaceTheme(surface));
   });
 
@@ -504,28 +527,26 @@
 
   $effect(() => {
     if (!view) return;
-    view.dispatch({
-      effects: trailingWhitespace.reconfigure(
+    reconfigure(
+      trailingWhitespace.reconfigure(
         highlightTrailingWhitespace ? trailingWhitespaceHighlight() : [],
       ),
-    });
+    );
+  });
+
+  // A tab that starts loading turns read-only here, possibly in the frame
+  // between an IME's commit and CodeMirror's read of it.
+  $effect(() => {
+    if (!view) return;
+    reconfigure([
+      editableCompartment.reconfigure(EditorView.editable.of(!readonly)),
+      readOnlyCompartment.reconfigure(EditorState.readOnly.of(readonly)),
+    ]);
   });
 
   $effect(() => {
     if (!view) return;
-    view.dispatch({
-      effects: [
-        editableCompartment.reconfigure(EditorView.editable.of(!readonly)),
-        readOnlyCompartment.reconfigure(EditorState.readOnly.of(readonly)),
-      ],
-    });
-  });
-
-  $effect(() => {
-    if (!view) return;
-    view.dispatch({
-      effects: extraExtensionsCompartment.reconfigure(extraExtensions),
-    });
+    reconfigure(extraExtensionsCompartment.reconfigure(extraExtensions));
   });
 </script>
 
