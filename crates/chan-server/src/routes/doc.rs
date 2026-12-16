@@ -508,6 +508,7 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::Resetting => "resetting",
         PushError::Removed => "removed",
         PushError::Moving => "moving",
+        PushError::NotRecorded => "not-recorded",
     }
 }
 
@@ -1092,6 +1093,7 @@ mod tests {
         assert_eq!(push_error_reason(&PushError::Resetting), "resetting");
         assert_eq!(push_error_reason(&PushError::Removed), "removed");
         assert_eq!(push_error_reason(&PushError::Moving), "moving");
+        assert_eq!(push_error_reason(&PushError::NotRecorded), "not-recorded");
     }
 
     #[test]
@@ -2513,15 +2515,72 @@ mod tests {
 
     #[test]
     fn recovery_persistence_stays_off_ack_path_and_never_rejects_mutation() {
-        let doc = include_str!("doc.rs");
         let scene = include_str!("scene.rs");
         let files = include_str!("files.rs");
         let ack_path_write = ["persist", "recovery"].join("_");
-        assert!(!doc.contains("\"recovery-write\""));
         assert!(!scene.contains("\"recovery-write\""));
-        assert!(!doc.contains(&ack_path_write));
         assert!(!scene.contains(&ack_path_write));
         assert!(!files.contains("persist document conflict resolution"));
         assert!(!files.contains("persist scene conflict resolution"));
+    }
+
+    /// A push the editor-session store cannot record is answered
+    /// `not-recorded` and its socket closed, and nothing of it is applied:
+    /// the session's text is the one before it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_push_the_store_cannot_record_is_refused_not_recorded_and_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        /// Gives the record directory its mode back, however the test ends.
+        struct Writable(std::path::PathBuf);
+        impl Drop for Writable {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let (_cfg, _root, state) = note_state();
+        let records = state
+            .try_workspace()
+            .unwrap()
+            .paths()
+            .editor_sessions
+            .join("v1/documents");
+        std::fs::create_dir_all(&records).unwrap();
+        let (address, server) = serve(state.clone()).await;
+        let (mut page, snapshot) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _writable = Writable(records.clone());
+        if std::fs::write(records.join("probe"), b"").is_ok() {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            server.abort();
+            return;
+        }
+        send_text(
+            &mut page,
+            format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+        )
+        .await;
+        let (_, answer, close) = answer_to_push(&mut page).await;
+        let text = state
+            .doc_sessions
+            .get("a.md")
+            .map(|session| session.http_read_view().content);
+        assert_eq!(
+            (
+                answer["type"].as_str(),
+                answer["reason"].as_str(),
+                close,
+                text.as_deref()
+            ),
+            (
+                Some("error"),
+                Some("not-recorded"),
+                Some((1008, "not-recorded".to_string())),
+                Some("one note\n")
+            ),
+            "(the answer, its reason, the close, the session's text): {answer}"
+        );
+        server.abort();
     }
 }

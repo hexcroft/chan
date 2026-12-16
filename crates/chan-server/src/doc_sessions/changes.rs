@@ -317,6 +317,17 @@ pub(crate) fn take_walk_counts() -> WalkCounts {
     WALK_COUNTS.with(std::cell::Cell::take)
 }
 
+/// Add `walked`, what a walk on another thread did for this thread's caller
+/// (a push's fold on the blocking pool), to this thread's counts.
+#[cfg(test)]
+pub(crate) fn add_walk_counts(walked: WalkCounts) {
+    count_walk(|counts| {
+        counts.scanned += walked.scanned;
+        counts.copied += walked.copied;
+        counts.allocations += walked.allocations;
+    });
+}
+
 #[cfg(test)]
 fn count_walk(count: impl FnOnce(&mut WalkCounts)) {
     WALK_COUNTS.with(|cell| {

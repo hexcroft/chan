@@ -18682,18 +18682,21 @@ mod text_safety_tests {
         let (other, _other_frames, _) = attach_page(&state, "e.md", "w-other").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
         let pushed_into = Arc::clone(&workspace);
+        // The hook runs on the blocking pool, where the push is driven to its
+        // end through the runtime's handle.
+        let runtime = tokio::runtime::Handle::current();
         let _push = at(
             &workspace.root().join("e.md"),
             Step::MovedAside,
             move || {
-                futures::FutureExt::now_or_never(other.push(
-                    Ok(&pushed_into),
-                    0,
-                    Some(&epoch),
-                    vec![update("other", json!([[0, "typed"]]))],
-                ))
-                .expect("a push answers in one poll")
-                .unwrap();
+                runtime
+                    .block_on(other.push(
+                        Ok(&pushed_into),
+                        0,
+                        Some(&epoch),
+                        vec![update("other", json!([[0, "typed"]]))],
+                    ))
+                    .unwrap();
             },
         );
 

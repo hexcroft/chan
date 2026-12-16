@@ -6557,7 +6557,8 @@ mod tests {
     /// an earlier edit is recorded, the latest reaches neither (a read-only
     /// folder and a read-only record directory). The workspace stays
     /// mounted, the session holds the latest edit, its attachment hears no
-    /// `closed`, and it takes the next edit.
+    /// `closed`, and it stays open to the next edit, which the read-only
+    /// record directory refuses as not recorded.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mounted_removal_keeps_a_document_live_while_its_text_is_in_neither_file_nor_record()
@@ -6593,8 +6594,8 @@ mod tests {
         let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
             || std::fs::write(records.join("probe"), b"").is_ok();
         attachment
-            .push(Ok(&workspace), 1, None, doc_edit(11, " latest"))
-            .await
+            .session()
+            .apply_replace("c1", "hello first latest")
             .expect("latest edit");
         drop(workspace);
 
@@ -6616,6 +6617,10 @@ mod tests {
                 doc_edit(18, "!"),
             )
             .await;
+        let after = state
+            .doc_sessions
+            .get("note.md")
+            .map(|session| session.http_read_view().content);
         mode(root.path(), 0o755);
         mode(&records, 0o755);
         if privileged {
@@ -6627,9 +6632,22 @@ mod tests {
             "the removal answered {removed:?}"
         );
         assert_eq!(
-            (held.as_deref(), mounted, closed, pushed.is_ok()),
-            (Some("hello first latest"), true, false, true),
-            "(the held text, mounted, closed, the next edit taken) after {removed:?}"
+            (
+                held.as_deref(),
+                mounted,
+                closed,
+                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded)),
+                after.as_deref()
+            ),
+            (
+                Some("hello first latest"),
+                true,
+                false,
+                true,
+                Some("hello first latest")
+            ),
+            "(the held text, mounted, closed, the next edit refused not-recorded by the \
+             read-only store, the text after it) after {removed:?}"
         );
     }
 
@@ -7228,7 +7246,8 @@ mod tests {
     /// A turn-off refuses before it closes anything while a document's text
     /// has reached neither its file nor its record, as a removal does: the
     /// workspace stays mounted, the session holds the latest edit, hears no
-    /// `closed`, and takes the next edit.
+    /// `closed`, and stays open to the next edit, which the read-only record
+    /// directory refuses as not recorded.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_turn_off_keeps_a_document_live_while_its_text_is_in_neither_file_nor_record() {
@@ -7259,8 +7278,8 @@ mod tests {
         let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
             || std::fs::write(records.join("probe"), b"").is_ok();
         attachment
-            .push(Ok(&workspace), 1, None, doc_edit(11, " latest"))
-            .await
+            .session()
+            .apply_replace("c1", "hello first latest")
             .expect("latest edit");
         drop(workspace);
 
@@ -7286,6 +7305,10 @@ mod tests {
                 doc_edit(18, "!"),
             )
             .await;
+        let after = state
+            .doc_sessions
+            .get("note.md")
+            .map(|session| session.http_read_view().content);
         mode(root.path(), 0o755);
         mode(&records, 0o755);
         if privileged {
@@ -7297,9 +7320,22 @@ mod tests {
             "the turn-off answered {closed:?}"
         );
         assert_eq!(
-            (held.as_deref(), mounted, heard, pushed.is_ok()),
-            (Some("hello first latest"), true, false, true),
-            "(the held text, mounted, closed, the next edit taken) after {closed:?}"
+            (
+                held.as_deref(),
+                mounted,
+                heard,
+                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded)),
+                after.as_deref()
+            ),
+            (
+                Some("hello first latest"),
+                true,
+                false,
+                true,
+                Some("hello first latest")
+            ),
+            "(the held text, mounted, closed, the next edit refused not-recorded by the \
+             read-only store, the text after it) after {closed:?}"
         );
     }
 
@@ -7432,8 +7468,8 @@ mod tests {
             let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
                 || std::fs::write(records.join("probe"), b"").is_ok();
             attachment
-                .push(Ok(&workspace), 0, None, doc_edit(5, " unkept"))
-                .await
+                .session()
+                .apply_replace("c1", "hello unkept")
                 .expect("edit");
             drop(workspace);
             Self {
@@ -7943,17 +7979,26 @@ mod tests {
         mode(&records, 0o555);
         let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
             || std::fs::write(records.join("probe"), b"").is_ok();
-        attachment
+        let view = attachment.session().http_read_view();
+        let answered = attachment
             .push(
                 match second.try_workspace() {
                     Ok(ref workspace) => Ok(workspace),
                     Err(e) => Err(e),
                 },
-                0,
+                view.authority_version,
                 None,
-                doc_edit(5, " new mount only copy"),
+                Vec::new(),
             )
-            .await
+            .await;
+        assert!(
+            answered.is_ok(),
+            "an empty push at the head, answered with no step and no I/O, shows the second \
+             mount neither frozen nor closed while the first close is suspended: {answered:?}"
+        );
+        attachment
+            .session()
+            .apply_replace("c1", &format!("{} new mount only copy", view.content))
             .expect("the second mount takes the edit");
 
         let closed = within("the first close's answer", first_close).await;
@@ -8300,14 +8345,12 @@ mod tests {
             }
             let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
                 || std::fs::write(records.join("probe"), b"").is_ok();
-            send_frame(
-                &mut socket,
-                serde_json::json!({
-                    "type": "push", "version": 0,
-                    "updates": [{"clientID": "c1", "changes": [5, [0, " unkept"]]}],
-                }),
-            )
-            .await;
+            state
+                .doc_sessions
+                .get("note.md")
+                .expect("the page's session")
+                .apply_replace("c1", "hello unkept")
+                .expect("edit");
             until("the pushed edit", || {
                 state
                     .doc_sessions

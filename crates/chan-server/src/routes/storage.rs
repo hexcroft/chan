@@ -2627,7 +2627,8 @@ mod tests {
     /// A workspace-mode reset closes every session, and keeps open one whose
     /// text reached neither its file nor its record (a read-only folder and a
     /// read-only record directory): that session stays in its registry with
-    /// its text, hears no `closed`, and takes the next edit.
+    /// its text, hears no `closed`, and stays open to the next edit, which
+    /// the read-only record directory refuses as not recorded.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_workspace_reset_keeps_a_session_whose_text_reached_neither_its_file_nor_its_record()
@@ -2647,9 +2648,7 @@ mod tests {
             client_id: "c1".into(),
             changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
         };
-        doc.push(Ok(&workspace), 0, None, vec![update(3, "Y")])
-            .await
-            .unwrap();
+        doc.session().apply_replace("c1", "oneY").unwrap();
         let records = workspace.paths().editor_sessions.join("v1/documents");
         std::fs::create_dir_all(&records).unwrap();
         drop(workspace);
@@ -2687,9 +2686,14 @@ mod tests {
             return;
         }
         assert_eq!(
-            (kept.as_deref(), closed, pushed.is_ok()),
+            (
+                kept.as_deref(),
+                closed,
+                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded))
+            ),
             (Some("oneY"), false, true),
-            "(the kept text, closed, the next edit taken) after {status}: {body}"
+            "(the kept text, closed, the next edit refused not-recorded by the read-only \
+             store) after {status}: {body}"
         );
     }
 

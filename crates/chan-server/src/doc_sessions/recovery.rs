@@ -42,7 +42,7 @@ use std::borrow::Cow;
 
 use chan_workspace::journal_frames::{self, End, FILE_LIMIT};
 use chan_workspace::sidecar_store::{
-    CopyAside, Outcome, StrictRead, RECOVERY_RECORDS, RECOVERY_SET_ASIDE,
+    AppendHandle, CopyAside, Outcome, StrictRead, RECOVERY_RECORDS, RECOVERY_SET_ASIDE,
 };
 use chan_workspace::{
     AtomicWriteKind, AtomicWriteSink, ChanError, RecoveredDraft, SidecarStore, Workspace,
@@ -1174,6 +1174,24 @@ pub(crate) fn remove_document_journal(workspace: &Workspace, path: &str) -> Outc
     }
 }
 
+/// Create `path`'s journal holding `first_bytes`, through the store's
+/// exclusive creation ([`SidecarStore::create_exclusive`]): a regular file at
+/// the journal's name is removed first, and the file made is durable before
+/// `Done`. Answers the handle that alone appends to it.
+pub(crate) fn create_document_journal(
+    workspace: &Workspace,
+    path: &str,
+    first_bytes: &[u8],
+) -> Outcome<AppendHandle> {
+    let reached = workspace
+        .editor_sessions()
+        .and_then(|store| Ok((store, journal_path(path)?)));
+    match reached {
+        Ok((store, rel)) => store.create_exclusive(&rel, first_bytes),
+        Err(error) => Outcome::NotDone(error),
+    }
+}
+
 /// Remove `path`'s journal, which the record just published beside it voids
 /// by naming another id. A removal that is not `Done` is logged and leaves
 /// it for a later load, which finds it void.
@@ -1841,6 +1859,19 @@ fn store_reported_in(store: &SidecarStore, record: &RecoveryRecord) -> Outcome<(
         Outcome::NotDone(error) => Outcome::NotDone(error),
         Outcome::Unknown(error) => Outcome::Unknown(error),
     }
+}
+
+/// Whether every document text within `write_budget` bytes is admitted
+/// ([`admits`]) under that budget, read from the constants alone: where two
+/// copies of such a text at JSON's worst escaping and the slack stay below
+/// the reader's limit, [`record_budget`] is not clamped and holds them in any
+/// shape. Past about 4 MiB of write budget it is clamped, and a text must be
+/// counted.
+pub(crate) fn admits_any_within(write_budget: u64) -> bool {
+    write_budget
+        .checked_mul(12)
+        .and_then(|copies| copies.checked_add(RECORD_SLACK))
+        .is_some_and(|bound| bound <= RECOVERY_RECORD_LIMIT)
 }
 
 /// Whether `record` serializes within [`record_budget`] of its write budget,

@@ -48,6 +48,8 @@ pub(crate) struct Intent {
 
 impl Intent {
     /// The intent to publish `text` as `version`'s text.
+    // The flush builds it from the text it is about to publish.
+    #[allow(dead_code)]
     pub(crate) fn of(version: u64, text: &str) -> Self {
         Self {
             version,
@@ -128,11 +130,15 @@ pub(crate) fn batch_frame(
 }
 
 /// The `intent` frame of `intent`.
+// The flush writes it before it publishes a file.
+#[allow(dead_code)]
 pub(crate) fn intent_frame(intent: &Intent) -> Result<Vec<u8>, FrameRefused> {
     encode(&Payload::Intent(intent.clone()))
 }
 
 /// The `cancel` frame withdrawing the intent for `version`.
+// The flush writes it when a publication it announced is not made.
+#[allow(dead_code)]
 pub(crate) fn cancel_frame(version: u64) -> Result<Vec<u8>, FrameRefused> {
     encode(&Payload::Cancel { version })
 }
@@ -173,8 +179,12 @@ pub(crate) struct Advanced {
 
 /// Advance a document's head (`text`, of UTF-16 length `len16`, at
 /// `version`) by one accepted batch: `updates` folded in order under
-/// `budget` with the applier a live push uses, all or nothing, each taking
-/// one version.
+/// `budget` with the applier, all or nothing, each taking one version. The
+/// one function a live push and a replay advance a head with.
+///
+/// Between two updates `go_on` is asked whether to go on, as
+/// [`changes::fold`] asks it; where it says no, nothing of the batch is
+/// answered (`None`). A push asks its deadline; a replay always goes on.
 ///
 /// A conflicted document's conflict names the head's version as its
 /// `authority_version`, so it follows the version this answers: a push into
@@ -185,16 +195,17 @@ pub(crate) fn advance(
     version: u64,
     updates: &[UpdateJson],
     budget: u64,
-) -> Result<Advanced, ApplyError> {
-    let text = match changes::fold(text, len16, updates, budget, || true)? {
+    go_on: impl FnMut() -> bool,
+) -> Result<Option<Advanced>, ApplyError> {
+    let text = match changes::fold(text, len16, updates, budget, go_on)? {
         Folded::Unchanged => Effect::Unchanged,
         Folded::Changed(applied) => Effect::Changed(applied),
-        Folded::Stopped => unreachable!("a fold that always goes on never stops"),
+        Folded::Stopped => return Ok(None),
     };
-    Ok(Advanced {
+    Ok(Some(Advanced {
         text,
         version: version.saturating_add(updates.len() as u64),
-    })
+    }))
 }
 
 /// What is known of the record a journal sits beside.
@@ -365,8 +376,16 @@ fn replay(frames: &[&[u8]], record: &RecordView<'_>, base: u64) -> Result<Head, 
                     Effect::Unchanged => (record.text, record.len16),
                     Effect::Changed(applied) => (applied.text.as_str(), applied.len16),
                 };
-                let advanced = advance(current, len16, version, &updates, record.write_budget)
-                    .map_err(|error| format!("the batch in frame {n} does not apply: {error}"))?;
+                let advanced = advance(
+                    current,
+                    len16,
+                    version,
+                    &updates,
+                    record.write_budget,
+                    || true,
+                )
+                .map_err(|error| format!("the batch in frame {n} does not apply: {error}"))?
+                .ok_or_else(|| format!("the batch in frame {n} was not folded"))?;
                 if let Effect::Changed(applied) = advanced.text {
                     text = Effect::Changed(applied);
                 }
@@ -546,8 +565,10 @@ mod tests {
             base,
             &updates,
             TEXT_WRITE_LIMIT,
+            || true,
         )
-        .expect("the changed batch applies");
+        .expect("the changed batch applies")
+        .expect("a fold that always goes on is answered");
         assert_eq!(advanced.version, 3);
         assert_eq!(sha256, Some(sha256_hex(TEXTS[2].as_bytes())));
 
@@ -753,7 +774,9 @@ mod tests {
         assert_eq!(read.version, 10);
         assert_eq!(read.conflict_version, Some(10));
 
-        let once = advance(view.text, view.len16, 7, &first, view.write_budget).expect("advance");
+        let once = advance(view.text, view.len16, 7, &first, view.write_budget, || true)
+            .expect("advance")
+            .expect("a fold that always goes on is answered");
         let Effect::Changed(applied) = once.text else {
             panic!("the first batch changes the text");
         };
@@ -763,8 +786,10 @@ mod tests {
             once.version,
             &second,
             view.write_budget,
+            || true,
         )
-        .expect("advance");
+        .expect("advance")
+        .expect("a fold that always goes on is answered");
         assert_eq!((once.version, twice.version), (8, read.version));
 
         view.conflicted = false;

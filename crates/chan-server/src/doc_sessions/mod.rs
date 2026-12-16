@@ -77,16 +77,13 @@
 pub mod changes;
 #[cfg(test)]
 pub(crate) mod held_cell;
-// Its callers are the open-time loader, which replays a record's journal, and
-// the push path, which appends to it.
-#[allow(dead_code)]
 mod journal;
 pub(crate) mod recovery;
 
 use crate::collab_sessions::CloseEnd;
 use chan_library::StopKind;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -118,10 +115,9 @@ use crate::self_writes::{
     check_write_preconditions_based, LiveAuthority, PathLook, SelfWrites, WritePreconditionError,
     WritePreconditions,
 };
+use crate::state::StateAccessError;
 use crate::state::WorkspaceCellLock;
-use changes::{
-    changeset_cost, ApplyError, ChangeSetJson, ChangedLines, DiffBudget, Folded, UpdateJson,
-};
+use changes::{changeset_cost, ApplyError, ChangeSetJson, ChangedLines, DiffBudget, UpdateJson};
 
 /// Update-log ring caps. Attached clients never need the log (their
 /// outboxes are lossless); it serves only `pull` requests and
@@ -150,6 +146,11 @@ type OffLockProbe = Box<dyn FnMut(&DocSession) + Send>;
 /// was set for, wherever that call is made.
 #[cfg(test)]
 type DiffHook = Box<dyn FnMut() + Send>;
+
+/// A test's hook on the release of a push's hold on its slot, called with
+/// the session's path.
+#[cfg(test)]
+type ReleaseHook = Box<dyn FnOnce(&str) + Send>;
 
 /// The diff hooks set, by client id. Tests run in parallel, so each names a
 /// client id of its own.
@@ -185,6 +186,11 @@ const CORROBORATE_AFTER: Duration = Duration::from_millis(300);
 /// `dirty_since`, the tick only bounds how late a flush can start.
 const FLUSH_TICK: Duration = Duration::from_millis(200);
 
+/// How long a push may take to be settled from the moment the route hands it
+/// over: committed with its answer queued, or refused. A step of the push is
+/// never taken as landed after it.
+const PUSH_RECORD_DEADLINE: Duration = Duration::from_millis(1500);
+
 /// Reserved synthetic-participant prefix. Client pushes carrying it
 /// are rejected so a peer can never impersonate the disk or HTTP
 /// reconcilers.
@@ -216,6 +222,9 @@ pub struct DocRegistry {
     build_gate: Mutex<Option<RecordGate>>,
     #[cfg(test)]
     read_gate: Mutex<Option<RecordGate>>,
+    /// The length of a push's deadline, which a test shortens.
+    #[cfg(test)]
+    push_deadline: Mutex<Duration>,
 }
 
 /// One live document: the authority text plus everything needed to
@@ -278,6 +287,79 @@ pub struct DocSession {
     resolve_gate: Mutex<Option<RecordGate>>,
     #[cfg(test)]
     file_write_gate: Mutex<Option<StoreGate>>,
+    #[cfg(test)]
+    push_hooks: PushHooks,
+}
+
+/// A test's hooks on a session's pushes.
+#[cfg(test)]
+#[derive(Default)]
+struct PushHooks {
+    /// Called by a push's job between two updates of its fold.
+    between_updates: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Holds the next push between its step's `Done` and its commit's state
+    /// lock.
+    commit: Mutex<Option<RecordGate>>,
+    /// Called with the path where the next push lets go of the slot.
+    released: Mutex<Option<ReleaseHook>>,
+    /// What the folds of pushes walked on the blocking pool, for the push to
+    /// hand to its caller's thread ([`changes::add_walk_counts`]).
+    walked: Mutex<changes::WalkCounts>,
+}
+
+#[cfg(test)]
+impl PushHooks {
+    fn between_updates(&self) {
+        if let Some(hook) = self
+            .between_updates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+        {
+            hook();
+        }
+    }
+
+    async fn wait_at_commit(&self) {
+        let gate = self
+            .commit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
+    }
+
+    fn at_release(&self, path: &str) -> AtRelease {
+        AtRelease(
+            self.released
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+                .map(|hook| (path.to_string(), hook)),
+        )
+    }
+
+    fn note_walked(&self, walked: changes::WalkCounts) {
+        let mut counts = self
+            .walked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        counts.scanned += walked.scanned;
+        counts.copied += walked.copied;
+        counts.allocations += walked.allocations;
+    }
+
+    fn take_walked(&self) -> changes::WalkCounts {
+        std::mem::take(
+            &mut *self
+                .walked
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        )
+    }
 }
 
 /// What a session knows of its pair in the editor-session store: the data of
@@ -316,8 +398,6 @@ struct RecordSlot {
     /// ([`empty_record`]), since a removal of a name that may be gone already
     /// proves nothing by itself.
     removal_issued: bool,
-    /// A file at the journal's name is void and its removal is owed.
-    journal_owed: bool,
 }
 
 /// What the store holds at a session's record name, as its slot knows it.
@@ -400,11 +480,13 @@ impl OnRecord {
 /// The journal of a slot's pair, which the slot always knows.
 enum SlotJournal {
     /// None of the record's: it was written under a new id, so any file at
-    /// the journal's name is void.
-    None,
+    /// the journal's name holds nothing the session needs. `owed` says a
+    /// file may be there, void or extending the record only by a step that
+    /// was never committed, and its removal is owed. A journal the slot
+    /// creates replaces whatever is at the name, which ends what is owed.
+    None { owed: bool },
     /// A journal this slot created and alone appends to, through its handle,
     /// with its bytes and batches so far. Closed by dropping it.
-    #[allow(dead_code)] // The push path creates and appends to it.
     Own {
         handle: AppendHandle,
         bytes: usize,
@@ -422,12 +504,11 @@ impl RecordSlot {
     fn absent() -> Self {
         Self {
             holds: Holds::Absent,
-            journal: SlotJournal::None,
+            journal: SlotJournal::None { owed: false },
             recorded_version: None,
             in_flight: false,
             fault: None,
             removal_issued: false,
-            journal_owed: false,
         }
     }
 
@@ -450,10 +531,9 @@ impl RecordSlot {
             journal: if foreign {
                 SlotJournal::Foreign
             } else {
-                SlotJournal::None
+                SlotJournal::None { owed: true }
             },
             recorded_version,
-            journal_owed: !foreign,
             ..Self::absent()
         }
     }
@@ -540,7 +620,7 @@ impl RecordSlot {
     /// settling of a step whose outcome nobody took.
     fn owes(&self, st: &DocState) -> bool {
         self.in_flight
-            || self.journal_owed
+            || self.journal_owed()
             || match &self.holds {
                 Holds::Unsettled => true,
                 Holds::Absent => st.session_state.is_dirty(),
@@ -551,7 +631,81 @@ impl RecordSlot {
     /// Whether the reaper may close the session: the slot is absent and
     /// settled, with nothing owed.
     fn reapable(&self) -> bool {
-        matches!(self.holds, Holds::Absent) && !self.in_flight && !self.journal_owed
+        matches!(self.holds, Holds::Absent) && !self.in_flight && !self.journal_owed()
+    }
+
+    /// Whether the removal of a file at the journal's name is owed.
+    fn journal_owed(&self) -> bool {
+        matches!(self.journal, SlotJournal::None { owed: true })
+    }
+
+    /// Whether the store may hold something other than what the slot knows:
+    /// a step whose outcome nobody settled, or one that was not known. The
+    /// slot's repair, a record step, settles it.
+    fn unsettled(&self) -> bool {
+        self.in_flight || matches!(self.holds, Holds::Unsettled)
+    }
+
+    /// Mark a push's step as issued, and answer the version the slot held
+    /// before it. The step carries text that is not committed, so from here
+    /// until its commit the store may hold that text and not the head: the
+    /// slot holds no version meanwhile, and a close judges the session
+    /// unrecorded. Unlike a rebase, which writes the committed state again.
+    fn issue_push(&mut self) -> Option<u64> {
+        self.in_flight = true;
+        self.recorded_version.take()
+    }
+
+    /// Take in what a push's step answered: a journal it created is the
+    /// slot's own, a frame it appended is counted, a record it published
+    /// replaces the pair, and a creation whose outcome is not known owes the
+    /// removal of whatever is at the journal's name. The step's error, where
+    /// it is not `Done`, is noted as a record step's is. A record step that
+    /// follows a creation whose outcome is not known is itself known only
+    /// where it is `Done`, whose new id voids that journal.
+    fn took(&mut self, ran: PushRan) -> Result<(), Missed> {
+        match ran {
+            PushRan::Appended { outcome, len } => match outcome {
+                Outcome::Done(()) => {
+                    if let SlotJournal::Own { bytes, batches, .. } = &mut self.journal {
+                        *bytes += len;
+                        *batches += 1;
+                    }
+                    Ok(())
+                }
+                Outcome::NotDone(error) => Err(Missed::NotDone(self.note(error))),
+                Outcome::Unknown(error) => Err(Missed::Unknown(self.note(error))),
+            },
+            PushRan::Created { handle, len } => {
+                self.journal = SlotJournal::Own {
+                    handle,
+                    bytes: len,
+                    batches: 1,
+                };
+                Ok(())
+            }
+            PushRan::Recorded {
+                wrote,
+                outcome,
+                creation_unknown,
+            } => {
+                if creation_unknown {
+                    self.journal = SlotJournal::None { owed: true };
+                }
+                match outcome {
+                    Outcome::Done(()) => {
+                        self.replaced(Holds::Recorded(wrote.recorded));
+                        Ok(())
+                    }
+                    Outcome::NotDone(error) if !creation_unknown => {
+                        Err(Missed::NotDone(self.note(error)))
+                    }
+                    Outcome::NotDone(error) | Outcome::Unknown(error) => {
+                        Err(Missed::Unknown(self.note(error)))
+                    }
+                }
+            }
+        }
     }
 
     /// Note `error` as the fault where none is noted yet, and answer its
@@ -581,10 +735,9 @@ impl RecordSlot {
     /// a publication or a removal that is `Done`. The old journal is void,
     /// its handle closed here, and its file's removal owed.
     fn replaced(&mut self, holds: Holds) {
-        if !matches!(self.journal, SlotJournal::None) {
-            self.journal_owed = true;
-        }
-        self.journal = SlotJournal::None;
+        self.journal = SlotJournal::None {
+            owed: !matches!(self.journal, SlotJournal::None { owed: false }),
+        };
         self.holds = holds;
         self.fault = None;
         self.removal_issued = false;
@@ -641,7 +794,7 @@ impl RecordSlot {
             Outcome::Done(()) => {
                 self.replaced(Holds::Absent);
                 self.recorded_version = None;
-                self.journal_owed = true;
+                self.journal = SlotJournal::None { owed: true };
                 Ok(())
             }
             Outcome::NotDone(error) => {
@@ -745,17 +898,26 @@ impl Plan {
 /// removed), since the file then holds everything the session does and a
 /// record would only be stale.
 fn record_of(path: &str, st: &DocState) -> Option<RecoveryRecord> {
-    let lifecycle = match &st.session_state {
-        SessionState::Clean | SessionState::Removed => return None,
-        SessionState::Dirty { .. } => RecoveryState::Dirty,
+    let lifecycle = lifecycle_of(&st.session_state)?;
+    Some(record_holding(
+        path,
+        st,
+        lifecycle,
+        st.text.clone(),
+        st.version,
+    ))
+}
+
+/// The lifecycle a record of a session in `state` says: `None` for a state
+/// with nothing unwritten (clean or removed).
+fn lifecycle_of(state: &SessionState) -> Option<RecoveryState> {
+    match state {
+        SessionState::Clean | SessionState::Removed => None,
+        SessionState::Dirty { .. } => Some(RecoveryState::Dirty),
         SessionState::Observing { dirty_since, .. } => {
-            if dirty_since.is_some() {
-                RecoveryState::Dirty
-            } else {
-                return None;
-            }
+            dirty_since.is_some().then_some(RecoveryState::Dirty)
         }
-        SessionState::Conflicted(conflict) => RecoveryState::Conflicted {
+        SessionState::Conflicted(conflict) => Some(RecoveryState::Conflicted {
             conflict: RecoveryConflict {
                 id: conflict.id.clone(),
                 baseline_version: conflict.baseline_version,
@@ -763,14 +925,26 @@ fn record_of(path: &str, st: &DocState) -> Option<RecoveryRecord> {
                 authority_version: conflict.authority_version,
                 disk_mtime_ns: conflict.disk_mtime_ns,
             },
-        },
-    };
-    Some(RecoveryRecord::new(
+        }),
+    }
+}
+
+/// The record of `path`'s session in `st`, in `lifecycle`, holding `text` at
+/// `version` as its authority over the state's baseline, naming no journal
+/// yet.
+fn record_holding(
+    path: &str,
+    st: &DocState,
+    lifecycle: RecoveryState,
+    text: String,
+    version: u64,
+) -> RecoveryRecord {
+    RecoveryRecord::new(
         RecoveryKind::Document,
         path.to_string(),
         RecoveryAuthority {
-            content: st.text.clone(),
-            version: st.version,
+            content: text,
+            version,
             write_budget: st.write_budget,
             flushed_mtime_ns: st.flushed_mtime_ns,
         },
@@ -781,7 +955,23 @@ fn record_of(path: &str, st: &DocState) -> Option<RecoveryRecord> {
             authority_version: st.baseline.authority_version,
         },
         lifecycle,
-    ))
+    )
+}
+
+/// The record of the head a push makes of `path`'s session in `st`, at
+/// `version`, under a new journal id: dirty, or in its conflict with the
+/// conflict's version following the head's, as the push's commit leaves the
+/// session ([`SessionState::mark_dirty`]). Its text is left empty for the
+/// push's job to fill.
+fn pushed_record(path: &str, st: &DocState, version: u64) -> RecoveryRecord {
+    let lifecycle = match lifecycle_of(&st.session_state) {
+        Some(RecoveryState::Conflicted { mut conflict }) => {
+            conflict.authority_version = version;
+            RecoveryState::Conflicted { conflict }
+        }
+        _ => RecoveryState::Dirty,
+    };
+    record_holding(path, st, lifecycle, String::new(), version).with_journal(journal::new_id())
 }
 
 /// The empty record of `path`: format 1, clean, the empty text at version 0
@@ -817,8 +1007,361 @@ fn empty_record(path: &str) -> RecoveryRecord {
 /// the slot owes anything, so a guard dropped with its step in flight is met
 /// by the flusher's next tick.
 struct SlotHeld {
+    /// What a test runs where a push lets go of the slot.
+    #[cfg(test)]
+    at_release: AtRelease,
     slot: tokio::sync::OwnedMutexGuard<RecordSlot>,
     session: Arc<DocSession>,
+}
+
+impl SlotHeld {
+    fn new(slot: tokio::sync::OwnedMutexGuard<RecordSlot>, session: Arc<DocSession>) -> Self {
+        Self {
+            #[cfg(test)]
+            at_release: AtRelease(None),
+            slot,
+            session,
+        }
+    }
+}
+
+/// A test's hook on the release of a push's hold on its slot, called with
+/// the session's path: a field of [`SlotHeld`] declared before its guard, so
+/// it runs after `SlotHeld`'s own drop and before the guard is released.
+#[cfg(test)]
+struct AtRelease(Option<(String, ReleaseHook)>);
+
+#[cfg(test)]
+impl Drop for AtRelease {
+    fn drop(&mut self) {
+        if let Some((path, hook)) = self.0.take() {
+            hook(&path);
+        }
+    }
+}
+
+/// Where a push's job is. The job moves it from `Queued` to `Preparing` to
+/// `Writing` to `Landed`, each only from the one before; the push moves it to
+/// `Abandoned` from whatever it holds, at its deadline or when it is dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobState {
+    Queued,
+    Preparing,
+    Writing,
+    Landed,
+    Abandoned,
+}
+
+/// The one atomic word a push and its job agree on the job's state through
+/// ([`JobState`]).
+struct JobWord(AtomicU8);
+
+impl JobWord {
+    const STATES: [JobState; 5] = [
+        JobState::Queued,
+        JobState::Preparing,
+        JobState::Writing,
+        JobState::Landed,
+        JobState::Abandoned,
+    ];
+
+    fn new() -> Self {
+        Self(AtomicU8::new(JobState::Queued as u8))
+    }
+
+    /// Move the word from `from` to `to`; false where it holds anything
+    /// else, as once the push abandoned the job.
+    fn advance(&self, from: JobState, to: JobState) -> bool {
+        self.0
+            .compare_exchange(from as u8, to as u8, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// Abandon the job, answering where it was.
+    fn abandon(&self) -> JobState {
+        let was = self.0.swap(JobState::Abandoned as u8, Ordering::SeqCst);
+        Self::STATES
+            .get(usize::from(was))
+            .copied()
+            .unwrap_or(JobState::Abandoned)
+    }
+}
+
+/// A push's hold on its job's word: dropped with the push, a push that ended
+/// or was cancelled abandons the job, so a job the pool starts later, or one
+/// still preparing, writes nothing.
+struct Abandon(Arc<JobWord>);
+
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
+
+/// What a push's job is given, read under the state lock with the slot held.
+struct PushJob {
+    held: SlotHeld,
+    workspace: Arc<Workspace>,
+    word: Arc<JobWord>,
+    deadline: Instant,
+    /// The head the batch is based on: its text, UTF-16 length and version,
+    /// and the session's write budget.
+    text: String,
+    len16: u64,
+    version: u64,
+    budget: u64,
+    updates: Vec<UpdateJson>,
+    /// Whether the pair is current for the head ([`RecordSlot::current`]).
+    current: bool,
+    /// The record of the next head, its text left for the job to fill
+    /// ([`pushed_record`]).
+    record: Box<RecoveryRecord>,
+}
+
+/// What a push's job ends with.
+enum JobEnd {
+    /// Nothing was written, and the push is refused for this reason.
+    Refused(SlotHeld, PushError),
+    /// The push abandoned the job before it landed; nobody reads this.
+    Abandoned,
+    /// The step ran and landed while the push waited.
+    Stepped(Box<Stepped>),
+}
+
+/// A push's step that landed: the guard, what the store answered, the
+/// version the slot held before the step and the head the batch makes.
+struct Stepped {
+    held: SlotHeld,
+    ran: PushRan,
+    before: Option<u64>,
+    /// The text the batch makes, where it changed the text.
+    text: Option<changes::Applied>,
+    updates: Vec<UpdateJson>,
+}
+
+/// The store I/O a push's job chose.
+enum PushStep {
+    /// Append the batch's frame to the slot's own journal.
+    Append(Vec<u8>),
+    /// Create the journal holding its first frame and the batch's; the
+    /// record step where that is not `Done`.
+    Create(Vec<u8>),
+    /// Publish the record of the next head under a new journal id.
+    Record,
+}
+
+/// What a push's step answered.
+enum PushRan {
+    /// The batch's frame appended to the slot's own journal.
+    Appended { outcome: Outcome<()>, len: usize },
+    /// The journal created holding `len` bytes: its first frame and the
+    /// batch's.
+    Created { handle: AppendHandle, len: usize },
+    /// The record of the next head published; `creation_unknown` where it
+    /// follows a creation of the journal whose outcome is not known.
+    Recorded {
+        wrote: Wrote,
+        outcome: Outcome<()>,
+        creation_unknown: bool,
+    },
+}
+
+/// How a push's step that is not `Done` ended, with its error.
+enum Missed {
+    /// Nothing of the step reached the store.
+    NotDone(String),
+    /// The store may hold some or all of it.
+    Unknown(String),
+}
+
+impl PushJob {
+    /// Steps 5a to 5f of a push ([`DocAttachHandle::push`]): advance the head
+    /// by the batch, admit the next text, choose the step and build its
+    /// bytes, then run it, each stage only while the push still waits for
+    /// it. Blocking; it waits for no lock.
+    fn run(self) -> JobEnd {
+        let Self {
+            mut held,
+            workspace,
+            word,
+            deadline,
+            text,
+            len16,
+            version,
+            budget,
+            updates,
+            current,
+            mut record,
+        } = self;
+        if !word.advance(JobState::Queued, JobState::Preparing) {
+            return JobEnd::Abandoned;
+        }
+        #[cfg(test)]
+        changes::take_walk_counts();
+        let advanced = journal::advance(&text, len16, version, &updates, budget, || {
+            #[cfg(test)]
+            held.session.push_hooks.between_updates();
+            Instant::now() < deadline
+        });
+        #[cfg(test)]
+        held.session
+            .push_hooks
+            .note_walked(changes::take_walk_counts());
+        let mut next = match advanced {
+            Ok(Some(advanced)) => match advanced.text {
+                changes::Effect::Unchanged => None,
+                changes::Effect::Changed(applied) => Some(applied),
+            },
+            Ok(None) => return JobEnd::Refused(held, PushError::NotRecorded),
+            Err(error) => return JobEnd::Refused(held, PushError::Apply(error)),
+        };
+        let next_text = next.as_ref().map_or(text.as_str(), |applied| &applied.text);
+        if !recovery::admits_any_within(budget) && !admitted(&held.session.path, budget, next_text)
+        {
+            let bytes = next_text.len() as u64;
+            return JobEnd::Refused(
+                held,
+                PushError::Apply(ApplyError::DocTooLarge {
+                    bytes,
+                    limit: budget,
+                }),
+            );
+        }
+        let step = choose_step(&held.slot, current, version, &updates, next_text);
+        if Instant::now() >= deadline {
+            return JobEnd::Refused(held, PushError::NotRecorded);
+        }
+        if !word.advance(JobState::Preparing, JobState::Writing) {
+            return JobEnd::Abandoned;
+        }
+        let before = held.slot.issue_push();
+        let path = held.session.path.clone();
+        let ran = match step {
+            PushStep::Append(frame) => PushRan::Appended {
+                outcome: match &mut held.slot.journal {
+                    SlotJournal::Own { handle, .. } => handle.append(&frame),
+                    _ => Outcome::NotDone(ChanError::Io(
+                        "the slot holds no journal of its own".into(),
+                    )),
+                },
+                len: frame.len(),
+            },
+            PushStep::Create(first) => {
+                match recovery::create_document_journal(&workspace, &path, &first) {
+                    Outcome::Done(handle) => PushRan::Created {
+                        handle,
+                        len: first.len(),
+                    },
+                    failed => {
+                        let creation_unknown = matches!(failed, Outcome::Unknown(_));
+                        if let Outcome::NotDone(error) | Outcome::Unknown(error) = failed {
+                            tracing::debug!(
+                                path,
+                                %error,
+                                "a document's journal was not created; its record is written"
+                            );
+                        }
+                        let (wrote, outcome) =
+                            publish_pushed(&workspace, &mut record, &mut next, text);
+                        PushRan::Recorded {
+                            wrote,
+                            outcome,
+                            creation_unknown,
+                        }
+                    }
+                }
+            }
+            PushStep::Record => {
+                let (wrote, outcome) = publish_pushed(&workspace, &mut record, &mut next, text);
+                PushRan::Recorded {
+                    wrote,
+                    outcome,
+                    creation_unknown: false,
+                }
+            }
+        };
+        if !word.advance(JobState::Writing, JobState::Landed) {
+            // The push stopped waiting: what the store holds is not known to
+            // it. `in_flight` stays set as the guard goes, so the next holder
+            // of the slot takes the pair as unsettled; a journal this step
+            // may have created holds nothing the session needs.
+            if matches!(
+                ran,
+                PushRan::Created { .. }
+                    | PushRan::Recorded {
+                        creation_unknown: true,
+                        ..
+                    }
+            ) {
+                held.slot.journal = SlotJournal::None { owed: true };
+            }
+            return JobEnd::Abandoned;
+        }
+        JobEnd::Stepped(Box::new(Stepped {
+            held,
+            ran,
+            before,
+            text: next,
+            updates,
+        }))
+    }
+}
+
+/// The step a push takes over `slot` (step 5d): a delta where the pair is
+/// current, the journal is the slot's own or none exists yet, and the
+/// batch's frame fits the journal's bounds ([`journal::fits`]), appended or
+/// in a new journal of the record's id; else the record step. Builds the
+/// frame, which hashes `next_text` within [`journal::HASHED_TEXT_LIMIT`].
+fn choose_step(
+    slot: &RecordSlot,
+    current: bool,
+    version: u64,
+    updates: &[UpdateJson],
+    next_text: &str,
+) -> PushStep {
+    if !current || matches!(slot.journal, SlotJournal::Foreign) {
+        return PushStep::Record;
+    }
+    let Ok(frame) = journal::batch_frame(version, updates, next_text) else {
+        return PushStep::Record;
+    };
+    match (&slot.journal, &slot.holds) {
+        (SlotJournal::Own { bytes, batches, .. }, _)
+            if journal::fits(*bytes, *batches, frame.len()) =>
+        {
+            PushStep::Append(frame)
+        }
+        (SlotJournal::None { .. }, Holds::Recorded(Recorded { id: Some(id), .. })) => {
+            match journal::start(id, version) {
+                Ok(mut first) if journal::fits(first.len(), 0, frame.len()) => {
+                    first.extend(frame);
+                    PushStep::Create(first)
+                }
+                _ => PushStep::Record,
+            }
+        }
+        _ => PushStep::Record,
+    }
+}
+
+/// Publish `record`, the record of the head a push makes, holding that head's
+/// text: `next`'s where the batch changed the text, else `head`. The text is
+/// moved into the record and back once the store has answered.
+fn publish_pushed(
+    workspace: &Workspace,
+    record: &mut RecoveryRecord,
+    next: &mut Option<changes::Applied>,
+    head: String,
+) -> (Wrote, Outcome<()>) {
+    record.authority.content = match next {
+        Some(applied) => std::mem::take(&mut applied.text),
+        None => head,
+    };
+    let outcome = recovery::store_reported(workspace, record);
+    if let Some(applied) = next {
+        applied.text = std::mem::take(&mut record.authority.content);
+    }
+    (Wrote::of(record), outcome)
 }
 
 impl Drop for SlotHeld {
@@ -1236,7 +1779,7 @@ pub enum AttachError {
 /// A push the route must answer with an `error` frame and close the
 /// attachment. A stale base version is NOT an error (the session
 /// answers `push-stale` itself). Every variant refuses the batch whole:
-/// nothing of it is applied, logged or fanned.
+/// nothing of it is committed, logged or fanned.
 #[derive(Debug, thiserror::Error)]
 pub enum PushError {
     #[error("reserved client id {0:?}")]
@@ -1269,6 +1812,13 @@ pub enum PushError {
     /// one where the file went.
     #[error("the file is being moved; the edit was not applied and is sent again later")]
     Moving,
+    /// The push was not recorded in the editor-session store by its deadline,
+    /// or what the store holds of it is not known, so it was not committed.
+    /// Unlike every other refusal it may follow a step's I/O, and the store
+    /// may hold the push: the page keeps its batch, dials again and judges it
+    /// by what the server then holds.
+    #[error("the edit was not recorded, so it was not applied")]
+    NotRecorded,
 }
 
 /// Where a reconnecting client asks to resume: the version it has
@@ -1635,6 +2185,8 @@ impl DocSession {
             resolve_gate: Mutex::new(None),
             #[cfg(test)]
             file_write_gate: Mutex::new(None),
+            #[cfg(test)]
+            push_hooks: PushHooks::default(),
         }
     }
 
@@ -1965,6 +2517,8 @@ impl DocSession {
             resolve_gate: Mutex::new(None),
             #[cfg(test)]
             file_write_gate: Mutex::new(None),
+            #[cfg(test)]
+            push_hooks: PushHooks::default(),
         }
     }
 
@@ -2041,12 +2595,27 @@ impl DocSession {
         workspace: &Arc<Workspace>,
         recording: Recording,
     ) -> Result<(), String> {
-        let mut held = SlotHeld {
-            slot: Arc::clone(&self.record_slot).lock_owned().await,
-            session: Arc::clone(self),
-        };
+        let held = SlotHeld::new(
+            Arc::clone(&self.record_slot).lock_owned().await,
+            Arc::clone(self),
+        );
+        self.step_held(held, workspace, recording).await.1
+    }
+
+    /// The record step under `held`, a guard on this session's slot its
+    /// caller holds: all [`Self::record_step`] does once it has the guard. A
+    /// push repairs an unsettled slot with it under the guard it already
+    /// holds. Gives the guard back with the step's result, or none where a
+    /// blocking job that owned it failed; a caller dropped meanwhile leaves
+    /// the guard with the job, as the record step does.
+    async fn step_held(
+        self: &Arc<Self>,
+        mut held: SlotHeld,
+        workspace: &Arc<Workspace>,
+        recording: Recording,
+    ) -> (Option<SlotHeld>, Result<(), String>) {
         if self.closed.load(Ordering::SeqCst) {
-            return Ok(());
+            return (Some(held), Ok(()));
         }
         if std::mem::take(&mut held.slot.in_flight) {
             held.slot.holds = Holds::Unsettled;
@@ -2083,7 +2652,12 @@ impl DocSession {
                     ran
                 }
                 // The guard went with the job, `in_flight` still set.
-                Err(error) => return Err(format!("document recovery write task failed: {error}")),
+                Err(error) => {
+                    return (
+                        None,
+                        Err(format!("document recovery write task failed: {error}")),
+                    )
+                }
             };
             stepped = held.slot.settle(ran, before);
             if let Err(error) = &stepped {
@@ -2095,10 +2669,10 @@ impl DocSession {
                 );
             }
         }
-        if held.slot.journal_owed {
-            self.remove_owed_journal(held, workspace).await;
+        if held.slot.journal_owed() {
+            return (self.remove_owed_journal(held, workspace).await, stepped);
         }
-        stepped
+        (Some(held), stepped)
     }
 
     /// What a record step of this session does, as `recording` says and the
@@ -2129,12 +2703,19 @@ impl DocSession {
         })
     }
 
-    /// Remove the void journal `held`'s slot owes, in a blocking job that
-    /// owns the guard. A removal that is not `Done` stays owed for the
-    /// flusher's next tick and is logged; it fails no caller and leaves the
-    /// slot's fault as it is, since it is cleanup, not a publication or a
-    /// removal of the record.
-    async fn remove_owed_journal(&self, held: SlotHeld, workspace: &Arc<Workspace>) {
+    /// Remove the file at the journal's name that `held`'s slot owes, in a
+    /// blocking job that owns the guard, and give the guard back, unless the
+    /// job failed. A removal that is not `Done` stays owed for the flusher's
+    /// next tick and is logged; it fails no caller and leaves the slot's
+    /// fault as it is, since it is cleanup, not a publication or a removal of
+    /// the record. Only a slot with no journal of its own or foreign owes one
+    /// ([`SlotJournal::None`]), so a journal the slot appends to is never
+    /// removed here.
+    async fn remove_owed_journal(
+        &self,
+        held: SlotHeld,
+        workspace: &Arc<Workspace>,
+    ) -> Option<SlotHeld> {
         let (ws, path) = (Arc::clone(workspace), self.path.clone());
         let removed = tokio::task::spawn_blocking(move || {
             let removed = recovery::remove_document_journal(&ws, &path);
@@ -2142,16 +2723,21 @@ impl DocSession {
         })
         .await;
         match removed {
-            Ok((mut held, Outcome::Done(()))) => held.slot.journal_owed = false,
-            Ok((_held, Outcome::NotDone(error) | Outcome::Unknown(error))) => {
+            Ok((mut held, Outcome::Done(()))) => {
+                held.slot.journal = SlotJournal::None { owed: false };
+                Some(held)
+            }
+            Ok((held, Outcome::NotDone(error) | Outcome::Unknown(error))) => {
                 tracing::warn!(
                     path = self.path,
                     %error,
                     "a document's void journal could not be removed; left for the next tick"
                 );
+                Some(held)
             }
             Err(error) => {
                 tracing::warn!(path = self.path, %error, "a document's journal removal task failed");
+                None
             }
         }
     }
@@ -2209,6 +2795,40 @@ impl DocSession {
             .store_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    /// Call `hook` in the job of each of this session's pushes, from now on,
+    /// between two updates of the batch's fold.
+    #[cfg(test)]
+    pub(crate) fn test_between_push_updates(&self, hook: impl FnMut() + Send + 'static) {
+        *self
+            .push_hooks
+            .between_updates
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Hold this session's next push whose step is `Done` at its gate, once
+    /// its job's result is back and before the state lock of its commit.
+    #[cfg(test)]
+    pub(crate) fn test_hold_next_push_commit(&self, gate: RecordGate) {
+        *self
+            .push_hooks
+            .commit
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(gate);
+    }
+
+    /// Call `hook` with this session's path where its next push lets go of
+    /// the slot: once `SlotHeld`'s own drop has run and before the guard is
+    /// released, whichever way the push ends.
+    #[cfg(test)]
+    pub(crate) fn test_on_next_push_release(&self, hook: impl FnOnce(&str) + Send + 'static) {
+        *self
+            .push_hooks
+            .released
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
     }
 
     /// Hold this session's next write of its file inside the blocking job
@@ -3548,13 +4168,14 @@ impl DocAttachHandle {
         self.frames.take().expect("doc attach frames taken twice")
     }
 
-    /// Version-gated batch push. A base-version mismatch is answered
-    /// with `push-stale` on this attachment's own stream and returns
-    /// Ok. On success the committed updates fan to every attachment
-    /// (sender included), then `push-ok` to the sender, both enqueued
-    /// under the same lock. An Err means the route should answer an
-    /// `error` frame and drop this attachment; the authority text is
-    /// untouched (the batch is all-or-nothing).
+    /// Version-gated batch push, recorded in the editor-session store before
+    /// it is committed. A base-version mismatch is answered with
+    /// `push-stale` on this attachment's own stream and returns Ok. A batch
+    /// commits only once its step is `Done`: then its updates fan to every
+    /// attachment (sender included) and `push-ok` follows to the sender,
+    /// both queued under the state lock of the commit. An Err means the route
+    /// should answer an `error` frame and drop this attachment; nothing of
+    /// the batch is committed.
     ///
     /// `epoch` is the id of the session object the client read
     /// `base_version` from, when it names one. Another object's id is
@@ -3564,17 +4185,48 @@ impl DocAttachHandle {
     /// holds the session ([`PushError::Moving`]).
     ///
     /// The first argument is what `AppState::try_workspace` answered for
-    /// this push.
+    /// this push: a cell held by a reset or an import refuses it as
+    /// [`PushError::Resetting`], and no workspace as
+    /// [`PushError::NotRecorded`], before any wait.
+    ///
+    /// The push is settled within [`PUSH_RECORD_DEADLINE`] of its call, every
+    /// wait bounded by that one instant, in this order:
+    ///
+    /// 1. The reserved client ids, then, under the state lock alone, a
+    ///    close, a freeze, another object, a move's mark and the removed
+    ///    state, each refused by its own reason before any wait.
+    /// 2. The record slot, awaited until the deadline; then the checks of 1
+    ///    again under the slot.
+    /// 3. An unsettled slot is repaired first ([`DocSession::step_held`]),
+    ///    within the deadline; the push's own step starts only once that is
+    ///    `Done`.
+    /// 4. Under the state lock: the checks of 1 again, `push-stale`, a
+    ///    `push-ok` with no step for no updates, and the read of the head.
+    /// 5. A job on the blocking pool, with the slot's guard, advances the
+    ///    head by the batch, admits the next text, chooses the step (a delta
+    ///    in the journal or the record of the next head) and runs it,
+    ///    each stage only while the push still waits for it.
+    /// 6. The push waits for the job until the deadline, then abandons it.
+    /// 7. A step that is `Done` commits under the state lock, once the checks
+    ///    of 1 hold again, the head is the one the step was built on and the
+    ///    deadline has not passed; else nothing commits, the slot is
+    ///    unsettled, and the push is refused [`PushError::NotRecorded`].
+    ///
+    /// Once a step's I/O began, the only refusal is
+    /// [`PushError::NotRecorded`]: the store may hold the push, and every
+    /// other reason tells the page that nothing of it was applied.
+    ///
     /// Ok carries the position of the answer (`push-ok` or `push-stale`) in
     /// this attachment's outbox: the number of frames queued to it from its
     /// registration up to and including that answer.
     pub async fn push(
         &self,
-        _workspace: Result<&Arc<Workspace>, crate::state::StateAccessError>,
+        workspace: Result<&Arc<Workspace>, StateAccessError>,
         base_version: u64,
         epoch: Option<&str>,
         updates: Vec<UpdateJson>,
     ) -> Result<u64, PushError> {
+        let deadline = Instant::now() + self.registry.push_deadline();
         // The changes are already grammar-checked (UpdateJson carries a
         // typed ChangeSetJson from frame decode); only the reserved
         // synthetic-participant ids are ours to police.
@@ -3583,79 +4235,228 @@ impl DocAttachHandle {
                 return Err(PushError::ReservedClientId(update.client_id.clone()));
             }
         }
-
-        let mut st = self.session.lock_state();
-        if self.session.closed.load(Ordering::Relaxed) {
-            return Err(PushError::Closed);
-        }
-        if self.registry.freezes.held() {
-            return Err(PushError::Resetting);
-        }
-        if epoch.is_some_and(|named| named != self.session.epoch) {
-            return Err(PushError::WrongEpoch);
-        }
-        // A move holds the session: the page dials again, and its attach
-        // waits for the move and meets the session it left.
-        if st.move_mark.is_some() {
-            return Err(PushError::Moving);
-        }
-        // A removed session takes no edit, whatever version the push names:
-        // a stale answer would have the page rebase and send it again into
-        // the same refusal.
-        if matches!(st.session_state, SessionState::Removed) {
-            return Err(PushError::Removed);
-        }
-        if st.version != base_version {
-            let frame = serialize(&ServerFrame::PushStale {
-                version: st.version,
-                epoch: self.session.epoch.clone(),
-            });
-            st.send_to(self.attach_id, frame);
-            return Ok(self.queued.load(Ordering::Relaxed));
-        }
-
-        // All-or-nothing: fold the whole batch over the authority text, which
-        // an update that changes nothing neither reads nor copies; only then
-        // commit.
-        let changed = match changes::fold(&st.text, st.len16, &updates, st.write_budget, || true)? {
-            Folded::Unchanged => None,
-            Folded::Changed(applied) => Some(applied),
-            Folded::Stopped => unreachable!("a fold that always goes on never stops"),
+        self.check(epoch)?;
+        let workspace = match workspace {
+            Ok(workspace) => Arc::clone(workspace),
+            Err(StateAccessError::Busy) => return Err(PushError::Resetting),
+            Err(StateAccessError::Missing | StateAccessError::Reopening) => {
+                return Err(self.not_recorded("no workspace is open", None));
+            }
         };
 
+        let slot = Arc::clone(&self.session.record_slot).lock_owned();
+        let Ok(slot) = tokio::time::timeout_at(deadline.into(), slot).await else {
+            return Err(self.not_recorded("the record slot was not free by the deadline", None));
+        };
+        let mut held = SlotHeld::new(slot, Arc::clone(&self.session));
+        #[cfg(test)]
+        {
+            held.at_release = self.session.push_hooks.at_release(&self.session.path);
+        }
+        self.check(epoch)?;
+        if held.slot.unsettled() {
+            let repair = self.session.step_held(held, &workspace, Recording::Owed);
+            held = match tokio::time::timeout_at(deadline.into(), repair).await {
+                Ok((Some(held), Ok(()))) if !held.slot.unsettled() => held,
+                Ok((Some(held), _)) => {
+                    let fault = held.slot.fault.clone();
+                    return Err(self.not_recorded("the pair's repair is not done", fault));
+                }
+                Ok((None, _)) => {
+                    return Err(self.not_recorded("the pair's repair failed", None));
+                }
+                Err(_) => {
+                    return Err(
+                        self.not_recorded("the pair was not repaired by the deadline", None)
+                    );
+                }
+            };
+        }
+
+        let word = Arc::new(JobWord::new());
+        let job = {
+            let st = self.session.lock_state();
+            if let Some(refused) = self.refusal(&st, epoch) {
+                return Err(refused);
+            }
+            if st.version != base_version {
+                let frame = serialize(&ServerFrame::PushStale {
+                    version: st.version,
+                    epoch: self.session.epoch.clone(),
+                });
+                st.send_to(self.attach_id, frame);
+                return Ok(self.queued.load(Ordering::Relaxed));
+            }
+            if updates.is_empty() {
+                let ok = serialize(&ServerFrame::PushOk {
+                    version: st.version,
+                    epoch: self.session.epoch.clone(),
+                });
+                st.send_to(self.attach_id, ok);
+                return Ok(self.queued.load(Ordering::Relaxed));
+            }
+            let next = st.version.saturating_add(updates.len() as u64);
+            PushJob {
+                current: held.slot.current(&st),
+                record: Box::new(pushed_record(&self.session.path, &st, next)),
+                text: st.text.clone(),
+                len16: st.len16,
+                version: st.version,
+                budget: st.write_budget,
+                updates,
+                held,
+                workspace,
+                word: Arc::clone(&word),
+                deadline,
+            }
+        };
+        let version = job.version;
+        let _abandon = Abandon(Arc::clone(&word));
+        let mut running = tokio::task::spawn_blocking(move || job.run());
+        let end = match tokio::time::timeout_at(deadline.into(), &mut running).await {
+            Ok(end) => end,
+            Err(_) => {
+                if word.abandon() != JobState::Landed {
+                    return Err(self.not_recorded("the step did not land by the deadline", None));
+                }
+                // It landed as the deadline came: its end is on its way, and
+                // the commit's clock refuses it below.
+                running.await
+            }
+        };
+        #[cfg(test)]
+        changes::add_walk_counts(self.session.push_hooks.take_walked());
+        let stepped = match end {
+            Ok(JobEnd::Stepped(stepped)) => *stepped,
+            Ok(JobEnd::Refused(held, PushError::NotRecorded)) => {
+                let fault = held.slot.fault.clone();
+                return Err(self.not_recorded("the step was not ready by the deadline", fault));
+            }
+            Ok(JobEnd::Refused(_, refused)) => return Err(refused),
+            Ok(JobEnd::Abandoned) => {
+                return Err(self.not_recorded("the step was abandoned", None));
+            }
+            Err(error) => {
+                return Err(self.not_recorded(&format!("the push's job failed: {error}"), None));
+            }
+        };
+        let Stepped {
+            mut held,
+            ran,
+            before,
+            text,
+            updates,
+        } = stepped;
+        match held.slot.took(ran) {
+            Ok(()) => {}
+            Err(Missed::NotDone(error)) => {
+                held.slot.in_flight = false;
+                held.slot.recorded_version = before;
+                let fault = held.slot.fault.clone();
+                return Err(self.not_recorded(&error, fault));
+            }
+            Err(Missed::Unknown(error)) => {
+                held.slot.holds = Holds::Unsettled;
+                let fault = held.slot.fault.clone();
+                return Err(self.not_recorded(&error, fault));
+            }
+        }
+
+        #[cfg(test)]
+        self.session.push_hooks.wait_at_commit().await;
+        let mut st = self.session.lock_state();
+        if self.refusal(&st, epoch).is_some() || st.version != version || Instant::now() >= deadline
+        {
+            // The step is in the store and the push is not committed.
+            held.slot.holds = Holds::Unsettled;
+            drop(st);
+            let fault = held.slot.fault.clone();
+            return Err(self.not_recorded(
+                "the step landed once the session moved on or the deadline passed",
+                fault,
+            ));
+        }
         // Every update takes its version and its log entry, one that changes
         // nothing included; the text is replaced only when one changed it.
-        if !updates.is_empty() {
-            let base = st.version;
-            if let Some(applied) = changed {
-                st.text = applied.text;
-                st.len16 = applied.len16;
-            }
-            let entries: Vec<Arc<LoggedUpdate>> = updates
-                .into_iter()
-                .map(|update| {
-                    let cost = changeset_cost(&update.changes) + update.client_id.len();
-                    Arc::new(LoggedUpdate {
-                        client_id: update.client_id,
-                        changes: update.changes,
-                        cost,
-                    })
-                })
-                .collect();
-            let frame = updates_frame(&self.session.epoch, base, entries.iter());
-            for entry in entries {
-                st.append_log(entry);
-            }
-            st.mark_dirty();
-            st.recovery_pending = true;
-            st.fan(&frame);
+        let base = st.version;
+        if let Some(applied) = text {
+            st.text = applied.text;
+            st.len16 = applied.len16;
         }
+        let entries: Vec<Arc<LoggedUpdate>> = updates
+            .into_iter()
+            .map(|update| {
+                let cost = changeset_cost(&update.changes) + update.client_id.len();
+                Arc::new(LoggedUpdate {
+                    client_id: update.client_id,
+                    changes: update.changes,
+                    cost,
+                })
+            })
+            .collect();
+        let frame = updates_frame(&self.session.epoch, base, entries.iter());
+        for entry in entries {
+            st.append_log(entry);
+        }
+        st.mark_dirty();
+        st.fan(&frame);
+        held.slot.in_flight = false;
+        held.slot.recorded_version = Some(st.version);
         let ok = serialize(&ServerFrame::PushOk {
             version: st.version,
             epoch: self.session.epoch.clone(),
         });
         st.send_to(self.attach_id, ok);
-        Ok(self.queued.load(Ordering::Relaxed))
+        let position = self.queued.load(Ordering::Relaxed);
+        drop(st);
+        drop(held);
+        Ok(position)
+    }
+
+    /// Refuse this push by what the session's state holds now, read under
+    /// the state lock ([`Self::refusal`]).
+    fn check(&self, epoch: Option<&str>) -> Result<(), PushError> {
+        let st = self.session.lock_state();
+        self.refusal(&st, epoch).map_or(Ok(()), Err)
+    }
+
+    /// What refuses a push into the session as `st` holds it, in this order:
+    /// a close, the registry's freeze, another session object, a move's mark
+    /// and the removed state. Read under the state lock.
+    fn refusal(&self, st: &DocState, epoch: Option<&str>) -> Option<PushError> {
+        if self.session.closed.load(Ordering::Relaxed) {
+            return Some(PushError::Closed);
+        }
+        if self.registry.freezes.held() {
+            return Some(PushError::Resetting);
+        }
+        if epoch.is_some_and(|named| named != self.session.epoch) {
+            return Some(PushError::WrongEpoch);
+        }
+        // A move holds the session: the page dials again, and its attach
+        // waits for the move and meets the session it left.
+        if st.move_mark.is_some() {
+            return Some(PushError::Moving);
+        }
+        // A removed session takes no edit, whatever version the push names:
+        // a stale answer would have the page rebase and send it again into
+        // the same refusal.
+        if matches!(st.session_state, SessionState::Removed) {
+            return Some(PushError::Removed);
+        }
+        None
+    }
+
+    /// Refuse this push as not recorded, logging `why` with the first error
+    /// the slot noted since its last publication or removal that was `Done`.
+    fn not_recorded(&self, why: &str, fault: Option<String>) -> PushError {
+        tracing::warn!(
+            path = self.session.path,
+            why,
+            fault = fault.as_deref(),
+            "a push was not recorded and is refused"
+        );
+        PushError::NotRecorded
     }
 
     /// Explicit catch-up: inside the log answers the missing updates,
@@ -4346,7 +5147,30 @@ impl DocRegistry {
             build_gate: Mutex::new(None),
             #[cfg(test)]
             read_gate: Mutex::new(None),
+            #[cfg(test)]
+            push_deadline: Mutex::new(PUSH_RECORD_DEADLINE),
         }
+    }
+
+    /// How long a push may take to be settled ([`PUSH_RECORD_DEADLINE`]).
+    fn push_deadline(&self) -> Duration {
+        #[cfg(test)]
+        return *self
+            .push_deadline
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        #[cfg(not(test))]
+        PUSH_RECORD_DEADLINE
+    }
+
+    /// Settle every push from now on within `deadline` in place of
+    /// [`PUSH_RECORD_DEADLINE`].
+    #[cfg(test)]
+    pub(crate) fn test_set_push_deadline(&self, deadline: Duration) {
+        *self
+            .push_deadline
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = deadline;
     }
 
     /// Hold the next first attach once it holds its path's lock, before its
@@ -6663,15 +7487,7 @@ mod tests {
     async fn a_record_left_in_the_workspace_tree_offers_no_recovery() {
         let fx = fixture(&[("a.md", "base")]);
         let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
-        handle
-            .push(
-                Ok(&fx.workspace),
-                0,
-                None,
-                vec![update("c1", json!([4, [0, "x"]]))],
-            )
-            .await
-            .unwrap();
+        handle.session().apply_replace("c1", "basex").unwrap();
         let left = handle
             .session()
             .record_capture()
@@ -8495,11 +9311,16 @@ mod tests {
         assert_eq!(text, "aXb");
     }
 
+    /// A push is in the editor-session store when it is answered, with no
+    /// flusher tick: the first as the record of its head, the next as a batch
+    /// in the journal beside that record.
     #[tokio::test]
-    async fn push_persists_recovery_on_flusher_tick_not_ack_path() {
+    async fn a_push_is_recorded_before_its_answer_and_the_next_lands_in_the_journal() {
         let fx = fixture(&[("a.md", "base")]);
         let sidecar = sidecar_record(&fx, "a.md");
         let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        let record =
+            || -> Value { serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap() };
 
         handle
             .push(
@@ -8510,41 +9331,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            !sidecar.exists(),
-            "the ack path must not write the recovery sidecar"
-        );
-
-        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
-        assert!(
-            sidecar.exists(),
-            "the flusher tick must persist pending recovery"
-        );
-        let record: Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
-        assert_eq!(record["authority"], "basex");
-        assert_eq!(record["authority_version"], 1);
-    }
-
-    #[tokio::test]
-    async fn push_after_recovery_capture_stays_pending_for_next_tick() {
-        let fx = fixture(&[("a.md", "base")]);
-        let sidecar = sidecar_record(&fx, "a.md");
-        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
-        handle
-            .push(
-                Ok(&fx.workspace),
-                0,
-                None,
-                vec![update("c1", json!([4, [0, "x"]]))],
-            )
-            .await
-            .unwrap();
-
-        let captured = handle
-            .session()
-            .record_capture()
-            .expect("a dirty session has a record");
-        assert!(!handle.session().lock_state().recovery_pending);
+        let first = record();
         handle
             .push(
                 Ok(&fx.workspace),
@@ -8554,13 +9341,65 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(handle.session().lock_state().recovery_pending);
+        let second = record();
+        let journal = std::fs::read(pair_load::journal_file(&fx, "a.md")).unwrap_or_default();
+        let (_loaded, served) = served(&crashed_copy(&fx), "a.md").await;
+        assert_eq!(
+            (
+                (
+                    first["authority"].clone(),
+                    first["authority_version"].clone()
+                ),
+                second == first,
+                journal.windows(3).any(|bytes| bytes == b"\"y\""),
+                served
+            ),
+            ((json!("basex"), json!(1)), true, true, json!("basexy")),
+            "(the record after the first push, the same record after the second, the \
+             journal holds the second's batch, a copy's text)"
+        );
+    }
 
-        recovery::store(&fx.workspace, &captured).unwrap();
-        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
-        let record: Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
-        assert_eq!(record["authority"], "basexy");
-        assert_eq!(record["authority_version"], 2);
+    /// A push after a record write is a delta in the journal beside that
+    /// record, and a committed delta leaves the pair current with nothing
+    /// owed, so the session's record is not due.
+    #[tokio::test]
+    async fn a_delta_after_a_record_write_lands_in_the_journal_and_leaves_nothing_due() {
+        let fx = fixture(&[("a.md", "base")]);
+        let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+        handle
+            .push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([4, [0, "x"]]))],
+            )
+            .await
+            .unwrap();
+        handle.session().persist_recovery(&fx.workspace).await;
+        handle
+            .push(
+                Ok(&fx.workspace),
+                1,
+                None,
+                vec![update("c1", json!([5, [0, "y"]]))],
+            )
+            .await
+            .unwrap();
+        let session = handle.session();
+        assert_eq!(
+            (
+                session.lock_state().recovery_pending,
+                record_slot::seen(session),
+                pair_load::journal_file(&fx, "a.md").exists()
+            ),
+            (
+                false,
+                record_slot::slot_line("recorded", "own", Some(2), false, false, false),
+                true
+            ),
+            "(the record due, the slot, a journal at its name)"
+        );
     }
 
     #[tokio::test]
@@ -8747,7 +9586,7 @@ mod tests {
     }
 
     /// A batch of whole-document retains changes nothing, yet each update
-    /// takes its version and its log entry and is fanned, and the push neither
+    /// takes its version and its log entry and is fanned, and the fold neither
     /// reads nor copies the text.
     #[tokio::test]
     async fn a_push_of_whole_retains_over_2_mib_logs_and_fans_each_without_a_pass() {
@@ -8766,7 +9605,7 @@ mod tests {
         assert_eq!(
             changes::take_walk_counts(),
             changes::WalkCounts::default(),
-            "the push read or copied the text"
+            "the fold read or copied the text"
         );
 
         {
@@ -8781,7 +9620,10 @@ mod tests {
                 .iter()
                 .all(|entry| entry.changes.sections == [Section::Retain(len16)]));
             assert!(st.session_state.is_dirty());
-            assert!(st.recovery_pending);
+            assert!(
+                !st.recovery_pending,
+                "a committed push leaves its session's record not due"
+            );
         }
         let a_frames = drain(&mut rxa);
         assert_eq!(types(&a_frames), ["updates", "push-ok"]);
@@ -9910,27 +10752,33 @@ mod tests {
         let reaped_while_in_flight = session.closed.load(Ordering::SeqCst);
         // The page types into what holds the path now, and its record is
         // written; a reaped session's removal is still in flight.
+        // Its push waits for the slot the dropped removal's job holds.
         let (next, _next_frames) = attach(&fx, "a.md", "w2", None).await;
-        next.push(
-            Ok(&fx.workspace),
-            0,
-            None,
-            vec![update("c2", json!([4, [0, " typed"]]))],
-        )
-        .await
-        .unwrap();
-        let recording = {
-            let session = Arc::clone(next.session());
+        let typing = {
             let workspace = Arc::clone(&fx.workspace);
-            tokio::spawn(async move { session.persist_record(&workspace).await })
+            tokio::spawn(async move {
+                let pushed = next
+                    .push(
+                        Ok(&workspace),
+                        0,
+                        None,
+                        vec![update("c2", json!([4, [0, " typed"]]))],
+                    )
+                    .await;
+                (next, pushed)
+            })
         };
         tokio::time::sleep(Duration::from_millis(200)).await;
         let _ = release.send(());
         assert!(heard_within(landed).await, "fixture: the removal landed");
-        tokio::time::timeout(Duration::from_secs(10), recording)
+        let (next, pushed) = tokio::time::timeout(Duration::from_secs(10), typing)
             .await
-            .expect("the typed edit's record write ended")
-            .unwrap()
+            .expect("the typed edit's push ended")
+            .unwrap();
+        pushed.expect("the typed edit is recorded");
+        next.session()
+            .persist_record(&fx.workspace)
+            .await
             .expect("the typed edit's record");
         assert_eq!(
             (reaped_while_in_flight, record_on_disk(&fx, "a.md")),
@@ -12136,61 +12984,75 @@ mod tests {
         (handle, answer)
     }
 
-    /// The push path answers `push-ok` at once; the recovery record follows
-    /// on the next flusher tick, and the disk write after the debounce. A
-    /// process that ends in between leaves a record behind the version the
-    /// page was told is confirmed, and the next object is built from it.
+    /// What a crash leaves at this instant: a fixture over a plain recursive
+    /// copy of `fx`'s workspace tree and its editor-session store, with a
+    /// registry of its own.
+    fn crashed_copy(fx: &Fixture) -> Fixture {
+        let copy = fixture(&[]);
+        pair_load::copy_tree(fx.root.path(), copy.root.path());
+        pair_load::copy_tree(
+            &fx.workspace.paths().editor_sessions,
+            &copy.workspace.paths().editor_sessions,
+        );
+        copy
+    }
+
+    /// The text the first attach of `path` in `fx` is served.
+    async fn served(fx: &Fixture, path: &str) -> (DocAttachHandle, Value) {
+        let (handle, mut frames) = attach(fx, path, "w-after", None).await;
+        let doc = drain(&mut frames)
+            .into_iter()
+            .next()
+            .map_or(Value::Null, |answer| answer["doc"].clone());
+        (handle, doc)
+    }
+
+    /// A push answered `push-ok` is in the editor-session store before the
+    /// answer, so a load over a copy taken right after it serves the edit.
+    /// A push to the session that load built is recorded too, without
+    /// extending or replacing the journal the load found, and a second copy
+    /// serves both.
     #[tokio::test]
-    #[ignore = "known defect: a push is acknowledged before its recovery record is written, \
-                so a crash between the two loses the acknowledged edit"]
-    async fn known_defect_a_push_acknowledged_before_its_recovery_record_is_lost_by_a_crash() {
+    async fn an_acknowledged_push_is_served_by_the_load_after_a_crash() {
         let fx = fixture(&[("a.md", "hello")]);
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
-        // X is acknowledged and reaches the record on a flusher tick.
-        handle
-            .push(
-                Ok(&fx.workspace),
-                0,
-                None,
-                vec![update("c1", json!([5, [0, "X"]]))],
-            )
-            .await
-            .unwrap();
-        fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;
-        // Y is acknowledged, and the process ends before the next tick.
-        handle
-            .push(
-                Ok(&fx.workspace),
-                1,
-                None,
-                vec![update("c1", json!([6, [0, "Y"]]))],
-            )
-            .await
-            .unwrap();
+        for (base, at, text) in [(0, 5, "X"), (1, 6, "Y")] {
+            handle
+                .push(
+                    Ok(&fx.workspace),
+                    base,
+                    None,
+                    vec![update("c1", json!([at, [0, text]]))],
+                )
+                .await
+                .unwrap();
+        }
         let acked: Vec<Value> = drain(&mut frames)
             .into_iter()
             .filter(|frame| frame["type"] == "push-ok")
             .collect();
-        assert_eq!(acked.last().map(|f| f["version"].clone()), Some(json!(2)));
-        let confirmed = handle.session().epoch().to_string();
-        drop(handle);
-
-        let (_after, answer) = attach_after_restart(
-            &fx,
-            "a.md",
-            Some(Resume {
-                version: 2,
-                epoch: Some(&confirmed),
-            }),
-        )
-        .await;
         assert_eq!(
-            answer["doc"].as_str(),
-            Some("helloXY"),
-            "the page holds helloXY at version 2 as confirmed; the object built \
-             after the crash answers {answer}"
+            acked.last().map(|f| f["version"].clone()),
+            Some(json!(2)),
+            "fixture: both pushes are acknowledged"
         );
+
+        let first = crashed_copy(&fx);
+        let (loaded, at_first) = served(&first, "a.md").await;
+        assert_eq!(at_first, "helloXY", "the load after the first crash");
+        loaded
+            .push(
+                Ok(&first.workspace),
+                2,
+                None,
+                vec![update("c1", json!([7, [0, "Z"]]))],
+            )
+            .await
+            .unwrap();
+        let second = crashed_copy(&first);
+        let (_again, at_second) = served(&second, "a.md").await;
+        assert_eq!(at_second, "helloXYZ", "the load after the second crash");
     }
 
     /// A record holds the authority and the baseline, two copies of the
@@ -12531,15 +13393,21 @@ mod tests {
         // The flush wrote X and decided to remove the record of its clean
         // state; it waits at the gate.
         entered_rx.await.unwrap();
-        handle
-            .push(
-                Ok(&fx.workspace),
-                1,
-                None,
-                vec![update("c1", json!([6, [0, "Y"]]))],
-            )
-            .await
-            .unwrap();
+        // The next push waits for the slot the held removal holds.
+        let typing = {
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move {
+                handle
+                    .push(
+                        Ok(&workspace),
+                        1,
+                        None,
+                        vec![update("c1", json!([6, [0, "Y"]]))],
+                    )
+                    .await
+                    .map(|_| ())
+            })
+        };
         let tick = {
             let session = Arc::clone(&session);
             let workspace = Arc::clone(&fx.workspace);
@@ -12548,6 +13416,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         release_tx.send(()).unwrap();
         assert!(flush.await.unwrap());
+        typing.await.unwrap().unwrap();
         tick.await.unwrap();
         let record: Value =
             serde_json::from_slice(&std::fs::read(sidecar_record(&fx, "a.md")).unwrap()).unwrap();
@@ -12954,15 +13823,7 @@ mod tests {
         let (_clean, mut clean_frames) = attach(&fx, "b.md", "w1", None).await;
         drain(&mut dirty_frames);
         drain(&mut clean_frames);
-        dirty
-            .push(
-                Ok(&fx.workspace),
-                0,
-                None,
-                vec![update("c1", json!([1, [0, "y"]]))],
-            )
-            .await
-            .unwrap();
+        dirty.session().apply_replace("c1", "xy").unwrap();
         drain(&mut dirty_frames);
         let _closed = fx
             .registry
@@ -13101,15 +13962,7 @@ mod tests {
         let root = fx.root.path().to_path_buf();
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
-        handle
-            .push(
-                Ok(&fx.workspace),
-                0,
-                None,
-                vec![update("c1", json!([5, [0, "Y"]]))],
-            )
-            .await
-            .unwrap();
+        handle.session().apply_replace("c1", "helloY").unwrap();
         let record = sidecar_record(&fx, "a.md");
         assert!(!record.exists(), "fixture: no flusher pass wrote a record");
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -13267,7 +14120,9 @@ mod tests {
     /// A close keeps open a session whose text reached neither its file nor
     /// its record (a read-only folder and a read-only record directory): the
     /// session stays in its registry with its text and its attachment, hears
-    /// that the text is not written and no `closed`, and takes the next edit.
+    /// that the text is not written and no `closed`, and stays open to the
+    /// next edit, which the read-only record directory refuses as not
+    /// recorded, the text unchanged.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_close_keeps_a_session_whose_text_reached_neither_its_file_nor_its_record() {
@@ -13275,15 +14130,7 @@ mod tests {
         let fx = fixture(&[("a.md", "hello")]);
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
-        handle
-            .push(
-                Ok(&fx.workspace),
-                0,
-                None,
-                vec![update("c1", json!([5, [0, "Y"]]))],
-            )
-            .await
-            .unwrap();
+        handle.session().apply_replace("c1", "helloY").unwrap();
         let records = sidecar_record(&fx, "a.md").parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&records).unwrap();
         let root = fx.root.path().to_path_buf();
@@ -13314,6 +14161,7 @@ mod tests {
                 vec![update("c1", json!([6, [0, "Z"]]))],
             )
             .await;
+        let after = handle.session().http_read_view().content;
         mode(&root, 0o755);
         mode(&records, 0o755);
         if privileged {
@@ -13326,9 +14174,10 @@ mod tests {
             "the close let go of text it could neither write nor record"
         );
         assert!(!seen.iter().any(|kind| kind == "closed"), "{seen:?}");
-        assert!(
-            pushed.is_ok(),
-            "the kept session refused an edit: {pushed:?}"
+        assert_eq!(
+            (format!("{pushed:?}"), after.as_str()),
+            ("Err(NotRecorded)".to_string(), "helloY"),
+            "(the next edit under the read-only record directory, the text after it)"
         );
     }
 
@@ -13342,15 +14191,7 @@ mod tests {
         let fx = fixture(&[("a.md", "hello")]);
         let (handle, mut frames) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut frames);
-        handle
-            .push(
-                Ok(&fx.workspace),
-                0,
-                None,
-                vec![update("c1", json!([5, [0, "Y"]]))],
-            )
-            .await
-            .unwrap();
+        handle.session().apply_replace("c1", "helloY").unwrap();
         let records = sidecar_record(&fx, "a.md").parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&records).unwrap();
         std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -14212,7 +15053,7 @@ mod tests {
         /// release, within ten seconds, so a test that never releases it
         /// still ends. Every later reach passes. From the hold on, the reads
         /// of one file of the store are counted.
-        struct StageHold {
+        pub(super) struct StageHold {
             entered: std::sync::mpsc::Receiver<()>,
             release: std::sync::mpsc::Sender<()>,
             reads: Arc<AtomicUsize>,
@@ -14222,7 +15063,12 @@ mod tests {
         impl StageHold {
             /// Hold the first reach of `stage` named `rel` in `fx`'s record
             /// store, and count the reads of `read` from then on.
-            fn new(fx: &Fixture, stage: Stage, rel: &'static str, read: &'static str) -> Self {
+            pub(super) fn new(
+                fx: &Fixture,
+                stage: Stage,
+                rel: &'static str,
+                read: &'static str,
+            ) -> Self {
                 let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
                 let (entered_tx, entered) = std::sync::mpsc::channel();
                 let (release, released) = std::sync::mpsc::channel::<()>();
@@ -14257,7 +15103,7 @@ mod tests {
             /// Whether the stage was reached within ten seconds. It blocks
             /// the calling worker, so a test that uses it runs on a
             /// multi-threaded runtime.
-            fn entered(&self) -> bool {
+            pub(super) fn entered(&self) -> bool {
                 tokio::task::block_in_place(|| {
                     self.entered.recv_timeout(Duration::from_secs(10)).is_ok()
                 })
@@ -14268,7 +15114,7 @@ mod tests {
                 self.reads.load(Ordering::SeqCst)
             }
 
-            fn release(&self) {
+            pub(super) fn release(&self) {
                 let _ = self.release.send(());
             }
         }
@@ -15389,7 +16235,7 @@ mod tests {
         /// A slot as a test compares it: what the store holds, the journal,
         /// the recorded version, and whether a fault is noted, a removal was
         /// issued and a journal's removal is owed.
-        fn slot_line(
+        pub(super) fn slot_line(
             holds: &str,
             journal: &str,
             at: Option<u64>,
@@ -15405,7 +16251,7 @@ mod tests {
 
         /// What `session`'s slot holds, with `, in flight` where a step's
         /// outcome was never settled.
-        fn seen(session: &DocSession) -> String {
+        pub(super) fn seen(session: &DocSession) -> String {
             let slot = session
                 .record_slot
                 .try_lock()
@@ -15419,7 +16265,7 @@ mod tests {
                 Holds::Unsettled => "unsettled",
             };
             let journal = match slot.journal {
-                SlotJournal::None => "none",
+                SlotJournal::None { .. } => "none",
                 SlotJournal::Own { .. } => "own",
                 SlotJournal::Foreign => "foreign",
             };
@@ -15429,7 +16275,7 @@ mod tests {
                 slot.recorded_version,
                 slot.fault.is_some(),
                 slot.removal_issued,
-                slot.journal_owed,
+                slot.journal_owed(),
             );
             if slot.in_flight {
                 line.push_str(", in flight");
@@ -15440,7 +16286,10 @@ mod tests {
         /// The record at `path`'s name in `fx`'s store, as its text, its
         /// version and the journal id it names, and whether a journal is at
         /// its name.
-        fn pair_on_disk(fx: &Fixture, path: &str) -> (Option<(String, u64, Option<String>)>, bool) {
+        pub(super) fn pair_on_disk(
+            fx: &Fixture,
+            path: &str,
+        ) -> (Option<(String, u64, Option<String>)>, bool) {
             let record = match recovery::read(&fx.workspace, RecoveryKind::Document, path) {
                 Ok(recovery::Stored::Record(record)) => Some((
                     record.authority.content,
@@ -15532,16 +16381,8 @@ mod tests {
                 ("unknown", Some(Stage::PublishEnd)),
             ] {
                 let fx = fixture(&[("a.md", "hello")]);
-                let (handle, session) = loaded_over_a_journal(&fx).await;
-                handle
-                    .push(
-                        Ok(&fx.workspace),
-                        2,
-                        None,
-                        vec![update("c1", json!([6, [0, "?"]]))],
-                    )
-                    .await
-                    .unwrap();
+                let (_handle, session) = loaded_over_a_journal(&fx).await;
+                session.apply_replace("c1", "hello!?").unwrap();
                 let (watching, journal_seen) = journal_at_publication(&fx, "a.md");
                 let failure = failing.map(|stage| fail_stage(&fx, stage, "v1/documents/a.md.json"));
                 session.persist_pending_recovery(&fx.workspace).await;
@@ -15771,18 +16612,10 @@ mod tests {
         #[tokio::test]
         async fn a_closed_sessions_record_steps_write_and_remove_nothing() {
             let fx = fixture(&[("a.md", "hello")]);
-            let (handle, session) = loaded_over_a_journal(&fx).await;
-            handle
-                .push(
-                    Ok(&fx.workspace),
-                    2,
-                    None,
-                    vec![update("c1", json!([6, [0, "?"]]))],
-                )
-                .await
-                .unwrap();
+            let (_handle, session) = loaded_over_a_journal(&fx).await;
+            session.apply_replace("c1", "hello!?").unwrap();
             session.test_mark_record_pending();
-            session.record_slot.try_lock().unwrap().journal_owed = true;
+            session.record_slot.try_lock().unwrap().journal = SlotJournal::None { owed: true };
             session.closed.store(true, Ordering::SeqCst);
             let (counting, reached) = count_stages(&fx);
             session.persist_pending_recovery(&fx.workspace).await;
@@ -16093,16 +16926,8 @@ mod tests {
         #[tokio::test]
         async fn a_rebase_over_its_budget_leaves_the_old_pair_that_still_loads() {
             let fx = fixture(&[("a.md", "hello")]);
-            let (handle, session) = loaded_over_a_journal(&fx).await;
-            handle
-                .push(
-                    Ok(&fx.workspace),
-                    2,
-                    None,
-                    vec![update("c1", json!([6, [0, "?"]]))],
-                )
-                .await
-                .unwrap();
+            let (_handle, session) = loaded_over_a_journal(&fx).await;
+            session.apply_replace("c1", "hello!?").unwrap();
             {
                 // A baseline far past what a budget of the text's own size
                 // lets a record carry.
@@ -16557,6 +17382,554 @@ mod tests {
         }
     }
 
+    // ---- a push is recorded before it is confirmed ------------------------
+
+    mod push_step {
+        use super::pair_load::{fail_stage, journal_file, StageHold};
+        use super::record_slot::{pair_on_disk, seen, slot_line};
+        use super::*;
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+
+        const RECORD: &str = "v1/documents/a.md.json";
+        const JOURNAL: &str = "v1/documents/a.md.journal";
+
+        /// The frame types `rx` holds now, in order.
+        fn kinds(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+            drain(rx)
+                .iter()
+                .map(|frame| frame["type"].as_str().unwrap_or("").to_string())
+                .collect()
+        }
+
+        /// What `handle`'s push of `text` at the end of the text, at `base`,
+        /// answers, as its Debug form.
+        async fn append(handle: &DocAttachHandle, fx: &Fixture, base: u64, text: &str) -> String {
+            let end = handle
+                .session()
+                .http_read_view()
+                .content
+                .encode_utf16()
+                .count();
+            let pushed = handle
+                .push(
+                    Ok(&fx.workspace),
+                    base,
+                    None,
+                    vec![update("c1", json!([end, [0, text]]))],
+                )
+                .await;
+            format!("{:?}", pushed.map(|_| ()))
+        }
+
+        /// The text a load over a copy of `fx` taken now serves for `a.md`.
+        async fn loaded_copy(fx: &Fixture) -> Value {
+            let copy = crashed_copy(fx);
+            served(&copy, "a.md").await.1
+        }
+
+        /// While a push's step is held in the store nothing of the push is
+        /// served: no echo, update or `push-ok` is queued to either
+        /// attachment, and an attach, a pull and an HTTP read serve the text
+        /// before it. Once the step lands, the push commits.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn nothing_of_a_push_is_served_while_its_step_is_held() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+            let (hb, mut rxb) = attach(&fx, "a.md", "w2", None).await;
+            drain(&mut rxa);
+            drain(&mut rxb);
+            let session = Arc::clone(ha.session());
+            let hold = StageHold::new(&fx, Stage::PublishStart, RECORD, RECORD);
+            let pushing = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move {
+                    let pushed = append(&ha, &fx, 0, "X").await;
+                    (ha, pushed)
+                })
+            };
+            let entered = hold.entered();
+            hb.pull(0, Some("another object"));
+            let pulled = drain(&mut rxb);
+            let (_hc, attached) = served(&fx, "a.md").await;
+            let while_held = (
+                entered,
+                kinds(&mut rxa),
+                pulled
+                    .iter()
+                    .map(|frame| (frame["type"].clone(), frame["doc"].clone()))
+                    .collect::<Vec<_>>(),
+                attached,
+                session.http_read_view().content,
+            );
+            hold.release();
+            let (_ha, pushed) = tokio::time::timeout(Duration::from_secs(10), pushing)
+                .await
+                .expect("the push ends once its step is let go")
+                .unwrap();
+            assert_eq!(
+                (
+                    while_held,
+                    pushed,
+                    kinds(&mut rxa),
+                    kinds(&mut rxb),
+                    session.http_read_view().content
+                ),
+                (
+                    (
+                        true,
+                        vec![],
+                        vec![(json!("snapshot"), json!("hello"))],
+                        json!("hello"),
+                        "hello".to_string()
+                    ),
+                    "Ok(())".to_string(),
+                    vec!["updates".to_string(), "push-ok".to_string()],
+                    vec!["updates".to_string()],
+                    "helloX".to_string()
+                ),
+                "(while the step is held (it is held, the pusher's frames, a pull, an \
+                 attach, an HTTP read), the push, then the pusher's and the peer's frames \
+                 and the HTTP read)"
+            );
+        }
+
+        /// A step that is not done refuses the push: the text, the version,
+        /// the log and the frames are untouched, and so is the slot but for
+        /// the fault it notes. Once the store takes it, the same push lands.
+        #[tokio::test]
+        async fn a_step_not_done_refuses_the_push_and_leaves_the_session_as_it_was() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+            let (_hb, mut rxb) = attach(&fx, "a.md", "w2", None).await;
+            drain(&mut rxa);
+            drain(&mut rxb);
+            let session = Arc::clone(ha.session());
+            let state = |session: &DocSession| {
+                let st = session.lock_state();
+                (
+                    st.text.clone(),
+                    st.version,
+                    st.log.len(),
+                    st.session_state.is_dirty(),
+                )
+            };
+            let (failing, fired) = fail_stage(&fx, Stage::PublishStart, RECORD);
+            let refused = append(&ha, &fx, 0, "X").await;
+            drop(failing);
+            let after_refusal = (
+                refused,
+                fired.load(Ordering::SeqCst),
+                state(&session),
+                kinds(&mut rxa),
+                kinds(&mut rxb),
+                seen(&session),
+                pair_on_disk(&fx, "a.md"),
+            );
+            let landed = append(&ha, &fx, 0, "X").await;
+            assert_eq!(
+                (
+                    after_refusal,
+                    landed,
+                    state(&session),
+                    kinds(&mut rxa),
+                    pair_on_disk(&fx, "a.md").0.map(|(text, at, _)| (text, at))
+                ),
+                (
+                    (
+                        "Err(NotRecorded)".to_string(),
+                        1,
+                        ("hello".to_string(), 0, 0, false),
+                        vec![],
+                        vec![],
+                        slot_line("absent", "none", None, true, false, false),
+                        (None, false)
+                    ),
+                    "Ok(())".to_string(),
+                    ("helloX".to_string(), 1, 1, true),
+                    vec!["updates".to_string(), "push-ok".to_string()],
+                    Some(("helloX".to_string(), 1))
+                ),
+                "(the refusal, the failures injected, the session, the pusher's and the \
+                 peer's frames, the slot and the pair; then the same push, the session, \
+                 the pusher's frames and the record)"
+            );
+        }
+
+        /// A delta whose outcome is unknown (its append's sync fails) refuses
+        /// the push and leaves the slot unsettled. The next push repairs the
+        /// pair from the committed head before its own step, so a load over a
+        /// copy taken after the repair never serves the refused batch, and
+        /// then it lands.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_delta_whose_outcome_is_unknown_is_refused_and_the_next_push_repairs_first() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            assert_eq!(
+                append(&ha, &fx, 0, "X").await,
+                "Ok(())",
+                "fixture: a record step"
+            );
+            assert_eq!(append(&ha, &fx, 1, "Y").await, "Ok(())", "fixture: a delta");
+            let (failing, fired) = fail_stage(&fx, Stage::AppendSync, JOURNAL);
+            let refused = append(&ha, &fx, 2, "Z").await;
+            drop(failing);
+            let after_refusal = (
+                refused,
+                fired.load(Ordering::SeqCst),
+                session.http_read_view().content,
+                seen(&session),
+            );
+            let hold = StageHold::new(&fx, Stage::Create, JOURNAL, JOURNAL);
+            let pushing = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move { append(&ha, &fx, 2, "W").await })
+            };
+            let entered = hold.entered();
+            let after_repair = loaded_copy(&fx).await;
+            hold.release();
+            let landed = tokio::time::timeout(Duration::from_secs(10), pushing)
+                .await
+                .expect("the push ends once its step is let go")
+                .unwrap();
+            assert_eq!(
+                (
+                    after_refusal,
+                    entered,
+                    after_repair,
+                    landed,
+                    session.http_read_view().content,
+                    loaded_copy(&fx).await
+                ),
+                (
+                    (
+                        "Err(NotRecorded)".to_string(),
+                        1,
+                        "helloXY".to_string(),
+                        slot_line("unsettled", "own", None, true, false, false) + ", in flight"
+                    ),
+                    true,
+                    json!("helloXY"),
+                    "Ok(())".to_string(),
+                    "helloXYW".to_string(),
+                    json!("helloXYW")
+                ),
+                "(the refusal, the failures injected, the text, the slot; the next push's \
+                 journal is being created, a copy then, its answer, the text and a copy \
+                 after it)"
+            );
+        }
+
+        /// A test's ends of a [`RecordGate`]: the step says it is there, then
+        /// waits for its release.
+        fn record_gate() -> (
+            RecordGate,
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (entered, at_gate) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            (
+                RecordGate {
+                    entered,
+                    release: released,
+                },
+                at_gate,
+                release,
+            )
+        }
+
+        /// A push whose step is held past its deadline is answered
+        /// `not-recorded` by it while another attachment's push waits for the
+        /// slot. Its late landing is left in flight under the guard its job
+        /// holds, so the waiting push repairs the pair before its own step and
+        /// never appends at the first push's base, and a copy taken after
+        /// serves the second push and not the first. A push whose step is
+        /// `Done` keeps the guard through its commit: another push waiting
+        /// meanwhile meets the committed head.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_step_held_past_the_deadline_is_refused_and_its_late_landing_voided() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let (hb, _rxb) = attach(&fx, "a.md", "w2", None).await;
+            let session = Arc::clone(ha.session());
+            let (ha, hb) = (Arc::new(ha), Arc::new(hb));
+            let spawn_append = |handle: &Arc<DocAttachHandle>, base: u64, text: &'static str| {
+                let (fx, handle) = (Arc::clone(&fx), Arc::clone(handle));
+                tokio::spawn(async move {
+                    let started = Instant::now();
+                    let pushed = append(&handle, &fx, base, text).await;
+                    (pushed, started.elapsed())
+                })
+            };
+            assert_eq!(
+                append(&ha, &fx, 0, "X").await,
+                "Ok(())",
+                "fixture: a record step"
+            );
+            assert_eq!(append(&ha, &fx, 1, "Y").await, "Ok(())", "fixture: a delta");
+
+            fx.registry
+                .test_set_push_deadline(Duration::from_millis(300));
+            let hold = StageHold::new(&fx, Stage::AppendSync, JOURNAL, JOURNAL);
+            let first = spawn_append(&ha, 2, "Z");
+            let entered = hold.entered();
+            fx.registry.test_set_push_deadline(Duration::from_secs(30));
+            let second = spawn_append(&hb, 2, "W");
+            let first = tokio::time::timeout(Duration::from_secs(5), first).await;
+            assert!(first.is_ok(), "the first push is answered by its deadline");
+            let (first, took) = first.unwrap().unwrap();
+            let waiting = !second.is_finished();
+            hold.release();
+            let (second, _) = tokio::time::timeout(Duration::from_secs(10), second)
+                .await
+                .expect("the second push ends")
+                .unwrap();
+            let journal = std::fs::read(journal_file(&fx, "a.md")).unwrap_or_default();
+            assert_eq!(
+                (
+                    entered,
+                    first,
+                    took < Duration::from_secs(3),
+                    waiting,
+                    second,
+                    journal.windows(1).any(|byte| byte == b"Z"),
+                    loaded_copy(&fx).await
+                ),
+                (
+                    true,
+                    "Err(NotRecorded)".to_string(),
+                    true,
+                    true,
+                    "Ok(())".to_string(),
+                    false,
+                    json!("helloXYW")
+                ),
+                "(the first step held, the first answer, in time, the second waiting \
+                 then, its answer, the journal holds the first's batch, a copy's text)"
+            );
+
+            let (gate, at_commit, release) = record_gate();
+            session.test_hold_next_push_commit(gate);
+            let first = spawn_append(&ha, 3, "V");
+            let held_at_commit = tokio::time::timeout(Duration::from_secs(10), at_commit)
+                .await
+                .is_ok();
+            let second = spawn_append(&hb, 3, "U");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let waiting = !second.is_finished();
+            let _ = release.send(());
+            let ended = tokio::time::timeout(Duration::from_secs(10), async {
+                (first.await.unwrap().0, second.await.unwrap().0)
+            })
+            .await
+            .expect("both pushes end");
+            assert_eq!(
+                (
+                    held_at_commit,
+                    waiting,
+                    ended,
+                    session.http_read_view().content,
+                    loaded_copy(&fx).await
+                ),
+                (
+                    true,
+                    true,
+                    ("Ok(())".to_string(), "Ok(())".to_string()),
+                    "helloXYWV".to_string(),
+                    json!("helloXYWV")
+                ),
+                "(the first push held before its commit, the second waiting then, both \
+                 answers (the second's is push-stale), the text, a copy's text)"
+            );
+        }
+        /// A push's record step whose outcome is not known leaves the slot
+        /// with no recorded version: the store may hold the refused text and
+        /// not the head. A close for good whose repair is not done then
+        /// keeps the session as unrecorded, never closes it as recorded.
+        #[tokio::test]
+        async fn a_push_step_not_known_leaves_the_session_unrecorded_for_a_close() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            assert_eq!(
+                append(&ha, &fx, 0, "Y").await,
+                "Ok(())",
+                "fixture: recorded"
+            );
+            // A conflict writes no file, and its record is not the pair's,
+            // so the next push takes the record step.
+            let stat = fx.workspace.stat("a.md").unwrap();
+            session.test_force_conflict("hello disk".to_string(), &stat);
+            let (unknown, fired) = fail_stage(&fx, Stage::PublishEnd, RECORD);
+            let refused = append(&ha, &fx, 1, "Z").await;
+            drop(unknown);
+            let slot = seen(&session);
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let failed = Arc::new(AtomicUsize::new(0));
+            let failing = {
+                let failed = Arc::clone(&failed);
+                stages::observe(move |at, named, reached| {
+                    if at == root.as_path() && named == RECORD && reached == Stage::PublishStart {
+                        failed.fetch_add(1, Ordering::SeqCst);
+                        return Err(std::io::Error::other("injected failure"));
+                    }
+                    Ok(())
+                })
+            };
+            let closed = fx
+                .registry
+                .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+                .await;
+            drop(failing);
+            assert_eq!(
+                (
+                    refused,
+                    fired.load(Ordering::SeqCst),
+                    slot,
+                    failed.load(Ordering::SeqCst) > 0,
+                    closed.kept,
+                    closed.unwritten
+                ),
+                (
+                    "Err(NotRecorded)".to_string(),
+                    1,
+                    slot_line("unsettled", "none", None, true, false, false) + ", in flight",
+                    true,
+                    vec!["a.md".to_string()],
+                    vec![]
+                ),
+                "(the push, the failures injected, the slot, the close's repair failed, \
+                 the close kept, closed as recorded)"
+            );
+        }
+
+        /// A journal a push creates replaces the void file whose removal its
+        /// slot owed, which ends what is owed: a tick after it leaves the new
+        /// journal at its name, and a copy serves the pushed text.
+        #[tokio::test]
+        async fn a_journal_a_push_creates_ends_the_owed_removal_of_the_void_one() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            assert_eq!(
+                append(&ha, &fx, 0, "X").await,
+                "Ok(())",
+                "fixture: a record step"
+            );
+            assert_eq!(append(&ha, &fx, 1, "Y").await, "Ok(())", "fixture: a delta");
+            let (failing, fired) = fail_stage(&fx, Stage::Unlink, JOURNAL);
+            session.persist_recovery(&fx.workspace).await;
+            drop(failing);
+            let owed = seen(&session);
+            let pushed = append(&ha, &fx, 2, "Z").await;
+            let due = session.lock_state().recovery_pending;
+            session.persist_pending_recovery(&fx.workspace).await;
+            assert_eq!(
+                (
+                    fired.load(Ordering::SeqCst),
+                    owed,
+                    pushed,
+                    due,
+                    seen(&session),
+                    journal_file(&fx, "a.md").exists(),
+                    loaded_copy(&fx).await
+                ),
+                (
+                    1,
+                    slot_line("recorded", "none", Some(2), false, false, true),
+                    "Ok(())".to_string(),
+                    true,
+                    slot_line("recorded", "own", Some(3), false, false, false),
+                    true,
+                    json!("helloXYZ")
+                ),
+                "(the removals failed, the slot after the rebase, the push, the tick due, \
+                 the slot after the tick, the journal at its name, a copy's text)"
+            );
+        }
+
+        /// A push lets go of its slot after its commit has let go of the state
+        /// lock: where the slot's guard is released, the committed text is
+        /// served and the slot is still held.
+        #[tokio::test]
+        async fn a_push_lets_go_of_the_slot_after_its_commit() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            let noted = Arc::new(Mutex::new(Vec::new()));
+            let (noting, probe) = (Arc::clone(&noted), Arc::clone(&session));
+            session.test_on_next_push_release(move |path| {
+                noting.lock().unwrap().push((
+                    path.to_string(),
+                    probe.http_read_view().content,
+                    probe.record_slot.try_lock().is_err(),
+                ));
+            });
+            let pushed = append(&ha, &fx, 0, "X").await;
+            assert_eq!(
+                (pushed, noted.lock().unwrap().clone()),
+                (
+                    "Ok(())".to_string(),
+                    vec![("a.md".to_string(), "helloX".to_string(), true)]
+                ),
+                "(the push, what the release saw: the path, the text, the slot held)"
+            );
+        }
+
+        /// A push's job asks its deadline between two updates of the batch's
+        /// fold: a fold that passes it is refused `not-recorded` in time, and
+        /// nothing is written.
+        #[tokio::test]
+        async fn a_fold_that_passes_the_deadline_is_refused_with_nothing_written() {
+            let fx = fixture(&[("a.md", "hello")]);
+            fx.registry
+                .test_set_push_deadline(Duration::from_millis(500));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            let asked = Arc::new(AtomicUsize::new(0));
+            let counting = Arc::clone(&asked);
+            session.test_between_push_updates(move || {
+                counting.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(700));
+            });
+            let started = Instant::now();
+            let pushed = ha
+                .push(
+                    Ok(&fx.workspace),
+                    0,
+                    None,
+                    vec![
+                        update("c1", json!([5, [0, "X"]])),
+                        update("c1", json!([6, [0, "Y"]])),
+                    ],
+                )
+                .await;
+            let took = started.elapsed();
+            // The job ends once its hook has returned.
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert_eq!(
+                (
+                    format!("{:?}", pushed.map(|_| ())),
+                    took < Duration::from_secs(3),
+                    asked.load(Ordering::SeqCst),
+                    session.http_read_view().content,
+                    seen(&session),
+                    pair_on_disk(&fx, "a.md")
+                ),
+                (
+                    "Err(NotRecorded)".to_string(),
+                    true,
+                    1,
+                    "hello".to_string(),
+                    slot_line("absent", "none", None, false, false, false),
+                    (None, false)
+                ),
+                "(the push, in time, the hook asked, the text, the slot, the pair)"
+            );
+        }
+    }
+
     // ---- what a close and a removal's hold judge a session by -------------
 
     mod unrecorded {
@@ -16620,15 +17993,7 @@ mod tests {
         ) {
             let (handle, frames) = attach(fx, "a.md", "w1", None).await;
             let session = Arc::clone(handle.session());
-            handle
-                .push(
-                    Ok(&fx.workspace),
-                    0,
-                    None,
-                    vec![update("c1", json!([5, [0, "Y"]]))],
-                )
-                .await
-                .unwrap();
+            session.apply_replace("c1", "helloY").unwrap();
             let conflict = || {
                 let stat = fx.workspace.stat("a.md").unwrap();
                 session.test_force_conflict("hello disk".to_string(), &stat);
