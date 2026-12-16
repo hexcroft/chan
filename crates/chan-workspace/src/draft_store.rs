@@ -157,6 +157,41 @@ impl Drop for Reservation<'_> {
     }
 }
 
+/// A create whose publication call returned success: the draft is in
+/// `Drafts/` whatever its syncs answered.
+struct Published {
+    /// The lifetime ID a workspace store wrote.
+    id: Option<String>,
+    /// The first sync after the publication that failed, if one did.
+    synced: Result<()>,
+}
+
+/// One sync that makes a published draft durable, named so that the drafts'
+/// test seam has a step for each.
+#[derive(Clone, Copy)]
+enum Durable {
+    /// The draft's own directory.
+    Draft,
+    /// The drafts directory.
+    Drafts,
+    /// The staging directory.
+    Staging,
+    /// The store root.
+    Root,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Durable {
+    fn step(self) -> crate::draft_hold::Step {
+        match self {
+            Self::Draft => crate::draft_hold::DRAFT_SYNCING,
+            Self::Drafts => crate::draft_hold::DRAFTS_SYNCING,
+            Self::Staging => crate::draft_hold::STAGING_SYNCING,
+            Self::Root => crate::draft_hold::ROOT_SYNCING,
+        }
+    }
+}
+
 impl DraftStore {
     /// Open the store rooted at `store_root`, creating the root itself
     /// (but neither subdirectory) and canonicalizing it. Canonicalization
@@ -269,13 +304,23 @@ impl DraftStore {
     /// or that is being created in this process, is `PathAlreadyExists`, and
     /// so is one taken while the draft is built, whatever took it, which is
     /// kept as it is. A failure before the publication removes the entry and
-    /// publishes nothing.
+    /// publishes nothing. After the publication the draft's own directory,
+    /// `Drafts`, the staging directory and the store root are synced, in that
+    /// order; a failure of any of them is the error, with the draft
+    /// published.
     pub fn create_draft(
         &self,
         name: &str,
         primary_leaf: &str,
         content: &str,
     ) -> Result<Option<String>> {
+        let published = self.create(name, primary_leaf, content)?;
+        published.synced.map(|()| published.id)
+    }
+
+    /// [`create_draft`](Self::create_draft), answering once the publication
+    /// call returned success whatever its syncs answered.
+    fn create(&self, name: &str, primary_leaf: &str, content: &str) -> Result<Published> {
         drafts::validate_name(name)?;
         drafts::validate_name(primary_leaf)?;
         if self.mode == StoreMode::Workspace
@@ -290,7 +335,7 @@ impl DraftStore {
         std::fs::create_dir(&entry).map_err(stage_error)?;
         let created = self
             .stage(&entry, primary_leaf, content)
-            .and_then(|id| self.publish(&entry, name).map(|()| id));
+            .and_then(|id| self.publish(&entry, name, id));
         if created.is_err() {
             // A published entry has left this path, so this removes only
             // one that never reached `Drafts/`.
@@ -341,9 +386,11 @@ impl DraftStore {
 
     /// Move the staging `entry` to `Drafts/<name>` by one publication that
     /// refuses an existing destination (`no_replace::publish`), then sync
-    /// both parents, on Unix, so the move survives a crash. The staged files
-    /// are closed by now, which a Windows move of their directory needs.
-    fn publish(&self, entry: &Path, name: &str) -> Result<()> {
+    /// what it changed ([`sync_published`](Self::sync_published)). An error
+    /// is a publication that did not happen; once it did, the answer is
+    /// [`Published`] with what the syncs answered. The staged files are
+    /// closed by now, which a Windows move of their directory needs.
+    fn publish(&self, entry: &Path, name: &str, id: Option<String>) -> Result<Published> {
         let _serial = self.serial();
         std::fs::create_dir_all(&self.drafts_dir).map_err(|error| {
             ChanError::io_with_context(
@@ -354,17 +401,7 @@ impl DraftStore {
                 ),
             )
         })?;
-        let root =
-            cap_std::fs::Dir::open_ambient_dir(&self.root_canon, cap_std::ambient_authority())
-                .map_err(|error| {
-                    ChanError::io_with_context(
-                        error,
-                        format!(
-                            "failed to open drafts store root {}",
-                            self.root_canon.display()
-                        ),
-                    )
-                })?;
+        let root = self.open_root()?;
         let staged =
             Path::new(STAGING_DIR_NAME).join(entry.file_name().ok_or(ChanError::PathEmpty)?);
         let published = Path::new(DRAFTS_DIR_NAME).join(name);
@@ -376,9 +413,74 @@ impl DraftStore {
                 ChanError::io_with_context(error, format!("failed to publish draft `{name}`"))
             }
         })?;
-        fs_ops::sync_dir(&self.drafts_dir)?;
-        fs_ops::sync_dir(&self.staging_dir)?;
-        Ok(())
+        let synced = root
+            .open_dir(&published)
+            .map_err(|error| {
+                ChanError::io_with_context(
+                    error,
+                    format!("failed to open published draft `{name}`"),
+                )
+            })
+            .and_then(|draft| self.sync_published(&root, &draft, name));
+        Ok(Published { id, synced })
+    }
+
+    /// The store root as a directory handle.
+    fn open_root(&self) -> Result<cap_std::fs::Dir> {
+        cap_std::fs::Dir::open_ambient_dir(&self.root_canon, cap_std::ambient_authority()).map_err(
+            |error| {
+                ChanError::io_with_context(
+                    error,
+                    format!(
+                        "failed to open drafts store root {}",
+                        self.root_canon.display()
+                    ),
+                )
+            },
+        )
+    }
+
+    /// Sync what publishing `draft`, the directory `Drafts/<name>` under
+    /// `root`, changed, each directory after what it holds: the draft's own
+    /// directory, where an install made the draft's entries after the
+    /// directory itself; `Drafts`, which holds the draft's name; the staging
+    /// directory, which held the draft before; and the store root, which
+    /// holds the names of both, made by a store's first create. The first
+    /// failure is the answer and nothing after it is synced. Off Unix a
+    /// directory sync is no call.
+    fn sync_published(
+        &self,
+        root: &cap_std::fs::Dir,
+        draft: &cap_std::fs::Dir,
+        name: &str,
+    ) -> Result<()> {
+        self.sync_at(Durable::Draft, &self.drafts_dir.join(name), || {
+            fs_ops::sync_dir_handle(draft)
+        })?;
+        self.sync_at(Durable::Drafts, &self.drafts_dir, || {
+            fs_ops::sync_dir(&self.drafts_dir)
+        })?;
+        self.sync_at(Durable::Staging, &self.staging_dir, || {
+            fs_ops::sync_dir(&self.staging_dir)
+        })?;
+        self.sync_at(Durable::Root, &self.root_canon, || {
+            fs_ops::sync_dir_handle(root)
+        })
+    }
+
+    /// Run `sync`, which syncs `path`, once the test seam's step for `point`
+    /// has run, so that a test reads the order of the syncs and fails one.
+    fn sync_at(
+        &self,
+        point: Durable,
+        path: &Path,
+        sync: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::draft_hold::reached(&self.drafts_dir, point.step(), path)?;
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = (point, path);
+        sync()
     }
 
     /// Create an empty draft directory by name, materializing `Drafts/`
@@ -711,6 +813,181 @@ mod tests {
 
         assert!(unwound.is_err());
         assert_eq!(store.next_untitled_name().unwrap(), "untitled");
+    }
+
+    /// The sync steps of a publication, in the order a store reaches them.
+    const CHAIN: [crate::draft_hold::Step; 4] = [
+        crate::draft_hold::DRAFT_SYNCING,
+        crate::draft_hold::DRAFTS_SYNCING,
+        crate::draft_hold::STAGING_SYNCING,
+        crate::draft_hold::ROOT_SYNCING,
+    ];
+
+    /// One sync step a store reached: its name, the path it syncs, and the
+    /// names in that path, sorted, when it is a directory.
+    type Reached = (&'static str, PathBuf, Vec<String>);
+
+    /// Arm each of `steps` once for `store` to record what reaches it.
+    fn record(
+        store: &DraftStore,
+        steps: &[crate::draft_hold::Step],
+    ) -> std::sync::Arc<Mutex<Vec<Reached>>> {
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+        for &step in steps {
+            let log = log.clone();
+            crate::draft_hold::on_step(store.drafts_dir(), step, move |path| {
+                let mut names: Vec<String> = std::fs::read_dir(path)
+                    .map(|entries| {
+                        entries
+                            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                names.sort();
+                log.lock()
+                    .unwrap()
+                    .push((step.name(), path.to_path_buf(), names));
+                Ok(())
+            });
+        }
+        log
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A publication's first sync is the draft's own directory, whole by
+    /// then, and `Drafts` comes after it, whether the draft was installed
+    /// child by child (where the arm can be forced) or renamed.
+    #[test]
+    fn a_published_draft_has_its_own_directory_synced_before_drafts() {
+        use crate::no_replace::hooks::{self, Arm, Point};
+        let arms: &[Arm] = if cfg!(unix) {
+            &[Arm::Link, Arm::Native]
+        } else {
+            &[Arm::Native]
+        };
+        for &arm in arms {
+            let _arm = hooks::force(arm);
+            let installed = std::rc::Rc::new(std::cell::Cell::new(false));
+            if arm == Arm::Link {
+                let installed = installed.clone();
+                hooks::at(Point::InstallFile, move || {
+                    installed.set(true);
+                    Ok(())
+                });
+            }
+            let (_root, store) = workspace_store();
+            let log = record(&store, &CHAIN);
+
+            store
+                .create_draft("untitled", "draft.md", "# synced\n")
+                .unwrap();
+
+            assert_eq!(installed.get(), arm == Arm::Link, "{arm:?}: install arm");
+            let log = log.lock().unwrap();
+            let names: Vec<&str> = log.iter().map(|reached| reached.0).collect();
+            assert_eq!(
+                names.get(..2),
+                Some(&["draft-syncing", "drafts-syncing"][..]),
+                "{arm:?}: {log:?}"
+            );
+            assert_eq!(log[0].1, store.drafts_dir().join("untitled"), "{arm:?}");
+            assert_eq!(
+                log[0].2,
+                [drafts::WORKSPACE_ID_FILE, "draft.md"],
+                "{arm:?}: the draft's directory is synced before it is whole"
+            );
+        }
+    }
+
+    /// The first create of a store makes `Drafts` and the staging directory,
+    /// whose names are in the store root, so the root is synced last, after
+    /// both.
+    #[test]
+    fn the_first_draft_of_a_store_has_the_store_root_synced_after_drafts_and_staging() {
+        let (_root, store) = workspace_store();
+        assert!(!store.drafts_dir().exists());
+        let log = record(&store, &CHAIN);
+
+        store
+            .create_draft("untitled", "draft.md", "# first\n")
+            .unwrap();
+
+        let log = log.lock().unwrap();
+        let reached: Vec<(&str, &Path)> = log
+            .iter()
+            .map(|(step, path, _)| (*step, path.as_path()))
+            .collect();
+        let draft = store.drafts_dir().join("untitled");
+        assert_eq!(
+            reached,
+            [
+                ("draft-syncing", draft.as_path()),
+                ("drafts-syncing", store.drafts_dir()),
+                ("staging-syncing", store.staging_dir.as_path()),
+                ("root-syncing", store.root_canon.as_path()),
+            ]
+        );
+        assert_eq!(log[3].2, [DRAFTS_DIR_NAME, STAGING_DIR_NAME]);
+    }
+
+    /// A sync that fails at any of a publication's four steps is the create's
+    /// error, in a workspace store and a standalone one alike, and leaves the
+    /// draft published whole with nothing staged.
+    #[test]
+    fn a_sync_that_fails_after_the_publication_is_the_error_with_the_draft_whole() {
+        for workspace in [true, false] {
+            for step in CHAIN {
+                let case = format!("{step} in a workspace store: {workspace}");
+                let root = TempDir::new().unwrap();
+                let state = root.path().join("state");
+                let store = if workspace {
+                    DraftStore::open_workspace(&state)
+                } else {
+                    DraftStore::open(&state)
+                }
+                .unwrap();
+                let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                crate::draft_hold::on_step(store.drafts_dir(), step, {
+                    let failed = failed.clone();
+                    move |_| {
+                        failed.store(true, Ordering::SeqCst);
+                        Err(std::io::Error::other(format!("injected at {step}")))
+                    }
+                });
+
+                let error = store
+                    .create_draft("untitled", "draft.md", "# kept\n")
+                    .unwrap_err();
+
+                assert!(failed.load(Ordering::SeqCst), "{case}: never reached");
+                assert!(
+                    error.to_string().contains(&format!("injected at {step}")),
+                    "{case}: {error:?}"
+                );
+                let draft = store.drafts_dir().join("untitled");
+                let mut expected = vec!["draft.md"];
+                if workspace {
+                    expected.insert(0, drafts::WORKSPACE_ID_FILE);
+                    store.draft_id("untitled").unwrap();
+                }
+                assert_eq!(names_in(&draft), expected, "{case}");
+                assert_eq!(
+                    std::fs::read_to_string(draft.join("draft.md")).unwrap(),
+                    "# kept\n",
+                    "{case}"
+                );
+                assert_eq!(staged(&store), Vec::<String>::new(), "{case}");
+            }
+        }
     }
 
     #[test]
