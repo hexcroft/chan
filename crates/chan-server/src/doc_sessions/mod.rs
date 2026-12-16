@@ -5509,7 +5509,7 @@ mod tests {
     async fn an_attach_builds_a_session_from_its_record_on_the_blocking_pool() {
         let path = "built-on-the-pool.md";
         let fx = fixture(&[(path, "one\ntwo\n")]);
-        leave_dirty_record_in(&fx.workspace, path, serde_json::json!([[0, "zero\n"], 8])).await;
+        leave_dirty_record_in(&fx.workspace, path, serde_json::json!([[0, "zero", ""], 8])).await;
         // The file moved on as well, so the build merges the two.
         fx.workspace.write_text(path, "one\ntwo\nthree\n").unwrap();
         let built = crate::collab_sessions::worked_on::watch(path);
@@ -9085,7 +9085,7 @@ mod tests {
             .push(
                 version,
                 None,
-                vec![update("c1", json!([17, [0, "pushed\n"]]))],
+                vec![update("c1", json!([17, [0, "pushed", ""]]))],
             )
             .expect("a push while the overwrite writes");
         handle.session().test_fail_after_preflight();
@@ -9267,7 +9267,7 @@ mod tests {
         let fx = fixture(&[("a.md", "base\n")]);
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         drain(&mut rxa);
-        ha.push(0, None, vec![update("c1", json!([5, [0, "more\n"]]))])
+        ha.push(0, None, vec![update("c1", json!([5, [0, "more", ""]]))])
             .unwrap();
         backdate_dirty(ha.session());
         fx.registry.flush_pass(&fx.workspace, &fx.self_writes).await;

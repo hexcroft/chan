@@ -20133,8 +20133,12 @@ mod text_safety_tests {
                     .await
                     .unwrap();
                 let frames = page.take_frames();
-                page.push(0, None, vec![update("c1", json!([4, [0, "peer typed\n"]]))])
-                    .unwrap();
+                page.push(
+                    0,
+                    None,
+                    vec![update("c1", json!([4, [0, "peer typed", ""]]))],
+                )
+                .unwrap();
                 std::fs::remove_file(root.path().join(path)).unwrap();
                 state
                     .doc_sessions

@@ -8,7 +8,8 @@
 //! non-negative integer `n` retains `n` UTF-16 code units, `[n]`
 //! deletes `n` units, and `[n, "line0", "line1", ...]` replaces `n`
 //! units with the lines joined by `"\n"` (so inserting a lone newline
-//! is `[0, "", ""]`). Anything else is rejected at deserialization: a
+//! is `[0, "", ""]`), none of which holds a `\n` or a `\r`. Anything
+//! else is rejected at deserialization: a
 //! malformed change set means a desynced or buggy client, and the doc
 //! route closes that attach loudly rather than guessing.
 //!
@@ -42,7 +43,8 @@ pub enum Section {
     Retain(u64),
     /// Replace the next `del` UTF-16 code units with `lines` joined by
     /// `"\n"` (`[del, lines...]` on the wire). A pure delete is an edit
-    /// with no lines (`[del]`); a pure insert has `del == 0`.
+    /// with no lines (`[del]`); a pure insert has `del == 0`. No line
+    /// holds a `\n` or a `\r`: decoding refuses one that does.
     Edit { del: u64, lines: Vec<String> },
 }
 
@@ -893,6 +895,14 @@ impl<'de> Deserialize<'de> for Section {
                     .ok_or_else(|| de::Error::invalid_length(0, &"a non-empty section array"))?;
                 let mut lines = Vec::new();
                 while let Some(line) = seq.next_element::<String>()? {
+                    // The section joins its lines with `\n`, so a break inside
+                    // one makes a change set the sender's editor and this text
+                    // would count apart (`\r\n` is two units there, one here
+                    // once normalised). It is refused, never split or
+                    // normalised: the server sends back the form it was sent.
+                    if line.contains(['\n', '\r']) {
+                        return Err(de::Error::custom("an inserted line holds a line break"));
+                    }
                     lines.push(line);
                 }
                 Ok(Section::Edit { del, lines })
@@ -962,6 +972,47 @@ mod tests {
                 "should reject {json}"
             );
         }
+    }
+
+    /// Each pair is a change set whose inserted line holds a line break, which
+    /// the decoder refuses, and the same edit spelled as the lines it means,
+    /// which it takes.
+    fn assert_refused_beside_its_lines(pairs: &[(&str, &str)]) {
+        for (broken, as_lines) in pairs {
+            assert!(
+                serde_json::from_str::<ChangeSetJson>(broken).is_err(),
+                "should refuse {broken}"
+            );
+            let lines = parse(as_lines);
+            assert!(
+                lines.sections.iter().all(|section| match section {
+                    Section::Retain(_) => true,
+                    Section::Edit { lines, .. } => lines.iter().all(|l| !l.contains(['\n', '\r'])),
+                }),
+                "{as_lines}"
+            );
+        }
+    }
+
+    #[test]
+    fn grammar_refuses_a_newline_inside_an_inserted_line() {
+        assert_refused_beside_its_lines(&[
+            (r#"[[0,"a\nb"]]"#, r#"[[0,"a","b"]]"#),
+            (r#"[[0,"\n"]]"#, r#"[[0,"",""]]"#),
+            (
+                r#"[1,[0,"x",""],2,[1,"y","z\n"]]"#,
+                r#"[1,[0,"x",""],2,[1,"y","z",""]]"#,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn grammar_refuses_a_carriage_return_inside_an_inserted_line() {
+        assert_refused_beside_its_lines(&[
+            (r#"[[0,"a\rb"]]"#, r#"[[0,"a","b"]]"#),
+            (r#"[[0,"\r"]]"#, r#"[[0,"",""]]"#),
+            (r#"[2,[1,"x","y\r"],1]"#, r#"[2,[1,"x","y",""],1]"#),
+        ]);
     }
 
     #[test]
@@ -1894,6 +1945,7 @@ mod tests {
             let len = rng.below(41);
             (0..len).map(|_| pool[rng.below(pool.len())]).collect()
         };
+        let (mut round_trips, mut refused) = (0, 0);
         for round in 0..4000 {
             let (old, new) = match round % 4 {
                 0 => {
@@ -1913,9 +1965,31 @@ mod tests {
             assert_eq!(applied.text, new, "{old:?} -> {new:?}: {cs:?}");
             assert_eq!(applied.len16, utf16_len(&new));
             assert!(is_canonical(&cs), "{cs:?}");
+            // On the wire: a change set whose inserted lines hold no line
+            // break round-trips; one built from a text that holds `\r` is
+            // refused by the decoder.
             let json = serde_json::to_string(&cs).unwrap();
-            assert_eq!(serde_json::from_str::<ChangeSetJson>(&json).unwrap(), cs);
+            let decoded = serde_json::from_str::<ChangeSetJson>(&json);
+            if inserts_a_line_break(&cs) {
+                assert!(decoded.is_err(), "{json}");
+                refused += 1;
+            } else {
+                assert_eq!(decoded.unwrap(), cs);
+                round_trips += 1;
+            }
         }
+        assert!(
+            round_trips > 0 && refused > 0,
+            "{round_trips} round trips, {refused} refused"
+        );
+    }
+
+    /// Whether an inserted line of `cs` holds a `\n` or a `\r`.
+    fn inserts_a_line_break(cs: &ChangeSetJson) -> bool {
+        cs.sections.iter().any(|section| {
+            matches!(section, Section::Edit { lines, .. }
+                if lines.iter().any(|line| line.contains(['\n', '\r'])))
+        })
     }
 
     /// Whether `line` lies inside one retain of `cs`, at its own offset in

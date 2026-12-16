@@ -2026,6 +2026,48 @@ mod tests {
         server.abort();
     }
 
+    /// A push whose one update inserts `line` at the note's end, a change set
+    /// that spans the note, over a real socket: the writer hears
+    /// `malformed-frame` and the policy close, and nothing of the push is
+    /// applied, logged or fanned.
+    async fn assert_a_push_inserting_is_malformed(line: &str) {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state.clone()).await;
+        let (mut writer, _) = attach_note(address).await;
+        let (mut peer, _) = attach_note(address).await;
+
+        let updates = serde_json::json!([{ "clientID": "c1", "changes": [9, [0, line]] }]);
+        send_text(
+            &mut writer,
+            format!(r#"{{"type":"push","version":0,"updates":{updates}}}"#),
+        )
+        .await;
+        let (before, answer, close) = answer_to_push(&mut writer).await;
+        assert!(before.is_empty(), "frames before the answer: {before:?}");
+        assert_eq!(answer["type"], "error", "{answer}");
+        assert_eq!(answer["reason"], "malformed-frame", "{answer}");
+        assert_eq!(close, Some((1008, "malformed-frame".to_string())));
+
+        let session = state.doc_sessions.get("a.md").expect("the session lives");
+        assert_eq!(session.authority_view().0, "one note\n");
+        assert_eq!(session.http_read_view().authority_version, 0);
+        assert_silent(&mut peer, "a refused push fans nothing").await;
+        // A pull from version 0 answers every update the log holds past it.
+        send_text(&mut peer, r#"{"type":"pull","version":0}"#.to_string()).await;
+        assert_silent(&mut peer, "the log holds no update").await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_push_whose_inserted_line_holds_a_newline_is_malformed_and_applies_nothing() {
+        assert_a_push_inserting_is_malformed("x\ny").await;
+    }
+
+    #[tokio::test]
+    async fn a_push_whose_inserted_line_holds_a_carriage_return_is_malformed_and_applies_nothing() {
+        assert_a_push_inserting_is_malformed("x\ry").await;
+    }
+
     #[tokio::test]
     async fn epoch_pull_takes_the_same_field_as_a_resume() {
         let (_cfg, _root, state) = note_state();
