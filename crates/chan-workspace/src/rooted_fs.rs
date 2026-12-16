@@ -1986,19 +1986,27 @@ impl RootedFs {
     /// inside a stage this copy made, at `to_rel` without replacing anything
     /// ([`crate::no_replace::publish`]): a name taken after the absence check
     /// is kept and the copy is `PathAlreadyExists` for `to`, or for the child
-    /// of `to` a directory install found taken.
+    /// of `to` a directory install found taken. A file the publication
+    /// created and copied into, which another writer replaced, wrote or
+    /// removed before the copy was proved, is left as that writer left it,
+    /// and the copy is [`ChanError::WriteConflict`] naming the modification
+    /// time of what has the name `to` now, if anything does: bytes were
+    /// exposed there, so it is not a taken name.
     pub(crate) fn publish_copy(
         &self,
         staged: &std::path::Path,
         to_rel: &std::path::Path,
         to: &str,
     ) -> Result<()> {
-        use crate::no_replace::{publish, taken_child, PrivateStage};
+        use crate::no_replace::{publish, taken_child, was_lost_after_create, PrivateStage};
 
         #[cfg(test)]
         copy_window::open();
         match publish(&self.dir(), PrivateStage::claimed(staged), to_rel) {
             Ok(()) => Ok(()),
+            Err(error) if was_lost_after_create(&error) => Err(ChanError::WriteConflict {
+                current_mtime_ns: self.stat(to).ok().and_then(|stat| stat.mtime_ns),
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(ChanError::PathAlreadyExists(match taken_child(&error) {
                     Some(child) => fs_ops::rel_path_text(child),
@@ -3753,6 +3761,58 @@ mod mutation_tests {
             Vec::<String>::new(),
             "no copy stage remains"
         );
+    }
+
+    /// Through the copy arm, another writer renames a file over the
+    /// destination the publication created and wrote, before the copy is
+    /// proved: the copy is a write conflict naming that file's time, the
+    /// file stays, and the source and the folder are as they were.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_copy_whose_copied_destination_is_replaced_before_it_is_proved_is_a_write_conflict() {
+        use crate::no_replace::hooks::{self, Arm, Point};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let _forced = hooks::force(Arm::Copy);
+        let root = tempfile::tempdir().unwrap();
+        let rooted = RootedFs::open(root.path().to_path_buf(), 1024).unwrap();
+        fs::write(root.path().join("mine.txt"), "mine").unwrap();
+        let target = root.path().join("copied.txt");
+        let fired = Rc::new(Cell::new(false));
+        hooks::at(Point::CopySynced, {
+            let (fired, target) = (Rc::clone(&fired), target.clone());
+            move || {
+                fired.set(true);
+                let sibling = target.with_extension("theirs");
+                fs::write(&sibling, "theirs")?;
+                fs::rename(sibling, target)
+            }
+        });
+
+        let result = rooted.copy("mine.txt", "copied.txt");
+
+        assert!(fired.get(), "the other writer never acted");
+        let modified = fs::symlink_metadata(&target).unwrap().modified().unwrap();
+        let since = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let theirs = i64::try_from(since.as_nanos()).unwrap();
+        match result {
+            Err(ChanError::WriteConflict { current_mtime_ns }) => {
+                assert_eq!(current_mtime_ns, Some(theirs));
+            }
+            other => panic!("want WriteConflict, got {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&target).unwrap(), "theirs");
+        assert_eq!(
+            fs::read_to_string(root.path().join("mine.txt")).unwrap(),
+            "mine"
+        );
+        let mut names: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["copied.txt", "mine.txt"], "nothing else is left");
     }
 
     #[test]

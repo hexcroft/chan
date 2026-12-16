@@ -3478,9 +3478,11 @@ impl Workspace {
     ///   * `.chan/`, `.git/`, `.hg/` are skipped inside a subtree copy
     ///     (the same control dirs the walk filter and rename never
     ///     touch); copying them would duplicate VCS / app metadata.
-    ///   * Each file write goes through `atomic_write_stream_in` (the same
-    ///     atomic + parent-fsync path every user write uses) and honors
-    ///     the editable-text UTF-8 gate.
+    ///   * Each file is written into a stage beside `to` through
+    ///     `RootedFs::write_atomic_stream` and `fs_ops::stream_and_publish_in`
+    ///     (a synced temporary renamed into place, then its folder synced)
+    ///     and honors the editable-text UTF-8 gate; the finished copy then
+    ///     takes the name `to` only while nothing has it.
     ///
     /// `to` must NOT already exist (the caller resolves a free name
     /// first via `resolve_free_name` for paste-collision handling).

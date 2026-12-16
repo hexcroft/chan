@@ -761,15 +761,18 @@ fn taken_rel(error: &std::io::Error, published: &Path, rel: &str) -> String {
 }
 
 /// The answer for a publication that failed: a name another writer took is
-/// the conflict naming it, a directory the publication made that another
-/// writer moved or replaced while it was installed is a write conflict, and
+/// the conflict naming it; a directory the publication made that another
+/// writer moved or replaced while it was installed, and a file the
+/// publication created and copied into that another writer replaced, wrote
+/// or removed before the copy was proved, are a write conflict, since
+/// another writer changed the destination while the promotion wrote it; and
 /// anything else says what could not be installed. Either way nothing was
 /// replaced and the draft stays.
 fn install_error(error: std::io::Error, published: &Path, rel: &str) -> ChanError {
     if error.kind() == std::io::ErrorKind::AlreadyExists {
         return ChanError::PathAlreadyExists(taken_rel(&error, published, rel));
     }
-    if no_replace::was_moved(&error) {
+    if no_replace::was_moved(&error) || no_replace::was_lost_after_create(&error) {
         return ChanError::WriteConflict {
             current_mtime_ns: None,
         };
@@ -2317,6 +2320,74 @@ mod tests {
                 fx.assert_draft_kept(&NOTE_WITH_MEDIA, &case);
                 fx.assert_nothing_staged(&case);
             }
+        }
+
+        /// Through the copy arm, the promotion of `files` to `target` copies
+        /// `copied_before` files untouched, and then another writer renames
+        /// a file over the copy at `replaced` after it is written and synced,
+        /// before it is proved: the promotion is a write conflict, what it
+        /// placed is taken back, `notes/` holds `left`, and the draft is
+        /// kept.
+        fn copy_replaced_before_it_is_proved(
+            files: &[(&str, &str)],
+            target: &str,
+            copied_before: usize,
+            replaced: &str,
+            left: &[(&str, &str)],
+        ) {
+            let case = format!("{target}, {replaced} replaced");
+            let _arm = hooks::force(Arm::Copy);
+            let fx = Fixture::new(files);
+            let earlier: Vec<_> = (0..copied_before)
+                .map(|_| at(Point::CopySynced, || Ok(())))
+                .collect();
+            let fired = at(Point::CopySynced, replace_file(fx.at(replaced), "theirs"));
+
+            let error = fx.promote(target).unwrap_err();
+
+            assert!(
+                fired.get() && earlier.iter().all(|fired| fired.get()),
+                "{case}: the other writer never acted"
+            );
+            assert_conflict(&error, &case);
+            assert_eq!(snapshot(&fx.at("notes")), tree(left), "{case}");
+            fx.assert_draft_kept(files, &case);
+            fx.assert_nothing_staged(&case);
+        }
+
+        #[test]
+        fn a_single_file_promotion_whose_copy_is_replaced_before_it_is_proved_is_a_write_conflict()
+        {
+            copy_replaced_before_it_is_proved(
+                &NOTE,
+                "notes/note.md",
+                0,
+                "notes/note.md",
+                &[("note.md", "theirs")],
+            );
+        }
+
+        #[test]
+        fn a_directory_promotion_whose_copied_file_is_replaced_before_it_is_proved_is_a_write_conflict(
+        ) {
+            copy_replaced_before_it_is_proved(
+                &NOTE_WITH_IMAGE,
+                "notes/bundle",
+                1,
+                "notes/bundle/image.png",
+                &[("bundle/image.png", "theirs")],
+            );
+        }
+
+        #[test]
+        fn a_merge_whose_copied_file_is_replaced_before_it_is_proved_is_a_write_conflict() {
+            copy_replaced_before_it_is_proved(
+                &NOTE_WITH_IMAGE,
+                "notes",
+                1,
+                "notes/image.png",
+                &[("image.png", "theirs")],
+            );
         }
 
         fn mkfifo(path: &Path) -> std::io::Result<()> {
