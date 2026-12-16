@@ -171,7 +171,10 @@ pub(super) fn publish_file(
 /// is, and is [`lost_after_create`]: this call made the name and exposed
 /// bytes there, so it is never answered as a taken name or a missing path.
 /// The exclusive create's own `ErrorKind::AlreadyExists` is the taken name,
-/// with nothing published.
+/// with nothing published. Every failure between the exclusive create and
+/// the proof, the first read of the created file's identity included, keeps
+/// the stage and goes through [`remove_partial`], so a file this call made
+/// does not hold the name against the next attempt.
 fn copy_exclusive(
     ends: &Ends<'_>,
     made: NodeId,
@@ -215,11 +218,12 @@ fn copy_exclusive(
     let mut create = OpenOptions::new();
     create.read(true).write(true).create_new(true).mode(0o600);
     let mut target = ends.to_dir.open_with(ends.to_leaf, &create)?;
-    // The handle stays open to the end, so this inode cannot be reused by
-    // another file while the checks below compare against it.
-    let created = NodeId::from_metadata(&target.metadata()?);
     let mut written = Written::default();
     let copied = (|| {
+        hook!(Created)?;
+        // The handle stays open to the end, so this inode cannot be reused
+        // by another file while the checks below compare against it.
+        let created = NodeId::from_metadata(&target.metadata()?);
         hook!(Copy)?;
         copy_hashed(&mut source, &mut target, &mut written)?;
         if written.len != staged_len {
@@ -237,13 +241,16 @@ fn copy_exclusive(
         hook!(CopySynced)?;
         #[cfg(any(test, feature = "test-hooks"))]
         super::copy_arm_faults::interfere(ends.to_dir, ends.to_leaf)?;
-        Ok(())
+        Ok(created)
     })();
-    if let Err(error) = copied {
-        let _ = hook!(CopyFailed);
-        remove_partial(ends, &mut target, created, &written);
-        return Err(error);
-    }
+    let created = match copied {
+        Ok(created) => created,
+        Err(error) => {
+            let _ = hook!(CopyFailed);
+            remove_partial(ends, &mut target, &written);
+            return Err(error);
+        }
+    };
     let copy = prove_copy(
         ends,
         &mut target,
@@ -371,14 +378,13 @@ fn read_back(
 /// into the file that lands after the read and before this look leaves it
 /// too. Every other case is another writer's entry or holds another
 /// writer's bytes, and the destination is left with a warning that names the
-/// case; so it is when the proof cannot read the file. What stays open is
-/// the time from the look at the name to the unlink, two adjacent calls.
-fn remove_partial(
-    ends: &Ends<'_>,
-    target: &mut cap_std::fs::File,
-    created: NodeId,
-    written: &Written,
-) {
+/// case; so it is when the proof cannot read the file. The proof needs
+/// nothing the copy read before it failed: the identity it compares the name
+/// with, and the node that tells a written file from another writer's entry
+/// in the warning, are the ones its own read through the handle saw. What
+/// stays open is the time from the look at the name to the unlink, two
+/// adjacent calls.
+fn remove_partial(ends: &Ends<'_>, target: &mut cap_std::fs::File, written: &Written) {
     let left = |case: &str| {
         tracing::warn!(name = ?ends.to_leaf, case, "a failed copy's destination is not removed");
     };
@@ -398,7 +404,7 @@ fn remove_partial(
                 tracing::warn!(name = ?ends.to_leaf, %cleanup, "partial copy left at its destination");
             }
         }
-        Ok(meta) if NodeId::from_metadata(&meta) == created => {
+        Ok(meta) if NodeId::from_metadata(&meta) == before.node() => {
             left("it holds bytes the copy did not write");
         }
         Ok(_) => left("its name holds another writer's entry"),

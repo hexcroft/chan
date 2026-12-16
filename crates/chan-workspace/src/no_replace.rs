@@ -865,6 +865,10 @@ pub(crate) mod hooks {
     pub(crate) enum Point {
         /// Before the call that gives a stage its name.
         Publish,
+        /// The copy arm, with the destination created and its identity not
+        /// yet read from the created handle. An error answered here is that
+        /// read's own answer.
+        Created,
         /// The copy arm, with the destination created and nothing written.
         Copy,
         /// The copy arm, with the bytes written and synced and nothing yet

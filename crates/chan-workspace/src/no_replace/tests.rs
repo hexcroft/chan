@@ -644,37 +644,45 @@ mod unix {
         assert_no_reserved(tmp.path());
     }
 
+    /// A copy that fails once its destination is created, at the first read
+    /// of the created file's identity or while it copies, removes the file it
+    /// created and keeps the stage.
     #[test]
     fn a_failed_copy_withdraws_the_destination_it_created() {
-        let _forced = hooks::force(Arm::Copy);
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = open(&tmp);
-        let (stage, out) = (tmp.path().join(".stage"), tmp.path().join("out.txt"));
-        stdfs::write(&stage, "staged").unwrap();
-        let staged = ino(&stage);
-        let created = Rc::new(Cell::new(false));
-        let failing = at(Point::Copy, {
-            let (created, out) = (Rc::clone(&created), out.clone());
-            move || {
-                created.set(stdfs::symlink_metadata(out).is_ok());
-                Err(injected())
-            }
-        });
+        for point in [Point::Created, Point::Copy] {
+            let _forced = hooks::force(Arm::Copy);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let (stage, out) = (tmp.path().join(".stage"), tmp.path().join("out.txt"));
+            stdfs::write(&stage, "staged").unwrap();
+            let staged = ino(&stage);
+            let created = Rc::new(Cell::new(false));
+            let failing = at(point, {
+                let (created, out) = (Rc::clone(&created), out.clone());
+                move || {
+                    created.set(stdfs::symlink_metadata(out).is_ok());
+                    Err(injected())
+                }
+            });
 
-        let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
+            let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
 
-        assert!(failing.get());
-        assert!(is_injected(&error), "{error}");
-        assert!(created.get(), "the destination existed while the copy ran");
-        assert!(absent(&out), "{:?}", snapshot(tmp.path()));
-        assert_eq!(read(&stage), "staged");
-        assert_eq!(ino(&stage), staged);
-        assert_no_reserved(tmp.path());
+            assert!(failing.get(), "{point:?}");
+            assert!(is_injected(&error), "{point:?}: {error}");
+            assert!(
+                created.get(),
+                "{point:?}: the destination existed when the copy failed"
+            );
+            assert!(absent(&out), "{point:?}: {:?}", snapshot(tmp.path()));
+            assert_eq!(read(&stage), "staged", "{point:?}");
+            assert_eq!(ino(&stage), staged, "{point:?}");
+            assert_no_reserved(tmp.path());
+        }
     }
 
     #[test]
     fn a_failed_copy_keeps_a_file_another_writer_put_at_the_destination() {
-        for point in [Point::Copy, Point::CopyFailed] {
+        for point in [Point::Created, Point::Copy, Point::CopyFailed] {
             let _forced = hooks::force(Arm::Copy);
             let tmp = tempfile::tempdir().unwrap();
             let dir = open(&tmp);
@@ -688,13 +696,13 @@ mod unix {
                     Ok(())
                 }
             };
-            let fired = if point == Point::Copy {
-                vec![at(Point::Copy, move || replace().and(Err(injected())))]
-            } else {
+            let fired = if point == Point::CopyFailed {
                 vec![
                     at(Point::Copy, || Err(injected())),
                     at(Point::CopyFailed, replace),
                 ]
+            } else {
+                vec![at(point, move || replace().and(Err(injected())))]
             };
 
             let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
