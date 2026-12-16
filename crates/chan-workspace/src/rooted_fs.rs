@@ -2920,12 +2920,21 @@ impl LookedFile {
     /// identity must still be the one the read took (the inode, the length,
     /// and the modification and change times, so no write reached the file
     /// since); then the look's own path is resolved again from the
-    /// workspace's root without following a link, each directory on the way
-    /// looked at by its name, and the root, every directory on the way and
-    /// the file must be the ones the look met. Any
-    /// failure is the error, and the caller takes no change. A file looked
-    /// at through a link on its path cannot be proven this way and is the
-    /// error too.
+    /// workspace's root exactly as the look resolved it, through the same
+    /// root handle and following a link inside the root where the look's
+    /// open followed one, and the folder it reaches must be the folder the
+    /// look read in, the name in it must hold the file that was read, and
+    /// the path the root is registered at must still lead to that root.
+    /// Where the look met no link on its path, each directory on the way,
+    /// looked at by its name, must also be the one the look met. Any
+    /// failure is the error, and the caller takes no change.
+    ///
+    /// For a file the look reached through a link inside the root, the
+    /// climb goes through the real parents of the folder that holds the
+    /// file, the directories whose entries name it, so those are synced;
+    /// the directory holding the link's own entry is synced only where it is
+    /// also one of them, and the resolution proves that the path still leads
+    /// to the folder, not that the link's entry is on stable storage.
     ///
     /// Off Unix this does nothing and answers `Ok(())`: no sync of a file
     /// opened for reading is made there and no directory sync exists, so it
@@ -2960,22 +2969,25 @@ impl LookedFile {
         }
     }
 
-    /// Whether the look's path, resolved again from the workspace's root
-    /// without following a link, names the file that was read: the path the
-    /// root is registered at, looked at without following a final link,
-    /// holds the root the look went through (its device and inode); each
-    /// directory on the way, looked at by its name and passed through
-    /// ([`folders_on_the_way`]), is the one the look's own walk met; and
-    /// the name in the last of them holds the file's inode.
+    /// Whether the look's path, resolved again from the workspace's root as
+    /// the look resolved it, names the file that was read: the path the
+    /// root is registered at, looked at as opening the workspace looks at
+    /// it (links before its last component followed, a link at its last
+    /// refused), holds the root the look went through (its device and
+    /// inode); the path's folder, opened from the look's root handle as the
+    /// look opened it, is the folder the look read in; where the look's own
+    /// walk met no link, each directory on the way, looked at by its name
+    /// and passed through ([`folders_on_the_way`]), is the one that walk
+    /// met; and the name in the folder holds the file's inode.
+    ///
+    /// The directories in between are compared only where the look met no
+    /// link: there they also refuse a directory on the way replaced by
+    /// another into which the folder read was moved whole, which the climb
+    /// may not have synced, though the path leads to the same folder.
     #[cfg(unix)]
     fn still_on_its_path(&self) -> Result<()> {
+        use crate::file_identity::dir_node;
         use std::os::unix::fs::MetadataExt as _;
-        let Some(way) = &self.way else {
-            return Err(ChanError::Io(format!(
-                "{} was looked at through a link on its path, which a sync cannot prove",
-                self.rel
-            )));
-        };
         let moved = |what: &str| {
             ChanError::Io(format!(
                 "{} no longer names the file that was read: {what}",
@@ -2990,11 +3002,30 @@ impl LookedFile {
             return Err(moved("the workspace's root is another directory"));
         }
         let rel_path = fs_ops::validate_rel(&self.rel)?;
-        let Some((now, folder)) = folders_on_the_way(&self.root, &rel_path).map_err(looked)? else {
-            return Err(moved("a folder on its path holds no directory"));
+        let folder = match rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => self.root.open_dir(parent),
+            None => self.root.try_clone(),
         };
-        if now != *way {
-            return Err(moved("a folder on its path is another directory"));
+        let folder = match folder {
+            Ok(folder) => folder,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(moved("its path no longer leads to a folder"))
+            }
+            Err(error) => return Err(looked(error)),
+        };
+        if dir_node(&folder).map_err(looked)? != dir_node(&self.folder).map_err(looked)? {
+            return Err(moved("its path leads to another folder"));
+        }
+        if let Some(way) = &self.way {
+            match folders_on_the_way(&self.root, &rel_path).map_err(looked)? {
+                Some((now, _)) if now == *way => {}
+                _ => return Err(moved("a folder on its path is another directory")),
+            }
         }
         let named = match crate::file_identity::file_at(&folder, &self.leaf) {
             Ok(named) => named,

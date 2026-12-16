@@ -15395,25 +15395,106 @@ mod look_tests {
         assert_no_longer_named(&synced, "the root");
     }
 
-    /// A file looked at through a symlinked folder under the root: its path
-    /// cannot be walked without following a link, so its sync fails and
-    /// proves nothing.
+    /// A file looked at through a symlinked folder under the root, nothing
+    /// changed since: its sync succeeds, and the folders synced are the
+    /// ones the file really lies in, up to the root.
     #[cfg(unix)]
     #[test]
-    fn syncing_what_was_read_through_a_linked_folder_fails() {
+    fn syncing_what_was_read_through_a_linked_folder_syncs_the_real_folders() {
+        let (_cfg, root, workspace) = workspace();
+        let (real, sub) = (root.path().join("real"), root.path().join("real/sub"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("doc.md"), "mine").unwrap();
+        std::os::unix::fs::symlink("real/sub", root.path().join("link")).unwrap();
+        let looked = present(workspace.look("link/doc.md"));
+        let seen = watch(|_| Ok(()));
+
+        let synced = looked.sync_as_read();
+
+        let ops = seen.ops();
+        drop(seen);
+        assert!(synced.is_ok(), "{synced:?}");
+        assert_eq!(
+            ops,
+            vec![
+                Op::SyncFile(node(&sub.join("doc.md"))),
+                Op::SyncDir(node(&sub)),
+                Op::SyncDir(node(&real)),
+                Op::SyncDir(node(root.path())),
+            ]
+        );
+    }
+
+    /// The link the look went through pointed at another folder, holding a
+    /// file of the same name, after the look: the sync fails.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_fails_once_its_link_leads_to_another_folder() {
+        let (_cfg, root, workspace) = workspace();
+        let (sub, other) = (root.path().join("real/sub"), root.path().join("other"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(sub.join("doc.md"), "mine").unwrap();
+        std::fs::write(other.join("doc.md"), "theirs").unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink("real/sub", &link).unwrap();
+        let looked = present(workspace.look("link/doc.md"));
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("other", &link).unwrap();
+
+        let synced = looked.sync_as_read();
+
+        assert_no_longer_named(&synced, "the link repointed");
+    }
+
+    /// The folder a link leads to replaced at its own path after the look,
+    /// by a new folder holding a new file: the sync through the link fails.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_fails_once_its_linked_folders_target_is_replaced_at_its_path() {
         let (_cfg, root, workspace) = workspace();
         let sub = root.path().join("real/sub");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("doc.md"), "mine").unwrap();
         std::os::unix::fs::symlink("real/sub", root.path().join("link")).unwrap();
         let looked = present(workspace.look("link/doc.md"));
+        std::fs::rename(&sub, root.path().join("real/old")).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("doc.md"), "theirs").unwrap();
 
         let synced = looked.sync_as_read();
 
-        assert!(
-            matches!(&synced, Err(error) if error.to_string().contains("through a link")),
-            "{synced:?}"
+        assert_no_longer_named(&synced, "the link's target replaced");
+    }
+
+    /// A workspace whose registered root path runs through a link, its
+    /// parent moved away and linked back after the registration: a look
+    /// under it syncs.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_under_a_root_registered_through_a_link_succeeds() {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let holder = tempfile::TempDir::new().unwrap();
+        let library = crate::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        let parent = holder.path().join("parent");
+        std::fs::create_dir_all(parent.join("ws")).unwrap();
+        let row = library.register_workspace(&parent.join("ws")).unwrap();
+        let moved = holder.path().join("moved");
+        std::fs::rename(&parent, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &parent).unwrap();
+        let workspace = library.open_workspace(&parent.join("ws")).unwrap();
+        assert_eq!(workspace.root(), row.root_path.as_path());
+        assert_ne!(
+            std::fs::canonicalize(workspace.root()).unwrap(),
+            workspace.root(),
+            "the registered root runs through a link"
         );
+        std::fs::write(moved.join("ws/doc.md"), "mine").unwrap();
+        let looked = present(workspace.look("doc.md"));
+
+        let synced = looked.sync_as_read();
+
+        assert!(synced.is_ok(), "{synced:?}");
     }
 
     /// A folder of the climb whose sync fails: the sync of what was read
