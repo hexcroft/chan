@@ -20799,6 +20799,58 @@ mod tests {
         }
     }
 
+    /// The guard a mounted removal asks before it lets the workspace go
+    /// refuses over a document's record and the journal beside it, and its
+    /// words name that document once; a journal left alone that holds its
+    /// magic and nothing else is void, holds nothing back, and the removal
+    /// goes ahead over it.
+    #[tokio::test]
+    async fn a_mounted_removal_names_a_held_document_once_and_goes_ahead_over_a_void_journal() {
+        let (_cfg, root, host, _seen) = holding_host(&[]).await;
+        let documents = host
+            .library()
+            .workspace_paths_for(root.path())
+            .expect("registered")
+            .editor_sessions
+            .join("v1/documents");
+        std::fs::create_dir_all(&documents).unwrap();
+        std::fs::write(documents.join("a.md.json"), b"text in no file").unwrap();
+        std::fs::write(
+            documents.join("a.md.journal"),
+            chan_workspace::journal_frames::MAGIC,
+        )
+        .unwrap();
+
+        let removed = host.remove_workspace_for_root(root.path(), false).await;
+        let Err(Error::Core(error)) = &removed else {
+            panic!("the removal over a record and its journal answered {removed:?}");
+        };
+        let ChanError::UnsavedRecoveryText { records, .. } = error else {
+            panic!("the removal over a record and its journal answered {error:?}");
+        };
+        let words = error.to_string();
+        assert_eq!(
+            (records.clone(), words.matches("a.md").count()),
+            (
+                vec![
+                    "v1/documents/a.md.journal".to_string(),
+                    "v1/documents/a.md.json".to_string(),
+                ],
+                1
+            ),
+            "(the files held back, how often the words name the document): {words}"
+        );
+
+        std::fs::remove_file(documents.join("a.md.json")).unwrap();
+        assert_eq!(
+            host.remove_workspace_for_root(root.path(), false)
+                .await
+                .expect("the removal over a void journal alone"),
+            WorkspaceLifecycleOutcome::Completed
+        );
+        assert!(host.library().list_workspaces().is_empty());
+    }
+
     /// A removal and a turn-off that would refuse over live terminals look at
     /// them before they hold the editors, so they freeze nothing.
     #[tokio::test]

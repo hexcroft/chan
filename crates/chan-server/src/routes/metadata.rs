@@ -365,7 +365,8 @@ pub(super) const UNSETTLED_WHY: &str = "a failed write, an unresolved conflict, 
 /// could not read, and to fix the permissions of a part it could not read),
 /// then what clears each of the rest: text in a recovery copy in use is saved
 /// or resolved by opening the workspace; a copy set aside as one chan cannot
-/// use, named where it is, is removed once nothing in it is needed; a draft
+/// use, every file of it named where it is, a document's together and its
+/// record before its journal, is removed once nothing in it is needed; a draft
 /// is saved as a file or deleted from the open workspace. `kept` are the
 /// drafts that hold the text of a gone file whose record a reopen turned into
 /// a draft. A forget of the workspace at `forgetting` also names the discard
@@ -376,7 +377,7 @@ pub(crate) fn held_records_sentence(
     kept: &[KeptDraft],
     forgetting: Option<&Path>,
 ) -> String {
-    use chan_workspace::sidecar_store::{RECOVERY_RECORDS, RECOVERY_SET_ASIDE};
+    use chan_workspace::sidecar_store::{group_held_files, RECOVERY_RECORDS, RECOVERY_SET_ASIDE};
     let chan_workspace::ChanError::UnsavedRecoveryText {
         store,
         records,
@@ -400,8 +401,12 @@ pub(crate) fn held_records_sentence(
             "open the workspace to save or resolve the text of its recovery copies".to_string(),
         );
     }
-    let aside: Vec<String> = records
-        .iter()
+    // Every file set aside is listed, a document's together and its record
+    // first, as the guard groups them: the guard's own order is by name,
+    // which puts a journal before its record.
+    let aside: Vec<String> = group_held_files(records)
+        .into_iter()
+        .flat_map(|group| group.files)
         .filter(|record| in_dir(RECOVERY_SET_ASIDE, record))
         .map(|record| store.join(record).display().to_string())
         .collect();
@@ -2018,6 +2023,83 @@ mod tests {
                 .as_str()
                 .is_some_and(|said| said.starts_with("unsaved text: a.md, b.excalidraw")),
             "{body}"
+        );
+    }
+
+    /// A wipe refused over a document's files in the recovery store names
+    /// the document once, in its `paths` and in the guard's words, whatever
+    /// files of it the store holds, and its words list every file of it set
+    /// aside to remove, by its full path, its record before its journal.
+    #[tokio::test]
+    async fn a_refused_wipe_names_a_document_once_and_lists_its_set_aside_files_record_first() {
+        let store = std::path::PathBuf::from("/home/u/.chan/workspaces/k/editor-sessions");
+        let remove = |files: &[&str]| {
+            let full: Vec<String> = files
+                .iter()
+                .map(|file| store.join(file).display().to_string())
+                .collect();
+            format!(
+                "remove each recovery copy chan set aside as one it cannot use ({}) once nothing \
+                 in it is needed",
+                full.join(", ")
+            )
+        };
+        // The files the guard holds back, in the order it sorts them, and
+        // the ways the words give to keep or clear their text.
+        let cases = [
+            (
+                "a live pair",
+                vec!["v1/documents/a.md.journal", "v1/documents/a.md.json"],
+                "open the workspace to save or resolve the text of its recovery copies".to_string(),
+            ),
+            (
+                "a set-aside pair",
+                vec![
+                    "unusable/documents/a.md.journal",
+                    "unusable/documents/a.md.json",
+                ],
+                remove(&[
+                    "unusable/documents/a.md.json",
+                    "unusable/documents/a.md.journal",
+                ]),
+            ),
+            (
+                "a journal set aside alone",
+                vec!["unusable/documents/a.md.journal"],
+                remove(&["unusable/documents/a.md.journal"]),
+            ),
+        ];
+        let mut said = Vec::new();
+        let mut expected = Vec::new();
+        for (case, files, ways) in cases {
+            let error = chan_workspace::ChanError::UnsavedRecoveryText {
+                store: store.clone(),
+                records: files.iter().map(|file| file.to_string()).collect(),
+                unreadable: Vec::new(),
+                drafts: Vec::new(),
+            };
+            let guard = error.to_string();
+            let response = held_records_refusal(&error, &[], None);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            said.push((
+                case,
+                body["paths"].clone(),
+                guard.matches("a.md").count(),
+                body["error"].as_str().unwrap_or_default().to_string(),
+            ));
+            expected.push((
+                case,
+                serde_json::json!(["a.md"]),
+                1,
+                format!("{UNSAVED_TEXT}{guard}. To keep or clear that text: {ways}"),
+            ));
+        }
+        assert_eq!(
+            said, expected,
+            "(the case, the paths, how often the guard's words name the document, the words)"
         );
     }
 

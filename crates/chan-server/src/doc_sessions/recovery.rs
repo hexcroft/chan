@@ -367,14 +367,17 @@ fn listed_paths(kind: RecoveryKind, dir: &str, records: &[String]) -> Vec<String
 
 /// The workspace paths the records and unreadable parts of a recovery store
 /// are for, as the store's guard names them relative to the store
-/// ([`ChanError::UnsavedRecoveryText`]), each once: a record's path, set
-/// aside or not, and a part's directory with its trailing `/`, `./` for a
-/// whole tree. An entry that spells neither is named as it is.
+/// ([`ChanError::UnsavedRecoveryText`]), each once: for a record or a
+/// document's journal, set aside or not, the path it is for, so a document
+/// whose record and journal are both held back is one path; for a part, its
+/// directory with its trailing `/`, `./` for a whole tree. An entry that
+/// spells none of them is named as it is.
 pub(crate) fn held_paths(records: &[String], unreadable: &[String]) -> Vec<String> {
     let dirs: Vec<(String, bool)> = [RecoveryKind::Document, RecoveryKind::Scene]
         .into_iter()
         .flat_map(|kind| [(records_dir(kind), false), (aside_dir(kind), true)])
         .collect();
+    let journals = records_dir(RecoveryKind::Document);
     let mut paths: Vec<String> = records
         .iter()
         .map(|rel| {
@@ -386,6 +389,7 @@ pub(crate) fn held_paths(records: &[String], unreadable: &[String]) -> Vec<Strin
                         recorded_path(dir, rel)
                     }
                 })
+                .or_else(|| journaled_path(&journals, rel))
                 .unwrap_or_else(|| rel.clone())
         })
         .chain(unreadable.iter().map(|part| {
@@ -2317,6 +2321,97 @@ mod tests {
                 "v1/documents_extra/c.md.json".to_string(),
             ]
         );
+    }
+
+    fn strings(files: &[&str]) -> Vec<String> {
+        files.iter().map(|file| file.to_string()).collect()
+    }
+
+    /// A document whose record and journal the guard holds back is one
+    /// path, and so is one whose journal alone it holds back, or whose
+    /// files it holds both in use and set aside. A journal's name under
+    /// another directory spells no known file and is named as it is.
+    #[test]
+    fn held_paths_names_a_document_with_a_record_and_a_journal_once() {
+        let cases = [
+            strings(&["v1/documents/a.md.journal", "v1/documents/a.md.json"]),
+            strings(&["v1/documents/a.md.journal"]),
+            strings(&[
+                "unusable/documents/a.md.journal",
+                "unusable/documents/a.md.json",
+                "v1/documents/a.md.journal",
+                "v1/documents/a.md.json",
+            ]),
+        ];
+        for records in cases {
+            assert_eq!(held_paths(&records, &[]), strings(&["a.md"]), "{records:?}");
+        }
+        assert_eq!(
+            held_paths(
+                &strings(&[
+                    "v1/documents/d/b.md.journal",
+                    "v1/documents/d/b.md.json",
+                    "v1/scenes/c.excalidraw.journal",
+                ]),
+                &[],
+            ),
+            strings(&["d/b.md", "v1/scenes/c.excalidraw.journal"])
+        );
+    }
+
+    /// A document's record and journal set aside, numbered or not, are one
+    /// path.
+    #[test]
+    fn held_paths_names_a_set_aside_pair_once() {
+        for records in [
+            strings(&[
+                "unusable/documents/a.md.journal",
+                "unusable/documents/a.md.json",
+            ]),
+            strings(&[
+                "unusable/documents/a.md.journal",
+                "unusable/documents/a.md.journal~2",
+                "unusable/documents/a.md.json",
+                "unusable/documents/a.md.json~2",
+            ]),
+        ] {
+            assert_eq!(held_paths(&records, &[]), strings(&["a.md"]), "{records:?}");
+        }
+    }
+
+    /// A journal with no record beside it whose framing is damaged, a frame
+    /// in the middle failing its check, holds a wipe back, and the refusal
+    /// names it once, by its document's path.
+    #[test]
+    fn held_paths_names_a_lone_damaged_journal_by_its_documents_path() {
+        use self::pair::{put, sessions};
+        use chan_workspace::journal_frames::{frame, walk, MAGIC};
+        let mut bytes = MAGIC.to_vec();
+        let middle = bytes.len() + frame(b"one").unwrap().len();
+        for payload in [&b"one"[..], b"two", b"three"] {
+            bytes.extend(frame(payload).unwrap());
+        }
+        // The middle frame's last payload byte.
+        let at = middle + frame(b"two").unwrap().len() - 1;
+        bytes[at] ^= 0xff;
+        assert_eq!(walk(&bytes).end, End::Damaged);
+        let (_config, _root, workspace) = fixture();
+        put(&workspace, None, Some(&bytes));
+
+        let refused = chan_workspace::sidecar_store::refuse_over_unsaved_text(
+            sessions(&workspace).root(),
+            None,
+        );
+        let Err(ChanError::UnsavedRecoveryText {
+            records,
+            unreadable,
+            ..
+        }) = &refused
+        else {
+            panic!("the guard does not hold the wipe back: {refused:?}");
+        };
+        assert_eq!(*records, strings(&["v1/documents/a.md.journal"]));
+        assert_eq!(held_paths(records, unreadable), strings(&["a.md"]));
     }
 
     #[test]

@@ -2660,66 +2660,97 @@ mod tests {
         );
     }
 
-    /// A reset whose guard at the wipe refuses over a record that reached
-    /// the store after its scan, for a file that is gone, names the draft its
-    /// reopen keeps that text in, as its scan's refusal does: the 409 says
-    /// where the text is now.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reset_refused_at_its_wipe_names_the_draft_its_reopen_made() {
-        struct BesideALateRecord;
-        impl ResetWorkspaceOps for BesideALateRecord {
-            fn reset_workspace(
-                &self,
-                state: &AppState,
-                mode: ResetMode,
-            ) -> chan_workspace::Result<ResetReport> {
-                use crate::doc_sessions::recovery::{
-                    RecoveryAuthority, RecoveryBaseline, RecoveryKind, RecoveryRecord,
-                    RecoveryState,
-                };
-                let store = state
-                    .library
-                    .workspace_paths_for(&state.workspace_root)
-                    .unwrap()
-                    .editor_sessions;
-                let record = RecoveryRecord::new(
-                    RecoveryKind::Document,
-                    "gone.md".into(),
-                    RecoveryAuthority {
-                        content: "late text".into(),
-                        version: 1,
-                        write_budget: 1024,
-                        flushed_mtime_ns: None,
-                    },
-                    RecoveryBaseline {
-                        content: String::new(),
-                        content_hash: crate::disk_echo::content_hash(""),
-                        mtime_ns: None,
-                        authority_version: 0,
-                    },
-                    RecoveryState::Dirty,
-                );
-                let at = store.join("v1/documents/gone.md.json");
-                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-                std::fs::write(&at, serde_json::to_vec(&record).unwrap()).unwrap();
-                state.library.reset_workspace(&state.workspace_root, mode)
-            }
+    /// Reset ops that leave files in the recovery store after the reset's
+    /// scan and before its wipe, as another process's writes meanwhile
+    /// would: each a store-relative name and its bytes.
+    struct BesideLateFiles(Vec<(&'static str, Vec<u8>)>);
 
-            fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
-                state.library.open_workspace(&state.workspace_root)
+    impl ResetWorkspaceOps for BesideLateFiles {
+        fn reset_workspace(
+            &self,
+            state: &AppState,
+            mode: ResetMode,
+        ) -> chan_workspace::Result<ResetReport> {
+            let store = state
+                .library
+                .workspace_paths_for(&state.workspace_root)
+                .unwrap()
+                .editor_sessions;
+            for (name, bytes) in &self.0 {
+                let at = store.join(name);
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::write(&at, bytes).unwrap();
             }
+            state.library.reset_workspace(&state.workspace_root, mode)
         }
-        let test = reset_test_state();
-        let state = test.state.clone();
-        let refused =
-            perform_reset_with(&state, ResetMode::Everything, Arc::new(BesideALateRecord)).await;
-        let error = refused.expect_err("the guard at the wipe refuses over the late record");
+
+        fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
+            state.library.open_workspace(&state.workspace_root)
+        }
+    }
+
+    /// The bytes of a dirty record of the document at `path`, holding text
+    /// its file lacks.
+    fn late_record(path: &str) -> Vec<u8> {
+        use crate::doc_sessions::recovery::{
+            RecoveryAuthority, RecoveryBaseline, RecoveryKind, RecoveryRecord, RecoveryState,
+        };
+        let record = RecoveryRecord::new(
+            RecoveryKind::Document,
+            path.into(),
+            RecoveryAuthority {
+                content: "late text".into(),
+                version: 1,
+                write_budget: 1024,
+                flushed_mtime_ns: None,
+            },
+            RecoveryBaseline {
+                content: String::new(),
+                content_hash: crate::disk_echo::content_hash(""),
+                mtime_ns: None,
+                authority_version: 0,
+            },
+            RecoveryState::Dirty,
+        );
+        serde_json::to_vec(&record).unwrap()
+    }
+
+    /// An Everything reset of `state` whose guard at the wipe refuses over
+    /// `files`, left in the store after its scan: the refusal, its status
+    /// and its body.
+    async fn reset_refused_at_its_wipe_over(
+        state: &Arc<AppState>,
+        files: Vec<(&'static str, Vec<u8>)>,
+    ) -> (ResetError, StatusCode, serde_json::Value) {
+        let refused = perform_reset_with(
+            state,
+            ResetMode::Everything,
+            Arc::new(BesideLateFiles(files)),
+        )
+        .await;
+        let error = refused.expect_err("the guard at the wipe refuses over the late files");
         let response = err_from_reset(&error);
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (error, status, body)
+    }
+
+    /// A reset whose guard at the wipe refuses over a record that reached
+    /// the store after its scan, for a file that is gone, names the draft its
+    /// reopen keeps that text in, as its scan's refusal does: the 409 says
+    /// where the text is now.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_refused_at_its_wipe_names_the_draft_its_reopen_made() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let (_, status, body) = reset_refused_at_its_wipe_over(
+            &state,
+            vec![("v1/documents/gone.md.json", late_record("gone.md"))],
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(
             body["drafts"],
@@ -2732,6 +2763,73 @@ mod tests {
                 .is_some_and(|sentence| sentence.contains("recovered-gone.md")),
             "{body}"
         );
+    }
+
+    /// A reset refused at its wipe over a document's files names the
+    /// document once, in its `paths` and in the guard's words, whether the
+    /// store holds its record and its journal or only a journal set aside,
+    /// and its words list the file set aside to remove, by its full path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_refused_at_its_wipe_names_a_document_once_whatever_files_of_it_are_held() {
+        let journal = chan_workspace::journal_frames::MAGIC.to_vec();
+        let cases = [
+            (
+                "a live pair",
+                vec![
+                    ("v1/documents/gone.md.json", late_record("gone.md")),
+                    ("v1/documents/gone.md.journal", journal.clone()),
+                ],
+            ),
+            (
+                "a journal set aside alone",
+                vec![("unusable/documents/gone.md.journal", journal)],
+            ),
+        ];
+        for (case, files) in cases {
+            let test = reset_test_state();
+            let state = test.state.clone();
+            let store = state
+                .library
+                .workspace_paths_for(&state.workspace_root)
+                .unwrap()
+                .editor_sessions;
+            let mut names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+            names.sort_unstable();
+            let aside: Vec<String> = names
+                .iter()
+                .filter(|name| name.starts_with("unusable/"))
+                .map(|name| store.join(name).display().to_string())
+                .collect();
+            let (error, status, body) = reset_refused_at_its_wipe_over(&state, files).await;
+            let ResetError::Held(guard, _) = &error else {
+                panic!("{case}: the reset was not refused by the guard: {body}");
+            };
+            let guard = guard.to_string();
+            let sentence = body["error"].as_str().unwrap_or_default();
+            assert_eq!(
+                (
+                    status,
+                    body["paths"].clone(),
+                    body["records"].clone(),
+                    guard.matches("gone.md").count(),
+                ),
+                (
+                    StatusCode::CONFLICT,
+                    serde_json::json!(["gone.md"]),
+                    serde_json::json!(names),
+                    1,
+                ),
+                "{case}: (the status, the paths, the records, how often the guard's words name \
+                 the document): {body}"
+            );
+            assert!(
+                sentence.contains(&guard)
+                    && aside
+                        .iter()
+                        .all(|file| sentence.matches(file.as_str()).count() == 1),
+                "{case}: the words do not carry the guard's or list {aside:?}: {sentence}"
+            );
+        }
     }
 
     /// Leave `changes` to `path` confirmed and recorded but not written, as a
