@@ -375,10 +375,10 @@ fn listed_paths(kind: RecoveryKind, dir: &str, records: &[String]) -> Vec<String
 /// The workspace paths the records and unreadable parts of a recovery store
 /// are for, as the store's guard names them relative to the store
 /// ([`ChanError::UnsavedRecoveryText`]), each once: for a record or a
-/// document's journal, set aside or not, the path it is for, so a document
-/// whose record and journal are both held back is one path; for a part, its
-/// directory with its trailing `/`, `./` for a whole tree. An entry that
-/// spells none of them is named as it is.
+/// document's journal, set aside or not, read or not, the path it is for,
+/// so a document whose record and journal are both held back is one path;
+/// for another part, its directory with its trailing `/`, `./` for a whole
+/// tree. An entry that spells none of them is named as it is.
 pub(crate) fn held_paths(records: &[String], unreadable: &[String]) -> Vec<String> {
     let dirs: Vec<(String, bool)> = [RecoveryKind::Document, RecoveryKind::Scene]
         .into_iter()
@@ -484,14 +484,19 @@ fn under(dir: &str, part: &str) -> bool {
 
 /// The workspace path the records under a part of the store under `dir`
 /// are for: `./`, the whole workspace, for `dir` itself; the directory, with
-/// its trailing slash, for a directory; the record's path for an entry that
-/// spells one (a set-aside one's, numbered or not, when `aside`), and the
-/// entry as a directory for anything else.
+/// its trailing slash, for a directory; the document's or drawing's path for
+/// an entry that spells a file of one (a set-aside one's, numbered or not,
+/// when `aside`; in the live documents directory, a journal's as well as a
+/// record's), and the entry as a directory for anything else.
 fn covered_path(dir: &str, part: &str, aside: bool) -> String {
     let spelled = if aside {
         aside_path(dir, part)
     } else {
-        recorded_path(dir, part)
+        recorded_path(dir, part).or_else(|| {
+            (dir == records_dir(RecoveryKind::Document))
+                .then(|| journaled_path(dir, part))
+                .flatten()
+        })
     };
     match part
         .strip_prefix(dir)
@@ -2727,6 +2732,25 @@ mod tests {
                 &[],
             ),
             strings(&["d/b.md", "v1/scenes/c.excalidraw.journal"])
+        );
+    }
+
+    /// A document whose record the listing read and whose journal it could
+    /// not is one path, and a journal the listing could not read, alone, is
+    /// named by its document's path: every name in the live documents
+    /// directory is its document's, an unreadable entry's included.
+    #[test]
+    fn held_paths_names_a_document_whose_journal_cannot_be_read_once() {
+        assert_eq!(
+            held_paths(
+                &strings(&["v1/documents/a.md.json"]),
+                &strings(&["v1/documents/a.md.journal"]),
+            ),
+            strings(&["a.md"])
+        );
+        assert_eq!(
+            held_paths(&[], &strings(&["v1/documents/d/b.md.journal"])),
+            strings(&["d/b.md"])
         );
     }
 
