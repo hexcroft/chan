@@ -228,31 +228,37 @@
     if (!input || !find.open) return;
     // Touch tabId so the focus runs on every fresh mount.
     tabId;
-    const ask = { input, nonce: find.focusNonce };
+    const ask = { input, nonce: find.focusNonce, dropped: false };
+    currentAsk = ask;
     void tick().then(() => focusOnceIdle(ask));
     return dropFocusRequest;
   });
 
-  // The host's answer ends a waiting request the moment it turns to no (the
-  // tab left the focused pane's front, an owner above the panes took the
-  // keyboard), so an answer that turns back before the editor is idle does
-  // not revive it.
+  // The host's answer ends a request the moment it turns to no (the tab left
+  // the focused pane's front, an owner above the panes took the keyboard),
+  // so an answer that turns back before the request's first look, or before
+  // the editor is idle, does not revive it.
   $effect(() => {
     if (mayTakeFocus?.() === false) dropFocusRequest();
   });
 
-  /// A request for the focus: the mount and the focus nonce it was made for.
-  type FocusAsk = { input: HTMLInputElement; nonce: number };
+  /// A request for the focus: the mount and the focus nonce it was made for,
+  /// and whether it has ended.
+  type FocusAsk = { input: HTMLInputElement; nonce: number; dropped: boolean };
 
   // A waiting request holds a retry and a watch of the keyboard, and ending
   // it drops both. Before it waits it holds only its first look, queued on
-  // a tick: a later request has a new nonce or a new mount, a close or a
-  // teardown takes the input out of the page, and the host's answer is
-  // asked there too.
+  // a tick, where nothing shows that it ended: the host's answer can turn to
+  // no and back within that tick, and the look would find a request that
+  // looks current. So ending a request also marks it dropped, and a dropped
+  // request stays ended.
+  let currentAsk: FocusAsk | undefined;
   let focusTimer: ReturnType<typeof setTimeout> | undefined;
   let unwatchKeyboard: (() => void) | undefined;
 
   function dropFocusRequest(): void {
+    if (currentAsk) currentAsk.dropped = true;
+    currentAsk = undefined;
     if (focusTimer) clearTimeout(focusTimer);
     focusTimer = undefined;
     unwatchKeyboard?.();
@@ -260,7 +266,7 @@
   }
 
   function stillAsked(ask: FocusAsk): boolean {
-    return ask.input === inputEl && ask.input.isConnected && ask.nonce === find.focusNonce;
+    return !ask.dropped && ask.input === inputEl && ask.input.isConnected && ask.nonce === find.focusNonce;
   }
 
   /// Whether the keyboard has left `from`, where it was when a request
@@ -302,9 +308,9 @@
   /// Ends the waiting request once the keyboard has left `from`, even if it
   /// comes back before the editor is idle. The place is read after the
   /// event, so a window that loses and regains focus, leaving the keyboard
-  /// where it was, ends nothing. A check queued while this request waited
-  /// runs before any later request can wait, since that one waits only
-  /// after its own tick, so it finds no retry or watch of that one to end.
+  /// where it was, ends nothing. The check runs in the turn of the move it
+  /// follows, so a later request it may find current was made in that same
+  /// turn, the keyboard moving as it was asked, and that one ends too.
   function watchKeyboard(from: Element | null): void {
     const check = (): void => {
       queueMicrotask(() => {

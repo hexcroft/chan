@@ -36,7 +36,7 @@ vi.mock("../editor/ExcalidrawCanvas.svelte", () => ({
 }));
 
 import { EditorView } from "@codemirror/view";
-import { mount, tick, unmount } from "svelte";
+import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, type MockInstance } from "vitest";
 
 import Workspace from "./Workspace.svelte";
@@ -886,6 +886,39 @@ describe("Find asked for while the Search overlay holds the keyboard", () => {
     }
 
     expect(held).toEqual({ query: true, bar: true, text: "abc" });
+  });
+});
+
+// A request the host's answer ended stays ended, even when the answer
+// turns back before the request's first look, which waits on a tick: the
+// look must not find it current.
+describe("Find asked for again, then its pane left and taken back before the request's first look", () => {
+  test("leaves the keyboard in the editor", async () => {
+    const target = await mountLayout();
+    await openInActivePane(PATH, { mode: "source" });
+    await settle();
+    const id = tabAt(PATH).id;
+    const other = splitPane(PANE, "row", "after", false)!;
+    focusPane(PANE);
+    await frames();
+    openFind(id);
+    await settle();
+    const view = onlyView(target);
+    view.focus();
+    await settle();
+    const before = document.activeElement === view.contentDOM;
+    openFind(id);
+    flushSync();
+    focusPane(other);
+    flushSync();
+    focusPane(PANE);
+    flushSync();
+    await settle();
+    await frames();
+
+    const at = document.activeElement;
+    const keyboard = at === view.contentDOM ? "editor" : at === target.querySelector(".find-input") ? "find input" : (at?.tagName ?? "none");
+    expect({ before, keyboard, bar: target.querySelector(".find-input") !== null }).toEqual({ before: true, keyboard: "editor", bar: true });
   });
 });
 
