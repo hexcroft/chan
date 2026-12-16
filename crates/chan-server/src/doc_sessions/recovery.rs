@@ -41,7 +41,9 @@ use std::path::PathBuf;
 use std::borrow::Cow;
 
 use chan_workspace::journal_frames::{self, End, FILE_LIMIT};
-use chan_workspace::sidecar_store::{Outcome, StrictRead, RECOVERY_RECORDS, RECOVERY_SET_ASIDE};
+use chan_workspace::sidecar_store::{
+    CopyAside, Outcome, StrictRead, RECOVERY_RECORDS, RECOVERY_SET_ASIDE,
+};
 use chan_workspace::{
     AtomicWriteKind, AtomicWriteSink, ChanError, RecoveredDraft, SidecarStore, Workspace,
     WorkspacePath,
@@ -991,7 +993,8 @@ fn set_aside_in(
 /// at any point leaves the record at its name until both copies are
 /// complete, and the next load judges it again and copies again: a file
 /// found under `unusable/` is never proof. A copy that is not `Done` removes
-/// nothing and is the error; a source that is gone needs no copy.
+/// nothing and is the error, whatever its error's kind; only a source the
+/// copy found absent at its name ([`CopyAside::SourceAbsent`]) needs no copy.
 fn set_aside_pair_in(
     store: &SidecarStore,
     path: &str,
@@ -1014,13 +1017,13 @@ fn set_aside_pair_in(
         ),
     ] {
         match store.copy_aside(&from, &to) {
-            Outcome::Done(copy) => aside.push(UnusableRecord {
+            CopyAside::Done(copy) => aside.push(UnusableRecord {
                 path: path.to_string(),
                 record: store.root().join(copy),
                 reason: why.to_string(),
             }),
-            Outcome::NotDone(ChanError::NotFound(_)) => {}
-            Outcome::NotDone(error) | Outcome::Unknown(error) => return Err(error),
+            CopyAside::SourceAbsent => {}
+            CopyAside::NotDone(error) | CopyAside::Unknown(error) => return Err(error),
         }
     }
     store.remove_reported(&record).into_result()?;
@@ -1500,8 +1503,9 @@ fn settle_lone(
 
 /// Preserve `path`'s journal, set aside for `reason`: a verified copy of it
 /// at the first free `<path>.journal[~N]` under [`aside_dir`], which leaves
-/// the journal at its name. A journal gone meanwhile needs none. A copy that
-/// is not `Done` refuses the load.
+/// the journal at its name. A journal the copy found absent at its name
+/// ([`CopyAside::SourceAbsent`]) needs none. Every other copy that is not
+/// `Done` refuses the load, whatever its error's kind.
 fn preserve_journal(
     store: &SidecarStore,
     path: &str,
@@ -1510,7 +1514,7 @@ fn preserve_journal(
     let kind = RecoveryKind::Document;
     let to = format!("{}/{path}.journal", aside_dir(kind));
     match store.copy_aside(&journal_path(path)?, &to) {
-        Outcome::Done(copy) => {
+        CopyAside::Done(copy) => {
             let copy = store.root().join(copy);
             tracing::warn!(path, reason, copy = %copy.display(), "preserved a document's journal");
             Ok(Some(UnusableRecord {
@@ -1519,8 +1523,8 @@ fn preserve_journal(
                 reason: reason.to_string(),
             }))
         }
-        Outcome::NotDone(ChanError::NotFound(_)) => Ok(None),
-        Outcome::NotDone(error) | Outcome::Unknown(error) => Err(refused(
+        CopyAside::SourceAbsent => Ok(None),
+        CopyAside::NotDone(error) | CopyAside::Unknown(error) => Err(refused(
             kind,
             path,
             &format!("its journal cannot be preserved: {error}"),
@@ -3262,6 +3266,125 @@ mod tests {
                     "{beside}"
                 );
                 assert_eq!(live(&workspace, "journal"), None, "{beside}");
+            }
+        }
+
+        /// Remove the empty directory `unusable/documents` of `workspace`'s
+        /// store as a copy is about to create `rel` in it, so that create
+        /// finds its directory gone and its source is still there; counting
+        /// the removals that took.
+        #[cfg(unix)]
+        fn lose_directory_at_create(
+            workspace: &Workspace,
+            rel: &'static str,
+        ) -> (stages::Observing, Arc<AtomicUsize>) {
+            let root = sessions(workspace).root().to_path_buf();
+            let dir = root.join("unusable/documents");
+            let removed = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&removed);
+            let guard = at_stage(&root, Stage::CopyCreate, rel, 1, move || {
+                if std::fs::remove_dir(&dir).is_ok() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            });
+            (guard, removed)
+        }
+
+        /// A damaged journal beside a usable record whose copy finds its
+        /// directory gone at its create is not preserved, and its source is
+        /// not absent: the load is refused, the record and the journal stay
+        /// at their names, and nothing is set aside. The next load preserves
+        /// the journal and goes on.
+        #[cfg(unix)]
+        #[test]
+        fn a_journal_whose_copy_loses_its_directory_refuses_the_load_and_stays() {
+            let (_config, _root, workspace) = fixture();
+            let (mut bytes, starts) = journal_over("fedcba9876543210fedcba9876543210", &TEXTS);
+            bytes[starts[1] + 14] ^= 0x01;
+            put(&workspace, Some(&named(Some(ID))), Some(&bytes));
+            let record = live(&workspace, "json");
+            let (guard, removed) =
+                lose_directory_at_create(&workspace, "unusable/documents/a.md.journal");
+            let refused = load(&workspace, RecoveryKind::Document, "a.md");
+            drop(guard);
+            assert_eq!(removed.load(Ordering::SeqCst), 1, "the directory went");
+            assert!(refused.is_err(), "the load is refused: {refused:?}");
+            assert_eq!(live(&workspace, "json"), record, "the record stays");
+            assert_eq!(
+                live(&workspace, "journal"),
+                Some(bytes.clone()),
+                "the journal stays"
+            );
+            assert!(set_aside_files(sessions(&workspace).root()).is_empty());
+
+            let load = load(&workspace, RecoveryKind::Document, "a.md").unwrap();
+            assert!(load.record.is_some());
+            assert_eq!(load.aside.len(), 1);
+            assert_eq!(
+                set_aside_files(sessions(&workspace).root()),
+                vec![("a.md.journal".to_string(), bytes)]
+            );
+            assert_eq!(live(&workspace, "json"), record);
+            assert_eq!(live(&workspace, "journal"), None);
+        }
+
+        /// A record this reader cannot use, whose set-aside finds a copy's
+        /// directory gone at its create (the journal's, with the journal at
+        /// its name, or the record's, with no journal), is not set aside,
+        /// and no source is absent: the load is refused, the record and its
+        /// journal stay at their names, and nothing is set aside. The next
+        /// load sets aside what is there; a journal that is not there needs
+        /// no copy.
+        #[cfg(unix)]
+        #[test]
+        fn an_unusable_record_whose_copy_loses_its_directory_refuses_the_load_and_stays() {
+            let record = b"{not json".to_vec();
+            let (journal, _) = journal_over(ID, &TEXTS);
+            for (with_journal, copy) in [
+                (true, "unusable/documents/a.md.journal"),
+                (false, "unusable/documents/a.md.json"),
+            ] {
+                let (_config, _root, workspace) = fixture();
+                write_raw(&workspace, &record);
+                if with_journal {
+                    put(&workspace, None, Some(&journal));
+                }
+                let (guard, removed) = lose_directory_at_create(&workspace, copy);
+                let refused = load(&workspace, RecoveryKind::Document, "a.md");
+                drop(guard);
+                assert_eq!(
+                    removed.load(Ordering::SeqCst),
+                    1,
+                    "{copy}: the directory went"
+                );
+                assert!(refused.is_err(), "{copy}: the load is refused: {refused:?}");
+                assert_eq!(
+                    live(&workspace, "json"),
+                    Some(record.clone()),
+                    "{copy}: the record stays"
+                );
+                assert_eq!(
+                    live(&workspace, "journal"),
+                    with_journal.then(|| journal.clone()),
+                    "{copy}: the journal stays"
+                );
+                let root = sessions(&workspace).root().to_path_buf();
+                assert!(set_aside_files(&root).is_empty(), "{copy}");
+
+                let load = load(&workspace, RecoveryKind::Document, "a.md").unwrap();
+                assert!(load.record.is_none(), "{copy}");
+                let mut kept = vec![("a.md.json".to_string(), record.clone())];
+                if with_journal {
+                    kept.push(("a.md.journal".to_string(), journal.clone()));
+                }
+                kept.sort();
+                assert_eq!(set_aside_files(&root), kept, "{copy}");
+                assert_eq!(
+                    (live(&workspace, "json"), live(&workspace, "journal")),
+                    (None, None),
+                    "{copy}"
+                );
             }
         }
     }

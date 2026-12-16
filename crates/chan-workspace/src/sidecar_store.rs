@@ -21,7 +21,9 @@
 //! removes and sets aside a file, through the store's durable operations,
 //! each of which answers an [`Outcome`], and reads one back with
 //! [`SidecarStore::read_strict`]. A file is set aside by a verified copy
-//! that leaves its source ([`SidecarStore::copy_aside`]). Each reaches its file's directory by a walk
+//! that leaves its source ([`SidecarStore::copy_aside`]), whose answer
+//! ([`CopyAside`]) also tells a source found absent, which needs no copy,
+//! from every failure. Each reaches its file's directory by a walk
 //! from the store's root that follows no link, one directory at a time, and
 //! a creation makes the directories it needs one at a time, syncing each in
 //! its parent.
@@ -79,6 +81,37 @@ impl<T> Outcome<T> {
         match self {
             Self::Done(value) => Ok(value),
             Self::NotDone(error) | Self::Unknown(error) => Err(error),
+        }
+    }
+}
+
+/// What a copy aside ([`SidecarStore::copy_aside`]) is known to have done:
+/// the outcomes of every durable operation, and one answer of its own, that
+/// its source is absent. Only that answer says a source needs no copy; an
+/// error of any kind, a not-found one included, never does.
+#[must_use = "a copy's answer says whether its source is preserved"]
+#[derive(Debug)]
+pub enum CopyAside {
+    /// The verified copy is made, at the store-relative name answered.
+    Done(String),
+    /// The copy looked at its source's own name, under the directories its
+    /// walk opened, and nothing was there, or a directory on the way to it
+    /// is absent: there is nothing to preserve, and nothing was made.
+    SourceAbsent,
+    /// It is known that nothing of the copy reached the store, and its
+    /// source was not found absent: the source is not preserved.
+    NotDone(ChanError),
+    /// Anything else: the copy may have reached the store, and nothing of
+    /// it is proven.
+    Unknown(ChanError),
+}
+
+impl From<Outcome<String>> for CopyAside {
+    fn from(outcome: Outcome<String>) -> Self {
+        match outcome {
+            Outcome::Done(copy) => Self::Done(copy),
+            Outcome::NotDone(error) => Self::NotDone(error),
+            Outcome::Unknown(error) => Self::Unknown(error),
         }
     }
 }
@@ -589,11 +622,10 @@ fn open_to_read(parent: &Dir, leaf: &OsStr) -> io::Result<Option<cap_std::fs::Fi
 /// Open the regular file `leaf` names in `parent` to read it, as the strict
 /// read opens one: the name looked at without following it, then opened
 /// without following a link and without blocking on a special file, and the
-/// handle checked to be a regular file. An absent name is
-/// `ChanError::NotFound`; anything else at it is `ChanError::SpecialFile`,
+/// handle checked to be a regular file. `Ok(None)` is a name the look or
+/// the open found absent; anything else at it is `ChanError::SpecialFile`,
 /// left where it is.
-fn open_regular(parent: &Dir, leaf: &OsStr, rel: &str) -> Result<cap_std::fs::File> {
-    let absent = || ChanError::NotFound(format!("sidecar record {rel}"));
+fn open_regular(parent: &Dir, leaf: &OsStr, rel: &str) -> Result<Option<cap_std::fs::File>> {
     let special = |kind: &str| ChanError::SpecialFile {
         kind: kind.to_string(),
         path: PathBuf::from(rel),
@@ -604,20 +636,20 @@ fn open_regular(parent: &Dir, leaf: &OsStr, rel: &str) -> Result<cap_std::fs::Fi
     match parent.symlink_metadata(leaf) {
         Ok(looked) if looked.is_file() && !looked.file_type().is_symlink() => {}
         Ok(looked) => return Err(special(describe_cap_file_kind(&looked.file_type()))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(absent()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(failed(error)),
     }
     let file = match open_to_read(parent, leaf) {
         Ok(Some(file)) => file,
         Ok(None) => return Err(special("symlink")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(absent()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(failed(error)),
     };
     let opened = file.metadata().map_err(failed)?;
     if !opened.is_file() || opened.file_type().is_symlink() {
         return Err(special(describe_cap_file_kind(&opened.file_type())));
     }
-    Ok(file)
+    Ok(Some(file))
 }
 
 /// The bytes a copy reads, hashes and writes at a time.
@@ -795,7 +827,8 @@ fn read_back(made: &Made, content: Content, buf: &mut [u8]) -> Result<file_ident
         ChanError::io_with_context(error, format!("reading back the copy {rel}"))
     };
     let other = || ChanError::Io(format!("the name of the copy {rel} holds another file"));
-    let mut file = open_regular(&made.parent, &made.name, rel)?;
+    let mut file = open_regular(&made.parent, &made.name, rel)?
+        .ok_or_else(|| ChanError::Io(format!("the copy {rel} is gone from its name")))?;
     if file_identity::node_of(&file).map_err(failed)? != made.node {
         return Err(other());
     }
@@ -1511,29 +1544,34 @@ impl SidecarStore {
     /// file merely found at a name, whatever it holds, proves nothing: its
     /// bytes may be in the page cache alone.
     ///
-    /// `Done`: all of it returned success. `NotDone`: the failure came
-    /// before an exclusive create succeeded; an absent source is
-    /// `ChanError::NotFound`, and anything but a regular file at its name is
+    /// `Done`: all of it returned success. `SourceAbsent`: the look at the
+    /// source's own name, or the open after it, found nothing there, or the
+    /// walk found a directory on the way absent; nothing was made, and this
+    /// is the only answer that says the source needs no copy. `NotDone`:
+    /// any other failure before an exclusive create succeeded, the making
+    /// walk's and the create's own included, whatever their error's kind;
+    /// anything but a regular file at the source's name is
     /// `ChanError::SpecialFile`, left where it is. `Unknown`: anything else.
     /// An attempt that fails after its create removes the file it made, but
     /// only while the name still holds the node its handle created.
-    pub fn copy_aside(&self, from: &str, to: &str) -> Outcome<String> {
+    pub fn copy_aside(&self, from: &str, to: &str) -> CopyAside {
         let (from_path, to_path) = match (fs_ops::validate_rel(from), fs_ops::validate_rel(to)) {
             (Ok(from_path), Ok(to_path)) => (from_path, to_path),
-            (Err(error), _) | (_, Err(error)) => return Outcome::NotDone(error),
+            (Err(error), _) | (_, Err(error)) => return CopyAside::NotDone(error),
         };
         let mut file = match self.open_source(from, &from_path) {
-            Ok(file) => file,
-            Err(error) => return Outcome::NotDone(error),
+            Ok(Some(file)) => file,
+            Ok(None) => return CopyAside::SourceAbsent,
+            Err(error) => return CopyAside::NotDone(error),
         };
         let mut buf = vec![0; COPY_CHUNK];
         if let Some(kept) = self.kept_copy(from, &mut file, &mut buf) {
-            return Outcome::Done(kept);
+            return CopyAside::Done(kept);
         }
         let first = match io::Seek::rewind(&mut file).and_then(|()| marks_of(&file)) {
             Ok(first) => first,
             Err(error) => {
-                return Outcome::NotDone(ChanError::io_with_context(
+                return CopyAside::NotDone(ChanError::io_with_context(
                     error,
                     format!("reading sidecar record {from}"),
                 ))
@@ -1544,18 +1582,18 @@ impl SidecarStore {
             file,
             first,
         };
-        self.copy_new(source, &to_path, &mut buf)
+        self.copy_new(source, &to_path, &mut buf).into()
     }
 
     /// Open the regular file `from` names, at the validated `path`, for a
     /// copy: its directory reached by the walk that follows no link, then
-    /// [`open_regular`]. A directory on the way that is absent is
-    /// `ChanError::NotFound`.
-    fn open_source(&self, from: &str, path: &Path) -> Result<cap_std::fs::File> {
+    /// [`open_regular`]. `Ok(None)` is a source found absent at its own name
+    /// or under a directory on the way that is absent.
+    fn open_source(&self, from: &str, path: &Path) -> Result<Option<cap_std::fs::File>> {
         let (dirs, leaf) = split_leaf(path)?;
         match self.walk_existing(&dirs)? {
             Reach::Whole { dir, .. } => open_regular(&dir, leaf, from),
-            Reach::Short { .. } => Err(ChanError::NotFound(format!("sidecar record {from}"))),
+            Reach::Short { .. } => Ok(None),
         }
     }
 
@@ -2793,6 +2831,14 @@ mod tests {
         format!("{TO}~{n}")
     }
 
+    /// The name a copy aside answers when it is `Done`.
+    fn copy_name(answer: CopyAside) -> String {
+        match answer {
+            CopyAside::Done(name) => name,
+            other => panic!("not done: {other:?}"),
+        }
+    }
+
     /// A copy aside of a record is done: the copy holds its bytes, the
     /// record stays at its name, the directories on the way are anchored
     /// before the create, and the file is synced before its directory and
@@ -2803,7 +2849,7 @@ mod tests {
         let records = dir.path().join("records");
         write(&store, FROM, b"record");
         let (seen, _watching) = watch(&store, nothing);
-        assert_eq!(done(store.copy_aside(FROM, TO)), TO);
+        assert_eq!(copy_name(store.copy_aside(FROM, TO)), TO);
         assert_eq!(
             seen.take(),
             vec![
@@ -2845,7 +2891,7 @@ mod tests {
             });
             let copied = store.copy_aside(FROM, TO);
             assert!(
-                matches!(copied, Outcome::Unknown(_)),
+                matches!(copied, CopyAside::Unknown(_)),
                 "{change}: {copied:?}"
             );
             assert!(seen.take().contains(&at(TO, Stage::CopyReadBack)));
@@ -2881,7 +2927,7 @@ mod tests {
             });
             let copied = store.copy_aside(FROM, TO);
             assert!(
-                matches!(copied, Outcome::Unknown(_)),
+                matches!(copied, CopyAside::Unknown(_)),
                 "{rewrite}: {copied:?}"
             );
             assert!(seen.take().contains(&at(FROM, Stage::CopySourceStat)));
@@ -2922,7 +2968,7 @@ mod tests {
         let (seen, _watching) = watch(&store, nothing);
         let copied = store.copy_aside(FROM, TO);
         untouched();
-        assert_eq!(done(copied), numbered(3));
+        assert_eq!(copy_name(copied), numbered(3));
         let creates: Vec<_> = seen
             .take()
             .into_iter()
@@ -2937,7 +2983,7 @@ mod tests {
             ]
         );
         assert_eq!(std::fs::read(records.join(numbered(3))).unwrap(), b"record");
-        assert_eq!(done(store.copy_aside(FROM, TO)), numbered(3));
+        assert_eq!(copy_name(store.copy_aside(FROM, TO)), numbered(3));
         assert_eq!(seen.take(), Vec::new());
         untouched();
     }
@@ -2953,7 +2999,7 @@ mod tests {
             let (seen, _watching) = watch(&store, fail_at(TO, stage));
             let copied = store.copy_aside(FROM, TO);
             assert!(
-                matches!(copied, Outcome::Unknown(_)),
+                matches!(copied, CopyAside::Unknown(_)),
                 "{stage:?}: {copied:?}"
             );
             assert!(seen.take().contains(&at(TO, stage)), "{stage:?}");
@@ -2984,7 +3030,7 @@ mod tests {
             });
             let copied = store.copy_aside(FROM, TO);
             assert!(
-                matches!(copied, Outcome::Unknown(_)),
+                matches!(copied, CopyAside::Unknown(_)),
                 "{stage:?}: {copied:?}"
             );
             assert!(seen.take().contains(&at(TO, stage)), "{stage:?}");
@@ -3006,46 +3052,41 @@ mod tests {
         let (dir, store) = store();
         let records = dir.path().join("records");
         write(&store, FROM, b"record");
-        assert_eq!(done(store.copy_aside(FROM, TO)), TO);
+        assert_eq!(copy_name(store.copy_aside(FROM, TO)), TO);
         let (seen, _watching) = watch(&store, nothing);
-        assert_eq!(done(store.copy_aside(FROM, TO)), TO);
+        assert_eq!(copy_name(store.copy_aside(FROM, TO)), TO);
         assert_eq!(seen.take(), Vec::new());
 
         std::fs::remove_file(records.join(TO)).unwrap();
-        assert_eq!(done(store.copy_aside(FROM, TO)), TO);
+        assert_eq!(copy_name(store.copy_aside(FROM, TO)), TO);
         assert!(seen.take().contains(&at(TO, Stage::CopyCreate)));
         assert_eq!(std::fs::read(records.join(TO)).unwrap(), b"record");
 
         write(&store, FROM, b"RECORD");
-        assert_eq!(done(store.copy_aside(FROM, TO)), numbered(2));
+        assert_eq!(copy_name(store.copy_aside(FROM, TO)), numbered(2));
         assert!(seen.take().contains(&at(&numbered(2), Stage::CopyCreate)));
         assert_eq!(std::fs::read(records.join(numbered(2))).unwrap(), b"RECORD");
         assert_eq!(std::fs::read(records.join(TO)).unwrap(), b"record");
-        assert_eq!(done(store.copy_aside(FROM, TO)), numbered(2));
+        assert_eq!(copy_name(store.copy_aside(FROM, TO)), numbered(2));
         assert_eq!(seen.take(), Vec::new());
 
         let again = SidecarStore::open(records.clone(), dir.path(), 1 << 20).unwrap();
-        assert_eq!(done(again.copy_aside(FROM, TO)), numbered(3));
+        assert_eq!(copy_name(again.copy_aside(FROM, TO)), numbered(3));
         assert!(seen.take().contains(&at(&numbered(3), Stage::CopyCreate)));
         assert_eq!(std::fs::read(records.join(numbered(3))).unwrap(), b"RECORD");
     }
 
     /// A copy aside of a record that is absent, under a directory that is
-    /// absent or one that exists, is not done and makes nothing.
+    /// absent or one that exists, is not done: it answers that its source is
+    /// absent and makes nothing.
     #[test]
     fn a_copy_aside_of_an_absent_record_is_not_done_and_makes_nothing() {
         let (dir, store) = store();
         let copied = store.copy_aside(FROM, TO);
-        assert!(
-            matches!(copied, Outcome::NotDone(ChanError::NotFound(_))),
-            "{copied:?}"
-        );
+        assert!(matches!(copied, CopyAside::SourceAbsent), "{copied:?}");
         write(&store, "v1/documents/other.md.json", b"other");
         let copied = store.copy_aside(FROM, TO);
-        assert!(
-            matches!(copied, Outcome::NotDone(ChanError::NotFound(_))),
-            "{copied:?}"
-        );
+        assert!(matches!(copied, CopyAside::SourceAbsent), "{copied:?}");
         assert!(!dir.path().join("records/unusable").exists());
     }
 
@@ -3071,7 +3112,7 @@ mod tests {
             let (copier, from) = (Arc::clone(&store), format!("v1/documents/{name}"));
             let copied = bounded(move || copier.copy_aside(&from, TO));
             assert!(
-                matches!(&copied, Outcome::NotDone(ChanError::SpecialFile { kind: found, .. }) if found == expected),
+                matches!(&copied, CopyAside::NotDone(ChanError::SpecialFile { kind: found, .. }) if found == expected),
                 "{name}: {copied:?}"
             );
             assert_eq!(kind(&docs.join(name)), expected, "{name} is left");
@@ -3091,12 +3132,40 @@ mod tests {
         write(&store, FROM, b"record");
         let (seen, _watching) = watch(&store, fail_at(TO, Stage::CopyCreate));
         let copied = store.copy_aside(FROM, TO);
-        assert!(matches!(copied, Outcome::NotDone(_)), "{copied:?}");
+        assert!(matches!(copied, CopyAside::NotDone(_)), "{copied:?}");
         let seen = seen.take();
         assert!(seen.contains(&at(TO, Stage::CopyCreate)), "{seen:?}");
         assert!(!seen.contains(&at(TO, Stage::CopyWrite)), "{seen:?}");
         assert!(!dir.path().join("records").join(TO).exists());
         assert!(store.list("unusable").unwrap().records.is_empty());
+    }
+
+    /// A copy whose directory is gone when it creates its file is not done,
+    /// and its source, which is there, is not absent: a not-found that comes
+    /// from the copy's side never answers that the source needs no copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_whose_directory_is_gone_at_its_create_is_not_done_and_its_source_not_absent() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        write(&store, FROM, b"record");
+        let gone = records.join("unusable/documents");
+        let removed = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&removed);
+        let (seen, _watching) = watch(&store, move |rel, stage| {
+            if rel == TO && stage == Stage::CopyCreate {
+                std::fs::remove_dir(&gone)?;
+                flag.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        let copied = store.copy_aside(FROM, TO);
+        assert!(removed.load(Ordering::SeqCst), "the directory went");
+        assert!(matches!(copied, CopyAside::NotDone(_)), "{copied:?}");
+        assert!(seen.take().contains(&at(TO, Stage::CopyCreate)));
+        assert_eq!(std::fs::read(records.join(FROM)).unwrap(), b"record");
+        assert!(!records.join(TO).exists());
     }
 
     /// Copies of three records aside to one name take that name, then
@@ -3113,7 +3182,7 @@ mod tests {
         let mut names = Vec::new();
         for from in sources {
             write(&store, from, from.as_bytes());
-            names.push(done(store.copy_aside(from, TO)));
+            names.push(copy_name(store.copy_aside(from, TO)));
         }
         assert_eq!(names, vec![TO.to_string(), numbered(2), numbered(3)]);
         for (name, from) in names.iter().zip(sources) {
@@ -3133,7 +3202,7 @@ mod tests {
         std::fs::create_dir_all(records.join("v1/documents")).unwrap();
         std::fs::write(records.join(FROM), &bytes).unwrap();
         let (seen, _watching) = watch(&store, nothing);
-        assert_eq!(done(store.copy_aside(FROM, TO)), TO);
+        assert_eq!(copy_name(store.copy_aside(FROM, TO)), TO);
         let writes = seen
             .take()
             .iter()
