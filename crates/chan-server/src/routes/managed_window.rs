@@ -62,8 +62,9 @@ pub(super) mod test_support {
     use std::sync::Arc;
 
     use chan_library::{
-        DiscardPolicy, DiscardWindowOutcome, Error, HostControl, MissingPath, OpenOutsideAck,
-        ResolvedWindowTarget, WorkspaceLifecycleOutcome,
+        DiscardPolicy, DiscardWindowOutcome, Error, ExpectedControlTenant, HostControl,
+        MissingPath, OpenOutsideAck, ReapControlWindowOutcome, ResolvedWindowTarget,
+        WorkspaceLifecycleOutcome,
     };
 
     use chan_library::windows::WindowRecord;
@@ -119,6 +120,14 @@ pub(super) mod test_support {
             _: &str,
             _: DiscardPolicy,
         ) -> Result<DiscardWindowOutcome, Error> {
+            unreachable!()
+        }
+        async fn reap_control_window_with_policy(
+            &self,
+            _: &str,
+            _: ExpectedControlTenant,
+            _: DiscardPolicy,
+        ) -> Result<ReapControlWindowOutcome, Error> {
             unreachable!()
         }
         fn resolve_window_target(&self, _: &str) -> Result<Option<ResolvedWindowTarget>, Error> {

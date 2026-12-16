@@ -129,11 +129,12 @@ pub(crate) use chan_library::{
 };
 pub use chan_library::{
     ConnectionFace, ConnectionHealth, DevserverEntry, DevserverFeedSource, DevserverInput,
-    DevserverRegistry, DevserverStatus, DiscardPolicy, DiscardWindowOutcome, GatewayEntry,
-    GatewayInput, GatewayRegistry, GatewayStatus, HostedWorkspace, LauncherWorkspace,
-    LocalColorStore, LocalThemeStore, PersistedWorkspace, ResolvedWindowTarget, WindowOwner,
-    WireguardIngressStatus, WorkspaceHost, WorkspaceLifecycleOutcome, WorkspaceOverlay,
-    WorkspaceStatus, CONNECTION_SAMPLE_CAP, WIREGUARD_NOT_OFFERED,
+    DevserverRegistry, DevserverStatus, DiscardPolicy, DiscardWindowOutcome, ExpectedControlTenant,
+    GatewayEntry, GatewayInput, GatewayRegistry, GatewayStatus, HostedWorkspace, LauncherWorkspace,
+    LocalColorStore, LocalThemeStore, PersistedWorkspace, ReapControlWindowOutcome,
+    ResolvedWindowTarget, WindowOwner, WireguardIngressStatus, WorkspaceHost,
+    WorkspaceLifecycleOutcome, WorkspaceOverlay, WorkspaceStatus, CONNECTION_SAMPLE_CAP,
+    WIREGUARD_NOT_OFFERED,
 };
 pub use devserver::{
     persisted_devserver_port, persisted_devserver_token, rotate_persisted_devserver_token,

@@ -54,9 +54,10 @@ pub use gateway_registry::{
     WIREGUARD_NOT_OFFERED,
 };
 pub use host::{
-    DevserverFeedSource, DiscardPolicy, DiscardWindowOutcome, HostedWorkspace, LauncherWorkspace,
-    LocalColorStore, LocalThemeStore, ResolvedWindowTarget, WindowOwner, WorkspaceHost,
-    WorkspaceLifecycleOutcome, WorkspaceStatus, WORKSPACE_STILL_RELEASING,
+    DevserverFeedSource, DiscardPolicy, DiscardWindowOutcome, ExpectedControlTenant,
+    HostedWorkspace, LauncherWorkspace, LocalColorStore, LocalThemeStore, ReapControlWindowOutcome,
+    ResolvedWindowTarget, WindowOwner, WorkspaceHost, WorkspaceLifecycleOutcome, WorkspaceStatus,
+    WORKSPACE_STILL_RELEASING,
 };
 
 /// The root check a mount runs after its tenant build, under the root's

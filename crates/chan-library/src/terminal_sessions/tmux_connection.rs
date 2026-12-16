@@ -133,11 +133,15 @@ pub(super) enum TmuxWork {
     /// Name a pane session `name`, what tmux calls its pane.
     RenamePane { id: String, name: String },
     /// Bind a pane session to a minted chan window under the registry's
-    /// window-lifecycle lock, closing the pane if the window already closed.
+    /// window-lifecycle lock, retiring the mirror without killing the tmux
+    /// pane if the window already closed.
     BindPaneWindow {
         session: Arc<Session>,
         window_id: String,
     },
+    /// Clear a minted chan window's pending-pane mark once tmux has finished
+    /// its initial pane admission check with no panes bound or requested.
+    ResolveWindow { window_id: String },
     /// Ask the host for a chan window for a tmux window; answered with
     /// [`WorkDone::WindowMinted`].
     MintWindow { key: WindowId, title: String },
@@ -181,6 +185,11 @@ pub(super) enum WorkDone {
         session: Arc<Session>,
     },
     PaneRefused {
+        pane: PaneId,
+    },
+    /// The target chan window was already closed, so the pane mirror retired
+    /// locally without signalling tmux to kill the live pane.
+    PaneWindowClosed {
         pane: PaneId,
     },
     WindowMinted {
@@ -228,6 +237,10 @@ struct Window {
     label: Option<String>,
     /// Within the window cap: its panes get sessions.
     materialized: bool,
+    /// Whether the initial `list-panes` reply for this window has landed, so
+    /// an empty or fully-refused pane set can release the registry's pending
+    /// mark via [`TmuxWork::ResolveWindow`].
+    pane_admission_resolved: bool,
 }
 
 impl TmuxWindowStatus {
@@ -298,6 +311,9 @@ pub(super) struct TmuxConnection {
     /// Windows tmux reported closed whose pane list the client's queue
     /// could not take yet; each keeps its chan window until it is asked.
     unasked: Vec<WindowId>,
+    /// Materialized windows whose initial pane list hit a full client queue
+    /// and will be resubmitted once a reply frees a slot.
+    unlisted: Vec<WindowId>,
     /// The latest size asked for each window, sent when the queue allows.
     resize_wanted: BTreeMap<WindowId, (u32, u32)>,
     /// The attached session, as tmux announced it.
@@ -340,6 +356,7 @@ impl TmuxConnection {
                 input_backlog: VecDeque::new(),
                 backlog_bytes: 0,
                 unasked: Vec::new(),
+                unlisted: Vec::new(),
                 resize_wanted: BTreeMap::new(),
                 session,
                 pending_new_windows: 0,
@@ -393,6 +410,7 @@ impl TmuxConnection {
             return steps;
         }
         w.materialized = true;
+        w.pane_admission_resolved = false;
         self.dirty = true;
         let title = window_label(window, &w.name);
         w.label = Some(title.clone());
@@ -630,6 +648,9 @@ impl TmuxConnection {
                 } else if let Purpose::Unlinked(window) = purpose {
                     // tmux has no such window in any session: it closed.
                     self.window_closed(window, &mut steps);
+                } else if let Purpose::ListPanes(window) = purpose {
+                    self.note_error(format!("tmux refused a command: {message}"));
+                    self.mark_pane_admission_resolved(window, &mut steps);
                 } else {
                     if purpose == Purpose::NewWindow {
                         // No window came of it, so the next one tmux adds is
@@ -658,16 +679,19 @@ impl TmuxConnection {
                     self.note_error(format!("list-windows reply: {error}"));
                 }
             },
-            Purpose::ListPanes(window) => match parse_list_panes(&rows) {
-                Ok(panes) => {
-                    let ids: Vec<PaneId> = panes.iter().map(|p| p.id).collect();
-                    self.window_panes(window, ids, &mut steps);
+            Purpose::ListPanes(window) => {
+                match parse_list_panes(&rows) {
+                    Ok(panes) => {
+                        let ids: Vec<PaneId> = panes.iter().map(|p| p.id).collect();
+                        self.window_panes(window, ids, &mut steps);
+                    }
+                    Err(error) => {
+                        tracing::warn!(connection = self.id.0, %error, "list-panes reply");
+                        self.note_error(format!("list-panes reply for {window}: {error}"));
+                    }
                 }
-                Err(error) => {
-                    tracing::warn!(connection = self.id.0, %error, "list-panes reply");
-                    self.note_error(format!("list-panes reply for {window}: {error}"));
-                }
-            },
+                self.mark_pane_admission_resolved(window, &mut steps);
+            }
         }
         steps
     }
@@ -778,8 +802,14 @@ impl TmuxConnection {
             }
             WorkDone::PaneRefused { pane } => {
                 tracing::warn!(connection = self.id.0, pane = %pane, "no session for a tmux pane");
-                self.panes.remove(&pane);
+                let window = self.panes.remove(&pane).map(|p| p.window);
                 self.note_error(format!("no session for pane {pane}: the session cap"));
+                if let Some(window) = window {
+                    self.maybe_resolve_window(window, &mut steps);
+                }
+            }
+            WorkDone::PaneWindowClosed { pane } => {
+                self.panes.remove(&pane);
             }
             WorkDone::WindowMinted { key, window_id } => {
                 self.dirty = true;
@@ -803,6 +833,11 @@ impl TmuxConnection {
                             }
                         }
                     }
+                    self.maybe_resolve_window(key, &mut steps);
+                } else if let Some(window_id) = window_id {
+                    steps.push(Step::Action(Action::Work(TmuxWork::RemoveWindow {
+                        window_id,
+                    })));
                 }
                 // A name tmux reported while the host minted the window is
                 // not the one the mint carried.
@@ -879,10 +914,14 @@ impl TmuxConnection {
     /// reports the close, and asked when a reply frees a slot; anything else
     /// a later reply resubmits or the state replaces.
     pub(super) fn unsent(&mut self, purpose: Purpose) {
-        if let Purpose::Unlinked(window) = purpose {
-            if !self.unasked.contains(&window) {
+        match purpose {
+            Purpose::Unlinked(window) if !self.unasked.contains(&window) => {
                 self.unasked.push(window);
             }
+            Purpose::ListPanes(window) if !self.unlisted.contains(&window) => {
+                self.unlisted.push(window);
+            }
+            _ => {}
         }
     }
 
@@ -908,6 +947,8 @@ impl TmuxConnection {
             }
         }
         self.pending.clear();
+        self.unasked.clear();
+        self.unlisted.clear();
         self.input_backlog.clear();
         self.backlog_bytes = 0;
         steps
@@ -967,6 +1008,18 @@ impl TmuxConnection {
         for window in std::mem::take(&mut self.unasked) {
             self.window_unlinked(window, steps);
         }
+        for window in std::mem::take(&mut self.unlisted) {
+            if self
+                .windows
+                .get(&window)
+                .is_some_and(|w| w.materialized && !w.pane_admission_resolved)
+            {
+                steps.push(Step::Submit(
+                    Command::ListPanes(window),
+                    Purpose::ListPanes(window),
+                ));
+            }
+        }
         self.send_resizes(steps);
     }
 
@@ -1012,6 +1065,7 @@ impl TmuxConnection {
                 chan_window: None,
                 label: materialized.then(|| title.clone()),
                 materialized,
+                pane_admission_resolved: false,
             },
         );
         if materialized {
@@ -1280,7 +1334,40 @@ impl TmuxConnection {
                     exit,
                 })));
             }
+        } else {
+            self.maybe_resolve_window(pane.window, steps);
         }
+    }
+
+    fn window_has_admitted_or_pending_panes(&self, window: WindowId) -> bool {
+        self.panes
+            .values()
+            .any(|pane| pane.window == window && (pane.session.is_some() || pane.requested))
+    }
+
+    fn maybe_resolve_window(&self, window: WindowId, steps: &mut Vec<Step>) {
+        let Some(w) = self.windows.get(&window) else {
+            return;
+        };
+        if !w.pane_admission_resolved {
+            return;
+        }
+        let Some(window_id) = w.chan_window.clone() else {
+            return;
+        };
+        if !self.window_has_admitted_or_pending_panes(window) {
+            steps.push(Step::Action(Action::Work(TmuxWork::ResolveWindow {
+                window_id,
+            })));
+        }
+    }
+
+    fn mark_pane_admission_resolved(&mut self, window: WindowId, steps: &mut Vec<Step>) {
+        let Some(w) = self.windows.get_mut(&window) else {
+            return;
+        };
+        w.pane_admission_resolved = true;
+        self.maybe_resolve_window(window, steps);
     }
 }
 

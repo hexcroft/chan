@@ -864,7 +864,8 @@ pub struct Registry {
     /// publish/rebind transitions without holding `sessions` across blocking
     /// `WindowReaper` or `WindowRegistry` saves, so shutdown (`close_all`) can
     /// always drain live sessions while a reaper save is blocked.
-    /// Lock order: `window_lifecycle` -> `sessions` -> leaf locks.
+    /// Lock order: `window_lifecycle` -> (`WindowRegistry` | `sessions` -> leaf
+    /// locks `{closed_windows, pending_tmux_windows, name_reservations, moved_out}`).
     window_lifecycle: Mutex<()>,
     /// Windows closed in this registry's lifetime (by native exit answers or
     /// authoritative window discard). Checked under `window_lifecycle` and
@@ -872,6 +873,16 @@ pub struct Registry {
     /// site so a session created concurrently with a close cannot survive its
     /// reap. Strict leaf lock.
     closed_windows: Mutex<HashSet<String>>,
+    /// Tmux chan windows whose row has been minted via `TmuxWindowHook::mint`
+    /// while initial pane admission is still in flight. Counted as at least
+    /// one live terminal under `sessions` until a pane binds, the window is
+    /// closed/removed, or tmux reports zero admitted panes via `ResolveWindow`.
+    /// Strict leaf lock.
+    pending_tmux_windows: Mutex<HashSet<String>>,
+    /// Set when a control tenant's registry has been closed or reaped so late
+    /// spawns (including windowless connect-script spawns) fail closed under
+    /// `window_lifecycle` -> `sessions`.
+    tenant_closed: AtomicBool,
     /// Optional hook fired on an EXPLICIT window discard (via
     /// [`reap_window_layout`](Self::reap_window_layout)) to delete the standalone
     /// terminal window's durable layout blob from the chan-server `terminal_blob`
@@ -909,7 +920,8 @@ pub(crate) struct WindowLifecycleLock<'a> {
 
 impl WindowLifecycleLock<'_> {
     /// Live sessions bound to `window_id`, excluding sessions that have closed
-    /// or recorded an exit.
+    /// or recorded an exit, and counting at least one while initial tmux pane
+    /// admission for `window_id` is still pending.
     pub(crate) fn live_count_for_window(&self, window_id: &str) -> usize {
         let ended = self.registry.exited_window_sessions(window_id);
         let sessions = self
@@ -917,14 +929,21 @@ impl WindowLifecycleLock<'_> {
             .sessions
             .lock()
             .expect("terminal registry poisoned");
-        sessions
+        let count = sessions
             .values()
             .filter(|session| {
                 session.window_id().as_deref() == Some(window_id)
                     && !session.closed.load(Ordering::Relaxed)
                     && !ended.iter().any(|old| Arc::ptr_eq(old, session))
             })
-            .count()
+            .count();
+        let pending = self
+            .registry
+            .pending_tmux_windows
+            .lock()
+            .expect("terminal pending tmux windows poisoned")
+            .contains(window_id);
+        count.max(usize::from(pending))
     }
 
     /// All live sessions in this registry regardless of `window_id`, for a
@@ -946,13 +965,25 @@ impl WindowLifecycleLock<'_> {
     }
 
     /// Record `window_id` as closed so concurrent spawns, rebinds, and tmux
-    /// pane bindings cannot admit new sessions to it.
+    /// pane bindings cannot admit new sessions to it, and clear any pending
+    /// tmux admission mark for the window.
     pub(crate) fn mark_window_closed(&self, window_id: &str) {
         self.registry
             .closed_windows
             .lock()
             .expect("terminal registry poisoned")
             .insert(window_id.to_owned());
+        self.registry
+            .pending_tmux_windows
+            .lock()
+            .expect("terminal pending tmux windows poisoned")
+            .remove(window_id);
+    }
+
+    /// Record the entire tenant registry as closed so late spawns, including
+    /// windowless connect-script spawns, fail closed with `CreateError::Closed`.
+    pub(crate) fn mark_tenant_closed(&self) {
+        self.registry.tenant_closed.store(true, Ordering::Release);
     }
 }
 
@@ -2450,6 +2481,8 @@ impl Registry {
             window_reaper: Mutex::new(None),
             window_lifecycle: Mutex::new(()),
             closed_windows: Mutex::new(HashSet::new()),
+            pending_tmux_windows: Mutex::new(HashSet::new()),
+            tenant_closed: AtomicBool::new(false),
             blob_reaper: Mutex::new(None),
             #[cfg(target_os = "linux")]
             fd_parker: Mutex::new(None),
@@ -2555,6 +2588,9 @@ impl Registry {
                             pane,
                             session: added,
                         },
+                        Err(CreateError::Closed) => {
+                            tmux_connection::WorkDone::PaneWindowClosed { pane }
+                        }
                         Err(error) => {
                             tracing::warn!(pane = %pane, ?error, "no session for a tmux pane");
                             tmux_connection::WorkDone::PaneRefused { pane }
@@ -2596,7 +2632,16 @@ impl Registry {
                     session: pane_session,
                     window_id,
                 } => {
-                    self.bind_tmux_pane_window(&pane_session, &window_id);
+                    if !self.bind_tmux_pane_window(&pane_session, &window_id) {
+                        if let Some(pane_ref) = pane_session.tmux_pane {
+                            session.tmux_work_done(tmux_connection::WorkDone::PaneWindowClosed {
+                                pane: pane_ref.pane,
+                            });
+                        }
+                    }
+                }
+                tmux_connection::TmuxWork::ResolveWindow { window_id } => {
+                    self.resolve_pending_tmux_window(&window_id);
                 }
                 tmux_connection::TmuxWork::LabelWindow { window_id, label } => {
                     if let Some(hook) = self.tmux_window_hook() {
@@ -2605,9 +2650,22 @@ impl Registry {
                 }
                 tmux_connection::TmuxWork::MintWindow { key, title } => {
                     let hook = self.tmux_window_hook();
-                    let window_id = hook
-                        .as_ref()
-                        .and_then(|hook| hook.mint(&session.id, &title));
+                    let window_id = if let Some(hook) = hook.as_ref() {
+                        let _lifecycle = self
+                            .window_lifecycle
+                            .lock()
+                            .expect("terminal window lifecycle poisoned");
+                        let window_id = hook.mint(&session.id, &title);
+                        if let Some(window_id) = window_id.as_ref() {
+                            self.pending_tmux_windows
+                                .lock()
+                                .expect("terminal pending tmux windows poisoned")
+                                .insert(window_id.clone());
+                        }
+                        window_id
+                    } else {
+                        None
+                    };
                     if let (Some(hook), Some(_)) = (hook.as_ref(), window_id.as_ref()) {
                         // The connection has a window of its own now: the
                         // window the control tab came from may let it go.
@@ -2618,6 +2676,7 @@ impl Registry {
                     self.drain_tmux_pane_window_binds(session);
                 }
                 tmux_connection::TmuxWork::RemoveWindow { window_id } => {
+                    self.resolve_pending_tmux_window(&window_id);
                     let hook = self.tmux_window_hook();
                     tracing::debug!(window_id, hooked = hook.is_some(), "removing a tmux window");
                     if let Some(hook) = hook {
@@ -2682,18 +2741,41 @@ impl Registry {
         }
     }
 
-    /// Drain pending `BindPaneWindow` items queued by the preceding
-    /// `tmux_work_done` call (after `session.tmux` has been released) while
-    /// leaving unrelated queued work such as `Layout` and `AttachTab` intact.
+    /// Drain pending `BindPaneWindow` and `ResolveWindow` items queued by the
+    /// preceding `tmux_work_done` call (after `session.tmux` has been released)
+    /// while leaving unrelated queued work such as `Layout` and `AttachTab`
+    /// intact.
     fn drain_tmux_pane_window_binds(&self, control: &Arc<Session>) {
         for (pane_session, window_id) in control.take_tmux_pane_window_binds() {
-            self.bind_tmux_pane_window(&pane_session, &window_id);
+            if !self.bind_tmux_pane_window(&pane_session, &window_id) {
+                if let Some(pane_ref) = pane_session.tmux_pane {
+                    control.tmux_work_done(tmux_connection::WorkDone::PaneWindowClosed {
+                        pane: pane_ref.pane,
+                    });
+                }
+            }
+        }
+        for window_id in control.take_tmux_window_resolutions() {
+            self.resolve_pending_tmux_window(&window_id);
         }
     }
 
+    /// Clear `window_id` from `pending_tmux_windows` under `window_lifecycle`.
+    fn resolve_pending_tmux_window(&self, window_id: &str) {
+        let _lifecycle = self
+            .window_lifecycle
+            .lock()
+            .expect("terminal window lifecycle poisoned");
+        self.pending_tmux_windows
+            .lock()
+            .expect("terminal pending tmux windows poisoned")
+            .remove(window_id);
+    }
+
     /// Bind a tmux pane session to `window_id` under `window_lifecycle` ->
-    /// `sessions`. If `window_id` is already closed, remove and close the pane
-    /// session so it cannot outlive the discarded window.
+    /// `sessions`. If `window_id` is already closed, remove and retire the
+    /// local mirror without killing the live tmux pane so it cannot outlive
+    /// the discarded window.
     fn bind_tmux_pane_window(&self, pane_session: &Arc<Session>, window_id: &str) -> bool {
         let closed = {
             let lifecycle = self
@@ -2711,11 +2793,15 @@ impl Registry {
                 true
             } else {
                 pane_session.set_window_id(Some(window_id.to_owned()));
+                self.pending_tmux_windows
+                    .lock()
+                    .expect("terminal pending tmux windows poisoned")
+                    .remove(window_id);
                 false
             }
         };
         if closed {
-            pane_session.close(CloseReason::Shutdown);
+            pane_session.retire_without_kill(CloseReason::Shutdown);
             self.notify_roster_change();
             false
         } else {
@@ -3155,6 +3241,9 @@ impl Registry {
 
     // Call only while holding `window_lifecycle` and `sessions`, beside publish/rebind.
     fn window_closed(&self, _lifecycle: &MutexGuard<'_, ()>, window_id: Option<&str>) -> bool {
+        if self.tenant_closed.load(Ordering::Acquire) {
+            return true;
+        }
         window_id.is_some_and(|window| {
             self.closed_windows
                 .lock()
@@ -3676,7 +3765,11 @@ impl Registry {
                 drop(reservations);
                 drop(sessions);
                 drop(lifecycle);
-                session.close(CloseReason::Shutdown);
+                if closed {
+                    session.retire_without_kill(CloseReason::Shutdown);
+                } else {
+                    session.close(CloseReason::Shutdown);
+                }
                 return Err(if closed {
                     CreateError::Closed
                 } else {
@@ -3686,6 +3779,13 @@ impl Registry {
             sessions.insert(id, session.clone());
             self.apply_program_status(&session);
             reservation.release_locked(&mut reservations);
+            drop(reservations);
+            if let Some(window_id) = session.window_id() {
+                self.pending_tmux_windows
+                    .lock()
+                    .expect("terminal pending tmux windows poisoned")
+                    .remove(&window_id);
+            }
         }
         self.notify_roster_change();
         Ok(session)
@@ -4340,22 +4440,30 @@ impl Registry {
     }
 
     fn count_live(&self, window_id: Option<&str>) -> usize {
-        let sessions: Vec<_> = self
-            .sessions
-            .lock()
-            .expect("terminal registry poisoned")
-            .values()
-            .filter(|session| {
-                window_id.is_none_or(|window| session.window_id().as_deref() == Some(window))
-            })
-            .cloned()
-            .collect();
-        sessions
+        let (sessions, pending) = {
+            let guard = self.sessions.lock().expect("terminal registry poisoned");
+            let pending = window_id.is_some_and(|window| {
+                self.pending_tmux_windows
+                    .lock()
+                    .expect("terminal pending tmux windows poisoned")
+                    .contains(window)
+            });
+            let sessions: Vec<_> = guard
+                .values()
+                .filter(|session| {
+                    window_id.is_none_or(|window| session.window_id().as_deref() == Some(window))
+                })
+                .cloned()
+                .collect();
+            (sessions, pending)
+        };
+        let count = sessions
             .iter()
             .filter(|session| {
                 !session.closed.load(Ordering::Relaxed) && session.recorded_exit().is_none()
             })
-            .count()
+            .count();
+        count.max(usize::from(pending))
     }
 
     /// A window was DISCARDED (its layout blob was DELETEd -- `^W` to empty,
@@ -7566,9 +7674,9 @@ impl Session {
         opts
     }
 
-    fn close(&self, reason: CloseReason) {
+    fn finish_close(&self, reason: CloseReason) -> bool {
         if self.closed.swap(true, Ordering::Relaxed) {
-            return;
+            return false;
         }
         self.pacing.bypass();
         {
@@ -7581,7 +7689,19 @@ impl Session {
         // close() on it returns above without unparking.
         self.unpark_fdstore();
         self.broadcast(SessionEvent::Closed(reason));
-        self.command_tx.send(PtyCommand::Kill);
+        true
+    }
+
+    fn close(&self, reason: CloseReason) {
+        if self.finish_close(reason) {
+            self.command_tx.send(PtyCommand::Kill);
+        }
+    }
+
+    /// Close this session locally and notify subscribers without sending
+    /// `PtyCommand::Kill` to its underlying PTY or tmux pane.
+    fn retire_without_kill(&self, reason: CloseReason) {
+        let _ = self.finish_close(reason);
     }
 
     /// Reserve the parked state, then store the fds and durably commit the
@@ -8484,6 +8604,24 @@ impl Session {
         binds
     }
 
+    /// Drain only pending `ResolveWindow` items, preserving other queued work
+    /// in order for the next drainer pass.
+    fn take_tmux_window_resolutions(&self) -> Vec<String> {
+        let mut queue = self.tmux_work.lock().expect("terminal tmux work poisoned");
+        let mut resolved = Vec::new();
+        let mut remaining = VecDeque::with_capacity(queue.len());
+        while let Some(item) = queue.pop_front() {
+            match item {
+                tmux_connection::TmuxWork::ResolveWindow { window_id } => {
+                    resolved.push(window_id);
+                }
+                other => remaining.push_back(other),
+            }
+        }
+        *queue = remaining;
+        resolved
+    }
+
     /// The registry answered a piece of the connection's work.
     fn tmux_work_done(&self, done: tmux_connection::WorkDone) {
         let actions = self
@@ -9124,11 +9262,15 @@ pub struct TmuxConnectionId(pub u64);
 /// How the host mints and drops chan windows for a tmux connection's
 /// windows, fills them with tabs for the sessions bound to them, and keeps
 /// the connection's record. A connection is named by its control session's
-/// id throughout. Every method runs on the registry's drainer with no
-/// registry lock held.
+/// id throughout. Every method runs on the registry's drainer; `mint` runs
+/// under the registry's `window_lifecycle` lock with `sessions` unlocked so
+/// newly published rows are marked pending before any discard check can see
+/// them, and all other methods run with no registry lock held.
 pub trait TmuxWindowHook: Send + Sync {
     /// Mint a chan window for a tmux window of `connection`, labelled
-    /// `name` (the tmux window's name), and answer its id.
+    /// `name` (the tmux window's name), and answer its id. Runs under
+    /// `window_lifecycle` with `sessions` unlocked; implementations must not
+    /// acquire terminal `sessions` or host tenant locks.
     fn mint(&self, connection: &str, name: &str) -> Option<String>;
     /// Label the chan window `window_id` minted for a tmux window `label`,
     /// the name tmux now gives it, and tell the window's page.
@@ -13789,7 +13931,8 @@ mod tests {
             lock.mark_window_closed("w-closed");
         }
 
-        // Direct `add_tmux_pane` into a closed window is rejected and kills the pane.
+        // Direct `add_tmux_pane` into a closed window retires the mirror without
+        // sending `PtyCommand::Kill` to the live tmux pane.
         let (sink_closed, rx_closed) = std::sync::mpsc::channel();
         let err = registry
             .add_tmux_pane(
@@ -13812,14 +13955,11 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, CreateError::Closed));
-        assert!(matches!(
-            rx_closed.try_recv(),
-            Ok((chan_tmux::PaneId(1), PtyCommand::Kill))
-        ));
+        assert!(rx_closed.try_recv().is_err());
         assert_eq!(registry.count_for_window("w-closed"), 0);
 
         // A pane added windowless and later bound to a closed window via `BindPaneWindow`
-        // is rejected, removed from the registry, and closed.
+        // is rejected, removed from the registry, and retired without killing tmux.
         let (sink_bind, rx_bind) = std::sync::mpsc::channel();
         let pane_closed = registry
             .add_tmux_pane(
@@ -13844,10 +13984,7 @@ mod tests {
         assert!(!registry.bind_tmux_pane_window(&pane_closed, "w-closed"));
         assert!(pane_closed.closed.load(Ordering::Relaxed));
         assert_eq!(pane_closed.window_id(), None);
-        assert!(matches!(
-            rx_bind.try_recv(),
-            Ok((chan_tmux::PaneId(2), PtyCommand::Kill))
-        ));
+        assert!(rx_bind.try_recv().is_err());
         assert!(!registry
             .sessions
             .lock()
@@ -13939,10 +14076,7 @@ mod tests {
         assert!(pane.closed.load(Ordering::Relaxed));
         assert_eq!(pane.window_id(), None);
         assert!(!registry.sessions.lock().unwrap().contains_key(&pane.id));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok((chan_tmux::PaneId(4), PtyCommand::Kill))
-        ));
+        assert!(rx.try_recv().is_err());
 
         let remaining = control.take_tmux_work();
         assert_eq!(remaining.len(), 2);
@@ -13955,6 +14089,372 @@ mod tests {
             tmux_connection::TmuxWork::AttachTab { window_id, session_id }
                 if window_id == "w-keep" && session_id == "other"
         ));
+
+        registry.close_all(CloseReason::Shutdown);
+    }
+
+    async fn setup_host_tmux_rig() -> (
+        Arc<crate::host::WorkspaceHost>,
+        Arc<Registry>,
+        Arc<Session>,
+        std::sync::mpsc::Receiver<PtyCommand>,
+        tempfile::TempDir,
+        tempfile::TempDir,
+    ) {
+        let cfg = tempfile::tempdir().expect("config dir");
+        let lib =
+            chan_workspace::Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let host = Arc::new(crate::host::WorkspaceHost::new(
+            lib,
+            crate::host::tests::fake_builder(),
+        ));
+        let store = tempfile::tempdir().expect("store dir");
+        let windows = Arc::new(crate::windows::WindowRegistry::open(
+            store.path().join("windows.json"),
+        ));
+        host.install_window_registry(windows, "local".into());
+        host.open_terminal_session(crate::host::tests::serve_config("/terminal"), None, None)
+            .await
+            .expect("mount shared terminal tenant with HostTmuxWindows");
+        let registry = crate::host::tests::terminal_sessions_for(&host, "/terminal");
+        let (control, commands) = test_session_with_commands(1 << 16);
+        register_session(&registry, &control);
+        *control
+            .tmux_foreground
+            .lock()
+            .expect("terminal tmux foreground poisoned") = Some(tmux_gate::Foreground {
+            name: Some("tmux".into()),
+            command: Some("tmux -CC".into()),
+        });
+
+        let drain_inputs = |rx: &std::sync::mpsc::Receiver<PtyCommand>| -> Vec<Vec<u8>> {
+            let mut out = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                if let PtyCommand::Input(bytes) = cmd {
+                    out.push(bytes);
+                }
+            }
+            out
+        };
+
+        control.record_output(
+            b"\x1bP1000p%begin 1 1 0\r\n%end 1 1 0\r\n%sessions-changed\r\n%session-changed $0 main\r\n",
+        );
+        let probe = drain_inputs(&commands);
+        assert_eq!(probe.len(), 2);
+        control.record_output(
+            b"%begin 2 2 1\r\n%error 2 2 1\r\n%begin 2 3 1\r\n3.8\r\n%end 2 3 1\r\n",
+        );
+        let after_version = drain_inputs(&commands);
+        assert!(after_version
+            .last()
+            .is_some_and(|last| last.starts_with(b"list-windows -F ")));
+        registry.perform_tmux_work(&control);
+        let start_ok: String = (0..after_version.len() - 1)
+            .map(|i| format!("%begin 2 {n} 1\r\n%end 2 {n} 1\r\n", n = 4 + i))
+            .collect();
+        control.record_output(start_ok.as_bytes());
+        (host, registry, control, commands, cfg, store)
+    }
+
+    #[tokio::test]
+    async fn tmux_mint_window_pending_admission_blocks_unforced_discard_and_preserves_pane() {
+        let (host, registry, control, commands, _cfg, _store) = setup_host_tmux_rig().await;
+
+        // Pre-existing tmux window @1 with pane %0 arrives in the initial list-windows reply.
+        control.record_output(
+            b"%begin 2 9 1\r\n@1 b25d,80x24,0,0,0 b25d,80x24,0,0,0 * shell\r\n%end 2 9 1\r\n",
+        );
+        // Pause before ListPanes reply, AddPane, and BindPaneWindow: execute only MintWindow.
+        let stashed = {
+            let mut queue = control.tmux_work.lock().unwrap();
+            let mint_pos = queue
+                .iter()
+                .position(|w| matches!(w, tmux_connection::TmuxWork::MintWindow { .. }))
+                .expect("MintWindow queued");
+            let mint = queue.remove(mint_pos).expect("MintWindow");
+            let rest: Vec<_> = queue.drain(..).collect();
+            queue.push_back(mint);
+            rest
+        };
+        registry.perform_tmux_work(&control);
+
+        let minted_window = host
+            .assemble_window_records()
+            .into_iter()
+            .find(|row| !row.control && row.tmux.is_some())
+            .expect("minted tmux window row")
+            .window_id;
+        assert_eq!(host.live_terminal_count(&minted_window), 1);
+        assert_eq!(
+            host.discard_window_with_policy(
+                &minted_window,
+                crate::host::DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .expect("unforced discard during pending tmux admission"),
+            crate::host::DiscardWindowOutcome::HasLiveTerminals(1)
+        );
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == minted_window));
+
+        // Resume remaining work (AddPane + BindPaneWindow) and deliver the ListPanes reply.
+        {
+            let mut queue = control.tmux_work.lock().unwrap();
+            for item in stashed {
+                queue.push_back(item);
+            }
+        }
+        control.record_output(b"%begin 2 10 1\r\n%0 1\r\n%end 2 10 1\r\n");
+        registry.perform_tmux_work(&control);
+        registry.perform_tmux_work(&control);
+
+        assert!(
+            !registry
+                .pending_tmux_windows
+                .lock()
+                .unwrap()
+                .contains(&minted_window),
+            "binding %0 must clear pending_tmux_windows"
+        );
+        assert_eq!(host.live_terminal_count(&minted_window), 1);
+        let pane_session = {
+            let gate = control.tmux.lock().unwrap();
+            gate.connection()
+                .expect("connected")
+                .pane_session(chan_tmux::PaneId(0))
+                .expect("pane %0 bound")
+        };
+        assert_eq!(
+            pane_session.window_id().as_deref(),
+            Some(minted_window.as_str())
+        );
+        assert!(!pane_session.closed.load(Ordering::Relaxed));
+
+        // Verify zero kill-pane commands were emitted to tmux, and answer %0's
+        // pending capture so the client reply FIFO stays aligned for @2.
+        let mut sent = Vec::new();
+        while let Ok(cmd) = commands.try_recv() {
+            if let PtyCommand::Input(bytes) = cmd {
+                sent.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        assert!(
+            !sent.iter().any(|line| line.contains("kill-pane")),
+            "pending admission must never kill the live tmux pane: {sent:?}"
+        );
+        let mut n = 11u64;
+        for line in &sent {
+            if line.starts_with("display-message -p -t %0 ") {
+                control.record_output(
+                    format!("%begin 2 {n} 1\r\n%0 0 23 0 0 0 23 80 24 0\r\n%end 2 {n} 1\r\n")
+                        .as_bytes(),
+                );
+                n += 1;
+                let mut rows = format!("%begin 2 {n} 1\r\n");
+                for _ in 0..24 {
+                    rows.push_str("\r\n");
+                }
+                rows.push_str(&format!("%end 2 {n} 1\r\n"));
+                control.record_output(rows.as_bytes());
+                n += 1;
+            }
+        }
+
+        // If a pending tmux window IS explicitly force-discarded before its pane
+        // binds, the late pane mirror retires without sending kill-pane or a
+        // session-cap error.
+        control.record_output(b"%window-add @2\r\n");
+        registry.perform_tmux_work(&control);
+        let second_window = host
+            .assemble_window_records()
+            .into_iter()
+            .find(|row| !row.control && row.tmux.is_some() && row.window_id != minted_window)
+            .expect("second tmux window")
+            .window_id;
+        assert_eq!(
+            host.discard_window_with_policy(
+                &second_window,
+                crate::host::DiscardPolicy::AllowLiveTerminals,
+            )
+            .expect("force discard second window"),
+            crate::host::DiscardWindowOutcome::Discarded
+        );
+        // Drain list-panes + list-windows submitted by %window-add @2 and reply with %1.
+        let mut asked = Vec::new();
+        while let Ok(cmd) = commands.try_recv() {
+            if let PtyCommand::Input(bytes) = cmd {
+                asked.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        for line in &asked {
+            if line.starts_with("list-panes -t @2 ") {
+                control.record_output(
+                    format!("%begin 2 {n} 1\r\n%1 1\r\n%end 2 {n} 1\r\n").as_bytes(),
+                );
+                n += 1;
+            } else if line.starts_with("list-windows -F ") {
+                control.record_output(format!("%begin 2 {n} 1\r\n%end 2 {n} 1\r\n").as_bytes());
+                n += 1;
+            }
+        }
+        registry.perform_tmux_work(&control);
+        let mut after_close_cmds = Vec::new();
+        while let Ok(cmd) = commands.try_recv() {
+            if let PtyCommand::Input(bytes) = cmd {
+                after_close_cmds.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        assert!(
+            !after_close_cmds
+                .iter()
+                .any(|line| line.contains("kill-pane")),
+            "closed-window mirror retirement must not kill tmux pane %1: {after_close_cmds:?}"
+        );
+        let errors = {
+            let gate = control.tmux.lock().unwrap();
+            gate.connection().expect("connected").status().errors
+        };
+        assert!(
+            !errors.iter().any(|err| err.contains("session cap")),
+            "closed-window retirement must not record a session-cap error: {errors:?}"
+        );
+
+        registry.close_all(CloseReason::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn tmux_resolve_window_clears_pending_mark_on_list_panes_error_and_pane_cap_refusal() {
+        let (host, registry, control, commands, _cfg, _store) = setup_host_tmux_rig().await;
+
+        // Answer initial list-windows empty so @1 and @2 are driven via %window-add.
+        control.record_output(b"%begin 2 9 1\r\n%end 2 9 1\r\n");
+        registry.perform_tmux_work(&control);
+        while commands.try_recv().is_ok() {}
+
+        // Case 1: ListPanes error resolves pending_tmux_windows so unforced discard succeeds.
+        control.record_output(b"%window-add @1\r\n");
+        registry.perform_tmux_work(&control);
+        let win_err = host
+            .assemble_window_records()
+            .into_iter()
+            .find(|row| !row.control && row.tmux.is_some())
+            .expect("minted @1 row")
+            .window_id;
+        assert_eq!(host.live_terminal_count(&win_err), 1);
+        assert_eq!(
+            host.discard_window_with_policy(
+                &win_err,
+                crate::host::DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .expect("unforced discard while ListPanes pending"),
+            crate::host::DiscardWindowOutcome::HasLiveTerminals(1)
+        );
+        let mut asked = Vec::new();
+        while let Ok(cmd) = commands.try_recv() {
+            if let PtyCommand::Input(bytes) = cmd {
+                asked.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        let mut n = 10u64;
+        for line in &asked {
+            if line.starts_with("list-panes -t @1 ") {
+                control.record_output(
+                    format!("%begin 2 {n} 1\r\ncan't find window: @1\r\n%error 2 {n} 1\r\n")
+                        .as_bytes(),
+                );
+                n += 1;
+            } else if line.starts_with("list-windows -F ") {
+                control.record_output(format!("%begin 2 {n} 1\r\n%end 2 {n} 1\r\n").as_bytes());
+                n += 1;
+            }
+        }
+        registry.perform_tmux_work(&control);
+        assert!(!registry
+            .pending_tmux_windows
+            .lock()
+            .unwrap()
+            .contains(&win_err));
+        assert_eq!(host.live_terminal_count(&win_err), 0);
+        assert_eq!(
+            host.discard_window_with_policy(
+                &win_err,
+                crate::host::DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .expect("unforced discard after ListPanes error"),
+            crate::host::DiscardWindowOutcome::Discarded
+        );
+
+        // Case 2: pane-cap refusal (WorkDone::PaneRefused) clears pending_tmux_windows
+        // via ResolveWindow so unforced discard succeeds.
+        let (sink, _rx) = std::sync::mpsc::channel();
+        for i in 0..TMUX_PANE_SESSION_CAP {
+            let _ = registry
+                .add_tmux_pane(
+                    TmuxPaneSpec {
+                        pane: TmuxPaneRef {
+                            connection: TmuxConnectionId(99),
+                            pane: chan_tmux::PaneId(1000 + i as u32),
+                        },
+                        name: Some(format!("cap-{i}")),
+                        group: "tmux".into(),
+                        window_id: Some("w-other".into()),
+                        size: PtySize {
+                            rows: 24,
+                            cols: 80,
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        },
+                    },
+                    sink.clone(),
+                )
+                .expect("fill tmux pane cap");
+        }
+
+        control.record_output(b"%window-add @2\r\n");
+        registry.perform_tmux_work(&control);
+        let win_cap = host
+            .assemble_window_records()
+            .into_iter()
+            .find(|row| !row.control && row.tmux.is_some())
+            .expect("minted @2 row")
+            .window_id;
+        assert_eq!(host.live_terminal_count(&win_cap), 1);
+
+        let mut asked = Vec::new();
+        while let Ok(cmd) = commands.try_recv() {
+            if let PtyCommand::Input(bytes) = cmd {
+                asked.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+        for line in &asked {
+            if line.starts_with("list-panes -t @2 ") {
+                control.record_output(
+                    format!("%begin 2 {n} 1\r\n%5 1\r\n%end 2 {n} 1\r\n").as_bytes(),
+                );
+                n += 1;
+            } else if line.starts_with("list-windows -F ") {
+                control.record_output(format!("%begin 2 {n} 1\r\n%end 2 {n} 1\r\n").as_bytes());
+                n += 1;
+            }
+        }
+        registry.perform_tmux_work(&control);
+
+        assert!(!registry
+            .pending_tmux_windows
+            .lock()
+            .unwrap()
+            .contains(&win_cap));
+        assert_eq!(host.live_terminal_count(&win_cap), 0);
+        assert_eq!(
+            host.discard_window_with_policy(
+                &win_cap,
+                crate::host::DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .expect("unforced discard after PaneRefused"),
+            crate::host::DiscardWindowOutcome::Discarded
+        );
 
         registry.close_all(CloseReason::Shutdown);
     }

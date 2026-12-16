@@ -239,6 +239,38 @@ pub enum DiscardWindowOutcome {
     HasLiveTerminals(usize),
 }
 
+/// Control-tenant mapping precondition for
+/// [`WorkspaceHost::reap_control_window_with_policy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectedControlTenant {
+    /// Reap regardless of which control tenant prefix (if any) is mapped.
+    Any,
+    /// Reap only when no control tenant prefix is currently mapped; if a
+    /// tenant is mapped, answer [`ReapControlWindowOutcome::Replaced`].
+    Absent,
+    /// Reap only when the mapped control tenant prefix equals this prefix.
+    Exact(String),
+}
+
+/// Outcome of [`WorkspaceHost::reap_control_window_with_policy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReapControlWindowOutcome {
+    /// The control-tenant mapping and/or window row were atomically removed
+    /// and any detached control tenant was torn down.
+    Reaped {
+        /// Whether a window-registry row existed and was removed.
+        row_removed: bool,
+    },
+    /// No matching control-tenant mapping or window row existed.
+    NotFound,
+    /// Another control tenant now owns the window id relative to the caller's
+    /// [`ExpectedControlTenant`] precondition; state was left untouched.
+    Replaced,
+    /// Reaping was refused under [`DiscardPolicy::RequireNoLiveTerminals`]
+    /// because this many live terminal sessions belong to the window.
+    HasLiveTerminals(usize),
+}
+
 /// Which authority owns a window resolved by [`WorkspaceHost::resolve_window_target`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowOwner {
@@ -631,13 +663,17 @@ pub struct WorkspaceHost {
     /// minting one per file, since the first window is still opening when the
     /// second call arrives.
     last_routed_standalone: Mutex<Option<String>>,
-    /// Control-terminal window_id → its LOCAL `/control-N` tenant prefix. A
+    /// Control-terminal window_id -> its LOCAL `/control-N` tenant prefix. A
     /// devserver control row runs on its OWN command tenant (not the shared
     /// terminal tenant), so [`control_window_live`](Self::control_window_live)
     /// resolves its `(prefix, token, connected)` through this map. Populated by
     /// [`mint_control_window`](Self::mint_control_window), cleared by
-    /// [`reap_control_window`](Self::reap_control_window). In-memory only (the
-    /// control row is per-connection).
+    /// [`reap_control_window_with_policy`](Self::reap_control_window_with_policy).
+    /// In-memory only (the control row is per-connection).
+    ///
+    /// Lock order: `workspaces` -> `control_tenants` -> `window_lifecycle`
+    /// (ascending pointer order) -> (`WindowRegistry` | `sessions` -> leaf
+    /// locks). Never acquire `workspaces` while holding `control_tenants`.
     control_tenants: RwLock<HashMap<String, String>>,
     /// Fires on any change that affects the window set -- registry mint/discard,
     /// `WindowPresence` connect/disconnect, tenant on/off -- so the watch feed
@@ -4097,10 +4133,14 @@ impl WorkspaceHost {
         let registry = self
             .window_registry()
             .ok_or_else(|| Error::Config("window registry not installed".into()))?;
-        let row = registry.create_control(window_id.clone(), devserver_library_id.clone());
-        if let Ok(mut map) = self.control_tenants.write() {
+        let row = {
+            let mut map = self
+                .control_tenants
+                .write()
+                .map_err(|_| Error::Config("control tenant map poisoned".into()))?;
             map.insert(window_id.clone(), control_tenant_prefix);
-        }
+            registry.create_control(window_id.clone(), devserver_library_id.clone())
+        };
         self.notify_window_change();
         let WindowLive {
             prefix,
@@ -4166,27 +4206,143 @@ impl WorkspaceHost {
         Ok(matched)
     }
 
-    /// Reap a control terminal: drop its registry row, forget its tenant
-    /// mapping, and tear down its LOCAL command tenant (kills the connect-script
-    /// PTY). The registry remove + `close_terminal_tenant` each fire the change
-    /// notify, so the feed drops the row. Returns whether a row existed. Called
-    /// on control PTY exit (the server-side reap) and on explicit
-    /// disconnect/forget; idempotent.
-    pub async fn reap_control_window(&self, window_id: &str) -> bool {
-        let prefix = self
-            .control_tenants
-            .write()
-            .ok()
-            .and_then(|mut map| map.remove(window_id));
-        let removed = self
-            .window_registry()
-            .map(|registry| registry.remove(window_id))
-            .unwrap_or(false);
-        if let Some(prefix) = prefix {
-            // Best-effort: an already-unmounted tenant returns Ok(false).
-            let _ = self.close_terminal_tenant(&prefix).await;
+    /// Return the currently mapped control-tenant prefix for `window_id`, if
+    /// one is mounted.
+    pub fn control_tenant_prefix(&self, window_id: &str) -> Option<String> {
+        self.control_tenants.read().ok()?.get(window_id).cloned()
+    }
+
+    /// Atomically validate `expected` and `policy`, mark any matched control
+    /// tenant closed against late windowless spawns, drop the control-tenant
+    /// mapping and registry row, detach the control tenant from `workspaces`,
+    /// and shut down that tenant after releasing all host locks.
+    ///
+    /// Acquires locks strictly in canonical order: `workspaces` ->
+    /// `control_tenants` -> `window_lifecycle` (ascending pointer order) ->
+    /// `WindowRegistry`.
+    pub async fn reap_control_window_with_policy(
+        &self,
+        window_id: &str,
+        expected: ExpectedControlTenant,
+        policy: DiscardPolicy,
+    ) -> Result<ReapControlWindowOutcome, Error> {
+        let registry = self.window_registry();
+        let (outcome, detached_runtime) = {
+            let mut workspaces = self
+                .workspaces
+                .write()
+                .map_err(|_| Error::Config("workspace host lock poisoned".into()))?;
+            let mut control_tenants = self
+                .control_tenants
+                .write()
+                .map_err(|_| Error::Config("control tenant map poisoned".into()))?;
+            let current_prefix = control_tenants.get(window_id).cloned();
+
+            match &expected {
+                ExpectedControlTenant::Exact(expected_prefix) => {
+                    if current_prefix.as_deref() != Some(expected_prefix.as_str()) {
+                        return Ok(if current_prefix.is_some() {
+                            ReapControlWindowOutcome::Replaced
+                        } else {
+                            ReapControlWindowOutcome::NotFound
+                        });
+                    }
+                }
+                ExpectedControlTenant::Absent => {
+                    if current_prefix.is_some() {
+                        return Ok(ReapControlWindowOutcome::Replaced);
+                    }
+                }
+                ExpectedControlTenant::Any => {}
+            }
+
+            let registries: Vec<(bool, Arc<crate::terminal_sessions::Registry>)> =
+                sorted_unique_terminal_registries(&workspaces, current_prefix.as_deref())
+                    .into_iter()
+                    .map(|(is_control, sessions)| (is_control, Arc::clone(sessions)))
+                    .collect();
+            let guards: Vec<(bool, crate::terminal_sessions::WindowLifecycleLock<'_>)> = registries
+                .iter()
+                .map(|(is_control, sessions)| (*is_control, sessions.lock_window_lifecycle()))
+                .collect();
+
+            let row_exists = registry
+                .is_some_and(|reg| reg.snapshot().iter().any(|row| row.window_id == window_id));
+            if current_prefix.is_none() && !row_exists {
+                return Ok(ReapControlWindowOutcome::NotFound);
+            }
+
+            if policy == DiscardPolicy::RequireNoLiveTerminals {
+                let live: usize = guards
+                    .iter()
+                    .map(|(is_control, guard)| {
+                        if *is_control {
+                            guard.live_count_all()
+                        } else {
+                            guard.live_count_for_window(window_id)
+                        }
+                    })
+                    .sum();
+                if live > 0 {
+                    return Ok(ReapControlWindowOutcome::HasLiveTerminals(live));
+                }
+            }
+
+            for (is_control, guard) in &guards {
+                if *is_control {
+                    guard.mark_tenant_closed();
+                }
+            }
+            let removed_prefix = control_tenants.remove(window_id);
+            let row_removed = registry.is_some_and(|reg| reg.remove(window_id));
+            let runtime = removed_prefix.as_deref().and_then(|prefix| {
+                workspaces.remove(prefix).or_else(|| {
+                    sanitize_prefix(prefix)
+                        .ok()
+                        .and_then(|sanitized| workspaces.remove(&sanitized))
+                })
+            });
+            (ReapControlWindowOutcome::Reaped { row_removed }, runtime)
+        };
+
+        if let Some(runtime) = detached_runtime {
+            if matches!(
+                outcome,
+                ReapControlWindowOutcome::Reaped { row_removed: true }
+            ) {
+                if let Some(frame) = window_command_frame(window_id, "window_discarded", None) {
+                    let _ = runtime.artifacts.events_tx.send(frame);
+                }
+            }
+            runtime
+                .artifacts
+                .terminal_sessions
+                .close_all(CloseReason::Shutdown);
+            runtime.shutdown().await;
         }
-        removed
+        if matches!(
+            outcome,
+            ReapControlWindowOutcome::Reaped { row_removed: true }
+        ) {
+            self.emit_window_teardown(window_id, "window_discarded");
+        }
+        self.notify_window_change();
+        Ok(outcome)
+    }
+
+    /// Reap a control terminal unconditionally: drop its registry row, forget
+    /// its tenant mapping, and tear down its LOCAL command tenant (kills the
+    /// connect-script PTY). Returns whether a registry row existed. Idempotent.
+    pub async fn reap_control_window(&self, window_id: &str) -> bool {
+        matches!(
+            self.reap_control_window_with_policy(
+                window_id,
+                ExpectedControlTenant::Any,
+                DiscardPolicy::AllowLiveTerminals,
+            )
+            .await,
+            Ok(ReapControlWindowOutcome::Reaped { row_removed: true })
+        )
     }
 
     /// The library's first-open rule: mint EXACTLY ONE Terminal window the very
@@ -4681,6 +4837,7 @@ impl WorkspaceHost {
             return Ok(false);
         };
         let unavailable = || Error::Config("window serving tenant unavailable".into());
+        let workspaces = self.workspaces.read().map_err(|_| unavailable())?;
         let control_prefix = if row.control && row.tmux.is_none() {
             Some(
                 self.control_tenants
@@ -4693,7 +4850,6 @@ impl WorkspaceHost {
         } else {
             None
         };
-        let workspaces = self.workspaces.read().map_err(|_| unavailable())?;
         let owner = if let Some(prefix) = control_prefix.as_deref() {
             workspaces
                 .get_key_value(prefix)
@@ -4734,17 +4890,16 @@ impl WorkspaceHost {
         let registry = self
             .window_registry()
             .ok_or_else(|| Error::Config("window registry not installed".into()))?;
-        let control_prefix = self
-            .control_tenants
-            .read()
-            .map_err(|_| Error::Config("control tenant map poisoned".into()))?
-            .get(window_id)
-            .cloned();
         let removed = {
             let tenants = self
                 .workspaces
                 .read()
                 .map_err(|_| Error::Config("workspace routing map poisoned".into()))?;
+            let control_tenants = self
+                .control_tenants
+                .read()
+                .map_err(|_| Error::Config("control tenant map poisoned".into()))?;
+            let control_prefix = control_tenants.get(window_id).cloned();
             let guards: Vec<(bool, crate::terminal_sessions::WindowLifecycleLock<'_>)> =
                 sorted_unique_terminal_registries(&tenants, control_prefix.as_deref())
                     .into_iter()
@@ -4767,8 +4922,14 @@ impl WorkspaceHost {
             }
             let removed = registry.remove(window_id);
             if removed {
-                for (_, guard) in &guards {
-                    guard.mark_window_closed(window_id);
+                let is_control_window =
+                    control_prefix.is_some() || window_id.starts_with("control-terminal-");
+                for (is_control, guard) in &guards {
+                    if *is_control {
+                        guard.mark_tenant_closed();
+                    } else if !is_control_window {
+                        guard.mark_window_closed(window_id);
+                    }
                 }
             }
             removed
@@ -5039,15 +5200,15 @@ impl WorkspaceHost {
     /// mounted tenants. Includes all live sessions in a control window's own
     /// control tenant (whose connect-script session may lack a window id).
     pub fn live_terminal_count(&self, window_id: &str) -> usize {
-        let control_prefix = self
-            .control_tenants
-            .read()
-            .ok()
-            .and_then(|map| map.get(window_id).cloned());
         let registries: Vec<(bool, Arc<crate::terminal_sessions::Registry>)> = {
             let Ok(tenants) = self.workspaces.read() else {
                 return 0;
             };
+            let control_prefix = self
+                .control_tenants
+                .read()
+                .ok()
+                .and_then(|map| map.get(window_id).cloned());
             sorted_unique_terminal_registries(&tenants, control_prefix.as_deref())
                 .into_iter()
                 .map(|(is_control, sessions)| (is_control, Arc::clone(sessions)))
@@ -5093,6 +5254,9 @@ impl WorkspaceHost {
     /// tenant). The default when the mapping or tenant is gone (e.g.
     /// mid-reap).
     fn control_window_live(&self, window_id: &str) -> WindowLive {
+        let Ok(workspaces) = self.workspaces.read() else {
+            return WindowLive::default();
+        };
         let Some(prefix) = self
             .control_tenants
             .read()
@@ -5101,10 +5265,8 @@ impl WorkspaceHost {
         else {
             return WindowLive::default();
         };
-        if let Ok(workspaces) = self.workspaces.read() {
-            if let Some(runtime) = workspaces.get(&prefix) {
-                return window_live_on(runtime, window_id);
-            }
+        if let Some(runtime) = workspaces.get(&prefix) {
+            return window_live_on(runtime, window_id);
         }
         WindowLive::default()
     }
@@ -7384,6 +7546,20 @@ impl HostControl for WorkspaceHost {
         self.discard_window_with_policy(window_id, policy)
     }
 
+    async fn reap_control_window_with_policy(
+        &self,
+        window_id: &str,
+        expected: ExpectedControlTenant,
+        policy: DiscardPolicy,
+    ) -> Result<ReapControlWindowOutcome, Error> {
+        self.reap_control_window_with_policy(window_id, expected, policy)
+            .await
+    }
+
+    fn control_tenant_prefix(&self, window_id: &str) -> Option<String> {
+        self.control_tenant_prefix(window_id)
+    }
+
     fn resolve_window_target(&self, id: &str) -> Result<Option<ResolvedWindowTarget>, Error> {
         self.resolve_window_target(id)
     }
@@ -8645,7 +8821,7 @@ mod tmux_window_hook_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tenant::WorkspaceCellHandle;
     use crate::terminal_sessions::CreateOptions;
@@ -9310,7 +9486,7 @@ mod tests {
         );
     }
 
-    fn serve_config(prefix: &str) -> ServeConfig {
+    pub(crate) fn serve_config(prefix: &str) -> ServeConfig {
         ServeConfig {
             addr: ([127, 0, 0, 1], 0).into(),
             no_token: true,
@@ -9344,8 +9520,22 @@ mod tests {
         release: Arc<tokio::sync::Semaphore>,
     }
 
-    fn fake_builder() -> Arc<dyn TenantBuilder> {
+    pub(crate) fn fake_builder() -> Arc<dyn TenantBuilder> {
         Arc::new(FakeBuilder)
+    }
+
+    pub(crate) fn terminal_sessions_for(
+        host: &WorkspaceHost,
+        prefix: &str,
+    ) -> Arc<crate::terminal_sessions::Registry> {
+        let tenants = host.workspaces.read().expect("workspace map");
+        Arc::clone(
+            &tenants
+                .get(prefix)
+                .expect("mounted tenant")
+                .artifacts
+                .terminal_sessions,
+        )
     }
 
     #[cfg(unix)]
@@ -21465,5 +21655,238 @@ mod tests {
                 "expected ambiguous BadRequest for {ambiguous:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reap_control_window_with_policy_validates_expected_tenant_and_live_terminals() {
+        let cfg = tempfile::tempdir().expect("config dir");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let host = Arc::new(WorkspaceHost::new(lib, fake_builder()));
+        let store = tempfile::tempdir().expect("store dir");
+        let registry = Arc::new(WindowRegistry::open(store.path().join("windows.json")));
+        host.install_window_registry(registry, "local".into());
+
+        let opts_none = || CreateOptions {
+            size: PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            tab_name: None,
+            tab_group: None,
+            window_id: None,
+            mcp_env: false,
+            cwd: None,
+            command: None,
+            profile: None,
+            env: Default::default(),
+        };
+
+        // Mount /control-0 then replace the control-terminal-ds1 mapping with live /control-1.
+        host.open_terminal_session_with_command(serve_config("/control-0"), None, None)
+            .await
+            .expect("mount /control-0");
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-remote".into(),
+            "/control-0".into(),
+        )
+        .expect("mint /control-0");
+
+        host.open_terminal_session_with_command(serve_config("/control-1"), None, None)
+            .await
+            .expect("mount /control-1");
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-remote".into(),
+            "/control-1".into(),
+        )
+        .expect("replace with /control-1");
+
+        let control1_sessions = terminal_sessions_for(&host, "/control-1");
+        let _live_pty = control1_sessions
+            .create(opts_none())
+            .expect("spawn live control session in /control-1");
+        assert_eq!(host.live_terminal_count("control-terminal-ds1"), 1);
+
+        // Stale caller expecting /control-0 sees Replaced and leaves /control-1 intact.
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Exact("/control-0".into()),
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("exact stale reap"),
+            ReapControlWindowOutcome::Replaced
+        );
+        assert_eq!(host.live_terminal_count("control-terminal-ds1"), 1);
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == "control-terminal-ds1"));
+        assert!(host.workspaces.read().unwrap().contains_key("/control-1"));
+
+        // Exact(/control-1) under RequireNoLiveTerminals sees HasLiveTerminals(1) and keeps /control-1.
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Exact("/control-1".into()),
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("exact live reap"),
+            ReapControlWindowOutcome::HasLiveTerminals(1)
+        );
+        assert_eq!(host.live_terminal_count("control-terminal-ds1"), 1);
+        assert!(host.workspaces.read().unwrap().contains_key("/control-1"));
+
+        // Absent sees Replaced while /control-1 owns control-terminal-ds1.
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Absent,
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("absent while mapped"),
+            ReapControlWindowOutcome::Replaced
+        );
+        assert_eq!(host.live_terminal_count("control-terminal-ds1"), 1);
+
+        // Force-reaping Exact(/control-1) tears down /control-1 and removes the row.
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Exact("/control-1".into()),
+                DiscardPolicy::AllowLiveTerminals,
+            )
+            .await
+            .expect("forced exact reap"),
+            ReapControlWindowOutcome::Reaped { row_removed: true }
+        );
+        assert!(!host.workspaces.read().unwrap().contains_key("/control-1"));
+        assert!(!host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == "control-terminal-ds1"));
+
+        // Once gone, Exact and Absent report NotFound.
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Exact("/control-1".into()),
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("missing exact reap"),
+            ReapControlWindowOutcome::NotFound
+        );
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Absent,
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("missing absent reap"),
+            ReapControlWindowOutcome::NotFound
+        );
+
+        let _ = host.close_terminal_tenant("/control-0").await;
+    }
+
+    #[tokio::test]
+    async fn control_tenant_close_blocks_late_windowless_spawns_without_tombstoning_other_tenants()
+    {
+        let cfg = tempfile::tempdir().expect("config dir");
+        let lib = Library::open_at(cfg.path().join("config.toml")).expect("library");
+        let host = Arc::new(WorkspaceHost::new(lib, fake_builder()));
+        let store = tempfile::tempdir().expect("store dir");
+        let registry = Arc::new(WindowRegistry::open(store.path().join("windows.json")));
+        host.install_window_registry(registry, "local".into());
+        host.open_terminal_session(serve_config("/terminal"), None, None)
+            .await
+            .expect("mount shared terminal tenant");
+        let shared_sessions = terminal_sessions_for(&host, "/terminal");
+
+        let opts_for = |window_id: Option<&str>| CreateOptions {
+            size: PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+            tab_name: None,
+            tab_group: None,
+            window_id: window_id.map(str::to_owned),
+            mcp_env: false,
+            cwd: None,
+            command: None,
+            profile: None,
+            env: Default::default(),
+        };
+
+        // Path 1: reap_control_window_with_policy closes idle /control-0.
+        host.open_terminal_session_with_command(serve_config("/control-0"), None, None)
+            .await
+            .expect("mount /control-0");
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-remote".into(),
+            "/control-0".into(),
+        )
+        .expect("mint /control-0");
+        let control0_sessions = terminal_sessions_for(&host, "/control-0");
+
+        assert_eq!(
+            host.reap_control_window_with_policy(
+                "control-terminal-ds1",
+                ExpectedControlTenant::Exact("/control-0".into()),
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .await
+            .expect("reap idle /control-0"),
+            ReapControlWindowOutcome::Reaped { row_removed: true }
+        );
+        assert!(matches!(
+            control0_sessions.create(opts_for(None)),
+            Err(crate::terminal_sessions::CreateError::Closed)
+        ));
+
+        // Path 2: discard_window_with_policy closes idle /control-2 without
+        // tombstoning the reusable control-terminal-* label on non-control tenants.
+        host.open_terminal_session_with_command(serve_config("/control-2"), None, None)
+            .await
+            .expect("mount /control-2");
+        host.mint_control_window(
+            "control-terminal-ds2".into(),
+            "lib-remote".into(),
+            "/control-2".into(),
+        )
+        .expect("mint /control-2");
+        let control2_sessions = terminal_sessions_for(&host, "/control-2");
+
+        assert_eq!(
+            host.discard_window_with_policy(
+                "control-terminal-ds2",
+                DiscardPolicy::RequireNoLiveTerminals,
+            )
+            .expect("discard idle /control-2"),
+            DiscardWindowOutcome::Discarded
+        );
+        assert!(matches!(
+            control2_sessions.create(opts_for(None)),
+            Err(crate::terminal_sessions::CreateError::Closed)
+        ));
+        let shared_spawn = shared_sessions.create(opts_for(Some("control-terminal-ds2")));
+        assert!(
+            shared_spawn.is_ok(),
+            "non-control tenants must not tombstone reusable control-terminal labels"
+        );
+
+        shared_sessions.close_all(CloseReason::Shutdown);
+        let _ = host.close_terminal_tenant("/control-2").await;
     }
 }

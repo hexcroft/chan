@@ -23,7 +23,10 @@ use crate::session_presence::{HandoverError, ParticipantState, SessionRegistry};
 use crate::state::{StateAccessError, WorkspaceCell};
 use crate::terminal_sessions::Registry as TerminalRegistry;
 use crate::terminal_sessions::{AttachHandle, CreateOptions, RestartOverrides};
-use crate::{DiscardPolicy, DiscardWindowOutcome, WindowOwner, WindowRecord};
+use crate::{
+    DiscardPolicy, DiscardWindowOutcome, ExpectedControlTenant, ReapControlWindowOutcome,
+    WindowOwner, WindowRecord,
+};
 
 /// Settable handle to the terminal registry. The registry is built after
 /// the control socket starts (it needs the control socket path for
@@ -2036,6 +2039,7 @@ where
                 unserve,
                 workspace_cell,
                 tenant,
+                library_id.as_deref(),
                 id,
                 force,
                 client_eof,
@@ -4311,16 +4315,55 @@ where
     into_response(result.map(|()| format!("hid window {id}")))
 }
 
+async fn reap_control_after_close(
+    host: &Arc<dyn chan_library::HostControl>,
+    id: &str,
+    bare_id: &str,
+    expected: ExpectedControlTenant,
+    discard_policy: DiscardPolicy,
+    not_found_ok: Option<String>,
+    replaced_ok: Option<String>,
+) -> ControlResponse {
+    match host
+        .reap_control_window_with_policy(bare_id, expected, discard_policy)
+        .await
+    {
+        Ok(ReapControlWindowOutcome::Reaped { .. }) => ControlResponse::Ok {
+            message: format!("removed window {id}"),
+        },
+        Ok(ReapControlWindowOutcome::HasLiveTerminals(live)) => {
+            live_terminals_close_error(id, live)
+        }
+        Ok(ReapControlWindowOutcome::Replaced) => match replaced_ok {
+            Some(message) => ControlResponse::Ok { message },
+            None => ControlResponse::Error {
+                message: format!("control window {id} was replaced before removal"),
+            },
+        },
+        Ok(ReapControlWindowOutcome::NotFound) => match not_found_ok {
+            Some(message) => ControlResponse::Ok { message },
+            None => ControlResponse::Error {
+                message: format!("no window or saved layout for {id}"),
+            },
+        },
+        Err(err) => ControlResponse::Error {
+            message: err.to_string(),
+        },
+    }
+}
+
 /// `cs window rm`: authoritatively remove the window. The host validates the
 /// target first, applies the unforced live-terminal guard locally, and routes
 /// through an attached desktop bridge before any local discard or stale-layout
 /// cleanup. Dropping the dispatch future on client EOF closes the bridge reply
 /// channel so an interactive desktop prompt can abort promptly.
+#[allow(clippy::too_many_arguments)]
 async fn handle_window_close<F>(
     desktop: &crate::desktop_window_ops::DesktopBridge,
     unserve: &UnserveScope,
     workspace_cell: &Arc<RwLock<Option<WorkspaceCell>>>,
     tenant: ControlTenant,
+    library_id: Option<&str>,
     id: String,
     force: bool,
     client_eof: &mut F,
@@ -4344,7 +4387,43 @@ where
         },
         None => None,
     };
-    let bare_id = target.as_ref().map_or(id.as_str(), |t| t.bare_id.as_str());
+    let bare_id = if let Some(target) = target.as_ref() {
+        target.bare_id.as_str()
+    } else if host.is_some() {
+        // `resolve_window_target` already validated that any `{library}::{bare}`
+        // prefix matches this host's library and carries a valid bare window id.
+        id.split_once("::").map_or(id.as_str(), |(_, bare)| bare)
+    } else if let Some((lib_prefix, bare)) = id.split_once("::") {
+        if lib_prefix.is_empty()
+            || bare.is_empty()
+            || bare.contains("::")
+            || bare.starts_with("control-terminal-")
+        {
+            return ControlResponse::Error {
+                message: format!("invalid window id: {id}"),
+            };
+        }
+        if lib_prefix != library_id.unwrap_or("local") {
+            return ControlResponse::Error {
+                message: format!("window {id} does not belong to library {lib_prefix}"),
+            };
+        }
+        bare
+    } else {
+        id.as_str()
+    };
+    let is_control = matches!(
+        target.as_ref().map(|t| &t.owner),
+        Some(WindowOwner::ControlTerminal(_))
+    ) || (target.is_none() && bare_id.starts_with("control-terminal-"));
+    let expected_control_tenant = if is_control {
+        match host.as_ref().and_then(|h| h.control_tenant_prefix(bare_id)) {
+            Some(prefix) => ExpectedControlTenant::Exact(prefix),
+            None => ExpectedControlTenant::Absent,
+        }
+    } else {
+        ExpectedControlTenant::Any
+    };
     let is_remote = matches!(
         target.as_ref().map(|t| &t.owner),
         Some(WindowOwner::Devserver(_))
@@ -4352,7 +4431,8 @@ where
     let allow_blob_fallback = matches!(
         target.as_ref().map(|t| &t.owner),
         None | Some(WindowOwner::Local)
-    );
+    ) && !bare_id.starts_with("control-terminal-")
+        && !id.starts_with("control-terminal-");
     let discard_policy = if force {
         DiscardPolicy::AllowLiveTerminals
     } else {
@@ -4390,7 +4470,21 @@ where
 
     match desktop_result {
         Ok(CloseOutcome::Removed) => {
-            if !is_remote {
+            if is_control {
+                if let Some(host) = host.as_ref() {
+                    let msg = format!("removed window {id}");
+                    return reap_control_after_close(
+                        host,
+                        &id,
+                        bare_id,
+                        expected_control_tenant,
+                        discard_policy,
+                        Some(msg.clone()),
+                        Some(msg),
+                    )
+                    .await;
+                }
+            } else if !is_remote {
                 if let Some(host) = host.as_ref() {
                     if let Ok(DiscardWindowOutcome::HasLiveTerminals(live)) =
                         host.discard_window_with_policy(bare_id, discard_policy)
@@ -4404,7 +4498,20 @@ where
             }
         }
         Ok(CloseOutcome::Closed) => {
-            if !is_remote {
+            if is_control {
+                if let Some(host) = host.as_ref() {
+                    return reap_control_after_close(
+                        host,
+                        &id,
+                        bare_id,
+                        expected_control_tenant,
+                        discard_policy,
+                        Some(format!("closed window {id}")),
+                        None,
+                    )
+                    .await;
+                }
+            } else if !is_remote {
                 if let Some(host) = host.as_ref() {
                     match host.discard_window_with_policy(bare_id, discard_policy) {
                         Ok(DiscardWindowOutcome::Discarded) => {
@@ -4429,7 +4536,20 @@ where
                     message: format!("no window or saved layout for {id}"),
                 };
             }
-            if let Some(host) = host.as_ref() {
+            if is_control {
+                if let Some(host) = host.as_ref() {
+                    return reap_control_after_close(
+                        host,
+                        &id,
+                        bare_id,
+                        expected_control_tenant,
+                        discard_policy,
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+            } else if let Some(host) = host.as_ref() {
                 match host.discard_window_with_policy(bare_id, discard_policy) {
                     Ok(DiscardWindowOutcome::Discarded) => {
                         return ControlResponse::Ok {
@@ -4455,7 +4575,20 @@ where
             if is_remote {
                 return ControlResponse::Error { message };
             }
-            if let Some(host) = host.as_ref() {
+            if is_control {
+                if let Some(host) = host.as_ref() {
+                    return reap_control_after_close(
+                        host,
+                        &id,
+                        bare_id,
+                        expected_control_tenant,
+                        discard_policy,
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+            } else if let Some(host) = host.as_ref() {
                 match host.discard_window_with_policy(bare_id, discard_policy) {
                     Ok(DiscardWindowOutcome::Discarded) => {
                         return ControlResponse::Ok {
@@ -11156,6 +11289,23 @@ mod tests {
                 Ok(DiscardWindowOutcome::NotFound)
             }
         }
+        async fn reap_control_window_with_policy(
+            &self,
+            _window_id: &str,
+            _expected: ExpectedControlTenant,
+            policy: DiscardPolicy,
+        ) -> Result<ReapControlWindowOutcome, chan_library::Error> {
+            if policy == DiscardPolicy::RequireNoLiveTerminals && self.live > 0 {
+                return Ok(ReapControlWindowOutcome::HasLiveTerminals(self.live));
+            }
+            self.discarded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if self.discards {
+                Ok(ReapControlWindowOutcome::Reaped { row_removed: true })
+            } else {
+                Ok(ReapControlWindowOutcome::NotFound)
+            }
+        }
         fn resolve_window_target(
             &self,
             id: &str,
@@ -11631,6 +11781,443 @@ mod tests {
                 ws.get_session(key).unwrap().is_some(),
                 "saved blob {key} must survive refused target"
             );
+        }
+    }
+
+    /// Unforced `WindowClose` on a control window refuses when a live control
+    /// session spawns after the pre-check and before the host reap, leaving the
+    /// control tenant and its row intact; `--force` then reaps it cleanly.
+    #[tokio::test]
+    async fn window_rm_control_terminal_refuses_when_live_session_appears_before_reap() {
+        use axum::body::Body;
+        use axum::http::{header, Request, StatusCode};
+        use tower::ServiceExt;
+
+        let (host, _cfg) = standalone_host().await;
+        host.open_terminal_session_with_command(
+            chan_library::ServeConfig {
+                prefix: "/control-1".to_string(),
+                ..no_token_serve_config()
+            },
+            Some("sleep 60".into()),
+            None,
+        )
+        .await
+        .expect("mount /control-1");
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-remote".into(),
+            "/control-1".into(),
+        )
+        .expect("mint control-terminal-ds1");
+        assert_eq!(host.live_terminal_count("control-terminal-ds1"), 0);
+
+        let control_host: Arc<dyn chan_library::HostControl> = host.clone();
+        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        ctx.unserve = UnserveScope::Host(Arc::downgrade(&control_host));
+        let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
+        ctx.desktop.window_ops = Some(ops_tx);
+
+        // Desktop stub spawns a live windowless session in /control-1 before
+        // answering Removed, racing the unforced WindowClose reap.
+        let host_for_desktop = Arc::clone(&host);
+        let desktop = tokio::spawn(async move {
+            let Some(DesktopWindowOp::Close { id, policy, reply }) = ops_rx.recv().await else {
+                panic!("expected DesktopWindowOp::Close");
+            };
+            assert_eq!(id, "control-terminal-ds1");
+            assert_eq!(policy, CloseOpPolicy::InteractiveCheckTerminals);
+            let req = Request::builder()
+                .method("POST")
+                .uri("/control-1/api/terminals")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"connect","command":"sleep 60"}"#))
+                .unwrap();
+            let resp = host_for_desktop
+                .clone()
+                .router()
+                .oneshot(req)
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            let _ = reply.send(Ok(CloseOutcome::Removed));
+            ops_rx
+        });
+
+        let resp = handle_request(
+            ControlRequest::WindowClose {
+                id: "control-terminal-ds1".into(),
+                force: false,
+                cancel_on_eof: false,
+            },
+            &ctx,
+        )
+        .await;
+        let mut ops_rx = desktop.await.expect("desktop stand-in");
+        match resp {
+            ControlResponse::Error { message } => {
+                assert!(
+                    message.contains("1 live terminal"),
+                    "expected live-terminal refusal, got: {message}"
+                );
+            }
+            other => panic!("expected live-terminal refusal, got: {other:?}"),
+        }
+        assert_eq!(host.live_terminal_count("control-terminal-ds1"), 1);
+        assert!(
+            host.assemble_window_records()
+                .iter()
+                .any(|row| row.window_id == "control-terminal-ds1"),
+            "control-terminal-ds1 row must survive unforced refusal"
+        );
+        assert!(
+            host.resolve_window_target("control-terminal-ds1")
+                .expect("resolve")
+                .is_some(),
+            "/control-1 mapping must survive unforced refusal"
+        );
+
+        // Forced close reaps control-terminal-ds1 and /control-1 cleanly.
+        let desktop_force = tokio::spawn(async move {
+            let Some(DesktopWindowOp::Close { policy, reply, .. }) = ops_rx.recv().await else {
+                panic!("expected forced DesktopWindowOp::Close");
+            };
+            assert_eq!(policy, CloseOpPolicy::ForceDrainOnly);
+            let _ = reply.send(Ok(CloseOutcome::Removed));
+        });
+        let forced = handle_request(
+            ControlRequest::WindowClose {
+                id: "control-terminal-ds1".into(),
+                force: true,
+                cancel_on_eof: false,
+            },
+            &ctx,
+        )
+        .await;
+        desktop_force.await.expect("forced desktop stand-in");
+        assert!(
+            matches!(&forced, ControlResponse::Ok { message } if message == "removed window control-terminal-ds1"),
+            "expected forced removal, got {forced:?}"
+        );
+        assert_eq!(host.live_terminal_count("control-terminal-ds1"), 0);
+        assert!(host
+            .resolve_window_target("control-terminal-ds1")
+            .expect("resolve after force")
+            .is_none());
+        let _ = host.shutdown_all().await;
+    }
+
+    /// Capturing the control-tenant prefix before dispatching to desktop keeps
+    /// the post-dispatch reap from tearing down a replacement `/control-2`
+    /// tenant that started after `/control-1` was already removed, and refuses
+    /// with a replacement error when desktop did not remove `/control-1`.
+    #[tokio::test]
+    async fn window_rm_control_terminal_does_not_reap_replacement_tenant() {
+        let (host, _cfg) = standalone_host().await;
+        for prefix in ["/control-1", "/control-2"] {
+            host.open_terminal_session_with_command(
+                chan_library::ServeConfig {
+                    prefix: prefix.to_string(),
+                    ..no_token_serve_config()
+                },
+                Some("sleep 60".into()),
+                None,
+            )
+            .await
+            .expect("mount control tenant");
+        }
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-remote".into(),
+            "/control-1".into(),
+        )
+        .expect("mint /control-1");
+
+        let control_host: Arc<dyn chan_library::HostControl> = host.clone();
+        let mut ctx = test_ctx(Arc::new(RwLock::new(None)), ControlTenant::Workspace);
+        ctx.unserve = UnserveScope::Host(Arc::downgrade(&control_host));
+        let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
+        ctx.desktop.window_ops = Some(ops_tx);
+
+        // Case 1: desktop answers Closed without removing /control-1, while a
+        // fresh idle /control-2 replaces the mapping -> refuse and keep /control-2.
+        let host_swap = Arc::clone(&host);
+        let desktop_closed = tokio::spawn(async move {
+            let Some(DesktopWindowOp::Close { reply, .. }) = ops_rx.recv().await else {
+                panic!("expected DesktopWindowOp::Close");
+            };
+            host_swap
+                .mint_control_window(
+                    "control-terminal-ds1".into(),
+                    "lib-remote".into(),
+                    "/control-2".into(),
+                )
+                .expect("replace with /control-2");
+            let _ = reply.send(Ok(CloseOutcome::Closed));
+            ops_rx
+        });
+        let resp_closed = handle_request(
+            ControlRequest::WindowClose {
+                id: "control-terminal-ds1".into(),
+                force: false,
+                cancel_on_eof: false,
+            },
+            &ctx,
+        )
+        .await;
+        let mut ops_rx = desktop_closed.await.expect("desktop stand-in");
+        assert!(
+            matches!(&resp_closed, ControlResponse::Error { message } if message.contains("replaced")),
+            "expected replacement error, got {resp_closed:?}"
+        );
+        assert_eq!(
+            host.control_tenant_prefix("control-terminal-ds1")
+                .as_deref(),
+            Some("/control-2"),
+            "/control-2 must remain untouched"
+        );
+
+        // Case 2: desktop authoritatively reaps /control-2 and replies Removed,
+        // and a brand-new idle /control-3 is minted before handle_window_close
+        // finishes -> Ok response AND /control-3 survives untouched.
+        host.open_terminal_session_with_command(
+            chan_library::ServeConfig {
+                prefix: "/control-3".to_string(),
+                ..no_token_serve_config()
+            },
+            Some("sleep 60".into()),
+            None,
+        )
+        .await
+        .expect("mount /control-3");
+        let host_removed = Arc::clone(&host);
+        let desktop_removed = tokio::spawn(async move {
+            let Some(DesktopWindowOp::Close { reply, .. }) = ops_rx.recv().await else {
+                panic!("expected second DesktopWindowOp::Close");
+            };
+            let outcome = host_removed
+                .reap_control_window_with_policy(
+                    "control-terminal-ds1",
+                    ExpectedControlTenant::Exact("/control-2".into()),
+                    DiscardPolicy::RequireNoLiveTerminals,
+                )
+                .await
+                .expect("reap /control-2");
+            assert!(matches!(outcome, ReapControlWindowOutcome::Reaped { .. }));
+            host_removed
+                .mint_control_window(
+                    "control-terminal-ds1".into(),
+                    "lib-remote".into(),
+                    "/control-3".into(),
+                )
+                .expect("mint /control-3");
+            let _ = reply.send(Ok(CloseOutcome::Removed));
+        });
+        let resp_removed = handle_request(
+            ControlRequest::WindowClose {
+                id: "control-terminal-ds1".into(),
+                force: false,
+                cancel_on_eof: false,
+            },
+            &ctx,
+        )
+        .await;
+        desktop_removed.await.expect("desktop removed stand-in");
+        assert!(
+            matches!(&resp_removed, ControlResponse::Ok { message } if message == "removed window control-terminal-ds1"),
+            "expected Ok after desktop removed /control-2, got {resp_removed:?}"
+        );
+        assert_eq!(
+            host.control_tenant_prefix("control-terminal-ds1")
+                .as_deref(),
+            Some("/control-3"),
+            "post-Removed replacement /control-3 must not be reaped"
+        );
+        let _ = host.shutdown_all().await;
+    }
+    /// layout blob keyed by `w-stale` in both hosted and standalone modes,
+    /// while foreign prefixes (`lib-other::w-stale`) and control-terminal ids
+    /// are refused and preserve saved workspace blobs.
+    #[tokio::test]
+    async fn window_rm_missing_local_composite_cleans_stale_workspace_blob_and_refuses_foreign_prefix(
+    ) {
+        // Hosted mode: FakeHost resolves local::w-stale as Ok(None) and rejects lib-other::w-stale.
+        {
+            let (_cfg, _root, cell) = bound_empty_cell();
+            {
+                let guard = cell.read().await;
+                let ws = &guard.as_ref().unwrap().workspace;
+                ws.put_session("w-stale", br#"{"tabs":[]}"#).unwrap();
+                ws.put_session("control-terminal-ds1", br#"{"tabs":[]}"#)
+                    .unwrap();
+            }
+            let fake = Arc::new(FakeHost {
+                discards: false,
+                ..FakeHost::new(0)
+            });
+            let host: Arc<dyn chan_library::HostControl> = fake.clone();
+            let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+            ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
+
+            let foreign = handle_request(
+                ControlRequest::WindowClose {
+                    id: "lib-other::w-stale".into(),
+                    force: true,
+                    cancel_on_eof: false,
+                },
+                &ctx,
+            )
+            .await;
+            assert!(
+                matches!(foreign, ControlResponse::Error { .. }),
+                "hosted foreign prefix must be refused, got {foreign:?}"
+            );
+            {
+                let guard = cell.read().await;
+                assert!(guard
+                    .as_ref()
+                    .unwrap()
+                    .workspace
+                    .get_session("w-stale")
+                    .unwrap()
+                    .is_some());
+            }
+
+            let control = handle_request(
+                ControlRequest::WindowClose {
+                    id: "control-terminal-ds1".into(),
+                    force: true,
+                    cancel_on_eof: false,
+                },
+                &ctx,
+            )
+            .await;
+            assert!(
+                matches!(control, ControlResponse::Error { .. }),
+                "hosted missing control-terminal must not delete workspace blobs, got {control:?}"
+            );
+            {
+                let guard = cell.read().await;
+                assert!(guard
+                    .as_ref()
+                    .unwrap()
+                    .workspace
+                    .get_session("control-terminal-ds1")
+                    .unwrap()
+                    .is_some());
+            }
+
+            let cleaned = handle_request(
+                ControlRequest::WindowClose {
+                    id: "local::w-stale".into(),
+                    force: false,
+                    cancel_on_eof: false,
+                },
+                &ctx,
+            )
+            .await;
+            assert!(
+                matches!(&cleaned, ControlResponse::Ok { message } if message == "deleted saved layout for local::w-stale (no live window)"),
+                "hosted local::w-stale must clean stale blob, got {cleaned:?}"
+            );
+            {
+                let guard = cell.read().await;
+                assert!(guard
+                    .as_ref()
+                    .unwrap()
+                    .workspace
+                    .get_session("w-stale")
+                    .unwrap()
+                    .is_none());
+            }
+        }
+
+        // Standalone mode (no host): strips matching library_id (default "local")
+        // and refuses mismatched prefixes or control-terminal blobs.
+        {
+            let (_cfg, _root, cell) = bound_empty_cell();
+            {
+                let guard = cell.read().await;
+                let ws = &guard.as_ref().unwrap().workspace;
+                ws.put_session("w-stale", br#"{"tabs":[]}"#).unwrap();
+                ws.put_session("control-terminal-ds1", br#"{"tabs":[]}"#)
+                    .unwrap();
+            }
+            let ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+
+            let foreign = handle_request(
+                ControlRequest::WindowClose {
+                    id: "lib-other::w-stale".into(),
+                    force: true,
+                    cancel_on_eof: false,
+                },
+                &ctx,
+            )
+            .await;
+            assert!(
+                matches!(foreign, ControlResponse::Error { .. }),
+                "standalone foreign prefix must be refused, got {foreign:?}"
+            );
+            {
+                let guard = cell.read().await;
+                assert!(guard
+                    .as_ref()
+                    .unwrap()
+                    .workspace
+                    .get_session("w-stale")
+                    .unwrap()
+                    .is_some());
+            }
+
+            for ctrl_id in ["control-terminal-ds1", "local::control-terminal-ds1"] {
+                let ctrl_resp = handle_request(
+                    ControlRequest::WindowClose {
+                        id: ctrl_id.into(),
+                        force: true,
+                        cancel_on_eof: false,
+                    },
+                    &ctx,
+                )
+                .await;
+                assert!(
+                    matches!(ctrl_resp, ControlResponse::Error { .. }),
+                    "standalone {ctrl_id} must not delete workspace blobs, got {ctrl_resp:?}"
+                );
+            }
+            {
+                let guard = cell.read().await;
+                assert!(guard
+                    .as_ref()
+                    .unwrap()
+                    .workspace
+                    .get_session("control-terminal-ds1")
+                    .unwrap()
+                    .is_some());
+            }
+
+            let cleaned = handle_request(
+                ControlRequest::WindowClose {
+                    id: "local::w-stale".into(),
+                    force: false,
+                    cancel_on_eof: false,
+                },
+                &ctx,
+            )
+            .await;
+            assert!(
+                matches!(&cleaned, ControlResponse::Ok { message } if message == "deleted saved layout for local::w-stale (no live window)"),
+                "standalone local::w-stale must clean stale blob, got {cleaned:?}"
+            );
+            {
+                let guard = cell.read().await;
+                assert!(guard
+                    .as_ref()
+                    .unwrap()
+                    .workspace
+                    .get_session("w-stale")
+                    .unwrap()
+                    .is_none());
+            }
         }
     }
 
