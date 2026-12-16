@@ -1146,9 +1146,8 @@ fn read_xattrs(_path: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
 fn write_xattrs(_path: &Path, _xattrs: &[(std::ffi::OsString, Vec<u8>)]) {}
 
 /// fsync a directory so a freshly-created or freshly-renamed entry
-/// in it becomes durable. Unix-only: opening a directory and calling
-/// `FlushFileBuffers` is not supported on Windows, where NTFS commits
-/// dirent changes through the journal as part of the rename itself.
+/// in it becomes durable. Off Unix nothing is synced, and the `not(unix)`
+/// variant says what its `Ok(())` does and does not tell a caller.
 #[cfg(unix)]
 pub fn sync_dir(dir: &Path) -> Result<()> {
     let f = std::fs::File::open(dir)?;
@@ -1156,6 +1155,10 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Off Unix no directory is flushed: this does nothing, and its `Ok(())`
+/// says only that nothing failed. A caller may not conclude from it that a
+/// name made or moved in `dir` is on stable storage: the name rests on the
+/// filesystem's own journaling, which this call does not force.
 #[cfg(not(unix))]
 pub fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
@@ -1163,8 +1166,9 @@ pub fn sync_dir(_dir: &Path) -> Result<()> {
 
 /// fsync a single file's data + metadata. Used by callers that
 /// produced a file via `fs::copy` (which does NOT fsync) and need
-/// it durable before the next ordering point. Unix-only; the
-/// non-unix path is a no-op for the same reason as `sync_dir`.
+/// it durable before the next ordering point. Off Unix nothing is
+/// synced, and the `not(unix)` variant says what its `Ok(())` does and
+/// does not tell a caller.
 #[cfg(unix)]
 pub(crate) fn sync_file(path: &Path) -> Result<()> {
     let f = std::fs::File::open(path)?;
@@ -1172,6 +1176,10 @@ pub(crate) fn sync_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Off Unix the file is not flushed: this does nothing, and its `Ok(())`
+/// says only that nothing failed. A caller may not conclude from it that
+/// the file's contents are on stable storage; they are flushed only where
+/// the caller syncs the file through a handle of its own.
 #[cfg(not(unix))]
 pub(crate) fn sync_file(_path: &Path) -> Result<()> {
     Ok(())
