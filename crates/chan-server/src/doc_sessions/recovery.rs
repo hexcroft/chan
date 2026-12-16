@@ -3006,6 +3006,30 @@ mod tests {
             assert_eq!(live(&workspace, "journal"), None);
         }
 
+        /// A document whose name begins as the atomic writer's temporaries
+        /// do has its record and journal found like any other: the open's
+        /// scan names it once, and its load replays the journal.
+        #[test]
+        fn a_document_named_with_the_writers_prefix_is_found_by_the_scan() {
+            let (_config, _root, workspace) = fixture();
+            let path = ".chan-write-notes.md";
+            let mut record = named(Some(ID));
+            record.path = path.to_string();
+            let stored = store_reported(&workspace, &record);
+            assert!(matches!(stored, Outcome::Done(())), "{stored:?}");
+            let made = sessions(&workspace)
+                .create_exclusive(&journal_path(path).unwrap(), &journal_over(ID, &TEXTS).0);
+            assert!(matches!(made, Outcome::Done(_)), "{made:?}");
+            assert_eq!(
+                list(&workspace, RecoveryKind::Document).unwrap(),
+                vec![path.to_string()],
+                "the scan finds the record"
+            );
+            let load = load(&workspace, RecoveryKind::Document, path).unwrap();
+            assert!(load.record.is_some());
+            assert_eq!(head_text(&load), Some(TEXTS[2]));
+        }
+
         /// A journal set aside alone is named once by the reset's pre-check:
         /// its path once, its file once, where it is set aside.
         #[test]

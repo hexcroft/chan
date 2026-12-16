@@ -2569,8 +2569,13 @@ mod tests {
         let aside = store.join("unusable/scenes/x.excalidraw.json~2");
         std::fs::create_dir_all(aside.parent().unwrap()).unwrap();
         std::fs::write(&aside, b"set aside").unwrap();
-        // The atomic writer's temporary is no record.
-        std::fs::write(store.join("v1/documents/.chan-write-temp"), b"").unwrap();
+        // The atomic writer's temporary, by the exact shape it gives one, is
+        // no record.
+        std::fs::write(
+            store.join("v1/documents/.chan-write-1a2b-0000000000000007"),
+            b"",
+        )
+        .unwrap();
         // One at a time: a claim held across the next would refuse it.
         let mut refusals =
             vec![lib.unregister_workspace(workspace.path(), UnsavedText::Refuse, &settle_nothing)];

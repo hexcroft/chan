@@ -1292,7 +1292,15 @@ impl SidecarStore {
     ///
     /// Only regular files are records: a symlink, a FIFO or another special
     /// file in the store is skipped, never followed, and so is a name that
-    /// is not UTF-8 (no record is named so) or an atomic writer's temporary.
+    /// is not UTF-8 (no record is named so) and a regular file whose name
+    /// has the exact shape the atomic writer gives its temporaries
+    /// (`.chan-write-`, `new-` or nothing, the process id in lowercase hex,
+    /// `-`, sixteen lowercase hex digits).
+    /// No record, journal or copy has that shape, since each ends in `.json`
+    /// or `.journal`, with at most `~N` after it; a name that merely begins
+    /// with the writer's prefix, as a document's may, is listed, and so is
+    /// every directory, whatever its name, since the store's writers make
+    /// no directory of that shape.
     /// Each directory is held to the facade's one-level listing cap. A
     /// directory under `dir` that cannot be listed, a directory (`dir`
     /// included) whose listing skipped an entry it could not read, and an
@@ -1357,7 +1365,7 @@ impl SidecarStore {
     /// The records under `dir`, which must list; what is under it and
     /// cannot be read is named as unreadable.
     fn list_into(&self, dir: &str, listing: &mut SidecarListing) -> Result<()> {
-        let listed = self.fs.list_counted(
+        let listed = self.fs.list_counted_keeping_reserved(
             dir,
             ListPolicy {
                 hide_internal_top_level: false,
@@ -1375,6 +1383,8 @@ impl SidecarStore {
         for entry in listed.entries {
             let rel = format!("{dir}/{}", entry.name);
             match self.fs.classify_workspace_path(&rel) {
+                // A temporary the atomic writer made, by its exact shape.
+                Ok(WorkspacePath::Regular(_)) if fs_ops::is_made_temp_name(&entry.name) => {}
                 Ok(WorkspacePath::Regular(_)) => listing.records.push(rel),
                 Ok(WorkspacePath::Directory(_)) => {
                     if let Err(error) = self.list_into(&rel, listing) {
@@ -2912,6 +2922,71 @@ mod tests {
                 "{fault:?}"
             );
         }
+    }
+
+    /// A document whose name begins as the atomic writer's temporaries do,
+    /// and one in a folder named as one of them, have records like any
+    /// other: the listing finds the record, its journal and the record in
+    /// the folder, and the guard holds a wipe back over each.
+    #[test]
+    fn records_named_with_the_writers_prefix_are_listed_and_hold_a_wipe_back() {
+        let (_dir, store) = store();
+        let record = "v1/documents/.chan-write-notes.md.json";
+        let journal = "v1/documents/.chan-write-notes.md.journal";
+        let nested = "v1/documents/.chan-write-1-0000000000000000/a.md.json";
+        done(publish(&store, record, b"{}"));
+        drop(done(store.create_exclusive(journal, &whole_journal())));
+        done(publish(&store, nested, b"{}"));
+        let expected = sorted(vec![
+            record.to_string(),
+            journal.to_string(),
+            nested.to_string(),
+        ]);
+        let listing = store.list("v1/documents").unwrap();
+        assert_eq!(
+            sorted(listing.records),
+            expected,
+            "the listing holds each file"
+        );
+        assert_eq!(
+            refusal(&store).0,
+            expected,
+            "the guard holds a wipe back over each file"
+        );
+    }
+
+    /// Temporaries the atomic writer made and left in the store, of either
+    /// shape it gives them, are no records: the listing skips them and they
+    /// hold no wipe back.
+    #[cfg(unix)]
+    #[test]
+    fn temporaries_the_writer_left_are_not_listed_and_hold_nothing_back() {
+        use crate::fs_ops::{AtomicWriteDestination, AtomicWriteTemp};
+        let (_dir, store) = store();
+        let documents = store.root().join("v1/documents");
+        std::fs::create_dir_all(&documents).unwrap();
+        let dir =
+            cap_std::fs::Dir::open_ambient_dir(&documents, cap_std::ambient_authority()).unwrap();
+        crate::fs_ops::claim_hidden(&dir).unwrap();
+        // Forgotten, as a kill would leave it: its drop would remove it.
+        std::mem::forget(AtomicWriteTemp::new(&dir, AtomicWriteDestination::Replace).unwrap());
+        let left: Vec<String> = std::fs::read_dir(&documents)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(
+            left.iter().any(|name| name.starts_with(".chan-write-new-"))
+                && left
+                    .iter()
+                    .any(|name| !name.starts_with(".chan-write-new-")),
+            "{left:?}"
+        );
+        let listing = store.list("v1/documents").unwrap();
+        assert_eq!(listing.records, Vec::<String>::new(), "{left:?}");
+        assert!(listing.unreadable.is_empty());
+        let guard = refuse_over_unsaved_text(store.root(), None);
+        assert!(guard.is_ok(), "{guard:?}");
     }
 
     /// A record moves to a free name, its new directory made; a name that

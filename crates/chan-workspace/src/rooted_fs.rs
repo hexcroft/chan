@@ -1809,6 +1809,25 @@ impl RootedFs {
     /// because they could not be read: an entry error, or a type that could
     /// not be read. A name the policy skips is not counted.
     pub(crate) fn list_counted(&self, rel: &str, policy: ListPolicy) -> Result<Listed> {
+        self.list_entries(rel, policy, true)
+    }
+
+    /// [`list_counted`](Self::list_counted) that skips no name of the atomic
+    /// writer's reserved namespace, for a tree whose own names may begin with
+    /// its prefix and whose owner tells the writer's temporaries apart by
+    /// their exact shape ([`fs_ops::is_made_temp_name`]): the editor-session
+    /// store's.
+    pub(crate) fn list_counted_keeping_reserved(
+        &self,
+        rel: &str,
+        policy: ListPolicy,
+    ) -> Result<Listed> {
+        self.list_entries(rel, policy, false)
+    }
+
+    /// The listing of both, skipping every name of the reserved namespace
+    /// where `hide_reserved` says so.
+    fn list_entries(&self, rel: &str, policy: ListPolicy, hide_reserved: bool) -> Result<Listed> {
         let at_root = rel.is_empty() || rel == "." || rel == "/";
         // A `.Drafts/` in the user root is ordinary user content.
         let rel_path = if at_root { None } else { Some(self.rel(rel)?) };
@@ -1865,7 +1884,7 @@ impl RootedFs {
             // An atomic write's temporary sits beside its target until it is
             // renamed over it, so a listing taken mid-write (an upload in
             // progress) or after an interrupted one would otherwise show it.
-            if fs_ops::is_atomic_write_temp_name(&name) {
+            if hide_reserved && fs_ops::is_atomic_write_temp_name(&name) {
                 continue;
             }
             let ft = entry.file_type();
