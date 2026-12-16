@@ -937,6 +937,10 @@ fn journal_reason(store: &SidecarStore, rel: &str) -> String {
 /// never replayed.
 const JOURNAL_DAMAGED: &str = "the journal's framing is damaged";
 
+/// Why a document's journal is preserved: it names the id of a record that
+/// holds nothing unwritten (clean or removed), which no writer extends.
+const JOURNAL_BESIDE_SETTLED: &str = "the journal extends a record that holds no unsaved text";
+
 /// Why a document's journal over its bound is set aside: no writer makes one.
 const JOURNAL_OVER_BOUND: &str = "the journal is over its size bound";
 
@@ -1125,17 +1129,41 @@ pub(crate) fn remove(
 }
 
 /// Remove `path`'s document pair, which holds no text a session needs: the
-/// record, then its journal once the record's removal is `Done`. A record
-/// whose removal is not `Done` is the error, and its journal stays; a
-/// journal whose removal is not `Done` is logged and left, alone and so
-/// void, for a later load.
-pub(crate) fn remove_pair(workspace: &Workspace, path: &str) -> Result<(), ChanError> {
-    let store = workspace.editor_sessions()?;
-    store
-        .remove_reported(&recovery_path(RecoveryKind::Document, path)?)
-        .into_result()?;
-    remove_journal(store, path);
-    Ok(())
+/// record, then its journal once the record's removal is `Done`, answering
+/// what the record's removal answered. A record whose removal is not `Done`
+/// keeps its journal; a journal whose removal is not `Done` is logged and
+/// left, alone and so void, for a later load.
+pub(crate) fn remove_pair(workspace: &Workspace, path: &str) -> Outcome<()> {
+    let removed = remove_document_record(workspace, path);
+    if let (Outcome::Done(()), Ok(store)) = (&removed, workspace.editor_sessions()) {
+        remove_journal(store, path);
+    }
+    removed
+}
+
+/// Remove `path`'s document record alone, answering what the store's
+/// removal answered. Its journal is its caller's to remove, and only once
+/// this is `Done`.
+pub(crate) fn remove_document_record(workspace: &Workspace, path: &str) -> Outcome<()> {
+    let removed = workspace
+        .editor_sessions()
+        .and_then(|store| Ok((store, recovery_path(RecoveryKind::Document, path)?)));
+    match removed {
+        Ok((store, rel)) => store.remove_reported(&rel),
+        Err(error) => Outcome::NotDone(error),
+    }
+}
+
+/// Remove `path`'s journal, answering what the store's removal answered: a
+/// journal its record no longer names, or whose record is gone, so void.
+pub(crate) fn remove_document_journal(workspace: &Workspace, path: &str) -> Outcome<()> {
+    let removed = workspace
+        .editor_sessions()
+        .and_then(|store| Ok((store, journal_path(path)?)));
+    match removed {
+        Ok((store, rel)) => store.remove_reported(&rel),
+        Err(error) => Outcome::NotDone(error),
+    }
 }
 
 /// Remove `path`'s journal, which the record just published beside it voids
@@ -1252,7 +1280,8 @@ pub(crate) enum Pair {
     Alone(Lone),
     /// A record that reads and validates, and what is beside it. Its
     /// lifecycle is not judged here: a clean or removed one is swept by its
-    /// loader, after any damage beside it is preserved.
+    /// loader, after any damage beside it, and a journal of its own id, is
+    /// preserved.
     Record {
         record: Box<RecoveryRecord>,
         journal: Beside,
@@ -1377,7 +1406,10 @@ fn judge_beside(bytes: &[u8], record: &RecoveryRecord) -> Beside {
 /// journal with content damage, are preserved and then removed, and the
 /// record is used alone; the record's own journal is replayed, and
 /// preserved first where its framing is damaged after the frames replayed;
-/// a record this reader cannot use is set aside with its journal.
+/// a record this reader cannot use is set aside with its journal. A journal
+/// that names the id of a record holding nothing unwritten (clean or
+/// removed), which no writer leaves there, is preserved too, before its
+/// loader sweeps the pair.
 ///
 /// Refused, with nothing moved, removed or swept: a read that failed for an
 /// I/O error, a name that holds something other than a regular file, and a
@@ -1430,6 +1462,12 @@ fn load_document_in(store: &SidecarStore, path: &str) -> Result<Load, ChanError>
                     if head.damaged_after {
                         load.aside
                             .extend(preserve_journal(store, path, JOURNAL_DAMAGED)?);
+                    } else if settled(&record) {
+                        // No writer leaves a journal of its id beside a record
+                        // that holds nothing unwritten: an artifact, kept
+                        // before the loader sweeps the pair.
+                        load.aside
+                            .extend(preserve_journal(store, path, JOURNAL_BESIDE_SETTLED)?);
                     }
                     load.head = Some(head);
                 }

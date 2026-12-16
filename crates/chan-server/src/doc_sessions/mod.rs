@@ -51,14 +51,17 @@
 //! file holds the lock from its last write of the session through its
 //! rename, the session marked removed meanwhile ([`Leaving`]).
 //!
-//! Every write and removal of a session's recovery record runs under the
-//! session's async `record_lock`, which also covers the capture that decides
-//! it: the record is written for a dirty or conflicted state and removed for
-//! a clean or removed one, as the state reads under that lock. The order is
-//! `io_lock`, then `record_lock`, then the state lock; the flusher tick's
-//! record write takes `record_lock` alone. Records therefore land in the
-//! order their states were captured, and a removal decided for a clean state
-//! can never delete the record of a newer, dirty one.
+//! Every write and removal of a session's pair in the editor-session store
+//! (its recovery record and the journal beside it) runs under the session's
+//! record slot, an async lock whose data is what the session knows of that
+//! pair ([`RecordSlot`]). Its guard also covers the capture that decides the
+//! step: a rebase of unwritten text or an invalidation of a state with
+//! nothing unwritten, as the state reads under it, and the settling of the
+//! slot from what the store answered. The order is `io_lock`, then the slot,
+//! then the state lock; no path waits for the slot with the state lock held,
+//! and the flusher tick's record step takes the slot alone. Records therefore
+//! land in the order their states were captured, and a removal decided for a
+//! clean state can never delete the record of a newer, dirty one.
 //!
 //! A path's session is built under that path's lock ([`PathLocks`]), held
 //! from before the disk read through the insert, which a classic write on the
@@ -87,6 +90,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chan_workspace::sidecar_store::{AppendHandle, Outcome};
 use chan_workspace::{
     semantic_write_budget, ChanError, FileStat, Look, WatchEvent, WatchKind, Workspace,
     WorkspacePath, TEXT_WRITE_LIMIT,
@@ -250,11 +254,14 @@ pub struct DocSession {
     /// job of a flush's file write owns its guard until the session has
     /// taken in the write.
     io_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Serializes this session's recovery record: each write or removal and
-    /// the capture that decides it. Taken after `io_lock` when both are held
-    /// and before the state lock; see the module doc. Shared so that the
-    /// blocking job of a record write owns its guard until its IO lands.
-    record_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The record slot: what this session knows of its pair in the
+    /// editor-session store ([`RecordSlot`]), under the lock whose guard is
+    /// the pair's one owner, held by each record step from its capture
+    /// through the settling of its outcome. Taken after `io_lock` when both
+    /// are held and before the state lock; see the module doc. Shared so that
+    /// the blocking job of a record step owns its guard until the step's I/O
+    /// has returned ([`SlotHeld`]).
+    record_slot: Arc<tokio::sync::Mutex<RecordSlot>>,
     #[cfg(test)]
     fail_after_preflight: AtomicBool,
     #[cfg(test)]
@@ -271,6 +278,556 @@ pub struct DocSession {
     resolve_gate: Mutex<Option<RecordGate>>,
     #[cfg(test)]
     file_write_gate: Mutex<Option<StoreGate>>,
+}
+
+/// What a session knows of its pair in the editor-session store: the data of
+/// its record slot. The holder of the slot's guard is the one owner that may
+/// extend, replace or remove the pair, from before it reads the state it
+/// builds on until its I/O has returned and the slot is settled from what the
+/// store answered (`Done`, `NotDone` or `Unknown`).
+///
+/// No durable artifact goes because its replacement could not be built or
+/// written: a journal goes only once the record that replaces it, or the
+/// removal of its record, is `Done`, and its removal is cleanup, never a
+/// commit point, retried by the flusher's tick and failing no caller.
+struct RecordSlot {
+    /// What the store holds at the record's name.
+    holds: Holds,
+    /// The journal of the pair the slot last knew, recorded or unsettled;
+    /// none for an absent slot.
+    journal: SlotJournal,
+    /// The version the store's pair is known to replay to: set by a rebase
+    /// that is `Done` and by a load, kept across a rebase that is not, and
+    /// cleared when an invalidation is issued. None for an absent slot and
+    /// for a record with nothing unwritten.
+    recorded_version: Option<u64>,
+    /// Set before a step's first I/O and cleared once the step's outcome is
+    /// settled. A guard dropped any other way (its caller cancelled while
+    /// the job ran, a job that panicked) leaves it set, and the next step
+    /// that finds it set takes what the store holds as unsettled.
+    in_flight: bool,
+    /// The first error of a publication or a removal of the record since
+    /// the last one that was `Done`. A journal's removal that fails is
+    /// cleanup and notes none here.
+    fault: Option<String>,
+    /// Whether a removal of the record was issued and has not been seen
+    /// `Done` since the slot last saw a record published or the name
+    /// emptied: every later invalidation publishes the empty record first
+    /// ([`empty_record`]), since a removal of a name that may be gone already
+    /// proves nothing by itself.
+    removal_issued: bool,
+    /// A file at the journal's name is void and its removal is owed.
+    journal_owed: bool,
+}
+
+/// What the store holds at a session's record name, as its slot knows it.
+enum Holds {
+    /// No record.
+    Absent,
+    /// The record a step or a load last saw `Done`. One with nothing
+    /// unwritten (its class none: the empty record, or a settled record a
+    /// load could not remove) is owed its removal.
+    Recorded(Recorded),
+    /// Not known to equal the committed state: two forms of one state may be
+    /// in the store, or a record and none. A rebase that is `Done` repairs
+    /// it, or, with nothing unwritten, the removal of the record.
+    Unsettled,
+}
+
+/// The record a slot holds.
+struct Recorded {
+    /// The id the record names as the one journal that may extend it; none
+    /// for a record an older release wrote and for a skipped marker, which
+    /// no journal can extend.
+    id: Option<String>,
+    /// What the record says of the session.
+    on_record: OnRecord,
+}
+
+/// What a record says of its session's lifecycle and baseline, which a
+/// later record step compares with the session's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OnRecord {
+    class: RecordClass,
+    baseline_hash: u64,
+    baseline_version: u64,
+    budget: u64,
+}
+
+/// The class of a record's lifecycle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecordClass {
+    /// Nothing unwritten: clean or removed, the empty record included.
+    None,
+    /// Dirty.
+    Unwritten,
+    /// In the conflict of this id.
+    Conflicted(String),
+}
+
+impl OnRecord {
+    /// What `record` says.
+    fn of_record(record: &RecoveryRecord) -> Self {
+        Self {
+            class: match &record.lifecycle {
+                RecoveryState::Clean | RecoveryState::Removed => RecordClass::None,
+                RecoveryState::Dirty => RecordClass::Unwritten,
+                RecoveryState::Conflicted { conflict } => {
+                    RecordClass::Conflicted(conflict.id.clone())
+                }
+            },
+            baseline_hash: record.baseline.content_hash,
+            baseline_version: record.baseline.authority_version,
+            budget: record.authority.write_budget,
+        }
+    }
+
+    /// What a record of `st` says, as [`record_of`] writes it.
+    fn of_state(st: &DocState) -> Self {
+        Self {
+            class: match &st.session_state {
+                SessionState::Conflicted(conflict) => RecordClass::Conflicted(conflict.id.clone()),
+                state if state.is_dirty() => RecordClass::Unwritten,
+                _ => RecordClass::None,
+            },
+            baseline_hash: st.baseline.content_hash,
+            baseline_version: st.baseline.authority_version,
+            budget: st.write_budget,
+        }
+    }
+}
+
+/// The journal of a slot's pair, which the slot always knows.
+enum SlotJournal {
+    /// None of the record's: it was written under a new id, so any file at
+    /// the journal's name is void.
+    None,
+    /// A journal this slot created and alone appends to, through its handle,
+    /// with its bytes and batches so far. Closed by dropping it.
+    #[allow(dead_code)] // The push path creates and appends to it.
+    Own {
+        handle: AppendHandle,
+        bytes: usize,
+        batches: usize,
+    },
+    /// A journal that replays to the head and that this slot did not create:
+    /// every session a load built from a pair with a journal starts so.
+    /// Nothing is appended to it and none is created over it; only a rebase
+    /// that is `Done` makes it void.
+    Foreign,
+}
+
+impl RecordSlot {
+    /// A slot whose store holds nothing: a session built from its file.
+    fn absent() -> Self {
+        Self {
+            holds: Holds::Absent,
+            journal: SlotJournal::None,
+            recorded_version: None,
+            in_flight: false,
+            fault: None,
+            removal_issued: false,
+            journal_owed: false,
+        }
+    }
+
+    /// A slot over `record`, which a load found or wrote, with a journal of
+    /// its id beside it where `foreign` says so: the pair replays to the
+    /// record's version, unless the record holds nothing unwritten. With no
+    /// such journal, whatever is at the journal's name is void, and the
+    /// load's own removal of it (a void journal, a damaged one it preserved,
+    /// the one a merge's record voids) may have failed, so its removal is
+    /// owed; a foreign journal is the pair's, and nothing is owed for it.
+    fn loaded(record: &RecoveryRecord, foreign: bool) -> Self {
+        let on_record = OnRecord::of_record(record);
+        let recorded_version =
+            (on_record.class != RecordClass::None).then_some(record.authority.version);
+        Self {
+            holds: Holds::Recorded(Recorded {
+                id: record.journal.clone(),
+                on_record,
+            }),
+            journal: if foreign {
+                SlotJournal::Foreign
+            } else {
+                SlotJournal::None
+            },
+            recorded_version,
+            journal_owed: !foreign,
+            ..Self::absent()
+        }
+    }
+
+    /// A slot over an older release's skipped marker, which says nothing of
+    /// the session: a record with nothing unwritten.
+    fn marker() -> Self {
+        Self {
+            holds: Holds::Recorded(Recorded {
+                id: None,
+                on_record: OnRecord {
+                    class: RecordClass::None,
+                    baseline_hash: 0,
+                    baseline_version: 0,
+                    budget: 0,
+                },
+            }),
+            ..Self::absent()
+        }
+    }
+
+    /// This slot once a load's removal of its record answered `removed`:
+    /// absent after `Done`, as it was after `NotDone`, unsettled after
+    /// `Unknown`; a later invalidation of either publishes the empty record
+    /// first.
+    fn removed_at_load(mut self, removed: Outcome<()>) -> Self {
+        match removed {
+            Outcome::Done(()) => return Self::absent(),
+            Outcome::NotDone(error) => {
+                self.note(error);
+            }
+            Outcome::Unknown(error) => {
+                self.note(error);
+                self.holds = Holds::Unsettled;
+                self.recorded_version = None;
+            }
+        }
+        self.removal_issued = true;
+        self
+    }
+
+    /// This slot once a load's keep of a gone file's text as a draft
+    /// answered an error: unsettled, with no version and a removal counted
+    /// as issued, since the keep removes the record once its draft is
+    /// proven and that removal may have run. Its session holds the text in
+    /// conflict, so the tick's rebase repairs the slot, and until that is
+    /// `Done` the session is unrecorded.
+    fn draft_not_kept(mut self) -> Self {
+        self.holds = Holds::Unsettled;
+        self.recorded_version = None;
+        self.removal_issued = true;
+        self
+    }
+
+    /// Whether the store's pair is current for `st`: it replays to the
+    /// head's version, and its record names a journal id and says the
+    /// session's class (never none), baseline and budget. A record that
+    /// names no id (an older release's) is never current: a journal beside
+    /// it is void, so every batch appended there would be lost at a crash,
+    /// and the tick rebases it under a new id instead. Read under the state
+    /// lock with the slot held.
+    fn current(&self, st: &DocState) -> bool {
+        self.recorded_version == Some(st.version)
+            && matches!(
+                &self.holds,
+                Holds::Recorded(recorded)
+                    if recorded.id.is_some()
+                        && recorded.on_record.class != RecordClass::None
+                        && recorded.on_record == OnRecord::of_state(st)
+            )
+    }
+
+    /// Whether `st` holds unwritten text that no pair in the store is known
+    /// to replay to: the store may hold the head in an older form or a newer
+    /// one, but not an older head. What a close and a removal's hold judge
+    /// a session by.
+    fn unrecorded(&self, st: &DocState) -> bool {
+        st.session_state.is_dirty() && self.recorded_version != Some(st.version)
+    }
+
+    /// Whether anything is owed for `st`: a rebase of unwritten text whose
+    /// pair is not current, an invalidation of a state with nothing
+    /// unwritten over a slot that is not absent, a journal's removal, or the
+    /// settling of a step whose outcome nobody took.
+    fn owes(&self, st: &DocState) -> bool {
+        self.in_flight
+            || self.journal_owed
+            || match &self.holds {
+                Holds::Unsettled => true,
+                Holds::Absent => st.session_state.is_dirty(),
+                Holds::Recorded(_) => !st.session_state.is_dirty() || !self.current(st),
+            }
+    }
+
+    /// Whether the reaper may close the session: the slot is absent and
+    /// settled, with nothing owed.
+    fn reapable(&self) -> bool {
+        matches!(self.holds, Holds::Absent) && !self.in_flight && !self.journal_owed
+    }
+
+    /// Note `error` as the fault where none is noted yet, and answer its
+    /// text.
+    fn note(&mut self, error: ChanError) -> String {
+        let text = error.to_string();
+        if self.fault.is_none() {
+            self.fault = Some(text.clone());
+        }
+        text
+    }
+
+    /// Mark `plan`'s I/O as issued, and answer the version the slot held
+    /// before it: an invalidation clears it, and its removal counts as
+    /// issued, whatever the outcome turns out to be.
+    fn issue(&mut self, plan: &Plan) -> Option<u64> {
+        self.in_flight = true;
+        let before = self.recorded_version;
+        if !matches!(plan, Plan::Rebase(_)) {
+            self.recorded_version = None;
+            self.removal_issued = true;
+        }
+        before
+    }
+
+    /// The store's name now holds `holds` and nothing of the pair before it:
+    /// a publication or a removal that is `Done`. The old journal is void,
+    /// its handle closed here, and its file's removal owed.
+    fn replaced(&mut self, holds: Holds) {
+        if !matches!(self.journal, SlotJournal::None) {
+            self.journal_owed = true;
+        }
+        self.journal = SlotJournal::None;
+        self.holds = holds;
+        self.fault = None;
+        self.removal_issued = false;
+    }
+
+    /// Settle the slot from what `ran` answered; `before` is the version the
+    /// slot held before the step's I/O. The error is the step's, where its
+    /// last operation is not `Done`.
+    fn settle(&mut self, ran: Ran, before: Option<u64>) -> Result<(), String> {
+        self.in_flight = false;
+        match ran {
+            Ran::Rebase { wrote, outcome } => match outcome {
+                Outcome::Done(()) => {
+                    self.replaced(Holds::Recorded(wrote.recorded));
+                    self.recorded_version = Some(wrote.version);
+                    Ok(())
+                }
+                Outcome::NotDone(error) => Err(self.note(error)),
+                Outcome::Unknown(error) => {
+                    self.holds = Holds::Unsettled;
+                    Err(self.note(error))
+                }
+            },
+            Ran::Remove(outcome) => self.removed(outcome, before),
+            Ran::Empty {
+                wrote,
+                published,
+                removed,
+            } => match (published, removed) {
+                (Outcome::Done(()), Some(removed)) => {
+                    self.replaced(Holds::Recorded(wrote.recorded));
+                    self.removed(removed, None)
+                }
+                (Outcome::Done(()), None) => {
+                    self.replaced(Holds::Recorded(wrote.recorded));
+                    Ok(())
+                }
+                (Outcome::NotDone(error), _) => {
+                    self.recorded_version = before;
+                    Err(self.note(error))
+                }
+                (Outcome::Unknown(error), _) => {
+                    self.holds = Holds::Unsettled;
+                    Err(self.note(error))
+                }
+            },
+        }
+    }
+
+    /// Settle the removal of the record from `outcome`; `before` is the
+    /// version a `NotDone` keeps.
+    fn removed(&mut self, outcome: Outcome<()>, before: Option<u64>) -> Result<(), String> {
+        match outcome {
+            Outcome::Done(()) => {
+                self.replaced(Holds::Absent);
+                self.recorded_version = None;
+                self.journal_owed = true;
+                Ok(())
+            }
+            Outcome::NotDone(error) => {
+                self.recorded_version = before;
+                self.removal_issued = true;
+                Err(self.note(error))
+            }
+            Outcome::Unknown(error) => {
+                self.holds = Holds::Unsettled;
+                self.removal_issued = true;
+                Err(self.note(error))
+            }
+        }
+    }
+}
+
+/// How a record step treats the committed state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recording {
+    /// What is owed only: a rebase of unwritten text whose pair is not
+    /// current, an invalidation over a slot that is not absent. The
+    /// flusher's tick.
+    Owed,
+    /// The record of the committed state whatever the slot holds: a rebase
+    /// of unwritten text, a compaction where its pair is current, and an
+    /// invalidation of a state with nothing unwritten over any slot. Every
+    /// record step but the tick's.
+    Always,
+}
+
+/// The store I/O of a record step.
+enum Plan {
+    /// Publish the record of the session's unwritten text.
+    Rebase(Box<RecoveryRecord>),
+    /// Remove the record: the first try of an invalidation.
+    Remove,
+    /// Publish the empty record, then remove it: every later try of an
+    /// invalidation, each step a new attempt.
+    Empty(Box<RecoveryRecord>),
+}
+
+/// What a record a step publishes says, for its slot.
+struct Wrote {
+    recorded: Recorded,
+    version: u64,
+}
+
+impl Wrote {
+    fn of(record: &RecoveryRecord) -> Self {
+        Self {
+            recorded: Recorded {
+                id: record.journal.clone(),
+                on_record: OnRecord::of_record(record),
+            },
+            version: record.authority.version,
+        }
+    }
+}
+
+/// What a record step's I/O answered.
+enum Ran {
+    Rebase {
+        wrote: Wrote,
+        outcome: Outcome<()>,
+    },
+    Remove(Outcome<()>),
+    /// The empty record's publication and, where that is `Done`, its
+    /// removal.
+    Empty {
+        wrote: Wrote,
+        published: Outcome<()>,
+        removed: Option<Outcome<()>>,
+    },
+}
+
+impl Plan {
+    /// Do the plan's I/O for `path`'s pair in `workspace`. Blocking.
+    fn run(self, workspace: &Workspace, path: &str) -> Ran {
+        match self {
+            Self::Rebase(record) => Ran::Rebase {
+                wrote: Wrote::of(&record),
+                outcome: recovery::store_reported(workspace, &record),
+            },
+            Self::Remove => Ran::Remove(recovery::remove_document_record(workspace, path)),
+            Self::Empty(record) => {
+                let published = recovery::store_reported(workspace, &record);
+                let removed = matches!(published, Outcome::Done(()))
+                    .then(|| recovery::remove_document_record(workspace, path));
+                Ran::Empty {
+                    wrote: Wrote::of(&record),
+                    published,
+                    removed,
+                }
+            }
+        }
+    }
+}
+
+/// The record `st`, the state of `path`'s session, calls for, naming no
+/// journal yet: `None` when the state holds nothing unwritten (clean or
+/// removed), since the file then holds everything the session does and a
+/// record would only be stale.
+fn record_of(path: &str, st: &DocState) -> Option<RecoveryRecord> {
+    let lifecycle = match &st.session_state {
+        SessionState::Clean | SessionState::Removed => return None,
+        SessionState::Dirty { .. } => RecoveryState::Dirty,
+        SessionState::Observing { dirty_since, .. } => {
+            if dirty_since.is_some() {
+                RecoveryState::Dirty
+            } else {
+                return None;
+            }
+        }
+        SessionState::Conflicted(conflict) => RecoveryState::Conflicted {
+            conflict: RecoveryConflict {
+                id: conflict.id.clone(),
+                baseline_version: conflict.baseline_version,
+                disk_version: conflict.disk_version,
+                authority_version: conflict.authority_version,
+                disk_mtime_ns: conflict.disk_mtime_ns,
+            },
+        },
+    };
+    Some(RecoveryRecord::new(
+        RecoveryKind::Document,
+        path.to_string(),
+        RecoveryAuthority {
+            content: st.text.clone(),
+            version: st.version,
+            write_budget: st.write_budget,
+            flushed_mtime_ns: st.flushed_mtime_ns,
+        },
+        RecoveryBaseline {
+            content: st.baseline.content.clone(),
+            content_hash: st.baseline.content_hash,
+            mtime_ns: st.baseline.mtime_ns,
+            authority_version: st.baseline.authority_version,
+        },
+        lifecycle,
+    ))
+}
+
+/// The empty record of `path`: format 1, clean, the empty text at version 0
+/// as its authority and its baseline, under the 2 MiB budget, naming a new
+/// journal id and no intent. It holds no text of any session, a removed
+/// one's kept text included, and passes validation under any budget, so it
+/// can always be published over what the record's name holds, voiding the
+/// pair there.
+fn empty_record(path: &str) -> RecoveryRecord {
+    RecoveryRecord::new(
+        RecoveryKind::Document,
+        path.to_string(),
+        RecoveryAuthority {
+            content: String::new(),
+            version: 0,
+            write_budget: TEXT_WRITE_LIMIT,
+            flushed_mtime_ns: None,
+        },
+        RecoveryBaseline {
+            content: String::new(),
+            content_hash: content_hash(""),
+            mtime_ns: None,
+            authority_version: 0,
+        },
+        RecoveryState::Clean,
+    )
+    .with_journal(journal::new_id())
+}
+
+/// A record step's hold on its session's slot: the guard, which moves into
+/// the step's blocking job and comes back with what the store answered.
+/// Dropped, it leaves the session's record due (`recovery_pending`) while
+/// the slot owes anything, so a guard dropped with its step in flight is met
+/// by the flusher's next tick.
+struct SlotHeld {
+    slot: tokio::sync::OwnedMutexGuard<RecordSlot>,
+    session: Arc<DocSession>,
+}
+
+impl Drop for SlotHeld {
+    fn drop(&mut self) {
+        let mut st = self.session.lock_state();
+        if self.slot.owes(&st) {
+            st.recovery_pending = true;
+        }
+    }
 }
 
 /// A test's hold on one step: the next record write or removal, between the
@@ -563,10 +1120,12 @@ struct DocState {
     /// Skip the debounce on the next flusher pass (detach, forced
     /// flush).
     flush_now: bool,
-    /// The record does not hold the session's state: an edit or a change
-    /// of state since the last record capture, or a record write that
-    /// failed. Record capture clears this under the state lock before IO,
-    /// so a push or a change landing during persistence remains pending.
+    /// A rebase or an invalidation of the session's pair is owed, or may
+    /// be: an edit or a change of state since the last record step's
+    /// capture, or a slot that owes a step ([`RecordSlot`]). A step's capture
+    /// clears this under the state lock before its I/O, so a push or a
+    /// change landing meanwhile stays owed, and the step sets it again when
+    /// it lets go of the slot while the slot owes anything.
     recovery_pending: bool,
     /// CAS token of the last flushed (or adopted) disk state. None
     /// when the file is gone or the token is unknown; a CAS write
@@ -1030,7 +1589,7 @@ impl DocSession {
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             io_lock: Arc::new(tokio::sync::Mutex::new(())),
-            record_lock: Arc::new(tokio::sync::Mutex::new(())),
+            record_slot: Arc::new(tokio::sync::Mutex::new(RecordSlot::absent())),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
@@ -1051,10 +1610,12 @@ impl DocSession {
     }
 
     /// The session `record` and the disk settle on, and how it settled. Its
-    /// record is due for a write or a removal at the flusher's next tick
-    /// whatever state it settled in: the record on disk is the previous
-    /// process's, and a session that settled clean, merged or in conflict
-    /// must not leave it as it is.
+    /// record step is due at the flusher's next tick whatever state it
+    /// settled in, and that tick takes what is owed: a pair that is not
+    /// current for the settled state (a conflict the record does not hold,
+    /// a record that names no journal) is rebased, a record the load left
+    /// under a session that settled clean is removed, and a pair that is
+    /// current is left as it is.
     fn from_recovery(
         path: &str,
         disk: Option<(String, FileStat)>,
@@ -1358,7 +1919,7 @@ impl DocSession {
             detached_at: AtomicI64::new(0),
             closed: AtomicBool::new(false),
             io_lock: Arc::new(tokio::sync::Mutex::new(())),
-            record_lock: Arc::new(tokio::sync::Mutex::new(())),
+            record_slot: Arc::new(tokio::sync::Mutex::new(RecordSlot::absent())),
             #[cfg(test)]
             fail_after_preflight: AtomicBool::new(false),
             #[cfg(test)]
@@ -1378,54 +1939,14 @@ impl DocSession {
         }
     }
 
-    /// The record this session's state calls for: `None` when the state is
-    /// clean or removed, since the file then holds everything the session
-    /// does and a record would only be stale. Clears `recovery_pending`:
-    /// the caller writes or removes under `record_lock`, so a later change
-    /// stays pending for the next capture.
+    /// The record this session's state calls for, under a new journal id
+    /// ([`record_of`]). Clears `recovery_pending`: the caller writes or
+    /// removes under the record slot, so a later change stays pending for
+    /// the next capture.
     fn record_capture(&self) -> Option<RecoveryRecord> {
         let mut st = self.lock_state();
         let _ = std::mem::take(&mut st.recovery_pending);
-        let lifecycle = match &st.session_state {
-            SessionState::Clean | SessionState::Removed => return None,
-            SessionState::Dirty { .. } => RecoveryState::Dirty,
-            SessionState::Observing { dirty_since, .. } => {
-                if dirty_since.is_some() {
-                    RecoveryState::Dirty
-                } else {
-                    return None;
-                }
-            }
-            SessionState::Conflicted(conflict) => RecoveryState::Conflicted {
-                conflict: RecoveryConflict {
-                    id: conflict.id.clone(),
-                    baseline_version: conflict.baseline_version,
-                    disk_version: conflict.disk_version,
-                    authority_version: conflict.authority_version,
-                    disk_mtime_ns: conflict.disk_mtime_ns,
-                },
-            },
-        };
-        Some(
-            RecoveryRecord::new(
-                RecoveryKind::Document,
-                self.path.clone(),
-                RecoveryAuthority {
-                    content: st.text.clone(),
-                    version: st.version,
-                    write_budget: st.write_budget,
-                    flushed_mtime_ns: st.flushed_mtime_ns,
-                },
-                RecoveryBaseline {
-                    content: st.baseline.content.clone(),
-                    content_hash: st.baseline.content_hash,
-                    mtime_ns: st.baseline.mtime_ns,
-                    authority_version: st.baseline.authority_version,
-                },
-                lifecycle,
-            )
-            .with_journal(journal::new_id()),
-        )
+        record_of(&self.path, &st).map(|record| record.with_journal(journal::new_id()))
     }
 
     /// Whether this session's record, with its text in both copies, fits the
@@ -1453,64 +1974,157 @@ impl DocSession {
         ))
     }
 
-    /// Write or remove this session's record for its state now, under
-    /// `record_lock` from the capture through the IO. The only place a
-    /// session's record is written or removed. A write or removal that fails
-    /// leaves `recovery_pending` set: the record does not hold the state, and
-    /// the flusher's next tick tries again.
-    ///
-    /// A closed session writes nothing: its close set `closed` under this
-    /// lock after its own last record write, so a reconcile, a flush or a
-    /// resolve that still holds it cannot remove or write over the record of
-    /// the session that took its path since.
-    ///
-    /// The lock's guard is the blocking job's, which drops it only once its
-    /// IO has landed: a caller dropped while the IO runs (a cancelled
-    /// request, a task aborted at a grace's end) lets no close and no reap
-    /// past the lock before then, so the write, captured from the state
-    /// before, never lands after the record of what took the path since.
+    /// The record step of every caller but the flusher's tick: the record
+    /// of the session's state now, whatever its slot holds
+    /// ([`Recording::Always`]). See [`Self::record_step`].
     async fn persist_record(self: &Arc<Self>, workspace: &Arc<Workspace>) -> Result<(), String> {
-        let record_lock = Arc::clone(&self.record_lock).lock_owned().await;
+        self.record_step(workspace, Recording::Always).await
+    }
+
+    /// Bring this session's pair in the store in line with its state, as
+    /// `recording` says, under the record slot from the capture that decides
+    /// the step through the settling of what the store answered. The only
+    /// place a session's pair is written or removed.
+    ///
+    /// Unwritten text is rebased: its record is published under a new
+    /// journal id, and the journal it replaces is removed only once that is
+    /// `Done`. A state with nothing unwritten is invalidated: the record is
+    /// removed, or, after a removal that was issued and not seen `Done`, the
+    /// empty record ([`empty_record`]) is published and then removed, each a
+    /// new attempt. A step that is not `Done` leaves the slot owing it, and
+    /// the flusher's next tick tries again from its first operation; a
+    /// journal's removal that fails is retried the same way and fails no
+    /// caller. The error is the step's, where its record's publication or
+    /// removal is not `Done`.
+    ///
+    /// A closed session writes and removes nothing: its close set `closed`
+    /// under the slot after its own last record step, so a reconcile, a flush
+    /// or a resolve that still holds it cannot remove or write over the pair
+    /// of the session that took its path since.
+    ///
+    /// The slot's guard is the blocking job's while the I/O runs and comes
+    /// back with the outcome: a caller dropped meanwhile (a cancelled
+    /// request, a task aborted at a grace's end) lets no close and no reap
+    /// past the slot before the I/O has returned, and leaves the slot
+    /// `in_flight`, which the next step takes as unsettled.
+    async fn record_step(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        recording: Recording,
+    ) -> Result<(), String> {
+        let mut held = SlotHeld {
+            slot: Arc::clone(&self.record_slot).lock_owned().await,
+            session: Arc::clone(self),
+        };
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let record = self.record_capture();
+        if std::mem::take(&mut held.slot.in_flight) {
+            held.slot.holds = Holds::Unsettled;
+        }
+        let plan = self.record_plan(&held.slot, recording);
         #[cfg(test)]
         self.wait_at_record_gate().await;
-        let workspace = Arc::clone(workspace);
-        let session = Arc::clone(self);
-        #[cfg(test)]
-        let store_gate = self
-            .store_gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .take();
-        tokio::task::spawn_blocking(move || {
-            let _record = record_lock;
+        let mut stepped = Ok(());
+        if let Some(plan) = plan {
+            let before = held.slot.issue(&plan);
             #[cfg(test)]
-            if let Some(gate) = &store_gate {
-                gate.hold();
-            }
-            let stored = match record {
-                Some(record) => recovery::store_reported(&workspace, &record).into_result(),
-                None => recovery::remove(&workspace, RecoveryKind::Document, &session.path),
+            let store_gate = self
+                .store_gate
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            let (ws, path) = (Arc::clone(workspace), self.path.clone());
+            let ran = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(gate) = &store_gate {
+                    gate.hold();
+                }
+                let ran = plan.run(&ws, &path);
+                #[cfg(test)]
+                if let Some(gate) = &store_gate {
+                    gate.landed();
+                }
+                (held, ran)
+            })
+            .await;
+            let ran = match ran {
+                Ok((back, ran)) => {
+                    held = back;
+                    ran
+                }
+                // The guard went with the job, `in_flight` still set.
+                Err(error) => return Err(format!("document recovery write task failed: {error}")),
             };
-            #[cfg(test)]
-            if let Some(gate) = &store_gate {
-                gate.landed();
+            stepped = held.slot.settle(ran, before);
+            if let Err(error) = &stepped {
+                tracing::debug!(
+                    path = self.path,
+                    %error,
+                    first = held.slot.fault.as_deref(),
+                    "a record step of a document is not done"
+                );
             }
-            // Still under the lock: the record does not hold the state, and
-            // the flusher's next tick tries again.
-            if stored.is_err() {
-                session.lock_state().recovery_pending = true;
+        }
+        if held.slot.journal_owed {
+            self.remove_owed_journal(held, workspace).await;
+        }
+        stepped
+    }
+
+    /// What a record step of this session does, as `recording` says and the
+    /// committed state reads now, with `slot` held. Clears
+    /// `recovery_pending`, as a capture does.
+    ///
+    /// The tick asks whether the pair is current before it builds a record,
+    /// which copies the text and the baseline under the state lock: a pair
+    /// that is current owes nothing, and only unwritten text can be current.
+    fn record_plan(&self, slot: &RecordSlot, recording: Recording) -> Option<Plan> {
+        let mut st = self.lock_state();
+        st.recovery_pending = false;
+        if recording == Recording::Owed && slot.current(&st) {
+            return None;
+        }
+        if let Some(record) = record_of(&self.path, &st) {
+            return Some(Plan::Rebase(Box::new(
+                record.with_journal(journal::new_id()),
+            )));
+        }
+        if recording == Recording::Owed && matches!(slot.holds, Holds::Absent) {
+            return None;
+        }
+        Some(if slot.removal_issued {
+            Plan::Empty(Box::new(empty_record(&self.path)))
+        } else {
+            Plan::Remove
+        })
+    }
+
+    /// Remove the void journal `held`'s slot owes, in a blocking job that
+    /// owns the guard. A removal that is not `Done` stays owed for the
+    /// flusher's next tick and is logged; it fails no caller and leaves the
+    /// slot's fault as it is, since it is cleanup, not a publication or a
+    /// removal of the record.
+    async fn remove_owed_journal(&self, held: SlotHeld, workspace: &Arc<Workspace>) {
+        let (ws, path) = (Arc::clone(workspace), self.path.clone());
+        let removed = tokio::task::spawn_blocking(move || {
+            let removed = recovery::remove_document_journal(&ws, &path);
+            (held, removed)
+        })
+        .await;
+        match removed {
+            Ok((mut held, Outcome::Done(()))) => held.slot.journal_owed = false,
+            Ok((_held, Outcome::NotDone(error) | Outcome::Unknown(error))) => {
+                tracing::warn!(
+                    path = self.path,
+                    %error,
+                    "a document's void journal could not be removed; left for the next tick"
+                );
             }
-            stored.map_err(|error| error.to_string())
-        })
-        .await
-        .unwrap_or_else(|error| {
-            self.lock_state().recovery_pending = true;
-            Err(format!("document recovery write task failed: {error}"))
-        })
+            Err(error) => {
+                tracing::warn!(path = self.path, %error, "a document's journal removal task failed");
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1589,10 +2203,15 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
     }
 
-    /// Mark this session's record as not holding its state, as a record
-    /// write or removal that failed leaves it.
+    /// Mark this session's record as not known to hold its state, as a
+    /// record write or removal whose outcome is unknown leaves it: the slot
+    /// unsettled and its step owed.
     #[cfg(test)]
     pub(crate) fn test_mark_record_pending(&self) {
+        self.record_slot
+            .try_lock()
+            .expect("no record step holds the slot")
+            .holds = Holds::Unsettled;
         self.lock_state().recovery_pending = true;
     }
 
@@ -1619,13 +2238,16 @@ impl DocSession {
         }
     }
 
-    /// The flusher tick's record write: what a push left pending, under
-    /// `record_lock` alone, so it never waits behind a slow disk write.
+    /// The flusher tick's record step: what the committed state owes at
+    /// this try ([`Recording::Owed`]), under the record slot alone, so it
+    /// never waits behind a slow disk write. Unwritten text owes a rebase
+    /// where its pair is not current; nothing unwritten owes an
+    /// invalidation where the slot is not absent.
     async fn persist_pending_recovery(self: &Arc<Self>, workspace: &Arc<Workspace>) {
         if !self.lock_state().recovery_pending {
             return;
         }
-        if let Err(error) = self.persist_record(workspace).await {
+        if let Err(error) = self.record_step(workspace, Recording::Owed).await {
             tracing::warn!(
                 path = self.path,
                 %error,
@@ -1644,6 +2266,12 @@ impl DocSession {
                 "document recovery persistence degraded"
             );
         }
+    }
+
+    /// Start this session's record slot as `slot`: a load hands a session it
+    /// builds what it knows of the pair before anyone else holds it.
+    fn set_record_slot(&mut self, slot: RecordSlot) {
+        self.record_slot = Arc::new(tokio::sync::Mutex::new(slot));
     }
 
     /// Take this session's io lock, for as long as the caller, or a blocking
@@ -3199,10 +3827,11 @@ enum Loaded {
     /// this open keeps no draft ([`GoneFiles::Leave`]).
     Left,
     /// No pair holds text a session is built from: the path had none, or
-    /// the load swept it, set it aside or kept its text as a draft. `left`
-    /// where a settled record whose removal was not `Done` is still at its
-    /// name.
-    NoPair { left: bool },
+    /// the load swept it, set it aside or kept its text as a draft. `slot`
+    /// is what a session built from the file starts with: absent, or, where
+    /// a settled record's removal was not `Done`, that record at class none
+    /// (`NotDone`) or unsettled (`Unknown`).
+    NoPair { slot: RecordSlot },
     /// The session the pair settled on, and how it settled.
     Built(Box<DocSession>, Settled),
 }
@@ -3257,14 +3886,18 @@ fn replayed_over(mut record: RecoveryRecord, head: Option<journal::Replayed>) ->
 /// 1. Read the pair and set the store right for its class
 ///    ([`recovery::load`]); an I/O error refuses the load.
 /// 2. Sweep a record that holds nothing unwritten (clean, removed, or an
-///    older release's skipped marker), record then journal, and go on as
-///    with no record.
+///    older release's skipped marker), record then journal, once a journal
+///    of its own id is preserved ([`recovery::load`]), and go on as with no
+///    record; a session built from the file then starts with the slot the
+///    sweep's outcome leaves ([`RecordSlot::removed_at_load`]).
 /// 3. Admit the texts a session would hold: the replayed head and the
 ///    baseline. A pair either is not admitted for keeps its text as a draft
 ///    and builds nothing ([`keep_unadmitted`]).
 /// 4. A file that is gone: the open keeps the text as a draft or leaves the
 ///    pair, as `GoneFiles` says; an attach, and an open whose draft is not
-///    proven, settle in conflict with the removal.
+///    proven, settle in conflict with the removal. An open whose keep of the
+///    draft answered an error starts its session's slot unsettled
+///    ([`RecordSlot::draft_not_kept`]): the record may be gone.
 /// 5. Settle the head against the file ([`DocSession::from_recovery`]).
 /// 6. A merge whose text neither the pair nor the file holds has its record
 ///    published before the session is served ([`record_merge`]).
@@ -3292,6 +3925,9 @@ fn load_pair(
         }
     };
     tell(notices, set_aside_notices(&loaded.aside));
+    // A journal of the record's id is at its name: the session's slot starts
+    // over it as a foreign journal.
+    let foreign = loaded.head.is_some();
     let record = match loaded.record {
         Some(record)
             if !matches!(
@@ -3301,11 +3937,19 @@ fn load_pair(
         {
             record
         }
-        None if !loaded.skipped => return Loaded::NoPair { left: false },
-        _ => {
+        None if !loaded.skipped => {
             return Loaded::NoPair {
-                left: !sweep_pair(workspace, path),
+                slot: RecordSlot::absent(),
             }
+        }
+        record => {
+            let slot = match &record {
+                Some(record) => RecordSlot::loaded(record, foreign),
+                None => RecordSlot::marker(),
+            };
+            return Loaded::NoPair {
+                slot: slot.removed_at_load(sweep_pair(workspace, path)),
+            };
         }
     };
     let record = replayed_over(record, loaded.head);
@@ -3318,7 +3962,7 @@ fn load_pair(
     // through a file where a directory was, frees its path into a draft.
     // One that cannot be looked at keeps its record for a later load; a
     // directory or a special file at the path loads in conflict with it.
-    match recovery::classify_recorded_file(workspace, path) {
+    let draft_not_kept = match recovery::classify_recorded_file(workspace, path) {
         Err(error) => {
             tracing::warn!(
                 path,
@@ -3328,7 +3972,7 @@ fn load_pair(
             return Loaded::Refused(error.into());
         }
         Ok(WorkspacePath::Missing) => match loader {
-            Loader::Attach => {}
+            Loader::Attach => false,
             Loader::Open(GoneFiles::Leave) => {
                 tracing::info!(
                     path,
@@ -3341,26 +3985,38 @@ fn load_pair(
                 match recovery::keep_as_draft(workspace, &record, &record.authority.content) {
                     Ok(draft) => {
                         tell(notices, vec![KeptNotice::of(draft)]);
-                        return Loaded::NoPair { left: false };
+                        return Loaded::NoPair {
+                            slot: RecordSlot::absent(),
+                        };
                     }
                     // No draft to hold the text: the session holds it, in
                     // conflict with the missing file, as an attach builds it.
-                    Err(error) => tracing::warn!(
-                        path,
-                        %error,
-                        "keeping a recovered document as a draft failed; loading it in conflict"
-                    ),
+                    Err(error) => {
+                        tracing::warn!(
+                            path,
+                            %error,
+                            "keeping a recovered document as a draft failed; loading it in conflict"
+                        );
+                        true
+                    }
                 }
             }
         },
-        Ok(_) => {}
-    }
+        Ok(_) => false,
+    };
     let seed = match seed_read(workspace, path, true) {
         Ok(seed) => seed,
         Err(error) => {
             tracing::warn!(path, %error, "reading a recovered document failed; record kept");
             return Loaded::Refused(error.into());
         }
+    };
+    let slot = RecordSlot::loaded(&record, foreign);
+    // A keep that answered an error may have removed the record.
+    let slot = if draft_not_kept {
+        slot.draft_not_kept()
+    } else {
+        slot
     };
     match DocSession::from_recovery(path, seed.disk, seed.unreadable_disk, record) {
         Ok((mut session, Settled::Merged)) => match record_merge(workspace, &mut session) {
@@ -3379,16 +4035,24 @@ fn load_pair(
                 .state
                 .get_mut()
                 .unwrap_or_else(|error| error.into_inner());
-            if let Err(error) = remove_settled_pair(workspace, path, &st.text) {
-                tracing::warn!(
-                    path,
-                    %error,
-                    "a pair that settled clean stays: its file is not proven to hold its text"
-                );
-            }
+            let slot = match remove_settled_pair(workspace, path, &st.text) {
+                Ok(removed) => slot.removed_at_load(removed),
+                Err(error) => {
+                    tracing::warn!(
+                        path,
+                        %error,
+                        "a pair that settled clean stays: its file is not proven to hold its text"
+                    );
+                    slot
+                }
+            };
+            session.set_record_slot(slot);
             Loaded::Built(Box::new(session), Settled::Clean)
         }
-        Ok((session, settled)) => Loaded::Built(Box::new(session), settled),
+        Ok((mut session, settled)) => {
+            session.set_record_slot(slot);
+            Loaded::Built(Box::new(session), settled)
+        }
         Err(error) => {
             tracing::warn!(path, %error, "a document recovery record does not load; kept");
             Loaded::Refused(AttachError::Task(error))
@@ -3408,8 +4072,9 @@ fn load_pair(
 /// same merged text at the same version.
 fn record_merge(workspace: &Workspace, session: &mut DocSession) -> Result<(), ChanError> {
     let record = session.record_capture();
-    // The flusher's next tick rewrites the record all the same, as it does
-    // every loaded session's.
+    // The flusher's next tick takes what is owed, as for every loaded
+    // session: the record written here is current, so the tick leaves it and
+    // removes whatever is at the journal's name, which the slot owes.
     session
         .state
         .get_mut()
@@ -3421,6 +4086,7 @@ fn record_merge(workspace: &Workspace, session: &mut DocSession) -> Result<(), C
         ));
     };
     recovery::store_reported(workspace, &record).into_result()?;
+    session.set_record_slot(RecordSlot::loaded(&record, false));
     recovery::remove_void_journal(workspace, &session.path);
     Ok(())
 }
@@ -3435,9 +4101,14 @@ fn record_merge(workspace: &Workspace, session: &mut DocSession) -> Result<(), C
 /// through the handle it was read through, its folder and every directory up
 /// to the workspace's root, then a check that the file was not written since
 /// and that its name still holds it), which off Unix does nothing and proves
-/// nothing; then the record goes, its removal `Done`, then the journal. Any
-/// failure is the error, and the pair stays.
-fn remove_settled_pair(workspace: &Workspace, path: &str, text: &str) -> Result<(), ChanError> {
+/// nothing; then the record goes, then the journal once the record's removal
+/// is `Done`. A failure before the removal is the error, and the pair stays;
+/// the answer is what the record's removal answered.
+fn remove_settled_pair(
+    workspace: &Workspace,
+    path: &str,
+    text: &str,
+) -> Result<Outcome<()>, ChanError> {
     let file = match workspace.look(path) {
         Look::Present(file) => file,
         Look::Absent(error) | Look::NoLook(error) | Look::CannotBeRead { error, .. } => {
@@ -3455,20 +4126,19 @@ fn remove_settled_pair(workspace: &Workspace, path: &str, text: &str) -> Result<
         )));
     }
     file.sync_as_read()?;
-    recovery::remove_pair(workspace, path)
+    Ok(recovery::remove_pair(workspace, path))
 }
 
 /// Sweep `path`'s pair, whose record holds nothing a file lacks: the record,
-/// then the journal. Whether the record's removal is `Done`; one that is not
-/// is logged, and the record stays for a later load.
-fn sweep_pair(workspace: &Workspace, path: &str) -> bool {
-    match recovery::remove_pair(workspace, path) {
-        Ok(()) => true,
-        Err(error) => {
-            tracing::warn!(path, %error, "sweeping a settled document recovery record failed");
-            false
-        }
+/// then the journal, and answer what the record's removal answered. One that
+/// is not `Done` is logged, and the record stays for the session's slot or a
+/// later load.
+fn sweep_pair(workspace: &Workspace, path: &str) -> Outcome<()> {
+    let removed = recovery::remove_pair(workspace, path);
+    if let Outcome::NotDone(error) | Outcome::Unknown(error) = &removed {
+        tracing::warn!(path, %error, "sweeping a settled document recovery record failed");
     }
+    removed
 }
 
 /// The load of a pair whose replayed text or baseline a session cannot be
@@ -3499,7 +4169,9 @@ fn keep_unadmitted(
     match recovery::keep_as_draft(workspace, &record, &record.authority.content) {
         Ok(draft) => {
             tell(notices, vec![KeptNotice::of(draft)]);
-            Loaded::NoPair { left: false }
+            Loaded::NoPair {
+                slot: RecordSlot::absent(),
+            }
         }
         Err(error) => {
             tracing::warn!(
@@ -3515,10 +4187,10 @@ fn keep_unadmitted(
 /// The session an attach builds from `path`'s file, `seed`, where no pair
 /// holds text for one, admitted as any text a session holds: a session
 /// whose record could never be written would hold acknowledged text no
-/// restart can recover. `left` where a settled record whose removal was not
-/// `Done` is still at its name, which the session's first record step
-/// removes.
-fn build_from_file(path: &str, seed: Seed, left: bool) -> Result<DocSession, AttachError> {
+/// restart can recover. Its record slot starts as `slot`, the load's: a
+/// slot that is not absent (a settled record whose removal was not `Done`)
+/// leaves the session's record step owed, which removes that record.
+fn build_from_file(path: &str, seed: Seed, slot: RecordSlot) -> Result<DocSession, AttachError> {
     let Some((text, stat)) = seed.disk else {
         return Err(AttachError::Workspace(ChanError::NotFound(format!(
             "not found: {path}"
@@ -3528,11 +4200,13 @@ fn build_from_file(path: &str, seed: Seed, left: bool) -> Result<DocSession, Att
     if !session.record_fits() {
         return Err(AttachError::RecordTooLarge);
     }
+    let owed = !matches!(slot.holds, Holds::Absent);
+    session.set_record_slot(slot);
     session
         .state
         .get_mut()
         .unwrap_or_else(|error| error.into_inner())
-        .recovery_pending = left;
+        .recovery_pending = owed;
     Ok(session)
 }
 
@@ -3548,7 +4222,7 @@ fn attach_load(
         Loaded::Left => Err(AttachError::Task(
             "the document's recovery record is left for a later load".into(),
         )),
-        Loaded::NoPair { left } => build_from_file(path, seed_read(ws, path, false)?, left),
+        Loaded::NoPair { slot } => build_from_file(path, seed_read(ws, path, false)?, slot),
         Loaded::Built(session, _) => Ok(*session),
     }
 }
@@ -4106,14 +4780,16 @@ impl DocRegistry {
     /// map lock so a concurrent attach either finds them gone or sees
     /// the closed flag and reseeds.
     ///
-    /// A session whose `io_lock` or record lock is held (a flush, a
-    /// reconcile or a record write in flight) is left for a later pass:
-    /// `closed` is set with both locks held, so no record write of the
-    /// session lands after its close. So is one whose record does not yet
-    /// say its state (`recovery_pending`: a change of state whose own record
-    /// step has not run, its caller dropped before it included, or a
-    /// removal that failed): a closed session writes no record, and the one
-    /// it would leave would bring back text the person chose against.
+    /// A session whose `io_lock` or record slot is held (a flush, a
+    /// reconcile or a record step in flight) is left for a later pass:
+    /// `closed` is set with both held, so no record step of the session
+    /// lands after its close. So is one whose record does not yet say its
+    /// state (`recovery_pending`: a change of state whose own record step has
+    /// not run, its caller dropped before it included, or a removal that
+    /// failed), and one whose slot is not absent and settled with nothing
+    /// owed ([`RecordSlot::reapable`]): a closed session writes no record,
+    /// and the one it would leave would bring back text the person chose
+    /// against.
     pub fn reap_pass(&self) {
         let now = now_unix_millis();
         let mut sessions = self.lock_sessions();
@@ -4128,11 +4804,13 @@ impl DocRegistry {
             if !reap {
                 return true;
             }
-            let (Ok(_io), Ok(_record)) =
-                (session.io_lock.try_lock(), session.record_lock.try_lock())
+            let (Ok(_io), Ok(slot)) = (session.io_lock.try_lock(), session.record_slot.try_lock())
             else {
                 return true;
             };
+            if !slot.reapable() {
+                return true;
+            }
             session.closed.store(true, Ordering::SeqCst);
             false
         });
@@ -4228,15 +4906,15 @@ impl DocRegistry {
         let mut closed = ClosedSessions::default();
         for session in sessions {
             let failures_before = session.lock_state().flush_failures;
-            let (recorded, _io) =
+            let _io =
                 flush_and_record(&session, workspace, self_writes, session.lock_io().await).await;
-            // `closed` is set under the record lock, after the close's last
-            // record write: a record write of the session that was waiting
-            // for the lock finds it closed and writes nothing.
-            let _record = session.record_lock.lock().await;
+            // `closed` is set under the record slot, after the close's last
+            // record step: a record step of the session that was waiting for
+            // the slot finds it closed and writes nothing.
+            let slot = session.record_slot.lock().await;
             let mut st = session.lock_state();
             let unwritten = st.session_state.is_dirty();
-            let unrecorded = unwritten && (!recorded || st.recovery_pending);
+            let unrecorded = slot.unrecorded(&st);
             if unrecorded && !keep {
                 st.fan(&flush_error_frame(if end == CloseEnd::Exit {
                     LOST_AT_EXIT_ERROR
@@ -4297,9 +4975,11 @@ impl DocRegistry {
     /// before it closes anything, once [`record_all`](Self::record_all) has
     /// run for both kinds, with every push and classic write refused and the
     /// workspace's cell held, so the answer stands until the close: text the
-    /// close would let go refuses it while every session is still open. With
-    /// no workspace, a session holding unwritten text reached its record only
-    /// if the last record write held its state.
+    /// close would let go refuses it while every session is still open. A
+    /// session is judged as the close judges it, under its record slot
+    /// ([`RecordSlot::unrecorded`]): it holds unwritten text that no pair in
+    /// the store is known to replay to. With no workspace, that is what the
+    /// last record step left.
     pub(crate) async fn flush_and_record_all(
         &self,
         workspace: Option<&Arc<Workspace>>,
@@ -4307,10 +4987,10 @@ impl DocRegistry {
     ) -> Vec<String> {
         let mut unrecorded = Vec::new();
         for session in self.sessions_snapshot() {
-            let (recorded, _io) =
+            let _io =
                 flush_and_record(&session, workspace, self_writes, session.lock_io().await).await;
-            let st = session.lock_state();
-            if st.session_state.is_dirty() && (!recorded || st.recovery_pending) {
+            let slot = session.record_slot.lock().await;
+            if slot.unrecorded(&session.lock_state()) {
                 unrecorded.push(session.path.clone());
             }
         }
@@ -4610,25 +5290,24 @@ async fn record_each(sessions: &[Arc<DocSession>], workspace: &Arc<Workspace>) {
 const CLOSE_WRITE_ROUNDS: usize = 3;
 
 /// With the session's io lock held by the caller, whose guard it takes and
-/// answers back: flush the session to `workspace` now, then write or remove
-/// its record for the state that leaves, and answer whether that record
-/// write held. With no workspace nothing is written, and the record holds the
-/// state only as far as the last write left it, which `recovery_pending`
-/// tells.
+/// answers back: flush the session to `workspace` now, then run its record
+/// step for the state that leaves. With no workspace nothing is written, and
+/// the store holds what the last record step left, which the session's
+/// record slot tells.
 ///
-/// A record write that held while the session still holds newer text than
-/// it captured (`recovery_pending`, a change after the capture) runs again,
-/// flush and record, up to [`CLOSE_WRITE_ROUNDS`] times: a close calls a
-/// session's text unkept only when a write failed or the text never stopped
+/// A record step that held while the session still holds newer text than it
+/// recorded (a change after the capture: the session is unrecorded) runs
+/// again, flush and record, up to [`CLOSE_WRITE_ROUNDS`] times: a close calls
+/// a session's text unkept only when a write failed or the text never stopped
 /// changing, not because one change landed between its writes.
 async fn flush_and_record(
     session: &Arc<DocSession>,
     workspace: Option<&Arc<Workspace>>,
     self_writes: &SelfWrites,
     mut io: IoGuard,
-) -> (bool, IoGuard) {
+) -> IoGuard {
     let Some(workspace) = workspace else {
-        return (true, io);
+        return io;
     };
     for _ in 0..CLOSE_WRITE_ROUNDS {
         session.lock_state().flush_now = true;
@@ -4637,14 +5316,14 @@ async fn flush_and_record(
             .1;
         if let Err(error) = session.persist_record(workspace).await {
             tracing::warn!(error = %error, path = %session.path, "persist document recovery failed");
-            return (false, io);
+            break;
         }
-        let st = session.lock_state();
-        if !(st.session_state.is_dirty() && st.recovery_pending) {
+        let slot = session.record_slot.lock().await;
+        if !slot.unrecorded(&session.lock_state()) {
             break;
         }
     }
-    (true, io)
+    io
 }
 
 /// With the session's io lock held by the caller, whose guard it takes and
@@ -12966,7 +13645,7 @@ mod tests {
         }
 
         /// Where `path`'s journal is in `fx`'s record store.
-        fn journal_file(fx: &Fixture, path: &str) -> std::path::PathBuf {
+        pub(super) fn journal_file(fx: &Fixture, path: &str) -> std::path::PathBuf {
             fx.workspace
                 .paths()
                 .editor_sessions
@@ -13158,12 +13837,12 @@ mod tests {
         }
 
         /// The id of the journal the records of these tests name.
-        const ID: &str = "0123456789abcdef0123456789abcdef";
+        pub(super) const ID: &str = "0123456789abcdef0123456789abcdef";
 
         /// A document's record of `path` at version 1 holding `authority`
         /// over `baseline`, under `write_budget`, in `lifecycle`, naming the
         /// journal [`ID`].
-        fn record_of(
+        pub(super) fn record_of(
             path: &str,
             authority: &str,
             baseline: &str,
@@ -13192,7 +13871,7 @@ mod tests {
 
         /// The lifecycle of a record at `version` in conflict with a file
         /// holding `disk`, over `baseline`.
-        fn conflicted(baseline: &str, disk: &str, version: u64) -> RecoveryState {
+        pub(super) fn conflicted(baseline: &str, disk: &str, version: u64) -> RecoveryState {
             RecoveryState::Conflicted {
                 conflict: RecoveryConflict {
                     id: "doc-7".to_string(),
@@ -13206,7 +13885,7 @@ mod tests {
 
         /// The journal of `record`, one batch for each of `texts` in turn,
         /// and where each batch's frame starts.
-        fn journal_of(record: &RecoveryRecord, texts: &[&str]) -> (Vec<u8>, Vec<usize>) {
+        pub(super) fn journal_of(record: &RecoveryRecord, texts: &[&str]) -> (Vec<u8>, Vec<usize>) {
             let version = record.authority.version;
             let mut bytes = journal::start(ID, version).unwrap();
             let mut starts = Vec::new();
@@ -13225,7 +13904,7 @@ mod tests {
 
         /// Put `record` and, beside it, `journal` in `fx`'s record store, as
         /// their writers do.
-        fn put_pair(fx: &Fixture, record: &RecoveryRecord, journal: Option<&[u8]>) {
+        pub(super) fn put_pair(fx: &Fixture, record: &RecoveryRecord, journal: Option<&[u8]>) {
             let stored = recovery::store_reported(&fx.workspace, record);
             assert!(
                 matches!(stored, chan_workspace::sidecar_store::Outcome::Done(())),
@@ -13246,7 +13925,7 @@ mod tests {
 
         /// Fail the first reach of `stage` named `rel` in `fx`'s record
         /// store, counting the failures.
-        fn fail_stage(
+        pub(super) fn fail_stage(
             fx: &Fixture,
             stage: Stage,
             rel: &'static str,
@@ -13301,7 +13980,7 @@ mod tests {
         }
 
         /// The names of the files set aside for documents in `fx`'s store.
-        fn set_aside(fx: &Fixture) -> Vec<String> {
+        pub(super) fn set_aside(fx: &Fixture) -> Vec<String> {
             let dir = fx
                 .workspace
                 .paths()
@@ -13454,10 +14133,10 @@ mod tests {
         }
 
         /// A clean record and a removed one hold nothing a file lacks: the
-        /// open and an attach each sweep it, record and journal, build
-        /// nothing from it and tell of nothing. Over a file that is gone the
-        /// attach answers not found, and over a present one it opens from the
-        /// file.
+        /// open and an attach each sweep it, record and a void journal
+        /// beside it, build nothing from it and tell of nothing. Over a file
+        /// that is gone the attach answers not found, and over a present one
+        /// it opens from the file.
         #[tokio::test]
         async fn a_clean_or_removed_record_is_swept_by_both_loaders_and_built_from_by_neither() {
             for state in [RecoveryState::Clean, RecoveryState::Removed] {
@@ -13477,7 +14156,7 @@ mod tests {
                             TEXT_WRITE_LIMIT,
                             state.clone(),
                         );
-                        let (journal, _) = journal_of(&record, &["record text!"]);
+                        let journal = journal::start(OTHER_ID, 1).unwrap();
                         put_pair(&fx, &record, Some(&journal));
                         let registry = Arc::new(DocRegistry::new());
                         let served = if open {
@@ -13711,13 +14390,13 @@ mod tests {
         /// replayed head ([`put_merge_pair`]) merges with the file into a text
         /// neither holds.
         const MERGE_BASE: &str = "alpha\nbeta\ngamma\n";
-        const MERGE_DISK: &str = "alpha\nbeta\ngamma disk\n";
+        pub(super) const MERGE_DISK: &str = "alpha\nbeta\ngamma disk\n";
         const MERGED: &str = "alpha local!\nbeta\ngamma disk\n";
 
         /// Put a dirty record of `path` over [`MERGE_BASE`] at version 1 and
         /// its journal of one batch, so the head is at version 2 and a merge
         /// with [`MERGE_DISK`] at 3. Answers the two files' bytes.
-        fn put_merge_pair(fx: &Fixture, path: &str) -> (Vec<u8>, Vec<u8>) {
+        pub(super) fn put_merge_pair(fx: &Fixture, path: &str) -> (Vec<u8>, Vec<u8>) {
             let record = record_of(
                 path,
                 "alpha local\nbeta\ngamma\n",
@@ -13851,7 +14530,7 @@ mod tests {
         }
 
         /// Copy the tree at `from` into `to`, a plain recursive copy.
-        fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        pub(super) fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
             std::fs::create_dir_all(to).unwrap();
             for entry in std::fs::read_dir(from).unwrap() {
                 let entry = entry.unwrap();
@@ -14058,6 +14737,1396 @@ mod tests {
                     assert_eq!(events, synced_then_removed());
                     assert_eq!(pair_at(&fx, "sub/a.md"), (false, false));
                 }
+            }
+        }
+    }
+
+    // ---- the record slot: what each outcome leaves, and who reads it -----
+
+    mod record_slot {
+        use super::pair_load::{
+            conflicted, fail_stage, journal_file, journal_of, put_merge_pair, put_pair, record_of,
+            set_aside, ID, MERGE_DISK,
+        };
+        use super::*;
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+
+        /// What an observer of the store's stages notes, in order.
+        type Noted<T> = Arc<Mutex<Vec<T>>>;
+
+        /// A slot as a test compares it: what the store holds, the journal,
+        /// the recorded version, and whether a fault is noted, a removal was
+        /// issued and a journal's removal is owed.
+        fn slot_line(
+            holds: &str,
+            journal: &str,
+            at: Option<u64>,
+            fault: bool,
+            tried: bool,
+            journal_owed: bool,
+        ) -> String {
+            format!(
+                "{holds}, journal {journal}, at {at:?}, fault {fault}, tried {tried}, \
+                 journal owed {journal_owed}"
+            )
+        }
+
+        /// What `session`'s slot holds, with `, in flight` where a step's
+        /// outcome was never settled.
+        fn seen(session: &DocSession) -> String {
+            let slot = session
+                .record_slot
+                .try_lock()
+                .expect("no record step holds the slot");
+            let holds = match &slot.holds {
+                Holds::Absent => "absent",
+                Holds::Recorded(recorded) if recorded.on_record.class == RecordClass::None => {
+                    "class none"
+                }
+                Holds::Recorded(_) => "recorded",
+                Holds::Unsettled => "unsettled",
+            };
+            let journal = match slot.journal {
+                SlotJournal::None => "none",
+                SlotJournal::Own { .. } => "own",
+                SlotJournal::Foreign => "foreign",
+            };
+            let mut line = slot_line(
+                holds,
+                journal,
+                slot.recorded_version,
+                slot.fault.is_some(),
+                slot.removal_issued,
+                slot.journal_owed,
+            );
+            if slot.in_flight {
+                line.push_str(", in flight");
+            }
+            line
+        }
+
+        /// The record at `path`'s name in `fx`'s store, as its text, its
+        /// version and the journal id it names, and whether a journal is at
+        /// its name.
+        fn pair_on_disk(fx: &Fixture, path: &str) -> (Option<(String, u64, Option<String>)>, bool) {
+            let record = match recovery::read(&fx.workspace, RecoveryKind::Document, path) {
+                Ok(recovery::Stored::Record(record)) => Some((
+                    record.authority.content,
+                    record.authority.version,
+                    record.journal,
+                )),
+                Ok(recovery::Stored::Missing) => None,
+                Ok(_) | Err(_) => panic!("the store holds something other than a record or none"),
+            };
+            (record, journal_file(fx, path).exists())
+        }
+
+        /// A session an attach built from a dirty pair of `a.md`, whose file
+        /// holds `hello`: the record's `hello` at version 1 and a journal of
+        /// one batch that makes `hello!`, version 2. Its slot is recorded at
+        /// the head over a foreign journal.
+        async fn loaded_over_a_journal(fx: &Fixture) -> (DocAttachHandle, Arc<DocSession>) {
+            let record = record_of(
+                "a.md",
+                "hello",
+                "hello",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            let (journal, _) = journal_of(&record, &["hello!"]);
+            put_pair(fx, &record, Some(&journal));
+            let handle = fx
+                .registry
+                .attach(&fx.workspace, "a.md", "w1", None)
+                .await
+                .expect("the pair attaches");
+            let session = Arc::clone(handle.session());
+            assert_eq!(
+                seen(&session),
+                slot_line("recorded", "foreign", Some(2), false, false, false),
+                "fixture: the load's slot"
+            );
+            (handle, session)
+        }
+
+        /// Note, at each stage the publication of `path`'s record reaches in
+        /// `fx`'s store, whether its journal is at its name.
+        fn journal_at_publication(
+            fx: &Fixture,
+            path: &str,
+        ) -> (stages::Observing, Noted<(Stage, bool)>) {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let record = format!("v1/documents/{path}.json");
+            let journal = journal_file(fx, path);
+            let noted = Arc::new(Mutex::new(Vec::new()));
+            let noting = Arc::clone(&noted);
+            let observing = stages::observe(move |at, rel, stage| {
+                if at == root.as_path()
+                    && rel == record
+                    && matches!(stage, Stage::PublishStart | Stage::PublishEnd)
+                {
+                    noting.lock().unwrap().push((stage, journal.exists()));
+                }
+                Ok(())
+            });
+            (observing, noted)
+        }
+
+        /// Count every stage any operation of `fx`'s store reaches.
+        fn count_stages(fx: &Fixture) -> (stages::Observing, Arc<AtomicUsize>) {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let reached = Arc::new(AtomicUsize::new(0));
+            let counting = Arc::clone(&reached);
+            let observing = stages::observe(move |at, _, _| {
+                if at == root.as_path() {
+                    counting.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            });
+            (observing, reached)
+        }
+
+        /// A rebase (the tick's, of a push over a loaded pair) settles the
+        /// slot from its outcome: `Done` records the new id at the head, with
+        /// no journal, and only then removes the old journal, which is at its
+        /// name through the publication; `NotDone` leaves the slot and the
+        /// pair as they were and the rebase owed; `Unknown` leaves the slot
+        /// unsettled, its version kept, and the old journal at its name.
+        #[tokio::test]
+        async fn a_rebases_outcome_settles_the_slot_and_the_old_journal_goes_only_once_done() {
+            for (outcome, failing) in [
+                ("done", None),
+                ("not done", Some(Stage::PublishStart)),
+                ("unknown", Some(Stage::PublishEnd)),
+            ] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (handle, session) = loaded_over_a_journal(&fx).await;
+                handle
+                    .push(2, None, vec![update("c1", json!([6, [0, "?"]]))])
+                    .unwrap();
+                let (watching, journal_seen) = journal_at_publication(&fx, "a.md");
+                let failure = failing.map(|stage| fail_stage(&fx, stage, "v1/documents/a.md.json"));
+                session.persist_pending_recovery(&fx.workspace).await;
+                drop(watching);
+                if let Some((failing, fired)) = failure {
+                    drop(failing);
+                    assert_eq!(fired.load(Ordering::SeqCst), 1, "{outcome}: the hook fired");
+                }
+                let journal_seen = journal_seen.lock().unwrap().clone();
+                let (record, journal) = pair_on_disk(&fx, "a.md");
+                let (text, version, id) = record.expect("a record is at its name");
+                let pending = session.lock_state().recovery_pending;
+                let new_id = id.as_deref() != Some(ID);
+                let expected = match outcome {
+                    "done" => (
+                        vec![(Stage::PublishStart, true), (Stage::PublishEnd, true)],
+                        slot_line("recorded", "none", Some(3), false, false, false),
+                        ("hello!?", 3, true),
+                        false,
+                        false,
+                    ),
+                    "not done" => (
+                        vec![(Stage::PublishStart, true)],
+                        slot_line("recorded", "foreign", Some(2), true, false, false),
+                        ("hello", 1, false),
+                        true,
+                        true,
+                    ),
+                    _ => (
+                        vec![(Stage::PublishStart, true), (Stage::PublishEnd, true)],
+                        slot_line("unsettled", "foreign", Some(2), true, false, false),
+                        ("hello!?", 3, true),
+                        true,
+                        true,
+                    ),
+                };
+                assert_eq!(
+                    (
+                        journal_seen,
+                        seen(&session),
+                        (text.as_str(), version, new_id),
+                        journal,
+                        pending
+                    ),
+                    expected,
+                    "{outcome}: (the journal at each publication stage, the slot, the record's \
+                     (text, version, new id), the journal after, the rebase owed)"
+                );
+            }
+        }
+
+        /// An invalidation (the record step of a flush that leaves a loaded
+        /// pair's session clean) settles the slot from its outcome: `Done`
+        /// leaves it absent and the journal's removal follows; `NotDone`
+        /// leaves the slot and the pair as they were, the invalidation owed;
+        /// `Unknown` leaves the slot unsettled with no version, the journal at
+        /// its name.
+        #[tokio::test]
+        async fn an_invalidations_outcome_settles_the_slot() {
+            for (outcome, failing) in [
+                ("done", None),
+                ("not done", Some((Stage::Unlink, "v1/documents/a.md.json"))),
+                ("unknown", Some((Stage::UnlinkDirSync, "v1/documents"))),
+            ] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (_handle, session) = loaded_over_a_journal(&fx).await;
+                let failure = failing.map(|(stage, rel)| fail_stage(&fx, stage, rel));
+                assert!(
+                    flush_session(&session, &fx.workspace, &fx.self_writes).await,
+                    "{outcome}: fixture: the flush wrote the file"
+                );
+                if let Some((failing, fired)) = failure {
+                    drop(failing);
+                    assert_eq!(fired.load(Ordering::SeqCst), 1, "{outcome}: the hook fired");
+                }
+                let expected = match outcome {
+                    "done" => (
+                        slot_line("absent", "none", None, false, false, false),
+                        (None, false),
+                        false,
+                    ),
+                    "not done" => (
+                        slot_line("recorded", "foreign", Some(2), true, true, false),
+                        (Some(("hello".to_string(), 1, Some(ID.to_string()))), true),
+                        true,
+                    ),
+                    _ => (
+                        slot_line("unsettled", "foreign", None, true, true, false),
+                        (None, true),
+                        true,
+                    ),
+                };
+                assert_eq!(
+                    (
+                        seen(&session),
+                        pair_on_disk(&fx, "a.md"),
+                        session.lock_state().recovery_pending
+                    ),
+                    expected,
+                    "{outcome}: (the slot, the pair, the invalidation owed)"
+                );
+            }
+        }
+
+        /// A void journal whose removal fails after a rebase that is `Done`
+        /// fails no caller: the slot owes it and notes no fault, since the
+        /// removal is cleanup and not a step of the record, and the
+        /// flusher's next tick removes it.
+        #[tokio::test]
+        async fn a_void_journals_removal_that_fails_fails_no_caller_and_the_tick_retries_it() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, session) = loaded_over_a_journal(&fx).await;
+            handle
+                .push(2, None, vec![update("c1", json!([6, [0, "?"]]))])
+                .unwrap();
+            let (failing, fired) = fail_stage(&fx, Stage::Unlink, "v1/documents/a.md.journal");
+            let stepped = session.persist_record(&fx.workspace).await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "the hook fired");
+            assert_eq!(
+                (
+                    stepped,
+                    seen(&session),
+                    session.lock_state().recovery_pending,
+                    journal_file(&fx, "a.md").exists()
+                ),
+                (
+                    Ok(()),
+                    slot_line("recorded", "none", Some(3), false, false, true),
+                    true,
+                    true
+                ),
+                "(the step's answer, the slot, the step owed, the journal) after its removal failed"
+            );
+            session.persist_pending_recovery(&fx.workspace).await;
+            assert_eq!(
+                (seen(&session), journal_file(&fx, "a.md").exists()),
+                (
+                    slot_line("recorded", "none", Some(3), false, false, false),
+                    false
+                ),
+                "(the slot, the journal) after the tick"
+            );
+        }
+
+        /// A record step whose caller is dropped while its I/O runs leaves
+        /// the slot in flight and the step owed: the next tick takes the
+        /// store as unsettled and repairs it by a rebase, though the slot
+        /// last saw a record of the head.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_step_dropped_in_flight_leaves_the_slot_unsettled_for_the_tick_to_repair() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
+            handle
+                .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+                .unwrap();
+            let session = Arc::clone(handle.session());
+            session.persist_record(&fx.workspace).await.unwrap();
+            let id_on_disk = |fx: &Fixture| pair_on_disk(fx, "a.md").0.and_then(|(_, _, id)| id);
+            let first = id_on_disk(&fx);
+            let (gate, entered, release, landed) = store_gate();
+            session.test_hold_next_store(gate);
+            let compacting = {
+                let session = Arc::clone(&session);
+                let workspace = Arc::clone(&fx.workspace);
+                tokio::spawn(async move { session.persist_record(&workspace).await })
+            };
+            assert!(
+                heard_within(entered).await,
+                "fixture: the compaction was held"
+            );
+            compacting.abort();
+            assert!(compacting.await.unwrap_err().is_cancelled());
+            let _ = release.send(());
+            assert!(heard_within(landed).await, "fixture: the compaction landed");
+            let free = tokio::time::timeout(Duration::from_secs(5), async {
+                while session.record_slot.try_lock().is_err() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(free.is_ok(), "the job let the slot go");
+            let compacted = id_on_disk(&fx);
+            let left = (seen(&session), session.lock_state().recovery_pending);
+            session.persist_pending_recovery(&fx.workspace).await;
+            let repaired = id_on_disk(&fx);
+            assert!(
+                compacted.is_some() && compacted != first,
+                "fixture: the compaction published"
+            );
+            assert_eq!(
+                left,
+                (
+                    format!(
+                        "{}, in flight",
+                        slot_line("recorded", "none", Some(1), false, false, false)
+                    ),
+                    true
+                ),
+                "(the slot, the step owed) once the dropped step's job ended"
+            );
+            assert_eq!(
+                (seen(&session), repaired != compacted),
+                (
+                    slot_line("recorded", "none", Some(1), false, false, false),
+                    true
+                ),
+                "(the slot, the tick published a new record) after the tick"
+            );
+        }
+
+        /// A closed session's record steps, the tick's and any other, reach
+        /// no stage of the store: an owed rebase, an unsettled slot and an
+        /// owed journal removal included.
+        #[tokio::test]
+        async fn a_closed_sessions_record_steps_write_and_remove_nothing() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, session) = loaded_over_a_journal(&fx).await;
+            handle
+                .push(2, None, vec![update("c1", json!([6, [0, "?"]]))])
+                .unwrap();
+            session.test_mark_record_pending();
+            session.record_slot.try_lock().unwrap().journal_owed = true;
+            session.closed.store(true, Ordering::SeqCst);
+            let (counting, reached) = count_stages(&fx);
+            session.persist_pending_recovery(&fx.workspace).await;
+            let stepped = session.persist_record(&fx.workspace).await;
+            drop(counting);
+            assert_eq!(
+                (
+                    stepped,
+                    reached.load(Ordering::SeqCst),
+                    pair_on_disk(&fx, "a.md")
+                ),
+                (
+                    Ok(()),
+                    0,
+                    (Some(("hello".to_string(), 1, Some(ID.to_string()))), true)
+                ),
+                "(the step's answer, the store's stages reached, the pair)"
+            );
+        }
+
+        /// A line of the text of the over-2 MiB document the empty record's
+        /// tests keep in a removed session, which no other text holds.
+        const KEPT: &str = "a line of the text a removed session keeps for its pages";
+
+        /// The over-2 MiB text of those tests, of [`KEPT`] lines.
+        fn kept_text() -> String {
+            format!("{KEPT}\n").repeat(2_700_000 / (KEPT.len() + 1))
+        }
+
+        /// Whether any file under `dir` holds `needle`.
+        fn holds_text(dir: &std::path::Path, needle: &str) -> bool {
+            std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        holds_text(&path, needle)
+                    } else {
+                        std::fs::read(&path).is_ok_and(|bytes| {
+                            bytes
+                                .windows(needle.len())
+                                .any(|window| window == needle.as_bytes())
+                        })
+                    }
+                })
+            })
+        }
+
+        /// Note, at the end of each publication of `a.md`'s record in `fx`'s
+        /// store, the record's size and whether any file of the store holds
+        /// [`KEPT`].
+        fn published_sizes(fx: &Fixture) -> (stages::Observing, Noted<(u64, bool)>) {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let noted = Arc::new(Mutex::new(Vec::new()));
+            let noting = Arc::clone(&noted);
+            let observing = stages::observe(move |at, rel, stage| {
+                if at == root.as_path()
+                    && rel == "v1/documents/a.md.json"
+                    && stage == Stage::PublishEnd
+                {
+                    let size = std::fs::metadata(root.join(rel)).map_or(0, |meta| meta.len());
+                    noting.lock().unwrap().push((size, holds_text(&root, KEPT)));
+                }
+                Ok(())
+            });
+            (observing, noted)
+        }
+
+        /// A session of `a.md`, a file of over 2 MiB of [`KEPT`] lines, whose
+        /// edit was recorded and written and whose invalidation then was
+        /// `Unknown`, and whose file is then gone: removed, keeping its text,
+        /// its slot unsettled with no version and a removal issued.
+        async fn removed_after_an_unknown_invalidation(
+            fx: &Fixture,
+        ) -> (DocAttachHandle, Arc<DocSession>) {
+            let text = kept_text();
+            std::fs::write(fx.root.path().join("a.md"), &text).unwrap();
+            let (handle, _frames) = attach(fx, "a.md", "w1", None).await;
+            let end = text.len() as u64 - 1;
+            handle
+                .push(0, None, vec![update("c1", json!([end, [1, "!"]]))])
+                .unwrap();
+            let session = Arc::clone(handle.session());
+            session.persist_record(&fx.workspace).await.unwrap();
+            let (failing, fired) = fail_stage(fx, Stage::UnlinkDirSync, "v1/documents");
+            assert!(
+                flush_session(&session, &fx.workspace, &fx.self_writes).await,
+                "fixture: the flush wrote the file"
+            );
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "fixture: the hook fired");
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            session.mark_removed();
+            {
+                let st = session.lock_state();
+                assert!(
+                    matches!(st.session_state, SessionState::Removed) && st.text.len() > 2 << 20,
+                    "fixture: removed, keeping its text"
+                );
+            }
+            assert_eq!(
+                seen(&session),
+                slot_line("unsettled", "none", None, true, true, false),
+                "fixture: the slot"
+            );
+            (handle, session)
+        }
+
+        /// A removed session that keeps over 2 MiB of text, whose
+        /// invalidation was `Unknown`, is repaired by the empty record: a
+        /// few hundred bytes, no text of the session in the store. Its
+        /// removal that fails leaves the slot owing it, and the reaper leaves
+        /// the session, by the slot itself; the next tick publishes the
+        /// empty record again and removes it, the slot is absent, and the
+        /// session is reaped after its grace.
+        #[tokio::test]
+        async fn a_removed_sessions_repair_publishes_the_empty_record_and_removes_it() {
+            let fx = fixture(&[]);
+            let (handle, session) = removed_after_an_unknown_invalidation(&fx).await;
+            drop(handle);
+            backdate_detach(&session);
+            let (watching, published) = published_sizes(&fx);
+            let (failing, fired) = fail_stage(&fx, Stage::Unlink, "v1/documents/a.md.json");
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "the hook fired");
+            let between = seen(&session);
+            // The reaper reads the slot, not only the flag the slot sets.
+            session.lock_state().recovery_pending = false;
+            fx.registry.reap_pass();
+            let reaped_between = session.closed.load(Ordering::SeqCst);
+            session.lock_state().recovery_pending = true;
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(watching);
+            let published = published.lock().unwrap().clone();
+            let after = (seen(&session), pair_on_disk(&fx, "a.md"));
+            fx.registry.reap_pass();
+            assert_eq!(
+                (between, reaped_between),
+                (
+                    slot_line("class none", "none", None, true, true, false),
+                    false
+                ),
+                "(the slot, reaped) once the empty record's removal failed"
+            );
+            assert_eq!(published.len(), 2, "two publications: {published:?}");
+            assert!(
+                published.iter().all(|&(size, kept)| size < 1024 && !kept),
+                "(the record's size, the store holds the session's text) at each publication: \
+                 {published:?}"
+            );
+            assert_eq!(
+                (after, session.closed.load(Ordering::SeqCst)),
+                (
+                    (
+                        slot_line("absent", "none", None, false, false, false),
+                        (None, false)
+                    ),
+                    true
+                ),
+                "((the slot, the pair) after the next tick, reaped after its grace)"
+            );
+        }
+
+        /// The empty record's publication that is `NotDone` is tried again
+        /// at the next tick from the publication, never by a removal alone.
+        #[tokio::test]
+        async fn an_empty_record_whose_publication_is_not_done_is_published_again_next_tick() {
+            let fx = fixture(&[]);
+            let (_handle, session) = removed_after_an_unknown_invalidation(&fx).await;
+            let (watching, published) = published_sizes(&fx);
+            let (failing, fired) = fail_stage(&fx, Stage::PublishStart, "v1/documents/a.md.json");
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "the hook fired");
+            let between = (seen(&session), published.lock().unwrap().len());
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(watching);
+            assert_eq!(
+                between,
+                (slot_line("unsettled", "none", None, true, true, false), 0),
+                "(the slot, publications) after a publication that is not done"
+            );
+            assert_eq!(
+                (
+                    seen(&session),
+                    published.lock().unwrap().len(),
+                    pair_on_disk(&fx, "a.md")
+                ),
+                (
+                    slot_line("absent", "none", None, false, false, false),
+                    1,
+                    (None, false)
+                ),
+                "(the slot, publications, the pair) after the next tick"
+            );
+        }
+
+        /// Once the empty record is `Done` and its removal is not, text
+        /// unwritten again is rebased over it, which ends the owed removal:
+        /// a tick after that reaches no stage of the store, and a load over
+        /// a copy of the store and the workspace loads that text.
+        #[tokio::test]
+        async fn text_unwritten_again_over_the_empty_record_is_rebased_and_never_emptied() {
+            let fx = fixture(&[]);
+            let (_handle, session) = removed_after_an_unknown_invalidation(&fx).await;
+            let (failing, fired) = fail_stage(&fx, Stage::Unlink, "v1/documents/a.md.json");
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "the hook fired");
+            assert_eq!(
+                seen(&session),
+                slot_line("class none", "none", None, true, true, false),
+                "fixture: the empty record is published and its removal owed"
+            );
+            session.apply_replace("$test", "written again").unwrap();
+            session.persist_pending_recovery(&fx.workspace).await;
+            let version = session.lock_state().version;
+            let rebased = (
+                seen(&session),
+                pair_on_disk(&fx, "a.md").0.map(|(text, ..)| text),
+            );
+            session.lock_state().recovery_pending = true;
+            let (counting, reached) = count_stages(&fx);
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(counting);
+            assert_eq!(
+                (rebased, reached.load(Ordering::SeqCst)),
+                (
+                    (
+                        slot_line("recorded", "none", Some(version), false, false, false),
+                        Some("written again".to_string())
+                    ),
+                    0
+                ),
+                "((the slot, the record's text) after the rebase, stages a later tick reached)"
+            );
+            let copy = fixture(&[]);
+            super::pair_load::copy_tree(
+                &fx.workspace.paths().editor_sessions,
+                &copy.workspace.paths().editor_sessions,
+            );
+            let loaded = Arc::new(DocRegistry::new())
+                .attach(&copy.workspace, "a.md", "w1", None)
+                .await
+                .map(|handle| handle.session().authority_view().0);
+            assert_eq!(loaded.ok().as_deref(), Some("written again"));
+        }
+
+        /// A load over a copy of the store taken between the empty record's
+        /// two steps sweeps the empty record and builds nothing from it.
+        #[tokio::test]
+        async fn a_load_between_the_empty_records_two_steps_sweeps_it_and_builds_nothing() {
+            let fx = fixture(&[]);
+            let (_handle, session) = removed_after_an_unknown_invalidation(&fx).await;
+            let copy = fixture(&[]);
+            let copied = Arc::new(AtomicUsize::new(0));
+            let copying = {
+                let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+                let (from, to) = (
+                    fx.workspace.paths().editor_sessions.clone(),
+                    copy.workspace.paths().editor_sessions.clone(),
+                );
+                let copied = Arc::clone(&copied);
+                stages::observe(move |at, rel, stage| {
+                    if at == root.as_path()
+                        && rel == "v1/documents/a.md.json"
+                        && stage == Stage::Unlink
+                        && copied.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        super::pair_load::copy_tree(&from, &to);
+                    }
+                    Ok(())
+                })
+            };
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(copying);
+            assert_eq!(copied.load(Ordering::SeqCst), 1, "the copy was taken");
+            let copied_record = pair_on_disk(&copy, "a.md")
+                .0
+                .map(|(text, version, _)| (text, version));
+            let registry = Arc::new(DocRegistry::new());
+            load_on_blocking(&registry, &copy.workspace).await;
+            let attached = registry.attach(&copy.workspace, "a.md", "w1", None).await;
+            assert_eq!(
+                (
+                    copied_record,
+                    registry.recovery_notices(),
+                    pair_on_disk(&copy, "a.md"),
+                    matches!(
+                        attached,
+                        Err(AttachError::Workspace(ChanError::NotFound(_)))
+                    )
+                ),
+                (Some((String::new(), 0)), Vec::new(), (None, false), true),
+                "(the copy's record, what the load told, the copy's pair after it, the attach \
+                 not found)"
+            );
+        }
+
+        /// A rebase forced over its record budget is `NotDone`: the slot
+        /// keeps its pair, and the old pair still loads the text it held.
+        #[tokio::test]
+        async fn a_rebase_over_its_budget_leaves_the_old_pair_that_still_loads() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, session) = loaded_over_a_journal(&fx).await;
+            handle
+                .push(2, None, vec![update("c1", json!([6, [0, "?"]]))])
+                .unwrap();
+            {
+                // A baseline far past what a budget of the text's own size
+                // lets a record carry.
+                let mut st = session.lock_state();
+                st.write_budget = st.text.len() as u64;
+                st.baseline.content = "\"".repeat(70_000);
+                st.baseline.content_hash = content_hash(&st.baseline.content);
+            }
+            let stepped = session.persist_record(&fx.workspace).await;
+            assert!(
+                stepped
+                    .as_ref()
+                    .is_err_and(|error| error.contains("write too large")),
+                "{stepped:?}"
+            );
+            assert_eq!(
+                (seen(&session), pair_on_disk(&fx, "a.md")),
+                (
+                    slot_line("recorded", "foreign", Some(2), true, false, false),
+                    (Some(("hello".to_string(), 1, Some(ID.to_string()))), true)
+                ),
+                "(the slot, the pair) after a rebase over its budget"
+            );
+            let loaded = Arc::new(DocRegistry::new())
+                .attach(&fx.workspace, "a.md", "w2", None)
+                .await
+                .map(|handle| handle.session().authority_view().0);
+            assert_eq!(loaded.ok().as_deref(), Some("hello!"));
+        }
+
+        /// A journal of a clean or a removed record's own id, which no
+        /// writer leaves there, is preserved by a verified copy before the
+        /// load sweeps the pair, and told of; the attach opens from the file.
+        #[tokio::test]
+        async fn a_journal_of_a_settled_records_id_is_preserved_by_a_copy_before_the_sweep() {
+            for state in [RecoveryState::Clean, RecoveryState::Removed] {
+                let fx = fixture(&[("a.md", "file text")]);
+                let record = record_of(
+                    "a.md",
+                    "record text",
+                    "record text",
+                    TEXT_WRITE_LIMIT,
+                    state.clone(),
+                );
+                let (journal, _) = journal_of(&record, &["record text!"]);
+                put_pair(&fx, &record, Some(&journal));
+                let registry = Arc::new(DocRegistry::new());
+                let attached = registry
+                    .attach(&fx.workspace, "a.md", "w1", None)
+                    .await
+                    .map(|handle| handle.session().authority_view().0);
+                let copy = fx
+                    .workspace
+                    .paths()
+                    .editor_sessions
+                    .join("unusable/documents/a.md.journal");
+                assert_eq!(
+                    (
+                        attached.ok(),
+                        set_aside(&fx),
+                        std::fs::read(&copy).ok() == Some(journal.clone()),
+                        pair_on_disk(&fx, "a.md"),
+                        registry.recovery_notices().len()
+                    ),
+                    (
+                        Some("file text".to_string()),
+                        vec!["a.md.journal".to_string()],
+                        true,
+                        (None, false),
+                        1
+                    ),
+                    "{state:?}: (served, set aside, the copy holds the journal, the pair, notices)"
+                );
+            }
+        }
+
+        /// That copy not `Done` refuses the load, and the pair is left.
+        #[tokio::test]
+        async fn a_settled_records_own_journal_whose_copy_is_not_done_refuses_the_load() {
+            let fx = fixture(&[("a.md", "file text")]);
+            let record = record_of(
+                "a.md",
+                "record text",
+                "record text",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Clean,
+            );
+            let (journal, _) = journal_of(&record, &["record text!"]);
+            put_pair(&fx, &record, Some(&journal));
+            let (failing, fired) =
+                fail_stage(&fx, Stage::CopyCreate, "unusable/documents/a.md.journal");
+            let attached = Arc::new(DocRegistry::new())
+                .attach(&fx.workspace, "a.md", "w1", None)
+                .await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "the hook fired");
+            assert!(attached.is_err(), "the load went on");
+            assert_eq!(
+                pair_on_disk(&fx, "a.md"),
+                (
+                    Some(("record text".to_string(), 1, Some(ID.to_string()))),
+                    true
+                )
+            );
+        }
+
+        /// A load hands each session the slot's first state: absent for one
+        /// built from its file; recorded at the pair's version over no
+        /// journal for a pair with none, and for a merge whose record the
+        /// load wrote; and, for an attach that swept a clean record whose
+        /// removal was not `Done`, recorded at class none (`NotDone`) or
+        /// unsettled (`Unknown`), a later invalidation's removal issued.
+        /// Every slot over a record with no journal of its id beside it owes
+        /// the removal of whatever is at the journal's name.
+        #[tokio::test]
+        async fn a_load_hands_each_session_its_slots_first_state() {
+            let first_state = |label: &'static str| async move {
+                let fx = fixture(&[(
+                    "a.md",
+                    if label == "merge" {
+                        MERGE_DISK
+                    } else {
+                        "hello"
+                    },
+                )]);
+                let mut failing = None;
+                match label {
+                    "file" => {}
+                    "record alone" => {
+                        let record = record_of(
+                            "a.md",
+                            "helloY",
+                            "hello",
+                            TEXT_WRITE_LIMIT,
+                            RecoveryState::Dirty,
+                        );
+                        put_pair(&fx, &record, None);
+                    }
+                    "merge" => {
+                        put_merge_pair(&fx, "a.md");
+                    }
+                    _ => {
+                        let record =
+                            record_of("a.md", "x", "x", TEXT_WRITE_LIMIT, RecoveryState::Clean);
+                        put_pair(&fx, &record, None);
+                        failing = Some(if label == "sweep not done" {
+                            fail_stage(&fx, Stage::Unlink, "v1/documents/a.md.json")
+                        } else {
+                            fail_stage(&fx, Stage::UnlinkDirSync, "v1/documents")
+                        });
+                    }
+                }
+                let registry = Arc::new(DocRegistry::new());
+                let handle = registry
+                    .attach(&fx.workspace, "a.md", "w1", None)
+                    .await
+                    .expect("the attach builds a session");
+                if let Some((failing, fired)) = failing {
+                    drop(failing);
+                    assert_eq!(fired.load(Ordering::SeqCst), 1, "{label}: the hook fired");
+                }
+                let owed = handle.session().lock_state().recovery_pending;
+                (seen(handle.session()), owed)
+            };
+            let cases = [
+                (
+                    "file",
+                    slot_line("absent", "none", None, false, false, false),
+                    false,
+                ),
+                (
+                    "record alone",
+                    slot_line("recorded", "none", Some(1), false, false, true),
+                    true,
+                ),
+                (
+                    "merge",
+                    slot_line("recorded", "none", Some(3), false, false, true),
+                    true,
+                ),
+                (
+                    "sweep not done",
+                    slot_line("class none", "none", None, true, true, true),
+                    true,
+                ),
+                (
+                    "sweep unknown",
+                    slot_line("unsettled", "none", None, true, true, true),
+                    true,
+                ),
+            ];
+            for (label, slot, owed) in cases {
+                assert_eq!(
+                    first_state(label).await,
+                    (slot, owed),
+                    "{label}: (the slot, a step owed)"
+                );
+            }
+        }
+
+        /// A clean stop, a close for good of a session whose text its flush
+        /// writes and of one in a conflict, each loaded over a journal,
+        /// leaves no journal in the store.
+        #[tokio::test]
+        async fn a_clean_stop_leaves_no_journal_in_the_store() {
+            let fx = fixture(&[("a.md", "hello"), ("b.md", "one disk\n")]);
+            let written = record_of(
+                "a.md",
+                "hello",
+                "hello",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            let (journal, _) = journal_of(&written, &["hello!"]);
+            put_pair(&fx, &written, Some(&journal));
+            let held = record_of(
+                "b.md",
+                "one local\n",
+                "one\n",
+                TEXT_WRITE_LIMIT,
+                conflicted("one\n", "one disk\n", 1),
+            );
+            let (journal, _) = journal_of(&held, &["one local!\n"]);
+            put_pair(&fx, &held, Some(&journal));
+            let (_a, _a_frames) = attach(&fx, "a.md", "w1", None).await;
+            let (_b, _b_frames) = attach(&fx, "b.md", "w1", None).await;
+            assert_eq!(
+                (
+                    journal_file(&fx, "a.md").exists(),
+                    journal_file(&fx, "b.md").exists()
+                ),
+                (true, true),
+                "fixture: each session loaded over its journal"
+            );
+            let closed = fx
+                .registry
+                .close_all_at_shutdown(Some(&fx.workspace), &fx.self_writes, StopKind::Close)
+                .await;
+            let journals: Vec<String> =
+                std::fs::read_dir(fx.workspace.paths().editor_sessions.join("v1/documents"))
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                            .filter(|name| name.ends_with(".journal"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            assert_eq!(
+                (closed.lost, closed.unwritten, journals),
+                (
+                    Vec::<String>::new(),
+                    vec!["b.md".to_string()],
+                    Vec::<String>::new()
+                ),
+                "(lost, closed unwritten, journals left in the store)"
+            );
+        }
+
+        /// Whether `session`'s pair is current, and whether a close would
+        /// judge its text unrecorded, read as the slot's predicates read
+        /// them: the slot held, then the state lock.
+        fn judged(session: &DocSession) -> (bool, bool) {
+            let slot = session
+                .record_slot
+                .try_lock()
+                .expect("no record step holds the slot");
+            let st = session.lock_state();
+            (slot.current(&st), slot.unrecorded(&st))
+        }
+
+        /// A record an older release wrote names no journal id, so no
+        /// journal can extend it: the session an attach loads from it is
+        /// recorded at the head, and a close counts its text as recorded,
+        /// but its pair is not current. The flusher's tick rebases it once,
+        /// the same text at the same version under a new id; the pair is
+        /// then current, and a further tick touches nothing in the store.
+        #[tokio::test]
+        async fn a_record_that_names_no_journal_is_rebased_once_under_a_new_id() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let mut record = record_of(
+                "a.md",
+                "helloY",
+                "hello",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            record.journal = None;
+            put_pair(&fx, &record, None);
+            let handle = fx
+                .registry
+                .attach(&fx.workspace, "a.md", "w1", None)
+                .await
+                .expect("the record attaches");
+            let session = Arc::clone(handle.session());
+            let (current_at_load, unrecorded_at_load) = judged(&session);
+            assert_eq!(
+                (
+                    seen(&session),
+                    unrecorded_at_load,
+                    session.lock_state().recovery_pending
+                ),
+                (
+                    slot_line("recorded", "none", Some(1), false, false, true),
+                    false,
+                    true
+                ),
+                "(the slot, a close counts the text unrecorded, a step owed) after the load"
+            );
+            session.persist_pending_recovery(&fx.workspace).await;
+            let (record, journal) = pair_on_disk(&fx, "a.md");
+            let (text, version, id) = record.expect("a record is at its name");
+            assert_eq!(
+                (text.as_str(), version, id.is_some(), journal),
+                ("helloY", 1, true, false),
+                "the record names an id after the tick: (text, version, names an id, a journal)"
+            );
+            assert_eq!(
+                (current_at_load, judged(&session), seen(&session)),
+                (
+                    false,
+                    (true, false),
+                    slot_line("recorded", "none", Some(1), false, false, false)
+                ),
+                "(current at the load, (current, unrecorded) after the tick, the slot)"
+            );
+            session.lock_state().recovery_pending = true;
+            let (counting, reached) = count_stages(&fx);
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(counting);
+            assert_eq!(
+                (reached.load(Ordering::SeqCst), pair_on_disk(&fx, "a.md").0),
+                (0, Some((text, version, id))),
+                "(the stages a further tick reached, the record after it)"
+            );
+        }
+
+        /// An open that keeps a gone file's text as a draft, whose removal
+        /// of the record once the draft is proven answers `Unknown`, may
+        /// have removed the record: the session it builds in conflict starts
+        /// with its slot unsettled, no version and a removal issued, and is
+        /// unrecorded until the flusher's tick rebases its text, at its
+        /// version, under a new id.
+        #[tokio::test]
+        async fn an_open_whose_draft_is_not_finished_starts_unsettled_until_the_tick_rebases() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let record = record_of(
+                "a.md",
+                "helloY",
+                "hello",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            put_pair(&fx, &record, None);
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            let (failing, fired) = fail_stage(&fx, Stage::UnlinkDirSync, "v1/documents");
+            load_on_blocking(&fx.registry, &fx.workspace).await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "the hook fired");
+            let session = fx
+                .registry
+                .get("a.md")
+                .expect("the open builds the session");
+            assert_eq!(
+                (
+                    seen(&session),
+                    judged(&session).1,
+                    session.lock_state().recovery_pending
+                ),
+                (
+                    slot_line("unsettled", "none", None, false, true, true),
+                    true,
+                    true
+                ),
+                "(the slot, unrecorded, a step owed) after the open"
+            );
+            let in_conflict = matches!(
+                session.lock_state().session_state,
+                SessionState::Conflicted(_)
+            );
+            assert!(in_conflict, "the session holds the text in conflict");
+            session.persist_pending_recovery(&fx.workspace).await;
+            let (record, journal) = pair_on_disk(&fx, "a.md");
+            let (text, version, id) = record.expect("a record is at its name");
+            assert_eq!(
+                (
+                    (
+                        text.as_str(),
+                        version,
+                        id.is_some_and(|id| id != ID),
+                        journal
+                    ),
+                    seen(&session),
+                    judged(&session).1
+                ),
+                (
+                    ("helloY", 1, true, false),
+                    slot_line("recorded", "none", Some(1), false, false, false),
+                    false
+                ),
+                "((the record's text, version, a new id, a journal), the slot, unrecorded) \
+                 after the tick"
+            );
+        }
+
+        /// A load whose removal of a void journal beside a usable record
+        /// fails still builds the session, and its slot owes that removal:
+        /// the journal is at its name after the load, the flusher's first
+        /// tick removes it, and the record stays as it was.
+        #[tokio::test]
+        async fn a_void_journal_the_load_could_not_remove_goes_at_the_first_tick() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let record = record_of(
+                "a.md",
+                "helloY",
+                "hello",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            let void = journal::start(&journal::new_id(), 1).unwrap();
+            put_pair(&fx, &record, Some(&void));
+            let (failing, fired) = fail_stage(&fx, Stage::Unlink, "v1/documents/a.md.journal");
+            let handle = fx
+                .registry
+                .attach(&fx.workspace, "a.md", "w1", None)
+                .await
+                .expect("the pair attaches");
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "the hook fired");
+            let session = Arc::clone(handle.session());
+            let the_record = Some(("helloY".to_string(), 1, Some(ID.to_string())));
+            assert_eq!(
+                pair_on_disk(&fx, "a.md"),
+                (the_record.clone(), true),
+                "(the record, the journal) after the load"
+            );
+            let at_load = seen(&session);
+            session.persist_pending_recovery(&fx.workspace).await;
+            assert_eq!(
+                pair_on_disk(&fx, "a.md"),
+                (the_record, false),
+                "the journal is gone after one tick: (the record, the journal)"
+            );
+            assert_eq!(
+                (at_load, seen(&session)),
+                (
+                    slot_line("recorded", "none", Some(1), false, false, true),
+                    slot_line("recorded", "none", Some(1), false, false, false)
+                ),
+                "(the slot at the load, after the tick)"
+            );
+        }
+    }
+
+    // ---- what a close and a removal's hold judge a session by -------------
+
+    mod unrecorded {
+        use super::*;
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+
+        /// Fail the reaches of `stage` named `rel` in `fx`'s record store,
+        /// every one where `every` says so and else the first, counting them.
+        fn failing(
+            fx: &Fixture,
+            stage: Stage,
+            rel: &'static str,
+            every: bool,
+        ) -> (stages::Observing, Arc<AtomicUsize>) {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let fired = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&fired);
+            let observing = stages::observe(move |at, named, reached| {
+                if at == root.as_path()
+                    && named == rel
+                    && reached == stage
+                    && (counted.fetch_add(1, Ordering::SeqCst) == 0 || every)
+                {
+                    return Err(std::io::Error::other("injected failure"));
+                }
+                Ok(())
+            });
+            (observing, fired)
+        }
+
+        /// What the store holds of a session's unwritten text, one row each.
+        #[derive(Clone, Copy, Debug)]
+        enum Row {
+            /// Recorded and settled at the head.
+            SettledAtHead,
+            /// Unsettled by a rebase that was not `Done`, over a pair that
+            /// held the head.
+            RebaseNotDoneOverTheHead,
+            /// Absent.
+            Absent,
+            /// Behind the head.
+            BehindTheHead,
+            /// Unsettled by an `Unknown` invalidation, the session unwritten
+            /// again since.
+            UnwrittenAgainAfterAnUnknownInvalidation,
+        }
+
+        const RECORD: &str = "v1/documents/a.md.json";
+
+        /// A session of `a.md` (`hello` on disk) in `fx` left as `row`
+        /// says, in a conflict so that no flush writes its text, with its
+        /// frames, and the failure that keeps the record steps of the close
+        /// or the hold that follows from being `Done`.
+        async fn row_fixture(
+            fx: &Fixture,
+            row: Row,
+        ) -> (
+            DocAttachHandle,
+            mpsc::UnboundedReceiver<String>,
+            Option<(stages::Observing, Arc<AtomicUsize>)>,
+        ) {
+            let (handle, frames) = attach(fx, "a.md", "w1", None).await;
+            let session = Arc::clone(handle.session());
+            handle
+                .push(0, None, vec![update("c1", json!([5, [0, "Y"]]))])
+                .unwrap();
+            let conflict = || {
+                let stat = fx.workspace.stat("a.md").unwrap();
+                session.test_force_conflict("hello disk".to_string(), &stat);
+            };
+            let failure = match row {
+                Row::SettledAtHead => {
+                    conflict();
+                    session.persist_pending_recovery(&fx.workspace).await;
+                    None
+                }
+                Row::RebaseNotDoneOverTheHead => {
+                    conflict();
+                    session.persist_pending_recovery(&fx.workspace).await;
+                    Some(failing(fx, Stage::PublishEnd, RECORD, true))
+                }
+                Row::Absent => {
+                    conflict();
+                    Some(failing(fx, Stage::PublishStart, RECORD, true))
+                }
+                Row::BehindTheHead => {
+                    conflict();
+                    session.persist_pending_recovery(&fx.workspace).await;
+                    session.apply_replace("$test", "helloYZ").unwrap();
+                    Some(failing(fx, Stage::PublishStart, RECORD, true))
+                }
+                Row::UnwrittenAgainAfterAnUnknownInvalidation => {
+                    session.persist_pending_recovery(&fx.workspace).await;
+                    let (once, fired) = failing(fx, Stage::UnlinkDirSync, "v1/documents", false);
+                    assert!(
+                        flush_session(&session, &fx.workspace, &fx.self_writes).await,
+                        "fixture: the flush wrote the file"
+                    );
+                    drop(once);
+                    assert_eq!(fired.load(Ordering::SeqCst), 1, "fixture: the hook fired");
+                    // A conflict at the same version: unwritten again.
+                    let version = session.lock_state().version;
+                    conflict();
+                    assert_eq!(
+                        session.lock_state().version,
+                        version,
+                        "fixture: same version"
+                    );
+                    Some(failing(fx, Stage::PublishStart, RECORD, true))
+                }
+            };
+            let st = session.lock_state();
+            assert!(st.session_state.is_dirty(), "fixture: {row:?}: unwritten");
+            drop(st);
+            (handle, frames, failure)
+        }
+
+        /// Each row of what a session's unwritten text counts as is judged
+        /// alike by a close, which keeps an unrecorded session and closes
+        /// a recorded one, and by a removal's hold, which names an
+        /// unrecorded one: recorded where the store holds the head, in the
+        /// form a rebase not `Done` left or the one before; unrecorded
+        /// where it holds nothing, an older head, or nothing known since an
+        /// invalidation.
+        #[tokio::test]
+        async fn a_close_and_a_removals_hold_judge_unwritten_text_alike() {
+            for (row, unrecorded) in [
+                (Row::SettledAtHead, false),
+                (Row::RebaseNotDoneOverTheHead, false),
+                (Row::Absent, true),
+                (Row::BehindTheHead, true),
+                (Row::UnwrittenAgainAfterAnUnknownInvalidation, true),
+            ] {
+                let mut judged = Vec::new();
+                for by_close in [true, false] {
+                    let fx = fixture(&[("a.md", "hello")]);
+                    let (handle, _frames, failure) = row_fixture(&fx, row).await;
+                    let named = if by_close {
+                        let closed = fx
+                            .registry
+                            .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+                            .await;
+                        match (closed.kept.as_slice(), closed.unwritten.as_slice()) {
+                            ([kept], []) if kept == "a.md" => true,
+                            ([], [unwritten]) if unwritten == "a.md" => false,
+                            other => panic!("{row:?}: the close answered {other:?}"),
+                        }
+                    } else {
+                        let named = fx
+                            .registry
+                            .flush_and_record_all(Some(&fx.workspace), &fx.self_writes)
+                            .await;
+                        named == vec!["a.md".to_string()]
+                    };
+                    if let Some((failing, fired)) = failure {
+                        drop(failing);
+                        assert!(fired.load(Ordering::SeqCst) > 0, "{row:?}: the hook fired");
+                    }
+                    drop(handle);
+                    judged.push(named);
+                }
+                assert_eq!(
+                    judged,
+                    vec![unrecorded, unrecorded],
+                    "{row:?}: unrecorded as (a close, a removal's hold) judge it"
+                );
+            }
+        }
+
+        /// The three ends of a close over a session whose unwritten text is
+        /// unrecorded: a close that keeps (`Keep`) keeps it open with its
+        /// page; a close for good and an exit let it go as lost and tell its
+        /// page so, and only the close for good says `closed`.
+        #[tokio::test]
+        async fn the_three_ends_of_a_close_over_unwritten_unrecorded_text() {
+            for end in [CloseEnd::Keep, CloseEnd::ForGood, CloseEnd::Exit] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (handle, mut frames, failure) = row_fixture(&fx, Row::Absent).await;
+                drain(&mut frames);
+                let closed = match end {
+                    CloseEnd::Keep => {
+                        fx.registry
+                            .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+                            .await
+                    }
+                    CloseEnd::ForGood => {
+                        fx.registry
+                            .close_all_at_shutdown(
+                                Some(&fx.workspace),
+                                &fx.self_writes,
+                                StopKind::Close,
+                            )
+                            .await
+                    }
+                    CloseEnd::Exit => {
+                        fx.registry
+                            .close_all_at_shutdown(
+                                Some(&fx.workspace),
+                                &fx.self_writes,
+                                StopKind::Exit,
+                            )
+                            .await
+                    }
+                };
+                drop(failure);
+                let seen = drain(&mut frames);
+                let told: Vec<String> = seen
+                    .iter()
+                    .filter_map(|frame| frame["error"].as_str().map(str::to_string))
+                    .collect();
+                let said_closed = seen.iter().any(|frame| frame["type"] == "closed");
+                let open = fx.registry.get("a.md").is_some();
+                let expected = match end {
+                    CloseEnd::Keep => (vec!["a.md".to_string()], Vec::new(), None, false, true),
+                    CloseEnd::ForGood => (
+                        Vec::new(),
+                        vec!["a.md".to_string()],
+                        Some(LOST_UNWRITTEN_ERROR),
+                        true,
+                        false,
+                    ),
+                    CloseEnd::Exit => (
+                        Vec::new(),
+                        vec!["a.md".to_string()],
+                        Some(LOST_AT_EXIT_ERROR),
+                        false,
+                        false,
+                    ),
+                };
+                let loss_told = expected
+                    .2
+                    .filter(|error| told.iter().any(|told| told == error));
+                assert_eq!(
+                    (closed.kept, closed.lost, loss_told, said_closed, open),
+                    expected,
+                    "{end:?}: (kept, lost, the loss told, `closed` said, still open); told {told:?}"
+                );
+                drop(handle);
             }
         }
     }
