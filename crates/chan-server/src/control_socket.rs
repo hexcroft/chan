@@ -7736,7 +7736,17 @@ mod tests {
         mode(&records, 0o555);
         let privileged = std::fs::write(root.join("probe"), b"").is_ok()
             || std::fs::write(records.join("probe"), b"").is_ok();
-        doc.push(0, None, edit(5, " unkept")).unwrap();
+        doc.push(
+            match state.try_workspace() {
+                Ok(ref workspace) => Ok(workspace),
+                Err(e) => Err(e),
+            },
+            0,
+            None,
+            edit(5, " unkept"),
+        )
+        .await
+        .unwrap();
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(20),
             handle_unserve(
@@ -7753,7 +7763,17 @@ mod tests {
             .doc_sessions
             .get("note.md")
             .map(|session| session.http_read_view().content);
-        let pushed = doc.push(1, None, edit(12, "!"));
+        let pushed = doc
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                1,
+                None,
+                edit(12, "!"),
+            )
+            .await;
         mode(&root, 0o755);
         mode(&records, 0o755);
         app.tasks.shutdown().await;
@@ -7827,6 +7847,10 @@ mod tests {
         let privileged = std::fs::write(root.join("probe"), b"").is_ok()
             || std::fs::write(records.join("probe"), b"").is_ok();
         doc.push(
+            match state.try_workspace() {
+                Ok(ref workspace) => Ok(workspace),
+                Err(e) => Err(e),
+            },
             0,
             None,
             vec![crate::doc_sessions::changes::UpdateJson {
@@ -7834,6 +7858,7 @@ mod tests {
                 changes: serde_json::from_value(serde_json::json!([5, [0, " unkept"]])).unwrap(),
             }],
         )
+        .await
         .unwrap();
         let answer = tokio::time::timeout(
             std::time::Duration::from_secs(20),
