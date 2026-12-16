@@ -343,8 +343,9 @@ pub(crate) fn discard_labeled(
 /// does at the target, the stage, the copy into it, the publications and the
 /// syncs, goes through that handle, so an ancestor swapped for a link after
 /// the facade resolved the target sends nothing through the link. Before
-/// the draft is retired the parent is opened the same way once more, and
-/// the directory it reaches must be the one the promotion worked in. The
+/// the draft is retired the parent is opened the same way once more: the
+/// facade's root path must still name the root handle it opens from, and
+/// the directory reached must be the one the promotion worked in. The
 /// absolute path is carried for messages and for the refusal of a target
 /// inside the draft, and is never opened.
 pub struct PromotionTarget {
@@ -357,11 +358,14 @@ pub struct PromotionTarget {
 impl PromotionTarget {
     /// The target `rel`, a validated path relative to a facade's root, at
     /// the absolute path `abs`. `open` opens a directory relative to the
-    /// root through the facade's capability, `.` naming the root itself. The
-    /// directory that holds the target's parent is opened with it, and the
-    /// parent's own name inside that without following a link; a parent
-    /// that is the root is opened by `open` alone. That is done now, and
-    /// again for the last check.
+    /// root through the facade's capability, `.` naming the root itself,
+    /// and first looks that the root's path still names the root handle it
+    /// opens from, failing with [`no_replace::moved`] when another writer
+    /// moved or replaced the root. The directory that holds the target's
+    /// parent is opened with it, and the parent's own name inside that
+    /// without following a link; a parent that is the root is opened by
+    /// `open` alone. That is done now, where a moved root is a write
+    /// conflict, and again for the last check.
     pub(crate) fn resolve(
         abs: PathBuf,
         rel: &Path,
@@ -399,6 +403,9 @@ impl PromotionTarget {
                     "target parent {} is not a directory",
                     parent_abs.display()
                 )),
+                _ if no_replace::was_moved(&error) => ChanError::WriteConflict {
+                    current_mtime_ns: None,
+                },
                 _ => ChanError::io_with_context(
                     error,
                     format!("failed to open target parent {}", parent_abs.display()),
@@ -421,7 +428,8 @@ impl PromotionTarget {
 
 /// Promote a draft into the workspace root with explicit no-clobber
 /// semantics. The root is opened as a capability, and the target's parent
-/// is resolved through it as a workspace facade resolves one.
+/// is resolved through it as a workspace facade resolves one, each time
+/// after a look that `workspace_root` still names that capability.
 pub fn promote(
     drafts_dir: &Path,
     workspace_root: &Path,
@@ -442,8 +450,11 @@ pub fn promote(
                 format!("failed to open workspace root {}", workspace_root.display()),
             )
         })?;
-    let target =
-        PromotionTarget::resolve(target_abs, &target_rel_path, move |rel| root.open_dir(rel))?;
+    let root_path = workspace_root.to_path_buf();
+    let target = PromotionTarget::resolve(target_abs, &target_rel_path, move |rel| {
+        crate::rooted_fs::RootedFs::ensure_path_names_root(&root_path, &root)?;
+        root.open_dir(rel)
+    })?;
     promote_scanned(scan, &target, &target_rel_str)
 }
 
@@ -2566,6 +2577,42 @@ mod tests {
                     tree(&[("sub", "/")]),
                     "{target}: what was placed is taken back"
                 );
+                fx.assert_nothing_staged(target);
+            }
+        }
+
+        /// The workspace root is renamed aside and a new empty directory
+        /// takes its path after the target was resolved, before anything is
+        /// staged. The promotion works through the handle it resolved, in
+        /// the moved tree, and its last check finds the root's path naming
+        /// another directory: the promotion is a write conflict, what it
+        /// placed is taken back from the moved tree, nothing reaches the new
+        /// directory, and the draft is kept.
+        #[test]
+        fn a_promotion_whose_root_is_replaced_before_staging_keeps_the_draft() {
+            for (target, files) in SHAPES {
+                let fx = Fixture::new(files);
+                fs::create_dir(fx.at("notes/sub")).unwrap();
+                let moved = fx.tmp.path().join("moved");
+                let swapped = at_step(
+                    steps::Step::Resolved,
+                    replace_directory(fx.workspace.clone(), moved.clone()),
+                );
+
+                let result = fx.promote(target);
+
+                assert!(swapped.get(), "{target}: the other writer never acted");
+                fx.assert_draft_kept(files, target);
+                match result {
+                    Ok(report) => panic!("{target}: the promotion finished: {report:?}"),
+                    Err(error) => assert_conflict(&error, target),
+                }
+                assert_eq!(
+                    snapshot(&moved),
+                    tree(&[("notes/sub", "/")]),
+                    "{target}: what was placed is taken back"
+                );
+                assert_eq!(snapshot(&fx.workspace), tree(&[]), "{target}: new root");
                 fx.assert_nothing_staged(target);
             }
         }

@@ -906,35 +906,41 @@ impl RootedFs {
         }
     }
 
-    /// Whether the root path names `dir` now, by a look at the path that
-    /// does not follow a final link: the root handle a write resolved at its
-    /// start, compared with that handle itself and not with the one this
-    /// root holds now, which [`revalidate`](Self::revalidate) can replace
-    /// while the write still goes through the old one. Unix looks at the
-    /// path itself (`lstat`); Windows looks at the final name in the opened
+    /// Whether the root path names `dir` now
+    /// ([`path_names_root`](Self::path_names_root)): the root handle a
+    /// write resolved at its start, compared with that handle itself and not
+    /// with the one this root holds now, which
+    /// [`revalidate`](Self::revalidate) can replace while the write still
+    /// goes through the old one.
+    fn root_path_names(&self, dir: &cap_std::fs::Dir) -> Result<bool> {
+        Self::path_names_root(&self.root_path, dir)
+    }
+
+    /// Whether `root_path` names the directory handle `root` now, by a look
+    /// at the path that does not follow a final link. Unix looks at the path
+    /// itself (`lstat`); Windows looks at the final name in the opened
     /// parent, and a path with no final name there (a drive root) cannot be
     /// renamed or replaced and names its directory. A look that fails is
     /// the root's error ([`root_error`]).
-    fn root_path_names(&self, dir: &cap_std::fs::Dir) -> Result<bool> {
+    fn path_names_root(root_path: &std::path::Path, root: &cap_std::fs::Dir) -> Result<bool> {
         #[cfg(unix)]
         {
             use cap_std::fs::MetadataExt as _;
             use std::os::unix::fs::MetadataExt as _;
 
-            let looked = std::fs::symlink_metadata(&self.root_path)
-                .map_err(|error| root_error(&self.root_path, &error))?;
+            let looked = std::fs::symlink_metadata(root_path)
+                .map_err(|error| root_error(root_path, &error))?;
             if !looked.file_type().is_dir() {
                 return Ok(false);
             }
-            let held = dir
+            let held = root
                 .dir_metadata()
-                .map_err(|error| root_error(&self.root_path, &error))?;
+                .map_err(|error| root_error(root_path, &error))?;
             Ok((looked.dev(), looked.ino()) == (held.dev(), held.ino()))
         }
         #[cfg(windows)]
         {
-            let (Some(parent), Some(leaf)) = (self.root_path.parent(), self.root_path.file_name())
-            else {
+            let (Some(parent), Some(leaf)) = (root_path.parent(), root_path.file_name()) else {
                 return Ok(true);
             };
             let parent = if parent.as_os_str().is_empty() {
@@ -943,18 +949,36 @@ impl RootedFs {
                 parent
             };
             let parent = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
-                .map_err(|error| root_error(&self.root_path, &error))?;
+                .map_err(|error| root_error(root_path, &error))?;
             let named = crate::file_identity::dir_at(&parent, leaf)
-                .map_err(|error| root_error(&self.root_path, &error))?;
-            let held = crate::file_identity::dir_node(dir)
-                .map_err(|error| root_error(&self.root_path, &error))?;
+                .map_err(|error| root_error(root_path, &error))?;
+            let held = crate::file_identity::dir_node(root)
+                .map_err(|error| root_error(root_path, &error))?;
             Ok(named == Some(held))
         }
         #[cfg(not(any(unix, windows)))]
         {
             // No identity to compare, as `fs_ops::same_dir` has none here.
-            let _ = dir;
+            let _ = (root_path, root);
             Ok(true)
+        }
+    }
+
+    /// The look of [`path_names_root`](Self::path_names_root) for an opener
+    /// that answers `std::io::Error`, such as the one a facade gives
+    /// [`crate::drafts::PromotionTarget::resolve`]: `Ok` while `root_path`
+    /// names `root`; [`crate::no_replace::moved`] naming `root_path` while
+    /// it names another directory or anything else, since another writer
+    /// moved or replaced the root; and a look that fails, the root error's
+    /// message as `ErrorKind::Other`.
+    pub(crate) fn ensure_path_names_root(
+        root_path: &std::path::Path,
+        root: &cap_std::fs::Dir,
+    ) -> std::io::Result<()> {
+        match Self::path_names_root(root_path, root) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(crate::no_replace::moved(root_path.to_path_buf())),
+            Err(error) => Err(std::io::Error::other(error.to_string())),
         }
     }
 

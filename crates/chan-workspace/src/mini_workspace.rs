@@ -463,7 +463,8 @@ impl MiniWorkspace {
     /// this is deliberately stricter than the workspace promote lane. The
     /// target's parent must exist, and is opened here from the capability
     /// root's handle, which the promotion works through and opens again
-    /// before the draft is retired; the leaf may be missing, and an
+    /// before the draft is retired, each time after a look that the root's
+    /// path still names that handle; the leaf may be missing, and an
     /// existing leaf is left to the no-clobber and merge semantics to
     /// judge.
     ///
@@ -493,7 +494,11 @@ impl MiniWorkspace {
             }
         }
         let abs = self.fs.canonical_root().join(&rel_path);
-        let target = PromotionTarget::resolve(abs, &rel_path, move |parent| dir.open_dir(parent))?;
+        let root_path = self.fs.root().to_path_buf();
+        let target = PromotionTarget::resolve(abs, &rel_path, move |parent| {
+            RootedFs::ensure_path_names_root(&root_path, &dir)?;
+            dir.open_dir(parent)
+        })?;
         Ok((rel, target))
     }
 
@@ -1551,6 +1556,72 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(names_below(outside.path()), ["notes", "notes/sub"]);
+    }
+
+    /// A facade over a root that is not `/`, whose root is renamed aside
+    /// and replaced by a new empty directory, before the facade resolves the
+    /// target or after it did and before the promotion stages anything. The
+    /// facade's handle still reaches the moved tree, but the root's path
+    /// names another directory: the promotion is a write conflict, the
+    /// moved tree holds nothing it made, nothing reaches the new directory,
+    /// and the draft is kept.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_keeps_the_draft_when_the_root_is_replaced() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        for before_resolution in [true, false] {
+            let case = format!("before resolution {before_resolution}");
+            let base = tempfile::tempdir().unwrap();
+            let root = base.path().join("root");
+            stdfs::create_dir_all(root.join("home/user/notes/sub")).unwrap();
+            let mini = MiniWorkspace::open(&root, &root.join("home/user"), 1 << 20).unwrap();
+            let store = crate::draft_store::DraftStore::open(&base.path().join("state")).unwrap();
+            store.create_draft("untitled", "draft.md", "mine").unwrap();
+            let moved = base.path().join("moved");
+            let swapped = Rc::new(Cell::new(false));
+            let swap = {
+                let (root, moved, swapped) = (root.clone(), moved.clone(), Rc::clone(&swapped));
+                move || {
+                    swapped.set(true);
+                    stdfs::rename(&root, moved)?;
+                    stdfs::create_dir(root)
+                }
+            };
+            if before_resolution {
+                swap().unwrap();
+            } else {
+                crate::drafts::steps::at(crate::drafts::steps::Step::Resolved, swap);
+            }
+
+            let result = mini
+                .resolve_write_target("home/user/notes/sub/note.md")
+                .and_then(|(rel, target)| store.promote_to("untitled", &target, &rel));
+
+            assert!(swapped.get(), "{case}: the other writer never acted");
+            assert!(
+                matches!(result, Err(ChanError::WriteConflict { .. })),
+                "{case}: {result:?}"
+            );
+            let draft = store.drafts_dir().join("untitled");
+            assert_eq!(names_below(&draft), ["draft.md"], "{case}: draft");
+            assert_eq!(
+                stdfs::read_to_string(draft.join("draft.md")).unwrap(),
+                "mine"
+            );
+            assert_eq!(
+                names_below(&moved),
+                [
+                    "home",
+                    "home/user",
+                    "home/user/notes",
+                    "home/user/notes/sub"
+                ],
+                "{case}: moved root"
+            );
+            assert_eq!(names_below(&root), Vec::<String>::new(), "{case}: new root");
+        }
     }
 
     #[test]

@@ -3339,7 +3339,12 @@ impl Workspace {
     /// target's parent is opened from the workspace's root handle, so a
     /// link that leaves the root is refused as every workspace operation
     /// refuses one, and the promotion works only through that handle; it is
-    /// opened from the root handle again before the draft is retired.
+    /// opened from the root handle again before the draft is retired. Each
+    /// opening first looks that the root path still names that handle, so
+    /// a root moved or replaced meanwhile keeps the draft and takes back
+    /// what was placed. A promotion that fails answers the root's loss
+    /// first, as a write does; with the root in place, a root path that
+    /// names another directory than the handle is the write conflict.
     pub fn promote_draft(
         &self,
         name: &str,
@@ -3370,11 +3375,19 @@ impl Workspace {
         };
         let (effective_rel, effective_abs) = self.resolve_write_target(&effective_rel)?;
         let (root, rel_path) = self.fs.resolve_io(&effective_rel)?;
-        let target = drafts::PromotionTarget::resolve(effective_abs, &rel_path, move |rel| {
+        let root_path = self.root().to_path_buf();
+        drafts::PromotionTarget::resolve(effective_abs, &rel_path, move |rel| {
+            RootedFs::ensure_path_names_root(&root_path, &root)?;
             root.open_dir(rel)
-        })?;
-        self.draft_store()?
-            .promote_to(name, &target, &effective_rel)
+        })
+        .and_then(|target| {
+            self.draft_store()?
+                .promote_to(name, &target, &effective_rel)
+        })
+        .map_err(|error| match self.ensure_root_available() {
+            Err(lost) => lost,
+            Ok(()) => error,
+        })
     }
 
     /// Pick the smallest unused `untitled-N` name under the drafts
@@ -11391,6 +11404,125 @@ mod tests {
             names_below(&root.path().join("moved")),
             Vec::<String>::new()
         );
+    }
+
+    /// Another program renames the workspace root `root` to `moved` and,
+    /// with `replace`, makes a new empty directory at the root's path. The
+    /// hook raises `swapped` when it runs.
+    #[cfg(unix)]
+    fn move_root(
+        root: &std::path::Path,
+        moved: &std::path::Path,
+        replace: bool,
+        swapped: &std::rc::Rc<std::cell::Cell<bool>>,
+    ) -> impl FnOnce() -> std::io::Result<()> {
+        let (root, moved) = (root.to_path_buf(), moved.to_path_buf());
+        let swapped = std::rc::Rc::clone(swapped);
+        move || {
+            swapped.set(true);
+            std::fs::rename(&root, moved)?;
+            if replace {
+                std::fs::create_dir(root)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// The workspace root is renamed aside and a new empty directory takes
+    /// its path after the promotion resolved its target, before anything is
+    /// staged or once the promotion published, for a target at the root's
+    /// top and a nested one, a single file and a directory. The promotion
+    /// works through the root handle it resolved, in the moved tree, and its
+    /// last check finds the root's path naming another directory: what was
+    /// placed is taken back from the moved tree, nothing reaches the new
+    /// directory, the draft is kept, and the answer is the root's loss.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_whose_root_is_replaced_keeps_the_draft_and_answers_the_root_missing() {
+        for target in ["report.md", "notes/sub/report.md"] {
+            for companion in [false, true] {
+                for before_staging in [true, false] {
+                    let case =
+                        format!("{target}, companion {companion}, before staging {before_staging}");
+                    let (_cfg, _root, workspace) = fixture();
+                    let root = workspace.root().to_path_buf();
+                    std::fs::create_dir_all(root.join("notes/sub")).unwrap();
+                    let draft = if companion {
+                        draft_with_companion(&workspace)
+                    } else {
+                        let draft = workspace.create_draft_dir("untitled").unwrap();
+                        std::fs::write(draft.abs.join("draft.md"), "mine").unwrap();
+                        draft
+                    };
+                    let kept = names_below(&draft.abs);
+                    let before = names_below(&root);
+                    let aside = TempDir::new().unwrap();
+                    let moved = aside.path().join("moved");
+                    let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let swap = move_root(&root, &moved, true, &swapped);
+                    if before_staging {
+                        drafts::steps::at(drafts::steps::Step::Resolved, swap);
+                    } else {
+                        crate::no_replace::hooks::at(
+                            crate::no_replace::hooks::Point::Promoted,
+                            swap,
+                        );
+                    }
+
+                    let result = workspace.promote_draft("untitled", target);
+
+                    assert!(swapped.get(), "{case}: the other writer never acted");
+                    assert!(
+                        matches!(&result, Err(ChanError::WorkspaceRootMissing(path)) if *path == root),
+                        "{case}: {result:?}"
+                    );
+                    assert!(draft.abs.is_dir(), "{case}: the draft was retired");
+                    assert_eq!(names_below(&draft.abs), kept, "{case}: draft");
+                    assert_eq!(
+                        std::fs::read_to_string(draft.abs.join("draft.md")).unwrap(),
+                        "mine",
+                        "{case}: draft text"
+                    );
+                    assert_eq!(names_below(&moved), before, "{case}: moved root");
+                    assert_eq!(names_below(&root), Vec::<String>::new(), "{case}: new root");
+                }
+            }
+        }
+    }
+
+    /// The workspace root is moved away once the promotion published, and
+    /// nothing takes its path: what was placed is taken back from the moved
+    /// tree, the draft is kept, and the answer is the root's loss.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_whose_root_is_moved_away_keeps_the_draft_and_answers_the_root_missing() {
+        let (_cfg, _root, workspace) = fixture();
+        let root = workspace.root().to_path_buf();
+        std::fs::create_dir_all(root.join("notes/sub")).unwrap();
+        let draft = draft_with_companion(&workspace);
+        let before = names_below(&root);
+        let aside = TempDir::new().unwrap();
+        let moved = aside.path().join("moved");
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        crate::no_replace::hooks::at(
+            crate::no_replace::hooks::Point::Promoted,
+            move_root(&root, &moved, false, &swapped),
+        );
+
+        let result = workspace.promote_draft("untitled", "notes/sub/report.md");
+
+        assert!(swapped.get(), "the other writer never acted");
+        assert!(
+            matches!(&result, Err(ChanError::WorkspaceRootMissing(path)) if *path == root),
+            "{result:?}"
+        );
+        assert!(draft.abs.is_dir(), "the draft was retired");
+        assert_eq!(
+            names_below(&draft.abs),
+            [".chan-draft-id", "draft.md", "image.png"]
+        );
+        assert_eq!(names_below(&moved), before, "moved root");
+        assert!(!root.exists(), "something took the root's path");
     }
 
     #[test]
