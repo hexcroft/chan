@@ -373,6 +373,21 @@ impl RootedFs {
         Ok(())
     }
 
+    /// The root a [`fs_ops::climb`] from a directory under it stops at: the
+    /// device and inode this root keeps and
+    /// [`ensure_root_available`](Self::ensure_root_available) compares, as
+    /// the root handle holds them now. Off Unix it carries nothing.
+    pub(crate) fn climb_top(&self) -> fs_ops::ClimbTop {
+        #[cfg(unix)]
+        let (dev, ino) = self.root.read().unwrap_or_else(|e| e.into_inner()).identity;
+        fs_ops::ClimbTop {
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        }
+    }
+
     /// Canonical root as the live handle resolved it. Owned rather than
     /// borrowed: a remount can replace it, so there is no stable reference
     /// to hand out.
@@ -757,7 +772,7 @@ impl RootedFs {
     where
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
-        self.write_atomic_stream_reported(rel, kind, publication, feed)
+        self.write_atomic_stream_reported(rel, kind, publication, fs_ops::Durability::Folder, feed)
             .map_err(|failure| failure.error)
     }
 
@@ -766,12 +781,14 @@ impl RootedFs {
     /// the gates, the preflight and everything up to the publication call
     /// are [`fs_ops::Published::No`]; the call answers for itself; the
     /// root's check and the final stat after it are
-    /// [`fs_ops::Published::Unknown`].
+    /// [`fs_ops::Published::Unknown`]. `durability` says what is synced
+    /// after the file's folder.
     fn write_atomic_stream_reported<F>(
         &self,
         rel: &str,
         kind: AtomicWriteKind,
         publication: fs_ops::Publication,
+        durability: fs_ops::Durability,
         feed: F,
     ) -> std::result::Result<FileStat, fs_ops::WriteFailure>
     where
@@ -799,6 +816,7 @@ impl RootedFs {
             policy.limit,
             policy.validate_utf8,
             publication,
+            durability,
             &self.root_look(),
             feed,
         )
@@ -1319,9 +1337,15 @@ impl RootedFs {
         expected_disk: Option<&str>,
         content: &str,
     ) -> Result<()> {
-        self.write_text_if_unchanged_reported(rel, expected_mtime_ns, expected_disk, content)
-            .map(|_| ())
-            .map_err(|failure| failure.error)
+        self.write_text_if_unchanged_as(
+            rel,
+            expected_mtime_ns,
+            expected_disk,
+            content,
+            fs_ops::Durability::Folder,
+        )
+        .map(|_| ())
+        .map_err(|failure| failure.error)
     }
 
     /// [`write_text_if_unchanged`](Self::write_text_if_unchanged), answering
@@ -1332,12 +1356,37 @@ impl RootedFs {
     /// create-only publication whose name was taken; any other failure of
     /// that call, and every failure after it, may follow a published name
     /// ([`fs_ops::Published::Unknown`]).
+    ///
+    /// After the file's folder it syncs every directory above it up to and
+    /// with the root ([`fs_ops::Durability::ToTop`], from the folder the
+    /// file was named in): a climb that does not meet the root, or a sync
+    /// of one of them that fails, is a failure after the publication.
     pub(crate) fn write_text_if_unchanged_reported(
         &self,
         rel: &str,
         expected_mtime_ns: Option<i64>,
         expected_disk: Option<&str>,
         content: &str,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
+        self.write_text_if_unchanged_as(
+            rel,
+            expected_mtime_ns,
+            expected_disk,
+            content,
+            fs_ops::Durability::ToTop(self.climb_top()),
+        )
+    }
+
+    /// The conditional text write of
+    /// [`write_text_if_unchanged_reported`](Self::write_text_if_unchanged_reported),
+    /// with `durability` saying what is synced after the file's folder.
+    fn write_text_if_unchanged_as(
+        &self,
+        rel: &str,
+        expected_mtime_ns: Option<i64>,
+        expected_disk: Option<&str>,
+        content: &str,
+        durability: fs_ops::Durability,
     ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
         use fs_ops::WriteFailure;
         if !self.editable_text_gate(rel) {
@@ -1364,11 +1413,17 @@ impl RootedFs {
             None => fs_ops::Publication::CreateOnly,
             Some(_) => fs_ops::Publication::Replace,
         };
-        self.write_atomic_stream_reported(rel, AtomicWriteKind::Text, publication, |sink| {
-            #[cfg(any(test, feature = "test-hooks"))]
-            crate::workspace::cas_write_hooks::run(&self.root_path.join(rel));
-            sink.write_chunk(content.as_bytes())
-        })
+        self.write_atomic_stream_reported(
+            rel,
+            AtomicWriteKind::Text,
+            publication,
+            durability,
+            |sink| {
+                #[cfg(any(test, feature = "test-hooks"))]
+                crate::workspace::cas_write_hooks::run(&self.root_path.join(rel));
+                sink.write_chunk(content.as_bytes())
+            },
+        )
     }
 
     /// Whether the file still carries the bytes a CAS caller last

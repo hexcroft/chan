@@ -2020,12 +2020,15 @@ impl Ending {
 /// `Ok(false)` (a root look that fails answers its error): the temporary
 /// is removed through the handle it was made under, and nothing else in
 /// either folder is touched. What stays open is the step between the
-/// looks and the rename.
+/// looks and the rename. After the folder's sync, `durability` says what
+/// else is synced ([`Durability::ToTop`] climbs from `parent`, the handle
+/// the temporary was made and renamed in).
 ///
 /// A failure answers whether the name may hold anything of the write: a
 /// look's failure published nothing, the publication call answers for
 /// itself ([`Publication::publish`]), and every failure after that call
 /// may follow a published name ([`Published::Unknown`]).
+#[allow(clippy::too_many_arguments)]
 fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     tmp: AtomicWriteTemp<P>,
     dir: &cap_std::fs::Dir,
@@ -2033,6 +2036,7 @@ fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     rel: &Path,
     leaf: &std::ffi::OsStr,
     ending: Ending,
+    durability: Durability,
     point: &PublishPoint<'_>,
 ) -> std::result::Result<bool, WriteFailure> {
     (point.step)();
@@ -2048,6 +2052,9 @@ fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         .map_err(|error| WriteFailure::unknown(map_cap_err(error, rel)))?;
     ending.publish(tmp, parent, leaf, rel)?;
     sync_published_folder(parent).map_err(WriteFailure::unknown)?;
+    durability
+        .sync_above(parent, rel)
+        .map_err(WriteFailure::unknown)?;
     Ok(true)
 }
 
@@ -2064,6 +2071,184 @@ fn sync_published_folder(folder: &cap_std::fs::Dir) -> Result<()> {
     durability_hooks::sync_dir(folder)
         .map_err(|error| ChanError::io_with_context(error, "fsync dir"))?;
     sync_dir_handle(folder)
+}
+
+/// How far a publication proves the place of the file it named.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Durability {
+    /// The file's folder is synced, as every writer syncs it.
+    Folder,
+    /// The file's folder, then every directory above it up to and with
+    /// `top`, met by a [`climb`] from the folder the file was named in; a
+    /// climb that does not meet `top` fails the write with nothing above
+    /// the folder synced. Off Unix nothing above the folder is synced and
+    /// no climb is made: a directory sync is no call there.
+    ToTop(ClimbTop),
+}
+
+impl Durability {
+    /// What this durability syncs above `folder`, the folder the file
+    /// `rel` was just named in and synced.
+    fn sync_above(self, folder: &cap_std::fs::Dir, rel: &Path) -> Result<()> {
+        match self {
+            Self::Folder => Ok(()),
+            #[cfg(unix)]
+            Self::ToTop(top) => sync_climb_to(folder, top, rel),
+            #[cfg(not(unix))]
+            Self::ToTop(_) => {
+                let _ = (folder, rel);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The directory a [`climb`] stops at: a capability root's device and inode
+/// ([`crate::rooted_fs::RootedFs::climb_top`]). Off Unix it carries
+/// nothing, since no climb is made there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClimbTop {
+    #[cfg(unix)]
+    pub(crate) dev: u64,
+    #[cfg(unix)]
+    pub(crate) ino: u64,
+}
+
+/// The directories above a directory handle, opened one by one through
+/// `..` ([`climb`]).
+#[cfg(unix)]
+pub(crate) struct Climb {
+    /// Each directory opened, nearest first, the top last when it was met.
+    /// The handles are open, not yet synced.
+    pub(crate) dirs: Vec<cap_std::fs::Dir>,
+    /// How the climb ended.
+    pub(crate) end: ClimbEnd,
+}
+
+/// How a [`climb`] ended.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) enum ClimbEnd {
+    /// The top was met: it is the last directory opened, or the start
+    /// itself when nothing was opened.
+    Met,
+    /// The climb reached the top of the whole directory tree, a directory
+    /// whose parent is itself, without meeting the top.
+    TreeTop,
+    /// A parent could not be opened, or its identity read, before the top
+    /// was met.
+    Failed(std::io::Error),
+}
+
+/// Open the directories above `from`, nearest first, up to and with the
+/// directory `top` names, and answer them with how the climb ended. Each
+/// parent is opened from the handle below it through `..` (cap-std refuses
+/// `..`), as a directory, without following a link, close-on-exec, and is
+/// compared with `top` by the device and inode of its own handle, so the
+/// directories climbed are the ones `from` really lies in, also where `from`
+/// was reached through a symlink. Nothing is synced: that is the caller's
+/// step, and a caller that needs every directory up to `top` proven syncs
+/// only once the climb ended in [`ClimbEnd::Met`]. No root is adopted on the
+/// way: a directory that is not `top` by device and inode is climbed past.
+#[cfg(unix)]
+pub(crate) fn climb(from: &cap_std::fs::Dir, top: ClimbTop) -> Climb {
+    use cap_std::fs::MetadataExt as _;
+    use rustix::fs::{openat, Mode, OFlags};
+
+    let node = |dir: &cap_std::fs::Dir| dir.dir_metadata().map(|meta| (meta.dev(), meta.ino()));
+    let top = (top.dev, top.ino);
+    let mut dirs: Vec<cap_std::fs::Dir> = Vec::new();
+    let mut below = match node(from) {
+        Ok(below) => below,
+        Err(error) => {
+            return Climb {
+                dirs,
+                end: ClimbEnd::Failed(error),
+            }
+        }
+    };
+    if below == top {
+        return Climb {
+            dirs,
+            end: ClimbEnd::Met,
+        };
+    }
+    loop {
+        let current = dirs.last().unwrap_or(from);
+        let opened = openat(
+            current,
+            "..",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        );
+        let parent = match opened {
+            Ok(fd) => cap_std::fs::Dir::from_std_file(std::fs::File::from(fd)),
+            Err(errno) => {
+                return Climb {
+                    dirs,
+                    end: ClimbEnd::Failed(errno.into()),
+                }
+            }
+        };
+        let above = match node(&parent) {
+            Ok(above) => above,
+            Err(error) => {
+                return Climb {
+                    dirs,
+                    end: ClimbEnd::Failed(error),
+                }
+            }
+        };
+        if above == below {
+            return Climb {
+                dirs,
+                end: ClimbEnd::TreeTop,
+            };
+        }
+        dirs.push(parent);
+        if above == top {
+            return Climb {
+                dirs,
+                end: ClimbEnd::Met,
+            };
+        }
+        below = above;
+    }
+}
+
+/// Sync every directory above `folder`, the folder the file `rel` was named
+/// in, up to and with `top`: all are opened first ([`climb`]), and only a
+/// climb that met `top` syncs anything, nearest first. A climb that did not
+/// meet it, and a sync that fails, is the error.
+#[cfg(unix)]
+fn sync_climb_to(folder: &cap_std::fs::Dir, top: ClimbTop, rel: &Path) -> Result<()> {
+    let climb = climb(folder, top);
+    match climb.end {
+        ClimbEnd::Met => {}
+        ClimbEnd::TreeTop => {
+            return Err(ChanError::Io(format!(
+                "the folder of {} is no longer under the workspace root: its parents reach the \
+                 top of the directory tree without meeting the workspace root",
+                rel.display()
+            )))
+        }
+        ClimbEnd::Failed(error) => {
+            return Err(ChanError::io_with_context(
+                error,
+                format!(
+                    "open a parent of the folder of {} on its way to the workspace root",
+                    rel.display()
+                ),
+            ))
+        }
+    }
+    for dir in &climb.dirs {
+        #[cfg(any(test, feature = "test-hooks"))]
+        durability_hooks::sync_dir(dir)
+            .map_err(|error| ChanError::io_with_context(error, "fsync dir"))?;
+        sync_dir_handle(dir)?;
+    }
+    Ok(())
 }
 
 /// The folder `rel`'s path names under `dir` now, when it is `made_in`, the
@@ -2185,6 +2370,7 @@ where
         limit,
         validate_utf8,
         publication,
+        Durability::Folder,
         point,
         feed,
     )
@@ -2195,7 +2381,8 @@ where
 /// may hold anything of the write: every failure before the publication
 /// call (the folders, the temporary's creation, its body and its sync, the
 /// publish point and its looks) is [`Published::No`], and the publication
-/// call and what follows it answer as [`publish_in_named_folder`] says.
+/// call and what follows it answer as [`publish_in_named_folder`] says,
+/// `durability` saying what is synced after the file's folder.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_and_publish_as<F>(
     dir: &cap_std::fs::Dir,
@@ -2205,6 +2392,7 @@ pub(crate) fn stream_and_publish_as<F>(
     limit: u64,
     validate_utf8: bool,
     publication: Publication,
+    durability: Durability,
     point: &PublishPoint<'_>,
     feed: F,
 ) -> std::result::Result<(), WriteFailure>
@@ -2255,7 +2443,7 @@ where
         .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
     let tmp = sink.take_temp();
     let ending = Ending::Publish(publication);
-    if publish_in_named_folder(tmp, dir, target_dir, rel, leaf, ending, point)? {
+    if publish_in_named_folder(tmp, dir, target_dir, rel, leaf, ending, durability, point)? {
         return Ok(());
     }
     Err(WriteFailure::none(ChanError::WriteConflict {
@@ -2380,8 +2568,17 @@ impl StagedStream {
             .sync_all()
             .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
         let parent = tmp.parent().try_clone().map_err(|e| map_cap_err(e, &rel))?;
-        publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, point)
-            .map_err(|failure| failure.error)
+        publish_in_named_folder(
+            tmp,
+            dir,
+            &parent,
+            &rel,
+            &leaf,
+            ending,
+            Durability::Folder,
+            point,
+        )
+        .map_err(|failure| failure.error)
     }
 }
 

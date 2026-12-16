@@ -14294,6 +14294,31 @@ mod reported_write_tests {
         fn ops(&self) -> Vec<Op> {
             self.ops.lock().unwrap().clone()
         }
+
+        /// The operations from the first publication call on, that call
+        /// included.
+        fn after_publication(&self) -> Vec<Op> {
+            from_publication(self.ops())
+        }
+    }
+
+    fn from_publication(ops: Vec<Op>) -> Vec<Op> {
+        let at = ops
+            .iter()
+            .position(|op| matches!(op, Op::Publish { .. }))
+            .unwrap_or_else(|| panic!("no publication call among {ops:?}"));
+        ops[at..].to_vec()
+    }
+
+    fn published(dir: &Path, leaf: &str) -> Op {
+        Op::Publish {
+            dir: node(dir),
+            leaf: leaf.into(),
+        }
+    }
+
+    fn synced(dirs: &[&Path]) -> Vec<Op> {
+        dirs.iter().map(|dir| Op::SyncDir(node(dir))).collect()
     }
 
     /// Record what the seam meets on the thread `on`, and answer each of
@@ -14525,5 +14550,209 @@ mod reported_write_tests {
             ),
             (workspace.stat("a.md").unwrap(), "mine".to_string())
         );
+    }
+
+    /// A create into folders it makes syncs, after its publication call,
+    /// the file's folder and then each folder above it up to and with the
+    /// root, nearest first.
+    #[test]
+    fn a_reported_create_syncs_the_folders_it_made_up_to_the_root() {
+        let (_cfg, root, workspace) = workspace();
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_if_unchanged_reported("a/b/c.md", None, None, "mine")
+            .unwrap();
+        let ops = seen.after_publication();
+        drop(seen);
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        let mut expected = vec![published(&b, "c.md")];
+        expected.extend(synced(&[&b, &a, root.path()]));
+        assert_eq!(ops, expected);
+    }
+
+    /// The folders a failed attempt made and never synced are synced by the
+    /// next write into them, though that write makes none.
+    #[test]
+    fn a_reported_create_syncs_the_folders_a_failed_attempt_left() {
+        let (_cfg, root, workspace) = workspace();
+        let failed = {
+            let _seen = watch(|op| match op {
+                Op::SyncFile(_) => Err(std::io::Error::other("injected temporary sync failure")),
+                _ => Ok(()),
+            });
+            workspace
+                .write_text_if_unchanged_reported("a/b/c.md", None, None, "mine")
+                .unwrap_err()
+        };
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        assert_eq!(
+            (failed.published, b.is_dir(), entries(&b)),
+            (Published::No, true, Vec::<String>::new()),
+            "{:?}",
+            failed.error
+        );
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_if_unchanged_reported("a/b/c.md", None, None, "mine")
+            .unwrap();
+        let ops = seen.after_publication();
+        drop(seen);
+        let mut expected = vec![published(&b, "c.md")];
+        expected.extend(synced(&[&b, &a, root.path()]));
+        assert_eq!(ops, expected);
+    }
+
+    /// A replacement of a file in folders another program made a moment
+    /// before syncs every folder up to the root.
+    #[test]
+    fn a_reported_replacement_syncs_every_folder_up_to_the_root() {
+        let (_cfg, root, workspace) = workspace();
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("c.md"), "theirs").unwrap();
+        let token = workspace.stat("a/b/c.md").unwrap().mtime_ns;
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_if_unchanged_reported("a/b/c.md", token, None, "mine")
+            .unwrap();
+        let ops = seen.after_publication();
+        drop(seen);
+        let mut expected = vec![published(&b, "c.md")];
+        expected.extend(synced(&[&b, &a, root.path()]));
+        assert_eq!(ops, expected);
+        assert_eq!(std::fs::read_to_string(b.join("c.md")).unwrap(), "mine");
+    }
+
+    /// A sync of a folder above the file's own that fails is a failure
+    /// after the publication: the file may hold the write, and does.
+    #[test]
+    fn a_reported_write_whose_sync_above_its_folder_fails_may_have_published() {
+        let (_cfg, root, workspace) = workspace();
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        std::fs::create_dir_all(&b).unwrap();
+        let failing = Op::SyncDir(node(&a));
+        let seen = watch(move |op| {
+            if *op == failing {
+                return Err(std::io::Error::other(
+                    "injected sync failure above the folder",
+                ));
+            }
+            Ok(())
+        });
+        let failed = workspace
+            .write_text_if_unchanged_reported("a/b/c.md", None, None, "mine")
+            .unwrap_err();
+        let ops = seen.after_publication();
+        drop(seen);
+        assert!(
+            failed
+                .error
+                .to_string()
+                .contains("injected sync failure above"),
+            "{:?}",
+            failed.error
+        );
+        let mut expected = vec![published(&b, "c.md")];
+        expected.extend(synced(&[&b, &a]));
+        assert_eq!(
+            (
+                failed.published,
+                ops,
+                std::fs::read_to_string(b.join("c.md")).unwrap()
+            ),
+            (Published::Unknown, expected, "mine".to_string())
+        );
+    }
+
+    /// A folder moved out of the root after the rename, before the climb
+    /// opens its parents: the climb reaches the top of the directory tree
+    /// without meeting the root, the write may have published, nothing
+    /// above the file's folder is synced, and the call returns.
+    #[test]
+    fn a_reported_write_whose_folder_left_the_root_syncs_nothing_above_it() {
+        let (_cfg, root, workspace) = workspace();
+        let outside = tempfile::TempDir::new().unwrap();
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        std::fs::create_dir_all(&b).unwrap();
+        let (a_node, b_node) = (node(&a), node(&b));
+        let above = [a_node, node(outside.path()), node(root.path())];
+        let moved = Arc::new(AtomicBool::new(false));
+        let (sent, received) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let (workspace, moved) = (Arc::clone(&workspace), Arc::clone(&moved));
+            let away = outside.path().join("a");
+            move || {
+                let seen = watch(move |op| {
+                    if *op == Op::SyncDir(b_node) && !moved.swap(true, Ordering::SeqCst) {
+                        std::fs::rename(&a, &away)?;
+                    }
+                    Ok(())
+                });
+                let written =
+                    workspace.write_text_if_unchanged_reported("a/b/c.md", None, None, "mine");
+                let _ = sent.send((written, seen.ops()));
+            }
+        });
+        let (written, ops) = received
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the write returned within its bound");
+        writer.join().unwrap();
+        assert!(moved.load(Ordering::SeqCst), "the folder was not moved");
+        let failed = written.unwrap_err();
+        assert_eq!(failed.published, Published::Unknown, "{:?}", failed.error);
+        assert!(
+            failed.error.to_string().contains("the workspace root"),
+            "the write failed for another reason than its climb: {:?}",
+            failed.error
+        );
+        let ops = from_publication(ops);
+        assert!(
+            matches!(ops.as_slice(), [Op::Publish { .. }, Op::SyncDir(own)] if *own == b_node),
+            "{ops:?}"
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op, Op::SyncDir(dir) if above.contains(dir))),
+            "{ops:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("a/b/c.md")).unwrap(),
+            "mine"
+        );
+    }
+
+    /// The plain conditional write syncs the file's folder alone.
+    #[test]
+    fn the_plain_conditional_write_syncs_its_folder_alone() {
+        let (_cfg, root, workspace) = workspace();
+        let b = root.path().join("a/b");
+        std::fs::create_dir_all(&b).unwrap();
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_if_unchanged("a/b/c.md", None, None, "mine")
+            .unwrap();
+        let ops = seen.after_publication();
+        drop(seen);
+        assert_eq!(ops, vec![published(&b, "c.md"), Op::SyncDir(node(&b))]);
+    }
+
+    /// A document reached through a symlinked folder under the root: the
+    /// folders synced are the ones the file really lies in.
+    #[test]
+    fn a_reported_write_through_a_symlinked_folder_syncs_the_real_folders() {
+        let (_cfg, root, workspace) = workspace();
+        let (real, sub) = (root.path().join("real"), root.path().join("real/sub"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink("real/sub", root.path().join("link")).unwrap();
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_if_unchanged_reported("link/c.md", None, None, "mine")
+            .unwrap();
+        let ops = seen.after_publication();
+        drop(seen);
+        let mut expected = vec![published(&sub, "c.md")];
+        expected.extend(synced(&[&sub, &real, root.path()]));
+        assert_eq!(ops, expected);
+        assert_eq!(std::fs::read_to_string(sub.join("c.md")).unwrap(), "mine");
     }
 }
