@@ -10,6 +10,7 @@
 //! user root; sidecar drafts enter them after promotion.
 
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -334,8 +335,93 @@ pub(crate) fn discard_labeled(
     )
 }
 
+/// A promotion target as a facade resolved it through its own capability:
+/// the directory that holds the target, opened from the facade's root
+/// handle, and the target's name in it. The parent must be a real directory:
+/// its own name is opened without following a link, so a parent that is a
+/// symbolic link, wherever it points, is refused. Everything a promotion
+/// does at the target, the stage, the copy into it, the publications and the
+/// syncs, goes through that handle, so an ancestor swapped for a link after
+/// the facade resolved the target sends nothing through the link. Before
+/// the draft is retired the parent is opened the same way once more, and
+/// the directory it reaches must be the one the promotion worked in. The
+/// absolute path is carried for messages and for the refusal of a target
+/// inside the draft, and is never opened.
+pub struct PromotionTarget {
+    abs: PathBuf,
+    parent: Dir,
+    leaf: OsString,
+    reopen: Box<dyn Fn() -> std::io::Result<Dir> + Send>,
+}
+
+impl PromotionTarget {
+    /// The target `rel`, a validated path relative to a facade's root, at
+    /// the absolute path `abs`. `open` opens a directory relative to the
+    /// root through the facade's capability, `.` naming the root itself. The
+    /// directory that holds the target's parent is opened with it, and the
+    /// parent's own name inside that without following a link; a parent
+    /// that is the root is opened by `open` alone. That is done now, and
+    /// again for the last check.
+    pub(crate) fn resolve(
+        abs: PathBuf,
+        rel: &Path,
+        open: impl Fn(&Path) -> std::io::Result<Dir> + Send + 'static,
+    ) -> Result<Self> {
+        let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?.to_os_string();
+        // The directory that holds the parent, and the parent's name in it;
+        // no name for a parent that is the root.
+        let (outer_rel, parent_name) = match rel.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                let name = parent.file_name().ok_or(ChanError::PathEmpty)?;
+                let outer = match parent.parent() {
+                    Some(outer) if !outer.as_os_str().is_empty() => outer.to_path_buf(),
+                    _ => PathBuf::from("."),
+                };
+                (outer, Some(name.to_os_string()))
+            }
+            _ => (PathBuf::from("."), None),
+        };
+        let reopen = move || {
+            let outer = open(&outer_rel)?;
+            match &parent_name {
+                Some(name) => open_real_dir(&outer, name),
+                None => Ok(outer),
+            }
+        };
+        let parent = reopen().map_err(|error| {
+            let parent_abs = abs.parent().unwrap_or(&abs);
+            match error.kind() {
+                std::io::ErrorKind::NotFound => ChanError::NotFound(format!(
+                    "not found: target parent {}",
+                    parent_abs.display()
+                )),
+                std::io::ErrorKind::NotADirectory => ChanError::Io(format!(
+                    "target parent {} is not a directory",
+                    parent_abs.display()
+                )),
+                _ => ChanError::io_with_context(
+                    error,
+                    format!("failed to open target parent {}", parent_abs.display()),
+                ),
+            }
+        })?;
+        Ok(Self {
+            abs,
+            parent,
+            leaf,
+            reopen: Box::new(reopen),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn abs(&self) -> &Path {
+        &self.abs
+    }
+}
+
 /// Promote a draft into the workspace root with explicit no-clobber
-/// semantics.
+/// semantics. The root is opened as a capability, and the target's parent
+/// is resolved through it as a workspace facade resolves one.
 pub fn promote(
     drafts_dir: &Path,
     workspace_root: &Path,
@@ -349,28 +435,40 @@ pub fn promote(
     let target_abs =
         fs_ops::resolve_safe_strict_canon(workspace_root, workspace_root_canon, target_rel)?;
     refuse_target_inside(drafts_dir, &target_abs, &target_rel_str)?;
-    promote_scanned(scan, &target_abs, &target_rel_str)
+    let root =
+        Dir::open_ambient_dir(workspace_root, cap_std::ambient_authority()).map_err(|error| {
+            ChanError::io_with_context(
+                error,
+                format!("failed to open workspace root {}", workspace_root.display()),
+            )
+        })?;
+    let target =
+        PromotionTarget::resolve(target_abs, &target_rel_path, move |rel| root.open_dir(rel))?;
+    promote_scanned(scan, &target, &target_rel_str)
 }
 
 /// The post-resolution half of `promote`: the editable-text gate and the
-/// single-file vs directory dispatch over an already-resolved target.
-/// The library draft store calls this with a facade-resolved target so
+/// single-file vs directory dispatch over a target a facade resolved. The
+/// library draft store calls this with the target its facade gave it, so
 /// target resolution lives in exactly one place per facade instead of a
 /// second copy here.
 pub(crate) fn promote_scanned(
     scan: DraftScan,
-    target_abs: &Path,
+    target: &PromotionTarget,
     target_rel: &str,
 ) -> Result<DraftPromoteReport> {
-    refuse_target_inside(&scan.src, target_abs, target_rel)?;
+    #[cfg(test)]
+    steps::reached(steps::Step::Resolved)?;
+    refuse_target_inside(&scan.src, &target.abs, target_rel)?;
     if !fs_ops::is_editable_text(target_rel) && !scan.inspection.has_attachments {
         return Err(ChanError::NotEditableText(target_rel.to_string()));
     }
 
+    let parent = TargetParent::of(target)?;
     if scan.inspection.has_attachments {
-        promote_draft(scan, target_abs, target_rel)
+        promote_draft(scan, &parent, target_rel)
     } else {
-        promote_single_file(scan, target_abs, target_rel)
+        promote_single_file(scan, &parent, target_rel)
     }
 }
 
@@ -550,7 +648,7 @@ fn scan_entries(
         let entry_name = entry.file_name();
         if private_marker
             && rel_dir.as_os_str().is_empty()
-            && entry_name == std::ffi::OsStr::new(WORKSPACE_ID_FILE)
+            && entry_name == OsStr::new(WORKSPACE_ID_FILE)
         {
             continue;
         }
@@ -589,24 +687,29 @@ fn scan_entries(
 /// leaves behind is one directory for the stage's guard to remove.
 const STAGED_TREE: &str = "draft";
 
-/// A promotion target seen from its parent directory: the handle every
-/// publication of the promotion works under, and the target's name in it.
+/// A promotion target seen from its parent directory: the handle the facade
+/// resolved, which every step of the promotion works under, the target's
+/// name in it, and the facade's way to open the parent's path again.
 struct TargetParent<'a> {
+    /// The parent's absolute path, for messages only.
     abs: &'a Path,
-    dir: Dir,
-    leaf: &'a std::ffi::OsStr,
+    /// The target's absolute path, for messages only.
+    target_abs: &'a Path,
+    dir: &'a Dir,
+    leaf: &'a OsStr,
+    reopen: &'a (dyn Fn() -> std::io::Result<Dir> + Send),
 }
 
-fn target_parent(target_abs: &Path) -> Result<TargetParent<'_>> {
-    let abs = target_abs.parent().ok_or(ChanError::PathEmpty)?;
-    let leaf = target_abs.file_name().ok_or(ChanError::PathEmpty)?;
-    let dir = Dir::open_ambient_dir(abs, cap_std::ambient_authority()).map_err(|error| {
-        ChanError::io_with_context(
-            error,
-            format!("failed to open target parent {}", abs.display()),
-        )
-    })?;
-    Ok(TargetParent { abs, dir, leaf })
+impl<'a> TargetParent<'a> {
+    fn of(target: &'a PromotionTarget) -> Result<Self> {
+        Ok(Self {
+            abs: target.abs.parent().ok_or(ChanError::PathEmpty)?,
+            target_abs: &target.abs,
+            dir: &target.parent,
+            leaf: &target.leaf,
+            reopen: &*target.reopen,
+        })
+    }
 }
 
 /// A draft copied into a private stage beside its promotion target.
@@ -615,23 +718,33 @@ struct StagedDraft {
     _stage: fs_ops::AtomicWriteStage,
     /// The staged tree, relative to the target's parent.
     tree: PathBuf,
-    abs: PathBuf,
+    /// The staged tree, opened.
+    tree_dir: Dir,
 }
 
+/// Copy the draft into a private stage made in the target's parent. The
+/// stage is made through the parent's handle and the copy is written only
+/// through the handles of the directories made below it.
 fn stage_draft(scan: &DraftScan, parent: &TargetParent<'_>) -> Result<StagedDraft> {
-    let stage = fs_ops::AtomicWriteStage::new(&parent.dir).map_err(|error| {
+    let staging = |error| {
         ChanError::io_with_context(
             error,
             format!("failed to stage draft in {}", parent.abs.display()),
         )
-    })?;
-    let tree = Path::new(stage.name()).join(STAGED_TREE);
-    let abs = parent.abs.join(&tree);
-    copy_dir_checked(&scan.src, &abs, &scan.inspection.name, scan.private_marker)?;
+    };
+    let stage = fs_ops::AtomicWriteStage::new(parent.dir).map_err(staging)?;
+    let stage_dir = open_real_dir(parent.dir, OsStr::new(stage.name())).map_err(staging)?;
+    let tree_dir = copy_dir_checked(
+        &scan.src,
+        &stage_dir,
+        OsStr::new(STAGED_TREE),
+        &scan.inspection.name,
+        scan.private_marker,
+    )?;
     Ok(StagedDraft {
+        tree: Path::new(stage.name()).join(STAGED_TREE),
+        tree_dir,
         _stage: stage,
-        tree,
-        abs,
     })
 }
 
@@ -672,14 +785,15 @@ fn install_error(error: std::io::Error, published: &Path, rel: &str) -> ChanErro
 /// into, which must still have the target's name in its parent; every
 /// receipt is confirmed, each entry it placed looked at again as the settle
 /// looked at it, since another writer can remove, replace or change one
-/// while the directories are synced; and last, the target's parent path
-/// must still lead to the directory the promotion worked in, or the report
-/// would name a path that holds something else. A failure of any of these
-/// takes the publication back through `base`, exactly what was placed and
-/// nothing another writer put beside or inside it, and keeps the draft: a
-/// moved, replaced or changed entry is a write conflict, and a failed sync
-/// is its own error. A draft is removed only once the copy that replaces it
-/// is where the report says and would survive a crash.
+/// while the directories are synced; and last, the facade opens the
+/// target's parent path again through its capability, and the directory it
+/// reaches must be the one the promotion worked in, or the report would name
+/// a path that holds something else, or one that leaves the root. A failure
+/// of any of these takes the publication back through `base`, exactly what
+/// was placed and nothing another writer put beside or inside it, and keeps
+/// the draft: a moved, replaced or changed entry is a write conflict, and a
+/// failed sync is its own error. A draft is removed only once the copy that
+/// replaces it is where the report says and would survive a crash.
 fn finish_promotion(
     scan: &DraftScan,
     target_rel: &str,
@@ -698,16 +812,17 @@ fn finish_promotion(
         #[cfg(test)]
         steps::reached(steps::Step::Synced)?;
         if let Some(target) = target {
-            if !matches!(file_identity::dir_at(&parent.dir, parent.leaf), Ok(Some(now)) if now == target)
+            if !matches!(file_identity::dir_at(parent.dir, parent.leaf), Ok(Some(now)) if now == target)
             {
-                return Err(no_replace::moved(parent.abs.join(parent.leaf)));
+                return Err(no_replace::moved(parent.target_abs.to_path_buf()));
             }
         }
         for receipt in &placed {
             receipt.confirm(base)?;
         }
-        let named = file_identity::dir_at_path(parent.abs).ok().flatten();
-        if named != Some(file_identity::dir_node(&parent.dir)?) {
+        let worked_in = file_identity::dir_node(parent.dir)?;
+        let reached = (parent.reopen)().and_then(|dir| file_identity::dir_node(&dir));
+        if !matches!(reached, Ok(node) if node == worked_in) {
             return Err(no_replace::moved(parent.abs.to_path_buf()));
         }
         Ok(())
@@ -731,18 +846,15 @@ fn finish_promotion(
 
 fn promote_single_file(
     scan: DraftScan,
-    target_abs: &Path,
+    parent: &TargetParent<'_>,
     target_rel: &str,
 ) -> Result<DraftPromoteReport> {
-    let parent_abs = target_abs.parent().ok_or(ChanError::PathEmpty)?;
-    ensure_existing_dir(parent_abs, "target parent")?;
     // An early refusal. What keeps a target that appears after this look is
     // the publication below, which refuses a taken name.
-    ensure_absent(target_abs, target_rel)?;
-    let parent = target_parent(target_abs)?;
+    ensure_absent(parent, target_rel)?;
     let src_file = scan.src.join(&scan.primary);
-    let placed = publish_file_copy(&src_file, &parent, target_abs, target_rel)?;
-    finish_promotion(&scan, target_rel, &parent, &parent.dir, vec![placed], None)?;
+    let placed = publish_file_copy(&src_file, parent, target_rel)?;
+    finish_promotion(&scan, target_rel, parent, parent.dir, vec![placed], None)?;
     Ok(DraftPromoteReport {
         name: scan.inspection.name,
         target_path: target_rel.to_string(),
@@ -754,24 +866,19 @@ fn promote_single_file(
 /// Copy the draft file `src` into a temporary this call creates beside the
 /// target, and publish it under the target's name without replacing
 /// anything there.
-fn publish_file_copy(
-    src: &Path,
-    parent: &TargetParent<'_>,
-    target_abs: &Path,
-    target_rel: &str,
-) -> Result<Placed> {
+fn publish_file_copy(src: &Path, parent: &TargetParent<'_>, target_rel: &str) -> Result<Placed> {
     let copy_error = |error: std::io::Error| {
         ChanError::io_with_context(
             error,
             format!(
                 "failed to copy draft file {} to {}",
                 src.display(),
-                target_abs.display()
+                parent.target_abs.display()
             ),
         )
     };
     let mut source = fs::File::open(src).map_err(copy_error)?;
-    let mut tmp = fs_ops::AtomicWriteTemp::new(&parent.dir, fs_ops::AtomicWriteDestination::Create)
+    let mut tmp = fs_ops::AtomicWriteTemp::new(parent.dir, fs_ops::AtomicWriteDestination::Create)
         .map_err(copy_error)?;
     std::io::copy(&mut source, tmp.as_file_mut()).map_err(copy_error)?;
     // The draft file's permission bits, which a plain copy would carry.
@@ -786,19 +893,18 @@ fn publish_file_copy(
 
 fn promote_draft(
     scan: DraftScan,
-    target_abs: &Path,
+    parent: &TargetParent<'_>,
     target_rel: &str,
 ) -> Result<DraftPromoteReport> {
-    match fs::symlink_metadata(target_abs) {
+    // An early look. What keeps a target that appears after it is the
+    // publication, which refuses a taken name.
+    match parent.dir.symlink_metadata(parent.leaf) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
-            preflight_draft_merge(&scan, target_abs, target_rel)?;
-            copy_draft_into_existing_dir(scan, target_abs, target_rel)
+            copy_draft_into_existing_dir(scan, parent, target_rel)
         }
         Ok(_) => Err(ChanError::PathAlreadyExists(target_rel.to_string())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let parent = target_abs.parent().ok_or(ChanError::PathEmpty)?;
-            ensure_existing_dir(parent, "target parent")?;
-            copy_draft_to_new_dir(scan, target_abs, target_rel)
+            copy_draft_to_new_dir(scan, parent, target_rel)
         }
         Err(e) => Err(ChanError::io_with_context(
             e,
@@ -807,10 +913,9 @@ fn promote_draft(
     }
 }
 
-fn preflight_draft_merge(scan: &DraftScan, target_abs: &Path, target_rel: &str) -> Result<()> {
+fn preflight_draft_merge(scan: &DraftScan, target: &Dir, target_rel: &str) -> Result<()> {
     for entry in &scan.entries {
-        let dest = target_abs.join(&entry.rel);
-        if dest.exists() || fs::symlink_metadata(&dest).is_ok() {
+        if target.symlink_metadata(&entry.rel).is_ok() {
             let rel = format!("{target_rel}/{}", fs_ops::rel_path_text(&entry.rel));
             return Err(ChanError::PathAlreadyExists(rel));
         }
@@ -820,17 +925,14 @@ fn preflight_draft_merge(scan: &DraftScan, target_abs: &Path, target_rel: &str) 
 
 fn copy_draft_to_new_dir(
     scan: DraftScan,
-    target_abs: &Path,
+    parent: &TargetParent<'_>,
     target_rel: &str,
 ) -> Result<DraftPromoteReport> {
-    // An early refusal; the publication is what refuses a late target.
-    ensure_absent(target_abs, target_rel)?;
-    let parent = target_parent(target_abs)?;
-    let stage = stage_draft(&scan, &parent)?;
+    let stage = stage_draft(&scan, parent)?;
     let to = Path::new(parent.leaf);
-    let placed = no_replace::publish_tracked(&parent.dir, PrivateStage::claimed(&stage.tree), to)
+    let placed = no_replace::publish_tracked(parent.dir, PrivateStage::claimed(&stage.tree), to)
         .map_err(|error| install_error(error, to, target_rel))?;
-    finish_promotion(&scan, target_rel, &parent, &parent.dir, vec![placed], None)?;
+    finish_promotion(&scan, target_rel, parent, parent.dir, vec![placed], None)?;
     let primary_path = format!("{target_rel}/{}", fs_ops::rel_path_text(&scan.primary));
     Ok(DraftPromoteReport {
         name: scan.inspection.name,
@@ -850,25 +952,27 @@ fn copy_draft_to_new_dir(
 /// placed stays where it is.
 fn copy_draft_into_existing_dir(
     scan: DraftScan,
-    target_abs: &Path,
+    parent: &TargetParent<'_>,
     target_rel: &str,
 ) -> Result<DraftPromoteReport> {
-    let parent = target_parent(target_abs)?;
     let moved = || ChanError::WriteConflict {
         current_mtime_ns: None,
     };
-    let target_node = file_identity::dir_at(&parent.dir, parent.leaf)
+    let target_node = file_identity::dir_at(parent.dir, parent.leaf)
         .map_err(|error| {
             ChanError::io_with_context(error, format!("failed to inspect target {target_rel}"))
         })?
         .ok_or_else(moved)?;
-    let target = file_identity::open_dir_at(&parent.dir, parent.leaf, target_node)
+    let target = file_identity::open_dir_at(parent.dir, parent.leaf, target_node)
         .map_err(|error| {
             ChanError::io_with_context(error, format!("failed to open target {target_rel}"))
         })?
         .ok_or_else(moved)?;
-    let stage = stage_draft(&scan, &parent)?;
-    let mut names = fs::read_dir(&stage.abs)?
+    preflight_draft_merge(&scan, &target, target_rel)?;
+    let stage = stage_draft(&scan, parent)?;
+    let mut names = stage
+        .tree_dir
+        .entries()?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect::<std::io::Result<Vec<_>>>()?;
     // A fixed order, so which entry a refusal names does not depend on the
@@ -883,7 +987,7 @@ fn copy_draft_into_existing_dir(
         }
         let to = Path::new(name);
         let child = no_replace::publish_tracked_into(
-            &parent.dir,
+            parent.dir,
             PrivateStage::claimed(&stage.tree.join(name)),
             &target,
             to,
@@ -901,7 +1005,7 @@ fn copy_draft_into_existing_dir(
     finish_promotion(
         &scan,
         target_rel,
-        &parent,
+        parent,
         &target,
         placed,
         Some(target_node),
@@ -915,18 +1019,44 @@ fn copy_draft_into_existing_dir(
     })
 }
 
-fn copy_dir_checked(src: &Path, dst: &Path, name: &str, private_marker: bool) -> Result<()> {
-    fs::create_dir(dst)?;
+/// Open the directory `leaf` in `parent` without following a link, and only
+/// while it is a directory. A link or anything else at the name is
+/// `ErrorKind::NotADirectory`; an absent name is `ErrorKind::NotFound`.
+fn open_real_dir(parent: &Dir, leaf: &OsStr) -> std::io::Result<Dir> {
+    let not_a_directory = || {
+        std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            format!("not a directory: {}", Path::new(leaf).display()),
+        )
+    };
+    let node = file_identity::dir_at(parent, leaf)?.ok_or_else(not_a_directory)?;
+    file_identity::open_dir_at(parent, leaf, node)?.ok_or_else(not_a_directory)
+}
+
+/// Make the directory `leaf` in `parent` and copy the draft directory `src`
+/// into it, refusing a symlink or a special file in the draft. What is
+/// written goes through `parent` and the handles of the directories made
+/// below it, each opened without following a link; no path to the stage is
+/// ever opened. Answers the handle of the directory made.
+fn copy_dir_checked(
+    src: &Path,
+    parent: &Dir,
+    leaf: &OsStr,
+    name: &str,
+    private_marker: bool,
+) -> Result<Dir> {
+    parent.create_dir(leaf)?;
+    let dst = open_real_dir(parent, leaf)?;
     for entry in fs::read_dir(src)
         .map_err(|e| broken(name, format!("failed to read {}: {e}", src.display())))?
     {
         let entry =
             entry.map_err(|e| broken(name, format!("failed to read {}: {e}", src.display())))?;
         let src_path = entry.path();
-        if private_marker && entry.file_name() == std::ffi::OsStr::new(WORKSPACE_ID_FILE) {
+        let entry_name = entry.file_name();
+        if private_marker && entry_name == OsStr::new(WORKSPACE_ID_FILE) {
             continue;
         }
-        let dst_path = dst.join(entry.file_name());
         let meta = fs::symlink_metadata(&src_path).map_err(|e| {
             broken(
                 name,
@@ -941,19 +1071,17 @@ fn copy_dir_checked(src: &Path, dst: &Path, name: &str, private_marker: bool) ->
             ));
         }
         if ft.is_dir() {
-            copy_dir_checked(&src_path, &dst_path, name, false)?;
+            copy_dir_checked(&src_path, &dst, &entry_name, name, false)?;
         } else if ft.is_file() {
-            fs::copy(&src_path, &dst_path).map_err(|e| {
+            copy_file_into(&src_path, &dst, &entry_name).map_err(|e| {
                 ChanError::io_with_context(
                     e,
                     format!(
-                        "failed to copy draft file {} to {}",
-                        src_path.display(),
-                        dst_path.display()
+                        "failed to copy draft file {} into its stage",
+                        src_path.display()
                     ),
                 )
             })?;
-            fs_ops::sync_file(&dst_path)?;
         } else {
             return Err(broken(
                 name,
@@ -961,7 +1089,19 @@ fn copy_dir_checked(src: &Path, dst: &Path, name: &str, private_marker: bool) ->
             ));
         }
     }
-    Ok(())
+    Ok(dst)
+}
+
+/// Copy the draft file `src` to a new file `leaf` in `dir`, with the draft
+/// file's permission bits, and sync it.
+fn copy_file_into(src: &Path, dir: &Dir, leaf: &OsStr) -> std::io::Result<()> {
+    let mut source = fs::File::open(src)?;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut target = dir.open_with(leaf, &options)?.into_std();
+    std::io::copy(&mut source, &mut target)?;
+    target.set_permissions(source.metadata()?.permissions())?;
+    target.sync_all()
 }
 
 /// Remove a promoted draft's source once its target is written.
@@ -1085,25 +1225,9 @@ fn staging_stamp(file_name: &str) -> Option<u64> {
     Some(secs)
 }
 
-fn ensure_existing_dir(path: &Path, label: &str) -> Result<()> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            ChanError::NotFound(format!("not found: {label} {}", path.display()))
-        } else {
-            ChanError::io_with_context(e, format!("failed to inspect {label} {}", path.display()))
-        }
-    })?;
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        return Ok(());
-    }
-    Err(ChanError::Io(format!(
-        "{label} {} is not a directory",
-        path.display()
-    )))
-}
-
-fn ensure_absent(path: &Path, rel: &str) -> Result<()> {
-    if path.exists() || fs::symlink_metadata(path).is_ok() {
+/// Refuse a target name its parent already holds, whatever holds it.
+fn ensure_absent(parent: &TargetParent<'_>, rel: &str) -> Result<()> {
+    if parent.dir.symlink_metadata(parent.leaf).is_ok() {
         return Err(ChanError::PathAlreadyExists(rel.to_string()));
     }
     Ok(())
@@ -1142,6 +1266,9 @@ pub(crate) mod steps {
     /// A point inside a promotion.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Step {
+        /// The promotion holds the target its facade resolved and has
+        /// staged nothing.
+        Resolved,
         /// Every directory the promotion makes durable is synced, and what
         /// it placed has not been looked at a last time.
         Synced,
@@ -1614,7 +1741,10 @@ mod tests {
 
         let want: Vec<_> = expected
             .iter()
-            .map(|rel| file_identity::dir_at_path(&fx.at(rel)).unwrap().unwrap())
+            .map(|rel| {
+                let dir = Dir::open_ambient_dir(fx.at(rel), cap_std::ambient_authority()).unwrap();
+                file_identity::dir_node(&dir).unwrap()
+            })
             .collect();
         assert_eq!(syncs.synced(), want, "{case}");
         assert!(!fx.draft.abs.exists(), "{case}: the draft is retired");
@@ -2299,6 +2429,111 @@ mod tests {
             assert_eq!(snapshot(&fx.at("notes")), tree(&[("note.md", "mine")]));
         }
 
+        /// Each shape a promotion takes into `notes/sub`: a single file, a
+        /// new directory, and a merge into `notes/sub` itself.
+        const SHAPES: [(&str, &[(&str, &str)]); 3] = [
+            ("notes/sub/note.md", &NOTE),
+            ("notes/sub/bundle", &NOTE_WITH_IMAGE),
+            ("notes/sub", &NOTE_WITH_IMAGE),
+        ];
+
+        /// The target's ancestor `notes/` is renamed and a symbolic link to
+        /// a directory outside the workspace root takes its name, after the
+        /// target was resolved and before anything is staged. The promotion
+        /// works in the directory that was resolved, so nothing reaches the
+        /// outside directory at any point, and its last check finds the
+        /// parent's path leaving the root: the promotion is refused, what it
+        /// placed is taken back, and the draft is kept.
+        #[test]
+        fn a_promotion_whose_ancestor_becomes_an_outbound_link_before_staging_writes_nothing_outside(
+        ) {
+            for (target, files) in SHAPES {
+                let fx = Fixture::new(files);
+                fs::create_dir(fx.at("notes/sub")).unwrap();
+                let outside = fx.tmp.path().join("outside");
+                fs::create_dir_all(outside.join("sub")).unwrap();
+                let swapped = at_step(steps::Step::Resolved, {
+                    let (notes, old) = (fx.at("notes"), fx.at("notes-old"));
+                    let outside = outside.clone();
+                    move || {
+                        fs::rename(&notes, old)?;
+                        std::os::unix::fs::symlink(outside, notes)
+                    }
+                });
+                // What the outside directory holds once the promotion staged
+                // and is about to publish, and once it published.
+                let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+                for point in [Point::Publish, Point::Promoted] {
+                    let (seen, outside) = (Rc::clone(&seen), outside.clone());
+                    hooks::at(point, move || {
+                        seen.borrow_mut().push(snapshot(&outside));
+                        Ok(())
+                    });
+                }
+
+                let result = fx.promote(target);
+
+                assert!(swapped.get(), "{target}: the other writer never acted");
+                let empty = tree(&[("sub", "/")]);
+                let seen = seen.borrow();
+                assert!(
+                    seen.len() == 2 && seen.iter().all(|seen| *seen == empty),
+                    "{target}: the outside directory held {seen:?}"
+                );
+                assert_eq!(snapshot(&outside), empty, "{target}");
+                fx.assert_draft_kept(files, target);
+                match result {
+                    Ok(report) => panic!("{target}: the promotion finished: {report:?}"),
+                    Err(error) => assert_conflict(&error, target),
+                }
+                assert_eq!(
+                    snapshot(&fx.at("notes-old")),
+                    tree(&[("sub", "/")]),
+                    "{target}: what was placed is taken back"
+                );
+                fx.assert_nothing_staged(target);
+            }
+        }
+
+        /// The target's ancestor `notes/` is moved out of the workspace root
+        /// after the publication, and a symbolic link to it takes its name:
+        /// the parent's path still leads to the directory the promotion
+        /// worked in, but only by leaving the root. The last check refuses
+        /// it, what was placed is taken back where the directory now is, and
+        /// the draft is kept.
+        #[test]
+        fn a_promotion_whose_ancestor_moves_outside_behind_a_link_before_its_last_check_keeps_the_draft(
+        ) {
+            for (target, files) in SHAPES {
+                let fx = Fixture::new(files);
+                fs::create_dir(fx.at("notes/sub")).unwrap();
+                let outside = fx.tmp.path().join("outside");
+                fs::create_dir(&outside).unwrap();
+                let swapped = at(Point::Promoted, {
+                    let (notes, moved) = (fx.at("notes"), outside.join("notes"));
+                    move || {
+                        fs::rename(&notes, &moved)?;
+                        std::os::unix::fs::symlink(moved, notes)
+                    }
+                });
+
+                let result = fx.promote(target);
+
+                assert!(swapped.get(), "{target}: the other writer never acted");
+                fx.assert_draft_kept(files, target);
+                match result {
+                    Ok(report) => panic!("{target}: the promotion finished: {report:?}"),
+                    Err(error) => assert_conflict(&error, target),
+                }
+                assert_eq!(
+                    snapshot(&outside),
+                    tree(&[("notes/sub", "/")]),
+                    "{target}: what was placed is taken back"
+                );
+                fx.assert_nothing_staged(target);
+            }
+        }
+
         #[test]
         fn a_merge_through_the_link_arm_whose_second_entry_is_taken_withdraws_the_first() {
             merge_second_entry_taken_late(Arm::Link);
@@ -2319,6 +2554,16 @@ mod tests {
         }
     }
 
+    /// The target `rel` under `root`, resolved through a capability over
+    /// `root` as a facade resolves one.
+    fn target_in(root: &Path, rel: &str) -> PromotionTarget {
+        let dir = Dir::open_ambient_dir(root, cap_std::ambient_authority()).unwrap();
+        PromotionTarget::resolve(root.join(rel), Path::new(rel), move |parent| {
+            dir.open_dir(parent)
+        })
+        .unwrap()
+    }
+
     fn self_promotion_is_refused(attachments: bool) {
         let root = TempDir::new().unwrap();
         let drafts = root.path().join(".Drafts");
@@ -2330,7 +2575,11 @@ mod tests {
         }
         let target = draft.abs.join("note.md");
         let scan = scan_draft(&drafts, "untitled-1").unwrap();
-        let result = promote_scanned(scan, &target, ".Drafts/untitled-1/note.md");
+        let result = promote_scanned(
+            scan,
+            &target_in(root.path(), ".Drafts/untitled-1/note.md"),
+            ".Drafts/untitled-1/note.md",
+        );
         eprintln!(
             "attachments={attachments}; promotion={result:?}; source={:?}; target exists={}",
             fs::read_to_string(draft.abs.join("draft.md")),
@@ -2405,18 +2654,24 @@ mod tests {
         let draft = create_dir(&drafts, "untitled-1").unwrap();
         fs::write(draft.abs.join("draft.md"), "note").unwrap();
         let alias = root.path().join(".Drafts");
-        std::os::unix::fs::symlink(&drafts, &alias).unwrap();
-        let target = draft.abs.join("note.md");
+        // Relative, so a capability over the root follows it: one leaving
+        // the root, as an absolute link reads, is refused before the
+        // containment check this test is about.
+        std::os::unix::fs::symlink("real-drafts", &alias).unwrap();
         let scan = scan_draft(&alias, "untitled-1").unwrap();
         assert!(matches!(
-            promote_scanned(scan, &target, "real-drafts/untitled-1/note.md"),
+            promote_scanned(
+                scan,
+                &target_in(root.path(), "real-drafts/untitled-1/note.md"),
+                "real-drafts/untitled-1/note.md"
+            ),
             Err(ChanError::DestinationInsideSource(_))
         ));
         let scan = scan_draft(&drafts, "untitled-1").unwrap();
         assert!(matches!(
             promote_scanned(
                 scan,
-                &alias.join("untitled-1/note.md"),
+                &target_in(root.path(), ".Drafts/untitled-1/note.md"),
                 ".Drafts/untitled-1/note.md"
             ),
             Err(ChanError::DestinationInsideSource(_))

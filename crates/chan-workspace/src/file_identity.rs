@@ -366,31 +366,6 @@ pub(crate) fn open_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Resul
     Ok((dir_node(&dir)? == node).then_some(dir))
 }
 
-/// The directory `path` names now, resolved as an ambient open resolves it,
-/// every symlink on the way followed. `Ok(None)` is an entry that is not a
-/// directory. On Unix nothing is opened, so a FIFO at the path cannot hold
-/// the look.
-pub(crate) fn dir_at_path(path: &std::path::Path) -> io::Result<Option<NodeId>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let meta = std::fs::metadata(path)?;
-        Ok(meta.is_dir().then(|| NodeId {
-            dev: meta.dev(),
-            ino: meta.ino(),
-        }))
-    }
-    #[cfg(windows)]
-    {
-        windows::dir_of(&windows::open_followed(path)?)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        Err(unsupported())
-    }
-}
-
 /// The directory `leaf` names in `parent` now, without following a final
 /// symlink. `Ok(None)` is an entry that is not a directory.
 pub(crate) fn dir_at(parent: &Dir, leaf: &OsStr) -> io::Result<Option<NodeId>> {
@@ -451,17 +426,6 @@ mod windows {
             .access_mode(0)
             .share_mode(SHARE_ALL)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)
-    }
-
-    /// Open `path` for its metadata only, as [`open`] does, but following a
-    /// link at it, as an ambient open of a directory does.
-    pub(super) fn open_followed(path: &std::path::Path) -> io::Result<std::fs::File> {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        std::fs::OpenOptions::new()
-            .access_mode(0)
-            .share_mode(SHARE_ALL)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
     }
 

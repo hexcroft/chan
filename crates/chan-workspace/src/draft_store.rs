@@ -64,9 +64,10 @@
 //! Draft content under `Drafts/` is served over the standalone capability
 //! root in Files or a separate draft root in a workspace. This store owns
 //! lifecycle only: create, list, inspect, discard into its trash, and
-//! promote to a caller-resolved destination. Promotion targets MUST be
-//! resolved by `MiniWorkspace::resolve_write_target` or the workspace's
-//! corresponding facade method; this store never resolves target paths.
+//! promote to a facade-resolved destination. A promotion target is a
+//! [`drafts::PromotionTarget`] a facade made (`MiniWorkspace::resolve_write_target`,
+//! `Workspace::promote_draft`), with the target's parent opened through the
+//! facade's capability; this store never resolves target paths.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -470,15 +471,16 @@ impl DraftStore {
         drafts::discard_labeled(&self.drafts_dir, &self.trash_dir, name, TRASH_LABEL)
     }
 
-    /// Promote a draft to a caller-resolved destination. `target_abs` and
-    /// `target_rel` MUST come from `MiniWorkspace::resolve_write_target`
-    /// (or `Workspace::resolve_write_target`): this store applies the shared
-    /// promotion semantics (no-clobber, merge preflight, atomic staging)
-    /// but deliberately does no path resolution of its own.
+    /// Promote a draft to a facade-resolved destination. `target` and
+    /// `target_rel` come from `MiniWorkspace::resolve_write_target` (or
+    /// `Workspace::promote_draft`), which opened the target's parent through
+    /// the facade's capability: this store applies the shared promotion
+    /// semantics (no-clobber, merge preflight, atomic staging) through that
+    /// handle and deliberately does no path resolution of its own.
     pub fn promote_to(
         &self,
         name: &str,
-        target_abs: &Path,
+        target: &drafts::PromotionTarget,
         target_rel: &str,
     ) -> Result<DraftPromoteReport> {
         let _serial = self.serial();
@@ -487,7 +489,7 @@ impl DraftStore {
         } else {
             drafts::scan_draft(&self.drafts_dir, name)?
         };
-        drafts::promote_scanned(scan, target_abs, target_rel)
+        drafts::promote_scanned(scan, target, target_rel)
     }
 
     /// List trash entries, newest first, after a lazy sweep.
@@ -1042,6 +1044,12 @@ mod tests {
         assert!(trash::recovery_marked_ids(&store.trash_dir).is_empty());
     }
 
+    /// A standalone facade over `root`, whose target resolution makes the
+    /// promotion targets a store takes.
+    fn facade(root: &Path) -> crate::MiniWorkspace {
+        crate::MiniWorkspace::open(root, root, 1024 * 1024).unwrap()
+    }
+
     #[test]
     fn promote_moves_a_single_file_draft_to_the_resolved_target() {
         let (tmp, store) = store();
@@ -1055,16 +1063,13 @@ mod tests {
             .unwrap();
         let dest_root = tmp.path().join("dest");
         std::fs::create_dir_all(&dest_root).unwrap();
-
-        let report = store
-            .promote_to(
-                "untitled",
-                &dest_root.join("board.excalidraw"),
-                "home/user/board.excalidraw",
-            )
+        let (rel, target) = facade(tmp.path())
+            .resolve_write_target("dest/board.excalidraw")
             .unwrap();
 
-        assert_eq!(report.target_path, "home/user/board.excalidraw");
+        let report = store.promote_to("untitled", &target, &rel).unwrap();
+
+        assert_eq!(report.target_path, "dest/board.excalidraw");
         assert_eq!(report.mode, crate::drafts::DraftPromoteMode::File);
         assert!(!store.drafts_dir().join("untitled").exists());
         assert_eq!(
@@ -1083,10 +1088,11 @@ mod tests {
         let dest = tmp.path().join("dest/note.md");
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::write(&dest, "existing").unwrap();
+        let (rel, target) = facade(tmp.path())
+            .resolve_write_target("dest/note.md")
+            .unwrap();
 
-        let err = store
-            .promote_to("untitled", &dest, "home/user/note.md")
-            .unwrap_err();
+        let err = store.promote_to("untitled", &target, &rel).unwrap_err();
 
         assert!(matches!(err, ChanError::PathAlreadyExists(_)));
         assert!(store.drafts_dir().join("untitled").exists());

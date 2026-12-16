@@ -19,6 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::drafts::PromotionTarget;
 use crate::error::{ChanError, Result};
 use crate::fs_ops::{self, AtomicWriteKind, AtomicWriteSink, PathClass};
 use crate::rooted_fs::{describe_cap_file_kind, ListPolicy, MoveRefused, RootedFs};
@@ -460,14 +461,17 @@ impl MiniWorkspace {
     /// The workspace lane's canonical-root check is vacuous over a `/`
     /// root, so symlink inertness has to be enforced per component here;
     /// this is deliberately stricter than the workspace promote lane. The
-    /// missing tail is fine (a promotion creates it), and an existing
-    /// leaf is left to the no-clobber and merge semantics to judge.
+    /// target's parent must exist, and is opened here from the capability
+    /// root's handle, which the promotion works through and opens again
+    /// before the draft is retired; the leaf may be missing, and an
+    /// existing leaf is left to the no-clobber and merge semantics to
+    /// judge.
     ///
     /// The protected paths are untouched by design: the root spelling is
     /// unreachable through the wire dialect, and the start directory as a
     /// target means merging INTO the home directory, which mutates
     /// nothing about the directory itself.
-    pub fn resolve_write_target(&self, rel: &str) -> Result<(String, PathBuf)> {
+    pub fn resolve_write_target(&self, rel: &str) -> Result<(String, PromotionTarget)> {
         let rel = self.wire_rel(rel)?;
         let (dir, rel_path) = self.fs.resolve_io(&rel)?;
         let mut probe = PathBuf::new();
@@ -483,13 +487,14 @@ impl MiniWorkspace {
                         });
                     }
                 }
-                // Deepest existing ancestor passed; the rest is the
-                // missing tail the promotion will create.
+                // Deepest existing ancestor passed; a missing parent is
+                // refused as the parent is opened below.
                 Err(_) => break,
             }
         }
         let abs = self.fs.canonical_root().join(&rel_path);
-        Ok((rel, abs))
+        let target = PromotionTarget::resolve(abs, &rel_path, move |parent| dir.open_dir(parent))?;
+        Ok((rel, target))
     }
 
     /// Resolve a wire directory to its real absolute path for a PTY start
@@ -1355,7 +1360,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_write_target_speaks_the_wire_dialect_and_allows_a_missing_tail() {
+    fn resolve_write_target_speaks_the_wire_dialect_and_allows_a_missing_leaf_only() {
         let fx = fixture();
         for bad in ["/etc/hosts", "../up", "a/../../b", "a\0b", ""] {
             assert!(
@@ -1363,15 +1368,20 @@ mod tests {
                 "write target must refuse wire path {bad:?}"
             );
         }
-        // A missing tail is the normal promotion case: the leaf and any
-        // absent parents are created by the promotion itself.
-        let (rel, abs) = fx
+        // A missing leaf is the normal promotion case: the promotion
+        // creates it. Its parent is opened here, so it must exist.
+        assert!(matches!(
+            fx.mini.resolve_write_target("home/user/new-dir/note.md"),
+            Err(ChanError::NotFound(_))
+        ));
+        stdfs::create_dir(fx.root.join("home/user/new-dir")).unwrap();
+        let (rel, target) = fx
             .mini
             .resolve_write_target("home/user/new-dir/note.md")
             .unwrap();
         assert_eq!(rel, "home/user/new-dir/note.md");
         assert_eq!(
-            abs,
+            target.abs(),
             fx.root
                 .canonicalize()
                 .unwrap()
@@ -1408,6 +1418,139 @@ mod tests {
         // An existing REGULAR leaf resolves; the promotion's own
         // no-clobber semantics decide what happens to it.
         assert!(fx.mini.resolve_write_target("real.txt").is_ok());
+    }
+
+    /// Every entry below `dir`, by its `dir`-relative name, sorted.
+    #[cfg(unix)]
+    fn names_below(dir: &Path) -> Vec<String> {
+        walkdir::WalkDir::new(dir)
+            .min_depth(1)
+            .sort_by_file_name()
+            .into_iter()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                fs_ops::rel_path_text(entry.path().strip_prefix(dir).unwrap())
+            })
+            .collect()
+    }
+
+    /// A standalone draft store under the fixture's home, holding the
+    /// single-file draft `untitled`.
+    #[cfg(unix)]
+    fn store_with_a_draft(fx: &Fixture) -> crate::draft_store::DraftStore {
+        let store = crate::draft_store::DraftStore::open(&fx.root.join("home/user/.chan")).unwrap();
+        store.create_draft("untitled", "draft.md", "mine").unwrap();
+        store
+    }
+
+    /// `home/user/notes/` is renamed and a symbolic link to a directory
+    /// outside the root takes its name after the facade resolved the target
+    /// and before the promotion stages anything. The promotion works in the
+    /// directory the facade resolved, so nothing reaches the outside
+    /// directory at any point, and the facade's last resolution of the
+    /// parent leaves the root: the promotion is refused and the draft is
+    /// kept.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_writes_nothing_outside_the_root_when_an_ancestor_becomes_an_outbound_link_before_staging(
+    ) {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let fx = fixture();
+        stdfs::create_dir_all(fx.root.join("home/user/notes/sub")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        stdfs::create_dir(outside.path().join("sub")).unwrap();
+        let store = store_with_a_draft(&fx);
+        let (rel, target) = fx
+            .mini
+            .resolve_write_target("home/user/notes/sub/note.md")
+            .unwrap();
+        let swapped = Rc::new(Cell::new(false));
+        crate::drafts::steps::at(crate::drafts::steps::Step::Resolved, {
+            let notes = fx.root.join("home/user/notes");
+            let old = fx.root.join("home/user/notes-old");
+            let (outside, swapped) = (outside.path().to_path_buf(), Rc::clone(&swapped));
+            move || {
+                swapped.set(true);
+                stdfs::rename(&notes, old)?;
+                std::os::unix::fs::symlink(outside, notes)
+            }
+        });
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        for point in [
+            crate::no_replace::hooks::Point::Publish,
+            crate::no_replace::hooks::Point::Promoted,
+        ] {
+            let (seen, outside) = (Rc::clone(&seen), outside.path().to_path_buf());
+            crate::no_replace::hooks::at(point, move || {
+                seen.borrow_mut().push(names_below(&outside));
+                Ok(())
+            });
+        }
+
+        let result = store.promote_to("untitled", &target, &rel);
+
+        assert!(swapped.get(), "the other writer never acted");
+        let seen = seen.borrow();
+        assert!(
+            seen.len() == 2 && seen.iter().all(|names| names == &["sub"]),
+            "the outside directory held {seen:?}"
+        );
+        assert_eq!(names_below(outside.path()), ["sub"]);
+        let draft = store.drafts_dir().join("untitled");
+        assert!(draft.is_dir(), "the draft was retired");
+        assert_eq!(names_below(&draft), ["draft.md"]);
+        assert!(
+            matches!(result, Err(ChanError::WriteConflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(names_below(&fx.root.join("home/user/notes-old")), ["sub"]);
+    }
+
+    /// `home/user/notes/` is moved out of the root after the publication
+    /// and a symbolic link to it takes its name: the parent's path still
+    /// reaches the directory the promotion worked in, but only by leaving
+    /// the root. The facade's last resolution refuses it, what was placed is
+    /// taken back, and the draft is kept.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_keeps_the_draft_when_an_ancestor_moves_outside_the_root_behind_a_link_before_its_last_check(
+    ) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let fx = fixture();
+        stdfs::create_dir_all(fx.root.join("home/user/notes/sub")).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let store = store_with_a_draft(&fx);
+        let (rel, target) = fx
+            .mini
+            .resolve_write_target("home/user/notes/sub/note.md")
+            .unwrap();
+        let swapped = Rc::new(Cell::new(false));
+        crate::no_replace::hooks::at(crate::no_replace::hooks::Point::Promoted, {
+            let notes = fx.root.join("home/user/notes");
+            let moved = outside.path().join("notes");
+            let swapped = Rc::clone(&swapped);
+            move || {
+                swapped.set(true);
+                stdfs::rename(&notes, &moved)?;
+                std::os::unix::fs::symlink(moved, notes)
+            }
+        });
+
+        let result = store.promote_to("untitled", &target, &rel);
+
+        assert!(swapped.get(), "the other writer never acted");
+        let draft = store.drafts_dir().join("untitled");
+        assert!(draft.is_dir(), "the draft was retired");
+        assert_eq!(names_below(&draft), ["draft.md"]);
+        assert!(
+            matches!(result, Err(ChanError::WriteConflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(names_below(outside.path()), ["notes", "notes/sub"]);
     }
 
     #[test]

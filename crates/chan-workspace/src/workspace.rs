@@ -3335,7 +3335,11 @@ impl Workspace {
     /// Promote a draft into the workspace root with no-clobber semantics.
     /// The caller chooses a file path. A lone primary becomes that file;
     /// a draft with companions moves into a directory named after the
-    /// chosen file's stem, preserving its internal relative links.
+    /// chosen file's stem, preserving its internal relative links. The
+    /// target's parent is opened from the workspace's root handle, so a
+    /// link that leaves the root is refused as every workspace operation
+    /// refuses one, and the promotion works only through that handle; it is
+    /// opened from the root handle again before the draft is retired.
     pub fn promote_draft(
         &self,
         name: &str,
@@ -3365,8 +3369,12 @@ impl Workspace {
             chosen_rel
         };
         let (effective_rel, effective_abs) = self.resolve_write_target(&effective_rel)?;
+        let (root, rel_path) = self.fs.resolve_io(&effective_rel)?;
+        let target = drafts::PromotionTarget::resolve(effective_abs, &rel_path, move |rel| {
+            root.open_dir(rel)
+        })?;
         self.draft_store()?
-            .promote_to(name, &effective_abs, &effective_rel)
+            .promote_to(name, &target, &effective_rel)
     }
 
     /// Pick the smallest unused `untitled-N` name under the drafts
@@ -11183,6 +11191,204 @@ mod tests {
         assert!(matches!(error, ChanError::SymlinkEscape(_)));
         assert!(!outside.path().join("escaped.md").exists());
         assert!(draft.abs.join("draft.md").is_file());
+    }
+
+    /// Every entry below `dir`, by its `dir`-relative name, sorted.
+    #[cfg(unix)]
+    fn names_below(dir: &std::path::Path) -> Vec<String> {
+        walkdir::WalkDir::new(dir)
+            .min_depth(1)
+            .sort_by_file_name()
+            .into_iter()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                fs_ops::rel_path_text(entry.path().strip_prefix(dir).unwrap())
+            })
+            .collect()
+    }
+
+    /// A draft with a companion, so it promotes as a directory named after
+    /// the chosen file's stem.
+    #[cfg(unix)]
+    fn draft_with_companion(workspace: &Workspace) -> drafts::DraftRef {
+        let draft = workspace.create_draft_dir("untitled").unwrap();
+        std::fs::write(draft.abs.join("draft.md"), "mine").unwrap();
+        std::fs::write(draft.abs.join("image.png"), [1, 2, 3]).unwrap();
+        draft
+    }
+
+    /// `notes/` is renamed and a symbolic link to a directory outside the
+    /// root takes its name after the facade resolved the target and before
+    /// the promotion stages anything. The promotion works in the directory
+    /// the facade resolved, so nothing reaches the outside directory at any
+    /// point, and the facade's last resolution of the parent leaves the
+    /// root: the promotion is refused and the draft is kept.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_writes_nothing_outside_the_root_when_an_ancestor_becomes_an_outbound_link_before_staging(
+    ) {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let (_cfg, root, workspace) = fixture();
+        std::fs::create_dir_all(root.path().join("notes/sub")).unwrap();
+        let outside = TempDir::new().unwrap();
+        std::fs::create_dir(outside.path().join("sub")).unwrap();
+        let draft = draft_with_companion(&workspace);
+        let swapped = Rc::new(Cell::new(false));
+        drafts::steps::at(drafts::steps::Step::Resolved, {
+            let (notes, old) = (root.path().join("notes"), root.path().join("notes-old"));
+            let (outside, swapped) = (outside.path().to_path_buf(), Rc::clone(&swapped));
+            move || {
+                swapped.set(true);
+                std::fs::rename(&notes, old)?;
+                std::os::unix::fs::symlink(outside, notes)
+            }
+        });
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        for point in [
+            crate::no_replace::hooks::Point::Publish,
+            crate::no_replace::hooks::Point::Promoted,
+        ] {
+            let (seen, outside) = (Rc::clone(&seen), outside.path().to_path_buf());
+            crate::no_replace::hooks::at(point, move || {
+                seen.borrow_mut().push(names_below(&outside));
+                Ok(())
+            });
+        }
+
+        let result = workspace.promote_draft("untitled", "notes/sub/report.md");
+
+        assert!(swapped.get(), "the other writer never acted");
+        let seen = seen.borrow();
+        assert!(
+            seen.len() == 2 && seen.iter().all(|names| names == &["sub"]),
+            "the outside directory held {seen:?}"
+        );
+        assert_eq!(names_below(outside.path()), ["sub"]);
+        assert!(draft.abs.is_dir(), "the draft was retired");
+        assert_eq!(
+            names_below(&draft.abs),
+            [".chan-draft-id", "draft.md", "image.png"]
+        );
+        assert!(
+            matches!(result, Err(ChanError::WriteConflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(names_below(&root.path().join("notes-old")), ["sub"]);
+    }
+
+    /// `notes/` is moved out of the root after the publication and a
+    /// symbolic link to it takes its name: the parent's path still reaches
+    /// the directory the promotion worked in, but only by leaving the root.
+    /// The facade's last resolution refuses it, what was placed is taken
+    /// back, and the draft is kept.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_keeps_the_draft_when_an_ancestor_moves_outside_the_root_behind_a_link_before_its_last_check(
+    ) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (_cfg, root, workspace) = fixture();
+        std::fs::create_dir_all(root.path().join("notes/sub")).unwrap();
+        let outside = TempDir::new().unwrap();
+        let draft = draft_with_companion(&workspace);
+        let swapped = Rc::new(Cell::new(false));
+        crate::no_replace::hooks::at(crate::no_replace::hooks::Point::Promoted, {
+            let (notes, moved) = (root.path().join("notes"), outside.path().join("notes"));
+            let swapped = Rc::clone(&swapped);
+            move || {
+                swapped.set(true);
+                std::fs::rename(&notes, &moved)?;
+                std::os::unix::fs::symlink(moved, notes)
+            }
+        });
+
+        let result = workspace.promote_draft("untitled", "notes/sub/report.md");
+
+        assert!(swapped.get(), "the other writer never acted");
+        assert!(draft.abs.is_dir(), "the draft was retired");
+        assert_eq!(
+            names_below(&draft.abs),
+            [".chan-draft-id", "draft.md", "image.png"]
+        );
+        assert!(
+            matches!(result, Err(ChanError::WriteConflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(names_below(outside.path()), ["notes", "notes/sub"]);
+    }
+
+    /// A target whose parent directory is itself a symbolic link, here a
+    /// relative one to a directory inside the root, is refused: the parent
+    /// must be a real directory, and nothing reaches the link's target.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_refuses_a_target_whose_parent_is_a_link_inside_the_root() {
+        let (_cfg, root, workspace) = fixture();
+        std::fs::create_dir(root.path().join("real")).unwrap();
+        std::os::unix::fs::symlink("real", root.path().join("link")).unwrap();
+        let draft = workspace.create_draft_dir("untitled").unwrap();
+        std::fs::write(draft.abs.join("draft.md"), "mine").unwrap();
+
+        let result = workspace.promote_draft("untitled", "link/note.md");
+
+        let refusal = format!(
+            "target parent {} is not a directory",
+            workspace.root().join("link").display()
+        );
+        assert!(
+            matches!(&result, Err(ChanError::Io(message)) if *message == refusal),
+            "{result:?}"
+        );
+        assert_eq!(names_below(&root.path().join("real")), Vec::<String>::new());
+        assert!(draft.abs.is_dir(), "the draft was retired");
+        assert_eq!(names_below(&draft.abs), [".chan-draft-id", "draft.md"]);
+    }
+
+    /// The target's parent `notes/` is renamed away after the publication
+    /// and a relative link to it, inside the root, takes its name: the
+    /// parent's path reaches the directory the promotion worked in, but
+    /// through a link. The last check refuses it, what was placed is taken
+    /// back, and the draft is kept.
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_keeps_the_draft_when_its_parent_becomes_a_link_inside_the_root_before_its_last_check(
+    ) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let (_cfg, root, workspace) = fixture();
+        std::fs::create_dir(root.path().join("notes")).unwrap();
+        let draft = draft_with_companion(&workspace);
+        let swapped = Rc::new(Cell::new(false));
+        crate::no_replace::hooks::at(crate::no_replace::hooks::Point::Promoted, {
+            let (notes, moved) = (root.path().join("notes"), root.path().join("moved"));
+            let swapped = Rc::clone(&swapped);
+            move || {
+                swapped.set(true);
+                std::fs::rename(&notes, moved)?;
+                std::os::unix::fs::symlink("moved", notes)
+            }
+        });
+
+        let result = workspace.promote_draft("untitled", "notes/report.md");
+
+        assert!(swapped.get(), "the other writer never acted");
+        assert!(draft.abs.is_dir(), "the draft was retired");
+        assert_eq!(
+            names_below(&draft.abs),
+            [".chan-draft-id", "draft.md", "image.png"]
+        );
+        assert!(
+            matches!(result, Err(ChanError::WriteConflict { .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            names_below(&root.path().join("moved")),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
