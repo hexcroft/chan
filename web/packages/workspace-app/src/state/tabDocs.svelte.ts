@@ -14,7 +14,7 @@
 /// the tab module hands it the resolver and the two writers once, at load.
 
 import { untrack } from "svelte";
-import { SvelteMap } from "svelte/reactivity";
+import { createSubscriber } from "svelte/reactivity";
 import type { FileResponse } from "../api/types";
 import { isEditableText, isExcalidraw } from "./fileTypes";
 import { newUuid } from "./ids";
@@ -36,8 +36,42 @@ export interface TabDocsDeps {
 
 export type InstallEnd = "created" | "reseeded" | "retired" | "legacy" | "busy";
 
+/// One tab id's entry, which a reader in a derived or an effect follows
+/// alone: another id's entry coming or going re-runs nothing of this one's.
+///
+/// The value is a plain field whose readers subscribe, and not a `$state`:
+/// an id is often first read in a derived or an effect, and a source made
+/// while one runs belongs to that run, which never comes to depend on it.
+/// Made on its first read or write, an entry writes nothing as it is made.
+class Entry {
+  #doc: TabDoc | undefined = undefined;
+  #changed: (() => void) | null = null;
+  readonly #follow = createSubscriber((changed) => {
+    this.#changed = changed;
+    return () => {
+      this.#changed = null;
+    };
+  });
+
+  /// Tracked where it is read in a derived or an effect.
+  read(): TabDoc | undefined {
+    this.#follow();
+    return this.#doc;
+  }
+
+  peek(): TabDoc | undefined {
+    return this.#doc;
+  }
+
+  write(doc: TabDoc | undefined): void {
+    if (doc === this.#doc) return;
+    this.#doc = doc;
+    this.#changed?.();
+  }
+}
+
 let deps: TabDocsDeps | null = null;
-const entries = new SvelteMap<string, TabDoc>();
+const entries = new Map<string, Entry>();
 /// Per tab id, whether its mounted editor holds the focus, as the tab's host
 /// answers it: undefined while no editor is mounted.
 const focusProbes = new Map<string, () => boolean | undefined>();
@@ -49,13 +83,14 @@ export function configureTabDocs(d: TabDocsDeps): void {
   deps = d;
 }
 
-/// Read inside a derived or an effect, it follows this id's entry alone.
+/// Read inside a derived or an effect, it follows this id's entry alone,
+/// whether the id has one or not.
 export function tabDocFor(id: string): TabDoc | undefined {
-  return entries.get(id);
+  return entryOf(id).read();
 }
 
 export function hubFor(id: string): Mirror | undefined {
-  const doc = entries.get(id);
+  const doc = tabDocFor(id);
   return doc === "legacy" ? undefined : doc;
 }
 
@@ -96,7 +131,7 @@ function hubLoad(tab: FileTab, content: string, budget: number | null, tokens: P
 /// or holds input CodeMirror has not read, and the load ends as one whose
 /// tab was edited while it read.
 export function installTabDoc(tab: FileTab, r: FileResponse): InstallEnd {
-  const before = entries.get(tab.id);
+  const before = entries.get(tab.id)?.peek();
   const hub = before === "legacy" ? undefined : before;
   if (hub?.busy()) return "busy";
   if (!replicaFlagOn()) {
@@ -106,7 +141,7 @@ export function installTabDoc(tab: FileTab, r: FileResponse): InstallEnd {
       retireHub(tab.id, hub, null);
       return "retired";
     }
-    if (before !== undefined) entries.delete(tab.id);
+    entries.get(tab.id)?.write(undefined);
     return "legacy";
   }
   const load = hubLoad(tab, r.content, replicaBudget(r.max_editable_bytes), {
@@ -116,7 +151,7 @@ export function installTabDoc(tab: FileTab, r: FileResponse): InstallEnd {
   });
   if (load === null) {
     if (hub === undefined) {
-      entries.set(tab.id, "legacy");
+      entryOf(tab.id).write("legacy");
       return "legacy";
     }
     retireHub(tab.id, hub, "legacy");
@@ -126,7 +161,7 @@ export function installTabDoc(tab: FileTab, r: FileResponse): InstallEnd {
   if (hub !== undefined) return hub.install(replica, load.maxEditableBytes) === "applied" ? "reseeded" : "busy";
   noteFocus(tab.id);
   const created = createMirror(replica, load.maxEditableBytes, sinksFor(tab.id, () => created));
-  entries.set(tab.id, created);
+  entryOf(tab.id).write(created);
   installProbe();
   publishText(tab.id, created, created.text());
   return "created";
@@ -166,10 +201,14 @@ export function retireTabDoc(id: string): void {
 /// Keeps an entry exactly while its id is a file tab of the layout. Called
 /// once at the end of each operation that removes tabs, never inside one,
 /// where a tab parked or matched elsewhere is out of the layout for a moment.
+/// An entry that goes is emptied first, so whatever still follows it reads
+/// none.
 export function reapTabDocs(liveIds: ReadonlySet<string>): void {
-  const gone = untrack(() => [...entries].filter(([id]) => !liveIds.has(id)));
-  for (const [id, doc] of gone) {
-    if (doc !== "legacy") doc.retire();
+  for (const [id, entry] of [...entries]) {
+    if (liveIds.has(id)) continue;
+    const doc = entry.peek();
+    if (doc !== undefined && doc !== "legacy") doc.retire();
+    entry.write(undefined);
     entries.delete(id);
     focusHandoffs.delete(id);
   }
@@ -195,11 +234,24 @@ export function takeFocusHandoff(id: string): boolean | undefined {
 }
 
 export function resetTabDocsForTests(): void {
-  for (const doc of entries.values()) if (doc !== "legacy") doc.retire();
+  for (const entry of entries.values()) {
+    const doc = entry.peek();
+    if (doc !== undefined && doc !== "legacy") doc.retire();
+    entry.write(undefined);
+  }
   entries.clear();
   focusProbes.clear();
   focusHandoffs.clear();
   delete (globalThis as ProbeHost).__chanReplicaProbe;
+}
+
+function entryOf(id: string): Entry {
+  let entry = entries.get(id);
+  if (entry === undefined) {
+    entry = new Entry();
+    entries.set(id, entry);
+  }
+  return entry;
 }
 
 function noteFocus(id: string): void {
@@ -213,8 +265,7 @@ function noteFocus(id: string): void {
 function retireHub(id: string, hub: Mirror, next: "legacy" | null): void {
   noteFocus(id);
   hub.retire();
-  if (next === null) entries.delete(id);
-  else entries.set(id, next);
+  entryOf(id).write(next ?? undefined);
 }
 
 function sinksFor(id: string, self: () => Mirror) {
@@ -240,7 +291,7 @@ function publishText(id: string, hub: Mirror, text: string): void {
 /// dispatch from a component's effect, so its callers read untracked, and
 /// that effect does not come to follow the entry or the layout.
 function tabHeldBy(id: string, hub: Mirror): FileTab | undefined {
-  return entries.get(id) === hub ? deps?.liveTab(id) : undefined;
+  return entries.get(id)?.peek() === hub ? deps?.liveTab(id) : undefined;
 }
 
 interface ProbeHub {
@@ -261,8 +312,9 @@ function installProbe(): void {
   host.__chanReplicaProbe = {
     hubs: () =>
       untrack(() =>
-        [...entries].flatMap(([tabId, doc]) =>
-          doc === "legacy"
+        [...entries].flatMap(([tabId, entry]) => {
+          const doc = entry.peek();
+          return doc === undefined || doc === "legacy"
             ? []
             : [{
               tabId,
@@ -270,8 +322,8 @@ function installProbe(): void {
               text: doc.text(),
               queue: queueOf(doc.replica()).map(({ client, seq }) => ({ client, seq })),
               views: doc.views().length,
-            }],
-        ),
+            }];
+        }),
       ),
   };
 }

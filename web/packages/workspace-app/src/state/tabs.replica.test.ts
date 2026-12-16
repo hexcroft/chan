@@ -26,10 +26,14 @@ import type { Mirror } from "./replica/mirror";
 import { queueOf } from "./replica/replica";
 import { resetTabDocsForTests, tabDocFor } from "./tabDocs.svelte";
 import {
+  beginMissingFileReopen,
   cancelPaneMode,
   clearRecentlyClosedTabsForTest,
   conflictDialog,
   dismissConflict,
+  endMissingFileReopen,
+  isDirty,
+  openInPane,
   overwriteConflictedTab,
   refreshTabFromDisk,
   reloadConflictedTab,
@@ -201,6 +205,39 @@ describe("the strip a save writes back", () => {
     expect(strip.toJSON()).toEqual([1, [2], 3, [1]]);
     expect(strip.apply(Text.of(["a  ", "\tb\t"])).toString()).toBe("a\n\tb");
   });
+
+  test("is not written over a commit that lands while the save is out: saved is the text sent, the hub and the tab keep the commit, and the tab is dirty", async () => {
+    editorToolsPrefs.stripTrailingWhitespaceOnSave = true;
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "a\nb");
+    expect(setTabContentByPerson(readTab(TAB)!, "a  \n\tb\t")).toBe("applied");
+    const { view, ime } = openView(hub);
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+    ime.composing = true;
+    let answer!: (r: { mtime: number; mtime_ns: string }) => void;
+    const write = vi.spyOn(api, "write").mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    // Every text the tab holds from the save on, to show no strip landed.
+    const texts: string[] = [];
+    const saving = saveTab(readTab(TAB)!);
+    texts.push(readTab(TAB)!.content);
+
+    // The composition commits while the write is out.
+    view.dispatch({ changes: { from: view.state.doc.length, insert: "x" }, userEvent: "input.type.compose" });
+    ime.composing = false;
+    texts.push(readTab(TAB)!.content);
+    answer({ mtime: 3, mtime_ns: "3000" });
+    await saving;
+    texts.push(readTab(TAB)!.content);
+
+    const committed = "a  \n\tb\tx";
+    const t = readTab(TAB)!;
+    expect(write.mock.calls.map((call) => call[1])).toEqual(["a\n\tb"]);
+    expect({ saved: t.saved, token: t.savedMtimeNs, text: hub.text(), content: t.content, view: view.state.doc.toString(), dirty: isDirty(t), texts,
+      queued: queue(hub).length }).toEqual({
+      saved: "a\n\tb", token: "3000", text: committed, content: committed, view: committed, dirty: true,
+      texts: ["a  \n\tb\t", committed, committed], queued: 2,
+    });
+  });
 });
 
 describe("a conflict's answer over a hub tab", () => {
@@ -295,6 +332,30 @@ describe("a conflict's answer over a hub tab", () => {
     await reloadConflictedTab();
 
     expect({ doc: tabDocFor(TAB), content: readTab(TAB)!.content }).toEqual({ doc: before, content: "theirs" });
+  });
+});
+
+describe("a re-open of a missing hub tab as another file", () => {
+  test("while a view composes over the tab's text ends as edited: the tab keeps its path, kind, mode, text and hub", async () => {
+    const pane = resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "mine");
+    readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
+    openView(hub).ime.composing = true;
+    const before = { path: readTab(TAB)!.path, kind: readTab(TAB)!.fileKind, mode: readTab(TAB)!.mode, content: readTab(TAB)!.content };
+    const read = vi.spyOn(api, "readStream").mockResolvedValue(answer("notes/b.md", "theirs"));
+    read.mockClear();
+
+    // The re-open the missing state's Open runs, the person having agreed
+    // to replace the text.
+    beginMissingFileReopen(TAB, "open", true);
+    await openInPane(pane.id, "notes/b.md");
+    endMissingFileReopen(TAB);
+
+    const t = readTab(TAB)!;
+    expect({ reads: read.mock.calls.map((call) => call[0]), tabs: pane.tabs.map((tab) => tab.id) }).toEqual({ reads: ["notes/b.md"], tabs: [TAB] });
+    expect({ path: t.path, kind: t.fileKind, mode: t.mode, content: t.content, missing: t.fileMissing !== null, doc: tabDocFor(TAB), text: hub.text(),
+      queue: queue(hub) }).toEqual({ ...before, missing: true, doc: hub, text: "mine", queue: [] });
+    expect(notes).toContain("Re-open of notes/b.md was not applied: the tab was edited while it read. The tab keeps its text.");
   });
 });
 

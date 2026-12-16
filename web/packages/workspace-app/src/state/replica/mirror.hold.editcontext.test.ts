@@ -73,7 +73,11 @@ afterEach(() => {
   for (const view of views.splice(0)) view.destroy();
   document.body.innerHTML = "";
   vi.useRealTimers();
+  // A test that expects an error counts it and clears the spy; any other
+  // error, a plugin's crash or a held change that did not apply, fails it.
+  const logged = errors.mock.calls.map((call) => call.map(String).join(" "));
   errors.mockRestore();
+  expect(logged, "an error was logged").toEqual([]);
 });
 
 function newHub(text: string): Mirror {
@@ -207,6 +211,30 @@ describe("EditContext composition hold", () => {
       await tick();
       expect(hub.lagOf(b.view) !== null).toBe(held);
     }
+    expectInStep(hub, "Zabxc");
+  });
+
+  // Nothing is delivered to the view while it composes, so no hold reads
+  // its composition: only the view's own updates see it start, and the end
+  // that follows, with no update of its own, is known by that alone.
+  test("with CodeMirror's flags missing, a change that arrives just after an end, with nothing delivered during the composition, is held for the window", async () => {
+    const hub = newHub("abc");
+    const sibling = open(hub);
+    const b = open(hub);
+    const observer = (b.view as unknown as { observer: Record<string, unknown> }).observer;
+    delete observer.delayedAndroidKey;
+    delete observer.flushingAndroidKey;
+
+    b.view.dispatch({ selection: { anchor: 2 } });
+    composeX(b.view);
+    contextOf(b.view).dispatchEvent(contextEvent("compositionend"));
+    const ended = { composing: b.view.composing, lag: hub.lagOf(b.view) };
+    sibling.view.dispatch({ changes: { from: 0, insert: "Z" } });
+    const arrived = { lag: hub.lagOf(b.view)?.toJSON() ?? null, doc: b.view.state.doc.toString() };
+    // Two frames and 50 ms past the end, it is released.
+    for (let i = 0; i < 4; i += 1) await tick();
+
+    expect({ ended, arrived }).toEqual({ ended: { composing: false, lag: null }, arrived: { lag: [[0, "Z"], 4], doc: "abxc" } });
     expectInStep(hub, "Zabxc");
   });
 });

@@ -7,6 +7,9 @@
 
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
+import { flushSync } from "svelte";
+// @ts-expect-error Svelte publishes no type for the effect and derived its rune transform compiles to.
+import { derived, effect_root, get, user_effect } from "svelte/internal/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 const created = vi.hoisted(() => [] as Array<{ hub: unknown; sinks: { text(t: string): void; caret(f: number, t: number): void } }>);
@@ -405,6 +408,25 @@ describe("a load that installs nothing leaves the hub, its text and its queue as
       banner: after.externalChange }).toEqual({ doc: hub, held: before, content: "one two", ...base, banner: true });
     expect(notes).toEqual(["Reload of notes/a.md was not applied: the tab was edited while it read. The tab keeps its text."]);
   });
+
+  /// Each case: what the read finds that may not have a hub, and how.
+  const unheld: Array<[string, string, Partial<FileResponse>, () => void]> = [
+    ["over the cap", "disk text", { max_editable_bytes: 4 }, () => {}],
+    ["with a carriage return", "disk\r\ntext", {}, () => {}],
+    ["read with the flag turned off", "disk text", {}, () => localStorage.removeItem("chan.replica")],
+  ];
+
+  test.each(unheld)("a load over a hub whose view is composing, of text %s, ends as edited and leaves the hub, its text, its queue and the tab's text", async (_what, text, extra, before) => {
+    resetLayout([blank(TAB, "notes/a.md")]);
+    const hub = await hubWithEdit(TAB, "one", "one two");
+    openView(hub).ime.composing = true;
+    const kept = held(hub);
+    before();
+
+    expect(await load(TAB, text, extra)).toBe("edited");
+
+    expect({ doc: tabDocFor(TAB), held: held(hub), content: readTab(TAB)!.content }).toEqual({ doc: hub, held: kept, content: "one two" });
+  });
 });
 
 describe("a hub writes to the tab the layout holds now", () => {
@@ -598,6 +620,53 @@ describe("an entry lives exactly while its id is a file tab of the layout", () =
     expect(entries()).toEqual({ a: undefined, b, keep });
     expect({ a: a.retired, b: b.retired, keep: held(keep), up: paneMode.active }).toEqual({
       a: true, b: false, keep: kept, up: stillUp,
+    });
+  });
+});
+
+describe("a reader of one tab's entry", () => {
+  /// A reader of TAB's entry made as a component's `$effect` or `$derived`
+  /// is, with every value it read, one per run. Its first read is the first
+  /// of TAB anywhere, made while the effect or the derived runs.
+  function follow(where: "an effect" | "a derived"): { runs: unknown[]; stop(): void } {
+    const runs: unknown[] = [];
+    const read = (): unknown => {
+      const doc = tabDocFor(TAB);
+      runs.push(doc);
+      return doc;
+    };
+    const stop = effect_root(() => {
+      if (where === "an effect") {
+        user_effect(() => {
+          read();
+        });
+      } else {
+        const doc = derived(read);
+        user_effect(() => {
+          get(doc);
+        });
+      }
+    });
+    flushSync();
+    return { runs, stop };
+  }
+
+  test.each(["an effect", "a derived"] as const)("in %s, for an id with no entry, runs again when that id gets an entry and loses it, and never for another id's", async (where) => {
+    const paneId = resetLayout([blank(TAB, "notes/a.md"), blank(OTHER, "notes/o.md")]).id;
+    const { runs, stop } = follow(where);
+    const other = await install(OTHER, "other text");
+    flushSync();
+    await closeTab(paneId, OTHER);
+    flushSync();
+    const quiet = [...runs];
+    const hub = await install(TAB, "tab text");
+    flushSync();
+    await closeTab(paneId, TAB);
+    flushSync();
+    stop();
+
+    expect({ quiet, runs, other: other.retired, hub: hub.retired }).toEqual({
+      quiet: [undefined], runs: [undefined, hub, undefined], other: true, hub: true,
     });
   });
 });

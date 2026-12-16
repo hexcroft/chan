@@ -235,8 +235,20 @@
   // the install leaves, as a hub's or a legacy one, with no empty mount
   // before it to write a caret at 0 or to be replaced. Read once, so the
   // flag turned on later leaves a mounted body as it is.
+  //
+  // The gate holds only until this body has text to show: an entry, or a
+  // tab that is not loading and shows no error or missing file (text a
+  // reopen replayed, or a buffer a failed read kept). From then on a load
+  // of a tab with no entry leaves its editor mounted, as a reload of any
+  // other tab does, so its focus, scroll, history and unread input stay.
+  // A load that failed with nothing to show leaves the gate up for the
+  // next one.
   const gateOn = replicaFlagOn();
-  const gated = $derived(gateOn && tab.loading && doc === undefined);
+  let textShown = false;
+  $effect(() => {
+    if (doc !== undefined || (!tab.loading && !tab.error && !tab.fileMissing)) textShown = true;
+  });
+  const gated = $derived(gateOn && !textShown && tab.loading && doc === undefined);
 
   // On a phone or tablet the style toolbar rides the keyboard: it docks in
   // the bar over it while the text has focus, where the system's own bar is
@@ -405,12 +417,28 @@
   /// a hub's text, the caret, and whether the editor it replaces held the
   /// focus. Read again later, the focus answer would be gone and the caret
   /// would be wherever typing has since moved it.
-  function mountSeed(): { text: string; caret: { from: number; to: number } | null; handoff: boolean | undefined } {
+  function mountSeed(): { text: string; caret: { from: number; to: number } | null; focus: { readonly handoff: boolean | undefined } } {
     return untrack(() => ({
       text: hub?.text() ?? "",
       caret: commandHeld && tab.caretCommand ? { ...tab.caretCommand } : (tab.caret ?? null),
-      handoff: takeFocusHandoff(tab.id),
+      focus: mountFocus(takeFocusHandoff(tab.id)),
     }));
+  }
+
+  /// The focus answer of the editor a mount replaces, kept until the
+  /// mount's first frame has run. The editor takes its own focus as it
+  /// mounts and in a frame it asks for then, so the answer decides that
+  /// focus alone; a caret command later is the pane's to decide.
+  function mountFocus(handoff: boolean | undefined): { readonly handoff: boolean | undefined } {
+    let held = $state(handoff);
+    // Asked for before the editor mounts, so its frame runs ahead of the
+    // editor's; the timeout it sets runs after both.
+    if (handoff !== undefined) requestAnimationFrame(() => setTimeout(() => (held = undefined)));
+    return {
+      get handoff() {
+        return held;
+      },
+    };
   }
 
   /// Whether a mounted editor may take the focus: where the editor it
@@ -2151,8 +2179,8 @@
                 bind:this={wysiwygRef}
                 value={seed.text}
                 valueSync={false}
-                autoFocus={mountMayFocus(seed.handoff)}
-                mayTakeFocus={() => mountMayFocus(seed.handoff)}
+                autoFocus={mountMayFocus(seed.focus.handoff)}
+                mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 shown={active}
                 readonly={readOnly}
                 extraExtensions={hubExtensions}
@@ -2168,8 +2196,8 @@
               <Wysiwyg
                 bind:this={wysiwygRef}
                 bind:value={() => tab.content, (content) => setTabContent(tab, content)}
-                autoFocus={mountMayFocus(seed.handoff)}
-                mayTakeFocus={() => mountMayFocus(seed.handoff)}
+                autoFocus={mountMayFocus(seed.focus.handoff)}
+                mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 shown={active}
                 readonly={readOnly}
                 extraExtensions={docExtensions}
@@ -2276,8 +2304,8 @@
                 bind:this={sourceRef}
                 value={seed.text}
                 valueSync={false}
-                autoFocus={mountMayFocus(seed.handoff)}
-                mayTakeFocus={() => mountMayFocus(seed.handoff)}
+                autoFocus={mountMayFocus(seed.focus.handoff)}
+                mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 path={tab.path}
                 readonly={readOnly}
                 extraExtensions={hubExtensions}
@@ -2289,8 +2317,8 @@
               <Source
                 bind:this={sourceRef}
                 bind:value={() => tab.content, (content) => setTabContent(tab, content)}
-                autoFocus={mountMayFocus(seed.handoff)}
-                mayTakeFocus={() => mountMayFocus(seed.handoff)}
+                autoFocus={mountMayFocus(seed.focus.handoff)}
+                mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 path={tab.path}
                 readonly={readOnly}
                 extraExtensions={docExtensions}

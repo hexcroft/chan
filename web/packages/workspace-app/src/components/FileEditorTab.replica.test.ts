@@ -83,6 +83,7 @@ vi.mock("../state/tabDocs.svelte", async (importOriginal) => {
 
 import Workspace from "./Workspace.svelte";
 import { api } from "../api/client";
+import { isDraftClientPath } from "../api/fileIdentity";
 import { setFetchImpl, setSocketFactory } from "../api/transport";
 import { DemoGraph } from "../demo/graph";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
@@ -92,7 +93,8 @@ import { demoSocketFactory } from "../demo/socket";
 import type { MockWorkspaceStore } from "../demo/store";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { stripTrailingWhitespaceText } from "../editor/tools";
-import { resetLayout } from "../__tests__/tabs";
+import { draftPath } from "../__tests__/drafts";
+import { fileTab, resetLayout } from "../__tests__/tabs";
 import { commandById } from "../state/commands";
 import "../state/commands/install";
 import { resetDocSyncForTests } from "../state/docSync.svelte";
@@ -105,17 +107,23 @@ import { configureTabDocs, resetTabDocsForTests, retireTabDoc, tabDocFor, takeFo
 import {
   cancelPaneMode,
   clearRecentlyClosedTabsForTest,
+  closeTab,
   commitPaneMode,
   enterPaneMode,
+  focusPane,
   isDirty,
+  issueCaretCommand,
   layout,
   liveFileTabById,
   moveTab,
   openFind,
   openInActivePane,
+  openInPane,
   refreshTabFromDisk,
   rekeyTabsForRename,
+  reopenClosedTab,
   reorderTab,
+  saveGoneDraftAsNewDraft,
   saveTab,
   setMode,
   setTabCaret,
@@ -332,6 +340,13 @@ function onlyView(target: HTMLElement): EditorView {
   return all[0]!;
 }
 
+/// The one editor mounted in pane `paneId`.
+function paneView(target: HTMLElement, paneId: string): EditorView {
+  const pane = target.querySelector<HTMLElement>(`[data-pane-id="${paneId}"]`);
+  if (!pane) throw new Error(`no pane ${paneId}`);
+  return onlyView(pane);
+}
+
 function queue(hub: Mirror): Array<{ client: string; seq: number }> {
   return queueOf(hub.replica()).map(({ client, seq }) => ({ client, seq }));
 }
@@ -456,6 +471,100 @@ describe("the first load", () => {
       doc: undefined,
       sessions: [id],
       docSockets: 1,
+    });
+  });
+});
+
+describe("a later load of a tab with no entry", () => {
+  /// Each case: how a tab comes to show text with no entry, answering its id.
+  const ways = [
+    ["a reopened tab, whose closed buffer is replayed with no read", async (): Promise<string> => {
+      const id = await open(PATH, { mode: "source" });
+      await closeTab(PANE, id);
+      await settle();
+      expect(reopenClosedTab()).toBe(true);
+      await settle();
+      return id;
+    }],
+    ["a tab whose first read failed and kept the text it held", async (): Promise<string> => {
+      // The tab holds text as its first load starts, as a restored one does.
+      resetLayout([fileTab({ id: "held-tab", path: PATH, mode: "source", content: TEXT, saved: TEXT, loading: true })]);
+      await settle();
+      vi.spyOn(api, "readStream").mockRejectedValueOnce(new Error("the server went away"));
+      expect(await refreshTabFromDisk("held-tab")).toBe("failed");
+      await settle();
+      return "held-tab";
+    }],
+  ] as const;
+
+  test.each(ways)("%s keeps its editor mounted, the same view, through a later read that leaves it legacy", async (_name, make) => {
+    const target = await mountLayout();
+    const id = await make();
+    const view = onlyView(target);
+    const before = { doc: tabDocFor(id), loading: live(id).loading, error: live(id).error, text: view.state.doc.toString() };
+    const hold = holdFileStreams();
+    capNextRead(8);
+    const reading = refreshTabFromDisk(id);
+    await settle();
+    const all = views(target);
+    const during = { loading: live(id).loading, editors: all.length, same: all[0] === view };
+    hold.release();
+    const end = await reading;
+    await settle();
+
+    expect({ before, during, end, after: { doc: tabDocFor(id), editors: views(target).length, same: views(target)[0] === view } }).toEqual({
+      before: { doc: undefined, loading: false, error: null, text: TEXT },
+      during: { loading: true, editors: 1, same: true },
+      end: "installed",
+      after: { doc: "legacy", editors: 1, same: true },
+    });
+  });
+
+  test("a first read that failed with no text to show leaves the gate up: the next read mounts one editor, once it installs", async () => {
+    const target = await mountLayout();
+    vi.spyOn(api, "readStream").mockRejectedValueOnce(new Error("the server went away"));
+    const id = await open(PATH, { mode: "source" });
+    const failed = { error: live(id).error, editors: views(target).length };
+    const hold = holdFileStreams();
+    const mounts = countMounts(target);
+    const reading = refreshTabFromDisk(id);
+    await settle();
+    const during = { loading: live(id).loading, editors: views(target).length };
+    hold.release();
+    const end = await reading;
+    await settle();
+
+    expect({ failed, during, end, mounts: mounts(), hub: isHub(id), text: hubView(id).state.doc.toString(), zero: zeroCarets(id) }).toEqual({
+      failed: { error: "the server went away", editors: 0 },
+      during: { loading: true, editors: 0 },
+      end: "installed", mounts: 1, hub: true, text: TEXT, zero: [],
+    });
+  });
+});
+
+describe("the scroll at a mount", () => {
+  const modes = ["source", "wysiwyg"] as const;
+  const centered = (scroll: MockInstance<typeof EditorView.scrollIntoView>) =>
+    scroll.mock.calls.filter(([, options]) => options?.y === "center");
+
+  test.each(modes)("a hub mount in %s mode opens with its seeded caret scrolled to the middle of the view", async (mode) => {
+    const scroll = vi.spyOn(EditorView, "scrollIntoView");
+    await mountLayout();
+    const id = await open(PATH, { mode, initialSelection: { from: 17, to: 17 } });
+
+    expect({ hub: isHub(id), head: hubView(id).state.selection.main.head, centered: centered(scroll) }).toEqual({
+      hub: true, head: 17, centered: [[17, { y: "center" }]],
+    });
+  });
+
+  test.each(modes)("a legacy mount in %s mode scrolls nothing to the middle of the view", async (mode) => {
+    const scroll = vi.spyOn(EditorView, "scrollIntoView");
+    const target = await mountLayout();
+    capNextRead(8);
+    const id = await open(PATH, { mode, initialSelection: { from: 17, to: 17 } });
+
+    expect({ doc: tabDocFor(id), head: onlyView(target).state.selection.main.head, centered: centered(scroll) }).toEqual({
+      doc: "legacy", head: 17, centered: [],
     });
   });
 });
@@ -641,6 +750,92 @@ describe("a change between a hub and none", () => {
 
     expect({ fresh: view !== before, active: document.activeElement, editor: view.hasFocus }).toEqual({ fresh: true, active: document.body, editor: false });
   });
+
+  // The answer of the editor a remount replaces decides the new editor's
+  // focus as it mounts, and nothing after: a caret command later takes the
+  // focus by the pane's rule.
+  test.each(focusCases)("%s, with the editor unfocused in the focused pane: a caret command after the mount's first frame focuses the editor", async (_name, start, change) => {
+    start();
+    const target = await mountLayout();
+    const id = await open(PATH, { mode: "source" });
+    onlyView(target).contentDOM.blur();
+    change();
+    await reload(id);
+    await frames();
+    const view = onlyView(target);
+    const mounted = view.hasFocus;
+    issueCaretCommand(live(id), 3, 3);
+    await frames();
+
+    expect({ mounted, head: view.state.selection.main.head, focus: view.hasFocus }).toEqual({ mounted: false, head: 3, focus: true });
+  });
+
+  test.each(focusCases)("%s, with the editor focused: a caret command after the mount's first frame, while another pane holds the focus, leaves it there", async (_name, start, change) => {
+    start();
+    const target = await mountLayout();
+    const id = await open(PATH, { mode: "source" });
+    const other = splitPane(PANE, "row", "after", false)!;
+    await settle();
+    await openInPane(other, "notes/b.md", { mode: "source" });
+    await settle();
+    focusPane(PANE);
+    await settle();
+    expect(paneView(target, PANE).hasFocus, "the editor took the focus back with its pane").toBe(true);
+    change();
+    await reload(id);
+    await frames();
+    const view = paneView(target, PANE);
+    const mounted = view.hasFocus;
+    focusPane(other);
+    await settle();
+    const elsewhere = paneView(target, other);
+    const moved = elsewhere.hasFocus;
+    issueCaretCommand(live(id), 3, 3);
+    await frames();
+
+    expect({ mounted, moved, head: view.state.selection.main.head, focus: view.hasFocus, other: elsewhere.hasFocus }).toEqual({
+      mounted: true, moved: true, head: 3, focus: false, other: true,
+    });
+  });
+
+  test("a hub tab whose draft is gone, saved as a new draft: one legacy mount that keeps the caret and takes the focus by the pane's rule, then typing, a save and the dirty state work", async () => {
+    const target = await mountLayout();
+    const id = await open(PATH, { mode: "source" });
+    place(onlyView(target), 5);
+    await settle();
+    const gone = draftPath("untitled-9");
+    const mounts = countMounts(target);
+    // Where a hub tab renamed to a draft's path is left once that draft
+    // goes: its hub and its text, the file missing.
+    Object.assign(live(id), { path: gone, fileMissing: { path: gone, fragment: null } });
+    await settle();
+    const missing = { hub: isHub(id), editors: views(target).length };
+    const write = vi.spyOn(api, "write");
+    expect(await saveGoneDraftAsNewDraft(id)).toBe(true);
+    await settle();
+    await frames();
+    const view = onlyView(target);
+    const t = live(id);
+    const fresh = t.path;
+    const after = {
+      doc: tabDocFor(id), draft: isDraftClientPath(fresh) && fresh !== gone, missing: t.fileMissing, mounts: mounts(),
+      head: view.state.selection.main.head, caret: t.caret, focus: view.hasFocus, content: t.content, dirty: isDirty(t),
+    };
+    type(view, "!");
+    await settle();
+    const typed = { content: live(id).content, dirty: isDirty(live(id)) };
+    await saveTab(live(id));
+    await settle();
+    const edited = `${TEXT.slice(0, 5)}!${TEXT.slice(5)}`;
+
+    expect({ missing, after, typed, puts: puts(write), dirty: isDirty(live(id)) }).toEqual({
+      missing: { hub: true, editors: 0 },
+      after: { doc: "legacy", draft: true, missing: null, mounts: 1, head: 5, caret: { from: 5, to: 5 }, focus: true, content: TEXT, dirty: false },
+      typed: { content: edited, dirty: true },
+      puts: [[fresh, TEXT], [fresh, edited]],
+      dirty: false,
+    });
+  });
 });
 
 describe("a hub tab whose body moves", () => {
@@ -679,9 +874,9 @@ describe("a hub tab whose body moves", () => {
 
   // Two bodies of one tab at once, as while a move's old body is still up:
   // the one that registered last owns the caret, and the other writes none.
-  test("of two bodies at once, the older one's selection writes no caret", async () => {
+  test.each(["wysiwyg", "source"] as const)("of two bodies at once in %s mode, the older one's selection writes no caret", async (mode) => {
     await mountLayout();
-    const id = await open(PATH);
+    const id = await open(PATH, { mode });
     const older = hubView(id);
     await mountLayout();
     const [first, newer] = hubOf(id).views();

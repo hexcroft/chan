@@ -56,7 +56,11 @@ afterEach(() => {
   for (const view of views.splice(0)) view.destroy();
   document.body.innerHTML = "";
   vi.useRealTimers();
+  // A test that expects an error counts it and clears the spy; any other
+  // error, a plugin's crash or a held change that did not apply, fails it.
+  const logged = errors.mock.calls.map((call) => call.map(String).join(" "));
   errors.mockRestore();
+  expect(logged, "an error was logged").toEqual([]);
 });
 
 function newHub(text: string): Mirror {
