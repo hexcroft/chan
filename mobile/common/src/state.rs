@@ -91,7 +91,7 @@ pub(crate) struct StagedNavigationMeta {
     pub target_last_remote_origin: Option<(String, String)>,
     pub target_computers_error_page: bool,
     pub target_transport_seed: Option<PageTransportSeed>,
-    pub pending_show_card_written: bool,
+    pub pending_show_card: Option<Option<String>>,
     pub prepared_commit: Option<crate::close_preflight::PreparedMobileCommit>,
     pub departure_tx: Option<tokio::sync::oneshot::Sender<bool>>,
 }
@@ -152,7 +152,7 @@ pub(crate) struct PendingNavigationTicket {
     pub target_computers_error_page: bool,
     pub target_transport_seed: Option<PageTransportSeed>,
     pub pending_show_card_written: bool,
-    pub recovery_op: Option<PendingRecoveryOp>,
+    pub recovery_ops: Vec<PendingRecoveryOp>,
     pub departure_tx: Option<tokio::sync::oneshot::Sender<bool>>,
     pub left_listening_launcher: bool,
     pub phase: PendingNavPhase,
@@ -233,9 +233,11 @@ pub struct AppState {
     pub(crate) platform: OnceLock<Arc<dyn crate::MobilePlatform>>,
     /// Unified committed and pending navigation state for `"main"`.
     ///
-    /// Lock order: `pending_notices -> navigation_lock -> close_preflight` and
-    /// `recovery_event_lock -> navigation_lock -> close_preflight`. Never held
-    /// across `.await`, `window.navigate`, `window.eval`, or native dialogs.
+    /// Lock order: `pending_notices -> navigation_lock -> { close_preflight,
+    /// pending_show_card }` and `recovery_event_lock -> { navigation_lock ->
+    /// { close_preflight, pending_show_card }, main_transport_state }`. Never
+    /// held across `.await`, `window.navigate`, `window.eval`, or native
+    /// dialogs.
     pub(crate) navigation_lock: Mutex<NavigationState>,
     /// Active close-preflight and finalize waiter registry for `"main"`.
     pub(crate) close_preflight: crate::close_preflight::ClosePreflightState,
@@ -449,6 +451,16 @@ pub struct AppState {
     #[cfg(test)]
     pub(crate) reconnect_timeout_for_test: Mutex<Option<std::time::Duration>>,
     #[cfg(test)]
+    pub(crate) navigate_guarded_timeout_for_test: Mutex<Option<std::time::Duration>>,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) main_thread_dispatch_hook: Mutex<
+        Option<Arc<dyn Fn(Box<dyn FnOnce() + Send + 'static>) -> Result<(), String> + Send + Sync>>,
+    >,
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) after_ui_running_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
     pub(crate) connect_before_commit:
         Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// Lets a direct connect reach a plain-http devserver on this machine, the
@@ -560,6 +572,12 @@ impl AppState {
             #[cfg(test)]
             reconnect_timeout_for_test: Mutex::new(None),
             #[cfg(test)]
+            navigate_guarded_timeout_for_test: Mutex::new(None),
+            #[cfg(test)]
+            main_thread_dispatch_hook: Mutex::new(None),
+            #[cfg(test)]
+            after_ui_running_hook: Mutex::new(None),
+            #[cfg(test)]
             connect_before_commit: Mutex::new(None),
             #[cfg(test)]
             admit_loopback_direct_for_test: std::sync::atomic::AtomicBool::new(false),
@@ -605,12 +623,54 @@ impl AppState {
         }
     }
 
-    /// Claim `navigation_epoch` ahead of an async leave and immediately retire
-    /// any active preflight waiter so superseded reconnects cannot land.
+    /// Atomically snapshot `(committed.url, NavigationTicket)` under a single
+    /// `navigation_lock` acquisition before slow async fetches or preflight.
+    pub(crate) fn capture_committed_url_and_ticket(&self) -> (Option<url::Url>, NavigationTicket) {
+        let nav = lock_or_recover(&self.navigation_lock);
+        (
+            nav.committed.url.clone(),
+            NavigationTicket {
+                page_generation: nav.committed.committed_gen,
+                navigation_epoch: nav.navigation_epoch,
+            },
+        )
+    }
+
+    /// Whether `(committed_gen, navigation_epoch)` still match `ticket`.
+    pub(crate) fn navigation_ticket_matches(&self, ticket: NavigationTicket) -> bool {
+        let nav = lock_or_recover(&self.navigation_lock);
+        nav.committed.committed_gen == ticket.page_generation
+            && nav.navigation_epoch == ticket.navigation_epoch
+    }
+
+    /// Claim `navigation_epoch` ahead of an async leave only while
+    /// `(committed_gen, navigation_epoch)` still match `expected`, retiring
+    /// report waiters without disturbing active finalize operations.
+    pub(crate) fn claim_async_leave_ticket_for(
+        &self,
+        expected: NavigationTicket,
+    ) -> Result<NavigationTicket, String> {
+        let mut nav = lock_or_recover(&self.navigation_lock);
+        if nav.committed.committed_gen != expected.page_generation
+            || nav.navigation_epoch != expected.navigation_epoch
+        {
+            return Err("navigation was superseded".to_string());
+        }
+        nav.navigation_epoch = nav.navigation_epoch.saturating_add(1);
+        self.close_preflight.retire_reports_only();
+        Ok(NavigationTicket {
+            page_generation: nav.committed.committed_gen,
+            navigation_epoch: nav.navigation_epoch,
+        })
+    }
+
+    /// Claim `navigation_epoch` ahead of an async leave and retire active
+    /// report waiters so superseded reconnects cannot land.
+    #[cfg(test)]
     pub(crate) fn claim_async_leave_ticket(&self) -> NavigationTicket {
         let mut nav = lock_or_recover(&self.navigation_lock);
         nav.navigation_epoch = nav.navigation_epoch.saturating_add(1);
-        self.close_preflight.retire_active();
+        self.close_preflight.retire_reports_only();
         NavigationTicket {
             page_generation: nav.committed.committed_gen,
             navigation_epoch: nav.navigation_epoch,

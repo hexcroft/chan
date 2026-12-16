@@ -2728,17 +2728,18 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
                 ingress_instance: None,
             })
         };
-    let abort_restore = fence
-        .prepared_commit
-        .as_ref()
-        .map(|prep| (prep.operation_id.clone(), prep.document_id.clone()));
+    let abort_restore = fence.prepared_commit.as_ref().map(|prep| {
+        (
+            prep.operation_id.clone(),
+            prep.document_id.clone(),
+            prep.committed_gen,
+            prep.native_incarnation,
+        )
+    });
     let window_for_abort = window.clone();
     let app_for_main = app.clone();
-    let state = Arc::clone(state);
+    let state_for_main = Arc::clone(state);
     let id = id.to_string();
-    let (send, receive) = tokio::sync::oneshot::channel();
-    let expired = CancellationToken::new();
-    let queued = expired.clone();
     let NavigationFence {
         operation_epoch,
         reconnect,
@@ -2748,15 +2749,26 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
         departure_tx,
     } = fence;
     let main_abort_restore = abort_restore.clone();
-    let dispatch_result = app.run_on_main_thread(move || {
+    let timeout = {
+        #[cfg(test)]
+        {
+            state
+                .navigate_guarded_timeout_for_test
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or(Duration::from_secs(5))
+        }
+        #[cfg(not(test))]
+        {
+            Duration::from_secs(5)
+        }
+    };
+    let dispatch = crate::dispatch_on_main_thread_cancellable(app, Some(timeout), move || {
         let mut handed_to_commit = false;
         let window_for_main_abort = window.clone();
         let navigate = || -> Result<(), String> {
-            if queued.is_cancelled() {
-                return Err("gateway navigation expired".into());
-            }
             if let Some(opened) = opened {
-                if !state.devservers.is_serial(&id, opened.serial) {
+                if !state_for_main.devservers.is_serial(&id, opened.serial) {
                     return Err("the devserver connection changed while opening".into());
                 }
             }
@@ -2774,7 +2786,7 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
                         crate::state::NavigationClaim::Exact(ticket)
                     }
                     crate::state::NavigationClaim::Force => {
-                        let current = state.capture_navigation_ticket();
+                        let current = state_for_main.capture_navigation_ticket();
                         if current.navigation_epoch != expected_epoch {
                             return Err("a newer navigation superseded the reconnect".to_string());
                         }
@@ -2795,7 +2807,7 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
                 target_last_remote_origin: Some((origin, id.clone())),
                 target_computers_error_page: false,
                 target_transport_seed,
-                pending_show_card_written: false,
+                pending_show_card: None,
                 prepared_commit,
                 departure_tx,
             };
@@ -2803,7 +2815,7 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
             crate::navigate_main_on_ui_thread(
                 &app_for_main,
                 &window,
-                &state,
+                &state_for_main,
                 url,
                 effective_claim,
                 meta,
@@ -2817,7 +2829,7 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
             .map(|(generation, _)| generation)
             .or(opened.map(|opened| opened.generation));
         let result = if let Some(generation) = generation {
-            state
+            state_for_main
                 .at_native_policy_generation(&id, generation, navigate)
                 .ok_or_else(|| "the devserver connection was superseded".to_string())
                 .and_then(|result| result)
@@ -2825,34 +2837,27 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
             navigate()
         };
         if result.is_err() && !handed_to_commit {
-            if let Some((op_id, doc_id)) = main_abort_restore {
-                crate::close_preflight::dispatch_resume_and_restore_op(
-                    &window_for_main_abort,
-                    &op_id,
-                    &uuid::Uuid::new_v4().to_string(),
-                    &doc_id,
-                );
+            if let Some((op_id, doc_id, committed_gen, native_incarnation)) = main_abort_restore {
+                if state_for_main.committed_gen() == committed_gen
+                    && state_for_main.native_incarnation() == native_incarnation
+                {
+                    crate::close_preflight::dispatch_resume_and_restore_op(
+                        &window_for_main_abort,
+                        &op_id,
+                        &uuid::Uuid::new_v4().to_string(),
+                        &doc_id,
+                    );
+                }
             }
         }
-        let _ = send.send(result);
-    });
-    if let Err(error) = dispatch_result {
-        if let Some((op_id, doc_id)) = abort_restore {
-            crate::close_preflight::dispatch_resume_and_restore_op(
-                &window_for_abort,
-                &op_id,
-                &uuid::Uuid::new_v4().to_string(),
-                &doc_id,
-            );
-        }
-        return Err(error.to_string());
-    }
-    let result = tokio::time::timeout(Duration::from_secs(5), receive).await;
-    expired.cancel();
-    match result {
-        Ok(Ok(inner)) => inner,
-        Ok(Err(_)) => {
-            if let Some((op_id, doc_id)) = abort_restore {
+        result
+    })
+    .await;
+    let restore_if_not_run = || {
+        if let Some((op_id, doc_id, committed_gen, native_incarnation)) = abort_restore {
+            if state.committed_gen() == committed_gen
+                && state.native_incarnation() == native_incarnation
+            {
                 crate::close_preflight::dispatch_resume_and_restore_op(
                     &window_for_abort,
                     &op_id,
@@ -2860,17 +2865,20 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
                     &doc_id,
                 );
             }
+        }
+    };
+    match dispatch {
+        Ok(inner) => inner,
+        Err(crate::DispatchUiError::ScheduleFailed(err)) => {
+            restore_if_not_run();
+            Err(err)
+        }
+        Err(crate::DispatchUiError::Dropped) => {
+            restore_if_not_run();
             Err("gateway navigation cancelled".to_string())
         }
-        Err(_) => {
-            if let Some((op_id, doc_id)) = abort_restore {
-                crate::close_preflight::dispatch_resume_and_restore_op(
-                    &window_for_abort,
-                    &op_id,
-                    &uuid::Uuid::new_v4().to_string(),
-                    &doc_id,
-                );
-            }
+        Err(crate::DispatchUiError::TimedOut) => {
+            restore_if_not_run();
             Err("gateway navigation timed out".to_string())
         }
     }

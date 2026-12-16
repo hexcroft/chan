@@ -155,7 +155,7 @@ pub trait MobilePlatform: Send + Sync + 'static {
     /// settles the prompt asynchronously via `settle_back_confirm`.
     fn show_back_confirm(&self, request_id: u64, title: &str, message: &str) -> Result<(), String> {
         let _ = (request_id, title, message);
-        Ok(())
+        Err("native back confirmation is unavailable on this platform".to_string())
     }
 
     /// Dismiss a previously presented native Back confirmation alert for

@@ -8,8 +8,8 @@
 //! `(native_incarnation, committed_gen, document_id)` tuple.
 //!
 //! Lock order across this module is strictly acyclic:
-//! - `pending_notices -> navigation_lock -> close_preflight`
-//! - `recovery_event_lock -> { navigation_lock -> close_preflight, main_transport_state }`
+//! - `pending_notices -> navigation_lock -> { close_preflight, pending_show_card }`
+//! - `recovery_event_lock -> { navigation_lock -> { close_preflight, pending_show_card }, main_transport_state }`
 //! - `active_close_window`, `back_request`, and `remote_origin_versions` are
 //!   independent leaf locks.
 //!
@@ -70,12 +70,13 @@ pub(crate) const BACKSTOP_COMMIT_WINDOW_MS: u64 = 15_000;
 pub(crate) const DEAD_HOST_BACKSTOP_MS: u64 = 180_000;
 /// Minimum remaining lease margin before a discard step requires renewal.
 pub(crate) const LEASE_RENEW_HEADROOM_MARGIN_MS: u64 = 500;
-/// Maximum re-prompts when Phase 3A reports newly protected buffers before
-/// commit.
+/// Maximum re-prompts when `freeze_and_verify` reports newly protected buffers
+/// before commit.
 pub(crate) const MAX_INVENTORY_RERUNS: usize = 2;
 /// Maximum time a dispatched navigation may stay uncommitted before the host
 /// stops loading and restores a surviving outgoing page (inside the 180 s
 /// page backstop).
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 pub(crate) const UNCOMMITTED_DEPARTURE_BOUND: Duration = Duration::from_secs(150);
 
 const BACK_CONFIRM_TITLE: &str = "Leave without verifying edits?";
@@ -1055,7 +1056,6 @@ impl ClosePreflightState {
         rx
     }
 
-    #[cfg(any(target_os = "ios", target_os = "android", test))]
     pub(crate) fn mark_dispatch_timed_out(&self, dispatch_id: u64) {
         lock_or_recover(&self.inner).timed_out_dispatch_id = Some(dispatch_id);
     }
@@ -1070,8 +1070,51 @@ impl ClosePreflightState {
         }
     }
 
-    /// Immediately retire every active report and finalize waiter so awaiting
-    /// tasks wake and exit without waiting out timeouts.
+    /// Retire only interactive report waiters (`pending_reports`), leaving
+    /// active finalize operations untouched until a navigation stages or
+    /// commits.
+    pub(crate) fn retire_reports_only(&self) {
+        let mut inner = lock_or_recover(&self.inner);
+        for (_, mut entry) in inner.pending_reports.drain() {
+            if let Some(tx) = entry.ack_tx.take() {
+                let _ = tx.send(Err(WaiterAbort::NavigationChanged));
+            }
+            if let Some(tx) = entry.done_tx.take() {
+                let _ = tx.send(Err(WaiterAbort::NavigationChanged));
+            }
+        }
+    }
+
+    /// Retire in-flight finalize waiters belonging to `committed_gen` with
+    /// `WaiterAbort::NavigationChanged` and return their
+    /// `(operation_id, request_id, document_id)` tuples so an overtaking
+    /// navigation adopts recovery ownership if its provisional load fails.
+    pub(crate) fn retire_finalizes_for_gen(
+        &self,
+        committed_gen: u64,
+    ) -> Vec<(String, String, String)> {
+        let mut inner = lock_or_recover(&self.inner);
+        let keys: Vec<String> = inner
+            .pending_finalizes
+            .iter()
+            .filter(|(_, entry)| entry.committed_gen == committed_gen)
+            .map(|(req_id, _)| req_id.clone())
+            .collect();
+        let mut retired = Vec::with_capacity(keys.len());
+        for req_id in keys {
+            if let Some(mut entry) = inner.pending_finalizes.remove(&req_id) {
+                if let Some(tx) = entry.tx.take() {
+                    let _ = tx.send(Err(WaiterAbort::NavigationChanged));
+                }
+                retired.push((entry.operation_id, req_id, entry.document_id));
+            }
+        }
+        retired
+    }
+
+    /// Immediately retire every active report and finalize waiter on proven
+    /// replacement or WebView lifecycle teardown so awaiting tasks wake and
+    /// exit without waiting out timeouts.
     pub(crate) fn retire_active(&self) {
         let mut inner = lock_or_recover(&self.inner);
         for (_, mut entry) in inner.pending_reports.drain() {
@@ -2038,11 +2081,12 @@ pub(crate) struct ApprovedMobilePreflight {
     pub drain_ms: u64,
 }
 
-/// Result of Stage 1 interactive mobile leave preflight (before slow prep).
+/// Result of interactive mobile leave preflight (before slow prep).
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum MobilePreflightDecision {
-    /// Non-editable surface or verified `LegacyBootIpc` page: skip Phase 3A/3B.
+    /// Non-editable surface or verified `LegacyBootIpc` page: skip commit
+    /// prepare.
     Bypass { is_legacy_boot_ipc: bool },
     /// User chose "Keep editing" or declined leaving.
     Cancel { reason: String },
@@ -2096,7 +2140,8 @@ pub(crate) enum MobileCommitPrepareOutcome {
     Aborted { reason: String },
 }
 
-/// Interpreted result of a single Phase 3A or Phase 3B reply.
+/// Interpreted result of a single `freeze_and_verify` or `commit_discard`
+/// reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum PrepareStepOutcome {
@@ -2342,28 +2387,40 @@ async fn prompt_unverified_standalone(
     prompt_unverified_from_draining(state, request_id, page_generation, &mut guard, reason).await
 }
 
-/// Run Stage 1 host-orchestrated interactive mobile leave preflight (page stays
+/// Run host-orchestrated interactive mobile leave preflight (page stays
 /// unfrozen).
 ///
 /// Handles `BOOT_EVIDENCE_WAIT` (`600 ms` / `1200 ms`, failing closed on
 /// timeout), `chan:close-preflight` (`drain_ms`, `ACK_TIMEOUT_*`,
 /// `DRAIN_DEADLINE` paused on `asking`), and native two-button unknown-existence
-/// fallback when `confirm_on_unverified` is true.
+/// fallback when `confirm_on_unverified` is true. Rejects immediately with
+/// `Cancel { reason: "navigation_changed" }` if `committed_gen` no longer
+/// matches `expected_gen`.
 pub(crate) async fn run_mobile_leave_preflight<R: tauri::Runtime>(
     state: &Arc<AppState>,
     window: &tauri::WebviewWindow<R>,
+    expected_gen: u64,
     action: ClosePreflightAction,
     drain_ms: u64,
     active_transfer: ActiveTransferKind,
     confirm_on_unverified: bool,
 ) -> MobilePreflightDecision {
-    let expected_gen = state.committed_gen();
+    if state.committed_gen() != expected_gen {
+        return MobilePreflightDecision::Cancel {
+            reason: "navigation_changed".to_string(),
+        };
+    }
     let classification = await_mobile_boot_evidence(state, expected_gen, true).await;
     match classification {
         SupportClassification::Bypass { is_legacy_boot_ipc } => {
             MobilePreflightDecision::Bypass { is_legacy_boot_ipc }
         }
         SupportClassification::Unverified(reason) => {
+            if matches!(reason, UnverifiedReason::NavigationChanged) {
+                return MobilePreflightDecision::Cancel {
+                    reason: "navigation_changed".to_string(),
+                };
+            }
             if !confirm_on_unverified {
                 return MobilePreflightDecision::Cancel {
                     reason: format!("unverified: {}", reason.description()),
@@ -2446,12 +2503,50 @@ pub(crate) async fn run_mobile_leave_preflight<R: tauri::Runtime>(
     }
 }
 
-/// Run Stage 2 short commit prepare (`freeze_and_verify` + optional
-/// `renew_lease` / `commit_discard`), proving `short_lease_disarmed == true`
-/// and `Instant::now() < backstop_commit_deadline` before returning `Ready`.
+/// Dispatch `resume_and_restore` for `operation_id` if `approved`'s document
+/// is still committed and no pending navigation already adopted recovery
+/// ownership for `operation_id`.
+fn restore_if_same_document_unowned<R: tauri::Runtime>(
+    state: &AppState,
+    window: &tauri::WebviewWindow<R>,
+    approved: &ApprovedMobilePreflight,
+    operation_id: &str,
+) {
+    let should_restore = {
+        let nav = lock_or_recover(&state.navigation_lock);
+        if nav.committed.committed_gen != approved.committed_gen
+            || nav.native_incarnation != approved.native_incarnation
+        {
+            false
+        } else {
+            let owned_by_pending = nav.pending.as_ref().is_some_and(|pending| {
+                pending.recovery_ops.iter().any(|op| {
+                    op.operation_id == operation_id
+                        && op.from_committed_gen == approved.committed_gen
+                })
+            });
+            !owned_by_pending
+        }
+    };
+    if should_restore {
+        dispatch_resume_and_restore_op(
+            window,
+            operation_id,
+            &Uuid::new_v4().to_string(),
+            &approved.document_id,
+        );
+    }
+}
+
+/// Run short commit prepare (`freeze_and_verify` + optional `renew_lease` /
+/// `commit_discard`), proving `short_lease_disarmed == true` and
+/// `Instant::now() < backstop_commit_deadline` before returning `Ready`.
 ///
-/// On any refusal, veto, timeout, or missing disarm proof, dispatches
-/// `resume_and_restore` to the surviving page before returning `Aborted`.
+/// On any refusal, veto, timeout, or missing disarm proof once
+/// `freeze_and_verify` has been dispatched, dispatches `resume_and_restore`
+/// to the surviving document unless a pending navigation already adopted
+/// recovery ownership (skipping only `not_frozen` on `freeze_and_verify` and
+/// `NewlyProtected` retries that send `resume`).
 pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
     state: &Arc<AppState>,
     window: &tauri::WebviewWindow<R>,
@@ -2511,22 +2606,19 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
         {
             Ok(reply) => reply,
             Err(FinalizeTransportError::Timeout) => {
-                dispatch_resume_and_restore_op(
-                    window,
-                    &operation_id,
-                    &Uuid::new_v4().to_string(),
-                    &approved.document_id,
-                );
+                restore_if_same_document_unowned(state, window, &approved, &operation_id);
                 return MobileCommitPrepareOutcome::Aborted {
                     reason: "finalize_timeout".to_string(),
                 };
             }
             Err(FinalizeTransportError::NavigationChanged) => {
+                restore_if_same_document_unowned(state, window, &approved, &operation_id);
                 return MobileCommitPrepareOutcome::Aborted {
                     reason: "navigation_changed".to_string(),
                 };
             }
             Err(FinalizeTransportError::EvalError(err)) => {
+                restore_if_same_document_unowned(state, window, &approved, &operation_id);
                 return MobileCommitPrepareOutcome::Aborted {
                     reason: format!("eval_error: {err}"),
                 };
@@ -2536,12 +2628,13 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
         let freeze_request_id = freeze_reply.request_id.clone();
         match classify_prepare_reply(intent, disarm_short_lease, freeze_reply) {
             PrepareStepOutcome::NewlyProtected { .. } => {
-                dispatch_resume_op(window, &operation_id, &approved.document_id);
                 if reruns >= MAX_INVENTORY_RERUNS {
+                    restore_if_same_document_unowned(state, window, &approved, &operation_id);
                     return MobileCommitPrepareOutcome::Aborted {
                         reason: "newly_protected_limit".to_string(),
                     };
                 }
+                dispatch_resume_op(window, &operation_id, &approved.document_id);
                 reruns += 1;
                 let ack_timeout = mobile_ack_timeout(state);
                 match run_window_report(
@@ -2588,21 +2681,27 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                 }
             }
             PrepareStepOutcome::Stale { .. } => {
+                restore_if_same_document_unowned(state, window, &approved, &operation_id);
                 return MobileCommitPrepareOutcome::Aborted {
                     reason: "stale".to_string(),
                 };
             }
             PrepareStepOutcome::CopyUnavailable { .. } => {
+                restore_if_same_document_unowned(state, window, &approved, &operation_id);
                 return MobileCommitPrepareOutcome::Aborted {
                     reason: "copy_unavailable".to_string(),
                 };
             }
             PrepareStepOutcome::RemoveFailed { .. } => {
+                restore_if_same_document_unowned(state, window, &approved, &operation_id);
                 return MobileCommitPrepareOutcome::Aborted {
                     reason: "remove_failed".to_string(),
                 };
             }
             PrepareStepOutcome::Error { not_frozen, .. } => {
+                if !not_frozen {
+                    restore_if_same_document_unowned(state, window, &approved, &operation_id);
+                }
                 return MobileCommitPrepareOutcome::Aborted {
                     reason: if not_frozen {
                         "not_frozen".to_string()
@@ -2612,12 +2711,7 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                 };
             }
             PrepareStepOutcome::Discarded { .. } => {
-                dispatch_resume_and_restore_op(
-                    window,
-                    &operation_id,
-                    &Uuid::new_v4().to_string(),
-                    &approved.document_id,
-                );
+                restore_if_same_document_unowned(state, window, &approved, &operation_id);
                 return MobileCommitPrepareOutcome::Aborted {
                     reason: "unexpected_discard_reply".to_string(),
                 };
@@ -2644,12 +2738,7 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                     #[cfg(not(test))]
                     let _ = verified_targets;
                     if let Err(reason) = verify_mobile_commit_gate(&prepared, Instant::now()) {
-                        dispatch_resume_and_restore_op(
-                            window,
-                            &operation_id,
-                            &Uuid::new_v4().to_string(),
-                            &approved.document_id,
-                        );
+                        restore_if_same_document_unowned(state, window, &approved, &operation_id);
                         return MobileCommitPrepareOutcome::Aborted {
                             reason: reason.to_string(),
                         };
@@ -2658,7 +2747,7 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                 }
 
                 // Discard path: renew the 6 s short lease if headroom before
-                // Phase 3B is tighter than `finalize_timeout + 500 ms`.
+                // `commit_discard` is tighter than `finalize_timeout + 500 ms`.
                 if needs_lease_renewal(host_commit_deadline, finalize_timeout, Instant::now()) {
                     let renew_sent_at = Instant::now();
                     let renew_detail = ClosePreflightFinalizeDetail::renew_lease(
@@ -2681,11 +2770,11 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                                 renew_sent_at + Duration::from_millis(HOST_COMMIT_LEASE_MS);
                         }
                         Ok(reply) => {
-                            dispatch_resume_and_restore_op(
+                            restore_if_same_document_unowned(
+                                state,
                                 window,
+                                &approved,
                                 &operation_id,
-                                &Uuid::new_v4().to_string(),
-                                &approved.document_id,
                             );
                             return MobileCommitPrepareOutcome::Aborted {
                                 reason: if reply.is_not_frozen_error() {
@@ -2695,12 +2784,23 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                                 },
                             };
                         }
-                        Err(_) => {
-                            dispatch_resume_and_restore_op(
+                        Err(FinalizeTransportError::NavigationChanged) => {
+                            restore_if_same_document_unowned(
+                                state,
                                 window,
+                                &approved,
                                 &operation_id,
-                                &Uuid::new_v4().to_string(),
-                                &approved.document_id,
+                            );
+                            return MobileCommitPrepareOutcome::Aborted {
+                                reason: "navigation_changed".to_string(),
+                            };
+                        }
+                        Err(_) => {
+                            restore_if_same_document_unowned(
+                                state,
+                                window,
+                                &approved,
+                                &operation_id,
                             );
                             return MobileCommitPrepareOutcome::Aborted {
                                 reason: "lease_renew_timeout".to_string(),
@@ -2712,12 +2812,7 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                 if Instant::now() >= host_commit_deadline
                     || Instant::now() >= backstop_commit_deadline
                 {
-                    dispatch_resume_and_restore_op(
-                        window,
-                        &operation_id,
-                        &Uuid::new_v4().to_string(),
-                        &approved.document_id,
-                    );
+                    restore_if_same_document_unowned(state, window, &approved, &operation_id);
                     return MobileCommitPrepareOutcome::Aborted {
                         reason: "commit_deadline_expired".to_string(),
                     };
@@ -2742,17 +2837,19 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                 {
                     Ok(reply) => reply,
                     Err(FinalizeTransportError::NavigationChanged) => {
+                        restore_if_same_document_unowned(state, window, &approved, &operation_id);
                         return MobileCommitPrepareOutcome::Aborted {
                             reason: "navigation_changed".to_string(),
                         };
                     }
-                    Err(_) => {
-                        dispatch_resume_and_restore_op(
-                            window,
-                            &operation_id,
-                            &Uuid::new_v4().to_string(),
-                            &approved.document_id,
-                        );
+                    Err(FinalizeTransportError::EvalError(err)) => {
+                        restore_if_same_document_unowned(state, window, &approved, &operation_id);
+                        return MobileCommitPrepareOutcome::Aborted {
+                            reason: format!("eval_error: {err}"),
+                        };
+                    }
+                    Err(FinalizeTransportError::Timeout) => {
+                        restore_if_same_document_unowned(state, window, &approved, &operation_id);
                         return MobileCommitPrepareOutcome::Aborted {
                             reason: "discard_timeout".to_string(),
                         };
@@ -2779,11 +2876,11 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                         #[cfg(not(test))]
                         let _ = verified_targets;
                         if let Err(reason) = verify_mobile_commit_gate(&prepared, Instant::now()) {
-                            dispatch_resume_and_restore_op(
+                            restore_if_same_document_unowned(
+                                state,
                                 window,
+                                &approved,
                                 &operation_id,
-                                &Uuid::new_v4().to_string(),
-                                &approved.document_id,
                             );
                             return MobileCommitPrepareOutcome::Aborted {
                                 reason: reason.to_string(),
@@ -2792,34 +2889,19 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                         return MobileCommitPrepareOutcome::Ready(prepared);
                     }
                     PrepareStepOutcome::Stale { .. } => {
-                        dispatch_resume_and_restore_op(
-                            window,
-                            &operation_id,
-                            &Uuid::new_v4().to_string(),
-                            &approved.document_id,
-                        );
+                        restore_if_same_document_unowned(state, window, &approved, &operation_id);
                         return MobileCommitPrepareOutcome::Aborted {
                             reason: "stale".to_string(),
                         };
                     }
                     PrepareStepOutcome::RemoveFailed { .. } => {
-                        dispatch_resume_and_restore_op(
-                            window,
-                            &operation_id,
-                            &Uuid::new_v4().to_string(),
-                            &approved.document_id,
-                        );
+                        restore_if_same_document_unowned(state, window, &approved, &operation_id);
                         return MobileCommitPrepareOutcome::Aborted {
                             reason: "remove_failed".to_string(),
                         };
                     }
                     PrepareStepOutcome::Error { not_frozen, .. } => {
-                        dispatch_resume_and_restore_op(
-                            window,
-                            &operation_id,
-                            &Uuid::new_v4().to_string(),
-                            &approved.document_id,
-                        );
+                        restore_if_same_document_unowned(state, window, &approved, &operation_id);
                         return MobileCommitPrepareOutcome::Aborted {
                             reason: if not_frozen {
                                 "not_frozen".to_string()
@@ -2829,12 +2911,7 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                         };
                     }
                     _ => {
-                        dispatch_resume_and_restore_op(
-                            window,
-                            &operation_id,
-                            &Uuid::new_v4().to_string(),
-                            &approved.document_id,
-                        );
+                        restore_if_same_document_unowned(state, window, &approved, &operation_id);
                         return MobileCommitPrepareOutcome::Aborted {
                             reason: "discard_aborted".to_string(),
                         };
@@ -2858,12 +2935,15 @@ pub(crate) struct StagedDispatch {
     #[cfg(any(target_os = "ios", test))]
     pub left_listening_launcher: bool,
     #[cfg(any(target_os = "ios", test))]
+    pub has_recovery_ops: bool,
+    #[cfg(any(target_os = "ios", test))]
     pub committed_url: Option<url::Url>,
 }
 
 /// Atomically check `claim`, bump `dispatch_id` and `navigation_epoch`, retire
-/// active preflight waiters, and stage `PendingNavigationTicket` without
-/// mutating `CommittedDocumentState`.
+/// report waiters and adopt active finalize waiters for the outgoing document,
+/// write `pending_show_card` when requested, and stage `PendingNavigationTicket`
+/// without mutating `CommittedDocumentState`.
 pub(crate) fn stage_pending_navigation_core(
     state: &AppState,
     target_url: url::Url,
@@ -2886,24 +2966,61 @@ pub(crate) fn stage_pending_navigation_core(
 
         let prev = nav.pending.take();
         let prev_left_launcher = prev.as_ref().is_some_and(|p| p.left_listening_launcher);
+        let prev_wrote_show_card = prev.as_ref().is_some_and(|p| p.pending_show_card_written);
         let left_listening_launcher = nav.committed.launcher_listening || prev_left_launcher;
 
-        // If an overtaking dispatch leaves the same committed document without
-        // its own recovery_op, inherit the overtaken recovery_op rebound to
-        // this dispatch_id so a failed overtake still restores the frozen page.
-        let recovery_op = if let Some(prepared) = meta.prepared_commit.take() {
-            Some(prepared.into_recovery_op(dispatch_id))
-        } else if let Some(mut prev_op) = prev.as_ref().and_then(|p| p.recovery_op.clone()) {
-            if prev_op.from_committed_gen == from_committed_gen {
-                prev_op.dispatch_id = dispatch_id;
-                Some(prev_op)
-            } else {
-                None
+        state.close_preflight.retire_reports_only();
+        let retired_finalizes = state
+            .close_preflight
+            .retire_finalizes_for_gen(from_committed_gen);
+
+        // Adopt our prepared commit, any recovery ops carried by an overtaken
+        // dispatch leaving the same document, and any in-flight finalize ops
+        // retired on this document so provisional failure restores all of them.
+        let mut recovery_ops: Vec<PendingRecoveryOp> = Vec::new();
+        let mut push_unique = |op: PendingRecoveryOp| {
+            if !recovery_ops
+                .iter()
+                .any(|existing| existing.operation_id == op.operation_id)
+            {
+                recovery_ops.push(op);
             }
-        } else {
-            None
         };
-        drop(prev);
+        if let Some(prepared) = meta.prepared_commit.take() {
+            push_unique(prepared.into_recovery_op(dispatch_id));
+        }
+        if let Some(prev_ticket) = prev {
+            for mut prev_op in prev_ticket.recovery_ops {
+                if prev_op.from_committed_gen == from_committed_gen {
+                    prev_op.dispatch_id = dispatch_id;
+                    push_unique(prev_op);
+                }
+            }
+        }
+        for (operation_id, request_id, document_id) in retired_finalizes {
+            push_unique(PendingRecoveryOp {
+                dispatch_id,
+                from_committed_gen,
+                operation_id,
+                request_id,
+                document_id,
+            });
+        }
+        #[cfg(any(target_os = "ios", test))]
+        let has_recovery_ops = !recovery_ops.is_empty();
+
+        let pending_show_card_written = match meta.pending_show_card.take() {
+            Some(card) => {
+                *lock_or_recover(&state.pending_show_card) = Some(card);
+                true
+            }
+            None => {
+                if prev_wrote_show_card {
+                    lock_or_recover(&state.pending_show_card).take();
+                }
+                false
+            }
+        };
 
         let target_selected_wireguard = meta.target_selected_wireguard.take().map(|spec| {
             crate::wireguard::Selected::for_pending(
@@ -2914,8 +3031,6 @@ pub(crate) fn stage_pending_navigation_core(
             )
         });
 
-        state.close_preflight.retire_active();
-
         nav.pending = Some(PendingNavigationTicket {
             dispatch_id,
             from_committed_gen,
@@ -2924,8 +3039,8 @@ pub(crate) fn stage_pending_navigation_core(
             target_last_remote_origin: meta.target_last_remote_origin.take(),
             target_computers_error_page: meta.target_computers_error_page,
             target_transport_seed: meta.target_transport_seed.take(),
-            pending_show_card_written: meta.pending_show_card_written,
-            recovery_op,
+            pending_show_card_written,
+            recovery_ops,
             departure_tx: meta.departure_tx.take(),
             left_listening_launcher,
             phase: PendingNavPhase::Dispatched,
@@ -2938,6 +3053,8 @@ pub(crate) fn stage_pending_navigation_core(
             committed_gen: from_committed_gen,
             #[cfg(any(target_os = "ios", test))]
             left_listening_launcher,
+            #[cfg(any(target_os = "ios", test))]
+            has_recovery_ops,
             #[cfg(any(target_os = "ios", test))]
             committed_url: nav.committed.url.clone(),
         }
@@ -3353,14 +3470,16 @@ pub(crate) struct FailPendingResult {
 /// navigation.
 ///
 /// Leaves `CommittedDocumentState` and `main_transport_state` completely
-/// untouched so the surviving outgoing document stays valid, signals
-/// `departure_tx(false)`, rolls back `pending_show_card` if staged by this
-/// dispatch, and dispatches `resume_and_restore` if a matching `recovery_op`
-/// was attached.
+/// untouched so the surviving outgoing document stays valid, optionally
+/// records `timed_out_dispatch_id` atomically under `navigation_lock ->
+/// close_preflight`, rolls back `pending_show_card` if staged by this
+/// dispatch, dispatches `resume_and_restore` for every matching recovery op,
+/// and finally signals `departure_tx(false)`.
 pub(crate) fn apply_fail_pending_navigation_core<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
     failed_dispatch_id: u64,
+    timed_out: bool,
 ) -> FailPendingResult {
     let (failed, committed_gen) = {
         let mut nav = lock_or_recover(&state.navigation_lock);
@@ -3382,26 +3501,34 @@ pub(crate) fn apply_fail_pending_navigation_core<R: tauri::Runtime>(
                 left_listening_launcher: false,
             };
         };
+        if timed_out {
+            // Strict lock order: `navigation_lock -> close_preflight`.
+            state
+                .close_preflight
+                .mark_dispatch_timed_out(failed_dispatch_id);
+        }
         (failed, nav.committed.committed_gen)
     };
 
-    if let Some(tx) = failed.departure_tx {
-        let _ = tx.send(false);
-    }
     if failed.pending_show_card_written {
         lock_or_recover(&state.pending_show_card).take();
     }
-    if let Some(op) = failed.recovery_op {
-        if op.dispatch_id == failed_dispatch_id && op.from_committed_gen == committed_gen {
-            if let Some(window) = app.get_webview_window("main") {
-                dispatch_resume_and_restore_op(
-                    &window,
-                    &op.operation_id,
-                    &op.request_id,
-                    &op.document_id,
-                );
+    if !failed.recovery_ops.is_empty() {
+        if let Some(window) = app.get_webview_window("main") {
+            for op in failed.recovery_ops {
+                if op.dispatch_id == failed_dispatch_id && op.from_committed_gen == committed_gen {
+                    dispatch_resume_and_restore_op(
+                        &window,
+                        &op.operation_id,
+                        &op.request_id,
+                        &op.document_id,
+                    );
+                }
             }
         }
+    }
+    if let Some(tx) = failed.departure_tx {
+        let _ = tx.send(false);
     }
 
     FailPendingResult {
@@ -3411,9 +3538,51 @@ pub(crate) fn apply_fail_pending_navigation_core<R: tauri::Runtime>(
     }
 }
 
+/// Expire `dispatch_id` on the main UI thread if it is still pending: stop
+/// WebView loading outside locks, then atomically record timeout and fail the
+/// matching dispatch so a successor navigation can never be stopped.
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+pub(crate) fn expire_pending_navigation<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: Arc<AppState>,
+    dispatch_id: u64,
+) {
+    let app_for_ui = app.clone();
+    let state_for_ui = Arc::clone(&state);
+    let posted = app.run_on_main_thread(move || {
+        let still_pending = {
+            let nav = lock_or_recover(&state_for_ui.navigation_lock);
+            nav.pending
+                .as_ref()
+                .is_some_and(|pending| pending.dispatch_id == dispatch_id)
+        };
+        if !still_pending {
+            return;
+        }
+        tracing::warn!(
+            dispatch_id,
+            "pending mobile departure exceeded bound; stopping WebView load and restoring"
+        );
+        if let Err(error) = state_for_ui
+            .platform()
+            .and_then(|platform| platform.stop_webview_loading("main"))
+        {
+            tracing::warn!(%error, "stopping timed-out WebView departure failed");
+        }
+        crate::fail_pending_navigation_with_timeout(&app_for_ui, &state_for_ui, dispatch_id, true);
+    });
+    if let Err(error) = posted {
+        tracing::warn!(
+            dispatch_id,
+            %error,
+            "dispatching timed-out departure expiry onto main thread failed; failing directly"
+        );
+        crate::fail_pending_navigation_with_timeout(app, &state, dispatch_id, true);
+    }
+}
+
 /// Bound a pending Android departure at 150 s (inside the 180 s dead-host
-/// backstop) by invoking `platform.stop_webview_loading("main")` and failing
-/// the pending dispatch on expiry.
+/// backstop) using the shared UI-serialized expiry routine.
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn spawn_android_departure_bound<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -3432,26 +3601,7 @@ pub(crate) fn spawn_android_departure_bound<R: tauri::Runtime>(
     };
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(bound).await;
-        let still_pending = {
-            let nav = lock_or_recover(&state.navigation_lock);
-            nav.pending
-                .as_ref()
-                .is_some_and(|pending| pending.dispatch_id == dispatch_id)
-        };
-        if !still_pending {
-            return;
-        }
-        tracing::warn!(
-            dispatch_id,
-            "pending mobile departure exceeded bound; stopping WebView load and restoring"
-        );
-        if let Ok(platform) = state.platform() {
-            if let Err(error) = platform.stop_webview_loading("main") {
-                tracing::warn!(%error, "stopping timed-out WebView departure failed");
-            }
-        }
-        state.close_preflight.mark_dispatch_timed_out(dispatch_id);
-        crate::fail_pending_navigation(&app, &state, dispatch_id);
+        expire_pending_navigation(&app, state, dispatch_id);
     });
 }
 
@@ -4014,7 +4164,7 @@ pub fn on_android_page_finished<R: tauri::Runtime>(
 
 /// Handle Android `WebViewClient.onReceivedError` for the main frame.
 ///
-/// Retains `pending` and `pending.recovery_op` while Wry is retrying
+/// Retains `pending` and `pending.recovery_ops` while Wry is retrying
 /// `ERROR_CONNECT`; clears the matching per-load boot IPC buffer and fails the
 /// matching pending navigation when `retrying` is false.
 pub fn on_android_main_frame_error<R: tauri::Runtime>(

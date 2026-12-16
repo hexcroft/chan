@@ -13,7 +13,7 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tauri::Manager;
@@ -287,11 +287,7 @@ pub(crate) fn main_may_show(state: &AppState, url: &Url) -> bool {
         })
 }
 
-/// Send `"main"` home from a page it must not keep: to the launcher when its
-/// listener is proved, else to the native Computers page, routed through
-/// `NavigationClaim::Force` so security and off-list evictions are never
-/// blocked by a stale ticket.
-pub(crate) fn send_main_home<R: tauri::Runtime>(
+fn send_main_home_on_ui_thread<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
@@ -306,8 +302,32 @@ pub(crate) fn send_main_home<R: tauri::Runtime>(
             tracing::warn!(%error, "returning main home failed");
         }
     } else {
-        crate::show_computers_unavailable(window, state);
+        crate::show_computers_unavailable_on_ui_thread(window, state);
         crate::mobile_auth::schedule_listener_recovery(app);
+    }
+}
+
+/// Send `"main"` home from a page it must not keep: to the launcher when its
+/// listener is proved, else to the native Computers page, posted onto the main
+/// UI thread under `NavigationClaim::Force` so security and off-list evictions
+/// serialize with SPA navigations and are never blocked by a stale ticket.
+pub(crate) fn send_main_home<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+) {
+    if let Some(state_arc) = app.try_state::<Arc<AppState>>() {
+        let app_for_ui = app.clone();
+        let window_for_ui = window.clone();
+        let state_for_ui = Arc::clone(state_arc.inner());
+        if let Err(error) = app.run_on_main_thread(move || {
+            send_main_home_on_ui_thread(&app_for_ui, &window_for_ui, &state_for_ui);
+        }) {
+            tracing::warn!(%error, "scheduling return home on main thread failed");
+            send_main_home_on_ui_thread(app, window, state);
+        }
+    } else {
+        send_main_home_on_ui_thread(app, window, state);
     }
 }
 

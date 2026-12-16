@@ -4,6 +4,8 @@
 
 #[cfg(target_os = "ios")]
 pub mod ios;
+#[cfg(all(not(target_os = "ios"), test))]
+mod ios;
 #[cfg(target_os = "ios")]
 mod mobile_auth_ios;
 #[cfg(target_os = "ios")]

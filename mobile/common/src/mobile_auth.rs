@@ -248,7 +248,55 @@ fn verified_direct_origin_for_url(
     if crate::gateway::parse_synthesized_id(&devserver_id).is_some() {
         return None;
     }
+    if state
+        .devservers
+        .get(&devserver_id)
+        .is_some_and(|conn| conn.gateway.is_some())
+    {
+        return None;
+    }
     Some((devserver_id, exact_origin))
+}
+
+enum CommittedRemoteTarget {
+    Gateway { id: String, origin: String },
+    DirectRemote { id: String, origin: String },
+}
+
+fn resolve_committed_remote_target<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &crate::AppState,
+) -> Option<CommittedRemoteTarget> {
+    let url = state.committed_url().or_else(|| {
+        app.get_webview_window("main")
+            .and_then(|window| window.url().ok())
+    })?;
+    if let Some((id, origin)) = verified_gateway_origin_for_url(state, &url) {
+        return Some(CommittedRemoteTarget::Gateway { id, origin });
+    }
+    if let Some((id, origin)) = verified_direct_origin_for_url(state, &url) {
+        return Some(CommittedRemoteTarget::DirectRemote { id, origin });
+    }
+    None
+}
+
+fn transport_matches_committed_target(
+    st: &crate::state::PageTransportState,
+    committed_gen: u64,
+    target: &CommittedRemoteTarget,
+) -> bool {
+    st.committed_gen == committed_gen
+        && match (target, &st.target) {
+            (
+                CommittedRemoteTarget::Gateway { id, origin },
+                crate::state::PageTransportTarget::Gateway { gateway_id },
+            ) => gateway_id == id && st.origin == *origin,
+            (
+                CommittedRemoteTarget::DirectRemote { id, origin },
+                crate::state::PageTransportTarget::Direct { devserver_id },
+            ) => devserver_id == id && st.origin == *origin,
+            _ => false,
+        }
 }
 
 fn verified_current_gateway_origin<R: tauri::Runtime>(
@@ -624,6 +672,12 @@ async fn emit_recovery_state<R: tauri::Runtime>(
                             }
                             None => {
                                 st.ingress_instance = Some(new_inst);
+                                if matches!(
+                                    st.target,
+                                    crate::state::PageTransportTarget::Gateway { .. }
+                                ) {
+                                    transport_advanced = true;
+                                }
                             }
                             _ => {}
                         }
@@ -640,7 +694,10 @@ async fn emit_recovery_state<R: tauri::Runtime>(
                     effective_replaced = replaced || needs_redial;
                     replacement_generation =
                         effective_replaced.then_some(st.ready_replacement_generation);
-                    st.latest_ready_sequence = Some((st.ready_replacement_generation, sequence));
+                    if effective_replaced {
+                        st.latest_ready_sequence =
+                            Some((st.ready_replacement_generation, sequence));
+                    }
                 }
             }
             let payload = recovery_event(
@@ -794,25 +851,24 @@ pub(crate) fn on_transport_reconciled<R: tauri::Runtime>(
                 crate::state::PageTransportTarget::Gateway { gateway_id: gid } if gid == gateway_id
             ) && st.origin == origin_hint;
             if matches {
-                match st.ingress_instance {
-                    Some(old) if new_ingress > old => {
-                        st.ingress_instance = Some(new_ingress);
-                        st.ready_replacement_generation =
-                            st.ready_replacement_generation.saturating_add(1);
-                        st.latest_ready_sequence = None;
-                        let suspended = state
-                            .mobile_suspended
-                            .load(std::sync::atomic::Ordering::Acquire);
-                        let suspend_epoch = state
-                            .suspend_epoch
-                            .load(std::sync::atomic::Ordering::Acquire);
-                        (!suspended).then_some((st.origin.clone(), suspend_epoch))
-                    }
-                    None => {
-                        st.ingress_instance = Some(new_ingress);
-                        None
-                    }
-                    _ => None,
+                let advanced = match st.ingress_instance {
+                    Some(old) => new_ingress > old,
+                    None => true,
+                };
+                if advanced {
+                    st.ingress_instance = Some(new_ingress);
+                    st.ready_replacement_generation =
+                        st.ready_replacement_generation.saturating_add(1);
+                    st.latest_ready_sequence = None;
+                    let suspended = state
+                        .mobile_suspended
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    let suspend_epoch = state
+                        .suspend_epoch
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    (!suspended).then_some((st.origin.clone(), suspend_epoch))
+                } else {
+                    None
                 }
             } else {
                 None
@@ -1162,7 +1218,7 @@ pub(crate) fn record_last_remote_origin(state: &crate::AppState, origin: &str, i
 }
 
 /// Prepared remote-window navigation ready to cross the UI-thread commit gate
-/// after close-preflight Phase 3A/3B finishes.
+/// after close-preflight commit prepare finishes.
 pub(crate) struct PreparedRemoteNav {
     pub(crate) devserver_id: String,
     pub(crate) conn: crate::devserver::DevserverConn,
@@ -1459,47 +1515,80 @@ pub(crate) fn navigate_main_to_launcher<R: tauri::Runtime>(
         state,
         crate::state::NavigationClaim::Force,
         None,
-        false,
+        None,
         None,
         true,
     )
     .map(|_| ())
 }
 
-/// Navigate `"main"` to the loopback launcher under `claim`.
+/// Navigate `"main"` to the loopback launcher under `claim` on the UI thread.
 pub(crate) fn navigate_main_to_launcher_with_claim<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     state: &crate::AppState,
     claim: crate::state::NavigationClaim,
 ) -> Result<(), String> {
-    navigate_main_to_launcher_with_options(app, window, state, claim, None, false, None, false)
+    navigate_main_to_launcher_with_options(app, window, state, claim, None, None, None, false)
         .map(|_| ())
 }
 
-/// Navigate `"main"` to the loopback launcher for a user-initiated leave,
-/// never parking on `computers_unavailable_url()` when the listener is
-/// unproved.
+/// Navigate `"main"` to the loopback launcher on the UI thread for an async
+/// SPA or native-Back leave, never parking on `computers_unavailable_url()`
+/// when the listener is unproved and writing `pending_show_card` only when
+/// staging succeeds.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn navigate_main_to_launcher_with_prepared<R: tauri::Runtime>(
+pub(crate) async fn navigate_main_to_launcher_with_prepared_async<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
-    state: &crate::AppState,
+    state: &Arc<crate::AppState>,
     claim: crate::state::NavigationClaim,
     prepared_commit: Option<crate::close_preflight::PreparedMobileCommit>,
-    pending_show_card_written: bool,
+    pending_show_card: Option<Option<String>>,
     departure_tx: Option<tokio::sync::oneshot::Sender<bool>>,
 ) -> Result<u64, String> {
-    navigate_main_to_launcher_with_options(
-        app,
-        window,
-        state,
-        claim,
-        prepared_commit,
-        pending_show_card_written,
-        departure_tx,
-        false,
-    )
+    let abort_restore = prepared_commit.as_ref().map(|p| {
+        (
+            p.operation_id.clone(),
+            p.document_id.clone(),
+            p.committed_gen,
+            p.native_incarnation,
+        )
+    });
+    let app_for_ui = app.clone();
+    let window_for_ui = window.clone();
+    let state_for_ui = Arc::clone(state);
+    match crate::dispatch_on_main_thread_cancellable(app, None, move || {
+        navigate_main_to_launcher_with_options(
+            &app_for_ui,
+            &window_for_ui,
+            &state_for_ui,
+            claim,
+            prepared_commit,
+            pending_show_card,
+            departure_tx,
+            false,
+        )
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            if let Some((op_id, doc_id, committed_gen, native_incarnation)) = abort_restore {
+                if state.committed_gen() == committed_gen
+                    && state.native_incarnation() == native_incarnation
+                {
+                    crate::close_preflight::dispatch_resume_and_restore_op(
+                        window,
+                        &op_id,
+                        &uuid::Uuid::new_v4().to_string(),
+                        &doc_id,
+                    );
+                }
+            }
+            Err(format!("scheduling launcher navigation: {error}"))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1509,7 +1598,7 @@ fn navigate_main_to_launcher_with_options<R: tauri::Runtime>(
     state: &crate::AppState,
     claim: crate::state::NavigationClaim,
     prepared_commit: Option<crate::close_preflight::PreparedMobileCommit>,
-    pending_show_card_written: bool,
+    pending_show_card: Option<Option<String>>,
     departure_tx: Option<tokio::sync::oneshot::Sender<bool>>,
     park_on_unproved: bool,
 ) -> Result<u64, String> {
@@ -1528,7 +1617,7 @@ fn navigate_main_to_launcher_with_options<R: tauri::Runtime>(
             );
         }
         if park_on_unproved {
-            crate::show_computers_unavailable(window, state);
+            crate::show_computers_unavailable_on_ui_thread(window, state);
         }
         schedule_listener_recovery(app);
         return Err("the local launcher listener is not proved".into());
@@ -1554,7 +1643,7 @@ fn navigate_main_to_launcher_with_options<R: tauri::Runtime>(
         target_last_remote_origin: None,
         target_computers_error_page: false,
         target_transport_seed: None,
-        pending_show_card_written,
+        pending_show_card,
         prepared_commit,
         departure_tx,
     };
@@ -1606,67 +1695,26 @@ pub(crate) async fn mobile_back_to_computers_for_native_back<R: tauri::Runtime>(
     let Some(window) = app.get_webview_window("main") else {
         return Err("main WebView is unavailable".into());
     };
-    let app_for_main = app.clone();
-    let state_for_main = Arc::clone(state);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let restore_if_dispatch_fails = prepared
-        .as_ref()
-        .map(|p| (p.operation_id.clone(), p.document_id.clone()));
-    let window_for_restore = window.clone();
-    if let Err(error) = app.run_on_main_thread(move || {
-        let outcome = if !state_for_main
-            .listeners_proved
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            if let Some(prepared) = prepared {
-                crate::close_preflight::dispatch_resume_and_restore_op(
-                    &window,
-                    &prepared.operation_id,
-                    &uuid::Uuid::new_v4().to_string(),
-                    &prepared.document_id,
-                );
-            }
-            schedule_listener_recovery(&app_for_main);
-            Ok(crate::close_preflight::MobileLeaveOutcome::stayed(
-                "launcher_unavailable",
-            ))
-        } else {
-            match navigate_main_to_launcher_with_prepared(
-                &app_for_main,
-                &window,
-                &state_for_main,
-                claim,
-                prepared,
-                false,
-                None,
-            ) {
-                Ok(_) => Ok(crate::close_preflight::MobileLeaveOutcome::Navigated),
-                Err(err) if err.contains("superseded") || err.contains("commit gate refused") => {
-                    Ok(crate::close_preflight::MobileLeaveOutcome::stayed(err))
-                }
-                Err(err) => Err(err),
-            }
-        };
-        let _ = tx.send(outcome);
-    }) {
-        if let Some((op_id, doc_id)) = restore_if_dispatch_fails {
-            crate::close_preflight::dispatch_resume_and_restore_op(
-                &window_for_restore,
-                &op_id,
-                &uuid::Uuid::new_v4().to_string(),
-                &doc_id,
-            );
+    match navigate_main_to_launcher_with_prepared_async(
+        app, &window, state, claim, prepared, None, None,
+    )
+    .await
+    {
+        Ok(_) => Ok(crate::close_preflight::MobileLeaveOutcome::Navigated),
+        Err(err) if err.contains("listener is not proved") => Ok(
+            crate::close_preflight::MobileLeaveOutcome::stayed("launcher_unavailable"),
+        ),
+        Err(err) if err.contains("superseded") || err.contains("commit gate refused") => {
+            Ok(crate::close_preflight::MobileLeaveOutcome::stayed(err))
         }
-        return Err(format!("scheduling native Back navigation: {error}"));
+        Err(err) => Err(err),
     }
-    rx.await
-        .map_err(|_| "native Back navigation task dropped before replying".to_string())?
 }
 
-/// Core implementation of `mobile_back_to_computers`, supporting both user
-/// Command 1 (`reason` is `None | Some("user")`) and externally forced
-/// `window_discarded` / `window_hidden` returns with pre-claim stale-window
-/// and coalescing guards.
+/// Core implementation of `mobile_back_to_computers`, supporting both
+/// user-initiated `mobile_back_to_computers` (`reason` is
+/// `None | Some("user")`) and externally forced `window_discarded` /
+/// `window_hidden` returns with pre-claim stale-window and coalescing guards.
 pub(crate) async fn mobile_back_to_computers_impl<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
@@ -1678,19 +1726,7 @@ pub(crate) async fn mobile_back_to_computers_impl<R: tauri::Runtime>(
         Some("window_discarded" | "window_hidden") => {
             // Evaluate all three stale/coalescing guards BEFORE bumping
             // navigation_epoch or retiring any active preflight waiter.
-            let (ticket, committed_url) = {
-                let nav = state
-                    .navigation_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                (
-                    crate::state::NavigationTicket {
-                        page_generation: nav.committed.committed_gen,
-                        navigation_epoch: nav.navigation_epoch,
-                    },
-                    nav.committed.url.clone(),
-                )
-            };
+            let (committed_url, ticket) = state.capture_committed_url_and_ticket();
             if committed_url
                 .as_ref()
                 .is_some_and(|url| crate::is_loopback_launcher_page(state, url))
@@ -1722,9 +1758,10 @@ pub(crate) async fn mobile_back_to_computers_impl<R: tauri::Runtime>(
                     "coalesced",
                 ));
             }
-            // Externally forced return runs no interactive prompt: retire any
-            // superseded unfrozen preflight waiter for this committed_gen,
-            // prepare the launcher listener, and navigate under Exact(ticket).
+            // Externally forced return runs no interactive prompt: retire only
+            // unfrozen report waiters before proving the launcher so an
+            // in-flight finalize waiter stays intact if launcher proof fails;
+            // staging the navigation adopts active finalizes for recovery.
             {
                 let nav = state
                     .navigation_lock
@@ -1733,7 +1770,7 @@ pub(crate) async fn mobile_back_to_computers_impl<R: tauri::Runtime>(
                 if nav.committed.committed_gen == ticket.page_generation
                     && nav.navigation_epoch == ticket.navigation_epoch
                 {
-                    state.close_preflight.retire_active();
+                    state.close_preflight.retire_reports_only();
                 }
             }
             if ensure_computers_listener_for_leave(app, state)
@@ -1744,13 +1781,18 @@ pub(crate) async fn mobile_back_to_computers_impl<R: tauri::Runtime>(
                     "launcher_unavailable",
                 ));
             }
-            match navigate_main_to_launcher_with_claim(
+            match navigate_main_to_launcher_with_prepared_async(
                 app,
                 window,
                 state,
                 crate::state::NavigationClaim::Exact(ticket),
-            ) {
-                Ok(()) => Ok(crate::close_preflight::MobileLeaveOutcome::Navigated),
+                None,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(_) => Ok(crate::close_preflight::MobileLeaveOutcome::Navigated),
                 Err(err) if err.contains("superseded") => Ok(
                     crate::close_preflight::MobileLeaveOutcome::stayed("coalesced"),
                 ),
@@ -1758,9 +1800,11 @@ pub(crate) async fn mobile_back_to_computers_impl<R: tauri::Runtime>(
             }
         }
         None | Some("user") => {
+            let (_current, entry_ticket) = state.capture_committed_url_and_ticket();
             let approved = match crate::close_preflight::run_mobile_leave_preflight(
                 state,
                 window,
+                entry_ticket.page_generation,
                 crate::close_preflight::ClosePreflightAction::SwitchComputers,
                 crate::close_preflight::NORMAL_DRAIN_MS,
                 crate::close_preflight::ActiveTransferKind::None,
@@ -1777,13 +1821,25 @@ pub(crate) async fn mobile_back_to_computers_impl<R: tauri::Runtime>(
                     Some(approved)
                 }
             };
-            let ticket = state.claim_async_leave_ticket();
+            let ticket = match state.claim_async_leave_ticket_for(entry_ticket) {
+                Ok(ticket) => ticket,
+                Err(_) => {
+                    return Ok(crate::close_preflight::MobileLeaveOutcome::stayed(
+                        "navigation_changed",
+                    ));
+                }
+            };
             if ensure_computers_listener_for_leave(app, state)
                 .await
                 .is_err()
             {
                 return Ok(crate::close_preflight::MobileLeaveOutcome::stayed(
                     "launcher_unavailable",
+                ));
+            }
+            if !state.navigation_ticket_matches(ticket) {
+                return Ok(crate::close_preflight::MobileLeaveOutcome::stayed(
+                    "navigation_changed",
                 ));
             }
             let prepared = if let Some(approved) = approved {
@@ -1805,15 +1861,17 @@ pub(crate) async fn mobile_back_to_computers_impl<R: tauri::Runtime>(
             } else {
                 None
             };
-            match navigate_main_to_launcher_with_prepared(
+            match navigate_main_to_launcher_with_prepared_async(
                 app,
                 window,
                 state,
                 crate::state::NavigationClaim::Exact(ticket),
                 prepared,
-                false,
                 None,
-            ) {
+                None,
+            )
+            .await
+            {
                 Ok(_) => Ok(crate::close_preflight::MobileLeaveOutcome::Navigated),
                 Err(err) if err.contains("superseded") || err.contains("commit gate refused") => {
                     Ok(crate::close_preflight::MobileLeaveOutcome::stayed(err))
@@ -2472,15 +2530,16 @@ pub(crate) async fn mobile_recover_connection<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
     state: tauri::State<'_, Arc<crate::AppState>>,
 ) -> Result<RecoveryCommandResult, String> {
-    mobile_recover_connection_internal(&app, &window, state.inner()).await
+    mobile_recover_connection_internal(&app, &window, state.inner(), true).await
 }
 
 /// Internal entry point shared by the `mobile_recover_connection` Tauri
-/// command and Command 10 (`reload_window`) after close preflight passes.
+/// command and `reload_window` after close preflight passes.
 pub(crate) async fn mobile_recover_connection_internal<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     state: &Arc<crate::AppState>,
+    park_on_failure: bool,
 ) -> Result<RecoveryCommandResult, String> {
     let state = Arc::clone(state);
     let entry_suspend_epoch = state
@@ -2663,6 +2722,7 @@ pub(crate) async fn mobile_recover_connection_internal<R: tauri::Runtime>(
                         &task_scope,
                         true,
                         Some(&superseded_for_task),
+                        park_on_failure,
                     )
                     .await
                     {
@@ -3147,42 +3207,170 @@ async fn restart_listeners_for_epoch_inner<R: tauri::Runtime>(
     }
     if state.is_computers_error_page() {
         if let Some(window) = app.get_webview_window("main") {
-            navigate_main_to_launcher(&window, state)?;
+            if let Some(state_arc) = app.try_state::<Arc<crate::AppState>>() {
+                let state_for_ui = Arc::clone(state_arc.inner());
+                if let Err(error) = app.run_on_main_thread(move || {
+                    if !state_for_ui.is_computers_error_page() {
+                        return;
+                    }
+                    if let Err(error) = navigate_main_to_launcher(&window, &state_for_ui) {
+                        tracing::warn!(%error, "leaving Computers error page failed");
+                    }
+                }) {
+                    tracing::warn!(%error, "scheduling return from Computers error page failed");
+                }
+            } else {
+                navigate_main_to_launcher(&window, state)?;
+            }
         }
     }
-    let replaced = proxy_failed || embedded_failed;
-    emit_recovery_state(
-        app,
-        state,
-        RecoveryPhase::ListenersReady,
-        RecoveryImpact::Listeners {
-            proxy: proxy_failed,
-            embedded: embedded_failed,
-        },
-        None,
-        replaced,
-        Some(RecoveryEventFence::SuspendEpoch(sampled_suspend_epoch)),
-    )
-    .await;
-    if proxy_failed {
-        let direct_target = app
-            .get_webview_window("main")
-            .and_then(|window| window.url().ok())
-            .and_then(|url| verified_direct_origin_for_url(state, &url));
-        if let Some((devserver_id, origin)) = direct_target {
-            emit_recovery_state(
-                app,
-                state,
-                RecoveryPhase::Ready,
-                RecoveryImpact::DirectRemote {
-                    id: &devserver_id,
-                    origin: &origin,
-                },
-                None,
-                true,
-                Some(RecoveryEventFence::SuspendEpoch(sampled_suspend_epoch)),
-            )
-            .await;
+
+    // Sample committed remote page and transport generations outside
+    // `recovery_event_lock` so lock ordering remains acyclic.
+    let remote_target = resolve_committed_remote_target(app, state);
+    let sampled_proxy_gen = proxy.map_or(0, |fabric| fabric.proxy_listener_generation());
+    let sampled_ingress_instance = match &remote_target {
+        Some(CommittedRemoteTarget::Gateway { id, origin }) => {
+            proxy.and_then(|fabric| fabric.target_ingress_instance(id, origin))
+        }
+        _ => None,
+    };
+
+    enum ListenerReadyAction {
+        SuspendedRecorded,
+        Emit { emit_page_ready: bool },
+    }
+
+    let action = {
+        let _events = state
+            .recovery_event_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let suspended = state
+            .mobile_suspended
+            .load(std::sync::atomic::Ordering::Acquire);
+        let committed_gen = state.committed_gen();
+        let mut transport = state
+            .main_transport_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if suspended {
+            if let (Some(target), Some(st)) = (remote_target.as_ref(), transport.as_mut()) {
+                if transport_matches_committed_target(st, committed_gen, target) {
+                    let mut transport_advanced = false;
+                    if sampled_proxy_gen > st.proxy_generation {
+                        st.proxy_generation = sampled_proxy_gen;
+                        transport_advanced = true;
+                    }
+                    if let Some(new_inst) = sampled_ingress_instance {
+                        let ingress_advanced = match st.ingress_instance {
+                            Some(old) => new_inst > old,
+                            None => matches!(
+                                st.target,
+                                crate::state::PageTransportTarget::Gateway { .. }
+                            ),
+                        };
+                        if ingress_advanced {
+                            st.ingress_instance = Some(new_inst);
+                            transport_advanced = true;
+                        }
+                    }
+                    let fallback_replaced = proxy_failed && proxy.is_none();
+                    if transport_advanced
+                        || (fallback_replaced
+                            && st.ready_replacement_generation == st.acknowledged_generation)
+                    {
+                        st.ready_replacement_generation =
+                            st.ready_replacement_generation.saturating_add(1);
+                        st.latest_ready_sequence = None;
+                    }
+                }
+            }
+            ListenerReadyAction::SuspendedRecorded
+        } else {
+            let (advanced, owed) = match (remote_target.as_ref(), transport.as_ref()) {
+                (Some(target), Some(st))
+                    if transport_matches_committed_target(st, committed_gen, target) =>
+                {
+                    let proxy_advanced = sampled_proxy_gen > st.proxy_generation;
+                    let ingress_advanced =
+                        sampled_ingress_instance.is_some_and(|new_inst| {
+                            match st.ingress_instance {
+                                Some(old) => new_inst > old,
+                                None => matches!(
+                                    st.target,
+                                    crate::state::PageTransportTarget::Gateway { .. }
+                                ),
+                            }
+                        });
+                    (
+                        proxy_advanced || ingress_advanced,
+                        st.ready_replacement_generation > st.acknowledged_generation,
+                    )
+                }
+                _ => (false, false),
+            };
+            let emit_page_ready = match remote_target.as_ref() {
+                Some(CommittedRemoteTarget::Gateway { .. }) => proxy_failed || advanced || owed,
+                Some(CommittedRemoteTarget::DirectRemote { .. }) => {
+                    proxy_failed || embedded_failed || advanced || owed
+                }
+                None => false,
+            };
+            ListenerReadyAction::Emit { emit_page_ready }
+        }
+    };
+
+    if let ListenerReadyAction::Emit { emit_page_ready } = action {
+        let replaced = proxy_failed || embedded_failed;
+        emit_recovery_state(
+            app,
+            state,
+            RecoveryPhase::ListenersReady,
+            RecoveryImpact::Listeners {
+                proxy: proxy_failed,
+                embedded: embedded_failed,
+            },
+            None,
+            replaced,
+            Some(RecoveryEventFence::SuspendEpoch(sampled_suspend_epoch)),
+        )
+        .await;
+        if emit_page_ready {
+            let fallback_replaced = proxy_failed && proxy.is_none();
+            match remote_target {
+                Some(CommittedRemoteTarget::Gateway { id, origin }) => {
+                    emit_recovery_state(
+                        app,
+                        state,
+                        RecoveryPhase::Ready,
+                        RecoveryImpact::Gateway {
+                            id: &id,
+                            origin: Some(&origin),
+                        },
+                        None,
+                        fallback_replaced,
+                        Some(RecoveryEventFence::SuspendEpoch(sampled_suspend_epoch)),
+                    )
+                    .await;
+                }
+                Some(CommittedRemoteTarget::DirectRemote { id, origin }) => {
+                    emit_recovery_state(
+                        app,
+                        state,
+                        RecoveryPhase::Ready,
+                        RecoveryImpact::DirectRemote {
+                            id: &id,
+                            origin: &origin,
+                        },
+                        None,
+                        fallback_replaced,
+                        Some(RecoveryEventFence::SuspendEpoch(sampled_suspend_epoch)),
+                    )
+                    .await;
+                }
+                None => {}
+            }
         }
     }
     Ok(())
@@ -3196,13 +3384,29 @@ fn park_for_listener_failure<R: tauri::Runtime>(
     if let Some(server) = state.embedded() {
         server.rotate_launcher_bearer();
     }
-    if let Some(window) = app.get_webview_window("main") {
-        let remote_page = window
-            .url()
-            .is_ok_and(|url| crate::is_remote_devserver_page(state, &url));
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let park_on_ui = move |window: &tauri::WebviewWindow<R>, state: &crate::AppState| {
+        let remote_page = state
+            .committed_url()
+            .or_else(|| window.url().ok())
+            .is_some_and(|url| crate::is_remote_devserver_page(state, &url));
         if proxy_unsafe || !remote_page {
-            crate::show_computers_unavailable(&window, state);
+            crate::show_computers_unavailable_on_ui_thread(window, state);
         }
+    };
+    if let Some(state_arc) = app.try_state::<Arc<crate::AppState>>() {
+        let state_for_ui = Arc::clone(state_arc.inner());
+        let window_for_ui = window.clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            park_on_ui(&window_for_ui, &state_for_ui);
+        }) {
+            tracing::warn!(%error, "scheduling listener-failure park on main thread failed");
+            park_on_ui(&window, state);
+        }
+    } else {
+        park_on_ui(&window, state);
     }
 }
 
@@ -3398,6 +3602,7 @@ async fn complete_foreground_resume_with_epoch<R: tauri::Runtime>(
         &RecoveryScope::All,
         false,
         None,
+        true,
     )
     .await
     {
@@ -3407,6 +3612,99 @@ async fn complete_foreground_resume_with_epoch<R: tauri::Runtime>(
     }
 }
 
+async fn flush_foreground_ready_if_needed<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &crate::AppState,
+    scope: &RecoveryScope,
+    started_jobs: &[StartedRecoveryJob],
+    epoch: Option<u64>,
+    active_suspend_epoch: u64,
+) {
+    let Some(remote_target) = resolve_committed_remote_target(app, state) else {
+        return;
+    };
+    let proxy = state.gateway_manager.fabric.get();
+    let sampled_proxy_gen = proxy.map_or(0, |fabric| fabric.proxy_listener_generation());
+    let sampled_ingress_instance = match &remote_target {
+        CommittedRemoteTarget::Gateway { id, origin } => {
+            proxy.and_then(|fabric| fabric.target_ingress_instance(id, origin))
+        }
+        CommittedRemoteTarget::DirectRemote { .. } => None,
+    };
+    let (owed, proxy_advanced, ingress_advanced) = {
+        let _events = state
+            .recovery_event_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let committed_gen = state.committed_gen();
+        let transport = state
+            .main_transport_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match transport.as_ref() {
+            Some(st) if transport_matches_committed_target(st, committed_gen, &remote_target) => {
+                let owed = st.ready_replacement_generation > st.acknowledged_generation;
+                let proxy_advanced = sampled_proxy_gen > st.proxy_generation;
+                let ingress_advanced =
+                    sampled_ingress_instance.is_some_and(|new_inst| match st.ingress_instance {
+                        Some(old) => new_inst > old,
+                        None => {
+                            matches!(st.target, crate::state::PageTransportTarget::Gateway { .. })
+                        }
+                    });
+                (owed, proxy_advanced, ingress_advanced)
+            }
+            _ => (false, false, false),
+        }
+    };
+    let fence = Some(RecoveryEventFence::Foreground {
+        epoch,
+        suspend_epoch: active_suspend_epoch,
+    });
+    match remote_target {
+        CommittedRemoteTarget::DirectRemote { id, origin } => {
+            let scope_covers_direct =
+                matches!(scope, RecoveryScope::All | RecoveryScope::ListenersOnly(_));
+            if scope_covers_direct
+                && (owed || proxy_advanced || matches!(scope, RecoveryScope::ListenersOnly(_)))
+            {
+                emit_recovery_state(
+                    app,
+                    state,
+                    RecoveryPhase::Ready,
+                    RecoveryImpact::DirectRemote {
+                        id: &id,
+                        origin: &origin,
+                    },
+                    None,
+                    false,
+                    fence,
+                )
+                .await;
+            }
+        }
+        CommittedRemoteTarget::Gateway { id, origin } => {
+            let has_started_job = started_jobs.iter().any(|job| job.gateway_id == id);
+            if !has_started_job && (owed || proxy_advanced || ingress_advanced) {
+                emit_recovery_state(
+                    app,
+                    state,
+                    RecoveryPhase::Ready,
+                    RecoveryImpact::Gateway {
+                        id: &id,
+                        origin: Some(&origin),
+                    },
+                    None,
+                    false,
+                    fence,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn complete_foreground_resume_inner<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &Arc<crate::AppState>,
@@ -3415,6 +3713,7 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
     scope: &RecoveryScope,
     from_command: bool,
     command_superseded: Option<&std::sync::atomic::AtomicBool>,
+    park_on_failure: bool,
 ) -> ForegroundResumeInner {
     let expected_before_resume = expected_suspend_epoch.unwrap_or_else(|| {
         state
@@ -3447,7 +3746,9 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
             "mobile recovery was superseded by another background transition".into(),
         );
     }
-    if let Err(error) = restart_listeners_for_epoch(app, state, Some(expected_before_resume)).await
+    if let Err(error) =
+        restart_listeners_for_epoch_inner(app, state, Some(expected_before_resume), park_on_failure)
+            .await
     {
         if !retry_listeners(
             app,
@@ -3654,6 +3955,15 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
             state.devserver_feed.set_focused(true);
             crate::gateway::resync_roster_polls(app, state);
             crate::resync_rostered_devserver_polls(state);
+            flush_foreground_ready_if_needed(
+                app,
+                state,
+                scope,
+                &started_jobs,
+                epoch,
+                active_suspend_epoch,
+            )
+            .await;
             ForegroundResumeInner::Complete(started_jobs)
         }
         Err(StartRecoveryError::Failed(error)) => {
@@ -9465,6 +9775,7 @@ mod tests {
             &scope,
             true,
             None,
+            true,
         )
         .await;
         assert!(
@@ -11078,5 +11389,537 @@ mod tests {
         assert!(crate::gateway::is_roster_poll_suspended(&state));
 
         state.cancel_listener_recovery();
+    }
+
+    #[tokio::test]
+    async fn gateway_proxy_restart_on_vetoed_leave_emits_deduped_ready_and_clears_after_ack() {
+        use std::sync::atomic::Ordering;
+        use tauri::Listener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let gw_id = "gw-veto";
+        let client_key = crate::wireguard_keys::generate(dir.path(), gw_id).unwrap();
+        let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let peer = crate::wireguard::tests::start_loopback_peer_forwarder(
+            &client_key.public_key,
+            peer_addr,
+        )
+        .await;
+        let gw_origin = format!(
+            "http://alice--aaaaaaaaaaaa.p1.localtest.me:{}",
+            peer.http_port
+        );
+        let gw_page: url::Url = format!("{gw_origin}/notes?w=w-gw").parse().unwrap();
+        let mut gw_cfg: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": gw_id,
+            "url": format!("http://{peer_addr}"),
+        }))
+        .unwrap();
+        gw_cfg.wireguard_public_key = Some(client_key.public_key.clone());
+        gw_cfg.wireguard_enrolled_key = Some(client_key.public_key);
+        gw_cfg.wireguard_key_file = Some(client_key.path.clone());
+        gw_cfg.wireguard_enrollment = Some(crate::config::WireguardEnrollment {
+            key_file: client_key.path,
+            addresses: vec!["10.7.0.2/32".into()],
+            allowed_ips: vec!["10.7.0.1/32".into()],
+            persistent_keepalive: Some(5),
+            ingresses: vec![crate::config::WireguardIngress {
+                id: "p1".into(),
+                endpoint: peer.endpoint.clone(),
+                public_key: peer.public_key.clone(),
+                hosts: vec![crate::config::WireguardHost {
+                    name: "*.p1.localtest.me".into(),
+                    addresses: vec!["10.7.0.1".parse().unwrap()],
+                }],
+            }],
+        });
+        let prepared = crate::wireguard::prepare(&gw_cfg);
+        gw_cfg.wireguard_protection = prepared.protection;
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            cfg.gateways.push(gw_cfg);
+            guard.save(&cfg).unwrap();
+        }
+        crate::wireguard::reconcile_saved(&state, gw_id).unwrap();
+        fabric.settled_gateway(gw_id).await.unwrap();
+        let live_instance = fabric
+            .target_ingress_instance(gw_id, &gw_origin)
+            .expect("live WireGuard ingress instance");
+
+        let synth_id = crate::gateway::synthesized_row_id(gw_id, "alice", &"a".repeat(64));
+        let _main = crate::runtime_capability::tests::window_at(&app, "main", gw_page.as_str());
+        state.set_committed_url_for_test(Some(gw_page));
+        state.set_committed_last_remote_origin(Some((gw_origin.clone(), synth_id)));
+        crate::close_preflight::close_preflight_register_impl(
+            &state,
+            "doc-gw-veto".into(),
+            1,
+            true,
+            None,
+        )
+        .unwrap();
+        let committed_gen = state.committed_gen();
+        *state.main_transport_state.lock().unwrap() = Some(crate::state::PageTransportState {
+            committed_gen,
+            navigation_epoch: state.navigation_epoch(),
+            origin: gw_origin.clone(),
+            target: crate::state::PageTransportTarget::Gateway {
+                gateway_id: gw_id.into(),
+            },
+            proxy_generation: fabric.proxy_listener_generation(),
+            ingress_instance: Some(live_instance),
+            ready_replacement_generation: 0,
+            acknowledged_generation: 0,
+            latest_ready_sequence: None,
+            js_listener_ready: true,
+        });
+        state.mobile_suspended.store(false, Ordering::Release);
+        state.listeners_proved.store(true, Ordering::Release);
+
+        let heard = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&heard);
+        app.listen("mobile-recovery-state", move |event| {
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+
+        // Queue a failing proxy probe so ensure_computers_listener_for_leave
+        // restarts the proxy listener while the leave is later vetoed.
+        fabric.queue_proxy_probe_for_test(Ok(false));
+        ensure_computers_listener_for_leave(app.handle(), &state)
+            .await
+            .unwrap();
+
+        {
+            let events = heard.lock().unwrap();
+            let ready = events
+                .iter()
+                .find(|ev| ev["phase"] == "ready")
+                .expect("proxy restart on gateway page must emit page-scoped Ready");
+            assert_eq!(ready["affectsCurrentPage"], true);
+            assert_eq!(ready["gatewayId"], gw_id);
+            assert_eq!(ready["replaced"], true);
+            assert_eq!(ready["replacementGeneration"], 1);
+        }
+
+        // Repeat Ready before JS ACK keeps replacementGeneration deduped at 1.
+        heard.lock().unwrap().clear();
+        emit_recovery_state(
+            app.handle(),
+            &state,
+            RecoveryPhase::Ready,
+            RecoveryImpact::Gateway {
+                id: gw_id,
+                origin: Some(&gw_origin),
+            },
+            None,
+            false,
+            None,
+        )
+        .await;
+        {
+            let events = heard.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["replaced"], true);
+            assert_eq!(events[0]["replacementGeneration"], 1);
+        }
+
+        // After JS acknowledges generation 1, a subsequent Ready reports replaced: false.
+        crate::close_preflight::close_preflight_register_impl(
+            &state,
+            "doc-gw-veto".into(),
+            1,
+            true,
+            Some(1),
+        )
+        .unwrap();
+        heard.lock().unwrap().clear();
+        emit_recovery_state(
+            app.handle(),
+            &state,
+            RecoveryPhase::Ready,
+            RecoveryImpact::Gateway {
+                id: gw_id,
+                origin: Some(&gw_origin),
+            },
+            None,
+            false,
+            None,
+        )
+        .await;
+        {
+            let events = heard.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["replaced"], false);
+            assert!(events[0]["replacementGeneration"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn first_observed_gateway_ingress_marks_pending_replacement_in_reconcile_and_emit() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(Arc::clone(&store)));
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let gw_id = "gw-first-inst";
+        let client_key = crate::wireguard_keys::generate(dir.path(), gw_id).unwrap();
+        let peer_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+        let peer = crate::wireguard::tests::start_loopback_peer_forwarder(
+            &client_key.public_key,
+            peer_addr,
+        )
+        .await;
+        let gw_origin = format!(
+            "http://alice--bbbbbbbbbbbb.p1.localtest.me:{}",
+            peer.http_port
+        );
+        let gw_page: url::Url = format!("{gw_origin}/notes?w=w-first").parse().unwrap();
+        let mut gw_cfg: crate::config::Gateway = serde_json::from_value(serde_json::json!({
+            "id": gw_id,
+            "url": format!("http://{peer_addr}"),
+        }))
+        .unwrap();
+        gw_cfg.wireguard_public_key = Some(client_key.public_key.clone());
+        gw_cfg.wireguard_enrolled_key = Some(client_key.public_key);
+        gw_cfg.wireguard_key_file = Some(client_key.path.clone());
+        gw_cfg.wireguard_enrollment = Some(crate::config::WireguardEnrollment {
+            key_file: client_key.path,
+            addresses: vec!["10.7.0.2/32".into()],
+            allowed_ips: vec!["10.7.0.1/32".into()],
+            persistent_keepalive: Some(5),
+            ingresses: vec![crate::config::WireguardIngress {
+                id: "p1".into(),
+                endpoint: peer.endpoint.clone(),
+                public_key: peer.public_key.clone(),
+                hosts: vec![crate::config::WireguardHost {
+                    name: "*.p1.localtest.me".into(),
+                    addresses: vec!["10.7.0.1".parse().unwrap()],
+                }],
+            }],
+        });
+        let prepared = crate::wireguard::prepare(&gw_cfg);
+        gw_cfg.wireguard_protection = prepared.protection;
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            cfg.gateways.push(gw_cfg);
+            guard.save(&cfg).unwrap();
+        }
+        crate::wireguard::reconcile_saved(&state, gw_id).unwrap();
+        fabric.settled_gateway(gw_id).await.unwrap();
+        let live_instance = fabric
+            .target_ingress_instance(gw_id, &gw_origin)
+            .expect("live WireGuard ingress instance");
+
+        let synth_id = crate::gateway::synthesized_row_id(gw_id, "alice", &"b".repeat(64));
+        let _main = crate::runtime_capability::tests::window_at(&app, "main", gw_page.as_str());
+        state.set_committed_url_for_test(Some(gw_page));
+        state.set_committed_last_remote_origin(Some((gw_origin.clone(), synth_id)));
+        state.mobile_suspended.store(false, Ordering::Release);
+        let committed_gen = state.committed_gen();
+        let mut tap_rx = tap_recovery_events(&state);
+
+        // Case A: on_transport_reconciled handles None -> Some(live_instance).
+        *state.main_transport_state.lock().unwrap() = Some(crate::state::PageTransportState {
+            committed_gen,
+            navigation_epoch: state.navigation_epoch(),
+            origin: gw_origin.clone(),
+            target: crate::state::PageTransportTarget::Gateway {
+                gateway_id: gw_id.into(),
+            },
+            proxy_generation: fabric.proxy_listener_generation(),
+            ingress_instance: None,
+            ready_replacement_generation: 0,
+            acknowledged_generation: 0,
+            latest_ready_sequence: None,
+            js_listener_ready: true,
+        });
+        on_transport_reconciled(app.handle(), gw_id);
+        let ev = tokio::time::timeout(Duration::from_secs(2), tap_rx.recv())
+            .await
+            .expect("first observed ingress via on_transport_reconciled emits Ready")
+            .unwrap();
+        assert_eq!(ev["phase"], "ready");
+        assert_eq!(ev["replaced"], true);
+        assert_eq!(ev["replacementGeneration"], 1);
+        {
+            let st = state.main_transport_state.lock().unwrap();
+            let st = st.as_ref().unwrap();
+            assert_eq!(st.ingress_instance, Some(live_instance));
+            assert_eq!(st.ready_replacement_generation, 1);
+        }
+
+        // Case B: emit_recovery_state handles None -> Some(live_instance).
+        *state.main_transport_state.lock().unwrap() = Some(crate::state::PageTransportState {
+            committed_gen,
+            navigation_epoch: state.navigation_epoch(),
+            origin: gw_origin.clone(),
+            target: crate::state::PageTransportTarget::Gateway {
+                gateway_id: gw_id.into(),
+            },
+            proxy_generation: fabric.proxy_listener_generation(),
+            ingress_instance: None,
+            ready_replacement_generation: 0,
+            acknowledged_generation: 0,
+            latest_ready_sequence: None,
+            js_listener_ready: true,
+        });
+        emit_recovery_state(
+            app.handle(),
+            &state,
+            RecoveryPhase::Ready,
+            RecoveryImpact::Gateway {
+                id: gw_id,
+                origin: Some(&gw_origin),
+            },
+            None,
+            false,
+            None,
+        )
+        .await;
+        let ev2 = tap_rx
+            .try_recv()
+            .expect("first observed ingress via emit_recovery_state emits Ready");
+        assert_eq!(ev2["phase"], "ready");
+        assert_eq!(ev2["replaced"], true);
+        assert_eq!(ev2["replacementGeneration"], 1);
+        {
+            let st = state.main_transport_state.lock().unwrap();
+            let st = st.as_ref().unwrap();
+            assert_eq!(st.ingress_instance, Some(live_instance));
+            assert_eq!(st.ready_replacement_generation, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_only_repair_on_direct_page_emits_ready_without_replacement() {
+        use std::sync::atomic::Ordering;
+        use tauri::Listener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let origin = "https://direct-embed-only.example";
+        let page_url: url::Url = format!("{origin}/notes?w=w1").parse().unwrap();
+        state.devservers.set(
+            "dev-direct-emb".into(),
+            crate::devserver::direct_conn(origin, "tok").unwrap(),
+        );
+        let _main = crate::runtime_capability::tests::window_at(&app, "main", page_url.as_str());
+        state.set_committed_url_for_test(Some(page_url));
+        state.set_committed_last_remote_origin(Some((origin.into(), "dev-direct-emb".into())));
+        let committed_gen = state.committed_gen();
+        *state.main_transport_state.lock().unwrap() = Some(crate::state::PageTransportState {
+            committed_gen,
+            navigation_epoch: state.navigation_epoch(),
+            origin: origin.into(),
+            target: crate::state::PageTransportTarget::Direct {
+                devserver_id: "dev-direct-emb".into(),
+            },
+            proxy_generation: fabric.proxy_listener_generation(),
+            ingress_instance: None,
+            ready_replacement_generation: 0,
+            acknowledged_generation: 0,
+            latest_ready_sequence: None,
+            js_listener_ready: true,
+        });
+        state.mobile_suspended.store(false, Ordering::Release);
+        state.listeners_proved.store(true, Ordering::Release);
+
+        let heard = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&heard);
+        app.listen("mobile-recovery-state", move |event| {
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+
+        // Proxy stays healthy; only embedded listener requires restart.
+        let addr = state.embedded().unwrap().addr();
+        state.embedded().unwrap().stop_listener_for_test().await;
+        let blocker = crate::embedded::bind_test_port_with_retry(addr).unwrap();
+        fabric.queue_proxy_probe_for_test(Ok(true));
+
+        restart_listeners(app.handle(), &state).await.unwrap();
+        drop(blocker);
+
+        let events = heard.lock().unwrap();
+        let ready = events
+            .iter()
+            .find(|ev| ev["phase"] == "ready")
+            .expect("embedded-only repair on direct page must emit Ready");
+        assert_eq!(ready["affectsCurrentPage"], true);
+        assert!(ready["gatewayId"].is_null());
+        assert_eq!(ready["replaced"], false);
+        assert!(ready["replacementGeneration"].is_null());
+        assert!(
+            state
+                .main_transport_state
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .latest_ready_sequence
+                .is_none(),
+            "non-replacement Ready must not overwrite latest_ready_sequence"
+        );
+    }
+
+    #[tokio::test]
+    async fn suspended_proxy_repair_emits_zero_events_and_flushes_ready_on_foreground_resume() {
+        use tauri::Listener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(std::sync::Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        let embedded = crate::embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let fabric = crate::wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let origin = "https://suspended-repair.example";
+        let page_url: url::Url = format!("{origin}/notes?w=w1").parse().unwrap();
+        state.devservers.set(
+            "dev-susp".into(),
+            crate::devserver::direct_conn(origin, "tok").unwrap(),
+        );
+        let _main = crate::runtime_capability::tests::window_at(&app, "main", page_url.as_str());
+        state.set_committed_url_for_test(Some(page_url));
+        state.set_committed_last_remote_origin(Some((origin.into(), "dev-susp".into())));
+        crate::close_preflight::close_preflight_register_impl(
+            &state,
+            "doc-susp".into(),
+            1,
+            true,
+            None,
+        )
+        .unwrap();
+        let committed_gen = state.committed_gen();
+        *state.main_transport_state.lock().unwrap() = Some(crate::state::PageTransportState {
+            committed_gen,
+            navigation_epoch: state.navigation_epoch(),
+            origin: origin.into(),
+            target: crate::state::PageTransportTarget::Direct {
+                devserver_id: "dev-susp".into(),
+            },
+            proxy_generation: fabric.proxy_listener_generation(),
+            ingress_instance: None,
+            ready_replacement_generation: 0,
+            acknowledged_generation: 0,
+            latest_ready_sequence: None,
+            js_listener_ready: true,
+        });
+
+        suspend_mobile(app.handle()).unwrap();
+        let mut tap_rx = tap_recovery_events(&state);
+        let heard = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&heard);
+        app.listen("mobile-recovery-state", move |event| {
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(event.payload()).unwrap());
+        });
+
+        // Non-parking proxy repair while suspended records owed replacement
+        // without emitting or evicting the mounted remote editor.
+        fabric.queue_proxy_probe_for_test(Ok(false));
+        restart_listeners_for_epoch_inner(app.handle(), &state, None, false)
+            .await
+            .unwrap();
+        assert!(
+            heard.lock().unwrap().is_empty(),
+            "suspended proxy repair must emit zero events"
+        );
+        assert!(
+            tap_rx.try_recv().is_err(),
+            "suspended proxy repair must tap zero events"
+        );
+        {
+            let transport = state.main_transport_state.lock().unwrap();
+            let st = transport.as_ref().unwrap();
+            assert_eq!(st.ready_replacement_generation, 1);
+            assert_eq!(st.acknowledged_generation, 0);
+        }
+
+        // Foreground resume flushes Ready(replaced: true, replacementGeneration: 1).
+        let ticket = foreground_resume_ticket(app.handle()).unwrap();
+        let outcome = complete_mobile_foreground_resume(app.handle(), ticket)
+            .await
+            .unwrap();
+        assert_eq!(outcome, ResumeOutcome::Complete);
+
+        let events = heard.lock().unwrap();
+        let ready = events
+            .iter()
+            .find(|ev| ev["phase"] == "ready")
+            .expect("complete_mobile_foreground_resume must flush owed Ready");
+        assert_eq!(ready["affectsCurrentPage"], true);
+        assert_eq!(ready["replaced"], true);
+        assert_eq!(ready["replacementGeneration"], 1);
     }
 }

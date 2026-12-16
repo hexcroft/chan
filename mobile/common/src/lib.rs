@@ -227,7 +227,7 @@ fn staged_meta_for_remote_reload(
         target_last_remote_origin: last_remote_origin,
         target_computers_error_page: false,
         target_transport_seed,
-        pending_show_card_written: false,
+        pending_show_card: None,
         prepared_commit,
         departure_tx: None,
     }
@@ -240,9 +240,13 @@ async fn reload_window_impl<R: tauri::Runtime>(
     if window.label() != "main" {
         return Err("mobile reload requires the main window".into());
     }
-    let current = window
-        .url()
-        .map_err(|error| format!("reading window URL: {error}"))?;
+    let (committed_url, ticket) = state.capture_committed_url_and_ticket();
+    let current = match committed_url {
+        Some(url) => url,
+        None => window
+            .url()
+            .map_err(|error| format!("reading window URL: {error}"))?,
+    };
     {
         let last = state.last_reload.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_ref().is_some_and(|(url, at)| {
@@ -252,13 +256,13 @@ async fn reload_window_impl<R: tauri::Runtime>(
         }
     }
     let launcher = is_loopback_launcher_page(state, &current);
-    let ticket = state.capture_navigation_ticket();
     // Run close preflight BEFORE any recovery or listener prep so a cancelled
     // or refused reload causes zero recovery side effects and leaves
     // `last_reload` unstamped.
     let (approved, is_legacy_boot_ipc) = match close_preflight::run_mobile_leave_preflight(
         state,
         window,
+        ticket.page_generation,
         close_preflight::ClosePreflightAction::Reload,
         close_preflight::NORMAL_DRAIN_MS,
         close_preflight::ActiveTransferKind::None,
@@ -276,21 +280,39 @@ async fn reload_window_impl<R: tauri::Runtime>(
         close_preflight::MobilePreflightDecision::Proceed(approved) => (Some(approved), false),
     };
 
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
+
     if launcher {
         ensure_computers_listener(window, state).await?;
     } else if !is_legacy_boot_ipc {
         // LegacyBootIpc SPAs already ran `mobile_recover_connection` before
         // invoking `reload_window`; current SPAs rely on the host to recover
-        // unfrozen after preflight clears.
+        // unfrozen after preflight clears without parking the mounted editor on
+        // failure.
         let matches_remote_origin = navigation::http_origin(&current).is_some_and(|origin| {
             state
                 .last_remote_origin_snapshot()
                 .is_some_and(|(known, _)| known == origin)
         });
         if matches_remote_origin {
-            mobile_auth::mobile_recover_connection_internal(window.app_handle(), window, state)
-                .await?;
+            mobile_auth::mobile_recover_connection_internal(
+                window.app_handle(),
+                window,
+                state,
+                false,
+            )
+            .await?;
         }
+    }
+
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
     }
 
     {
@@ -333,14 +355,17 @@ async fn reload_window_impl<R: tauri::Runtime>(
     } else {
         staged_meta_for_remote_reload(state, &current, prepared)
     };
-    match navigate_main_on_ui_thread(
+    match navigate_main_async(
         window.app_handle(),
         window,
         state,
         target,
         state::NavigationClaim::Exact(ticket),
         meta,
-    ) {
+        None,
+    )
+    .await
+    {
         Ok(_dispatch_id) => {
             *state.last_reload.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((current, std::time::Instant::now()));
@@ -415,6 +440,164 @@ fn recorded_main_is_launcher(state: &AppState) -> Result<bool, String> {
     Ok(same_page(&current, &home))
 }
 
+/// Failure modes for [`dispatch_on_main_thread_cancellable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DispatchUiError {
+    ScheduleFailed(String),
+    Dropped,
+    TimedOut,
+}
+
+impl std::fmt::Display for DispatchUiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ScheduleFailed(err) => f.write_str(err),
+            Self::Dropped => f.write_str("UI-thread task dropped before replying"),
+            Self::TimedOut => f.write_str("UI-thread dispatch timed out"),
+        }
+    }
+}
+
+/// Schedule `work` to run once on Tauri's main UI thread with atomic
+/// `PENDING / RUNNING / CANCELLED` cancellation on timeout.
+///
+/// If `timeout` expires while the closure is still `PENDING`, it transitions
+/// atomically to `CANCELLED` so the queued closure will never run. If the
+/// closure has already entered `RUNNING`, timeout waits for its real outcome
+/// instead of returning a false timeout alongside an executed UI turn.
+pub(crate) async fn dispatch_on_main_thread_cancellable<R, T, F>(
+    app: &tauri::AppHandle<R>,
+    timeout: Option<std::time::Duration>,
+    work: F,
+) -> Result<T, DispatchUiError>
+where
+    R: tauri::Runtime,
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    const PENDING: u8 = 0;
+    const RUNNING: u8 = 1;
+    const CANCELLED: u8 = 2;
+
+    let slot = Arc::new(std::sync::atomic::AtomicU8::new(PENDING));
+    let ui_slot = Arc::clone(&slot);
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    #[cfg(test)]
+    let after_running = app
+        .try_state::<Arc<AppState>>()
+        .and_then(|s| s.after_ui_running_hook.lock().unwrap().clone());
+    let ui_closure = move || {
+        if ui_slot
+            .compare_exchange(
+                PENDING,
+                RUNNING,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(hook) = after_running {
+            hook();
+        }
+        let value = work();
+        let _ = tx.send(value);
+    };
+
+    #[cfg(test)]
+    let scheduled = {
+        let hook = app
+            .try_state::<Arc<AppState>>()
+            .and_then(|s| s.main_thread_dispatch_hook.lock().unwrap().clone());
+        if let Some(hook) = hook {
+            hook(Box::new(ui_closure))
+        } else {
+            app.run_on_main_thread(ui_closure)
+                .map_err(|err| err.to_string())
+        }
+    };
+    #[cfg(not(test))]
+    let scheduled = app
+        .run_on_main_thread(ui_closure)
+        .map_err(|err| err.to_string());
+
+    if let Err(err) = scheduled {
+        return Err(DispatchUiError::ScheduleFailed(err));
+    }
+
+    match timeout {
+        None => rx.await.map_err(|_| DispatchUiError::Dropped),
+        Some(limit) => match tokio::time::timeout(limit, &mut rx).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(_)) => Err(DispatchUiError::Dropped),
+            Err(_) => {
+                if slot
+                    .compare_exchange(
+                        PENDING,
+                        CANCELLED,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    Err(DispatchUiError::TimedOut)
+                } else {
+                    rx.await.map_err(|_| DispatchUiError::Dropped)
+                }
+            }
+        },
+    }
+}
+
+/// Dispatch [`navigate_main_on_ui_thread`] inside a single cancellable main-UI
+/// turn, restoring any prepared close-preflight operation once if the UI turn
+/// never ran.
+pub(crate) async fn navigate_main_async<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    window: &tauri::WebviewWindow<R>,
+    state: &Arc<AppState>,
+    url: url::Url,
+    claim: state::NavigationClaim,
+    meta: state::StagedNavigationMeta,
+    timeout: Option<std::time::Duration>,
+) -> Result<u64, String> {
+    let abort_restore = meta.prepared_commit.as_ref().map(|p| {
+        (
+            p.operation_id.clone(),
+            p.document_id.clone(),
+            p.committed_gen,
+            p.native_incarnation,
+        )
+    });
+    let app_for_ui = app.clone();
+    let window_for_ui = window.clone();
+    let state_for_ui = Arc::clone(state);
+    match dispatch_on_main_thread_cancellable(app, timeout, move || {
+        navigate_main_on_ui_thread(&app_for_ui, &window_for_ui, &state_for_ui, url, claim, meta)
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            if let Some((op_id, doc_id, committed_gen, native_incarnation)) = abort_restore {
+                if state.committed_gen() == committed_gen
+                    && state.native_incarnation() == native_incarnation
+                {
+                    close_preflight::dispatch_resume_and_restore_op(
+                        window,
+                        &op_id,
+                        &uuid::Uuid::new_v4().to_string(),
+                        &doc_id,
+                    );
+                }
+            }
+            Err(error.to_string())
+        }
+    }
+}
+
 /// Stage a pending navigation under `navigation_lock -> close_preflight`,
 /// verify any prepared close-preflight commit gate, dispatch `window.navigate`
 /// strictly outside all locks, and arm platform uncommitted-departure guards.
@@ -450,7 +633,7 @@ pub(crate) fn navigate_main_on_ui_thread<R: tauri::Runtime>(
     }
 
     let prepared_telemetry = meta.prepared_commit.clone();
-    let has_recovery_op = prepared_telemetry.is_some();
+    let has_departure_tx = meta.departure_tx.is_some();
     let is_launcher_target = is_loopback_launcher_page(state, &url);
 
     let staged =
@@ -497,14 +680,17 @@ pub(crate) fn navigate_main_on_ui_thread<R: tauri::Runtime>(
             .committed_url
             .as_ref()
             .is_some_and(|committed| !is_loopback_launcher_page(state, committed));
-        let should_watch =
-            staged.left_listening_launcher || has_recovery_op || !is_launcher_target || left_remote;
+        let should_watch = staged.left_listening_launcher
+            || staged.has_recovery_ops
+            || has_departure_tx
+            || !is_launcher_target
+            || left_remote;
         if should_watch {
             watch_uncommitted_navigation(app, window, state, staged.dispatch_id);
         }
     }
     #[cfg(not(any(target_os = "ios", test)))]
-    let _ = (has_recovery_op, is_launcher_target);
+    let _ = (has_departure_tx, is_launcher_target);
 
     #[cfg(target_os = "android")]
     {
@@ -568,7 +754,24 @@ pub(crate) fn fail_pending_navigation<R: tauri::Runtime>(
     state: &AppState,
     failed_dispatch_id: u64,
 ) -> bool {
-    let res = close_preflight::apply_fail_pending_navigation_core(app, state, failed_dispatch_id);
+    fail_pending_navigation_with_timeout(app, state, failed_dispatch_id, false)
+}
+
+/// Fail `failed_dispatch_id` if it is still pending, atomically marking
+/// `timed_out_dispatch_id` under `navigation_lock -> close_preflight` when
+/// `timed_out` is true.
+pub(crate) fn fail_pending_navigation_with_timeout<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    failed_dispatch_id: u64,
+    timed_out: bool,
+) -> bool {
+    let res = close_preflight::apply_fail_pending_navigation_core(
+        app,
+        state,
+        failed_dispatch_id,
+        timed_out,
+    );
     if res.matched && res.left_listening_launcher {
         if let Some(window) = app.get_webview_window("main") {
             #[cfg(test)]
@@ -645,8 +848,11 @@ fn watch_uncommitted_navigation<R: tauri::Runtime>(
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 if let Some(state) = window.try_state::<Arc<AppState>>() {
-                    state.close_preflight.mark_dispatch_timed_out(dispatch_id);
-                    fail_pending_navigation(&app, state.inner(), dispatch_id);
+                    close_preflight::expire_pending_navigation(
+                        &app,
+                        Arc::clone(state.inner()),
+                        dispatch_id,
+                    );
                 }
                 return;
             }
@@ -655,6 +861,14 @@ fn watch_uncommitted_navigation<R: tauri::Runtime>(
             let Some(state) = window.try_state::<Arc<AppState>>() else {
                 return;
             };
+            if tokio::time::Instant::now() >= deadline {
+                close_preflight::expire_pending_navigation(
+                    &app,
+                    Arc::clone(state.inner()),
+                    dispatch_id,
+                );
+                return;
+            }
             if !check_uncommitted_navigation(&app, &window, state.inner(), dispatch_id) {
                 return;
             }
@@ -934,9 +1148,13 @@ pub(crate) async fn focus_library_window_impl<R: tauri::Runtime>(
     if window_id.is_empty() || window_id.contains("::") {
         return Err(format!("invalid window id {window_id:?}"));
     }
-    let current = window
-        .url()
-        .map_err(|e| format!("reading window URL: {e}"))?;
+    let (committed_url, ticket) = state.capture_committed_url_and_ticket();
+    let current = match committed_url {
+        Some(url) => url,
+        None => window
+            .url()
+            .map_err(|e| format!("reading window URL: {e}"))?,
+    };
     let exact_origin = current.origin().ascii_serialization();
     let (id, conn) = state
         .devservers
@@ -950,6 +1168,11 @@ pub(crate) async fn focus_library_window_impl<R: tauri::Runtime>(
             .find(|r| r.window_id == window_id)
             .ok_or_else(|| format!("window {window_id} was not found"))?,
     };
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
     let already_open = current
         .query_pairs()
         .any(|(k, v)| k == "w" && v == window_id);
@@ -962,10 +1185,10 @@ pub(crate) async fn focus_library_window_impl<R: tauri::Runtime>(
         }
         return Ok(close_preflight::MobileLeaveOutcome::stayed("already_open"));
     }
-    let ticket = state.capture_navigation_ticket();
     let approved = match close_preflight::run_mobile_leave_preflight(
         state,
         window,
+        ticket.page_generation,
         close_preflight::ClosePreflightAction::SwitchWindow,
         close_preflight::NORMAL_DRAIN_MS,
         close_preflight::ActiveTransferKind::None,
@@ -980,8 +1203,18 @@ pub(crate) async fn focus_library_window_impl<R: tauri::Runtime>(
         | close_preflight::MobilePreflightDecision::ProceedUnverified => None,
         close_preflight::MobilePreflightDecision::Proceed(approved) => Some(approved),
     };
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
     let prepared_nav =
         mobile_auth::prepare_open_existing_window(app, state, &id, &record, None).await?;
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
     let prepared_commit = if let Some(approved) = approved {
         match close_preflight::run_mobile_commit_prepare(
             state,
@@ -1035,9 +1268,13 @@ pub(crate) async fn create_library_window_impl<R: tauri::Runtime>(
     kind: chan_server::WindowKind,
     workspace_id: Option<String>,
 ) -> Result<close_preflight::MobileLeaveOutcome, String> {
-    let current = window
-        .url()
-        .map_err(|e| format!("reading window URL: {e}"))?;
+    let (committed_url, ticket) = state.capture_committed_url_and_ticket();
+    let current = match committed_url {
+        Some(url) => url,
+        None => window
+            .url()
+            .map_err(|e| format!("reading window URL: {e}"))?,
+    };
     let exact_origin = current.origin().ascii_serialization();
     let (id, conn) = state
         .devservers
@@ -1049,10 +1286,15 @@ pub(crate) async fn create_library_window_impl<R: tauri::Runtime>(
             Some(devserver_workspace_path(&conn, workspace_id).await?)
         }
     };
-    let ticket = state.capture_navigation_ticket();
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
     let approved = match close_preflight::run_mobile_leave_preflight(
         state,
         window,
+        ticket.page_generation,
         close_preflight::ClosePreflightAction::SwitchWindow,
         close_preflight::NORMAL_DRAIN_MS,
         close_preflight::ActiveTransferKind::None,
@@ -1067,8 +1309,18 @@ pub(crate) async fn create_library_window_impl<R: tauri::Runtime>(
         | close_preflight::MobilePreflightDecision::ProceedUnverified => None,
         close_preflight::MobilePreflightDecision::Proceed(approved) => Some(approved),
     };
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
     let prepared_nav =
         mobile_auth::prepare_open_devserver(app, state, &id, kind, workspace_path, false).await?;
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
     let prepared_commit = if let Some(approved) = approved {
         match close_preflight::run_mobile_commit_prepare(
             state,
@@ -1121,9 +1373,13 @@ pub(crate) async fn open_new_window_impl<R: tauri::Runtime>(
     state: &Arc<AppState>,
     window: &tauri::WebviewWindow<R>,
 ) -> Result<close_preflight::MobileLeaveOutcome, String> {
-    let current = window
-        .url()
-        .map_err(|e| format!("reading window URL: {e}"))?;
+    let (committed_url, ticket) = state.capture_committed_url_and_ticket();
+    let current = match committed_url {
+        Some(url) => url,
+        None => window
+            .url()
+            .map_err(|e| format!("reading window URL: {e}"))?,
+    };
     let exact_origin = current.origin().ascii_serialization();
     let (id, conn) = state
         .devservers
@@ -1144,14 +1400,33 @@ pub(crate) async fn open_new_window_impl<R: tauri::Runtime>(
     } else {
         None
     };
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
     if let Some(r) = &record {
         if r.tmux.as_ref().is_some_and(|mark| !mark.control) {
-            window
-                .eval(TMUX_NEW_WINDOW_DISPATCH_JS)
-                .map_err(|e| format!("asking the tmux window for a new window: {e}"))?;
-            return Ok(close_preflight::MobileLeaveOutcome::stayed(
-                "tmux_new_window",
-            ));
+            let state_for_ui = Arc::clone(state);
+            let window_for_ui = window.clone();
+            return match dispatch_on_main_thread_cancellable(app, None, move || {
+                if !state_for_ui.navigation_ticket_matches(ticket) {
+                    return Ok(close_preflight::MobileLeaveOutcome::stayed(
+                        "navigation_changed",
+                    ));
+                }
+                window_for_ui
+                    .eval(TMUX_NEW_WINDOW_DISPATCH_JS)
+                    .map_err(|e| format!("asking the tmux window for a new window: {e}"))?;
+                Ok(close_preflight::MobileLeaveOutcome::stayed(
+                    "tmux_new_window",
+                ))
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(error.to_string()),
+            };
         }
     }
     let (kind, workspace_path) = match record {
@@ -1164,10 +1439,10 @@ pub(crate) async fn open_new_window_impl<R: tauri::Runtime>(
         }
         None => (chan_server::WindowKind::Terminal, None),
     };
-    let ticket = state.capture_navigation_ticket();
     let approved = match close_preflight::run_mobile_leave_preflight(
         state,
         window,
+        ticket.page_generation,
         close_preflight::ClosePreflightAction::SwitchWindow,
         close_preflight::NORMAL_DRAIN_MS,
         close_preflight::ActiveTransferKind::None,
@@ -1182,8 +1457,18 @@ pub(crate) async fn open_new_window_impl<R: tauri::Runtime>(
         | close_preflight::MobilePreflightDecision::ProceedUnverified => None,
         close_preflight::MobilePreflightDecision::Proceed(approved) => Some(approved),
     };
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
     let prepared_nav =
         mobile_auth::prepare_open_devserver(app, state, &id, kind, workspace_path, false).await?;
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
     let prepared_commit = if let Some(approved) = approved {
         match close_preflight::run_mobile_commit_prepare(
             state,
@@ -1234,15 +1519,17 @@ pub(crate) async fn toggle_launcher_panel_impl<R: tauri::Runtime>(
     state: &Arc<AppState>,
 ) -> Result<close_preflight::MobileLeaveOutcome, String> {
     let home = mobile_auth::mobile_launcher_url(state)?;
-    if window.url().is_ok_and(|current| same_page(&current, &home)) {
+    let (committed_url, ticket) = state.capture_committed_url_and_ticket();
+    let current = committed_url.or_else(|| window.url().ok());
+    if current.as_ref().is_some_and(|url| same_page(url, &home)) {
         return Ok(close_preflight::MobileLeaveOutcome::stayed(
             "already_on_launcher",
         ));
     }
-    let ticket = state.capture_navigation_ticket();
     let approved = match close_preflight::run_mobile_leave_preflight(
         state,
         window,
+        ticket.page_generation,
         close_preflight::ClosePreflightAction::SwitchComputers,
         close_preflight::NORMAL_DRAIN_MS,
         close_preflight::ActiveTransferKind::None,
@@ -1257,12 +1544,22 @@ pub(crate) async fn toggle_launcher_panel_impl<R: tauri::Runtime>(
         | close_preflight::MobilePreflightDecision::ProceedUnverified => None,
         close_preflight::MobilePreflightDecision::Proceed(approved) => Some(approved),
     };
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
     if mobile_auth::ensure_computers_listener_for_leave(window.app_handle(), state)
         .await
         .is_err()
     {
         return Ok(close_preflight::MobileLeaveOutcome::stayed(
             "launcher_unavailable",
+        ));
+    }
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
         ));
     }
     let prepared = if let Some(approved) = approved {
@@ -1282,15 +1579,17 @@ pub(crate) async fn toggle_launcher_panel_impl<R: tauri::Runtime>(
     } else {
         None
     };
-    match mobile_auth::navigate_main_to_launcher_with_prepared(
+    match mobile_auth::navigate_main_to_launcher_with_prepared_async(
         window.app_handle(),
         window,
         state,
         state::NavigationClaim::Exact(ticket),
         prepared,
-        false,
         None,
-    ) {
+        None,
+    )
+    .await
+    {
         Ok(_) => Ok(close_preflight::MobileLeaveOutcome::Navigated),
         Err(error) if error.contains("superseded") || error.contains("commit gate refused") => {
             Ok(close_preflight::MobileLeaveOutcome::stayed(error))
@@ -1322,22 +1621,23 @@ pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &Arc<AppState>,
 ) -> Result<close_preflight::MobileLeaveOutcome, String> {
-    let current = {
+    // Atomically capture `(committed_url, ticket)` without bumping epoch and
+    // snapshot the candidate remote discard without issuing DELETE during
+    // unfrozen prep.
+    let (current, ticket) = {
         #[cfg(feature = "diagnostic-log")]
         let _timing = timing::Span::new("close.webview_url");
-        state
-            .committed_url()
+        let (committed_url, ticket) = state.capture_committed_url_and_ticket();
+        let current = committed_url
             .or_else(|| window.url().ok())
-            .ok_or_else(|| "reading window URL: unavailable".to_string())?
+            .ok_or_else(|| "reading window URL: unavailable".to_string())?;
+        (current, ticket)
     };
     if is_loopback_launcher_page(state, &current) {
         return Ok(close_preflight::MobileLeaveOutcome::stayed(
             "already_on_launcher",
         ));
     }
-    // Capture a non-bumping navigation ticket and snapshot the candidate
-    // remote discard without issuing DELETE during unfrozen prep.
-    let ticket = state.capture_navigation_ticket();
     let window_id = current
         .query_pairs()
         .find(|(k, _)| k == "w")
@@ -1360,6 +1660,7 @@ pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
     let approved = match close_preflight::run_mobile_leave_preflight(
         state,
         window,
+        ticket.page_generation,
         close_preflight::ClosePreflightAction::Close,
         close_preflight::NORMAL_DRAIN_MS,
         close_preflight::ActiveTransferKind::None,
@@ -1375,12 +1676,24 @@ pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
         close_preflight::MobilePreflightDecision::Proceed(approved) => Some(approved),
     };
 
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
+
     if mobile_auth::ensure_computers_listener_for_leave(window.app_handle(), state)
         .await
         .is_err()
     {
         return Ok(close_preflight::MobileLeaveOutcome::stayed(
             "launcher_unavailable",
+        ));
+    }
+
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
         ));
     }
 
@@ -1420,15 +1733,17 @@ pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
         },
     );
     let (departure_tx, departure_rx) = tokio::sync::oneshot::channel();
-    let dispatch_id = match mobile_auth::navigate_main_to_launcher_with_prepared(
+    let dispatch_id = match mobile_auth::navigate_main_to_launcher_with_prepared_async(
         window.app_handle(),
         window,
         state,
         state::NavigationClaim::Exact(ticket),
         prepared_commit,
-        false,
+        None,
         Some(departure_tx),
-    ) {
+    )
+    .await
+    {
         Ok(dispatch_id) => dispatch_id,
         Err(error) => {
             drop(close_guard);
@@ -1440,53 +1755,40 @@ pub(crate) async fn request_close_window_impl<R: tauri::Runtime>(
     };
     close_guard.set_dispatch_id(dispatch_id);
 
-    let departure_bound = {
-        #[cfg(test)]
-        {
-            state.uncommitted_bound()
-        }
-        #[cfg(not(test))]
-        {
-            close_preflight::UNCOMMITTED_DEPARTURE_BOUND
-        }
-    };
-    let departure_result = tokio::time::timeout(departure_bound, departure_rx).await;
-    let timed_out = departure_result.is_err()
-        || (matches!(departure_result, Ok(Ok(false)))
-            && state.close_preflight.take_dispatch_timed_out(dispatch_id));
-    if timed_out {
-        tracing::warn!(
-            dispatch_id,
-            "request_close_window departure timed out; aborting remote discard"
-        );
-        if let Some(ref discard) = pending_discard {
-            let display_name = state
-                .devservers
-                .get(&discard.devserver_id)
-                .map(|c| c.name)
-                .unwrap_or_else(|| discard.devserver_id.clone());
-            notify_launcher(
-                window.app_handle(),
-                state,
-                gateway::LauncherNotice::new(
-                    "error",
-                    "devserver",
-                    &discard.devserver_id,
-                    &display_name,
-                    "Closing window failed",
-                    "Timed out waiting to leave the window before discarding it.",
-                ),
-            );
-        }
-        fail_pending_navigation(window.app_handle(), state, dispatch_id);
-        drop(close_guard);
-        return Ok(close_preflight::MobileLeaveOutcome::stayed(
-            "departure_timeout",
-        ));
-    }
-    match departure_result {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) | Ok(Err(_)) | Err(_) => {
+    // `navigate_main_on_ui_thread` is the sole owner of the uncommitted
+    // departure bound timer; await its departure proof directly.
+    match departure_rx.await {
+        Ok(true) => {}
+        Ok(false) | Err(_) => {
+            if state.close_preflight.take_dispatch_timed_out(dispatch_id) {
+                tracing::warn!(
+                    dispatch_id,
+                    "request_close_window departure timed out; aborting remote discard"
+                );
+                if let Some(ref discard) = pending_discard {
+                    let display_name = state
+                        .devservers
+                        .get(&discard.devserver_id)
+                        .map(|c| c.name)
+                        .unwrap_or_else(|| discard.devserver_id.clone());
+                    notify_launcher(
+                        window.app_handle(),
+                        state,
+                        gateway::LauncherNotice::new(
+                            "error",
+                            "devserver",
+                            &discard.devserver_id,
+                            &display_name,
+                            "Closing window failed",
+                            "Timed out waiting to leave the window before discarding it.",
+                        ),
+                    );
+                }
+                drop(close_guard);
+                return Ok(close_preflight::MobileLeaveOutcome::stayed(
+                    "departure_timeout",
+                ));
+            }
             drop(close_guard);
             return Ok(close_preflight::MobileLeaveOutcome::stayed(
                 "departure_failed",
@@ -1572,7 +1874,7 @@ async fn ensure_computers_listener<R: tauri::Runtime>(
     Ok(())
 }
 
-pub(crate) fn show_computers_unavailable<R: tauri::Runtime>(
+pub(crate) fn show_computers_unavailable_on_ui_thread<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
 ) {
@@ -1595,6 +1897,25 @@ pub(crate) fn show_computers_unavailable<R: tauri::Runtime>(
     }
 }
 
+pub(crate) fn show_computers_unavailable<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    state: &AppState,
+) {
+    let app = window.app_handle();
+    if let Some(state_arc) = app.try_state::<Arc<AppState>>() {
+        let window_for_ui = window.clone();
+        let state_for_ui = Arc::clone(state_arc.inner());
+        if let Err(error) = app.run_on_main_thread(move || {
+            show_computers_unavailable_on_ui_thread(&window_for_ui, &state_for_ui);
+        }) {
+            tracing::warn!(%error, "scheduling Computers error page on main thread failed");
+            show_computers_unavailable_on_ui_thread(window, state);
+        }
+    } else {
+        show_computers_unavailable_on_ui_thread(window, state);
+    }
+}
+
 pub(crate) fn computers_unavailable_url() -> url::Url {
     // This page has no dependency on either local listener or the remote gateway.
     const PAGE: &str = "data:text/html,%3Chtml%3E%3Cmeta%20name%3Dviewport%20content%3Dwidth%3Ddevice-width%3E%3Cbody%3E%3Ch1%3EComputers%20is%20unavailable%3C%2Fh1%3E%3Cp%3EThe%20app%20is%20reconnecting%20to%20its%20local%20server.%20This%20can%20take%20a%20minute%20or%20more.%3C%2Fp%3E%3C%2Fbody%3E%3C%2Fhtml%3E";
@@ -1605,12 +1926,17 @@ pub(crate) async fn show_computers_for_window_impl<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
     state: &Arc<AppState>,
 ) -> Result<close_preflight::MobileLeaveOutcome, String> {
-    let current = {
+    let (current, entry_ticket) = {
         #[cfg(feature = "diagnostic-log")]
         let _timing = timing::Span::new("show.webview_url");
-        window
-            .url()
-            .map_err(|e| format!("reading window URL: {e}"))?
+        let (committed_url, ticket) = state.capture_committed_url_and_ticket();
+        let current = match committed_url {
+            Some(url) => url,
+            None => window
+                .url()
+                .map_err(|e| format!("reading window URL: {e}"))?,
+        };
+        (current, ticket)
     };
     if !is_remote_devserver_page(state, &current) {
         return Err("window is not on a devserver page".to_string());
@@ -1619,6 +1945,7 @@ pub(crate) async fn show_computers_for_window_impl<R: tauri::Runtime>(
     let approved = match close_preflight::run_mobile_leave_preflight(
         state,
         window,
+        entry_ticket.page_generation,
         close_preflight::ClosePreflightAction::SwitchComputers,
         close_preflight::NORMAL_DRAIN_MS,
         close_preflight::ActiveTransferKind::None,
@@ -1633,7 +1960,14 @@ pub(crate) async fn show_computers_for_window_impl<R: tauri::Runtime>(
         | close_preflight::MobilePreflightDecision::ProceedUnverified => None,
         close_preflight::MobilePreflightDecision::Proceed(approved) => Some(approved),
     };
-    let ticket = state.claim_async_leave_ticket();
+    let ticket = match state.claim_async_leave_ticket_for(entry_ticket) {
+        Ok(ticket) => ticket,
+        Err(_) => {
+            return Ok(close_preflight::MobileLeaveOutcome::stayed(
+                "navigation_changed",
+            ));
+        }
+    };
     let listeners = {
         #[cfg(feature = "diagnostic-log")]
         let _timing = timing::Span::new("show.ensure_listeners");
@@ -1642,6 +1976,11 @@ pub(crate) async fn show_computers_for_window_impl<R: tauri::Runtime>(
     if listeners.is_err() {
         return Ok(close_preflight::MobileLeaveOutcome::stayed(
             "launcher_unavailable",
+        ));
+    }
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
         ));
     }
     let prepared = if let Some(approved) = approved {
@@ -1661,26 +2000,19 @@ pub(crate) async fn show_computers_for_window_impl<R: tauri::Runtime>(
     } else {
         None
     };
-    *state
-        .pending_show_card
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(card);
-    match mobile_auth::navigate_main_to_launcher_with_prepared(
+    match mobile_auth::navigate_main_to_launcher_with_prepared_async(
         window.app_handle(),
         window,
         state,
         state::NavigationClaim::Exact(ticket),
         prepared,
-        true,
+        Some(card),
         None,
-    ) {
+    )
+    .await
+    {
         Ok(_) => Ok(close_preflight::MobileLeaveOutcome::Navigated),
         Err(error) => {
-            state
-                .pending_show_card
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
             if error.contains("superseded") || error.contains("commit gate refused") {
                 Ok(close_preflight::MobileLeaveOutcome::stayed(error))
             } else {
@@ -1848,9 +2180,13 @@ pub(crate) async fn reconnect_devserver_for_window_impl<R: tauri::Runtime>(
     state: &Arc<AppState>,
     window: &tauri::WebviewWindow<R>,
 ) -> Result<close_preflight::MobileLeaveOutcome, String> {
-    let current = window
-        .url()
-        .map_err(|e| format!("reading window URL: {e}"))?;
+    let (committed_url, entry_ticket) = state.capture_committed_url_and_ticket();
+    let current = match committed_url {
+        Some(url) => url,
+        None => window
+            .url()
+            .map_err(|e| format!("reading window URL: {e}"))?,
+    };
     let Some(id) = resolve_devserver_id_for_window(state, &current) else {
         return Err("the active devserver could not be identified".into());
     };
@@ -1865,6 +2201,7 @@ pub(crate) async fn reconnect_devserver_for_window_impl<R: tauri::Runtime>(
     let approved = match close_preflight::run_mobile_leave_preflight(
         state,
         window,
+        entry_ticket.page_generation,
         close_preflight::ClosePreflightAction::Disconnect,
         close_preflight::NORMAL_DRAIN_MS,
         close_preflight::ActiveTransferKind::None,
@@ -1881,7 +2218,12 @@ pub(crate) async fn reconnect_devserver_for_window_impl<R: tauri::Runtime>(
     };
 
     let generation = state.native_policy_generation(&id);
-    let ticket = state.capture_navigation_ticket();
+    if !state.navigation_ticket_matches(entry_ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
+        ));
+    }
+    let ticket = entry_ticket;
     let current_window_id = current
         .query_pairs()
         .find(|(k, _)| k == "w")
@@ -1921,9 +2263,7 @@ pub(crate) async fn reconnect_devserver_for_window_impl<R: tauri::Runtime>(
         ));
     }
 
-    if state.navigation_epoch() != ticket.navigation_epoch
-        || state.committed_gen() != ticket.page_generation
-    {
+    if !state.navigation_ticket_matches(ticket) {
         return Err("a newer navigation superseded the reconnect".into());
     }
     if let PreparedReconnectTarget::Launcher = &target {
@@ -1935,6 +2275,9 @@ pub(crate) async fn reconnect_devserver_for_window_impl<R: tauri::Runtime>(
                 "launcher_unavailable",
             ));
         }
+    }
+    if !state.navigation_ticket_matches(ticket) {
+        return Err("a newer navigation superseded the reconnect".into());
     }
 
     let prepared_commit = if let Some(approved) = approved {
@@ -1979,15 +2322,17 @@ pub(crate) async fn reconnect_devserver_for_window_impl<R: tauri::Runtime>(
             }
         }
         PreparedReconnectTarget::Launcher => {
-            match mobile_auth::navigate_main_to_launcher_with_prepared(
+            match mobile_auth::navigate_main_to_launcher_with_prepared_async(
                 app,
                 window,
                 state,
                 state::NavigationClaim::Exact(ticket),
                 prepared_commit,
-                false,
                 None,
-            ) {
+                None,
+            )
+            .await
+            {
                 Ok(_) => Ok(close_preflight::MobileLeaveOutcome::Navigated),
                 Err(error) if error.contains("commit gate refused") => {
                     Ok(close_preflight::MobileLeaveOutcome::stayed(error))
@@ -2083,13 +2428,18 @@ pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
     state: &Arc<AppState>,
     window: &tauri::WebviewWindow<R>,
 ) -> Result<close_preflight::MobileLeaveOutcome, String> {
-    let current = window
-        .url()
-        .map_err(|e| format!("reading window URL: {e}"))?;
+    let (committed_url, entry_ticket) = state.capture_committed_url_and_ticket();
+    let current = match committed_url {
+        Some(url) => url,
+        None => window
+            .url()
+            .map_err(|e| format!("reading window URL: {e}"))?,
+    };
     let id = resolve_devserver_id_for_window(state, &current);
     let approved = match close_preflight::run_mobile_leave_preflight(
         state,
         window,
+        entry_ticket.page_generation,
         close_preflight::ClosePreflightAction::Disconnect,
         close_preflight::NORMAL_DRAIN_MS,
         close_preflight::ActiveTransferKind::None,
@@ -2104,13 +2454,25 @@ pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
         | close_preflight::MobilePreflightDecision::ProceedUnverified => None,
         close_preflight::MobilePreflightDecision::Proceed(approved) => Some(approved),
     };
-    let ticket = state.claim_async_leave_ticket();
+    let ticket = match state.claim_async_leave_ticket_for(entry_ticket) {
+        Ok(ticket) => ticket,
+        Err(_) => {
+            return Ok(close_preflight::MobileLeaveOutcome::stayed(
+                "navigation_changed",
+            ));
+        }
+    };
     if mobile_auth::ensure_computers_listener_for_leave(app, state)
         .await
         .is_err()
     {
         return Ok(close_preflight::MobileLeaveOutcome::stayed(
             "launcher_unavailable",
+        ));
+    }
+    if !state.navigation_ticket_matches(ticket) {
+        return Ok(close_preflight::MobileLeaveOutcome::stayed(
+            "navigation_changed",
         ));
     }
     let prepared = if let Some(approved) = approved {
@@ -2130,15 +2492,17 @@ pub(crate) async fn abandon_devserver_for_window_impl<R: tauri::Runtime>(
     } else {
         None
     };
-    match mobile_auth::navigate_main_to_launcher_with_prepared(
+    match mobile_auth::navigate_main_to_launcher_with_prepared_async(
         app,
         window,
         state,
         state::NavigationClaim::Exact(ticket),
         prepared,
-        false,
         None,
-    ) {
+        None,
+    )
+    .await
+    {
         Ok(_) => {}
         Err(error) if error.contains("superseded") || error.contains("commit gate refused") => {
             return Ok(close_preflight::MobileLeaveOutcome::stayed(error));
@@ -5310,8 +5674,9 @@ mod tests {
         );
 
         // Loopback origin is rejected.
-        main.navigate("http://127.0.0.1:8471/?t=boot".parse().unwrap())
-            .unwrap();
+        let loopback: url::Url = "http://127.0.0.1:8471/?t=boot".parse().unwrap();
+        main.navigate(loopback.clone()).unwrap();
+        state.set_committed_url_for_test(Some(loopback));
         assert!(
             focus_library_window_impl(app.handle(), &state, &main, "w-1".into())
                 .await
@@ -5508,6 +5873,7 @@ mod tests {
                 .parse()
                 .unwrap();
         main.navigate(remote_url.clone()).unwrap();
+        state.set_committed_url_for_test(Some(remote_url.clone()));
 
         // show_computers_for_window navigates home and queues pending_show_card.
         show_computers_for_window_impl(&main, &state).await.unwrap();
@@ -5535,6 +5901,7 @@ mod tests {
 
         // toggle_launcher_panel from remote navigates home.
         main.navigate(remote_url.clone()).unwrap();
+        state.set_committed_url_for_test(Some(remote_url.clone()));
         assert_eq!(
             toggle_launcher_panel_impl(&main, &state).await.unwrap(),
             MobileLeaveOutcome::Navigated
@@ -5555,7 +5922,8 @@ mod tests {
         );
         let (teardown_tx, mut teardown_rx) = tokio::sync::mpsc::unbounded_channel();
         *state.teardown_observed_urls.lock().unwrap() = Some(teardown_tx);
-        main.navigate(remote_url).unwrap();
+        main.navigate(remote_url.clone()).unwrap();
+        state.set_committed_url_for_test(Some(remote_url));
         abandon_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .unwrap();
@@ -6028,12 +6396,11 @@ mod tests {
         // If the window record no longer exists after reconnect, return home.
         close_preflight::record_native_vocabulary(&state, None);
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
-        main.navigate(
-            format!("{proxy_origin}/notes/index.html?w=w-gone&lib=lib-reconn")
-                .parse()
-                .unwrap(),
-        )
-        .unwrap();
+        let gone_url: url::Url = format!("{proxy_origin}/notes/index.html?w=w-gone&lib=lib-reconn")
+            .parse()
+            .unwrap();
+        main.navigate(gone_url.clone()).unwrap();
+        state.set_committed_url_for_test(Some(gone_url));
         reconnect_devserver_for_window_impl(app.handle(), &state, &main)
             .await
             .expect("reconnect with gone window navigates home");
@@ -6042,6 +6409,8 @@ mod tests {
         state.remove_devserver(&synth_id);
         for restart in [true, false] {
             main.navigate(stale_url.parse().unwrap()).unwrap();
+            state.set_committed_url_for_test(Some(stale_url.parse().unwrap()));
+            close_preflight::record_native_vocabulary(&state, None);
             state.set_committed_last_remote_origin(Some((proxy_origin.clone(), synth_id.clone())));
             hold_workspaces.store(true, Ordering::Release);
             let app_for_connect = app.handle().clone();
@@ -6099,6 +6468,8 @@ mod tests {
         *state.connect_before_commit.lock().unwrap() =
             Some((Arc::clone(&commit_entered), Arc::clone(&commit_release)));
         main.navigate(stale_url.parse().unwrap()).unwrap();
+        state.set_committed_url_for_test(Some(stale_url.parse().unwrap()));
+        close_preflight::record_native_vocabulary(&state, None);
         state.set_committed_last_remote_origin(Some((proxy_origin.clone(), synth_id.clone())));
         let app_for_connect = app.handle().clone();
         let state_for_connect = Arc::clone(&state);
@@ -6144,6 +6515,8 @@ mod tests {
         ));
         state.remove_devserver(&synth_id);
         main.navigate(stale_url.parse().unwrap()).unwrap();
+        state.set_committed_url_for_test(Some(stale_url.parse().unwrap()));
+        close_preflight::record_native_vocabulary(&state, None);
         state.set_committed_last_remote_origin(Some((proxy_origin.clone(), synth_id.clone())));
         let proof_guard = state.listener_recovery_lock.lock().await;
         let app_for_connect = app.handle().clone();
@@ -6209,6 +6582,8 @@ mod tests {
         // behind another holder of this devserver's policy lock.
         state.remove_devserver(&synth_id);
         main.navigate(stale_url.parse().unwrap()).unwrap();
+        state.set_committed_url_for_test(Some(stale_url.parse().unwrap()));
+        close_preflight::record_native_vocabulary(&state, None);
         state.set_committed_last_remote_origin(Some((proxy_origin.clone(), synth_id.clone())));
         let policy_lock = state.native_policy_lock(&synth_id);
         let policy_guard = policy_lock.lock().await;
@@ -7046,6 +7421,7 @@ mod tests {
 
         // 4. Focus from w-seed -> observes hidden == true in feed, unhides, preserves label, navigates.
         main.navigate(seed_url.parse().unwrap()).unwrap();
+        state.set_committed_url_for_test(Some(seed_url.parse().unwrap()));
         let notified = notify.notified();
         focus_library_window_impl(app.handle(), &state, &main, "w-new-1".into())
             .await
@@ -7158,6 +7534,7 @@ mod tests {
 
         // toggle_launcher_panel returns home from remote and resets epoch/state, then is a no-op on loopback.
         main.navigate(REMOTE_PAGE.parse().unwrap()).unwrap();
+        state.set_committed_url_for_test(Some(REMOTE_PAGE.parse().unwrap()));
         wireguard::select_for_test(&state, "gw:1", EXACT_ORIGIN);
         state
             .set_committed_last_remote_origin(Some((EXACT_ORIGIN.to_string(), "gw:1".to_string())));
@@ -7274,6 +7651,7 @@ mod tests {
             .contains("too recently"));
         let home = mobile_auth::mobile_launcher_url(&state).unwrap();
         main.navigate(home.clone()).unwrap();
+        state.set_committed_url_for_test(Some(home.clone()));
         reload_window_impl(&main, &state).await.unwrap();
         assert_eq!(main.url().unwrap(), home);
     }
@@ -7369,6 +7747,7 @@ mod tests {
             .unwrap();
         assert_eq!(main.url().unwrap().as_str(), first);
         main.navigate(second.parse().unwrap()).unwrap();
+        state.set_committed_url_for_test(Some(second.parse().unwrap()));
         reload_window(main.clone(), app.state(), Some(false))
             .await
             .unwrap();
@@ -11162,12 +11541,12 @@ mod tests {
             assert_eq!(delete_hits.load(Ordering::Acquire), 0);
         }
 
-        // Restore proved launcher for Phase 3A veto cases.
+        // Restore proved launcher for freeze_and_verify veto cases.
         state.mobile_suspended.store(false, Ordering::Release);
         state.listeners_proved.store(true, Ordering::Release);
         state.cancel_listener_recovery();
 
-        // Case 2: Phase 3A Stale and CopyUnavailable vetoes send zero DELETE.
+        // Case 2: freeze_and_verify Stale and CopyUnavailable vetoes send zero DELETE.
         for (status, expected_reason) in [
             (close_preflight::FinalizeStatus::Stale, "stale"),
             (
@@ -11218,7 +11597,7 @@ mod tests {
             assert_eq!(delete_hits.load(Ordering::Acquire), 0);
         }
 
-        // Case 3: Phase 3A NewlyProtected sends Resume, re-runs preflight, and
+        // Case 3: freeze_and_verify NewlyProtected sends Resume, re-runs preflight, and
         // honours user Cancel with zero DELETE.
         {
             let mut preflight_rx = state.close_preflight.tap_preflight_events();
@@ -12058,7 +12437,7 @@ mod tests {
             close_preflight::FinalizeAction::ResumeAndRestore
         );
 
-        // Duplicate Phase 3B reply returning discarded_ok + shortLeaseDisarmed
+        // Duplicate commit_discard reply returning discarded_ok + shortLeaseDisarmed
         // classifies cleanly and passes the commit gate.
         let dup_reply = close_preflight::ClosePreflightFinalized {
             operation_id: "op-dup".into(),
@@ -12078,7 +12457,7 @@ mod tests {
             }
         );
 
-        // A new operation's Phase 3A succeeds on the same committed document
+        // A new operation's freeze_and_verify succeeds on the same committed document
         // after the prior aborted operation.
         let mut finalize_rx = state.close_preflight.tap_finalize_events();
         let state_responder = Arc::clone(&state);
@@ -12407,5 +12786,1308 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn ios_departure_expiry_stops_webview_before_restore_notifies_and_sends_zero_delete() {
+        use std::sync::atomic::AtomicUsize;
+
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits_r = Arc::clone(&delete_hits);
+        let router = axum::Router::new().route(
+            "/api/library/windows/{wid}",
+            axum::routing::delete(move || {
+                let hits = Arc::clone(&delete_hits_r);
+                async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let origin = format!("http://{addr}");
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        state.devservers.set(
+            "dev-ios-exp".into(),
+            devserver::direct_conn(&origin, "tok").unwrap(),
+        );
+        state.devserver_feed.register_windows(
+            "dev-ios-exp".into(),
+            Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                sample_remote_record("lib-ios", "w-ios", chan_server::WindowKind::Workspace),
+            ]))),
+        );
+        let remote_url: url::Url = format!("{origin}/notes?w=w-ios&lib=lib-ios")
+            .parse()
+            .unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+        state.set_committed_url_for_test(Some(remote_url.clone()));
+        close_preflight::close_preflight_register_impl(&state, "doc-ios".into(), 1, true, None)
+            .unwrap();
+
+        // Enable iOS uncommitted watcher with a short bound.
+        state.set_defer_mock_commit_for_test(true);
+        *state.uncommitted_check_every_for_test.lock().unwrap() =
+            Some(std::time::Duration::from_millis(15));
+        *state.uncommitted_bound_for_test.lock().unwrap() =
+            Some(std::time::Duration::from_millis(60));
+
+        let mut preflight_rx = state.close_preflight.tap_preflight_events();
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+        let state_responder = Arc::clone(&state);
+        let fake_responder = Arc::clone(&fake);
+        let responder = tokio::spawn(async move {
+            let ev = preflight_rx.recv().await.unwrap();
+            close_preflight::close_preflight_ack_impl(&state_responder, &ev.request_id, "doc-ios")
+                .unwrap();
+            close_preflight::close_preflight_report_impl(
+                &state_responder,
+                clean_preflight_report(&ev.request_id, "doc-ios", "clean", 1),
+            )
+            .unwrap();
+            let freeze = finalize_rx.recv().await.unwrap();
+            assert_eq!(
+                freeze.action,
+                close_preflight::FinalizeAction::FreezeAndVerify
+            );
+            close_preflight::close_preflight_finalized_impl(
+                &state_responder,
+                close_preflight::ClosePreflightFinalized {
+                    operation_id: freeze.operation_id.clone(),
+                    request_id: freeze.request_id,
+                    document_id: "doc-ios".into(),
+                    status: close_preflight::FinalizeStatus::FrozenOk,
+                    short_lease_disarmed: true,
+                    verified_targets: Vec::new(),
+                    updated_report: None,
+                    reasons: Vec::new(),
+                },
+            )
+            .unwrap();
+            let cp = finalize_rx.recv().await.unwrap();
+            assert_eq!(cp.action, close_preflight::FinalizeAction::CommitPoint);
+            let restore =
+                tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+                    .await
+                    .expect("iOS expiry dispatches resume_and_restore")
+                    .unwrap();
+            let stopped_before_restore = fake_responder
+                .calls
+                .lock()
+                .unwrap()
+                .contains(&"stop:main".to_string());
+            (restore, freeze.operation_id, stopped_before_restore)
+        });
+
+        let outcome = request_close_window_impl(&main, &state).await.unwrap();
+        let (restore, expected_op, stopped_before_restore) = responder.await.unwrap();
+        assert!(
+            stopped_before_restore,
+            "iOS expiry must invoke stop_webview_loading(\"main\") before resume_and_restore"
+        );
+        assert_eq!(
+            restore.action,
+            close_preflight::FinalizeAction::ResumeAndRestore
+        );
+        assert_eq!(restore.operation_id, expected_op);
+        assert_eq!(
+            outcome,
+            close_preflight::MobileLeaveOutcome::stayed("departure_timeout")
+        );
+        assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+        assert_eq!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.as_str() == "stop:main")
+                .count(),
+            1
+        );
+        {
+            let notices = state.pending_notices.lock().unwrap();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].source_id(), "dev-ios-exp");
+        }
+        assert_eq!(state.committed_url(), Some(remote_url));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn android_single_owner_expiry_stops_before_restore_and_never_stops_successor_dispatch() {
+        use std::sync::atomic::AtomicUsize;
+
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits_r = Arc::clone(&delete_hits);
+        let router = axum::Router::new().route(
+            "/api/library/windows/{wid}",
+            axum::routing::delete(move || {
+                let hits = Arc::clone(&delete_hits_r);
+                async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let origin = format!("http://{addr}");
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        state.devservers.set(
+            "dev-and-exp".into(),
+            devserver::direct_conn(&origin, "tok").unwrap(),
+        );
+        state.devserver_feed.register_windows(
+            "dev-and-exp".into(),
+            Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                sample_remote_record("lib-and", "w-and", chan_server::WindowKind::Workspace),
+            ]))),
+        );
+        let remote_url: url::Url = format!("{origin}/notes?w=w-and&lib=lib-and")
+            .parse()
+            .unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+        state.set_committed_url_for_test(Some(remote_url.clone()));
+        close_preflight::close_preflight_register_impl(&state, "doc-and".into(), 1, true, None)
+            .unwrap();
+
+        // Part A: Android single-owner expiry invokes stop:main before restore
+        // and before request_close_window_impl completes.
+        state.set_defer_mock_commit_for_test(true);
+        *state.uncommitted_check_every_for_test.lock().unwrap() = None;
+        *state.uncommitted_bound_for_test.lock().unwrap() =
+            Some(std::time::Duration::from_millis(60));
+
+        let mut preflight_rx = state.close_preflight.tap_preflight_events();
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+        let state_responder = Arc::clone(&state);
+        let fake_responder = Arc::clone(&fake);
+        let responder = tokio::spawn(async move {
+            let ev = preflight_rx.recv().await.unwrap();
+            close_preflight::close_preflight_ack_impl(&state_responder, &ev.request_id, "doc-and")
+                .unwrap();
+            close_preflight::close_preflight_report_impl(
+                &state_responder,
+                clean_preflight_report(&ev.request_id, "doc-and", "clean", 1),
+            )
+            .unwrap();
+            let freeze = finalize_rx.recv().await.unwrap();
+            close_preflight::close_preflight_finalized_impl(
+                &state_responder,
+                close_preflight::ClosePreflightFinalized {
+                    operation_id: freeze.operation_id,
+                    request_id: freeze.request_id,
+                    document_id: "doc-and".into(),
+                    status: close_preflight::FinalizeStatus::FrozenOk,
+                    short_lease_disarmed: true,
+                    verified_targets: Vec::new(),
+                    updated_report: None,
+                    reasons: Vec::new(),
+                },
+            )
+            .unwrap();
+            let cp = finalize_rx.recv().await.unwrap();
+            assert_eq!(cp.action, close_preflight::FinalizeAction::CommitPoint);
+            let restore =
+                tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+                    .await
+                    .expect("Android expiry dispatches resume_and_restore")
+                    .unwrap();
+            let stopped_before_restore = fake_responder
+                .calls
+                .lock()
+                .unwrap()
+                .contains(&"stop:main".to_string());
+            (restore, stopped_before_restore)
+        });
+
+        let outcome = request_close_window_impl(&main, &state).await.unwrap();
+        assert!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .contains(&"stop:main".to_string()),
+            "stop:main must have completed before request_close_window_impl returns"
+        );
+        let (restore, stopped_before_restore) = responder.await.unwrap();
+        assert!(stopped_before_restore);
+        assert_eq!(
+            restore.action,
+            close_preflight::FinalizeAction::ResumeAndRestore
+        );
+        assert_eq!(
+            outcome,
+            close_preflight::MobileLeaveOutcome::stayed("departure_timeout")
+        );
+        assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+        assert_eq!(state.pending_notices.lock().unwrap().len(), 1);
+
+        // Part B: N1's expiry timer must never call stop:main once successor N2
+        // has overtaken nav.pending.
+        fake.calls.lock().unwrap().clear();
+        *state.uncommitted_bound_for_test.lock().unwrap() =
+            Some(std::time::Duration::from_millis(45));
+        let _n1 = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            home.clone(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta::default(),
+        )
+        .unwrap();
+        *state.uncommitted_bound_for_test.lock().unwrap() = Some(std::time::Duration::from_secs(5));
+        let n2_target: url::Url = format!("{origin}/notes?w=w-and-2&lib=lib-and")
+            .parse()
+            .unwrap();
+        let _n2 = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            n2_target.clone(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin.clone(), "dev-and-exp".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            !fake
+                .calls
+                .lock()
+                .unwrap()
+                .contains(&"stop:main".to_string()),
+            "N1 expiry must invoke zero stop:main calls once successor N2 is pending"
+        );
+        assert!(
+            state.has_pending_navigation(),
+            "successor N2 must remain pending past N1 expiry"
+        );
+        commit_navigation(app.handle(), &state, &n2_target, None);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn back_to_computers_during_slow_fetch_aborts_focus_create_and_open_new_with_zero_remote_mutations(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        let windows_entered = Arc::new(tokio::sync::Notify::new());
+        let windows_release = Arc::new(tokio::sync::Notify::new());
+        let workspaces_entered = Arc::new(tokio::sync::Notify::new());
+        let workspaces_release = Arc::new(tokio::sync::Notify::new());
+        let mint_hits = Arc::new(AtomicUsize::new(0));
+        let visibility_hits = Arc::new(AtomicUsize::new(0));
+
+        let w_ent = Arc::clone(&windows_entered);
+        let w_rel = Arc::clone(&windows_release);
+        let ws_ent = Arc::clone(&workspaces_entered);
+        let ws_rel = Arc::clone(&workspaces_release);
+        let m_hits = Arc::clone(&mint_hits);
+        let v_hits = Arc::clone(&visibility_hits);
+
+        let router = axum::Router::new()
+            .route(
+                "/api/library/windows",
+                axum::routing::get(move || {
+                    let entered = Arc::clone(&w_ent);
+                    let release = Arc::clone(&w_rel);
+                    async move {
+                        let wait = release.notified();
+                        tokio::pin!(wait);
+                        wait.as_mut().enable();
+                        entered.notify_one();
+                        wait.await;
+                        let mut hidden_w1 = sample_remote_record(
+                            "lib-slow",
+                            "w-slow-1",
+                            chan_server::WindowKind::Workspace,
+                        );
+                        hidden_w1.hidden = true;
+                        hidden_w1.workspace_path = Some("/srv/slow".into());
+                        let mut hidden_w2 = sample_remote_record(
+                            "lib-slow",
+                            "w-slow-2",
+                            chan_server::WindowKind::Workspace,
+                        );
+                        hidden_w2.hidden = true;
+                        let mut tmux_w = sample_remote_record(
+                            "lib-slow",
+                            "w-tmux-slow",
+                            chan_server::WindowKind::Terminal,
+                        );
+                        tmux_w.tmux = Some(chan_server::TmuxWindowMark {
+                            connection: "c-slow".into(),
+                            control: false,
+                            user_label: false,
+                        });
+                        axum::Json(vec![hidden_w1, hidden_w2, tmux_w])
+                    }
+                })
+                .post(move || {
+                    let hits = Arc::clone(&m_hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::AcqRel);
+                        axum::Json(sample_remote_record(
+                            "lib-slow",
+                            "w-minted",
+                            chan_server::WindowKind::Workspace,
+                        ))
+                    }
+                }),
+            )
+            .route(
+                "/api/library/windows/{wid}/visibility",
+                axum::routing::post(move || {
+                    let hits = Arc::clone(&v_hits);
+                    async move {
+                        hits.fetch_add(1, Ordering::AcqRel);
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/devserver/workspaces",
+                axum::routing::get(move || {
+                    let entered = Arc::clone(&ws_ent);
+                    let release = Arc::clone(&ws_rel);
+                    async move {
+                        let wait = release.notified();
+                        tokio::pin!(wait);
+                        wait.as_mut().enable();
+                        entered.notify_one();
+                        wait.await;
+                        axum::Json(serde_json::json!([{
+                            "prefix": "/slow-ws",
+                            "path": "/srv/slow",
+                            "label": "slow",
+                            "on": true,
+                            "status": "running",
+                            "error": null,
+                            "token": "tok"
+                        }]))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let origin = format!("http://{addr}");
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        state.devservers.set(
+            "dev-slow".into(),
+            devserver::direct_conn(&origin, "tok").unwrap(),
+        );
+        let remote_w1: url::Url = format!("{origin}/notes?w=w-slow-1&lib=lib-slow")
+            .parse()
+            .unwrap();
+        let remote_tmux: url::Url = format!("{origin}/term?w=w-tmux-slow&lib=lib-slow")
+            .parse()
+            .unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote_w1.as_str());
+
+        let reset_remote = |url: &url::Url| {
+            main.navigate(url.clone()).unwrap();
+            commit_navigation(app.handle(), &state, url, None);
+            close_preflight::record_native_vocabulary(&state, None);
+        };
+
+        // Case 1a: focus_library_window on already_open hidden window aborts
+        // BEFORE set_window_visibility when Back-to-Computers wins during fetch.
+        reset_remote(&remote_w1);
+        let focus_task = tokio::spawn({
+            let app_h = app.handle().clone();
+            let state_c = Arc::clone(&state);
+            let main_c = main.clone();
+            async move { focus_library_window_impl(&app_h, &state_c, &main_c, "w-slow-1".into()).await }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            windows_entered.notified(),
+        )
+        .await
+        .expect("focus entered slow fetch");
+        mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+        windows_release.notify_one();
+        let outcome = focus_task.await.unwrap().unwrap();
+        assert_eq!(
+            outcome,
+            close_preflight::MobileLeaveOutcome::stayed("navigation_changed")
+        );
+        assert_eq!(visibility_hits.load(Ordering::Acquire), 0);
+        assert!(same_page(&main.url().unwrap(), &home));
+
+        // Case 1b: focus_library_window switching to hidden w-slow-2 aborts
+        // BEFORE preflight and prepare_open_existing_window.
+        reset_remote(&remote_w1);
+        let focus_task2 = tokio::spawn({
+            let app_h = app.handle().clone();
+            let state_c = Arc::clone(&state);
+            let main_c = main.clone();
+            async move { focus_library_window_impl(&app_h, &state_c, &main_c, "w-slow-2".into()).await }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            windows_entered.notified(),
+        )
+        .await
+        .expect("focus w-slow-2 entered slow fetch");
+        mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+        windows_release.notify_one();
+        assert_eq!(
+            focus_task2.await.unwrap().unwrap(),
+            close_preflight::MobileLeaveOutcome::stayed("navigation_changed")
+        );
+        assert_eq!(visibility_hits.load(Ordering::Acquire), 0);
+        assert!(same_page(&main.url().unwrap(), &home));
+
+        // Case 2: create_library_window aborts BEFORE preflight and minting
+        // when Back-to-Computers wins during workspace fetch.
+        reset_remote(&remote_w1);
+        let create_task = tokio::spawn({
+            let app_h = app.handle().clone();
+            let state_c = Arc::clone(&state);
+            let main_c = main.clone();
+            async move {
+                create_library_window_impl(
+                    &app_h,
+                    &state_c,
+                    &main_c,
+                    chan_server::WindowKind::Workspace,
+                    Some("slow-ws".into()),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            workspaces_entered.notified(),
+        )
+        .await
+        .expect("create entered slow workspace fetch");
+        mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+        workspaces_release.notify_one();
+        assert_eq!(
+            create_task.await.unwrap().unwrap(),
+            close_preflight::MobileLeaveOutcome::stayed("navigation_changed")
+        );
+        assert_eq!(mint_hits.load(Ordering::Acquire), 0);
+        assert!(same_page(&main.url().unwrap(), &home));
+
+        // Case 3a: open_new_window on a workspace window aborts BEFORE minting
+        // when Back-to-Computers wins during window fetch.
+        reset_remote(&remote_w1);
+        let open_ws_task = tokio::spawn({
+            let app_h = app.handle().clone();
+            let state_c = Arc::clone(&state);
+            let main_c = main.clone();
+            async move { open_new_window_impl(&app_h, &state_c, &main_c).await }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            windows_entered.notified(),
+        )
+        .await
+        .expect("open_new_window entered slow fetch");
+        mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+        windows_release.notify_one();
+        assert_eq!(
+            open_ws_task.await.unwrap().unwrap(),
+            close_preflight::MobileLeaveOutcome::stayed("navigation_changed")
+        );
+        assert_eq!(mint_hits.load(Ordering::Acquire), 0);
+        assert!(same_page(&main.url().unwrap(), &home));
+
+        // Case 3b: open_new_window on a tmux window aborts BEFORE dispatching
+        // TMUX_NEW_WINDOW_DISPATCH_JS when Back-to-Computers wins during fetch
+        // AND also when Back-to-Computers wins before the UI-thread eval turn.
+        reset_remote(&remote_tmux);
+        let ui_hook_hits = Arc::new(AtomicUsize::new(0));
+        {
+            let hits = Arc::clone(&ui_hook_hits);
+            *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+                hits.fetch_add(1, Ordering::AcqRel);
+                job();
+                Ok(())
+            }));
+        }
+        let open_tmux_task = tokio::spawn({
+            let app_h = app.handle().clone();
+            let state_c = Arc::clone(&state);
+            let main_c = main.clone();
+            async move { open_new_window_impl(&app_h, &state_c, &main_c).await }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            windows_entered.notified(),
+        )
+        .await
+        .expect("open_new_window tmux entered slow fetch");
+        mobile_auth::navigate_main_to_launcher(&main, &state).unwrap();
+        windows_release.notify_one();
+        assert_eq!(
+            open_tmux_task.await.unwrap().unwrap(),
+            close_preflight::MobileLeaveOutcome::stayed("navigation_changed")
+        );
+        assert_eq!(
+            ui_hook_hits.load(Ordering::Acquire),
+            0,
+            "superseded tmux open_new_window must not even schedule TMUX eval"
+        );
+        *state.main_thread_dispatch_hook.lock().unwrap() = None;
+        assert_eq!(mint_hits.load(Ordering::Acquire), 0);
+        assert!(same_page(&main.url().unwrap(), &home));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn navigate_guarded_timeout_cancels_pending_once_and_awaits_running_without_spurious_restore(
+    ) {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let origin = "https://guarded-race.example";
+        let start_url: url::Url = format!("{origin}/notes?w=w1").parse().unwrap();
+        let target_url: url::Url = format!("{origin}/notes?w=w2").parse().unwrap();
+        let conn = devserver::direct_conn(origin, "tok").unwrap();
+        state.devservers.set("dev-guard".into(), conn.clone());
+        let main = runtime_capability::tests::window_at(&app, "main", start_url.as_str());
+        state.set_committed_url_for_test(Some(start_url.clone()));
+        close_preflight::close_preflight_register_impl(&state, "doc-guard".into(), 1, true, None)
+            .unwrap();
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+
+        // Case A: timeout while UI closure is still PENDING atomically cancels
+        // it and dispatches resume_and_restore exactly once.
+        *state.navigate_guarded_timeout_for_test.lock().unwrap() =
+            Some(std::time::Duration::from_millis(40));
+        type QueuedJob = Box<dyn FnOnce() + Send + 'static>;
+        let queued_job: Arc<Mutex<Option<QueuedJob>>> = Arc::new(Mutex::new(None));
+        {
+            let slot = Arc::clone(&queued_job);
+            *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+                *slot.lock().unwrap() = Some(job);
+                Ok(())
+            }));
+        }
+        let gen_before = state.committed_gen();
+        let prep_pending =
+            prepared_commit_for_test(&state, "op-pending-timeout", "doc-guard", true);
+        let err = wireguard::navigate_guarded(
+            app.handle(),
+            &state,
+            "dev-guard",
+            &conn,
+            main.clone(),
+            target_url.clone(),
+            wireguard::NavigationFence {
+                operation_epoch: None,
+                reconnect: None,
+                opened: None,
+                claim: state::NavigationClaim::Force,
+                prepared_commit: Some(prep_pending),
+                departure_tx: None,
+            },
+        )
+        .await
+        .expect_err("PENDING timeout must return Err");
+        assert!(err.contains("timed out"), "{err}");
+
+        let restore = finalize_rx
+            .try_recv()
+            .expect("PENDING timeout dispatches resume_and_restore once");
+        assert_eq!(
+            restore.action,
+            close_preflight::FinalizeAction::ResumeAndRestore
+        );
+        assert_eq!(restore.operation_id, "op-pending-timeout");
+
+        // Running the delayed UI closure after PENDING -> CANCELLED must be a
+        // complete no-op: no navigation and no second restore.
+        let delayed = queued_job
+            .lock()
+            .unwrap()
+            .take()
+            .expect("hook captured queued UI closure");
+        delayed();
+        assert!(
+            finalize_rx.try_recv().is_err(),
+            "cancelled UI closure must not send a second finalize event"
+        );
+        assert_eq!(main.url().unwrap(), start_url);
+        assert_eq!(state.committed_gen(), gen_before);
+        assert!(!state.has_pending_navigation());
+
+        // Case B: timeout arriving AFTER PENDING -> RUNNING awaits the real
+        // Ok(()) outcome with zero spurious resume_and_restore.
+        let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        {
+            let entered_hook = Arc::clone(&entered);
+            let release_hook = Arc::clone(&release);
+            *state.after_ui_running_hook.lock().unwrap() = Some(Arc::new(move || {
+                {
+                    let mut flag = entered_hook.0.lock().unwrap();
+                    *flag = true;
+                    entered_hook.1.notify_all();
+                }
+                let mut rel = release_hook.0.lock().unwrap();
+                while !*rel {
+                    rel = release_hook.1.wait(rel).unwrap();
+                }
+            }));
+            *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(|job| {
+                std::thread::spawn(job);
+                Ok(())
+            }));
+        }
+
+        let prep_running =
+            prepared_commit_for_test(&state, "op-running-timeout", "doc-guard", true);
+        let nav_task = tokio::spawn({
+            let app_h = app.handle().clone();
+            let state_c = Arc::clone(&state);
+            let conn_c = conn.clone();
+            let main_c = main.clone();
+            let target_c = target_url.clone();
+            async move {
+                wireguard::navigate_guarded(
+                    &app_h,
+                    &state_c,
+                    "dev-guard",
+                    &conn_c,
+                    main_c,
+                    target_c,
+                    wireguard::NavigationFence {
+                        operation_epoch: None,
+                        reconnect: None,
+                        opened: None,
+                        claim: state::NavigationClaim::Force,
+                        prepared_commit: Some(prep_running),
+                        departure_tx: None,
+                    },
+                )
+                .await
+            }
+        });
+
+        // Wait until UI thread has transitioned PENDING -> RUNNING, sleep well
+        // past the 40 ms timeout, then release the UI thread.
+        tokio::task::spawn_blocking({
+            let entered_wait = Arc::clone(&entered);
+            move || {
+                let mut flag = entered_wait.0.lock().unwrap();
+                while !*flag {
+                    flag = entered_wait.1.wait(flag).unwrap();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        {
+            let mut rel = release.0.lock().unwrap();
+            *rel = true;
+            release.1.notify_all();
+        }
+
+        nav_task
+            .await
+            .unwrap()
+            .expect("RUNNING UI turn must return its real Ok(()) outcome");
+        *state.main_thread_dispatch_hook.lock().unwrap() = None;
+        *state.after_ui_running_hook.lock().unwrap() = None;
+        *state.navigate_guarded_timeout_for_test.lock().unwrap() = None;
+
+        assert_eq!(main.url().unwrap(), target_url);
+        let cp = finalize_rx.try_recv().expect("commit_point sent");
+        assert_eq!(cp.action, close_preflight::FinalizeAction::CommitPoint);
+        assert!(
+            finalize_rx.try_recv().is_err(),
+            "RUNNING timeout must dispatch zero spurious resume_and_restore events"
+        );
+    }
+
+    #[tokio::test]
+    async fn default_mobile_platform_show_back_confirm_returns_err_and_resets_back_request_to_idle()
+    {
+        struct DefaultBackConfirmPlatform;
+        impl MobilePlatform for DefaultBackConfirmPlatform {
+            fn client_label_prefix(&self) -> &'static str {
+                "default"
+            }
+            fn build_id(&self) -> &'static str {
+                "default-build"
+            }
+            fn install_webview_proxy(&self, _addr: std::net::SocketAddr) -> Result<(), String> {
+                Ok(())
+            }
+            fn install_cookies(
+                &self,
+                _origin: &str,
+                _gate: &str,
+                _csrf: &str,
+                _access: Option<AccessGuard>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_webview_loading(&self, _window_label: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn start_signin(
+                &self,
+                _authorize_url: &str,
+                _gateway_id: &str,
+                _attempt: Arc<GatewayAttempt>,
+                _shutdown: tokio::sync::watch::Receiver<bool>,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn load_pat(&self, _account: &str) -> Result<Option<StoredPat>, String> {
+                Ok(None)
+            }
+            fn store_pat(&self, _account: &str, _pat: &StoredPat) -> Result<(), String> {
+                Ok(())
+            }
+            fn clear_pat(&self, _account: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let err = DefaultBackConfirmPlatform
+            .show_back_confirm(1, "Title", "Message")
+            .expect_err("default show_back_confirm must fail closed instead of no-op Ok(())");
+        assert!(err.contains("unavailable"), "{err}");
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let _ = state.platform.set(Arc::new(DefaultBackConfirmPlatform));
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let remote_url: url::Url = "https://default-plat.example/notes?w=1".parse().unwrap();
+        let _main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+        state.set_committed_url_for_test(Some(remote_url));
+        close_preflight::record_native_vocabulary(&state, None);
+        close_preflight::record_native_vocabulary(&state, Some(1));
+
+        request_back_to_computers(app.handle());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if matches!(
+                    state.back_request.lock().unwrap().phase,
+                    close_preflight::BackRequestPhase::Idle
+                ) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("default show_back_confirm Err must reset BackRequestState to Idle");
+    }
+
+    #[tokio::test]
+    async fn forced_window_hidden_preserves_finalize_on_launcher_failure_and_adopts_on_provisional_failure(
+    ) {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let origin = "https://adopt-finalize.example";
+        let remote_url: url::Url = format!("{origin}/notes?w=w-adopt&lib=lib-adopt")
+            .parse()
+            .unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+        state.set_committed_url_for_test(Some(remote_url));
+        close_preflight::close_preflight_register_impl(&state, "doc-adopt".into(), 1, true, None)
+            .unwrap();
+
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+        let approved_discard = close_preflight::ApprovedMobilePreflight {
+            committed_gen: state.committed_gen(),
+            native_incarnation: state.native_incarnation(),
+            document_id: "doc-adopt".into(),
+            decision: close_preflight::ClosePreflightDecision::Discard,
+            report: clean_preflight_report("req-adopt", "doc-adopt", "discard", 1),
+            action: close_preflight::ClosePreflightAction::Close,
+            drain_ms: close_preflight::NORMAL_DRAIN_MS,
+        };
+        let prepare_task = tokio::spawn({
+            let state_c = Arc::clone(&state);
+            let main_c = main.clone();
+            async move {
+                close_preflight::run_mobile_commit_prepare(
+                    &state_c,
+                    &main_c,
+                    approved_discard,
+                    close_preflight::ActiveTransferKind::None,
+                )
+                .await
+            }
+        });
+
+        let freeze = tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+            .await
+            .expect("freeze_and_verify dispatched")
+            .unwrap();
+        assert_eq!(
+            freeze.action,
+            close_preflight::FinalizeAction::FreezeAndVerify
+        );
+        close_preflight::close_preflight_finalized_impl(
+            &state,
+            close_preflight::ClosePreflightFinalized {
+                operation_id: freeze.operation_id.clone(),
+                request_id: freeze.request_id,
+                document_id: "doc-adopt".into(),
+                status: close_preflight::FinalizeStatus::FrozenOk,
+                short_lease_disarmed: false,
+                verified_targets: vec![close_preflight::VerifiedTarget {
+                    tab_id: "t1".into(),
+                    tab_lifetime_id: "lt1".into(),
+                    local_edit_revision: 1,
+                    copy_id: Some("c1".into()),
+                    storage_key: Some("k1".into()),
+                    revision: 1,
+                }],
+                updated_report: None,
+                reasons: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let discard = tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+            .await
+            .expect("commit_discard dispatched")
+            .unwrap();
+        assert_eq!(
+            discard.action,
+            close_preflight::FinalizeAction::CommitDiscard
+        );
+        let op_discard = discard.operation_id.clone();
+
+        // Part 1: forced window_hidden with failing launcher proof returns
+        // launcher_unavailable WITHOUT retiring the in-flight commit_discard
+        // finalize waiter.
+        state.mobile_suspended.store(true, Ordering::Release);
+        state.listeners_proved.store(false, Ordering::Release);
+        let unavail = mobile_auth::mobile_back_to_computers_impl(
+            app.handle(),
+            &main,
+            &state,
+            Some("window_hidden".into()),
+            Some("w-adopt".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unavail,
+            close_preflight::MobileLeaveOutcome::stayed("launcher_unavailable")
+        );
+        tokio::task::yield_now().await;
+        assert!(
+            !prepare_task.is_finished(),
+            "failed launcher proof must not retire the active commit_discard finalize waiter"
+        );
+        assert!(finalize_rx.try_recv().is_err());
+
+        // Part 2: forced window_hidden with proved launcher adopts op_discard
+        // into nav.pending.recovery_ops; provisional failure restores op_discard.
+        state.mobile_suspended.store(false, Ordering::Release);
+        state.listeners_proved.store(true, Ordering::Release);
+        state.cancel_listener_recovery();
+        state.set_defer_mock_commit_for_test(true);
+        *state.uncommitted_bound_for_test.lock().unwrap() = Some(std::time::Duration::from_secs(5));
+
+        let forced_nav = mobile_auth::mobile_back_to_computers_impl(
+            app.handle(),
+            &main,
+            &state,
+            Some("window_hidden".into()),
+            Some("w-adopt".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(forced_nav, close_preflight::MobileLeaveOutcome::Navigated);
+
+        let prep_outcome = tokio::time::timeout(std::time::Duration::from_secs(2), prepare_task)
+            .await
+            .expect("prepare task woke when forced nav adopted finalize")
+            .unwrap();
+        assert!(matches!(
+            prep_outcome,
+            close_preflight::MobileCommitPrepareOutcome::Aborted { ref reason }
+                if reason == "navigation_changed"
+        ));
+        assert!(
+            finalize_rx.try_recv().is_err(),
+            "adopted operation must not be restored prematurely while forced navigation is pending"
+        );
+
+        let pending_dispatch_id = state
+            .navigation_lock
+            .lock()
+            .unwrap()
+            .pending
+            .as_ref()
+            .expect("forced nav is pending")
+            .dispatch_id;
+        assert!(fail_pending_navigation(
+            app.handle(),
+            &state,
+            pending_dispatch_id
+        ));
+
+        let restore = tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+            .await
+            .expect(
+                "provisional failure of forced nav dispatches resume_and_restore for adopted op",
+            )
+            .unwrap();
+        assert_eq!(
+            restore.action,
+            close_preflight::FinalizeAction::ResumeAndRestore
+        );
+        assert_eq!(restore.operation_id, op_discard);
+    }
+
+    #[tokio::test]
+    async fn commit_prepare_dispatches_resume_and_restore_on_freeze_vetoes_and_same_doc_discard_nav_change(
+    ) {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let remote_url: url::Url = "https://rollback-arms.example/notes?w=1".parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+        state.set_committed_url_for_test(Some(remote_url));
+        close_preflight::close_preflight_register_impl(&state, "doc-rb".into(), 1, true, None)
+            .unwrap();
+
+        let base_approved = close_preflight::ApprovedMobilePreflight {
+            committed_gen: state.committed_gen(),
+            native_incarnation: state.native_incarnation(),
+            document_id: "doc-rb".into(),
+            decision: close_preflight::ClosePreflightDecision::KeepOnDevice,
+            report: clean_preflight_report("req-rb", "doc-rb", "keep_on_device", 1),
+            action: close_preflight::ClosePreflightAction::Close,
+            drain_ms: close_preflight::NORMAL_DRAIN_MS,
+        };
+
+        // Freeze abort arms that must dispatch resume_and_restore on the same document.
+        for (status, reasons, expected_reason) in [
+            (
+                close_preflight::FinalizeStatus::Error,
+                vec!["boom".to_string()],
+                "finalize_error",
+            ),
+            (close_preflight::FinalizeStatus::Stale, Vec::new(), "stale"),
+            (
+                close_preflight::FinalizeStatus::CopyUnavailable,
+                Vec::new(),
+                "copy_unavailable",
+            ),
+            (
+                close_preflight::FinalizeStatus::RemoveFailed,
+                Vec::new(),
+                "remove_failed",
+            ),
+        ] {
+            let mut finalize_rx = state.close_preflight.tap_finalize_events();
+            let state_r = Arc::clone(&state);
+            let responder = tokio::spawn(async move {
+                let freeze = finalize_rx.recv().await.unwrap();
+                assert_eq!(
+                    freeze.action,
+                    close_preflight::FinalizeAction::FreezeAndVerify
+                );
+                close_preflight::close_preflight_finalized_impl(
+                    &state_r,
+                    close_preflight::ClosePreflightFinalized {
+                        operation_id: freeze.operation_id.clone(),
+                        request_id: freeze.request_id,
+                        document_id: "doc-rb".into(),
+                        status,
+                        short_lease_disarmed: false,
+                        verified_targets: Vec::new(),
+                        updated_report: None,
+                        reasons,
+                    },
+                )
+                .unwrap();
+                let restore =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+                        .await
+                        .expect("expected resume_and_restore")
+                        .unwrap();
+                (restore, freeze.operation_id)
+            });
+            let outcome = close_preflight::run_mobile_commit_prepare(
+                &state,
+                &main,
+                base_approved.clone(),
+                close_preflight::ActiveTransferKind::None,
+            )
+            .await;
+            let (restore, expected_op) = responder.await.unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    close_preflight::MobileCommitPrepareOutcome::Aborted { ref reason }
+                        if reason == expected_reason
+                ),
+                "unexpected outcome {outcome:?} for {expected_reason}"
+            );
+            assert_eq!(
+                restore.action,
+                close_preflight::FinalizeAction::ResumeAndRestore
+            );
+            assert_eq!(restore.operation_id, expected_op);
+        }
+
+        // Freeze Error { not_frozen: true } skips resume_and_restore.
+        {
+            let mut finalize_rx = state.close_preflight.tap_finalize_events();
+            let state_r = Arc::clone(&state);
+            let responder = tokio::spawn(async move {
+                let freeze = finalize_rx.recv().await.unwrap();
+                close_preflight::close_preflight_finalized_impl(
+                    &state_r,
+                    close_preflight::ClosePreflightFinalized {
+                        operation_id: freeze.operation_id,
+                        request_id: freeze.request_id,
+                        document_id: "doc-rb".into(),
+                        status: close_preflight::FinalizeStatus::Error,
+                        short_lease_disarmed: false,
+                        verified_targets: Vec::new(),
+                        updated_report: None,
+                        reasons: vec!["not-frozen".into()],
+                    },
+                )
+                .unwrap();
+                finalize_rx
+            });
+            let outcome = close_preflight::run_mobile_commit_prepare(
+                &state,
+                &main,
+                base_approved.clone(),
+                close_preflight::ActiveTransferKind::None,
+            )
+            .await;
+            let mut finalize_rx = responder.await.unwrap();
+            assert!(matches!(
+                outcome,
+                close_preflight::MobileCommitPrepareOutcome::Aborted { ref reason }
+                    if reason == "not_frozen"
+            ));
+            assert!(finalize_rx.try_recv().is_err());
+        }
+
+        // Same-document NavigationChanged during commit_discard (with no pending
+        // nav owning the op) must dispatch resume_and_restore.
+        {
+            let mut finalize_rx = state.close_preflight.tap_finalize_events();
+            let state_r = Arc::clone(&state);
+            let approved_discard = close_preflight::ApprovedMobilePreflight {
+                decision: close_preflight::ClosePreflightDecision::Discard,
+                report: clean_preflight_report("req-rb-d", "doc-rb", "discard", 2),
+                ..base_approved
+            };
+            let responder = tokio::spawn(async move {
+                let freeze = finalize_rx.recv().await.unwrap();
+                close_preflight::close_preflight_finalized_impl(
+                    &state_r,
+                    close_preflight::ClosePreflightFinalized {
+                        operation_id: freeze.operation_id.clone(),
+                        request_id: freeze.request_id,
+                        document_id: "doc-rb".into(),
+                        status: close_preflight::FinalizeStatus::FrozenOk,
+                        short_lease_disarmed: false,
+                        verified_targets: vec![close_preflight::VerifiedTarget {
+                            tab_id: "t1".into(),
+                            tab_lifetime_id: "lt1".into(),
+                            local_edit_revision: 1,
+                            copy_id: Some("c1".into()),
+                            storage_key: Some("k1".into()),
+                            revision: 1,
+                        }],
+                        updated_report: None,
+                        reasons: Vec::new(),
+                    },
+                )
+                .unwrap();
+                let discard = finalize_rx.recv().await.unwrap();
+                assert_eq!(
+                    discard.action,
+                    close_preflight::FinalizeAction::CommitDiscard
+                );
+                state_r.close_preflight.retire_active();
+                let restore =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+                        .await
+                        .expect("same-document discard NavigationChanged dispatches restore")
+                        .unwrap();
+                (restore, discard.operation_id)
+            });
+            let outcome = close_preflight::run_mobile_commit_prepare(
+                &state,
+                &main,
+                approved_discard,
+                close_preflight::ActiveTransferKind::None,
+            )
+            .await;
+            let (restore, expected_op) = responder.await.unwrap();
+            assert!(matches!(
+                outcome,
+                close_preflight::MobileCommitPrepareOutcome::Aborted { ref reason }
+                    if reason == "navigation_changed"
+            ));
+            assert_eq!(
+                restore.action,
+                close_preflight::FinalizeAction::ResumeAndRestore
+            );
+            assert_eq!(restore.operation_id, expected_op);
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_reload_with_broken_proxy_probe_returns_err_keeps_editor_mounted_and_schedules_retry(
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (dir, state) = test_state();
+        let embedded = embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let fabric = wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        state.listeners_proved.store(true, Ordering::Release);
+        fabric.set_proxy_loopback_allowed(true);
+
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let origin = "https://reload-broken-proxy.example";
+        let remote_url: url::Url = format!("{origin}/notes?w=w-rel").parse().unwrap();
+        state.devservers.set(
+            "dev-rel".into(),
+            devserver::direct_conn(origin, "tok").unwrap(),
+        );
+        let main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+        state.set_committed_url_for_test(Some(remote_url.clone()));
+        state.set_committed_last_remote_origin(Some((origin.into(), "dev-rel".into())));
+        close_preflight::close_preflight_register_impl(&state, "doc-rel".into(), 1, true, None)
+            .unwrap();
+
+        let old_bearer = state.embedded().unwrap().launcher_token();
+        fabric.queue_proxy_probe_for_test(Err(std::io::ErrorKind::WouldBlock));
+
+        let mut preflight_rx = state.close_preflight.tap_preflight_events();
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+        let state_responder = Arc::clone(&state);
+        let responder = tokio::spawn(async move {
+            let ev = preflight_rx.recv().await.unwrap();
+            assert_eq!(ev.action, close_preflight::ClosePreflightAction::Reload);
+            close_preflight::close_preflight_ack_impl(&state_responder, &ev.request_id, "doc-rel")
+                .unwrap();
+            close_preflight::close_preflight_report_impl(
+                &state_responder,
+                clean_preflight_report(&ev.request_id, "doc-rel", "clean", 1),
+            )
+            .unwrap();
+        });
+
+        let err = reload_window_impl(&main, &state)
+            .await
+            .expect_err("broken proxy probe during remote reload must return Err");
+        responder.await.unwrap();
+        assert!(err.contains("proxy listener identity is unknown"), "{err}");
+
+        // Editor stays mounted and unfrozen (never parked on computers_unavailable_url).
+        assert_eq!(main.url().unwrap(), remote_url);
+        assert_ne!(main.url().unwrap(), computers_unavailable_url());
+        assert_eq!(state.committed_url(), Some(remote_url));
+        assert!(
+            finalize_rx.try_recv().is_err(),
+            "failed remote reload recovery must leave editor unfrozen"
+        );
+        assert!(
+            !state.listeners_proved.load(Ordering::Acquire),
+            "listeners_proved must be revoked on proxy probe failure"
+        );
+        assert_ne!(
+            state.embedded().unwrap().launcher_token(),
+            old_bearer,
+            "launcher bearer must still rotate on failure"
+        );
+        assert!(
+            state.listener_recovery.lock().unwrap().is_some(),
+            "listener recovery retry must be scheduled"
+        );
+
+        // Verify proxy loopback was revoked (HTTP 403 on loopback target).
+        let embedded_addr = state.embedded().unwrap().addr();
+        let mut client = tokio::net::TcpStream::connect(fabric.address())
+            .await
+            .unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://{embedded_addr}/ HTTP/1.1\r\nHost: {embedded_addr}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut status_line = String::new();
+        tokio::io::BufReader::new(client)
+            .read_line(&mut status_line)
+            .await
+            .unwrap();
+        assert!(
+            status_line.starts_with("HTTP/1.1 403"),
+            "proxy loopback must be revoked after broken probe: {status_line:?}"
+        );
+
+        state.cancel_listener_recovery();
     }
 }
