@@ -350,6 +350,21 @@ describe("what is offered", () => {
     expect({ first, again: shown(b).map((o) => o.text) }).toEqual({ first: ["newer", "older"], again: ["newer", "older"] });
   });
 
+  test("a tab's own claimed offer comes before an extra written after the load, however newer the extra is", async () => {
+    const now = Date.now();
+    plantText({ path: PATH, id: "x1", keyGen: null, text: "own, older", writtenAt: now - 2_000 });
+    const b = await load();
+    await seat(b);
+    const first = shown(b).map((o) => o.text);
+    const key = plantText({ path: PATH, id: "x2", keyGen: null, text: "extra, newer", writtenAt: now - 1_000 });
+    storageEvent(b, key, null, localStorage.getItem(key));
+    await settle(b);
+
+    expect({ first, after: shown(b).map((o) => [o.text, o.source]) }).toEqual({
+      first: ["own, older"], after: [["own, older", "claim"], ["extra, newer", "claim"]],
+    });
+  });
+
   test("a tab loaded before the workspace root arrived is offered its path's copies once the root arrives", async () => {
     plantText({ path: PATH, id: "x", keyGen: null, text: "theirs" });
     const b = await load("b", { root: null });
@@ -666,6 +681,19 @@ describe("equality", () => {
   test("a claimed replica copy with a queue whose text equals the loaded text is offered and never removed", async () => {
     const copy = queuedCopy("rx", SAVED);
     const key = plantReplica({ path: PATH, id: "rx", copy, lineage: [{ id: "rx", upTo: 2 }] });
+    const valid = classifyStored(key, { raw: localStorage.getItem(key) }).class;
+    const b = await load();
+    await seat(b);
+
+    expect({ valid, offers: shown(b), kept: localStorage.getItem(key) !== null }).toEqual({
+      valid: "valid", offers: [{ key, source: "claim", text: SAVED, writer: "gone" }], kept: true,
+    });
+  });
+
+  // The queue alone holds updates to send, whatever the lineage says.
+  test("a claimed replica copy with a queue and no lineage whose text equals the loaded text is offered and never removed", async () => {
+    const copy = queuedCopy("rx", SAVED);
+    const key = plantReplica({ path: PATH, id: "rx", copy, lineage: [] });
     const valid = classifyStored(key, { raw: localStorage.getItem(key) }).class;
     const b = await load();
     await seat(b);
@@ -1036,6 +1064,45 @@ describe("Restore", () => {
     expect({ asked, answer, content: tab(b).content }).toEqual({ asked: true, answer: expected, content: SAVED });
   });
 
+  // An unprotected key another window removed is gone, whether or not this
+  // page has heard of it yet.
+  test("a Restore confirmed after another window removed its key, before this page heard of it, answers gone", async () => {
+    const key = plantLooseUnchecked("f", "theirs");
+    const b = await load();
+    await seat(b);
+    const pending = restore(b, offers(b)[0]!);
+    localStorage.removeItem(key);
+    b.confirm.resolveConfirm(true);
+    const answer = await pending;
+    await settle(b);
+
+    expect({ answer, content: tab(b).content }).toEqual({ answer: "gone", content: SAVED });
+  });
+
+  // A key its history moved past stays stored, but the tab offers it no
+  // more: the press answers for what the tab offers now.
+  test("a Restore confirmed after a successor of its history replaced the offer answers gone, its key still stored", async () => {
+    const key = plantLooseUnchecked("f", "theirs");
+    const b = await load();
+    await seat(b);
+    const pending = restore(b, offers(b)[0]!);
+    const next = copyKey(copyPath(PATH), "f", 2);
+    localStorage.setItem(next, JSON.stringify({
+      format: 2, kind: "future", root: "/w", draft: false, part: PATH, id: "f", history: "h-f", gen: 2, preds: [],
+      writtenAt: Date.now(), lock: false, lineage: [], unverifiedLost: [], text: "theirs, later",
+    }));
+    storageEvent(b, next, null, localStorage.getItem(next));
+    await settle(b);
+    const offered = shown(b).map((o) => o.text);
+    b.confirm.resolveConfirm(true);
+    const answer = await pending;
+    await settle(b);
+
+    expect({ offered, answer, content: tab(b).content, kept: localStorage.getItem(key) !== null }).toEqual({
+      offered: ["theirs, later"], answer: "gone", content: SAVED, kept: true,
+    });
+  });
+
   test("a Restore whose text equals the saved text removes the offer and its key", async () => {
     const key = plantReplica({ path: PATH, id: "rx", copy: queuedCopy("rx", SAVED), lineage: [{ id: "rx", upTo: 2 }] });
     const b = await load();
@@ -1225,6 +1292,24 @@ describe("a manager that fails mid-life", () => {
       content: SAVED,
       kept: "theirs",
       removed: 0,
+    });
+  });
+
+  // The failed manager's word on a grant is gone, so the page gives nothing
+  // back through it: the lock of each claim it lets go stays with the page.
+  test("after a failure the page keeps the lock of each claim it lets go", async () => {
+    vi.stubGlobal("isSecureContext", true);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs" });
+    const b = await load();
+    await seat(b);
+    const before = manager.holder(name("x"));
+    b.faults.query = "reject";
+    focus(b);
+    await settle(b);
+
+    expect({ before, failed: b.copies.failedMidLife(), after: manager.holder(name("x")) }).toEqual({
+      before: "b", failed: true, after: "b",
     });
   });
 

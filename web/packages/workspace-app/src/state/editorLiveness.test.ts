@@ -1200,4 +1200,23 @@ describe("a browser that takes a granted lock back", () => {
     expect(seen.failed).toEqual([]);
     expect(granting.requests).toEqual([PAGE, PAGE]);
   });
+
+  // Only a grant can be taken back: an abort before the page's own lock was
+  // ever granted says the manager refused it, and nothing is asked again.
+  test("the page's own request refused with an abort before its grant is a failure, never a lock taken back", async () => {
+    const quiet = new PageLocks(stub(() => undefined), onFailure);
+    const refused = goingAway();
+    let asked = 0;
+    const { life, seen } = pageLife(
+      stub(() => {
+        asked += 1;
+        return asked === 1 ? Promise.reject(refused) : new Promise(() => {});
+      }),
+      quiet,
+    );
+    life.start();
+    await settle();
+
+    expect({ failed: seen.failed.map((failure) => failure.cause), asked }).toEqual({ failed: [refused], asked: 1 });
+  });
 });
