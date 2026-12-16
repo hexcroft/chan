@@ -299,7 +299,7 @@ pub async fn api_standalone_promote_draft(
         Ok(name) => name,
         Err(e) => return err_from(&e),
     };
-    let (target_rel, target_abs) = match files.fs.resolve_write_target(&payload.target) {
+    let (target_rel, target) = match files.fs.resolve_write_target(&payload.target) {
         Ok(resolved) => resolved,
         Err(e) => return err_from(&e),
     };
@@ -314,7 +314,7 @@ pub async fn api_standalone_promote_draft(
     #[cfg(test)]
     let held_w = query.w.clone();
     let result = run_blocking("promote draft", move || {
-        match store.store.promote_to(&name, &target_abs, &target_rel) {
+        match store.store.promote_to(&name, &target, &target_rel) {
             Ok(report) => {
                 #[cfg(test)]
                 super::announce_hold::after_store(held_w.as_deref());

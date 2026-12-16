@@ -785,15 +785,19 @@ fn install_error(error: std::io::Error, published: &Path, rel: &str) -> ChanErro
 /// into, which must still have the target's name in its parent; every
 /// receipt is confirmed, each entry it placed looked at again as the settle
 /// looked at it, since another writer can remove, replace or change one
-/// while the directories are synced; and last, the facade opens the
-/// target's parent path again through its capability, and the directory it
-/// reaches must be the one the promotion worked in, or the report would name
-/// a path that holds something else, or one that leaves the root. A failure
-/// of any of these takes the publication back through `base`, exactly what
-/// was placed and nothing another writer put beside or inside it, and keeps
-/// the draft: a moved, replaced or changed entry is a write conflict, and a
+/// while the directories are synced; and last, the target's parent is
+/// opened again as [`PromotionTarget`] opened it, through the facade's
+/// capability, and the directory it reaches must be the one the promotion
+/// worked in, or the report would name a path that holds something else,
+/// one that leaves the root, or one whose parent is a link. A failure of
+/// any of these takes the publication back through `base`, exactly what was
+/// placed and nothing another writer put beside or inside it, and keeps the
+/// draft: a moved, replaced or changed entry is a write conflict, and a
 /// failed sync is its own error. A draft is removed only once the copy that
-/// replaces it is where the report says and would survive a crash.
+/// replaces it is where the report says. On Unix the copy's files and the
+/// directories that name them are synced before the draft is removed;
+/// elsewhere the files are flushed but no directory is, so the names rest
+/// on the filesystem's own journaling.
 fn finish_promotion(
     scan: &DraftScan,
     target_rel: &str,
