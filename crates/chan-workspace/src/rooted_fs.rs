@@ -1295,10 +1295,11 @@ impl RootedFs {
     /// file a part of it, or a text spliced from two versions of it (a file
     /// truncated, appended to or written again in place while it was read,
     /// its modification time put back or not). The change time is the
-    /// inode's `ctime` on Unix and the handle's `ChangeTime` on Windows;
-    /// where the platform or the handle reports none, the size and the
-    /// modification time decide alone, and a rewrite in place that keeps the
-    /// size and puts the modification time back is not seen there. A file
+    /// inode's `ctime` on Unix and the handle's `ChangeTime` on Windows,
+    /// whose query failing fails the read as a stat of the handle that fails
+    /// does; where the platform reports none, the size and the modification
+    /// time decide alone, and a rewrite in place that keeps the size and puts
+    /// the modification time back is not seen there. A file
     /// with no link left at the end (replaced by a rename or removed while
     /// it was read, which moves its change time as its last link goes) reads
     /// whole: the handle read one version of it to the end. What that leaves
@@ -1332,7 +1333,7 @@ impl RootedFs {
             mtime_ns: mtime_ns_cap(&meta),
             is_dir: false,
         };
-        let changed = change_time_cap(&f, &meta);
+        let changed = self.chunked_read_change_time(&f, &meta, rel, LookStat::First)?;
         if !on_event(TextReadEvent::Meta(&stat)) {
             return Ok(());
         }
@@ -1359,9 +1360,11 @@ impl RootedFs {
             )));
         }
         let end = f.metadata()?;
+        let changed_since =
+            self.chunked_read_change_time(&f, &end, rel, LookStat::Second)? != changed;
         if end.len() != stat.size
             || mtime_ns_cap(&end) != stat.mtime_ns
-            || (change_time_cap(&f, &end) != changed && still_linked(&f, &end))
+            || (changed_since && still_linked(&f, &end))
         {
             return Err(ChanError::Io(format!(
                 "{rel} was written while it was read: it held {} bytes when the read began and \
@@ -1455,7 +1458,10 @@ impl RootedFs {
         // it: on Windows the change time is the live handle's, not the
         // stat's, so asked after the read it would already show a change
         // made during the read.
-        let changed = change_time_cap(&file, &first);
+        let changed = match self.look_change_time(&file, &first, rel, LookStat::First) {
+            Ok(changed) => changed,
+            Err(error) => return stat_failed(error, &rel_path, Some(file_stat_from_cap(&first))),
+        };
         let stat = file_stat_from_cap(&first);
         if let Err(error) = regular_file(&first, rel, &rel_path) {
             return Look::CannotBeRead {
@@ -1486,9 +1492,13 @@ impl RootedFs {
             Ok(second) => second,
             Err(error) => return stat_failed(error, &rel_path, Some(stat)),
         };
+        let changed_since = match self.look_change_time(&file, &second, rel, LookStat::Second) {
+            Ok(now) => now != changed,
+            Err(error) => return stat_failed(error, &rel_path, Some(stat)),
+        };
         if second.len() != first.len()
             || mtime_ns_cap(&second) != mtime_ns_cap(&first)
-            || change_time_cap(&file, &second) != changed
+            || changed_since
         {
             return Look::NoLook(ChanError::Io(format!(
                 "{rel} changed while it was looked at: it held {} bytes at the first stat and {} \
@@ -1567,6 +1577,46 @@ impl RootedFs {
         #[cfg(not(any(test, feature = "test-hooks")))]
         let _ = (rel, at);
         file.metadata()
+    }
+
+    /// The change time of the handle a look reads through, `meta` being the
+    /// stat the look just took ([`change_time_queried`]), met by the test
+    /// hook set for `rel` and `at` first ([`look_hooks`]). A query that
+    /// fails is the error, which the look answers as that stat's failure:
+    /// two failed queries would otherwise compare equal, as two samples of
+    /// a file nothing changed do.
+    fn look_change_time(
+        &self,
+        file: &cap_std::fs::File,
+        meta: &cap_std::fs::Metadata,
+        rel: &str,
+        at: LookStat,
+    ) -> std::io::Result<Option<(i64, i64)>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        look_hooks::run_change_time(&self.root_path.join(rel), at)?;
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = (rel, at);
+        change_time_queried(file, meta)
+    }
+
+    /// The change time of the handle the chunked read reads through, `meta`
+    /// being the stat it just took ([`change_time_queried`]), met by the test
+    /// hook set for `rel` and `at` first ([`look_hooks`]). A query that fails
+    /// is the error, which the read answers as that stat's failure: two
+    /// failed queries would otherwise compare equal, as two samples of a file
+    /// nothing changed do.
+    fn chunked_read_change_time(
+        &self,
+        file: &cap_std::fs::File,
+        meta: &cap_std::fs::Metadata,
+        rel: &str,
+        at: LookStat,
+    ) -> std::io::Result<Option<(i64, i64)>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        look_hooks::run_chunked_read_change_time(&self.root_path.join(rel), at)?;
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = (rel, at);
+        change_time_queried(file, meta)
     }
 
     /// Atomically write UTF-8 text.
@@ -3327,28 +3377,32 @@ fn mtime_ns_cap(meta: &cap_std::fs::Metadata) -> Option<i64> {
 
 /// The change time of an open file, `meta` being its handle's stat: the
 /// inode's `ctime` with its nanoseconds on Unix, the handle's `ChangeTime`
-/// on Windows. The system moves it on every change to the file's data or
-/// attributes, a modification time set back included; on Unix no call sets
-/// it back. Compared only for equality. `None` where the platform, or on
-/// Windows the handle, reports none. On Windows it is what the handle
-/// answers when this is called, not what `meta` holds, so a caller that
-/// compares two change times around a read takes the first before the read.
-fn change_time_cap(file: &cap_std::fs::File, meta: &cap_std::fs::Metadata) -> Option<(i64, i64)> {
+/// on Windows, whose query failing is the error. The system moves it on
+/// every change to the file's data or attributes, a modification time set
+/// back included; on Unix no call sets it back. Compared only for
+/// equality. `Ok(None)` where the platform reports none. On Windows it is
+/// what the handle answers when this is called, not what `meta` holds, so a
+/// caller that compares two change times around a read takes the first
+/// before the read.
+fn change_time_queried(
+    file: &cap_std::fs::File,
+    meta: &cap_std::fs::Metadata,
+) -> std::io::Result<Option<(i64, i64)>> {
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt as _;
         let _ = file;
-        Some((meta.ctime(), meta.ctime_nsec()))
+        Ok(Some((meta.ctime(), meta.ctime_nsec())))
     }
     #[cfg(windows)]
     {
         let _ = meta;
-        windows_change_time(file).ok().map(|ticks| (ticks, 0))
+        windows_change_time(file).map(|ticks| Some((ticks, 0)))
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (file, meta);
-        None
+        Ok(None)
     }
 }
 
@@ -3554,15 +3608,17 @@ pub mod judged_publish_hooks {
 }
 
 /// A test's step just before one of a look's two stats of its handle
-/// ([`crate::Workspace::look`]): it acts as another program there (writes
-/// the file between the stats), or answers an error that becomes that
-/// stat's failure.
+/// ([`crate::Workspace::look`]), or the change time query that follows
+/// either, or one of the chunked read's two change time queries: it acts as
+/// another program there (writes the file between the stats), or answers an
+/// error that becomes that stat's or that query's failure.
 ///
 /// Compiled for this crate's tests and for downstream test builds that
 /// enable `test-hooks`. A hook is keyed by the file's path under the root
-/// the look goes through ([`crate::Workspace::root`]) and the stat, runs
-/// once, in the next look of that path, and the guard returned removes a
-/// hook no look ran.
+/// the look goes through ([`crate::Workspace::root`]), the stat, and
+/// whether it comes before the stat or its change time query; it runs once,
+/// in the next look of that path, and the guard returned removes a hook no
+/// look ran.
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub mod look_hooks {
@@ -3573,8 +3629,18 @@ pub mod look_hooks {
     use super::LookStat;
 
     type Hook = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
-    type Key = (PathBuf, LookStat);
+    type Key = (PathBuf, LookStat, Query);
     static HOOKS: LazyLock<Mutex<HashMap<Key, Hook>>> = LazyLock::new(Default::default);
+
+    /// What a hook comes before: the stat itself, the change time query
+    /// that follows it, or the chunked read's change time query after its
+    /// first or second stat.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Query {
+        Stat,
+        ChangeTime,
+        ChunkedReadChangeTime,
+    }
 
     /// Removes its hook if no look ran it.
     pub struct HookGuard(Key);
@@ -3591,9 +3657,10 @@ pub mod look_hooks {
     fn set(
         path: &Path,
         at: LookStat,
+        query: Query,
         hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
     ) -> HookGuard {
-        let key = (path.to_path_buf(), at);
+        let key = (path.to_path_buf(), at, query);
         HOOKS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -3607,7 +3674,7 @@ pub mod look_hooks {
         path: &Path,
         hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
     ) -> HookGuard {
-        set(path, LookStat::First, hook)
+        set(path, LookStat::First, Query::Stat, hook)
     }
 
     /// Run `hook` just before the second stat, which comes after every byte
@@ -3616,14 +3683,67 @@ pub mod look_hooks {
         path: &Path,
         hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
     ) -> HookGuard {
-        set(path, LookStat::Second, hook)
+        set(path, LookStat::Second, Query::Stat, hook)
+    }
+
+    /// Run `hook` just before the change time query that follows the first
+    /// stat of the next look at `path`; an error it answers is that query's
+    /// failure.
+    pub fn before_first_change_time(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::First, Query::ChangeTime, hook)
+    }
+
+    /// Run `hook` just before the change time query that follows the second
+    /// stat of the next look at `path`; an error it answers is that query's
+    /// failure.
+    pub fn before_second_change_time(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::Second, Query::ChangeTime, hook)
+    }
+
+    /// Run `hook` just before the change time query that follows the stat
+    /// the chunked read ([`crate::Workspace::read_text_with_stat_chunked`])
+    /// takes before it reads, in its next read of `path`; an error it
+    /// answers is that query's failure.
+    pub fn before_chunked_read_first_change_time(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::First, Query::ChunkedReadChangeTime, hook)
+    }
+
+    /// Run `hook` just before the change time query that follows the stat
+    /// the chunked read takes once every byte is read, in its next read of
+    /// `path`; an error it answers is that query's failure.
+    pub fn before_chunked_read_second_change_time(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::Second, Query::ChunkedReadChangeTime, hook)
     }
 
     pub(crate) fn run(path: &Path, at: LookStat) -> std::io::Result<()> {
+        take(path, at, Query::Stat)
+    }
+
+    pub(crate) fn run_chunked_read_change_time(path: &Path, at: LookStat) -> std::io::Result<()> {
+        take(path, at, Query::ChunkedReadChangeTime)
+    }
+
+    pub(crate) fn run_change_time(path: &Path, at: LookStat) -> std::io::Result<()> {
+        take(path, at, Query::ChangeTime)
+    }
+
+    fn take(path: &Path, at: LookStat, query: Query) -> std::io::Result<()> {
         let hook = HOOKS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(path.to_path_buf(), at));
+            .remove(&(path.to_path_buf(), at, query));
         match hook {
             Some(hook) => hook(),
             None => Ok(()),
@@ -6982,5 +7102,184 @@ mod sync_as_read_tests {
         drop(guard);
         assert!(fired.load(Ordering::SeqCst), "the sync of real was met");
         assert!(synced.is_err(), "the sync fails: {synced:?}");
+    }
+}
+
+#[cfg(test)]
+mod change_time_query_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A root holding `a.md`, with its file system and the path the hooks
+    /// of a look and of a chunked read are keyed by.
+    fn rooted() -> (tempfile::TempDir, RootedFs, std::path::PathBuf) {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("a.md"), "before").expect("write a.md");
+        let fs = RootedFs::open(root.path().to_path_buf(), 1 << 20).expect("open rooted fs");
+        let path = root.path().join("a.md");
+        (root, fs, path)
+    }
+
+    /// A hook that counts its runs in `ran` and answers `answer`.
+    fn counted(
+        ran: &Arc<AtomicUsize>,
+        answer: fn() -> std::io::Result<()>,
+    ) -> impl FnOnce() -> std::io::Result<()> + Send + 'static {
+        let ran = Arc::clone(ran);
+        move || {
+            ran.fetch_add(1, Ordering::SeqCst);
+            answer()
+        }
+    }
+
+    fn injected() -> std::io::Result<()> {
+        Err(std::io::Error::other("injected change time failure"))
+    }
+
+    /// A change time query of a look that fails, after the first stat, after
+    /// the second, or after both, is that stat failing: the look cannot be
+    /// read and nothing it read is trusted, never two equal samples.
+    #[test]
+    fn a_look_whose_change_time_query_fails_cannot_be_read() {
+        for (case, first, second) in [
+            ("both", true, true),
+            ("the first", true, false),
+            ("the second", false, true),
+        ] {
+            let (_root, fs, path) = rooted();
+            let ran = Arc::new(AtomicUsize::new(0));
+            let _first =
+                first.then(|| look_hooks::before_first_change_time(&path, counted(&ran, injected)));
+            let _second = second
+                .then(|| look_hooks::before_second_change_time(&path, counted(&ran, injected)));
+
+            let look = fs.look("a.md");
+
+            assert!(
+                matches!(&look, Look::CannotBeRead { error, .. } if error.to_string().contains("injected change time failure")),
+                "{case}: the look cannot be read: {look:?}"
+            );
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "{case}: one query failed");
+        }
+    }
+
+    /// Both change time queries of a look succeed and the file is rewritten
+    /// between them at its length, its modification time put back: the
+    /// sample changed, and the look is no look.
+    #[test]
+    fn a_look_whose_change_time_moved_between_queries_that_succeed_is_no_look() {
+        let (_root, fs, path) = rooted();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let _first = look_hooks::before_first_change_time(&path, counted(&ran, || Ok(())));
+        let _second = look_hooks::before_second_change_time(&path, counted(&ran, || Ok(())));
+        let _rewrite = look_hooks::before_second_stat(&path, {
+            let path = path.clone();
+            move || {
+                use std::io::Write as _;
+                let mut same_length = std::fs::OpenOptions::new().write(true).open(&path)?;
+                same_length.write_all(b"BEFORE")?;
+                same_length.set_modified(modified)
+            }
+        });
+
+        let look = fs.look("a.md");
+
+        assert_eq!(ran.load(Ordering::SeqCst), 2, "both queries ran");
+        let now = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (now.len(), now.modified().unwrap()),
+            (6, modified),
+            "the length and the modification time are put back"
+        );
+        assert!(
+            matches!(&look, Look::NoLook(error) if error.to_string().contains("changed while it was looked at")),
+            "{look:?}"
+        );
+    }
+
+    /// What a chunked read of `a.md` answered, with every event it streamed:
+    /// `Meta`, the text of each chunk, and `Done`.
+    fn read_chunked(fs: &RootedFs, mut at_meta: impl FnMut()) -> (Result<()>, Vec<String>) {
+        let mut events = Vec::new();
+        let read = fs.read_text_with_stat_chunked("a.md", 2, |event| {
+            events.push(match event {
+                TextReadEvent::Meta(_) => {
+                    at_meta();
+                    "Meta".to_string()
+                }
+                TextReadEvent::Chunk(chunk) => chunk.to_string(),
+                TextReadEvent::Done => "Done".to_string(),
+            });
+            true
+        });
+        (read, events)
+    }
+
+    /// A change time query of a chunked read that fails, after its first
+    /// stat, after its second, or after both, is that stat failing: the read
+    /// fails, and it never reaches `Done`.
+    #[test]
+    fn a_chunked_read_whose_change_time_query_fails_fails() {
+        for (case, first, second) in [
+            ("both", true, true),
+            ("the first", true, false),
+            ("the second", false, true),
+        ] {
+            let (_root, fs, path) = rooted();
+            let ran = Arc::new(AtomicUsize::new(0));
+            let _first = first.then(|| {
+                look_hooks::before_chunked_read_first_change_time(&path, counted(&ran, injected))
+            });
+            let _second = second.then(|| {
+                look_hooks::before_chunked_read_second_change_time(&path, counted(&ran, injected))
+            });
+
+            let (read, events) = read_chunked(&fs, || {});
+
+            assert!(
+                matches!(&read, Err(error) if error.to_string().contains("injected change time failure")),
+                "{case}: the read fails: {read:?} after {events:?}"
+            );
+            assert!(
+                !events.iter().any(|event| event == "Done"),
+                "{case}: {events:?}"
+            );
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "{case}: one query failed");
+        }
+    }
+
+    /// Both change time queries of a chunked read succeed and the file is
+    /// rewritten between them at its length, its modification time put
+    /// back: the sample changed, and the read fails as one the file was
+    /// written during.
+    #[test]
+    fn a_chunked_read_whose_change_time_moved_between_queries_that_succeed_fails() {
+        let (_root, fs, path) = rooted();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let _first =
+            look_hooks::before_chunked_read_first_change_time(&path, counted(&ran, || Ok(())));
+        let _second =
+            look_hooks::before_chunked_read_second_change_time(&path, counted(&ran, || Ok(())));
+
+        let (read, events) = read_chunked(&fs, || {
+            use std::io::Write as _;
+            let mut same_length = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            same_length.write_all(b"BEFORE").unwrap();
+            same_length.set_modified(modified).unwrap();
+        });
+
+        assert_eq!(ran.load(Ordering::SeqCst), 2, "both queries ran");
+        let now = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (now.len(), now.modified().unwrap()),
+            (6, modified),
+            "the length and the modification time are put back"
+        );
+        assert!(
+            matches!(&read, Err(error) if error.to_string().contains("was written while it was read")),
+            "{read:?} after {events:?}"
+        );
     }
 }
