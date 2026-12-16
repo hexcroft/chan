@@ -7179,6 +7179,12 @@ pub(crate) mod tests {
                 TargetIngress::ManualDns(ManualDnsTarget::Live { idx: 0, .. })
             ));
         }
+        assert!(
+            fabric_manual
+                .target_ingress_instance(&manual_gw.id, "https://any.manual.example")
+                .is_some(),
+            "manual DNS gateway without hosts must expose its live ingress instance"
+        );
         let manual_gate = Arc::new(tokio::sync::Semaphore::new(0));
         push_script(
             &fabric_manual,

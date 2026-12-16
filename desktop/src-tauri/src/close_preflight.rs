@@ -4860,6 +4860,20 @@ mod tests {
                 focus_label: Some("local::w-1".to_string()),
             }
         );
+        assert!(
+            matches!(
+                coord.phase(),
+                ShutdownPhase::Running {
+                    active_quit: Some(ActiveQuitPreflight {
+                        macos_terminate_owned: true,
+                        macos_terminate_replies_pending: 1,
+                        ..
+                    })
+                }
+            ),
+            "coalesced Dock Quit must latch macos_terminate_owned on active quit: {:?}",
+            coord.phase()
+        );
         let guard = claims
             .claim_single(
                 "local::w-1".to_string(),

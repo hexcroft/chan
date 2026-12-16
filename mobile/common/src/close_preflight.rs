@@ -4428,6 +4428,20 @@ mod tests {
                 .acknowledged_generation,
             2
         );
+
+        // A ready sequence tagged with an older replacement generation is suppressed.
+        lock_or_recover(&state.main_transport_state)
+            .as_mut()
+            .unwrap()
+            .latest_ready_sequence = Some((1, 11));
+        let stale_seq = apply_recovery_listener_registration(&state, committed_gen, None);
+        assert_eq!(
+            stale_seq,
+            PageBridgeRegistration {
+                replacement_generation: 2,
+                latest_ready_sequence: None,
+            }
+        );
     }
 
     #[test]
@@ -4533,5 +4547,55 @@ mod tests {
                 .is_none(),
             "buffered boot IPC must be drained after replaying once"
         );
+    }
+
+    #[tokio::test]
+    async fn commit_navigation_immediately_retires_active_preflight_and_finalize_waiters() {
+        let (_dir, state) = test_state();
+        let initial_url: url::Url = "https://box.example/app?w=1".parse().unwrap();
+        let next_url: url::Url = "https://box.example/app?w=2".parse().unwrap();
+        state.devservers.set(
+            "dev-1".into(),
+            crate::devserver::direct_conn("https://box.example", "tok").unwrap(),
+        );
+        state.set_committed_url_for_test(Some(initial_url));
+        let (inc, committed_gen) = {
+            let nav = lock_or_recover(&state.navigation_lock);
+            (nav.native_incarnation, nav.committed.committed_gen)
+        };
+
+        let mut report_waiter = state.close_preflight.begin_preflight_waiter(
+            inc,
+            committed_gen,
+            Some("doc-1".into()),
+            ClosePreflightMode::Interactive,
+        );
+        let mut finalize_waiter = state.close_preflight.begin_finalize_waiter(
+            inc,
+            committed_gen,
+            "op-1".into(),
+            "doc-1".into(),
+        );
+
+        let committed = apply_commit_navigation_core(&state, &next_url, None);
+        assert!(committed.committed);
+
+        let ack = tokio::time::timeout(Duration::from_millis(200), &mut report_waiter.ack_rx)
+            .await
+            .expect("commit navigation must immediately retire pending report ack waiter")
+            .expect("ack channel must deliver explicit abort");
+        assert_eq!(ack, Err(WaiterAbort::NavigationChanged));
+
+        let done = tokio::time::timeout(Duration::from_millis(200), &mut report_waiter.done_rx)
+            .await
+            .expect("commit navigation must immediately retire pending report done waiter")
+            .expect("done channel must deliver explicit abort");
+        assert_eq!(done, Err(WaiterAbort::NavigationChanged));
+
+        let fin = tokio::time::timeout(Duration::from_millis(200), &mut finalize_waiter.rx)
+            .await
+            .expect("commit navigation must immediately retire pending finalize waiter")
+            .expect("finalize channel must deliver explicit abort");
+        assert_eq!(fin, Err(WaiterAbort::NavigationChanged));
     }
 }

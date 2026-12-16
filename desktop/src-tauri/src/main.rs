@@ -23950,6 +23950,183 @@ mod tests {
                 );
             }
 
+            // Discard subcase: member B appears before the pre-discard barrier under
+            // CloseWithoutEdits, so the barrier restores A and reinvents before any
+            // CommitDiscard reaches the page.
+            {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let gw_id = "gw-disc";
+                let synth_a = gateway::synthesized_row_id(gw_id, "alice", "dev-a");
+                state.gateway_manager.seed_test_runtime(
+                    gw_id,
+                    mock_gateway_discovery(),
+                    vec![mock_roster_row("alice", "dev-a")],
+                );
+                state
+                    .devservers
+                    .set(synth_a.clone(), mock_devserver_conn(9998, "dev-a"));
+                state.devserver_feed.register_windows(
+                    synth_a,
+                    Arc::new(Mutex::new(
+                        window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                            sample_remote_record("lib-a", "w-a", None),
+                        ]),
+                    )),
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window("lib-a::w-a", "Member A", "doc-a");
+
+                let b_preflighted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let b_preflighted_cb = Arc::clone(&b_preflighted);
+                driver.set_preflight_handler(move |drv, label, detail| {
+                    if label == "lib-b::w-b" {
+                        b_preflighted_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let doc_id = detail
+                        .document_id
+                        .clone()
+                        .unwrap_or_else(|| format!("doc-{label}"));
+                    let reg = &drv.state().close_preflight.registry;
+                    reg.handle_ack(label, &detail.request_id, &doc_id)?;
+                    let is_a = label == "lib-a::w-a";
+                    let tabs = if is_a {
+                        vec![close_preflight::ClosePreflightTabToken {
+                            tab_id: "tab-a".into(),
+                            tab_lifetime_id: "tl-a".into(),
+                            local_edit_revision: 1,
+                            copy_id: Some("copy-a".into()),
+                            storage_key: Some("key-a".into()),
+                            revision: 1,
+                            needs_copy: true,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    reg.handle_report(
+                        label,
+                        close_preflight::ClosePreflightReport {
+                            request_id: detail.request_id.clone(),
+                            document_id: doc_id,
+                            phase: "done".into(),
+                            window_title: label.to_string(),
+                            unconfirmed_count: usize::from(is_a),
+                            all_copies_stored: true,
+                            copy_failure_reasons: Vec::new(),
+                            tab_names: if is_a {
+                                vec!["notes.md".into()]
+                            } else {
+                                Vec::new()
+                            },
+                            tabs,
+                            document_edit_revision: 1,
+                            decision: None,
+                        },
+                    )
+                });
+
+                let discards_before_reinventory = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let discards_after_reinventory = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let b_preflighted_fin = Arc::clone(&b_preflighted);
+                let discards_before_cb = Arc::clone(&discards_before_reinventory);
+                let discards_after_cb = Arc::clone(&discards_after_reinventory);
+                driver.set_finalize_handler(move |drv, label, detail| {
+                    let reg = &drv.state().close_preflight.registry;
+                    match detail.action {
+                        close_preflight::FinalizeAction::FreezeAndVerify => reg.handle_finalized(
+                            label,
+                            close_preflight::ClosePreflightFinalized {
+                                operation_id: detail.operation_id.clone(),
+                                request_id: detail.request_id.clone(),
+                                document_id: detail.document_id.clone(),
+                                status: close_preflight::FinalizeStatus::FrozenOk,
+                                short_lease_disarmed: detail.disarm_short_lease.unwrap_or(false),
+                                verified_targets: detail.targets.clone().unwrap_or_default(),
+                                updated_report: None,
+                                reasons: Vec::new(),
+                            },
+                        ),
+                        close_preflight::FinalizeAction::CommitDiscard => {
+                            if b_preflighted_fin.load(std::sync::atomic::Ordering::SeqCst) {
+                                discards_after_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            } else {
+                                discards_before_cb
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            reg.handle_finalized(
+                                label,
+                                close_preflight::ClosePreflightFinalized {
+                                    operation_id: detail.operation_id.clone(),
+                                    request_id: detail.request_id.clone(),
+                                    document_id: detail.document_id.clone(),
+                                    status: close_preflight::FinalizeStatus::DiscardedOk,
+                                    short_lease_disarmed: true,
+                                    verified_targets: detail.targets.clone().unwrap_or_default(),
+                                    updated_report: None,
+                                    reasons: Vec::new(),
+                                },
+                            )
+                        }
+                        close_preflight::FinalizeAction::RenewLease => reg.handle_finalized(
+                            label,
+                            close_preflight::ClosePreflightFinalized {
+                                operation_id: detail.operation_id.clone(),
+                                request_id: detail.request_id.clone(),
+                                document_id: detail.document_id.clone(),
+                                status: close_preflight::FinalizeStatus::LeaseRenewed,
+                                short_lease_disarmed: false,
+                                verified_targets: Vec::new(),
+                                updated_report: None,
+                                reasons: Vec::new(),
+                            },
+                        ),
+                        close_preflight::FinalizeAction::CommitPoint
+                        | close_preflight::FinalizeAction::Resume
+                        | close_preflight::FinalizeAction::ResumeAndRestore => Ok(()),
+                    }
+                });
+
+                let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let state_prompt = Arc::clone(&state);
+                let inj_prompt = Arc::clone(&injected);
+                driver.set_multi_prompt_hook(move |drv, _| {
+                    if !inj_prompt.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        add_member_b(drv, &state_prompt, gw_id, "alice", "dev-b", "lib-b", "w-b");
+                    }
+                    native_dialog::UnconfirmedCloseChoice::CloseWithoutEdits
+                });
+
+                let res = run_sealed_connection_teardown(
+                    &driver,
+                    &state,
+                    SealedTeardownOptions::interactive_gateway(gw_id.into(), false),
+                )
+                .await;
+                assert_eq!(res, Ok(false));
+                assert_eq!(
+                    discards_before_reinventory.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "pre-discard barrier must prevent CommitDiscard before reinventory"
+                );
+                assert!(
+                    discards_after_reinventory.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                    "CommitDiscard must run after reinventory confirms stable membership"
+                );
+                assert!(
+                    driver.restored_labels().iter().any(|l| l == "lib-a::w-a"),
+                    "A must be restored when B appears before discard"
+                );
+                assert!(
+                    driver
+                        .dispatched_preflight()
+                        .iter()
+                        .any(|(l, _)| l == "lib-b::w-b"),
+                    "B must be preflighted before disconnect commits"
+                );
+            }
+
             // Case 2 & 3: member B appears right before Barrier 1 (turn 2) and right
             // before Barrier 2 (turn 3) on clean windows.
             for inject_turn in [2usize, 3usize] {
@@ -24705,6 +24882,52 @@ mod tests {
                 assert!(driver.buried_labels().is_empty());
                 assert!(driver.destroyed_windows().is_empty());
             }
+        }
+
+        #[tokio::test]
+        async fn single_window_ack_timeout_prompts_unverified_and_keep_editing_preserves_window() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let label = "local::w-ack-timeout";
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.add_registered_window(label, "Silent Window", "doc-silent");
+            driver.add_registered_window("local::w-other", "Other", "doc-other");
+            // Leave the dispatched preflight event unacknowledged so ACK timeout expires.
+            driver.set_preflight_handler(|_, _, _| Ok(()));
+            driver.push_single_prompt_choice(native_dialog::UnconfirmedCloseChoice::KeepEditing);
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            window_ops::hide_window_async(driver.clone(), Arc::clone(&state), label.into(), tx)
+                .await;
+            let res = rx.await.expect("hide reply");
+            assert_eq!(
+                res,
+                Err("cancelled".to_string()),
+                "ACK timeout with KeepEditing must cancel window hide"
+            );
+            let prompts = driver.single_prompt_bodies();
+            assert_eq!(
+                prompts.len(),
+                1,
+                "ACK timeout on a registered window must invoke the native unverified prompt"
+            );
+            assert!(
+                prompts[0].1.contains("page did not respond in time"),
+                "unverified prompt must report the ACK timeout reason, got: {}",
+                prompts[0].1
+            );
+            assert!(
+                driver.has_window(label),
+                "KeepEditing after ACK timeout must preserve the window"
+            );
+            assert!(driver.buried_labels().is_empty());
+            assert!(driver.destroyed_windows().is_empty());
+            assert!(!state
+                .close_preflight
+                .webview2
+                .keep_promised_since_verified_exit());
         }
 
         #[tokio::test]
