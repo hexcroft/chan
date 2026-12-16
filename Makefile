@@ -183,7 +183,15 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	sidecar_store::tests::a_first_record_publication_anchors_every_directory_before_its_temporary_exists \
 	sidecar_store::tests::a_record_publication_that_fails_before_its_rename_is_not_done_and_keeps_the_old_record \
 	sidecar_store::tests::the_guard_holds_back_a_damaged_journal_alone_and_names_it_once \
-	sidecar_store::tests::a_directory_left_at_a_journals_name_holds_nothing_back
+	sidecar_store::tests::a_directory_left_at_a_journals_name_holds_nothing_back \
+	sidecar_store::tests::records_named_with_the_writers_prefix_are_listed_and_hold_a_wipe_back \
+	fs_ops::atomic_write_temp::tests::made_names_have_the_writers_shape_and_no_record_name_does \
+	workspace::reported_create_tests::a_reported_create_refused_as_taken_published_nothing \
+	workspace::look_tests::a_look_at_a_missing_file_or_folder_is_absent \
+	workspace::look_tests::a_look_at_a_file_reads_it_whole \
+	workspace::look_tests::a_look_whose_file_is_written_between_its_stats_is_no_look \
+	workspace::look_tests::a_look_whose_file_is_rewritten_with_its_time_put_back_is_no_look \
+	workspace::look_tests::a_look_reads_a_text_over_the_transfer_ceiling
 
 # Linux chan-desktop build (AppImage/.deb) runs inside an sdme container so a
 # macOS workstation can produce Linux bundles. DISTRO selects the rootfs +
