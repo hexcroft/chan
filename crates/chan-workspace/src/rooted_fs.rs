@@ -653,20 +653,25 @@ impl RootedFs {
     /// published nothing answers the root's loss first, where the root is
     /// lost, and the write conflict otherwise.
     fn settle_commit(&self, rel: &str, committed: Result<bool>) -> Result<FileStat> {
-        match committed {
-            Ok(true) => {}
-            Ok(false) => {
-                self.ensure_root_available()?;
-                let current_mtime_ns = self.stat(rel).ok().and_then(|stat| stat.mtime_ns);
-                return Err(ChanError::WriteConflict { current_mtime_ns });
-            }
-            Err(error) => {
-                self.ensure_root_available()?;
-                return Err(error);
-            }
-        }
-        self.ensure_root_available()?;
+        self.settle(rel, committed)?;
         self.stat(rel)
+    }
+
+    /// The answer of a write of `rel`, `published` being whether its root
+    /// and folder were still named and it published or made its entry:
+    /// the root's loss first, where the root is lost; then the write's own
+    /// error, or the write conflict naming the time of the file at the path
+    /// now for a write that published nothing.
+    fn settle(&self, rel: &str, published: Result<bool>) -> Result<()> {
+        let failed = match published {
+            Ok(true) => return self.ensure_root_available(),
+            Ok(false) => None,
+            Err(error) => Some(error),
+        };
+        self.ensure_root_available()?;
+        Err(failed.unwrap_or_else(|| ChanError::WriteConflict {
+            current_mtime_ns: self.stat(rel).ok().and_then(|stat| stat.mtime_ns),
+        }))
     }
 
     /// Judge the regular file at `rel` for a replace that publishes later
@@ -1733,7 +1738,14 @@ impl RootedFs {
     /// answer is `PathAlreadyExists(rel)`: only the leaf is made by an
     /// exclusive `mkdir`. A folder on the way that cannot be made, a file
     /// in its place included, is reported as the error it is. The
-    /// `judged_publish_hooks` hook of `rel` runs just before that `mkdir`.
+    /// `judged_publish_hooks` hook of `rel` runs just before that `mkdir`,
+    /// and then, as before a write's publication, the root path must still
+    /// name the root handle the create resolved
+    /// ([`root_path_names`](Self::root_path_names)): where it does not,
+    /// the leaf is not made and the answer is a write's
+    /// ([`settle`](Self::settle)), the root's loss, or the write conflict
+    /// where the root is not lost. The folders above the leaf are made
+    /// before that look.
     pub(crate) fn create_dir_new(&self, rel: &str) -> Result<()> {
         self.ensure_root_available()?;
         let (dir, rel_path) = self.resolve_io(rel)?;
@@ -1752,6 +1764,13 @@ impl RootedFs {
             }
         }
         (self.publish_step(rel))();
+        // The root handle reaches its tree however that tree was moved, so
+        // a leaf made through it once the root path names another directory
+        // would land outside the root.
+        match self.root_path_names(&dir) {
+            Ok(true) => {}
+            named => return self.settle(rel, named),
+        }
         match dir.create_dir(&rel_path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -5179,7 +5198,8 @@ mod create_and_judged_tests {
         assert_eq!(answers, expected);
     }
 
-    /// How a write whose workspace root is replaced under it writes "mine".
+    /// How a write whose workspace root is replaced under it writes: "mine"
+    /// into a file, or, for a directory create, a new directory.
     #[cfg(unix)]
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum RootedWrite {
@@ -5189,17 +5209,19 @@ mod create_and_judged_tests {
         StreamedCreate,
         TextCreate,
         StreamedReplace,
+        DirectoryCreate,
     }
 
     #[cfg(unix)]
     impl RootedWrite {
-        const ALL: [Self; 6] = [
+        const ALL: [Self; 7] = [
             Self::StagedCreate,
             Self::StagedReplace,
             Self::StagedJudged,
             Self::StreamedCreate,
             Self::TextCreate,
             Self::StreamedReplace,
+            Self::DirectoryCreate,
         ];
 
         /// Whether the write replaces a file already at its path.
@@ -5211,7 +5233,8 @@ mod create_and_judged_tests {
         }
 
         /// Write at `rel` through `rooted`, `feed` streaming the body; a
-        /// text create has no body to stream and writes "mine".
+        /// text create has no body to stream and writes "mine", and a
+        /// directory create makes a directory.
         fn write<F>(self, rooted: &RootedFs, rel: &str, feed: F) -> Result<()>
         where
             F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
@@ -5238,6 +5261,7 @@ mod create_and_judged_tests {
                 Self::StreamedCreate => rooted.create_atomic_stream(rel, BYTES, feed).map(drop),
                 Self::TextCreate => rooted.create_text_new(rel, "mine"),
                 Self::StreamedReplace => rooted.write_atomic_stream(rel, BYTES, feed).map(drop),
+                Self::DirectoryCreate => rooted.create_dir_new(rel),
             }
         }
     }
@@ -5292,8 +5316,9 @@ mod create_and_judged_tests {
     /// the root handle the write resolved at its start: a root renamed aside
     /// once the body is in, with a new directory made at its path, gains
     /// nothing and loses nothing, staged or in one call, created, replaced
-    /// or judged, at the root's top or in a folder, and the new directory
-    /// stays empty. The swap is made at the publish point, or, for the
+    /// or judged, a file or a directory, at the root's top or in a folder,
+    /// and the new directory stays empty. The swap is made at the publish
+    /// point (for a directory create, just before its `mkdir`), or, for the
     /// one-phase replace, which has none, as its body streams. The write
     /// answers what the root check says of the root, missing; where the
     /// root has taken up the new directory's handle, as for a remount, the
