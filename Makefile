@@ -91,8 +91,9 @@ CHAN_SERVER_WINDOWS_TESTS := \
 # and the judged replace, a promotion's rollback, model cache publication
 # and recovery, the open-reader replacement and published attributes,
 # model download TLS and proxy handling, and the sidecar store's durable
-# operations (creation, append, removal, the verified copy, a record's
-# publication and the wipe guard).
+# operations (creation, append, removal, the verified copy and its names,
+# a record's publication and the wipe guard), and the change time a look
+# and a chunked read query.
 CHAN_WORKSPACE_WINDOWS_TESTS := \
 	no_replace::tests::the_native_arm_refuses_an_existing_file_or_empty_directory \
 	no_replace::tests::the_native_arm_keeps_a_file_that_lands_at_the_destination_first \
@@ -191,7 +192,17 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	workspace::look_tests::a_look_at_a_file_reads_it_whole \
 	workspace::look_tests::a_look_whose_file_is_written_between_its_stats_is_no_look \
 	workspace::look_tests::a_look_whose_file_is_rewritten_with_its_time_put_back_is_no_look \
-	workspace::look_tests::a_look_reads_a_text_over_the_transfer_ceiling
+	workspace::look_tests::a_look_reads_a_text_over_the_transfer_ceiling \
+	sidecar_store::tests::a_name_too_long_for_the_file_system_holds_no_file \
+	sidecar_store::tests::a_copy_whose_numbered_leaf_is_too_long_takes_the_numbered_kind_directory \
+	sidecar_store::tests::a_copy_whose_numbered_leaf_fits_takes_it \
+	sidecar_store::tests::a_copys_numbered_kind_directory_already_taken_goes_on_to_the_next_number \
+	sidecar_store::tests::copies_in_a_numbered_kind_directory_hold_a_wipe_back_and_name_their_document_once \
+	sidecar_store::tests::a_numbered_kind_directory_is_read_only_as_a_copy_spells_it \
+	rooted_fs::change_time_query_tests::a_look_whose_change_time_query_fails_cannot_be_read \
+	rooted_fs::change_time_query_tests::a_look_whose_change_time_moved_between_queries_that_succeed_is_no_look \
+	rooted_fs::change_time_query_tests::a_chunked_read_whose_change_time_query_fails_fails \
+	rooted_fs::change_time_query_tests::a_chunked_read_whose_change_time_moved_between_queries_that_succeed_fails
 
 # Linux chan-desktop build (AppImage/.deb) runs inside an sdme container so a
 # macOS workstation can produce Linux bundles. DISTRO selects the rootfs +
