@@ -28,6 +28,7 @@
     docText,
     tabId,
     busy,
+    mayTakeFocus,
   }: {
     find: FindState;
     adapter: FindAdapter | undefined;
@@ -37,6 +38,11 @@
     /// up with `docText`; while it does, the bar dispatches nothing into it
     /// and takes no focus from it. Absent, it never does.
     busy?: () => boolean;
+    /// Whether the input may take the keyboard now, asked at the moment it
+    /// would: the host's answer for its tab and the keyboard's owner. Read
+    /// as reactive state, so a change to no also ends a focus that waits.
+    /// Absent, it may.
+    mayTakeFocus?: () => boolean;
   } = $props();
 
   // Input ref for focus-on-mount + focus-back-on-mode-flip.
@@ -214,35 +220,107 @@
   // Auto-focus the input on mount + whenever it comes back into
   // the DOM after a mode switch. `focusNonce` also bumps when the
   // bar is already open and the host sends app.find.open again.
+  // Each run asks for the focus for this mount and this nonce; the run's
+  // cleanup ends what it asked for, at the next run, at a close and at
+  // teardown.
   $effect(() => {
-    if (!inputEl) return;
-    // Touch find.open / tabId so the focus runs on every fresh
-    // mount.
-    find.open;
+    const input = inputEl;
+    if (!input || !find.open) return;
+    // Touch tabId so the focus runs on every fresh mount.
     tabId;
-    find.focusNonce;
-    void tick().then(focusOnceIdle);
+    const ask = { input, nonce: find.focusNonce };
+    void tick().then(() => focusOnceIdle(ask));
+    return dropFocusRequest;
   });
+
+  // The host's answer ends a waiting request the moment it turns to no (the
+  // tab left the focused pane's front, an owner above the panes took the
+  // keyboard), so an answer that turns back before the editor is idle does
+  // not revive it.
+  $effect(() => {
+    if (mayTakeFocus?.() === false) dropFocusRequest();
+  });
+
+  /// A request for the focus: the mount and the focus nonce it was made for.
+  type FocusAsk = { input: HTMLInputElement; nonce: number };
+
+  // A waiting request holds a retry and a watch of the keyboard, and ending
+  // it drops both. Before it waits it holds only its first look, queued on
+  // a tick: a later request has a new nonce or a new mount, a close or a
+  // teardown takes the input out of the page, and the host's answer is
+  // asked there too.
+  let focusTimer: ReturnType<typeof setTimeout> | undefined;
+  let unwatchKeyboard: (() => void) | undefined;
+
+  function dropFocusRequest(): void {
+    if (focusTimer) clearTimeout(focusTimer);
+    focusTimer = undefined;
+    unwatchKeyboard?.();
+    unwatchKeyboard = undefined;
+  }
+
+  function stillAsked(ask: FocusAsk): boolean {
+    return ask.input === inputEl && ask.input.isConnected && ask.nonce === find.focusNonce;
+  }
+
+  /// Whether the keyboard has left `from`, where it was when a request
+  /// began to wait; never, for a request that has not waited.
+  function keyboardLeft(from: Element | null | undefined): boolean {
+    return from !== undefined && document.activeElement !== from;
+  }
 
   // Focus taken from a busy editor makes CodeMirror redraw it for the blur
   // before it has read its input, which throws that input away, so the
-  // input takes focus once the editor is idle.
-  let focusTimer: ReturnType<typeof setTimeout> | undefined;
-  function focusOnceIdle(): void {
-    if (focusTimer) clearTimeout(focusTimer);
+  // input takes focus once the editor is idle. That wait outlasts the
+  // person's next move: a focus taken after the keyboard has moved on would
+  // take it from wherever it went, another pane's editor holding an unread
+  // commit of its own among them. So the request ends once the keyboard
+  // leaves where it was when the wait began, and the host's answer is read
+  // at every look: a request can be made while that answer is already no
+  // (the host sends app.find.open while an overlay holds the keyboard), and
+  // then no change follows for the effect above to hear.
+  function focusOnceIdle(ask: FocusAsk, from?: Element | null): void {
     focusTimer = undefined;
-    if (!inputEl?.isConnected) return;
-    if (busy?.() === true) {
-      focusTimer = setTimeout(focusOnceIdle, SCAN_DEBOUNCE_MS);
+    if (!stillAsked(ask)) return;
+    // A focused node removed from the page fires no focusout, so the
+    // keyboard's place is read again here as well as watched.
+    if (keyboardLeft(from) || mayTakeFocus?.() === false) {
+      dropFocusRequest();
       return;
     }
-    inputEl.focus();
-    if (find.query) inputEl.select();
+    if (busy?.() === true) {
+      const at = from === undefined ? document.activeElement : from;
+      if (from === undefined) watchKeyboard(at);
+      focusTimer = setTimeout(() => focusOnceIdle(ask, at), SCAN_DEBOUNCE_MS);
+      return;
+    }
+    dropFocusRequest();
+    ask.input.focus();
+    if (find.query) ask.input.select();
+  }
+
+  /// Ends the waiting request once the keyboard has left `from`, even if it
+  /// comes back before the editor is idle. The place is read after the
+  /// event, so a window that loses and regains focus, leaving the keyboard
+  /// where it was, ends nothing. A check queued while this request waited
+  /// runs before any later request can wait, since that one waits only
+  /// after its own tick, so it finds no retry or watch of that one to end.
+  function watchKeyboard(from: Element | null): void {
+    const check = (): void => {
+      queueMicrotask(() => {
+        if (keyboardLeft(from)) dropFocusRequest();
+      });
+    };
+    document.addEventListener("focusin", check, true);
+    document.addEventListener("focusout", check, true);
+    unwatchKeyboard = () => {
+      document.removeEventListener("focusin", check, true);
+      document.removeEventListener("focusout", check, true);
+    };
   }
 
   onDestroy(() => {
     if (scanTimer) clearTimeout(scanTimer);
-    if (focusTimer) clearTimeout(focusTimer);
     clearOnceIdle(adapter, find, busy);
   });
 

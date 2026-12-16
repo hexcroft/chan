@@ -51,9 +51,10 @@ import type { MockWorkspaceStore } from "../demo/store";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { resetLayout } from "../__tests__/tabs";
 import { resetDocSyncForTests } from "../state/docSync.svelte";
+import { KEYBOARD_OWNER_ATTR, LAUNCHER_SHOWN_ATTR, ownerTag } from "../state/keyboardOwner.svelte";
 import type { Mirror } from "../state/replica/mirror";
 import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
-import { refreshWorkspace, teardown } from "../state/store.svelte";
+import { closeOverlay, refreshWorkspace, searchPanel, syncOverlayStack, teardown } from "../state/store.svelte";
 import { configureTabDocs, resetTabDocsForTests, tabDocFor } from "../state/tabDocs.svelte";
 import {
   cancelPaneMode,
@@ -65,6 +66,7 @@ import {
   moveTab,
   openFind,
   openInActivePane,
+  openInPane,
   reloadTabFromDisk,
   setFindCurrentIndex,
   setFindQuery,
@@ -102,6 +104,7 @@ Object.defineProperty(window, "matchMedia", {
 
 const PANE = "pane-test";
 const PATH = "notes/a.md";
+const PATH_B = "notes/b.md";
 const N = "\u4f60";
 
 const mounted: Array<Record<string, unknown>> = [];
@@ -248,13 +251,52 @@ function observerOf(view: EditorView): Observer {
   return (view as unknown as { observer: Observer }).observer;
 }
 
+/// The one editor mounted in pane `paneId`.
+function paneView(target: HTMLElement, paneId: string): EditorView {
+  const pane = target.querySelector<HTMLElement>(`[data-pane-id="${paneId}"]`);
+  if (!pane) throw new Error(`no pane ${paneId}`);
+  return onlyView(pane);
+}
+
+/// Holds every animation frame asked for from now on: `run` runs the ones
+/// held as one frame would, and those they ask for wait for the next `run`;
+/// `restore` runs what is left and gives the frames back to the page.
+function holdFrames(): { run(): void; restore(): void } {
+  const real = { request: globalThis.requestAnimationFrame, cancel: globalThis.cancelAnimationFrame };
+  const held = new Map<number, FrameRequestCallback>();
+  // Apart from any handle the page gave out before the hold.
+  let next = 1_000_000;
+  globalThis.requestAnimationFrame = (callback) => {
+    next += 1;
+    held.set(next, callback);
+    return next;
+  };
+  globalThis.cancelAnimationFrame = (handle) => {
+    if (!held.delete(handle)) real.cancel(handle);
+  };
+  const run = (): void => {
+    const due = [...held.values()];
+    held.clear();
+    const now = performance.now();
+    for (const callback of due) callback(now);
+  };
+  return {
+    run,
+    restore() {
+      run();
+      globalThis.requestAnimationFrame = real.request;
+      globalThis.cancelAnimationFrame = real.cancel;
+    },
+  };
+}
+
 /// Opens the file in `mode` beside an empty pane, runs `before` on the open
-/// tab, puts the caret at 2 and composes "nih" there as Android's IME does: a
-/// composition start, then the preedit written into the line's first text,
-/// which CodeMirror reads.
+/// tab, its editor and the other pane, puts the caret at 2 and composes "nih"
+/// there as Android's IME does: a composition start, then the preedit
+/// written into the line's first text, which CodeMirror reads.
 async function composeAt2(
   mode: "source" | "wysiwyg",
-  before?: (id: string, view: EditorView) => Promise<void>,
+  before?: (id: string, view: EditorView, other: string) => Promise<void>,
 ): Promise<{ target: HTMLElement; id: string; other: string; view: EditorView }> {
   const target = await mountLayout();
   await openInActivePane(PATH, { mode });
@@ -264,7 +306,7 @@ async function composeAt2(
   focusPane(PANE);
   await frames();
   const view = onlyView(target);
-  await before?.(id, view);
+  await before?.(id, view, other);
   const text = view.state.doc.toString();
   view.focus();
   view.dispatch({ selection: { anchor: 2 } });
@@ -610,6 +652,240 @@ describe("Find over a commit the IME wrote before CodeMirror's frame", () => {
       shown: { view: committed, tab: committed, hub: committed, current: 0, ...cs(committed, 0) },
       caret: { from: 3, to: 3 },
     });
+  });
+
+  // A focus the find input waits to take, while its editor has not read a
+  // commit, is the person's only while the keyboard stays where it was. Taken
+  // after the keyboard has moved to another pane's editor, it blurs that
+  // editor while it holds an unread commit of its own, and CodeMirror's
+  // redraw for the blur throws that commit away.
+  describe("asked for again before CodeMirror's frame", () => {
+    /// With PATH_B open in the other pane and the keyboard in PATH's editor,
+    /// paints Find on "c", composes "nih" at 2 and ends the composition in
+    /// the DOM with its commit, then asks for Find again, which waits for
+    /// the editor. From then on the test runs the timeouts and the frames:
+    /// `frame` runs the frames asked for, `time` advances the timeouts, and
+    /// `end` lets both run freely again.
+    async function askedBeforeRead() {
+      disk.write(PATH, "abc");
+      disk.write(PATH_B, "abc");
+      const { target, id, other, view } = await composeAt2("source", async (id, view, other) => {
+        await openInPane(other, PATH_B, { mode: "source" });
+        await settle();
+        focusPane(PANE);
+        await frames();
+        openFind(id);
+        await settle();
+        setFindQuery(live(id).find!, "c");
+        await vi.waitFor(() => expect(painted(view)).toHaveLength(1));
+      });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const held = holdFrames();
+      const preedit = textHolding(view, "nih");
+      preedit.data = preedit.data.replace("nih", N);
+      view.contentDOM.dispatchEvent(new CompositionEvent("compositionend", { data: N }));
+      openFind(id);
+      await vi.advanceTimersByTimeAsync(0);
+      const input = target.querySelector<HTMLInputElement>(".find-input")!;
+      expect({ unread: observerOf(view).delayedFlush >= 0, busy: hubOf(id)!.busy(), editor: view.hasFocus }).toEqual({ unread: true, busy: true, editor: true });
+      const time = (ms: number): Promise<unknown> => vi.advanceTimersByTimeAsync(ms);
+      return {
+        target, id, other, view, input, time,
+        frame: async (): Promise<void> => {
+          held.run();
+          await time(0);
+        },
+        end: async (): Promise<void> => {
+          await time(1000);
+          held.restore();
+          vi.useRealTimers();
+          await frames();
+        },
+      };
+    }
+
+    type Asked = Awaited<ReturnType<typeof askedBeforeRead>>;
+
+    /// Where the keyboard is.
+    function keyboard(at: Asked): string {
+      const el = document.activeElement;
+      if (el === at.input) return "find input";
+      if (el === at.view.contentDOM) return "editor";
+      if (el === paneView(at.target, at.other).contentDOM) return "other editor";
+      return el === document.body ? "body" : (el?.tagName ?? "none");
+    }
+
+    /// What a tab's editor, the tab and its hub hold.
+    function texts(view: EditorView, id: string) {
+      return { view: view.state.doc.toString(), tab: live(id).content, hub: hubOf(id)!.text() };
+    }
+
+    test("with the keyboard left where it was, the find input takes it once the editor has read the commit, and the commit is kept", async () => {
+      const at = await askedBeforeRead();
+      let read;
+      try {
+        await at.frame();
+        read = { busy: hubOf(at.id)!.busy(), keyboard: keyboard(at) };
+        await at.time(400);
+      } finally {
+        await at.end();
+      }
+
+      const committed = `ab${N}c`;
+      expect({ read, keyboard: keyboard(at), selected: [at.input.selectionStart, at.input.selectionEnd], ...texts(at.view, at.id) }).toEqual({
+        read: { busy: false, keyboard: "editor" },
+        keyboard: "find input", selected: [0, 1], view: committed, tab: committed, hub: committed,
+      });
+    });
+
+    test("then left for another pane's editor, which composes and ends its composition in the DOM, leaves the keyboard and that commit there", async () => {
+      const at = await askedBeforeRead();
+      const idB = tabAt(PATH_B).id;
+      const viewB = paneView(at.target, at.other);
+      let composed;
+      try {
+        await at.frame();
+        // The keyboard moves to the other pane, and CodeMirror's updates for
+        // the blur and the focus run.
+        focusPane(at.other);
+        await at.time(20);
+        await at.frame();
+        viewB.dispatch({ selection: { anchor: 2 } });
+        viewB.contentDOM.dispatchEvent(new CompositionEvent("compositionstart"));
+        const first = lineText(viewB);
+        first.data = `${first.data.slice(0, 2)}nih${first.data.slice(2)}`;
+        await at.time(20);
+        await at.frame();
+        composed = { keyboard: keyboard(at), text: viewB.state.doc.toString() };
+        endInDom(viewB, `ab${N}c`, N);
+        // The other editor's frame waits while the timeouts run past the
+        // find input's retry and the 10 ms CodeMirror takes to update for a
+        // blur, and then runs.
+        await at.time(400);
+        await at.frame();
+      } finally {
+        await at.end();
+      }
+
+      const committed = `ab${N}c`;
+      expect({
+        composed, keyboard: keyboard(at),
+        other: { dom: viewB.contentDOM.querySelector(".cm-line")?.textContent, ...texts(viewB, idB) },
+        this: texts(at.view, at.id),
+      }).toEqual({
+        composed: { keyboard: "other editor", text: "abnihc" },
+        keyboard: "other editor",
+        other: { dom: committed, view: committed, tab: committed, hub: committed },
+        this: { view: committed, tab: committed, hub: committed },
+      });
+    });
+
+    test("then left for a plain input, leaves the keyboard there", async () => {
+      const at = await askedBeforeRead();
+      const plain = document.createElement("input");
+      document.body.append(plain);
+      try {
+        await at.frame();
+        plain.focus();
+        await at.time(400);
+      } finally {
+        await at.end();
+      }
+
+      const committed = `ab${N}c`;
+      expect({ plain: document.activeElement === plain, keyboard: keyboard(at), ...texts(at.view, at.id) }).toEqual({
+        plain: true, keyboard: "INPUT", view: committed, tab: committed, hub: committed,
+      });
+    });
+
+    // The move ended the request; the keyboard coming back before the retry
+    // does not revive it.
+    test("then left for a plain input and taken back by the editor before the input's retry, leaves the keyboard in the editor", async () => {
+      const at = await askedBeforeRead();
+      const plain = document.createElement("input");
+      document.body.append(plain);
+      try {
+        await at.frame();
+        plain.focus();
+        await at.time(20);
+        at.view.focus();
+        await at.time(400);
+      } finally {
+        await at.end();
+      }
+
+      const committed = `ab${N}c`;
+      expect({ keyboard: keyboard(at), ...texts(at.view, at.id) }).toEqual({
+        keyboard: "editor", view: committed, tab: committed, hub: committed,
+      });
+    });
+
+    // The Computers launcher holds the keyboard from a webview of its own, so
+    // nothing in the page moves when it shows: only its owner's answer tells
+    // the bar the keyboard went, and that answer is back to yes by the time
+    // the input's retry runs.
+    test("then covered for a moment by the Computers launcher, leaves the keyboard in the editor after the launcher hides", async () => {
+      const at = await askedBeforeRead();
+      let covered;
+      try {
+        await at.frame();
+        document.documentElement.setAttribute(LAUNCHER_SHOWN_ATTR, "");
+        await at.time(20);
+        covered = keyboard(at);
+        document.documentElement.removeAttribute(LAUNCHER_SHOWN_ATTR);
+        await at.time(400);
+      } finally {
+        document.documentElement.removeAttribute(LAUNCHER_SHOWN_ATTR);
+        await at.end();
+      }
+
+      const committed = `ab${N}c`;
+      expect({ covered, keyboard: keyboard(at), ...texts(at.view, at.id) }).toEqual({
+        covered: "editor", keyboard: "editor", view: committed, tab: committed, hub: committed,
+      });
+    });
+  });
+});
+
+// chan-desktop's key bridge turns Cmd+F into app.find.open wherever the
+// keyboard is but a terminal, and the host-command gate stops it only under
+// a dialog or a cover over the window, so under Search it opens Find on the
+// active file tab. The overlay held the keyboard before Find was asked for,
+// so nothing changes after the request for the bar to hear: only the
+// host's answer at the moment of the focus keeps the keyboard in the
+// overlay.
+describe("Find asked for while the Search overlay holds the keyboard", () => {
+  test.each([["not open", false], ["already open", true]])("with Find %s, leaves the keyboard in the overlay's input", async (_name, openFirst) => {
+    const target = await mountLayout();
+    await openInActivePane(PATH, { mode: "source" });
+    await settle();
+    const id = tabAt(PATH).id;
+    await frames();
+    if (openFirst) {
+      openFind(id);
+      await settle();
+    }
+    // The overlay's surface, as OverlayShell tags it, with its query input.
+    const root = document.createElement("div");
+    root.setAttribute(KEYBOARD_OWNER_ATTR, ownerTag("overlay", "search"));
+    const query = document.createElement("input");
+    root.append(query);
+    document.body.append(root);
+    let held;
+    try {
+      searchPanel.open = true;
+      syncOverlayStack();
+      query.focus();
+      await settle();
+      openFind(id);
+      await settle();
+      await frames();
+      held = { query: document.activeElement === query, bar: target.querySelector(".find-input") !== null, text: live(id).content };
+    } finally {
+      closeOverlay("search");
+    }
+
+    expect(held).toEqual({ query: true, bar: true, text: "abc" });
   });
 });
 

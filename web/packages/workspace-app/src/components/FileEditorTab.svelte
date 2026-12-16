@@ -1087,6 +1087,13 @@
   function findMustWait(): boolean {
     return hub?.busy() === true;
   }
+  /// Whether the find bar may take the keyboard, by the editor's own rule:
+  /// only on the focused pane's active tab, and where the keyboard's owner
+  /// lets it. The bar asks as it takes the focus, which it may do long after
+  /// it was asked to, once a busy editor is idle.
+  function findMayFocus(): boolean {
+    return active && focused && editorMayFocus();
+  }
 
   /// Reveal the open file in a File Browser tab. Expand every
   /// ancestor directory so the row is visible, set the browser
@@ -2259,6 +2266,7 @@
             docText={tab.content}
             tabId={tab.id}
             busy={findMustWait}
+            mayTakeFocus={findMayFocus}
           />
         {/if}
       </div>
@@ -2380,6 +2388,7 @@
             docText={tab.content}
             tabId={tab.id}
             busy={findMustWait}
+            mayTakeFocus={findMayFocus}
           />
         {/if}
       </div>
