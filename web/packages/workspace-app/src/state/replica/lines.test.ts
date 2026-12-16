@@ -442,6 +442,19 @@ describe("textChange around live preedits", () => {
     });
   });
 
+  test("a split composition after another composition kept in place still needs its other pieces found", () => {
+    // In `kaanXihb` one composition holds `ka`, another `n` and `ih`, split
+    // by `X`. `QkaXihb_n` holds `ka` once, so it is kept; after it `n`
+    // occurs once with no `ih` following, so the rest is replaced whole,
+    // and a cancel of `n` and `ih` leaves exactly the new text.
+    const spans = [{ from: 0, to: 2, composition: "c2" }, { from: 3, to: 4, composition: "c1" }, { from: 5, to: 7, composition: "c1" }];
+    const change = textChange("kaanXihb", "QkaXihb_n", spans);
+    expect(change.toJSON()).toEqual([[0, "Q"], 2, [6, "Xihb_n"]]);
+    expect(change.apply(doc("kaanXihb")).toString()).toBe("QkaXihb_n");
+    const cancel = ChangeSet.of([{ from: 3, to: 4 }, { from: 5, to: 7 }], 8);
+    expect(cancel.map(change).apply(change.apply(doc("kaanXihb"))).toString()).toBe("QkaXihb_n");
+  });
+
   test("a span joined from overlapping spans of two compositions needs no other span of either found", () => {
     // In `anXb` one composition holds `an` and `b`, another `n`. Joined,
     // `an` belongs to neither, so it is kept where `Qan` holds it once

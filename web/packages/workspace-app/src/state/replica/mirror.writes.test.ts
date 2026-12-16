@@ -368,9 +368,9 @@ function pushed(): { v: Composing; updates: UpdateJson[] } {
   return { v: { hub, composing, ime }, updates: sent.batch!.updates };
 }
 
-/// The server's echo of the pushed preedit: the queue empties.
+/// The server's echo of pushed `updates`: the queue empties.
 function echo(hub: Mirror, updates: UpdateJson[]): void {
-  hub.applyStep(receiveUpdates(hub.replica(), { type: "updates", epoch: "L", version: 0, updates }));
+  hub.applyStep(receiveUpdates(hub.replica(), { type: "updates", epoch: "L", version: hub.replica().base!.version, updates }));
   expect(queueOf(hub.replica())).toHaveLength(0);
 }
 
@@ -387,13 +387,16 @@ function peerUpdate(hub: Mirror, changes: ChangeSet): void {
   hub.applyStep(step);
 }
 
-/// A reattach answered by a gap snapshot of `doc` that says the push landed.
+/// A reattach answered by a gap snapshot of `doc` that says every update
+/// pushed landed.
 function gapSnapshot(hub: Mirror, doc: string): void {
-  const version = hub.replica().base!.version + 515;
+  const r = hub.replica();
+  const version = r.base!.version + 515;
+  const landed = r.held.get(r.clientId)!.sentUpTo;
   hub.applyStep(noteDetached(hub.replica()));
   hub.applyStep(beginAttach(hub.replica()));
   hub.applyStep(noteHello(hub.replica(), ["lineage"]));
-  const reset = applyReset(hub.replica(), { type: "snapshot", epoch: "L", version, reset: "gap", landed: 1, doc });
+  const reset = applyReset(hub.replica(), { type: "snapshot", epoch: "L", version, reset: "gap", landed, doc });
   expect(reset.outcome).toBe("adopted");
   hub.applyStep(reset);
 }
@@ -698,6 +701,39 @@ describe("a split composition's piece found by chance elsewhere in a changed lin
         change(v.hub, "anXihb_n");
         expect(v.hub.text()).toBe("anXihb_n");
         await end(v, 1, 4, commit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+
+  // A second view composes `ka` before the split `n` and `ih`, and that
+  // push lands. `QkaXihb_n` holds `ka` once, so it is kept in place; after
+  // it `n` occurs once with no `ih` following, so the rest of the line is
+  // still none of the first composition's.
+  for (const [then, change] of PEER_LINES) {
+    for (const [second, secondCommit, first, firstCommit, expected] of [
+      ["cancel", "", "cancel", "", "QXihb_n"],
+      ["cancel", "", "commit", J, `QXihb_n${J}`],
+      ["commit", "KA", "cancel", "", "QKAXihb_n"],
+    ] as const) {
+      test(`QkaXihb_n by ${then}, with ka composed in another view kept, is none of the split composition's: the second view's ${second} and the first's ${first} give ${JSON.stringify(expected)}`, async () => {
+        const { v, updates } = pushed();
+        echo(v.hub, updates);
+        peerUpdate(v.hub, ChangeSet.of({ from: 2, insert: "X" }, 5));
+        const other = open(v.hub);
+        const otherIme = seam(other);
+        otherIme.composing = true;
+        edit(other, { from: 0, insert: "ka" }, "input.type.compose");
+        const sent = buildPushBatch(v.hub.replica());
+        expect(sent.batch?.updates).toHaveLength(1);
+        v.hub.applyStep(sent);
+        echo(v.hub, sent.batch!.updates);
+        expect(v.hub.text()).toBe("kaanXihb");
+        change(v.hub, "QkaXihb_n");
+        expect(v.hub.text()).toBe("QkaXihb_n");
+
+        await end({ hub: v.hub, composing: other, ime: otherIme }, 0, 2, secondCommit);
+        await end(v, 1, 4, firstCommit);
         expectInStep(v.hub, expected);
       });
     }
