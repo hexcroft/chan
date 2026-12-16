@@ -24,6 +24,9 @@ use serde::{Deserialize, Serialize};
 /// Per-request cap so an unreachable devserver cannot hang the launcher's
 /// workspace poll, matching `probe_url`'s connect timeout.
 const HTTP_TIMEOUT_SECS: u64 = 5;
+/// Bound on the best-effort gateway `/api/build-info` version probe so it
+/// never delays window opens or preflight hints.
+const BUILD_INFO_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Older proxies may omit cookie lifetime attributes. Refresh those sessions
 /// conservatively instead of caching them until the process exits.
 const GATE_SESSION_FALLBACK_TTL_SECS: u64 = 5 * 60;
@@ -55,6 +58,10 @@ pub struct DevserverConn {
     /// ordinary loopback connection. Keep it behind one pointer so connection
     /// values remain cheap to move through the watcher operation enum.
     pub gateway: Option<Box<GatewayConn>>,
+    /// Remote devserver package version reported by `/api/devserver/info` or
+    /// probed via `{tenant_prefix}/api/build-info` over a gateway. Used only as
+    /// a boot-wait hint for older SPAs, never as a security bypass.
+    pub devserver_version: Option<String>,
 }
 
 impl std::fmt::Debug for DevserverConn {
@@ -65,6 +72,7 @@ impl std::fmt::Debug for DevserverConn {
             .field("token", &"[REDACTED]")
             .field("name", &self.name)
             .field("gateway", &self.gateway)
+            .field("devserver_version", &self.devserver_version)
             .finish()
     }
 }
@@ -225,6 +233,26 @@ impl DevserverConns {
             .unwrap()
             .get(id)
             .map(|(_, registered)| registered.elapsed())
+    }
+
+    /// Stamp `version` on the live connection `id` only while its base origin
+    /// still matches `expected_origin`, preventing a slow probe from tagging a
+    /// replaced connection.
+    pub(crate) fn set_devserver_version_if_origin(
+        &self,
+        id: &str,
+        expected_origin: &str,
+        version: String,
+    ) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((conn, _)) = inner.get_mut(id) else {
+            return false;
+        };
+        if conn_base_origin(conn) != expected_origin {
+            return false;
+        }
+        conn.devserver_version = Some(version);
+        true
     }
 }
 
@@ -1971,6 +1999,51 @@ pub async fn fetch_gateway_host_os(conn: &DevserverConn) -> Result<String, Strin
         .ok_or_else(|| "the launcher shell carries no host-os descriptor".to_string())
 }
 
+#[derive(Deserialize)]
+struct BuildInfoVersion {
+    version: String,
+}
+
+/// Best-effort bounded probe of `GET {tenant_prefix}/api/build-info` over a
+/// gateway connection to learn the remote devserver's version string. Returns
+/// `None` on non-gateway connections, timeouts, HTTP errors, or unreadable
+/// payloads so callers never block or fail on the hint.
+pub(crate) async fn fetch_gateway_build_info_version(
+    conn: &DevserverConn,
+    tenant_prefix: &str,
+) -> Option<String> {
+    let gw = conn.gateway.as_ref()?;
+    let trimmed = tenant_prefix.trim().trim_end_matches('/');
+    let path = if trimmed.is_empty() {
+        "/api/build-info".to_string()
+    } else if trimmed.starts_with('/') {
+        format!("{trimmed}/api/build-info")
+    } else {
+        format!("/{trimmed}/api/build-info")
+    };
+    let probe = async {
+        let resp = gateway_request(
+            gw,
+            reqwest::Method::GET,
+            &path,
+            None::<&()>,
+            Some(BUILD_INFO_PROBE_TIMEOUT),
+        )
+        .await
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let info = resp.json::<BuildInfoVersion>().await.ok()?;
+        let version = info.version.trim();
+        (!version.is_empty()).then(|| version.to_owned())
+    };
+    tokio::time::timeout(BUILD_INFO_PROBE_TIMEOUT, probe)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Pull the host-os meta's content out of a launcher shell. Scans whole
 /// `<meta ...>` tags rather than matching the injector's exact byte sequence,
 /// so attribute order and spacing are free to vary across server versions.
@@ -2319,14 +2392,112 @@ pub async fn mint_library_window_with_start(
         .map_err(|e| format!("decoding {}: {e}", decode_label.for_conn(conn)))
 }
 
-/// `DELETE /api/library/windows/{window_id}`: discard a devserver window's
-/// registry record. The server drops the row, PERSISTS the removal
-/// (`save_best_effort`), and fires the watch so every client's reconcile closes
-/// the window. The devserver analog of the local `embedded.discard_window` -- a
-/// closed devserver window must DELETE its record, else it survives server-side
-/// and reopens (empty) on restart. A 404 (already gone) is success.
-pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Result<(), String> {
-    let path = format!("/api/library/windows/{window_id}");
+#[derive(Deserialize)]
+struct LibraryWindowLiveTerminals {
+    count: Option<usize>,
+}
+
+/// Extract a sanitized conflict refusal message for an unforced window discard.
+async fn discard_conflict_error(
+    conn: &DevserverConn,
+    window_id: &str,
+    resp: reqwest::Response,
+    label: PerArmLabel<'_>,
+) -> String {
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+    if let Some(message) = parsed
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(serde_json::Value::as_str)
+        .map(peer_message)
+        .filter(|message| has_visible_content(message) && !is_bare_discriminator(message))
+    {
+        return message;
+    }
+    if let Some(live) = parsed
+        .as_ref()
+        .and_then(|value| value.get("active_terminals"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|count| usize::try_from(count).ok())
+    {
+        return format!(
+            "window {window_id} has {live} live terminal session(s); \
+             re-run with --force to remove them"
+        );
+    }
+    let fallback = format!("HTTP {status}");
+    format!(
+        "{} returned {}",
+        label.for_conn(conn),
+        refusal_message(status, &body, &fallback)
+    )
+}
+
+/// Discard a remote devserver window under `policy`.
+///
+/// For [`chan_server::CloseOpPolicy::InteractiveCheckTerminals`], preflights
+/// `GET /api/library/windows/{window_id}/live-terminals` so older devservers
+/// that ignore unknown query parameters still refuse live terminals, then
+/// issues `DELETE /api/library/windows/{window_id}?if_no_live_terminals=true`
+/// for atomic server-side enforcement. Other policies issue a bare `DELETE`.
+pub(crate) async fn discard_library_window_with_policy(
+    conn: &DevserverConn,
+    window_id: &str,
+    policy: chan_server::CloseOpPolicy,
+) -> Result<chan_server::CloseOutcome, String> {
+    let discard_label = PerArmLabel {
+        gateway: "gateway library window discard",
+        raw: "library window discard",
+    };
+    let path = match policy {
+        chan_server::CloseOpPolicy::InteractiveCheckTerminals => {
+            let live_path = format!("/api/library/windows/{window_id}/live-terminals");
+            let live_label = PerArmLabel {
+                gateway: "gateway library window live terminals",
+                raw: "library window live terminals",
+            };
+            let live_resp = devserver_request(
+                conn,
+                reqwest::Method::GET,
+                &live_path,
+                None::<&()>,
+                "checking library window live terminals",
+            )
+            .await?;
+            if live_resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(chan_server::CloseOutcome::NotFound);
+            }
+            if !live_resp.status().is_success() {
+                return Err(devserver_status_error(conn, live_resp, live_label).await);
+            }
+            let live = live_resp
+                .json::<LibraryWindowLiveTerminals>()
+                .await
+                .map_err(|e| format!("decoding {}: {e}", live_label.for_conn(conn)))?;
+            match live.count {
+                Some(0) => format!("/api/library/windows/{window_id}?if_no_live_terminals=true"),
+                Some(active) => {
+                    return Err(format!(
+                        "window {window_id} has {active} live terminal session(s); \
+                         re-run with --force to remove them"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "cannot verify live terminal sessions for window {window_id}; \
+                         re-run with --force to remove it"
+                    ));
+                }
+            }
+        }
+        chan_server::CloseOpPolicy::InteractiveAllowTerminals
+        | chan_server::CloseOpPolicy::ForceDrainOnly => {
+            format!("/api/library/windows/{window_id}")
+        }
+    };
+
     let resp = devserver_request(
         conn,
         reqwest::Method::DELETE,
@@ -2335,18 +2506,32 @@ pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Re
         "discarding library window",
     )
     .await?;
-    if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
-        return Err(devserver_status_error(
-            conn,
-            resp,
-            PerArmLabel {
-                gateway: "gateway library window discard",
-                raw: "library window discard",
-            },
-        )
-        .await);
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(chan_server::CloseOutcome::NotFound);
     }
-    Ok(())
+    if resp.status() == reqwest::StatusCode::CONFLICT {
+        return Err(discard_conflict_error(conn, window_id, resp, discard_label).await);
+    }
+    if !resp.status().is_success() {
+        return Err(devserver_status_error(conn, resp, discard_label).await);
+    }
+    Ok(chan_server::CloseOutcome::Removed)
+}
+
+/// `DELETE /api/library/windows/{window_id}`: discard a devserver window's
+/// registry record. The server drops the row, PERSISTS the removal
+/// (`save_best_effort`), and fires the watch so every client's reconcile closes
+/// the window. The devserver analog of the local `embedded.discard_window` -- a
+/// closed devserver window must DELETE its record, else it survives server-side
+/// and reopens (empty) on restart. A 404 (already gone) is success.
+pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Result<(), String> {
+    discard_library_window_with_policy(
+        conn,
+        window_id,
+        chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// The existing move-out DELETE runs only after native close admission. Raw
@@ -3133,6 +3318,7 @@ mod tests {
             token: "sentinel-devserver-token".into(),
             name: "test".into(),
             gateway: Some(Box::new(gw)),
+            devserver_version: None,
         };
         let debug = format!("{response:?} {conn:?}");
         for secret in [
@@ -3917,6 +4103,7 @@ mod tests {
             token: "dt".into(),
             name: "box".into(),
             gateway: None,
+            devserver_version: None,
         };
         // Off (registered-but-unmounted): token:"" ⇒ empty URL.
         let off = WorkspaceEntry {
@@ -3962,6 +4149,7 @@ mod tests {
                 "https://alice--aaaaaaaaaaaa.p1.proxy.chan.app".into(),
                 "pat".into(),
             ))),
+            devserver_version: None,
         };
         let row = row_from_launcher(
             &conn,
@@ -4033,6 +4221,7 @@ mod tests {
             token: String::new(),
             name: "alice".into(),
             gateway: Some(Box::new(gateway)),
+            devserver_version: None,
         }
     }
 
@@ -4165,6 +4354,7 @@ mod tests {
                 token: "raw-token".into(),
                 name: "raw".into(),
                 gateway: None,
+                devserver_version: None,
             }
         }
 
@@ -6092,6 +6282,7 @@ mod tests {
             token: "raw-token".into(),
             name: "raw".into(),
             gateway: None,
+            devserver_version: None,
         };
 
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -6323,6 +6514,7 @@ mod tests {
             token: "test".into(),
             name: "test".into(),
             gateway: None,
+            devserver_version: None,
         };
         let mut gateway = direct.clone();
         gateway.gateway = Some(Box::new(GatewayConn::new(
@@ -6649,6 +6841,7 @@ mod tests {
             token: "t".into(),
             name: "local".into(),
             gateway: None,
+            devserver_version: None,
         };
         assert_eq!(gateway_session_refresh_delay(&loopback), None);
         assert_eq!(cached_gateway_cookie_header(&loopback), None);
@@ -6891,6 +7084,7 @@ mod tests {
             token: String::new(),
             name: "box".into(),
             gateway: None,
+            devserver_version: None,
         };
         let record = window_row("w-1", "/notes-1a2b3c", "tok_tenant");
         let url = window_navigation_url(&conn, &record)
@@ -6995,6 +7189,7 @@ mod tests {
                 token: "tok".into(),
                 name: "box".into(),
                 gateway: None,
+                devserver_version: None,
             },
         );
         assert!(conns.is_connected("ds1"));
@@ -7018,6 +7213,7 @@ mod tests {
                 token: "tok".into(),
                 name: "box".into(),
                 gateway: None,
+                devserver_version: None,
             },
         );
         let age = conns.registered_elapsed("ds1").expect("registered");
@@ -7090,5 +7286,253 @@ mod tests {
                 "expected non-loopback gateway host: {host:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn discard_library_window_with_policy_enforces_preflight_and_query_vs_bare_delete() {
+        use axum::http::{Method, StatusCode};
+        use chan_server::{CloseOpPolicy, CloseOutcome};
+
+        // InteractiveCheckTerminals: live-terminals preflight blocks on >0 and null,
+        // maps 404 to NotFound without sending DELETE, and passes ?if_no_live_terminals=true
+        // on DELETE handling 409, 204, and 404.
+        let server = MockManagementServer::start(vec![
+            mock_response(StatusCode::OK, r#"{"count":2}"#),
+            mock_response(StatusCode::OK, r#"{"count":null}"#),
+            mock_response(StatusCode::NOT_FOUND, r#"{"error":"window not found"}"#),
+            mock_response(StatusCode::OK, r#"{"count":0}"#),
+            mock_response(
+                StatusCode::CONFLICT,
+                r#"{"error":"window w-1 has 1 live terminal session(s); re-run with --force to remove them","code":"live_terminals","active_terminals":1}"#,
+            ),
+            mock_response(StatusCode::OK, r#"{"count":0}"#),
+            mock_response(StatusCode::NO_CONTENT, ""),
+            mock_response(StatusCode::OK, r#"{"count":0}"#),
+            mock_response(StatusCode::NOT_FOUND, r#"{"error":"window not found"}"#),
+            // ForceDrainOnly: bare DELETE -> 204 and 404.
+            mock_response(StatusCode::NO_CONTENT, ""),
+            mock_response(StatusCode::NOT_FOUND, r#"{"error":"window not found"}"#),
+            // InteractiveAllowTerminals: bare DELETE -> 204.
+            mock_response(StatusCode::NO_CONTENT, ""),
+        ])
+        .await;
+        let conn = server.raw_conn();
+
+        let err_live = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_live.contains("2 live terminal") && err_live.contains("--force"),
+            "unexpected live error: {err_live}"
+        );
+
+        let err_null = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_null.contains("--force"),
+            "unexpected null count error: {err_null}"
+        );
+
+        let missing_preflight = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .expect("404 preflight maps to NotFound");
+        assert_eq!(missing_preflight, CloseOutcome::NotFound);
+
+        let err_conflict = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err_conflict.contains("1 live terminal") && err_conflict.contains("--force"),
+            "unexpected 409 error: {err_conflict}"
+        );
+
+        let removed = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .expect("204 maps to Removed");
+        assert_eq!(removed, CloseOutcome::Removed);
+
+        let missing_delete = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .expect("404 DELETE maps to NotFound");
+        assert_eq!(missing_delete, CloseOutcome::NotFound);
+
+        let forced_removed =
+            discard_library_window_with_policy(&conn, "w-1", CloseOpPolicy::ForceDrainOnly)
+                .await
+                .expect("force 204");
+        assert_eq!(forced_removed, CloseOutcome::Removed);
+
+        let forced_missing =
+            discard_library_window_with_policy(&conn, "w-1", CloseOpPolicy::ForceDrainOnly)
+                .await
+                .expect("force 404");
+        assert_eq!(forced_missing, CloseOutcome::NotFound);
+
+        let allowed_removed = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveAllowTerminals,
+        )
+        .await
+        .expect("allow-terminals 204");
+        assert_eq!(allowed_removed, CloseOutcome::Removed);
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 12);
+        assert_raw_request(
+            &requests[0],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[1],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[2],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[3],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[4],
+            Method::DELETE,
+            "/api/library/windows/w-1?if_no_live_terminals=true",
+            None,
+        );
+        assert_raw_request(
+            &requests[5],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[6],
+            Method::DELETE,
+            "/api/library/windows/w-1?if_no_live_terminals=true",
+            None,
+        );
+        assert_raw_request(
+            &requests[7],
+            Method::GET,
+            "/api/library/windows/w-1/live-terminals",
+            None,
+        );
+        assert_raw_request(
+            &requests[8],
+            Method::DELETE,
+            "/api/library/windows/w-1?if_no_live_terminals=true",
+            None,
+        );
+        assert_raw_request(
+            &requests[9],
+            Method::DELETE,
+            "/api/library/windows/w-1",
+            None,
+        );
+        assert_raw_request(
+            &requests[10],
+            Method::DELETE,
+            "/api/library/windows/w-1",
+            None,
+        );
+        assert_raw_request(
+            &requests[11],
+            Method::DELETE,
+            "/api/library/windows/w-1",
+            None,
+        );
+        server.assert_responses_drained();
+    }
+
+    #[tokio::test]
+    async fn fetch_gateway_build_info_version_reads_version_and_fails_softly() {
+        use axum::http::{Method, StatusCode};
+
+        let server = MockManagementServer::start(vec![
+            mock_response(StatusCode::OK, r#"{"version":"0.139.0","build":"git-abc"}"#),
+            mock_response(StatusCode::INTERNAL_SERVER_ERROR, "boom"),
+            mock_response(StatusCode::OK, "not json"),
+        ])
+        .await;
+        let gw_conn = server.gateway_conn();
+        let raw_conn = server.raw_conn();
+
+        assert_eq!(
+            fetch_gateway_build_info_version(&raw_conn, "/terminal").await,
+            None,
+            "direct connections do not probe gateway build-info"
+        );
+        assert_eq!(
+            fetch_gateway_build_info_version(&gw_conn, "/terminal")
+                .await
+                .as_deref(),
+            Some("0.139.0")
+        );
+        assert_eq!(
+            fetch_gateway_build_info_version(&gw_conn, "workspace-1").await,
+            None
+        );
+        assert_eq!(
+            fetch_gateway_build_info_version(&gw_conn, "/terminal/").await,
+            None
+        );
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, Method::GET);
+        assert_eq!(requests[0].path, "/terminal/api/build-info");
+        assert_eq!(requests[1].path, "/workspace-1/api/build-info");
+        assert_eq!(requests[2].path, "/terminal/api/build-info");
+        server.assert_responses_drained();
+
+        let conns = DevserverConns::default();
+        let origin = conn_base_origin(&gw_conn);
+        conns.set("gw-ds".into(), gw_conn);
+        assert!(!conns.set_devserver_version_if_origin(
+            "gw-ds",
+            "https://other.example",
+            "0.139.0".into(),
+        ));
+        assert_eq!(conns.get("gw-ds").unwrap().devserver_version, None);
+        assert!(conns.set_devserver_version_if_origin("gw-ds", &origin, "0.139.0".into(),));
+        assert_eq!(
+            conns.get("gw-ds").unwrap().devserver_version.as_deref(),
+            Some("0.139.0")
+        );
     }
 }

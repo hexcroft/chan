@@ -27,10 +27,9 @@
 //! platform-agnostic.
 //!
 //! `confirm` is callback-shaped: the result callback runs on the main thread.
-//! On macOS the modal is scheduled via `run_on_main_thread`, so it fires on a
-//! fresh main-loop turn (after the calling window-close handler unwinds), which
-//! keeps the close path non-blocking and leaves the bury / destroy / hide side
-//! effects on the main thread.
+//! On macOS modals dispatch via GCD's main queue so they fire on a fresh
+//! main-loop turn outside tao's callback lock, keeping close and termination
+//! handlers non-blocking and deadlock-free.
 
 use tauri::AppHandle;
 
@@ -55,13 +54,17 @@ pub(crate) fn confirm(
 ) {
     #[cfg(target_os = "macos")]
     {
+        let _ = app;
         let title = title.to_owned();
         let message = message.to_owned();
         let default_label = default_label.to_owned();
         let secondary_label = secondary_label.to_owned();
-        let scheduled = app.run_on_main_thread(move || {
-            let mtm = MainThreadMarker::new()
-                .expect("run_on_main_thread closure must execute on the main thread");
+        crate::macos_terminate::macos_dispatch_main_async(move || {
+            let Some(mtm) = MainThreadMarker::new() else {
+                tracing::warn!("native confirm dialog did not run on the main thread");
+                on_result(false);
+                return;
+            };
             let chose_default = run_native_alert(
                 mtm,
                 &title,
@@ -71,12 +74,6 @@ pub(crate) fn confirm(
             );
             on_result(chose_default);
         });
-        if let Err(e) = scheduled {
-            // Scheduling failed: the callback never runs, so `on_result` is
-            // never called with either choice and this warning is the only
-            // record of the failure.
-            tracing::warn!(error = %e, "scheduling native confirm dialog failed");
-        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -105,11 +102,16 @@ pub(crate) fn close_window(
 ) {
     #[cfg(target_os = "macos")]
     {
+        let _ = app;
         let message = message.to_owned();
-        let scheduled = app.run_on_main_thread(move || {
+        crate::macos_terminate::macos_dispatch_main_async(move || {
             use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn, NSApplication};
             use objc2_foundation::NSString;
-            let mtm = MainThreadMarker::new().expect("native close runs on the main thread");
+            let Some(mtm) = MainThreadMarker::new() else {
+                tracing::warn!("native close question did not run on the main thread");
+                on_result(false);
+                return;
+            };
             let alert = NSAlert::new(mtm);
             alert.setMessageText(&NSString::from_str(CLOSE_WINDOW_TITLE));
             alert.setInformativeText(&NSString::from_str(&message));
@@ -126,9 +128,6 @@ pub(crate) fn close_window(
             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
             on_result(alert.runModal() == NSAlertSecondButtonReturn);
         });
-        if let Err(error) = scheduled {
-            tracing::warn!(%error, "scheduling native close question failed");
-        }
     }
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
@@ -310,6 +309,485 @@ fn run_native_alert(
     response == NSAlertFirstButtonReturn
 }
 
+const UNCONFIRMED_KEEP_EDITING: &str = "Keep editing";
+const UNCONFIRMED_KEEP_ON_DEVICE: &str = "Keep on this device and close";
+const UNCONFIRMED_CLOSE_WITHOUT_EDITS: &str = "Close without these edits";
+
+#[cfg(any(target_os = "macos", test))]
+const SIGNIFICANT_MODIFIER_MASK: usize = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+#[cfg(any(target_os = "macos", test))]
+const COMMAND_MODIFIER_FLAG: usize = 1 << 20;
+
+/// User choice from the native unconfirmed-edits prompt. Any dismissal, Escape,
+/// or platform failure maps to [`KeepEditing`](Self::KeepEditing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnconfirmedCloseChoice {
+    KeepEditing,
+    KeepOnDeviceAndClose,
+    CloseWithoutEdits,
+}
+
+/// Whether a macOS key equivalent cancels a modal alert back to the safe
+/// default button: Escape (`key_code == 53` or `"\u{1b}"`) or `Cmd+.`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_alert_cancel_key_equivalent(
+    chars: &str,
+    key_code: u16,
+    command_modifier: bool,
+) -> bool {
+    key_code == 53 || chars == "\u{1b}" || (command_modifier && chars == ".")
+}
+
+/// Filter `NSEvent` modifier flags down to `Shift | Control | Option | Command`
+/// so lock/function/numpad bits do not defeat Escape or `Cmd+.` while extra
+/// modifiers (`Shift+Escape`, `Option+Cmd+.`) are rejected.
+#[cfg(any(target_os = "macos", test))]
+fn is_alert_cancel_key_event(key_code: u16, chars: Option<&str>, modifier_flags: usize) -> bool {
+    let mods = modifier_flags & SIGNIFICANT_MODIFIER_MASK;
+    let chars_str = chars.unwrap_or("");
+    if mods == 0 {
+        is_alert_cancel_key_equivalent(chars_str, key_code, false)
+    } else if mods == COMMAND_MODIFIER_FLAG {
+        chars_str == "." && is_alert_cancel_key_equivalent(chars_str, key_code, true)
+    } else {
+        false
+    }
+}
+
+#[cfg_attr(
+    not(any(
+        target_os = "macos",
+        windows,
+        target_os = "linux",
+        target_os = "freebsd"
+    )),
+    allow(dead_code)
+)]
+fn resolve_discard_label(confirm_label: &str) -> &str {
+    if confirm_label.trim().is_empty() {
+        UNCONFIRMED_CLOSE_WITHOUT_EDITS
+    } else {
+        confirm_label
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn map_macos_alert_response(
+    response: isize,
+    button_map: &[(isize, UnconfirmedCloseChoice)],
+) -> UnconfirmedCloseChoice {
+    button_map
+        .iter()
+        .find_map(|(code, choice)| (*code == response).then_some(*choice))
+        .unwrap_or(UnconfirmedCloseChoice::KeepEditing)
+}
+
+#[cfg(any(windows, test))]
+fn map_custom_button_choice(
+    clicked_label: Option<&str>,
+    can_keep_on_device: bool,
+    discard_label: &str,
+) -> UnconfirmedCloseChoice {
+    match clicked_label {
+        Some(label) if label == UNCONFIRMED_KEEP_EDITING => UnconfirmedCloseChoice::KeepEditing,
+        Some(label) if can_keep_on_device && label == UNCONFIRMED_KEEP_ON_DEVICE => {
+            UnconfirmedCloseChoice::KeepOnDeviceAndClose
+        }
+        Some(label) if label == discard_label => UnconfirmedCloseChoice::CloseWithoutEdits,
+        _ => UnconfirmedCloseChoice::KeepEditing,
+    }
+}
+
+/// Show the native unconfirmed-edits prompt synchronously and return the user's
+/// choice. Always fails closed to [`UnconfirmedCloseChoice::KeepEditing`] on
+/// Escape, window dismissal, or platform dispatch error.
+///
+/// Offers `"Keep editing"` (default / Return / Escape), `"Keep on this device
+/// and close"` only when `can_keep_on_device` is true, and `confirm_label`
+/// (falling back to `"Close without these edits"` when blank).
+pub(crate) fn quit_unconfirmed_edits(
+    parent: Option<&tauri::WebviewWindow>,
+    title: &str,
+    message: &str,
+    can_keep_on_device: bool,
+    confirm_label: &str,
+) -> UnconfirmedCloseChoice {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = parent;
+        let discard_label = resolve_discard_label(confirm_label);
+        if let Some(mtm) = MainThreadMarker::new() {
+            return run_unconfirmed_alert(mtm, title, message, can_keep_on_device, discard_label);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let title = title.to_owned();
+        let message = message.to_owned();
+        let discard_label = discard_label.to_owned();
+        crate::macos_terminate::macos_dispatch_main_async(move || {
+            let choice = MainThreadMarker::new()
+                .map(|mtm| {
+                    run_unconfirmed_alert(mtm, &title, &message, can_keep_on_device, &discard_label)
+                })
+                .unwrap_or(UnconfirmedCloseChoice::KeepEditing);
+            let _ = tx.send(choice);
+        });
+        rx.recv().unwrap_or(UnconfirmedCloseChoice::KeepEditing)
+    }
+    #[cfg(windows)]
+    {
+        let discard_label = resolve_discard_label(confirm_label);
+        let buttons = if can_keep_on_device {
+            rfd::MessageButtons::YesNoCancelCustom(
+                UNCONFIRMED_KEEP_EDITING.to_owned(),
+                UNCONFIRMED_KEEP_ON_DEVICE.to_owned(),
+                discard_label.to_owned(),
+            )
+        } else {
+            rfd::MessageButtons::OkCancelCustom(
+                UNCONFIRMED_KEEP_EDITING.to_owned(),
+                discard_label.to_owned(),
+            )
+        };
+        let mut dialog = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(title)
+            .set_description(message)
+            .set_buttons(buttons);
+        if let Some(parent) = parent {
+            dialog = dialog.set_parent(parent);
+        }
+        let result = dialog.show();
+        let clicked = match &result {
+            rfd::MessageDialogResult::Custom(label) => Some(label.as_str()),
+            _ => None,
+        };
+        map_custom_button_choice(clicked, can_keep_on_device, discard_label)
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use gtk::prelude::*;
+
+        if !gtk::is_initialized() {
+            return UnconfirmedCloseChoice::KeepEditing;
+        }
+        let discard_label = resolve_discard_label(confirm_label);
+        if gtk::is_initialized_main_thread() {
+            let parent_gtk = parent.and_then(|window| window.gtk_window().ok());
+            let (dialog, keep) = build_gtk_unconfirmed_dialog(
+                parent_gtk
+                    .as_ref()
+                    .map(|window| window.upcast_ref::<gtk::Window>()),
+                title,
+                message,
+                can_keep_on_device,
+                discard_label,
+            );
+            dialog.show_all();
+            keep.grab_focus();
+            dialog.present();
+            let outcome = map_gtk_unconfirmed_response(dialog.run(), can_keep_on_device);
+            if outcome.destroy_dialog {
+                // SAFETY: `dialog.run()` has returned and `dialog` is not
+                // accessed again after destruction.
+                unsafe {
+                    dialog.destroy();
+                }
+            }
+            return outcome.choice;
+        }
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let parent_window = parent.cloned();
+        let dispatch_window = parent_window.clone();
+        let title = title.to_owned();
+        let message = message.to_owned();
+        let discard_label = discard_label.to_owned();
+        let show_on_main = move || {
+            let parent_gtk = parent_window
+                .as_ref()
+                .and_then(|window| window.gtk_window().ok());
+            let (dialog, keep) = build_gtk_unconfirmed_dialog(
+                parent_gtk
+                    .as_ref()
+                    .map(|window| window.upcast_ref::<gtk::Window>()),
+                &title,
+                &message,
+                can_keep_on_device,
+                &discard_label,
+            );
+            let pending = Rc::new(RefCell::new(Some(tx)));
+
+            let pending_for_response = Rc::clone(&pending);
+            dialog.connect_response(move |dialog, response| {
+                if let Some((outcome, tx)) = take_gtk_unconfirmed_response(
+                    &pending_for_response,
+                    response,
+                    can_keep_on_device,
+                ) {
+                    if outcome.destroy_dialog {
+                        // SAFETY: GTK's async dialog pattern; `pending` is
+                        // already drained with its `RefMut` dropped so
+                        // `connect_destroy` is a no-op and `dialog` is not
+                        // accessed again after destruction.
+                        unsafe {
+                            dialog.destroy();
+                        }
+                    }
+                    let _ = tx.send(outcome.choice);
+                }
+            });
+
+            let pending_for_destroy = pending;
+            dialog.connect_destroy(move |_| {
+                if let Some(tx) = take_gtk_unconfirmed_destroy(&pending_for_destroy) {
+                    let _ = tx.send(UnconfirmedCloseChoice::KeepEditing);
+                }
+            });
+
+            dialog.show_all();
+            keep.grab_focus();
+            dialog.present();
+        };
+
+        if let Some(window) = dispatch_window {
+            if let Err(error) = window.run_on_main_thread(show_on_main) {
+                tracing::warn!(%error, "scheduling native unconfirmed-edits dialog failed");
+                return UnconfirmedCloseChoice::KeepEditing;
+            }
+        } else {
+            gtk::glib::MainContext::default().invoke(show_on_main);
+        }
+        rx.recv().unwrap_or(UnconfirmedCloseChoice::KeepEditing)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        windows,
+        target_os = "linux",
+        target_os = "freebsd"
+    )))]
+    {
+        let _ = (parent, title, message, can_keep_on_device, confirm_label);
+        UnconfirmedCloseChoice::KeepEditing
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GtkUnconfirmedOutcome {
+    choice: UnconfirmedCloseChoice,
+    destroy_dialog: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn map_gtk_unconfirmed_response(
+    response: gtk::ResponseType,
+    can_keep_on_device: bool,
+) -> GtkUnconfirmedOutcome {
+    let choice = match response {
+        gtk::ResponseType::Other(1) if can_keep_on_device => {
+            UnconfirmedCloseChoice::KeepOnDeviceAndClose
+        }
+        gtk::ResponseType::Reject => UnconfirmedCloseChoice::CloseWithoutEdits,
+        _ => UnconfirmedCloseChoice::KeepEditing,
+    };
+    GtkUnconfirmedOutcome {
+        choice,
+        destroy_dialog: response != gtk::ResponseType::DeleteEvent,
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn take_gtk_unconfirmed_response<F>(
+    pending: &std::cell::RefCell<Option<F>>,
+    response: gtk::ResponseType,
+    can_keep_on_device: bool,
+) -> Option<(GtkUnconfirmedOutcome, F)> {
+    let cb = pending.borrow_mut().take()?;
+    Some((
+        map_gtk_unconfirmed_response(response, can_keep_on_device),
+        cb,
+    ))
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn take_gtk_unconfirmed_destroy<F>(pending: &std::cell::RefCell<Option<F>>) -> Option<F> {
+    pending.borrow_mut().take()
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn build_gtk_unconfirmed_dialog(
+    parent: Option<&gtk::Window>,
+    title: &str,
+    message: &str,
+    can_keep_on_device: bool,
+    discard_label: &str,
+) -> (gtk::MessageDialog, gtk::Widget) {
+    use gtk::prelude::*;
+
+    let dialog = gtk::MessageDialog::new(
+        parent,
+        gtk::DialogFlags::MODAL,
+        gtk::MessageType::Warning,
+        gtk::ButtonsType::None,
+        title,
+    );
+    dialog.set_title(title);
+    dialog.set_secondary_text(Some(message));
+    if let Some(accessible) = dialog.accessible() {
+        // Override GtkMessageDialog's stock level name ("Warning") so AT-SPI
+        // reports the actual dialog title.
+        accessible.set_name(title);
+    }
+    let keep = dialog.add_button(UNCONFIRMED_KEEP_EDITING, gtk::ResponseType::Yes);
+    if can_keep_on_device {
+        dialog.add_button(UNCONFIRMED_KEEP_ON_DEVICE, gtk::ResponseType::Other(1));
+    }
+    dialog.add_button(discard_label, gtk::ResponseType::Reject);
+    dialog.set_default_response(gtk::ResponseType::Yes);
+    dialog.set_position(gtk::WindowPosition::Center);
+    (dialog, keep)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_cancel_key {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+    use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{NSAlertFirstButtonReturn, NSApplication, NSResponder, NSView};
+    use objc2_foundation::NSString;
+
+    use super::is_alert_cancel_key_event;
+
+    define_class!(
+        // SAFETY: NSView subclassing requires main-thread-only access
+        // (enforced via MainThreadOnly); this view holds no ivars and
+        // implements no Drop.
+        #[unsafe(super(NSView, NSResponder, NSObject))]
+        #[thread_kind = MainThreadOnly]
+        pub(super) struct AlertCancelKeyView;
+
+        unsafe impl NSObjectProtocol for AlertCancelKeyView {}
+
+        impl AlertCancelKeyView {
+            /// Intercept Escape and Cmd+. on the alert window so cancelling a
+            /// 2- or 3-button alert always returns the safe first button
+            /// instead of triggering a destructive button.
+            #[unsafe(method(performKeyEquivalent:))]
+            fn perform_key_equivalent(&self, event: *mut AnyObject) -> bool {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if !event.is_null() {
+                        // SAFETY: AppKit supplies a live NSEvent pointer to
+                        // performKeyEquivalent:; these selectors are standard
+                        // read-only NSEvent properties.
+                        let (key_code, flags, chars): (u16, usize, Option<Retained<NSString>>) =
+                            unsafe {
+                                let event_ref = &*event;
+                                let key_code: u16 = msg_send![event_ref, keyCode];
+                                let flags: usize = msg_send![event_ref, modifierFlags];
+                                let chars: Option<Retained<NSString>> =
+                                    msg_send![event_ref, charactersIgnoringModifiers];
+                                (key_code, flags, chars)
+                            };
+                        let chars_string = chars.as_ref().map(|s| s.to_string());
+                        if is_alert_cancel_key_event(key_code, chars_string.as_deref(), flags) {
+                            if let Some(mtm) = MainThreadMarker::new() {
+                                NSApplication::sharedApplication(mtm)
+                                    .stopModalWithCode(NSAlertFirstButtonReturn);
+                            }
+                            return true;
+                        }
+                    }
+                    // SAFETY: NSView implements performKeyEquivalent: with the
+                    // same NSEvent pointer argument and BOOL return value.
+                    unsafe { msg_send![super(self), performKeyEquivalent: event] }
+                }))
+                .unwrap_or(false)
+            }
+        }
+    );
+
+    impl AlertCancelKeyView {
+        pub(super) fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(());
+            // SAFETY: NSView inherits `init` from NSResponder/NSObject,
+            // creating a zero-sized view without adding NSGeometry features.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_unconfirmed_alert(
+    mtm: MainThreadMarker,
+    title: &str,
+    message: &str,
+    can_keep_on_device: bool,
+    discard_label: &str,
+) -> UnconfirmedCloseChoice {
+    use objc2_app_kit::{
+        NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
+        NSAlertThirdButtonReturn, NSApplication, NSView,
+    };
+    use objc2_foundation::NSString;
+
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(message));
+    alert.setAlertStyle(NSAlertStyle::Warning);
+
+    let mut button_map = Vec::with_capacity(3);
+    let keep_btn = alert.addButtonWithTitle(&NSString::from_str(UNCONFIRMED_KEEP_EDITING));
+    keep_btn.setKeyEquivalent(&NSString::from_str("\r"));
+    button_map.push((
+        NSAlertFirstButtonReturn,
+        UnconfirmedCloseChoice::KeepEditing,
+    ));
+
+    if can_keep_on_device {
+        let keep_device_btn =
+            alert.addButtonWithTitle(&NSString::from_str(UNCONFIRMED_KEEP_ON_DEVICE));
+        keep_device_btn.setKeyEquivalent(&NSString::from_str(""));
+        button_map.push((
+            NSAlertSecondButtonReturn,
+            UnconfirmedCloseChoice::KeepOnDeviceAndClose,
+        ));
+
+        let discard_btn = alert.addButtonWithTitle(&NSString::from_str(discard_label));
+        discard_btn.setKeyEquivalent(&NSString::from_str(""));
+        discard_btn.setHasDestructiveAction(true);
+        button_map.push((
+            NSAlertThirdButtonReturn,
+            UnconfirmedCloseChoice::CloseWithoutEdits,
+        ));
+    } else {
+        let discard_btn = alert.addButtonWithTitle(&NSString::from_str(discard_label));
+        discard_btn.setKeyEquivalent(&NSString::from_str(""));
+        discard_btn.setHasDestructiveAction(true);
+        button_map.push((
+            NSAlertSecondButtonReturn,
+            UnconfirmedCloseChoice::CloseWithoutEdits,
+        ));
+    }
+
+    // Lay out the alert before attaching the zero-sized cancel-key view so the
+    // alert's window and content view exist without adding extra vertical space.
+    alert.layout();
+    let cancel_view = macos_cancel_key::AlertCancelKeyView::new(mtm);
+    if let Some(content_view) = alert.window().contentView() {
+        let subview: &NSView = &cancel_view;
+        content_view.addSubview(subview);
+    }
+
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+
+    let response = alert.runModal();
+    map_macos_alert_response(response, &button_map)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -455,5 +933,241 @@ mod tests {
             None
         );
         assert_eq!(take_gtk_close_destroy(&destroy_pending), None);
+    }
+
+    #[test]
+    fn alert_cancel_key_equivalent_matches_escape_and_cmd_dot() {
+        use super::is_alert_cancel_key_equivalent;
+
+        assert!(is_alert_cancel_key_equivalent("", 53, false));
+        assert!(is_alert_cancel_key_equivalent("\u{1b}", 53, false));
+        assert!(is_alert_cancel_key_equivalent("\u{1b}", 0, false));
+        assert!(is_alert_cancel_key_equivalent(".", 47, true));
+
+        assert!(!is_alert_cancel_key_equivalent(".", 47, false));
+        assert!(!is_alert_cancel_key_equivalent("a", 0, false));
+        assert!(!is_alert_cancel_key_equivalent("\r", 36, false));
+        assert!(!is_alert_cancel_key_equivalent("q", 12, true));
+    }
+
+    #[test]
+    fn alert_cancel_key_event_ignores_lock_keys_and_rejects_extra_modifiers() {
+        use super::{is_alert_cancel_key_event, COMMAND_MODIFIER_FLAG};
+
+        const CAPS_LOCK: usize = 1 << 16;
+        const SHIFT: usize = 1 << 17;
+        const CONTROL: usize = 1 << 18;
+        const OPTION: usize = 1 << 19;
+        const NUMERIC_PAD: usize = 1 << 21;
+        const FUNCTION: usize = 1 << 23;
+        const DEVICE_BITS: usize = 0x0100;
+
+        assert!(is_alert_cancel_key_event(53, Some("\u{1b}"), 0));
+        assert!(is_alert_cancel_key_event(
+            53,
+            None,
+            CAPS_LOCK | NUMERIC_PAD | FUNCTION | DEVICE_BITS
+        ));
+        assert!(is_alert_cancel_key_event(
+            47,
+            Some("."),
+            COMMAND_MODIFIER_FLAG | CAPS_LOCK | NUMERIC_PAD | FUNCTION | DEVICE_BITS
+        ));
+
+        assert!(!is_alert_cancel_key_event(53, Some("\u{1b}"), SHIFT));
+        assert!(!is_alert_cancel_key_event(53, Some("\u{1b}"), CONTROL));
+        assert!(!is_alert_cancel_key_event(53, Some("\u{1b}"), OPTION));
+        assert!(!is_alert_cancel_key_event(
+            53,
+            Some("\u{1b}"),
+            COMMAND_MODIFIER_FLAG
+        ));
+        assert!(!is_alert_cancel_key_event(
+            47,
+            Some("."),
+            COMMAND_MODIFIER_FLAG | OPTION
+        ));
+        assert!(!is_alert_cancel_key_event(
+            47,
+            Some("."),
+            COMMAND_MODIFIER_FLAG | SHIFT
+        ));
+        assert!(!is_alert_cancel_key_event(47, Some("."), 0));
+    }
+
+    #[test]
+    fn macos_alert_response_mapping_fails_safe_for_unknown_codes() {
+        use super::{map_macos_alert_response, UnconfirmedCloseChoice};
+
+        let three_buttons = [
+            (1000, UnconfirmedCloseChoice::KeepEditing),
+            (1001, UnconfirmedCloseChoice::KeepOnDeviceAndClose),
+            (1002, UnconfirmedCloseChoice::CloseWithoutEdits),
+        ];
+        assert_eq!(
+            map_macos_alert_response(1000, &three_buttons),
+            UnconfirmedCloseChoice::KeepEditing
+        );
+        assert_eq!(
+            map_macos_alert_response(1001, &three_buttons),
+            UnconfirmedCloseChoice::KeepOnDeviceAndClose
+        );
+        assert_eq!(
+            map_macos_alert_response(1002, &three_buttons),
+            UnconfirmedCloseChoice::CloseWithoutEdits
+        );
+        for safe in [0, -1, -1000, -1001, 1003] {
+            assert_eq!(
+                map_macos_alert_response(safe, &three_buttons),
+                UnconfirmedCloseChoice::KeepEditing
+            );
+        }
+
+        let two_buttons = [
+            (1000, UnconfirmedCloseChoice::KeepEditing),
+            (1001, UnconfirmedCloseChoice::CloseWithoutEdits),
+        ];
+        assert_eq!(
+            map_macos_alert_response(1001, &two_buttons),
+            UnconfirmedCloseChoice::CloseWithoutEdits
+        );
+        assert_eq!(
+            map_macos_alert_response(1002, &two_buttons),
+            UnconfirmedCloseChoice::KeepEditing
+        );
+    }
+
+    #[test]
+    fn custom_button_response_mapping_fails_safe_on_cancel_and_mismatches() {
+        use super::{
+            map_custom_button_choice, resolve_discard_label, UnconfirmedCloseChoice,
+            UNCONFIRMED_CLOSE_WITHOUT_EDITS, UNCONFIRMED_KEEP_EDITING, UNCONFIRMED_KEEP_ON_DEVICE,
+        };
+
+        assert_eq!(resolve_discard_label("  "), UNCONFIRMED_CLOSE_WITHOUT_EDITS);
+        assert_eq!(
+            resolve_discard_label("Quit without these edits"),
+            "Quit without these edits"
+        );
+
+        let discard = "Close without these edits";
+        assert_eq!(
+            map_custom_button_choice(Some(UNCONFIRMED_KEEP_EDITING), true, discard),
+            UnconfirmedCloseChoice::KeepEditing
+        );
+        assert_eq!(
+            map_custom_button_choice(Some(UNCONFIRMED_KEEP_ON_DEVICE), true, discard),
+            UnconfirmedCloseChoice::KeepOnDeviceAndClose
+        );
+        assert_eq!(
+            map_custom_button_choice(Some(discard), true, discard),
+            UnconfirmedCloseChoice::CloseWithoutEdits
+        );
+        assert_eq!(
+            map_custom_button_choice(None, true, discard),
+            UnconfirmedCloseChoice::KeepEditing
+        );
+        assert_eq!(
+            map_custom_button_choice(Some("Unexpected"), true, discard),
+            UnconfirmedCloseChoice::KeepEditing
+        );
+
+        // When keep-on-device is disabled, its button label must never select KeepOnDeviceAndClose.
+        assert_eq!(
+            map_custom_button_choice(Some(UNCONFIRMED_KEEP_ON_DEVICE), false, discard),
+            UnconfirmedCloseChoice::KeepEditing
+        );
+        assert_eq!(
+            map_custom_button_choice(Some(discard), false, discard),
+            UnconfirmedCloseChoice::CloseWithoutEdits
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn gtk_unconfirmed_response_matrix_and_once_semantics() {
+        use std::cell::RefCell;
+
+        use super::{
+            take_gtk_unconfirmed_destroy, take_gtk_unconfirmed_response, GtkUnconfirmedOutcome,
+            UnconfirmedCloseChoice,
+        };
+
+        let pending = RefCell::new(Some("keep-device"));
+        assert_eq!(
+            take_gtk_unconfirmed_response(&pending, gtk::ResponseType::Other(1), true),
+            Some((
+                GtkUnconfirmedOutcome {
+                    choice: UnconfirmedCloseChoice::KeepOnDeviceAndClose,
+                    destroy_dialog: true,
+                },
+                "keep-device"
+            ))
+        );
+        assert_eq!(
+            take_gtk_unconfirmed_response(&pending, gtk::ResponseType::Reject, true),
+            None
+        );
+        assert_eq!(take_gtk_unconfirmed_destroy(&pending), None);
+
+        // With keep-on-device unavailable, Other(1) must fall back to KeepEditing.
+        let pending = RefCell::new(Some("no-keep"));
+        assert_eq!(
+            take_gtk_unconfirmed_response(&pending, gtk::ResponseType::Other(1), false),
+            Some((
+                GtkUnconfirmedOutcome {
+                    choice: UnconfirmedCloseChoice::KeepEditing,
+                    destroy_dialog: true,
+                },
+                "no-keep"
+            ))
+        );
+
+        let pending = RefCell::new(Some("discard"));
+        assert_eq!(
+            take_gtk_unconfirmed_response(&pending, gtk::ResponseType::Reject, false),
+            Some((
+                GtkUnconfirmedOutcome {
+                    choice: UnconfirmedCloseChoice::CloseWithoutEdits,
+                    destroy_dialog: true,
+                },
+                "discard"
+            ))
+        );
+
+        for safe in [
+            gtk::ResponseType::Yes,
+            gtk::ResponseType::No,
+            gtk::ResponseType::Cancel,
+            gtk::ResponseType::Ok,
+            gtk::ResponseType::Close,
+            gtk::ResponseType::None,
+            gtk::ResponseType::Other(99),
+        ] {
+            let pending = RefCell::new(Some("keep"));
+            assert_eq!(
+                take_gtk_unconfirmed_response(&pending, safe, true),
+                Some((
+                    GtkUnconfirmedOutcome {
+                        choice: UnconfirmedCloseChoice::KeepEditing,
+                        destroy_dialog: true,
+                    },
+                    "keep"
+                ))
+            );
+        }
+
+        let delete_pending = RefCell::new(Some("delete"));
+        assert_eq!(
+            take_gtk_unconfirmed_response(&delete_pending, gtk::ResponseType::DeleteEvent, true),
+            Some((
+                GtkUnconfirmedOutcome {
+                    choice: UnconfirmedCloseChoice::KeepEditing,
+                    destroy_dialog: false,
+                },
+                "delete"
+            ))
+        );
+        assert_eq!(take_gtk_unconfirmed_destroy(&delete_pending), None);
     }
 }

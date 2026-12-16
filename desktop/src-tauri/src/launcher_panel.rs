@@ -249,6 +249,9 @@ pub(crate) fn emit_event<R: tauri::Runtime, S: serde::Serialize + ?Sized>(
 /// popped up for (`invoked_for`), where the launcher holds the keyboard and no
 /// window reports the focus, else for the focused window, as from a menubar.
 pub(crate) fn toggle_for_menu(app: &AppHandle, invoked_for: Option<&str>) {
+    if app.state::<Arc<AppState>>().is_shutdown_admission_sealed() {
+        return;
+    }
     let focused = app
         .webview_windows()
         .into_iter()
@@ -364,6 +367,29 @@ pub(crate) fn hide(app: &AppHandle, host: &str) {
     spawn_transition(app, host, false);
 }
 
+/// Immediately hide `host`'s launcher on the main thread if it is currently
+/// showing, without waiting for an animated slide transition.
+pub(crate) fn hide_for_host_on_main(app: &AppHandle, host: &str) {
+    if !panel_is_visible(host) {
+        return;
+    }
+    let host_window = app.get_webview_window(host);
+    hide_now(app, host, host_window.as_ref());
+}
+
+/// Immediately hide any covering launcher panel on `host` so an in-page close
+/// prompt or raised window is not occluded by the Computers overlay.
+pub(crate) fn hide_for_host(app: &AppHandle, host: &str) {
+    if !panel_is_visible(host) {
+        return;
+    }
+    let app_for_main = app.clone();
+    let host = host.to_string();
+    let _ = app.run_on_main_thread(move || {
+        hide_for_host_on_main(&app_for_main, &host);
+    });
+}
+
 /// Drop a host's launcher, giving the host its own webview back first. Runs
 /// where the host is hidden in place, so a host shown again shows itself.
 pub(crate) fn close_for_host<R: tauri::Runtime>(app: &AppHandle<R>, host: &str) {
@@ -397,6 +423,39 @@ pub(crate) fn close_for_host<R: tauri::Runtime>(app: &AppHandle<R>, host: &str) 
             layers.borrow_mut().remove(&host);
         });
     });
+}
+
+/// Close every live launcher panel from the main thread by delegating to
+/// [`close_for_host`] so title bar and visibility bookkeeping stay in sync.
+/// On Windows, defensively registers every live launcher WebView2 instance
+/// under the launcher User Data Folder first so flush verification tracks its
+/// browser process.
+pub(crate) fn close_all_on_main<R: tauri::Runtime>(app: &AppHandle<R>) {
+    #[cfg(windows)]
+    {
+        let tracker = Arc::clone(&app.state::<Arc<AppState>>().close_preflight.webview2);
+        LAUNCHERS.with(|launchers| {
+            if let Ok(launchers) = launchers.try_borrow() {
+                for webview in launchers.values() {
+                    crate::close_preflight::webview2_windows::register_wry_webview(
+                        &tracker,
+                        crate::close_preflight::WebView2Udf::Launcher,
+                        webview,
+                    );
+                }
+            }
+        });
+    }
+    let mut hosts: HashSet<String> = LAUNCHERS.with(|launchers| {
+        launchers
+            .try_borrow()
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default()
+    });
+    hosts.extend(set(&VISIBLE).lock().unwrap().iter().cloned());
+    for host in hosts {
+        close_for_host(app, &host);
+    }
 }
 
 /// Forget a destroyed host: its launcher goes with it, and a later window that
@@ -658,6 +717,9 @@ async fn hide_async(app: &AppHandle, host: &str) -> Result<(), String> {
 /// Show a host's launcher over its content and give it the keyboard; `false`
 /// when the host has no launcher to show. Main thread.
 fn show_now(app: &AppHandle, host: &WebviewWindow) -> bool {
+    if app.state::<Arc<AppState>>().is_shutdown_admission_sealed() {
+        return false;
+    }
     let label = host.label().to_string();
     let shown = LAUNCHERS.with(|launchers| {
         let Ok(launchers) = launchers.try_borrow() else {
@@ -1030,6 +1092,9 @@ fn build_panel(
     origin: String,
     loaded_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
 ) -> Result<bool, String> {
+    if app.state::<Arc<AppState>>().is_shutdown_admission_sealed() {
+        return Err("chan-desktop is shutting down".to_string());
+    }
     let label = host.label().to_string();
     let exists = LAUNCHERS.with(|launchers| {
         launchers
@@ -1134,6 +1199,12 @@ fn build_panel(
         park(host, &webview);
         #[cfg(windows)]
         report_focus(app, &label, &webview);
+        #[cfg(windows)]
+        crate::close_preflight::webview2_windows::register_wry_webview(
+            &app.state::<Arc<AppState>>().close_preflight.webview2,
+            crate::close_preflight::WebView2Udf::Launcher,
+            &webview,
+        );
         webview
     };
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1284,7 +1355,111 @@ impl LauncherCommand {
 #[derive(Deserialize)]
 struct IpcMessage {
     id: u64,
+    #[serde(default, rename = "docToken")]
+    doc_token: String,
     cmd: String,
+}
+
+fn settle_ipc_js(doc_token: &str, id: u64, ok: bool, value_json: &str) -> String {
+    let encoded_token = serde_json::to_string(doc_token).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "window.__chanLauncherHost&&window.__chanLauncherHost.settle({encoded_token},{id},{ok},{value_json});"
+    )
+}
+
+fn deliver_settle_on_main<R: tauri::Runtime>(app: &AppHandle<R>, host: &str, js: &str) {
+    #[cfg(test)]
+    if let Some(sink) = app.try_state::<TestLauncherSink>() {
+        (sink.0)(js);
+    }
+    #[cfg(not(test))]
+    let _ = app;
+    LAUNCHERS.with(|launchers| {
+        if let Ok(launchers) = launchers.try_borrow() {
+            if let Some(webview) = launchers.get(host) {
+                let _ = webview.evaluate_script(js);
+            }
+        }
+    });
+}
+
+/// Guarantees an asynchronous launcher RPC settles exact-once on its originating
+/// document token, defaulting to `cancelled` if the task drops or unwinds early.
+struct LauncherReplyGuard<R: tauri::Runtime = tauri::Wry> {
+    app: AppHandle<R>,
+    host_label: String,
+    doc_token: String,
+    id: u64,
+    settled: bool,
+}
+
+impl<R: tauri::Runtime> LauncherReplyGuard<R> {
+    fn new(app: AppHandle<R>, host_label: String, doc_token: String, id: u64) -> Self {
+        Self {
+            app,
+            host_label,
+            doc_token,
+            id,
+            settled: false,
+        }
+    }
+
+    fn settle(&mut self, outcome: crate::close_preflight::UpdateRestartOutcome) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let value_json = serde_json::to_string(&outcome)
+            .unwrap_or_else(|_| "{\"outcome\":\"cancelled\"}".to_string());
+        let js = settle_ipc_js(&self.doc_token, self.id, true, &value_json);
+        let app_for_main = self.app.clone();
+        let host_label = self.host_label.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            deliver_settle_on_main(&app_for_main, &host_label, &js);
+        });
+    }
+}
+
+impl<R: tauri::Runtime> Drop for LauncherReplyGuard<R> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settle(crate::close_preflight::UpdateRestartOutcome::Cancelled);
+        }
+    }
+}
+
+/// Check synchronous preconditions before spawning the async update-restart
+/// shutdown preflight, leaving any staged Windows update untouched until
+/// shutdown commits.
+fn check_update_restart_preconditions(app: &AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if let Some(message) =
+            crate::windows_devserver_daemon_refusal(chan::self_managed_devserver_pid())
+        {
+            return Err(message);
+        }
+        let state = app.state::<Arc<AppState>>();
+        if state.pending_update.lock().unwrap().is_none() {
+            return Err(
+                "no downloaded update is staged; relaunch chan-desktop to check again".to_string(),
+            );
+        }
+        Ok(())
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = app;
+        Err(format!(
+            "desktop self-upgrade is not supported on {}",
+            std::env::consts::OS
+        ))
+    }
 }
 
 fn zoom_panel(host: &str, action: ZoomAction) -> Result<(), String> {
@@ -1319,17 +1494,8 @@ fn handle_ipc(app: &AppHandle, host: &str, body: &str) {
                 Ok(settings) => (true, serde_json::json!(settings)),
                 Err(error) => (false, serde_json::json!(error)),
             };
-            let js = format!(
-                "window.__chanLauncherHost&&window.__chanLauncherHost.settle({},{ok},{value});",
-                message.id
-            );
-            LAUNCHERS.with(|launchers| {
-                if let Ok(launchers) = launchers.try_borrow() {
-                    if let Some(webview) = launchers.get(host) {
-                        let _ = webview.evaluate_script(&js);
-                    }
-                }
-            });
+            let js = settle_ipc_js(&message.doc_token, message.id, ok, &value.to_string());
+            deliver_settle_on_main(app, host, &js);
             return;
         }
         Some(LauncherCommand::RequestAppQuit) => {
@@ -1337,7 +1503,27 @@ fn handle_ipc(app: &AppHandle, host: &str, body: &str) {
             Ok(())
         }
         Some(LauncherCommand::RestartAfterUpdate) => {
-            crate::restart_desktop_after_update(app.clone())
+            if let Err(error) = check_update_restart_preconditions(app) {
+                Err(error)
+            } else {
+                let mut guard = LauncherReplyGuard::new(
+                    app.clone(),
+                    host.to_string(),
+                    message.doc_token,
+                    message.id,
+                );
+                let app_for_restart = app.clone();
+                let (reply_tx, reply_rx) =
+                    tokio::sync::oneshot::channel::<crate::close_preflight::UpdateRestartOutcome>();
+                tauri::async_runtime::spawn(async move {
+                    crate::request_update_restart_from_launcher(app_for_restart, reply_tx);
+                    let outcome = reply_rx
+                        .await
+                        .unwrap_or(crate::close_preflight::UpdateRestartOutcome::Cancelled);
+                    guard.settle(outcome);
+                });
+                return;
+            }
         }
         Some(LauncherCommand::TogglePanel) => {
             hide(app, host);
@@ -1372,17 +1558,8 @@ fn handle_ipc(app: &AppHandle, host: &str, body: &str) {
         Ok(()) => (true, serde_json::Value::Null),
         Err(e) => (false, serde_json::Value::String(e)),
     };
-    let js = format!(
-        "window.__chanLauncherHost&&window.__chanLauncherHost.settle({},{ok},{value});",
-        message.id
-    );
-    LAUNCHERS.with(|launchers| {
-        if let Ok(launchers) = launchers.try_borrow() {
-            if let Some(webview) = launchers.get(host) {
-                let _ = webview.evaluate_script(&js);
-            }
-        }
-    });
+    let js = settle_ipc_js(&message.doc_token, message.id, ok, &value.to_string());
+    deliver_settle_on_main(app, host, &js);
 }
 
 #[cfg(test)]
@@ -2027,7 +2204,7 @@ mod tests {
         );
         assert!(LAUNCHER_IPC_JS.contains("handler({ event, payload });"));
         assert!(LAUNCHER_IPC_JS.contains("window.ipc.postMessage("));
-        assert!(LAUNCHER_IPC_JS.contains("    settle(id, ok, value) {"));
+        assert!(LAUNCHER_IPC_JS.contains("    settle(token, id, ok, value) {"));
     }
 
     #[test]
@@ -2339,5 +2516,77 @@ mod tests {
             !main_prod.contains("devserver-abandon"),
             "main.rs production code must not retain dead devserver-abandon event"
         );
+    }
+
+    #[test]
+    fn settle_ipc_js_json_encodes_doc_token_and_guards_against_injection() {
+        let token = "tok-\"1\";alert(1)\\\n";
+        let js = settle_ipc_js(token, 7, true, "{\"outcome\":\"proceeding\"}");
+        let expected_token = serde_json::to_string(token).unwrap();
+        assert_eq!(
+            js,
+            format!(
+                "window.__chanLauncherHost&&window.__chanLauncherHost.settle({expected_token},7,true,{{\"outcome\":\"proceeding\"}});"
+            )
+        );
+
+        let with_token: IpcMessage = serde_json::from_str(
+            r#"{"id":3,"docToken":"doc-abc","cmd":"restart_desktop_after_update"}"#,
+        )
+        .unwrap();
+        assert_eq!(with_token.id, 3);
+        assert_eq!(with_token.doc_token, "doc-abc");
+        assert_eq!(with_token.cmd, "restart_desktop_after_update");
+
+        let without_token: IpcMessage =
+            serde_json::from_str(r#"{"id":4,"cmd":"request_app_quit"}"#).unwrap();
+        assert_eq!(without_token.id, 4);
+        assert_eq!(without_token.doc_token, "");
+    }
+
+    #[test]
+    fn launcher_reply_guard_settles_exact_once_and_defaults_to_cancelled_on_drop() {
+        let app = tauri::test::mock_app();
+        let (sink_tx, sink_rx) = std::sync::mpsc::channel::<String>();
+        let sink_tx = Mutex::new(sink_tx);
+        app.manage(TestLauncherSink(Arc::new(move |js| {
+            let _ = sink_tx.lock().unwrap().send(js.to_string());
+        })));
+
+        {
+            let mut guard = LauncherReplyGuard::new(
+                app.handle().clone(),
+                "local::w-1".to_string(),
+                "doc-1".to_string(),
+                11,
+            );
+            guard.settle(crate::close_preflight::UpdateRestartOutcome::Busy);
+            // A second settle and the subsequent drop must both be no-ops.
+            guard.settle(crate::close_preflight::UpdateRestartOutcome::Proceeding);
+        }
+        assert_eq!(
+            sink_rx.try_recv(),
+            Ok(settle_ipc_js("doc-1", 11, true, r#"{"outcome":"busy"}"#))
+        );
+        assert!(sink_rx.try_recv().is_err());
+
+        {
+            let _dropped = LauncherReplyGuard::new(
+                app.handle().clone(),
+                "local::w-1".to_string(),
+                "doc-2".to_string(),
+                12,
+            );
+        }
+        assert_eq!(
+            sink_rx.try_recv(),
+            Ok(settle_ipc_js(
+                "doc-2",
+                12,
+                true,
+                r#"{"outcome":"cancelled"}"#
+            ))
+        );
+        assert!(sink_rx.try_recv().is_err());
     }
 }

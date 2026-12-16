@@ -28,6 +28,8 @@ pub enum WatchLoopStop {
     CloseWindows,
     /// Keep ordinary windows for reconnect, closing live tmux windows.
     KeepWindows,
+    /// Stop reconciling and retire pending launches without closing open windows.
+    StopOnly,
 }
 
 /// The composite native-window key. `window_id` is unique only within its minting
@@ -798,7 +800,7 @@ impl WatcherViewState {
         self.buried.lock().unwrap().clone()
     }
 
-    fn suppressed_snapshot(&self) -> HashSet<String> {
+    pub(crate) fn suppressed_snapshot(&self) -> HashSet<String> {
         let mut suppressed = self.buried_snapshot();
         suppressed.extend(self.pending_deletes.labels_snapshot());
         match self.devserver_id.get() {
@@ -917,19 +919,25 @@ pub async fn watch_loop<F, S, C>(
             biased;
             stop = &mut cancel => {
                 view.stop();
-                if stop == WatchLoopStop::KeepWindows {
-                    for record in snapshot.iter().filter(|record| record.tmux.is_some()) {
-                        surface.close(&native_label(record));
+                match stop {
+                    WatchLoopStop::KeepWindows => {
+                        for record in snapshot.iter().filter(|record| record.tmux.is_some()) {
+                            surface.close(&native_label(record));
+                        }
+                        surface.retire(stop);
                     }
-                }
-                surface.retire(stop);
-                if stop == WatchLoopStop::CloseWindows {
-                    // Disconnect: reconcile to empty so the library's native
-                    // windows close (detach, NOT reap -- the library keeps its set
-                    // server-side, so a reconnect restores them). A no-op if
-                    // nothing was opened.
-                    if let Some(library_id) = &library_id {
-                        reconcile(library_id, &[], &view.suppressed_snapshot(), &surface);
+                    WatchLoopStop::CloseWindows => {
+                        surface.retire(stop);
+                        // Disconnect: reconcile to empty so the library's native
+                        // windows close (detach, NOT reap -- the library keeps its set
+                        // server-side, so a reconnect restores them). A no-op if
+                        // nothing was opened.
+                        if let Some(library_id) = &library_id {
+                            reconcile(library_id, &[], &view.suppressed_snapshot(), &surface);
+                        }
+                    }
+                    WatchLoopStop::StopOnly => {
+                        surface.retire(stop);
                     }
                 }
                 break;
@@ -1462,6 +1470,7 @@ mod tests {
                 token: "test-token".into(),
                 name: "test".into(),
                 gateway: None,
+                devserver_version: None,
             },
         );
         let pending = &state.pending_window_deletes;
@@ -1955,6 +1964,90 @@ mod tests {
             surface.closed.lock().unwrap().is_empty(),
             "the keep-windows stop must not close windows",
         );
+    }
+
+    #[tokio::test]
+    async fn watch_loop_stop_only_exits_without_closing_ordinary_or_tmux_windows() {
+        #[derive(Default)]
+        struct RecordSurface {
+            open_now: std::sync::Mutex<HashSet<String>>,
+            closed: std::sync::Mutex<Vec<String>>,
+            retired: std::sync::Mutex<Vec<WatchLoopStop>>,
+        }
+        impl NativeSurface for Arc<RecordSurface> {
+            fn open_labels(&self, _library_id: &str) -> HashSet<String> {
+                self.open_now.lock().unwrap().clone()
+            }
+            fn open(&self, record: &WindowRecord) {
+                self.open_now.lock().unwrap().insert(native_label(record));
+            }
+            fn close(&self, label: &str) {
+                self.open_now.lock().unwrap().remove(label);
+                self.closed.lock().unwrap().push(label.to_string());
+            }
+            fn retire(&self, stop: WatchLoopStop) {
+                self.retired.lock().unwrap().push(stop);
+            }
+        }
+
+        struct StaticFeed {
+            records: Vec<WindowRecord>,
+            notify: Arc<Notify>,
+        }
+        impl WindowFeed for StaticFeed {
+            fn snapshot(&self) -> Vec<WindowRecord> {
+                self.records.clone()
+            }
+            fn change_notify(&self) -> Arc<Notify> {
+                self.notify.clone()
+            }
+        }
+
+        let ordinary = rec("lib-ds", "w-1", WindowKind::Workspace);
+        let mut tmux = rec("lib-ds", "w-2", WindowKind::Terminal);
+        tmux.tmux = Some(chan_server::TmuxWindowMark {
+            connection: "conn-1".into(),
+            control: false,
+            user_label: false,
+        });
+        let notify = Arc::new(Notify::new());
+        let feed = StaticFeed {
+            records: vec![ordinary, tmux],
+            notify: Arc::clone(&notify),
+        };
+        let surface = Arc::new(RecordSurface::default());
+        let view = Arc::new(WatcherViewState::default());
+        let cancel = Arc::new(Notify::new());
+
+        let surface_in = Arc::clone(&surface);
+        let cancel_in = Arc::clone(&cancel);
+        let task = tokio::spawn(async move {
+            watch_loop(Some("lib-ds"), feed, surface_in, view, async move {
+                cancel_in.notified().await;
+                WatchLoopStop::StopOnly
+            })
+            .await;
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let mut opened: Vec<_> = surface.open_now.lock().unwrap().iter().cloned().collect();
+        opened.sort();
+        assert_eq!(opened, vec!["lib-ds::w-1", "lib-ds::w-2"]);
+
+        cancel.notify_waiters();
+        let _ = task.await;
+
+        assert_eq!(
+            *surface.retired.lock().unwrap(),
+            vec![WatchLoopStop::StopOnly]
+        );
+        assert!(
+            surface.closed.lock().unwrap().is_empty(),
+            "stop-only must not close ordinary or tmux windows"
+        );
+        let mut remaining: Vec<_> = surface.open_now.lock().unwrap().iter().cloned().collect();
+        remaining.sort();
+        assert_eq!(remaining, vec!["lib-ds::w-1", "lib-ds::w-2"]);
     }
 
     #[tokio::test(start_paused = true)]

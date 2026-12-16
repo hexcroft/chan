@@ -8,11 +8,18 @@
 // list.
 (() => {
   if (window.__chanLauncherHost) return;
+  // Mint one token per document so async settlements from an earlier launcher
+  // load cannot collide with a reloaded document's reset sequence counter.
+  const docToken =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : String(Date.now()) + "-" + String(Math.random());
   const pending = new Map();
   const listeners = new Map();
   let seq = 0;
   window.__chanLauncherHost = {
-    settle(id, ok, value) {
+    settle(token, id, ok, value) {
+      if (token !== docToken) return;
       const call = pending.get(id);
       if (!call) return;
       pending.delete(id);
@@ -36,7 +43,9 @@
       const id = ++seq;
       pending.set(id, { resolve, reject });
       try {
-        window.ipc.postMessage(JSON.stringify({ id, cmd, args: args === undefined ? null : args }));
+        window.ipc.postMessage(
+          JSON.stringify({ id, docToken, cmd, args: args === undefined ? null : args })
+        );
       } catch (err) {
         pending.delete(id);
         reject(String(err));

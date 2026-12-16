@@ -14,14 +14,28 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chan::term::TerminalLaunch;
-use tauri::RunEvent;
+use tauri::{Manager, RunEvent};
+use uuid::Uuid;
 
+use crate::close_preflight::{
+    ack_timeout_for_visibility, backstop_commit_deadline_from, classify_discard_reply,
+    classify_prepare_reply, dispatch_finalize_event, dispatch_resume_and_restore_all,
+    finalize_timeout_for_visibility, needs_lease_renewal, prompt_single_window_unverified,
+    run_window_finalize, run_window_report, verify_commit_gate, ActiveTransferKind, ClaimKind,
+    ClosePreflightAction, ClosePreflightDecision, ClosePreflightFinalizeDetail, ClosePreflightMode,
+    FinalizeIntent, FinalizeStatus, PrepareStepOutcome, PreparedTarget, ReportTarget,
+    ShutdownTargetAction, SupportClassification, WindowClaim, WindowClaimGuard, WindowReportResult,
+    WindowSurfaceClass, DESTROY_BARRIER_CLOSE_TIMEOUT, DESTROY_BARRIER_FALLBACK_TIMEOUT,
+    DRAIN_DEADLINE, HOST_COMMIT_LEASE_MS, NORMAL_DRAIN_MS,
+};
 use crate::config::ConfigStore;
 use crate::embedded::EmbeddedServer;
+use crate::native_dialog::UnconfirmedCloseChoice;
 use crate::{serve, AppState};
 
 /// The Tauri label of the one window a `chan-term` launch opens. Its own
@@ -150,6 +164,13 @@ pub(crate) struct TerminalMode {
     exit_code: Mutex<Option<i32>>,
 }
 
+impl TerminalMode {
+    /// Recorded command exit code once observed, defaulting to `0`.
+    pub(crate) fn exit_code(&self) -> i32 {
+        self.exit_code.lock().unwrap().unwrap_or(0)
+    }
+}
+
 /// Open the launch's window in this process. Ends the process on a failure
 /// before the event loop runs; otherwise returns when the event loop ends.
 pub fn run(launch: TerminalLaunch) {
@@ -240,6 +261,17 @@ fn run_window(launch: TerminalLaunch, cwd: PathBuf) -> Result<(), String> {
         .build(crate::app_context())
         .map_err(|e| format!("building the terminal window application: {e}"))?;
     app.run(move |app, event| {
+        if let RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Destroyed,
+            ..
+        } = &event
+        {
+            app.state::<Arc<AppState>>()
+                .close_preflight
+                .destroy_barriers
+                .mark_destroyed(label);
+        }
         // The last window is gone (the close button, Ctrl+D on an exited tab
         // under --hold, Cmd+W): drain the tenant and exit with the command's
         // code when it is known. An exit the watcher requested carries its own
@@ -249,11 +281,647 @@ fn run_window(launch: TerminalLaunch, cwd: PathBuf) -> Result<(), String> {
         } = event
         {
             api.prevent_exit();
-            let code = mode_for_run.exit_code.lock().unwrap().unwrap_or(0);
-            let _ = crate::begin_normal_shutdown(app.clone(), crate::ShutdownAction::Exit(code));
+            let code = mode_for_run.exit_code();
+            begin_terminal_mode_shutdown(app.clone(), code, false);
         }
     });
     Ok(())
+}
+
+/// Tear down a `chan-term` process with exit status `code`.
+///
+/// When `keep_promised` is true (or an earlier keep-on-device decision has not
+/// yet observed a verified clean exit), gracefully closes open windows via
+/// `DestroyBarrier` and verifies Windows WebView2 storage flush before
+/// stopping the embedded server. Otherwise stops the embedded server and exits
+/// directly.
+pub(crate) fn begin_terminal_mode_shutdown(app: tauri::AppHandle, code: i32, keep_promised: bool) {
+    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    if keep_promised {
+        state.close_preflight.webview2.note_keep_promised();
+    }
+    if state.shutdown_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    state.quit_confirmed.store(true, Ordering::SeqCst);
+    state.close_preflight.seal_shutdown_admission();
+    let effective_keep = state
+        .close_preflight
+        .webview2
+        .effective_keep_promised(keep_promised);
+    {
+        let mut shutdown = state
+            .close_preflight
+            .shutdown
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let _ = shutdown.try_begin_direct_draining(
+            &state.close_preflight.claims,
+            ShutdownTargetAction::Exit(code),
+            effective_keep,
+        );
+    }
+    tauri::async_runtime::spawn(async move {
+        if effective_keep {
+            graceful_close_terminal_mode_windows(&app, &state).await;
+        }
+        serve::stop_all(&state).await;
+        {
+            let mut shutdown = state
+                .close_preflight
+                .shutdown
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let _ = shutdown.finish_draining_to_exiting();
+        }
+        app.exit(code);
+    });
+}
+
+async fn remaining_window_labels(app: &tauri::AppHandle) -> Vec<String> {
+    let app_for_main = app.clone();
+    crate::window_ops::on_main(app, move || {
+        let mut labels: Vec<String> = app_for_main.webview_windows().keys().cloned().collect();
+        labels.sort();
+        labels
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn graceful_close_terminal_mode_windows(app: &tauri::AppHandle, state: &Arc<AppState>) {
+    let barrier = {
+        let app_for_main = app.clone();
+        let state_for_main = Arc::clone(state);
+        crate::window_ops::on_main(app, move || {
+            #[cfg(windows)]
+            for window in app_for_main.webview_windows().values() {
+                crate::close_preflight::webview2_windows::register_tauri_window(
+                    &state_for_main.close_preflight.webview2,
+                    window,
+                );
+            }
+            let labels: Vec<String> = app_for_main.webview_windows().keys().cloned().collect();
+            let registration = state_for_main
+                .close_preflight
+                .destroy_barriers
+                .register(labels.clone());
+            for label in &labels {
+                if let Some(window) = app_for_main.get_webview_window(label) {
+                    let _ = window.close();
+                }
+            }
+            registration
+        })
+        .await
+    };
+    let remaining = match barrier {
+        Ok(registration) => {
+            let pending = registration.wait_all(DESTROY_BARRIER_CLOSE_TIMEOUT).await;
+            if !pending.is_empty() {
+                let app_for_fallback = app.clone();
+                let labels_for_fallback = pending.clone();
+                let _ = crate::window_ops::on_main(app, move || {
+                    for label in &labels_for_fallback {
+                        if let Some(window) = app_for_fallback.get_webview_window(label) {
+                            let _ = window.destroy();
+                        }
+                    }
+                })
+                .await;
+                registration
+                    .wait_all(DESTROY_BARRIER_FALLBACK_TIMEOUT)
+                    .await
+            } else {
+                pending
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "scheduling terminal-mode graceful close failed");
+            remaining_window_labels(app).await
+        }
+    };
+
+    #[cfg(windows)]
+    {
+        let _ = remaining;
+        state
+            .close_preflight
+            .webview2
+            .wait_all_exits(crate::close_preflight::WEBVIEW2_EXIT_TIMEOUT)
+            .await;
+        let remaining = remaining_window_labels(app).await;
+        let mut proof = state
+            .close_preflight
+            .webview2
+            .evaluate_and_update_keep_flag(&remaining);
+        if matches!(
+            proof,
+            crate::close_preflight::TeardownFlushProof::Unverified(
+                crate::close_preflight::UnverifiedFlushReason::FlushTimeout(_)
+            )
+        ) {
+            state
+                .close_preflight
+                .webview2
+                .wait_all_exits(crate::close_preflight::WEBVIEW2_STORAGE_FALLBACK_TIMEOUT)
+                .await;
+            let remaining = remaining_window_labels(app).await;
+            proof = state
+                .close_preflight
+                .webview2
+                .evaluate_and_update_keep_flag(&remaining);
+        }
+        if proof != crate::close_preflight::TeardownFlushProof::VerifiedClean {
+            tracing::warn!(?proof, "terminal-mode WebView2 flush proof was unverified");
+        }
+        let _ = crate::window_ops::on_main(app, || {
+            crate::close_preflight::webview2_windows::retire_all_tokens_on_main();
+        })
+        .await;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state
+            .close_preflight
+            .webview2
+            .evaluate_and_update_keep_flag(&remaining);
+    }
+}
+
+/// Start interactive close preflight for `"terminal-exec"` on a user close
+/// request, serialized with the command exit watcher through `WindowClaim`.
+pub(crate) fn request_terminal_exec_close(app: tauri::AppHandle) {
+    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    let code = app
+        .try_state::<Arc<TerminalMode>>()
+        .map(|mode| mode.exit_code())
+        .unwrap_or(0);
+    tauri::async_runtime::spawn(async move {
+        run_terminal_exec_close_preflight(app, state, code).await;
+    });
+}
+
+fn try_claim_terminal_exec(
+    state: &AppState,
+    op_id: Uuid,
+    native_incarnation: u64,
+    started_gen: u64,
+    document_id: Option<String>,
+) -> Option<WindowClaimGuard> {
+    if state.is_shutdown_admission_sealed() {
+        return None;
+    }
+    // Strict lock order: `shutdown -> window_claims`.
+    let shutdown = state
+        .close_preflight
+        .shutdown
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if !shutdown.can_claim_non_quit() {
+        return None;
+    }
+    state
+        .close_preflight
+        .claims
+        .claim_single(
+            WINDOW_LABEL.to_string(),
+            WindowClaim {
+                op_id,
+                kind: ClaimKind::SingleClose,
+                native_incarnation,
+                document_id,
+                started_gen,
+                invalidated: false,
+            },
+        )
+        .ok()
+}
+
+fn dispatch_restore_best_effort(
+    app: &tauri::AppHandle,
+    op_id: Uuid,
+    document_id: &str,
+    prepared: Option<&PreparedTarget>,
+) {
+    if let Some(target) = prepared {
+        dispatch_resume_and_restore_all(app, std::slice::from_ref(target));
+        return;
+    }
+    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+        let detail = ClosePreflightFinalizeDetail::resume_and_restore(
+            op_id.to_string(),
+            Uuid::new_v4().to_string(),
+            document_id.to_string(),
+        );
+        let _ = dispatch_finalize_event(&window, &detail);
+    }
+}
+
+fn raise_terminal_exec(app: &tauri::AppHandle) {
+    crate::launcher_panel::hide_for_host(app, WINDOW_LABEL);
+    let app_for_raise = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_for_raise.get_webview_window(WINDOW_LABEL) {
+            let _ = crate::raise::raise_window(&window);
+        }
+    });
+}
+
+async fn prompt_unverified_terminal_exec(
+    app: &tauri::AppHandle,
+    window_title: String,
+    reason: String,
+) -> UnconfirmedCloseChoice {
+    raise_terminal_exec(app);
+    let parent = app.get_webview_window(WINDOW_LABEL);
+    tokio::task::spawn_blocking(move || {
+        prompt_single_window_unverified(
+            parent.as_ref(),
+            "Close Terminal?",
+            &window_title,
+            &reason,
+            "Close without these edits",
+        )
+    })
+    .await
+    .unwrap_or(UnconfirmedCloseChoice::KeepEditing)
+}
+
+async fn run_terminal_exec_close_preflight(app: tauri::AppHandle, state: Arc<AppState>, code: i32) {
+    if state.close_preflight.is_draining_or_exiting() || state.is_shutdown_admission_sealed() {
+        return;
+    }
+
+    let classification = state
+        .close_preflight
+        .registry
+        .support_for_window(WINDOW_LABEL, WindowSurfaceClass::ControlOrTerminalExec);
+
+    let (native_incarnation, started_gen, expected_document_id) = match classification {
+        SupportClassification::UnsupportedOlder => {
+            begin_terminal_mode_shutdown(app, code, false);
+            return;
+        }
+        SupportClassification::Unverified(reason) => {
+            let snapshot = state.close_preflight.registry.snapshot_window(WINDOW_LABEL);
+            let (inc, started_gen) = snapshot
+                .as_ref()
+                .map(|snap| (snap.native_incarnation, snap.started_gen))
+                .unwrap_or((0, 0));
+            let op_id = Uuid::new_v4();
+            let Some(claim_guard) = try_claim_terminal_exec(&state, op_id, inc, started_gen, None)
+            else {
+                return;
+            };
+            let title = app
+                .get_webview_window(WINDOW_LABEL)
+                .and_then(|window| window.title().ok())
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| "Terminal".to_string());
+            let choice = prompt_unverified_terminal_exec(&app, title, reason.description()).await;
+            if choice == UnconfirmedCloseChoice::CloseWithoutEdits
+                && state
+                    .close_preflight
+                    .claims
+                    .verify_claims(op_id, &[(WINDOW_LABEL.to_string(), inc, started_gen)])
+                    .is_ok()
+            {
+                drop(claim_guard);
+                begin_terminal_mode_shutdown(app, code, false);
+            }
+            return;
+        }
+        SupportClassification::Current {
+            native_incarnation,
+            started_gen,
+            document_id,
+        } => (native_incarnation, started_gen, document_id),
+    };
+
+    let op_id = Uuid::new_v4();
+    let Some(claim_guard) = try_claim_terminal_exec(
+        &state,
+        op_id,
+        native_incarnation,
+        started_gen,
+        expected_document_id.clone(),
+    ) else {
+        return;
+    };
+
+    let Some(window) = app.get_webview_window(WINDOW_LABEL) else {
+        drop(claim_guard);
+        begin_terminal_mode_shutdown(app, code, false);
+        return;
+    };
+
+    let visible = window.is_visible().unwrap_or(true);
+    let focused = window.is_focused().unwrap_or(false);
+    let minimized = window.is_minimized().unwrap_or(false);
+    let window_title = window
+        .title()
+        .ok()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| "Terminal".to_string());
+    let active_transfer = if state
+        .embedded()
+        .is_some_and(|embedded| embedded.window_has_active_transfer(WINDOW_LABEL))
+    {
+        ActiveTransferKind::Local
+    } else {
+        ActiveTransferKind::None
+    };
+
+    let target = ReportTarget {
+        native_incarnation,
+        started_gen,
+        expected_document_id,
+    };
+    let app_for_asking = app.clone();
+    let report_result = run_window_report(
+        &state.close_preflight.registry,
+        &window,
+        &target,
+        ClosePreflightAction::Close,
+        ClosePreflightMode::Interactive,
+        NORMAL_DRAIN_MS,
+        active_transfer,
+        ack_timeout_for_visibility(visible, focused, minimized),
+        DRAIN_DEADLINE,
+        move |_| raise_terminal_exec(&app_for_asking),
+    )
+    .await;
+
+    let (document_id, report) = match report_result {
+        WindowReportResult::Reported {
+            document_id,
+            report,
+        } => (document_id, report),
+        WindowReportResult::Unverified(reason) => {
+            let choice =
+                prompt_unverified_terminal_exec(&app, window_title, reason.description()).await;
+            if choice == UnconfirmedCloseChoice::CloseWithoutEdits
+                && state
+                    .close_preflight
+                    .claims
+                    .verify_claims(
+                        op_id,
+                        &[(WINDOW_LABEL.to_string(), native_incarnation, started_gen)],
+                    )
+                    .is_ok()
+            {
+                drop(claim_guard);
+                begin_terminal_mode_shutdown(app, code, false);
+            }
+            return;
+        }
+    };
+
+    let decision = match report.parsed_decision() {
+        Some(ClosePreflightDecision::Cancel) | None => return,
+        Some(decision) => decision,
+    };
+
+    let finalize_timeout = finalize_timeout_for_visibility(visible, focused, minimized);
+    let (prepared, disarm_sent, keep_promised) = match decision {
+        ClosePreflightDecision::Clean | ClosePreflightDecision::KeepOnDevice => {
+            let keep_promised = decision == ClosePreflightDecision::KeepOnDevice;
+            let disarm_sent = Instant::now();
+            let detail = ClosePreflightFinalizeDetail::freeze_and_verify(
+                op_id.to_string(),
+                String::new(),
+                document_id.clone(),
+                FinalizeIntent::KeepOnDevice,
+                true,
+                report.document_edit_revision,
+                report.expected_protected_tab_lifetime_ids(),
+                report.target_tokens(),
+            );
+            let reply = match run_window_finalize(
+                &state.close_preflight.registry,
+                &window,
+                native_incarnation,
+                started_gen,
+                detail,
+                finalize_timeout,
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err(error) => {
+                    tracing::warn!(?error, "terminal-exec freeze_and_verify transport failed");
+                    dispatch_restore_best_effort(&app, op_id, &document_id, None);
+                    raise_terminal_exec(&app);
+                    return;
+                }
+            };
+            match classify_prepare_reply(FinalizeIntent::KeepOnDevice, true, reply) {
+                PrepareStepOutcome::Frozen {
+                    short_lease_disarmed: true,
+                    verified_targets,
+                    ..
+                } => (
+                    PreparedTarget {
+                        label: WINDOW_LABEL.to_string(),
+                        native_incarnation,
+                        started_gen,
+                        operation_id: op_id.to_string(),
+                        document_id: document_id.clone(),
+                        intent: FinalizeIntent::KeepOnDevice,
+                        short_lease_disarmed: true,
+                        status: FinalizeStatus::FrozenOk,
+                        verified_targets,
+                        needs_abort_restore: true,
+                    },
+                    disarm_sent,
+                    keep_promised,
+                ),
+                other => {
+                    tracing::warn!(?other, "terminal-exec keep/clean prepare did not commit");
+                    dispatch_restore_best_effort(&app, op_id, &document_id, None);
+                    raise_terminal_exec(&app);
+                    return;
+                }
+            }
+        }
+        ClosePreflightDecision::Discard => {
+            let freeze_sent = Instant::now();
+            let host_commit_deadline = freeze_sent + Duration::from_millis(HOST_COMMIT_LEASE_MS);
+            let freeze_detail = ClosePreflightFinalizeDetail::freeze_and_verify(
+                op_id.to_string(),
+                String::new(),
+                document_id.clone(),
+                FinalizeIntent::Discard,
+                false,
+                report.document_edit_revision,
+                report.expected_protected_tab_lifetime_ids(),
+                report.target_tokens(),
+            );
+            let freeze_reply = match run_window_finalize(
+                &state.close_preflight.registry,
+                &window,
+                native_incarnation,
+                started_gen,
+                freeze_detail,
+                finalize_timeout,
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err(error) => {
+                    tracing::warn!(?error, "terminal-exec discard freeze transport failed");
+                    dispatch_restore_best_effort(&app, op_id, &document_id, None);
+                    raise_terminal_exec(&app);
+                    return;
+                }
+            };
+            let (mut prepared, skip_discard_step) =
+                match classify_prepare_reply(FinalizeIntent::Discard, false, freeze_reply) {
+                    PrepareStepOutcome::Frozen {
+                        short_lease_disarmed,
+                        verified_targets,
+                        skip_discard_step,
+                    } => (
+                        PreparedTarget {
+                            label: WINDOW_LABEL.to_string(),
+                            native_incarnation,
+                            started_gen,
+                            operation_id: op_id.to_string(),
+                            document_id: document_id.clone(),
+                            intent: FinalizeIntent::Discard,
+                            short_lease_disarmed,
+                            status: FinalizeStatus::FrozenOk,
+                            verified_targets,
+                            needs_abort_restore: true,
+                        },
+                        skip_discard_step,
+                    ),
+                    other => {
+                        tracing::warn!(?other, "terminal-exec discard freeze did not commit");
+                        dispatch_restore_best_effort(&app, op_id, &document_id, None);
+                        raise_terminal_exec(&app);
+                        return;
+                    }
+                };
+            let disarm_sent = if skip_discard_step {
+                freeze_sent
+            } else {
+                if needs_lease_renewal(host_commit_deadline, finalize_timeout, Instant::now()) {
+                    let renew_detail = ClosePreflightFinalizeDetail::renew_lease(
+                        op_id.to_string(),
+                        String::new(),
+                        document_id.clone(),
+                    );
+                    match run_window_finalize(
+                        &state.close_preflight.registry,
+                        &window,
+                        native_incarnation,
+                        started_gen,
+                        renew_detail,
+                        finalize_timeout,
+                    )
+                    .await
+                    {
+                        Ok(reply) if reply.status == FinalizeStatus::LeaseRenewed => {}
+                        other => {
+                            tracing::warn!(?other, "terminal-exec discard lease renewal failed");
+                            dispatch_restore_best_effort(
+                                &app,
+                                op_id,
+                                &document_id,
+                                Some(&prepared),
+                            );
+                            raise_terminal_exec(&app);
+                            return;
+                        }
+                    }
+                }
+                let discard_sent = Instant::now();
+                let discard_detail = ClosePreflightFinalizeDetail::commit_discard(
+                    op_id.to_string(),
+                    String::new(),
+                    document_id.clone(),
+                    report.document_edit_revision,
+                    prepared.verified_targets.clone(),
+                );
+                let discard_reply = match run_window_finalize(
+                    &state.close_preflight.registry,
+                    &window,
+                    native_incarnation,
+                    started_gen,
+                    discard_detail,
+                    finalize_timeout,
+                )
+                .await
+                {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        tracing::warn!(?error, "terminal-exec commit_discard transport failed");
+                        dispatch_restore_best_effort(&app, op_id, &document_id, Some(&prepared));
+                        raise_terminal_exec(&app);
+                        return;
+                    }
+                };
+                match classify_discard_reply(discard_reply) {
+                    PrepareStepOutcome::Discarded {
+                        short_lease_disarmed: true,
+                        verified_targets,
+                    } => {
+                        prepared.status = FinalizeStatus::DiscardedOk;
+                        prepared.short_lease_disarmed = true;
+                        prepared.verified_targets = verified_targets;
+                        discard_sent
+                    }
+                    other => {
+                        tracing::warn!(?other, "terminal-exec commit_discard did not commit");
+                        dispatch_restore_best_effort(&app, op_id, &document_id, Some(&prepared));
+                        raise_terminal_exec(&app);
+                        return;
+                    }
+                }
+            };
+            (prepared, disarm_sent, false)
+        }
+        ClosePreflightDecision::Cancel => return,
+    };
+
+    let commit_deadline = backstop_commit_deadline_from(disarm_sent);
+    let gate_ok = verify_commit_gate(
+        std::slice::from_ref(&prepared),
+        false,
+        None,
+        Some(commit_deadline),
+        Instant::now(),
+    );
+    let claims_ok = state.close_preflight.claims.verify_claims(
+        op_id,
+        &[(WINDOW_LABEL.to_string(), native_incarnation, started_gen)],
+    );
+    if gate_ok.is_err() || claims_ok.is_err() {
+        tracing::warn!(
+            ?gate_ok,
+            ?claims_ok,
+            "terminal-exec commit gate refused close"
+        );
+        dispatch_restore_best_effort(&app, op_id, &document_id, Some(&prepared));
+        raise_terminal_exec(&app);
+        return;
+    }
+
+    // Informational commit notification; correctness is already proved by
+    // `short_lease_disarmed == true` from the bounded prepare/discard reply.
+    let commit_detail = ClosePreflightFinalizeDetail::commit_point(
+        op_id.to_string(),
+        Uuid::new_v4().to_string(),
+        document_id,
+    );
+    let _ = dispatch_finalize_event(&window, &commit_detail);
+
+    // Release the window claim before transitioning into draining shutdown so
+    // `ShutdownCoordinator::try_begin_direct_draining` observes no live claims.
+    drop(claim_guard);
+    begin_terminal_mode_shutdown(app, code, keep_promised);
 }
 
 /// Poll the tenant for the command's exit. The devserver control terminal
@@ -277,8 +945,10 @@ fn spawn_exit_watcher(app: tauri::AppHandle, state: Arc<AppState>, mode: Arc<Ter
             *mode.exit_code.lock().unwrap() = Some(code);
             tracing::info!(exit = %exit, code, hold = mode.launch.hold, "the terminal's program exited");
             if !mode.launch.hold {
-                let _ = crate::begin_normal_shutdown(app, crate::ShutdownAction::Exit(code));
+                run_terminal_exec_close_preflight(app, state, code).await;
             }
+            // Latch once on exit: on Keep editing the window remains open in
+            // effective `--hold` mode and a later close reads `*mode.exit_code`.
             return;
         }
     });
@@ -746,6 +1416,29 @@ echo "$0 $PPID $input $stat" > "$REPORT""#;
         assert!(
             !production.contains("generate_handler!"),
             "one command table, in main.rs"
+        );
+    }
+
+    #[test]
+    fn terminal_exec_claim_serializes_close_paths_and_respects_shutdown_seal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(Mutex::new(ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = AppState::with_store(store);
+
+        let first = try_claim_terminal_exec(&state, Uuid::new_v4(), 1, 0, Some("doc-1".into()))
+            .expect("first terminal-exec claim succeeds");
+        assert!(
+            try_claim_terminal_exec(&state, Uuid::new_v4(), 1, 0, Some("doc-1".into())).is_none(),
+            "concurrent exit watcher and red-dot close must serialize under one WindowClaim"
+        );
+        drop(first);
+
+        state.close_preflight.seal_shutdown_admission();
+        assert!(
+            try_claim_terminal_exec(&state, Uuid::new_v4(), 1, 0, Some("doc-1".into())).is_none(),
+            "sealed shutdown admission refuses new terminal-exec claims"
         );
     }
 }

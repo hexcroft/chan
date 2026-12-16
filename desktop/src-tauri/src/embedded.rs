@@ -1026,6 +1026,55 @@ impl EmbeddedServer {
             .native_terminal
     }
 
+    /// Discard a window under `policy`, coupling the live-terminal check to
+    /// terminal admission and registry removal inside the host.
+    pub fn discard_window_with_policy(
+        &self,
+        window_id: &str,
+        policy: chan_server::DiscardPolicy,
+    ) -> Result<chan_server::DiscardWindowOutcome, String> {
+        self.host
+            .discard_window_with_policy(window_id, policy)
+            .map_err(|e| format!("discarding window {window_id}: {e}"))
+    }
+
+    /// Resolve a bare id, composite `{library_id}::{window_id}`, or control
+    /// terminal id against this host's local window registry, control tenants,
+    /// and connected devserver feed.
+    pub fn resolve_window_target(
+        &self,
+        id: &str,
+    ) -> Result<Option<chan_server::ResolvedWindowTarget>, String> {
+        self.host
+            .resolve_window_target(id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Live tmux control-mode connections across this host and connected
+    /// devservers.
+    #[cfg(test)]
+    pub fn tmux_connections(&self) -> Vec<chan_server::TmuxConnectionRecord> {
+        self.host.tmux_connections()
+    }
+
+    /// Forward a tmux control request to the live connection `connection`,
+    /// returning whether a matching connection accepted it.
+    pub fn tmux_request(&self, connection: &str, request: chan_server::TmuxRequest) -> bool {
+        self.host.tmux_request(connection, request)
+    }
+
+    /// Whether `window_id` is currently stored in this host's local window
+    /// registry (excluding connected devserver feed rows).
+    #[cfg(test)]
+    pub fn has_local_window(&self, window_id: &str) -> bool {
+        self.host.window_registry().is_some_and(|registry| {
+            registry
+                .snapshot()
+                .iter()
+                .any(|row| row.window_id == window_id)
+        })
+    }
+
     /// Discard a window: remove its registry row and reap its terminal
     /// sessions, then fire the aggregate change signal so the watcher reconciles
     /// the native window closed (`^W`/`^D`/empty-pane). The
@@ -1951,5 +2000,67 @@ mod tests {
                 "another close error lost its embedded context"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn window_policy_target_and_tmux_wrappers_forward_to_host() {
+        if !in_own_chan_home(
+            "embedded::tests::window_policy_target_and_tmux_wrappers_forward_to_host",
+        ) {
+            return;
+        }
+        let config = chan_workspace::paths::config_dir();
+        let library = chan_workspace::Library::open_at(config.join("config.toml")).unwrap();
+        let embedded = EmbeddedServer::for_tests(library).await;
+        embedded.install_local_window_registry_for_tests();
+        let term_url = embedded.open_terminal_in(config).await.unwrap();
+
+        let minted = embedded
+            .mint_window(chan_server::WindowKind::Terminal, None)
+            .unwrap();
+        assert!(embedded.has_local_window(&minted.window_id));
+        assert!(!embedded.has_local_window("w-missing"));
+
+        let resolved = embedded
+            .resolve_window_target(&minted.window_id)
+            .unwrap()
+            .expect("minted local window resolves");
+        assert_eq!(resolved.owner, chan_server::WindowOwner::Local);
+        assert_eq!(resolved.bare_id, minted.window_id);
+        assert_eq!(resolved.label, format!("local::{}", minted.window_id));
+        assert_eq!(embedded.resolve_window_target("w-missing"), Ok(None));
+        assert!(embedded.resolve_window_target("").is_err());
+
+        assert!(embedded.tmux_connections().is_empty());
+        assert!(!embedded.tmux_request("missing-conn", chan_server::TmuxRequest::Detach));
+
+        embedded
+            .spawn_terminal_for_tests(&term_url, Some(&minted.window_id))
+            .await;
+        assert_eq!(
+            embedded.discard_window_with_policy(
+                &minted.window_id,
+                chan_server::DiscardPolicy::RequireNoLiveTerminals,
+            ),
+            Ok(chan_server::DiscardWindowOutcome::HasLiveTerminals(1))
+        );
+        assert!(embedded.has_local_window(&minted.window_id));
+
+        assert_eq!(
+            embedded.discard_window_with_policy(
+                &minted.window_id,
+                chan_server::DiscardPolicy::AllowLiveTerminals,
+            ),
+            Ok(chan_server::DiscardWindowOutcome::Discarded)
+        );
+        assert!(!embedded.has_local_window(&minted.window_id));
+        assert_eq!(
+            embedded.discard_window_with_policy(
+                &minted.window_id,
+                chan_server::DiscardPolicy::AllowLiveTerminals,
+            ),
+            Ok(chan_server::DiscardWindowOutcome::NotFound)
+        );
+        embedded.shutdown_all().await.unwrap();
     }
 }

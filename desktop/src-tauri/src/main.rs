@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod auth;
+mod close_preflight;
 mod config;
 mod connection_health;
 mod cs_install;
@@ -18,6 +19,8 @@ mod launcher_panel;
 #[cfg(target_os = "linux")]
 mod linux_cli_env;
 mod linux_gui_stack;
+#[cfg(target_os = "macos")]
+mod macos_terminate;
 mod native_close;
 mod native_dialog;
 mod native_transfer;
@@ -127,6 +130,8 @@ pub struct AppState {
     serves: Mutex<std::collections::HashSet<String>>,
     retarget_tickets: serve::RetargetTickets,
     native_closes: native_close::NativeCloses,
+    pub(crate) close_preflight: close_preflight::ClosePreflightState,
+    pub(crate) last_window_gate: Arc<Mutex<last_window::LastWindowState>>,
     gateway_404_counts: Mutex<HashMap<(String, String), u8>>,
     /// In-process chan-server host for normal local workspaces.
     /// Initialized during Tauri setup, after the async runtime is
@@ -171,6 +176,10 @@ pub struct AppState {
     /// ordinary windows for the user's reconnect or abandon decision.
     pub(crate) devserver_watchers:
         Mutex<HashMap<String, tokio::sync::watch::Sender<DevserverWatcherStop>>>,
+    /// Per connected devserver (`Devserver.id`), the join handle for its window
+    /// watcher loop task so teardown can await complete quiescence.
+    pub(crate) devserver_watcher_tasks:
+        Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
     /// Per connected devserver (`Devserver.id`), its window-watcher view state,
     /// the devserver analog of `local_watcher_view`. The close handler buries a
     /// devserver window through it so the reconcile CLOSES
@@ -326,6 +335,8 @@ impl AppState {
             serves: Mutex::new(std::collections::HashSet::new()),
             retarget_tickets: serve::RetargetTickets::default(),
             native_closes: native_close::NativeCloses::default(),
+            close_preflight: close_preflight::ClosePreflightState::default(),
+            last_window_gate: Arc::new(Mutex::new(last_window::LastWindowState::default())),
             gateway_404_counts: Mutex::new(HashMap::new()),
             embedded: OnceLock::new(),
             local_watcher_view: OnceLock::new(),
@@ -337,6 +348,7 @@ impl AppState {
             devservers: Arc::new(devserver::DevserverConns::default()),
             devserver_feed: Arc::new(DevserverFeed::default()),
             devserver_watchers: Mutex::new(HashMap::new()),
+            devserver_watcher_tasks: Mutex::new(HashMap::new()),
             devserver_watcher_views: Mutex::new(HashMap::new()),
             pending_window_deletes: Arc::new(window_watcher::PendingDeleteState::default()),
             pending_window_hides: Arc::new(window_watcher::PendingHideState::open(
@@ -386,6 +398,10 @@ impl AppState {
         }
         self.wireguard = Some(fabric);
         self
+    }
+
+    pub(crate) fn is_shutdown_admission_sealed(&self) -> bool {
+        self.close_preflight.is_shutdown_admission_sealed()
     }
 
     fn native_policy_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -809,6 +825,27 @@ impl DevserverFeed {
         self.library_ids.lock().unwrap().get(id).cloned()
     }
 
+    /// Snapshot all window records currently reported for `library_id`.
+    fn records_for_library(&self, library_id: &str) -> Vec<chan_server::WindowRecord> {
+        let Some(id) = self.devserver_id_for_library(library_id) else {
+            return Vec::new();
+        };
+        let snapshot = self
+            .windows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned();
+        snapshot
+            .map(|snap| {
+                snap.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .windows
+                    .clone()
+            })
+            .unwrap_or_default()
+    }
+
     /// Flip a devserver's DOWN state (connection lost / control script exited,
     /// vs recovered / reconnected). Returns whether it changed, so the caller
     /// fires the library-change signal only on a real flip.
@@ -1168,15 +1205,40 @@ const DEVSERVER_CONTROL_RESTORED_EVENT: &str = "devserver-control-restored";
 /// leaves the cache cold for the watch to fill and logs `failure` at debug, so
 /// connect never fails on it. The local library needs no analog, since its
 /// `pane_color("local")` reads the persisted desktop config directly.
+/// Publish `conn` into `state.devservers` only while `fence` remains current
+/// and unsealed under `connection_admission`.
+fn publish_devserver_conn_if_current(
+    state: &AppState,
+    id: &str,
+    gateway_id: Option<&str>,
+    fence: close_preflight::ConnectFence,
+    conn: &devserver::DevserverConn,
+) -> Result<(), ConnectDevserverError> {
+    state
+        .close_preflight
+        .connection_admission
+        .with_devserver_fence_locked(id, gateway_id, fence, || {
+            state.devservers.set(id.to_string(), conn.clone());
+        })
+        .ok_or_else(|| format!("devserver {id} disconnected while connecting").into())
+}
+
 async fn seed_devserver_color(
     state: &AppState,
     id: &str,
+    gateway_id: Option<&str>,
+    fence: close_preflight::ConnectFence,
     conn: &devserver::DevserverConn,
     failure: &str,
 ) {
     match devserver::fetch_local_color(conn).await {
         Ok(color) => {
-            state.devserver_feed.set_color(id.to_string(), color);
+            let _ = state
+                .close_preflight
+                .connection_admission
+                .with_devserver_fence_locked(id, gateway_id, fence, || {
+                    state.devserver_feed.set_color(id.to_string(), color);
+                });
         }
         Err(e) => {
             tracing::debug!(devserver = %id, error = %e, "{failure}");
@@ -1184,64 +1246,76 @@ async fn seed_devserver_color(
     }
 }
 
-/// Wire a devserver's freshly spawned window watcher into the launcher: clear
-/// any down flag a script death or an outage left so the rows render at once,
-/// register the watcher's live window snapshot, seed the workspace list from
-/// `rows` when the connect fetched them already, then start the workspace
-/// poll and the colour watch on the watcher's `cancel` and keep its view and
-/// stop handle, so the close handler buries windows through the view and a
-/// disconnect stops the watcher's tasks, the poll and the colour watch with
-/// one send. The seed sits after
-/// `register_windows`, because `library_id_of` resolves through the registered
-/// snapshot, and before the poll starts, so the poll's fresher list is never
-/// overwritten by it.
+/// Wire a devserver's prepared window watcher into the launcher atomically
+/// under `connection_admission`: verify `fence`, activate the watcher tasks,
+/// clear any down flag, register the live window snapshot, seed `rows` when
+/// provided, then start the workspace poll and colour watch and store the view,
+/// stop handle, and loop task handle. Returns `Err` without spawning any task
+/// if a concurrent disconnect or forget invalidated `fence`.
 fn wire_devserver_watcher(
     app: &tauri::AppHandle,
     state: &Arc<AppState>,
     id: &str,
+    fence: close_preflight::ConnectFence,
     conn: devserver::DevserverConn,
-    (cancel, snapshot, view): (
-        tokio::sync::watch::Sender<DevserverWatcherStop>,
-        Arc<Mutex<window_watcher_wiring::DevserverWindowSnapshot>>,
-        Arc<window_watcher::WatcherViewState>,
-    ),
+    prepared: window_watcher_wiring::PreparedDevserverWatcher,
     rows: Option<Vec<devserver::DevserverWorkspaceRow>>,
-) {
-    state.devserver_feed.set_down(id, false);
-    state
-        .devserver_feed
-        .register_windows(id.to_string(), snapshot);
-    if let Some(rows) = rows {
-        let library_id = state.devserver_feed.library_id_of(id);
-        let mapped = rows
-            .into_iter()
-            .map(|r| to_launcher_workspace(id, library_id.clone(), r))
-            .collect();
-        state.devserver_feed.set_workspaces(id.to_string(), mapped);
+) -> Result<(), String> {
+    let gateway_id = gateway::parse_synthesized_id(id).map(|(gw, _, _)| gw);
+    let wired = state
+        .close_preflight
+        .connection_admission
+        .with_devserver_fence_locked(id, gateway_id.as_deref(), fence, || {
+            let activated = window_watcher_wiring::activate_devserver_window_watcher(prepared);
+            let cancel = activated.cancel_tx;
+            let snapshot = activated.snapshot;
+            let view = activated.view;
+            let loop_task = activated.loop_task;
+            state.devserver_feed.set_down(id, false);
+            state
+                .devserver_feed
+                .register_windows(id.to_string(), snapshot);
+            if let Some(rows) = rows {
+                let library_id = state.devserver_feed.library_id_of(id);
+                let mapped = rows
+                    .into_iter()
+                    .map(|r| to_launcher_workspace(id, library_id.clone(), r))
+                    .collect();
+                state.devserver_feed.set_workspaces(id.to_string(), mapped);
+            }
+            spawn_devserver_workspace_poll(
+                app.clone(),
+                Arc::clone(state),
+                id.to_string(),
+                conn.clone(),
+                cancel.subscribe(),
+            );
+            window_watcher_wiring::spawn_devserver_color_watch(
+                Arc::clone(state),
+                id.to_string(),
+                conn,
+                cancel.subscribe(),
+            );
+            state
+                .devserver_watcher_views
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_string(), view);
+            state
+                .devserver_watchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_string(), cancel);
+            state
+                .devserver_watcher_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_string(), loop_task);
+        });
+    if wired.is_none() {
+        return Err(format!("devserver {id} disconnected while connecting"));
     }
-    spawn_devserver_workspace_poll(
-        app.clone(),
-        Arc::clone(state),
-        id.to_string(),
-        conn.clone(),
-        cancel.subscribe(),
-    );
-    window_watcher_wiring::spawn_devserver_color_watch(
-        Arc::clone(state),
-        id.to_string(),
-        conn,
-        cancel.subscribe(),
-    );
-    state
-        .devserver_watcher_views
-        .lock()
-        .unwrap()
-        .insert(id.to_string(), view);
-    state
-        .devserver_watchers
-        .lock()
-        .unwrap()
-        .insert(id.to_string(), cancel);
+    Ok(())
 }
 
 /// Poll a connected devserver's served-workspace list into the feed cache so the
@@ -1513,18 +1587,34 @@ fn cancel_devserver_retargets(state: &AppState, id: &str) {
     }
 }
 
-/// Stop a devserver's window watcher and forget its view. The view refuses
-/// Reload before the stop is sent, so a Reload from the send on answers "not
-/// handled" and the page reloads itself, instead of queueing to a loop that
-/// drops it on reading the stop. A Reload holding the view map finishes
-/// before the view is stopped.
-fn stop_devserver_watcher(state: &AppState, id: &str, stop: DevserverWatcherStop) {
-    if let Some(view) = state.devserver_watcher_views.lock().unwrap().remove(id) {
+/// Stop a devserver's window watcher and forget its view, returning the
+/// watcher loop's join handle so async teardown can await full quiescence.
+fn stop_devserver_watcher(
+    state: &AppState,
+    id: &str,
+    stop: DevserverWatcherStop,
+) -> Option<tauri::async_runtime::JoinHandle<()>> {
+    if let Some(view) = state
+        .devserver_watcher_views
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id)
+    {
         view.stop();
     }
-    if let Some(cancel) = state.devserver_watchers.lock().unwrap().remove(id) {
+    if let Some(cancel) = state
+        .devserver_watchers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id)
+    {
         let _ = cancel.send(stop);
     }
+    state
+        .devserver_watcher_tasks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id)
 }
 
 /// Drop a devserver's live connection windows: stop its window watcher and
@@ -1536,7 +1626,7 @@ fn stop_devserver_watcher(state: &AppState, id: &str, stop: DevserverWatcherStop
 fn remove_devserver_windows(app: &tauri::AppHandle, state: &AppState, id: &str) {
     // Cancel the window watcher (it detaches its windows, not reap -- the
     // devserver keeps its set server-side).
-    stop_devserver_watcher(state, id, DevserverWatcherStop::CloseWindows);
+    let _ = stop_devserver_watcher(state, id, DevserverWatcherStop::CloseWindows);
     // Drop it from the launcher feed and re-push so its windows + workspaces
     // leave the launcher (the watcher/poll already stopped on cancel).
     state.devserver_feed.forget(id);
@@ -1662,24 +1752,56 @@ async fn revoke_devserver_native_trust(
     Ok(())
 }
 
+/// Clear any cached active-transfer bits belonging to `id`'s library so stale
+/// transfer flags never survive disconnect or control-script exit.
+fn clear_devserver_active_transfers(state: &AppState, id: &str) {
+    if let Some(library_id) = state.devserver_feed.library_id_of(id) {
+        let mut transfers = state
+            .devserver_active_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        refresh_library_transfers(&mut transfers, &library_id, &[]);
+    }
+}
+
 /// Fully tear down a devserver: drop the connection, remove its workspace
 /// windows + stop the watcher, AND reap the control terminal (which kills the
-/// connect-script PTY), then refresh the launcher. The full teardown behind the
-/// explicit Disconnect button (`DesktopWindowOp::DisconnectDevserver`) and the
-/// launcher's HTTP-DELETE remove hook, where the connection is going away for
-/// good. Idempotent; safe to call when the devserver is already disconnected.
+/// connect-script PTY), then refresh the launcher. Idempotent; safe to call
+/// when the devserver is already disconnected.
 async fn teardown_devserver_connection(app: &tauri::AppHandle, state: &AppState, id: &str) {
-    state.devservers.remove(id);
+    // Cancel retarget tickets strictly outside `connection_admission` to avoid
+    // inverting `retarget_tickets -> connection_admission`.
+    cancel_devserver_retargets(state, id);
+    state
+        .close_preflight
+        .connection_admission
+        .invalidate_devserver_with(id, |_| {
+            state.devservers.remove(id);
+            state
+                .devserver_connecting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+        });
+    clear_devserver_active_transfers(state, id);
     // A full teardown reaps the control terminal, so the reconnect block must
     // not outlive it: the block's invariant is that a kept "process exited"
     // terminal exists for the user to close. A stale entry here permanently
     // walls off connect with "close the control terminal ..." pointing at a
     // terminal that no longer exists.
-    state.control_terminal_dead.lock().unwrap().remove(id);
-    // Reap the control terminal BEFORE remove_devserver_windows fires the
-    // launcher refresh, so the refresh already reflects the reaped control row.
+    state
+        .control_terminal_dead
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
+    // Reap the control terminal BEFORE stopping the watcher and refreshing the
+    // launcher, so the refresh already reflects the reaped control row.
     reap_devserver_control_terminal(app, state, id).await;
-    remove_devserver_windows(app, state, id);
+    if let Some(task) = stop_devserver_watcher(state, id, DevserverWatcherStop::CloseWindows) {
+        let _ = task.await;
+    }
+    state.devserver_feed.forget(id);
+    refresh_launcher(app, state);
 }
 
 /// A script-backed devserver's control script exited (the script IS the
@@ -1700,15 +1822,33 @@ fn mark_devserver_control_exited(app: &tauri::AppHandle, state: &AppState, id: &
     // concurrent close or reconnect reaped it between the caller's currency
     // check and this call) there is no terminal to hold at "process exited",
     // and marking anyway would strand the reconnect block on nothing.
-    if !state.control_terminal_runs.lock().unwrap().contains_key(id) {
+    if !state
+        .control_terminal_runs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(id)
+    {
         return;
     }
+    // Cancel retarget tickets strictly outside `connection_admission` and
+    // before stopping the watcher.
     cancel_devserver_retargets(state, id);
-    state.devservers.remove(id);
+    state
+        .close_preflight
+        .connection_admission
+        .invalidate_devserver_with(id, |_| {
+            state.devservers.remove(id);
+            state
+                .devserver_connecting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+        });
+    clear_devserver_active_transfers(state, id);
     state
         .control_terminal_dead
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(id.to_string());
     // Retire the window watcher + workspace poll, closing tmux windows and
     // keeping ordinary windows here; the caller decides their fate (kept
@@ -1716,7 +1856,7 @@ fn mark_devserver_control_exited(app: &tauri::AppHandle, state: &AppState, id: &
     // spinner). Do NOT forget the feed or reap the control terminal, so the
     // launcher keeps rendering the flashing control row (a `control:true`
     // record under the devserver's `lib-` library) at "process exited".
-    stop_devserver_watcher(state, id, DevserverWatcherStop::RetireKeepWindows);
+    let _ = stop_devserver_watcher(state, id, DevserverWatcherStop::RetireKeepWindows);
     // Hide the devserver's workspace + window rows from the launcher NOW: the
     // script was the connection, so every affordance on those rows (open /
     // hide / on / off) is a doomed click while it is down. The kept control
@@ -1734,16 +1874,37 @@ fn mark_devserver_control_exited(app: &tauri::AppHandle, state: &AppState, id: &
 /// from the connect script exiting inside an otherwise open terminal: the row
 /// should leave the launcher, not linger flashing for attention.
 async fn close_devserver_control_terminal(app: &tauri::AppHandle, state: &AppState, id: &str) {
-    let was_connected = state.devservers.is_connected(id);
-    if was_connected {
-        state.devservers.remove(id);
-    }
+    cancel_devserver_retargets(state, id);
+    let was_connected = state
+        .close_preflight
+        .connection_admission
+        .invalidate_devserver_with(id, |_| {
+            let connected = state.devservers.is_connected(id);
+            if connected {
+                state.devservers.remove(id);
+            }
+            state
+                .devserver_connecting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            connected
+        });
+    clear_devserver_active_transfers(state, id);
     // Closing a dead control terminal (the user read the death reason) clears the
     // reconnect block: the devserver is now ready to connect again.
-    state.control_terminal_dead.lock().unwrap().remove(id);
+    state
+        .control_terminal_dead
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
     reap_devserver_control_terminal(app, state, id).await;
     if was_connected {
-        remove_devserver_windows(app, state, id);
+        if let Some(task) = stop_devserver_watcher(state, id, DevserverWatcherStop::CloseWindows) {
+            let _ = task.await;
+        }
+        state.devserver_feed.forget(id);
+        refresh_launcher(app, state);
     } else if let Some(embedded) = state.embedded() {
         embedded.signal_library_change();
     }
@@ -2256,35 +2417,51 @@ async fn connect_devserver_impl(
         }
         state.control_terminal_dead.lock().unwrap().remove(&id);
     }
+    let gateway_id = gateway::parse_synthesized_id(&id).map(|(gw, _, _)| gw);
     {
         let mut connecting = state.devserver_connecting.lock().unwrap();
         if !connecting.insert(id.clone()) {
             return Ok(());
         }
     }
+    let fence = match state
+        .close_preflight
+        .connection_admission
+        .begin_devserver_connect(&id, gateway_id.as_deref())
+    {
+        Ok(fence) => fence,
+        Err(message) => {
+            state.devserver_connecting.lock().unwrap().remove(&id);
+            return Err(message);
+        }
+    };
     refresh_launcher(&app, &state);
-    let result =
-        match connect_devserver_impl_inner(app.clone(), Arc::clone(&state), id.clone()).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // A failed raw dial on a plain row may mean "this URL is a
-                // gateway" (ruling out offline rows is impossible here);
-                // the one-time backstop probe answers that out-of-band.
-                if !id.starts_with("gw:") {
-                    spawn_gateway_backstop_probe(&app, &state, &id);
-                }
-                let control_terminated = e.control_terminated();
-                let message = e.message();
-                // ControlTerminated covers two very different endings, told
-                // apart by whether the control WINDOW is still up:
-                //   - the user closed the window mid-connect: nothing to keep,
-                //     tear the attempt down (the survey offers retry/edit).
-                //   - the script exited inside a still-open terminal: keep it
-                //     at "process exited". The exit watcher usually marks this
-                //     first (its poll outruns the scrape backoff); routing the
-                //     scrape's error to teardown here reaped the terminal the
-                //     watcher just chose to keep, and left the watcher's
-                //     reconnect block pointing at nothing.
+    let result = match connect_devserver_impl_inner(
+        app.clone(),
+        Arc::clone(&state),
+        id.clone(),
+        fence,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // A failed raw dial on a plain row may mean "this URL is a
+            // gateway" (ruling out offline rows is impossible here);
+            // the one-time backstop probe answers that out-of-band.
+            if !id.starts_with("gw:") {
+                spawn_gateway_backstop_probe(&app, &state, &id);
+            }
+            let control_terminated = e.control_terminated();
+            let message = e.message();
+            // Guard error cleanup by `fence.epoch`: if a concurrent disconnect
+            // or forget already bumped this devserver's epoch, teardown owns
+            // cleanup and this stale attempt must not clobber a newer attempt.
+            if state
+                .close_preflight
+                .connection_admission
+                .is_devserver_epoch_current(&id, fence.epoch)
+            {
                 let control_window_live = app
                     .get_webview_window(&serve::control_terminal_label(&id))
                     .is_some();
@@ -2296,23 +2473,22 @@ async fn connect_devserver_impl(
                     .unwrap()
                     .contains_key(&id)
                 {
-                    // The control script exited inside a still-open terminal, or
-                    // the connect failed with its script still live (for example
-                    // `ssh -N` up, but the devserver behind it is a wrong
-                    // protocol or slow to answer): keep the control terminal so
-                    // the user can read the failure, and block reconnect until
-                    // they close it.
                     mark_devserver_control_exited(&app, &state, &id);
                 } else {
-                    // No control terminal to keep (a no-script devserver, or the
-                    // failure predates the control run): drop the conn + windows.
                     state.devservers.remove(&id);
                     remove_devserver_windows(&app, &state, &id);
                 }
-                Err(message)
             }
-        };
-    state.devserver_connecting.lock().unwrap().remove(&id);
+            Err(message)
+        }
+    };
+    if state
+        .close_preflight
+        .connection_admission
+        .clear_connecting_if_token(&id, fence.token)
+    {
+        state.devserver_connecting.lock().unwrap().remove(&id);
+    }
     refresh_launcher(&app, &state);
     result
 }
@@ -2532,6 +2708,7 @@ async fn rostered_conn<R: tauri::Runtime>(
         token: String::new(),
         name,
         gateway: Some(Box::new(gateway)),
+        devserver_version: None,
     })
 }
 
@@ -2548,6 +2725,7 @@ async fn connect_rostered_devserver(
     gateway_id: String,
     owner: String,
     devserver_id: String,
+    fence: close_preflight::ConnectFence,
 ) -> Result<(), ConnectDevserverError> {
     let policy_lock = state.native_policy_lock(&id);
     let _policy_guard = policy_lock.lock().await;
@@ -2565,6 +2743,13 @@ async fn connect_rostered_devserver(
         )
     };
     recheck()?;
+    if !state
+        .close_preflight
+        .connection_admission
+        .is_devserver_fence_current(&id, Some(&gateway_id), fence)
+    {
+        return Err(format!("devserver {id} disconnected while connecting").into());
+    }
     let conn = rostered_conn(&app, &state, &id, &gateway_id, &owner, &devserver_id).await?;
 
     let proxy_origin = conn
@@ -2583,25 +2768,28 @@ async fn connect_rostered_devserver(
         .await
         .map_err(|e| format!("authenticating gateway devserver proxy: {e}"))?;
     recheck()?;
-    state.devservers.set(id.clone(), conn.clone());
+    publish_devserver_conn_if_current(&state, &id, Some(&gateway_id), fence, &conn)?;
 
     seed_devserver_color(
         &state,
         &id,
+        Some(&gateway_id),
+        fence,
         &conn,
         "eager gateway pane-colour seed failed; the colour watch will fill it",
     )
     .await;
 
     // Seed the devserver's self-reported OS so the launcher's machine icon
-    // renders instead of the neutral globe. The raw-connect path reads it from
-    // the `fetch_info` probe, which the gateway proxy never forwards, so the
-    // rostered path reads the launcher shell's host-os meta; no `pretty_name`
-    // travels that surface (the icon is driven by `os` alone). Best-effort:
-    // connect must not fail on a cosmetic seed, the icon just stays neutral.
+    // renders instead of the neutral globe.
     match devserver::fetch_gateway_host_os(&conn).await {
         Ok(os) => {
-            state.devserver_feed.seed_os(id.clone(), os, None);
+            let _ = state
+                .close_preflight
+                .connection_admission
+                .with_devserver_fence_locked(&id, Some(&gateway_id), fence, || {
+                    state.devserver_feed.seed_os(id.clone(), os, None);
+                });
         }
         Err(e) => {
             tracing::debug!(
@@ -2617,25 +2805,37 @@ async fn connect_rostered_devserver(
         return Err(e.into());
     }
 
-    let (cancel, snapshot, view) = window_watcher_wiring::spawn_devserver_window_watcher(
+    let prepared = window_watcher_wiring::prepare_devserver_window_watcher(
         id.clone(),
         app.clone(),
         conn.clone(),
     )
-    .await?;
+    .await;
     if let Err(e) = recheck() {
         state.devservers.remove(&id);
-        let _ = cancel.send(DevserverWatcherStop::CloseWindows);
         return Err(e.into());
     }
-    wire_devserver_watcher(
-        &app,
-        &state,
-        &id,
-        conn,
-        (cancel, snapshot, view),
-        Some(rows),
-    );
+    let version_prefix = rows
+        .first()
+        .map(|row| row.prefix.clone())
+        .unwrap_or_default();
+    let conn_for_version = conn.clone();
+    let wired = wire_devserver_watcher(&app, &state, &id, fence, conn, prepared, Some(rows));
+    wired?;
+    // Populate remote version hint best-effort so close-preflight boot waits
+    // can tune their budget without delaying connect.
+    let state_for_version = Arc::clone(&state);
+    let id_for_version = id.clone();
+    let origin_for_version = proxy_origin.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(version) =
+            devserver::fetch_gateway_build_info_version(&conn_for_version, &version_prefix).await
+        {
+            state_for_version
+                .devservers
+                .set_devserver_version_if_origin(&id_for_version, &origin_for_version, version);
+        }
+    });
     refresh_launcher(&app, &state);
     Ok(())
 }
@@ -2648,12 +2848,14 @@ async fn connect_devserver_impl_inner(
     app: tauri::AppHandle,
     state: Arc<AppState>,
     id: String,
+    fence: close_preflight::ConnectFence,
 ) -> Result<(), ConnectDevserverError> {
     // Rostered gateway devservers route through the gateway manager's
     // state, never the persisted vec: the synthesized id carries the
     // (gateway, owner, devserver) triple.
     if let Some((gateway_id, owner, devserver_id)) = gateway::parse_synthesized_id(&id) {
-        return connect_rostered_devserver(app, state, id, gateway_id, owner, devserver_id).await;
+        return connect_rostered_devserver(app, state, id, gateway_id, owner, devserver_id, fence)
+            .await;
     }
     let (url, script, stored_token, configured_label, auto_hide_control) = {
         let cfg = state.store.lock().unwrap().get().map_err(err)?;
@@ -2689,6 +2891,13 @@ async fn connect_devserver_impl_inner(
     let control = if script.trim().is_empty() {
         None
     } else {
+        if !state
+            .close_preflight
+            .connection_admission
+            .is_devserver_fence_current(&id, None, fence)
+        {
+            return Err(format!("devserver {id} disconnected while connecting").into());
+        }
         reap_devserver_control_terminal(&app, &state, &id).await;
         let ct = serve::spawn_control_terminal_window(
             app.clone(),
@@ -2702,14 +2911,41 @@ async fn connect_devserver_impl_inner(
             .control_terminal_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        state.control_terminal_runs.lock().unwrap().insert(
-            id.clone(),
-            ControlTerminalRun {
-                generation,
-                prefix: ct.prefix.clone(),
-                script_based: true,
-            },
-        );
+        let published = state
+            .close_preflight
+            .connection_admission
+            .with_devserver_fence_locked(&id, None, fence, || {
+                state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        id.clone(),
+                        ControlTerminalRun {
+                            generation,
+                            prefix: ct.prefix.clone(),
+                            script_based: true,
+                        },
+                    );
+                state.devserver_feed.seed_library_id(id.clone(), id.clone());
+            });
+        if published.is_none() {
+            // Epoch moved while the control terminal was spawning: reap ONLY
+            // our own spawned tenant/window so a newer connect is untouched.
+            if let Some(embedded) = state.embedded() {
+                let _ = embedded.close_terminal_tenant(&ct.prefix).await;
+            }
+            if state
+                .control_terminal_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .is_none()
+            {
+                serve::close_window_by_label(&app, &serve::control_terminal_label(&id));
+            }
+            return Err(format!("devserver {id} disconnected while connecting").into());
+        }
         spawn_control_terminal_exit_watcher(
             app.clone(),
             Arc::clone(&state),
@@ -2718,7 +2954,6 @@ async fn connect_devserver_impl_inner(
             generation,
             true,
         );
-        state.devserver_feed.seed_library_id(id.clone(), id.clone());
         if let Some(embedded) = state.embedded() {
             embedded.mint_control_window(
                 serve::control_terminal_label(&id),
@@ -2788,50 +3023,41 @@ async fn connect_devserver_impl_inner(
     } else {
         info.host_label.clone()
     };
+    let devserver_version = (!info.devserver_version.trim().is_empty())
+        .then(|| info.devserver_version.trim().to_string());
     let conn = devserver::DevserverConn {
         host,
         port,
         token,
         name,
         gateway: None,
+        devserver_version,
     };
     devserver::fetch_workspaces(&conn)
         .await
         .map_err(|e| format!("authenticating devserver management API: {e}"))?;
-    state.devservers.set(id.clone(), conn.clone());
-    // Seed this devserver's `library_id` into the launcher
-    // feed BEFORE the control mint so the launcher resolves the control row's group
-    // to the devserver's NAME from the FIRST render, not apart from it. Without it
-    // `library_id_of` stays None until a window syncs the mapping, and the launcher
-    // (which matches the control row's `library_id` against each devserver's
-    // reported id) groups it separately. Non-empty only: `info.library_id` defaults
-    // to "" if the devserver omitted it; the launcher's never-blank fallback is
-    // only a safety net.
+    publish_devserver_conn_if_current(&state, &id, None, fence, &conn)?;
     let control_library_id = if info.library_id.is_empty() {
         id.clone()
     } else {
         info.library_id.clone()
     };
-    state
-        .devserver_feed
-        .seed_library_id(id.clone(), control_library_id.clone());
-    // Seed the self-reported OS alongside the library_id so the launcher's
-    // machine icon renders from the first feed read. Non-empty only: a devserver
-    // too old to report `os` leaves the icon neutral rather than blanking it.
-    if !info.os.is_empty() {
-        state
-            .devserver_feed
-            .seed_os(id.clone(), info.os.clone(), info.pretty_name.clone());
+    let seeded = state
+        .close_preflight
+        .connection_admission
+        .with_devserver_fence_locked(&id, None, fence, || {
+            state
+                .devserver_feed
+                .seed_library_id(id.clone(), control_library_id.clone());
+            if !info.os.is_empty() {
+                state
+                    .devserver_feed
+                    .seed_os(id.clone(), info.os.clone(), info.pretty_name.clone());
+            }
+        });
+    if seeded.is_none() {
+        return Err(format!("devserver {id} disconnected while connecting").into());
     }
-    // Mint the connect-script control terminal as a chan-library registry row
-    // under this devserver's `library_id`. The native window was
-    // already opened imperatively by `spawn_control_terminal_window`;
-    // this furnishes only the feed row, so the control terminal rides
-    // `/api/library/windows` with a REAL library_id, shows the devserver group on
-    // a zero-window connect, survives reload, and is reaped by
-    // `reap_control_window` on the connect-script PTY exit. Minted HERE
-    // (post-`wait_for_devserver`) because the library_id only arrives with `info`;
-    // read-time assembly resolves the row's prefix/token/connected from the tenant.
     if let Some((ct, generation)) = &control {
         ensure_control_run_live(&state, &id, *generation, &ct.prefix)?;
         if let Some(embedded) = state.embedded() {
@@ -2845,6 +3071,8 @@ async fn connect_devserver_impl_inner(
     seed_devserver_color(
         &state,
         &id,
+        None,
+        fence,
         &conn,
         "eager pane-colour seed failed; the colour watch will fill it",
     )
@@ -2853,19 +3081,18 @@ async fn connect_devserver_impl_inner(
         ensure_control_run_live(&state, &id, *generation, &ct.prefix)?;
     }
     // The window watcher is the SOLE driver of this devserver's native windows:
-    // spawn it over the library feed (`/api/library/windows/watch`), and its
-    // snapshots reconcile open whatever the devserver persisted. An EMPTY feed is
-    // valid (a fresh devserver, or one the user emptied before disconnecting).
-    let (cancel, snapshot, view) = window_watcher_wiring::spawn_devserver_window_watcher(
+    // prepare it over the library feed and activate atomically under `fence`.
+    let prepared = window_watcher_wiring::prepare_devserver_window_watcher(
         id.clone(),
         app.clone(),
         conn.clone(),
     )
-    .await?;
+    .await;
     if let Some((ct, generation)) = &control {
         ensure_control_run_live(&state, &id, *generation, &ct.prefix)?;
     }
-    wire_devserver_watcher(&app, &state, &id, conn, (cancel, snapshot, view), None);
+    let wired = wire_devserver_watcher(&app, &state, &id, fence, conn, prepared, None);
+    wired?;
     // The desktop does not mint a boot terminal on connect: the headless
     // devserver runs the library's own first-open rule when it opens (one
     // terminal the very first time, never re-minted once the user closes it), so
@@ -3136,35 +3363,36 @@ fn list_devservers_from_handoff(
         .collect()
 }
 
-/// The `chan devserver forget` handoff: remove one registration row. A live
-/// (connected or connecting) row refuses without `force`; with it, the
-/// registry's remove hook performs the disconnect-and-remove in one stroke.
-/// The remote devserver process keeps running either way.
-fn forget_devserver_from_handoff(
+/// The `chan devserver forget` handoff: remove one registration row through the
+/// shared sealed teardown so any paused connect or watcher cannot race past
+/// forget, and live rows run preflight (or forced drain) before removal.
+async fn forget_devserver_from_handoff(
+    app: &tauri::AppHandle,
     state: &Arc<AppState>,
     target: &str,
     force: bool,
+    cli_deadline: std::time::Instant,
+    retired: chan_server::handoff::CallerRetired,
 ) -> Result<(), String> {
-    use chan_server::DevserverRegistry;
     let id = resolve_devserver_target(state, target)?;
     let live = state.devservers.is_connected(&id)
-        || state.devserver_connecting.lock().unwrap().contains(&id);
+        || state
+            .devserver_connecting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&id);
     if live && !force {
         return Err(format!(
             "devserver {target:?} is connected; run `chan devserver disconnect {target}` \
              first, or pass --force to disconnect and forget in one step."
         ));
     }
-    let registry = state.devserver_registry();
-    // `remove` fires the remove hook, which reaps any live connection and
-    // windows; `Ok(false)` means the row vanished in a race, which is the
-    // goal state either way.
-    registry.remove(&id)?;
-    // Like the register handoff: a registry mutation with no window mints no
-    // feed push, so the launcher needs an explicit signal to re-list.
-    if let Some(embedded) = state.embedded() {
-        embedded.signal_library_change();
-    }
+    let _ = run_sealed_connection_teardown(
+        app,
+        state,
+        SealedTeardownOptions::cli_devserver(id, true, force, cli_deadline, retired),
+    )
+    .await?;
     Ok(())
 }
 
@@ -3692,9 +3920,43 @@ async fn desktop_handle_upgrade(
     check_only: bool,
 ) -> chan_server::handoff::Response {
     use chan_server::handoff::{Response, CHAN_VERSION};
+    use close_preflight::{ShutdownTargetAction, UpgradeState};
 
     if let Some(message) = desktop_updater_refusal() {
         return Response::Error { message };
+    }
+
+    let state = Arc::clone(&app.state::<Arc<AppState>>());
+    if !check_only {
+        let current = state
+            .close_preflight
+            .upgrade_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match current {
+            UpgradeState::Downloading | UpgradeState::Installing => {
+                return Response::UpgradeStarted {
+                    desktop_version: CHAN_VERSION.into(),
+                };
+            }
+            UpgradeState::PendingRestart { version } => {
+                let app_bg = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    request_app_shutdown(
+                        app_bg,
+                        ShutdownTargetAction::Restart,
+                        None,
+                        Some(version),
+                    )
+                    .await;
+                });
+                return Response::UpgradeStarted {
+                    desktop_version: CHAN_VERSION.into(),
+                };
+            }
+            UpgradeState::Idle | UpgradeState::Checking => {}
+        }
     }
 
     let updater = match desktop_updater(&app) {
@@ -3706,10 +3968,25 @@ async fn desktop_handle_upgrade(
         }
     };
 
+    if !check_only {
+        *state
+            .close_preflight
+            .upgrade_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Checking;
+    }
+
     match updater.check().await {
         Ok(Some(update)) => {
             let version = update.version.clone();
             if let Some(message) = update_floor::refusal(&update) {
+                if !check_only {
+                    *state
+                        .close_preflight
+                        .upgrade_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Idle;
+                }
                 return Response::Error { message };
             }
             if check_only {
@@ -3718,28 +3995,50 @@ async fn desktop_handle_upgrade(
                     available: Some(version),
                 };
             }
-            // Fire-and-return: install in the background; the CLI already has
-            // its `UpgradeStarted` ack.
+            *state
+                .close_preflight
+                .upgrade_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Downloading;
             let app_bg = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = Arc::clone(&app_bg.state::<Arc<AppState>>());
-                // Serialize with the on-launch check; when it already installed
-                // this version, relaunching is all that is left to do.
-                let _gate = state.update_gate.lock().await;
-                if state.update_installed_version.lock().unwrap().as_deref()
+                let gate = state.update_gate.lock().await;
+                if state
+                    .update_installed_version
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_deref()
                     == Some(version.as_str())
                 {
-                    tracing::info!(%version, "update already installed by the on-launch check; relaunching");
-                    let _ = begin_normal_shutdown(app_bg, ShutdownAction::Restart);
+                    *state
+                        .close_preflight
+                        .upgrade_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = UpgradeState::PendingRestart {
+                        version: version.clone(),
+                    };
+                    drop(gate);
+                    tracing::info!(%version, "update already installed by the on-launch check; requesting restart");
+                    request_app_shutdown(
+                        app_bg,
+                        ShutdownTargetAction::Restart,
+                        None,
+                        Some(version),
+                    )
+                    .await;
                     return;
                 }
-                match update
+                *state
+                    .close_preflight
+                    .upgrade_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Installing;
+                let install_res = update
                     .download_and_install(|_chunk, _total| {}, || {})
-                    .await
-                {
+                    .await;
+                match install_res {
                     Ok(()) => {
-                        // Re-affirm the shims to the (possibly relocated)
-                        // binary before relaunching into the new version.
                         match cs_install::install_bin_shims() {
                             Ok(n) => {
                                 tracing::info!(shims = n, "re-affirmed bin shims after update")
@@ -3748,11 +4047,36 @@ async fn desktop_handle_upgrade(
                                 tracing::warn!(error = %e, "re-affirming bin shims after update failed")
                             }
                         }
-                        *state.update_installed_version.lock().unwrap() = Some(version.clone());
-                        tracing::info!(%version, "chan-desktop update installed; relaunching");
-                        let _ = begin_normal_shutdown(app_bg, ShutdownAction::Restart);
+                        *state
+                            .update_installed_version
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(version.clone());
+                        *state
+                            .close_preflight
+                            .upgrade_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = UpgradeState::PendingRestart {
+                            version: version.clone(),
+                        };
+                        // Release `update_gate` before starting interactive
+                        // shutdown preflight so concurrent checks are never blocked.
+                        drop(gate);
+                        tracing::info!(%version, "chan-desktop update installed; requesting restart");
+                        request_app_shutdown(
+                            app_bg,
+                            ShutdownTargetAction::Restart,
+                            None,
+                            Some(version),
+                        )
+                        .await;
                     }
                     Err(e) => {
+                        *state
+                            .close_preflight
+                            .upgrade_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Idle;
+                        drop(gate);
                         tracing::warn!(error = %e, "chan-desktop update failed");
                         emit_system_notice(
                             &app_bg,
@@ -3766,35 +4090,82 @@ async fn desktop_handle_upgrade(
                 desktop_version: CHAN_VERSION.into(),
             }
         }
-        Ok(None) => Response::UpgradeChecked {
-            desktop_version: CHAN_VERSION.into(),
-            available: None,
-        },
-        Err(e) => Response::Error {
-            message: format!("update check failed: {e}"),
-        },
+        Ok(None) => {
+            if !check_only {
+                *state
+                    .close_preflight
+                    .upgrade_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Idle;
+            }
+            Response::UpgradeChecked {
+                desktop_version: CHAN_VERSION.into(),
+                available: None,
+            }
+        }
+        Err(e) => {
+            if !check_only {
+                *state
+                    .close_preflight
+                    .upgrade_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Idle;
+            }
+            Response::Error {
+                message: format!("update check failed: {e}"),
+            }
+        }
     }
 }
 
-/// The Windows arm of the handoff upgrade. The install IS the exit here:
-/// `tauri-plugin-updater` launches the NSIS installer (passive, `/R` so it
-/// relaunches the app) and exits the process itself, so the bytes are
-/// downloaded and verified first, then the embedded tenants are drained
-/// through `begin_normal_shutdown`, and only then is the installer handed
-/// the bytes. Fire-and-return like the unix arm: the CLI already has its
-/// `UpgradeStarted` ack and its "it will relaunch when done" stays true.
+/// The Windows arm of the handoff upgrade. Downloads and stages bytes into
+/// `pending_update` without taking them until shutdown commits `Running -> Draining`.
 #[cfg(windows)]
 async fn desktop_handle_upgrade(
     app: tauri::AppHandle,
     check_only: bool,
 ) -> chan_server::handoff::Response {
     use chan_server::handoff::{Response, CHAN_VERSION};
+    use close_preflight::{ShutdownTargetAction, UpgradeState};
 
     if let Some(message) = desktop_updater_refusal() {
         return Response::Error { message };
     }
     if let Some(message) = windows_devserver_daemon_refusal(chan::self_managed_devserver_pid()) {
         return Response::Error { message };
+    }
+
+    let state = Arc::clone(&app.state::<Arc<AppState>>());
+    if !check_only {
+        let current = state
+            .close_preflight
+            .upgrade_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match current {
+            UpgradeState::Downloading | UpgradeState::Installing => {
+                return Response::UpgradeStarted {
+                    desktop_version: CHAN_VERSION.into(),
+                };
+            }
+            UpgradeState::PendingRestart { version } => {
+                let app_bg = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    request_app_shutdown(
+                        app_bg,
+                        ShutdownTargetAction::InstallUpdate,
+                        None,
+                        Some(version),
+                    )
+                    .await;
+                });
+                return Response::UpgradeStarted {
+                    desktop_version: CHAN_VERSION.into(),
+                };
+            }
+            UpgradeState::Idle | UpgradeState::Checking => {}
+        }
     }
 
     let updater = match desktop_updater(&app) {
@@ -3806,10 +4177,25 @@ async fn desktop_handle_upgrade(
         }
     };
 
+    if !check_only {
+        *state
+            .close_preflight
+            .upgrade_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Checking;
+    }
+
     match updater.check().await {
         Ok(Some(update)) => {
             let version = update.version.clone();
             if let Some(message) = update_floor::refusal(&update) {
+                if !check_only {
+                    *state
+                        .close_preflight
+                        .upgrade_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Idle;
+                }
                 return Response::Error { message };
             }
             if check_only {
@@ -3818,45 +4204,69 @@ async fn desktop_handle_upgrade(
                     available: Some(version),
                 };
             }
+            *state
+                .close_preflight
+                .upgrade_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Downloading;
             let app_bg = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = Arc::clone(&app_bg.state::<Arc<AppState>>());
-                // Serialize with the on-launch check, and reuse the bytes it
-                // staged for this same version instead of downloading twice.
-                let _gate = state.update_gate.lock().await;
-                let staged = state
+                let gate = state.update_gate.lock().await;
+                let already_staged = state
                     .pending_update
                     .lock()
-                    .unwrap()
-                    .take_if(|p| p.version == version)
-                    .map(|p| p.bytes);
-                let bytes = match staged {
-                    Some(bytes) => {
-                        tracing::info!(%version, "installing the update staged by the on-launch check");
-                        Ok(bytes)
-                    }
-                    None => update.download(|_chunk, _total| {}, || {}).await,
-                };
-                match bytes {
-                    Ok(bytes) => {
-                        tracing::info!(%version, "chan-desktop update downloaded; installing and relaunching");
-                        if begin_normal_shutdown(
-                            app_bg.clone(),
-                            ShutdownAction::InstallUpdate {
-                                update: Box::new(update),
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .is_some_and(|p| p.version == version);
+                let staged_ok = if already_staged {
+                    tracing::info!(%version, "reusing update bytes staged by on-launch check");
+                    Ok(())
+                } else {
+                    match update.download(|_chunk, _total| {}, || {}).await {
+                        Ok(bytes) => {
+                            *state
+                                .pending_update
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(PendingUpdate {
+                                update,
                                 bytes,
-                            },
-                        )
-                        .is_err()
-                        {
-                            emit_system_notice(
-                                &app_bg,
-                                "warning",
-                                "chan-desktop update not installed: a shutdown was already in progress; relaunch and run `chan upgrade` again",
-                            );
+                                version: version.clone(),
+                            });
+                            Ok(())
                         }
+                        Err(e) => Err(e),
+                    }
+                };
+                match staged_ok {
+                    Ok(()) => {
+                        *state
+                            .close_preflight
+                            .upgrade_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = UpgradeState::PendingRestart {
+                            version: version.clone(),
+                        };
+                        // Release `update_gate` before starting shutdown
+                        // preflight; `pending_update` stays staged until
+                        // `Running -> Draining` commits.
+                        drop(gate);
+                        tracing::info!(%version, "chan-desktop update staged; requesting restart");
+                        request_app_shutdown(
+                            app_bg,
+                            ShutdownTargetAction::InstallUpdate,
+                            None,
+                            Some(version),
+                        )
+                        .await;
                     }
                     Err(e) => {
+                        *state
+                            .close_preflight
+                            .upgrade_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Idle;
+                        drop(gate);
                         tracing::warn!(error = %e, "chan-desktop update failed");
                         emit_system_notice(
                             &app_bg,
@@ -3870,13 +4280,31 @@ async fn desktop_handle_upgrade(
                 desktop_version: CHAN_VERSION.into(),
             }
         }
-        Ok(None) => Response::UpgradeChecked {
-            desktop_version: CHAN_VERSION.into(),
-            available: None,
-        },
-        Err(e) => Response::Error {
-            message: format!("update check failed: {e}"),
-        },
+        Ok(None) => {
+            if !check_only {
+                *state
+                    .close_preflight
+                    .upgrade_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Idle;
+            }
+            Response::UpgradeChecked {
+                desktop_version: CHAN_VERSION.into(),
+                available: None,
+            }
+        }
+        Err(e) => {
+            if !check_only {
+                *state
+                    .close_preflight
+                    .upgrade_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = UpgradeState::Idle;
+            }
+            Response::Error {
+                message: format!("update check failed: {e}"),
+            }
+        }
     }
 }
 
@@ -3940,6 +4368,14 @@ fn spawn_launch_update_check(app: tauri::AppHandle) {
                             }
                         }
                         *state.update_installed_version.lock().unwrap() = Some(version.clone());
+                        *state
+                            .close_preflight
+                            .upgrade_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            close_preflight::UpgradeState::PendingRestart {
+                                version: version.clone(),
+                            };
                         tracing::info!(%version, "on-launch update installed; notifying launcher");
                         notify_desktop_update_ready(&app, &version, true);
                     }
@@ -3997,6 +4433,14 @@ fn spawn_launch_update_check(app: tauri::AppHandle) {
                             bytes,
                             version: version.clone(),
                         });
+                        *state
+                            .close_preflight
+                            .upgrade_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            close_preflight::UpgradeState::PendingRestart {
+                                version: version.clone(),
+                            };
                         tracing::info!(%version, "on-launch update downloaded; notifying launcher");
                         notify_desktop_update_ready(&app, &version, false);
                     }
@@ -4104,66 +4548,64 @@ fn appimage_relaunch_command(
     command
 }
 
-/// The launcher update dialog's Restart, answered by the in-window launcher's
-/// IPC (launcher_panel.rs).
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn restart_desktop_after_update(app: tauri::AppHandle) -> Result<(), String> {
-    let _ = begin_normal_shutdown(app, ShutdownAction::Restart);
-    Ok(())
-}
-
-/// Windows: the dialog's restart installs the staged update. The drain runs
-/// first, then the installer takes the bytes and relaunches the app.
-#[cfg(windows)]
-fn restart_desktop_after_update(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(message) = windows_devserver_daemon_refusal(chan::self_managed_devserver_pid()) {
-        return Err(message);
-    }
-    let state = Arc::clone(&app.state::<Arc<AppState>>());
-    let pending = state.pending_update.lock().unwrap().take();
-    let Some(PendingUpdate {
-        update,
-        bytes,
-        version,
-    }) = pending
-    else {
-        return Err(
-            "no downloaded update is staged; relaunch chan-desktop to check again".to_string(),
-        );
-    };
-    tracing::info!(%version, "installing the staged update and relaunching");
-    match begin_normal_shutdown(
-        app,
-        ShutdownAction::InstallUpdate {
-            update: Box::new(update),
-            bytes,
-        },
-    ) {
-        Ok(()) => Ok(()),
-        // A quit or an earlier install is already draining: keep the staged
-        // bytes so the dialog can retry once it settles, and say so.
-        Err(ShutdownAction::InstallUpdate { update, bytes }) => {
-            *state.pending_update.lock().unwrap() = Some(PendingUpdate {
-                update: *update,
-                bytes,
-                version,
-            });
-            Err(
-                "chan-desktop is already shutting down; the staged update was not installed, \
-                 relaunch and restart again"
-                    .to_string(),
+/// Handle the launcher update dialog's Restart action asynchronously through
+/// `ShutdownCoordinator`. `reply` settles with `Proceeding` right before
+/// launcher panels close on commit, `Cancelled` if the user keeps editing, or
+/// `Busy` when another quit or close prompt is active.
+pub(crate) fn request_update_restart_from_launcher(
+    app: tauri::AppHandle,
+    reply: tokio::sync::oneshot::Sender<close_preflight::UpdateRestartOutcome>,
+) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        tauri::async_runtime::spawn(async move {
+            request_app_shutdown(
+                app,
+                close_preflight::ShutdownTargetAction::Restart,
+                Some(reply),
+                None,
             )
-        }
-        Err(_) => Err("chan-desktop is already shutting down".to_string()),
+            .await;
+        });
     }
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn restart_desktop_after_update(_app: tauri::AppHandle) -> Result<(), String> {
-    Err(format!(
-        "desktop self-upgrade is not supported on {}",
-        std::env::consts::OS
-    ))
+    #[cfg(windows)]
+    {
+        if let Some(message) = windows_devserver_daemon_refusal(chan::self_managed_devserver_pid())
+        {
+            emit_system_notice(&app, "warning", message);
+            let _ = reply.send(close_preflight::UpdateRestartOutcome::Cancelled);
+            return;
+        }
+        let has_pending = app
+            .state::<Arc<AppState>>()
+            .pending_update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !has_pending {
+            emit_system_notice(
+                &app,
+                "warning",
+                "no downloaded update is staged; relaunch chan-desktop to check again",
+            );
+            let _ = reply.send(close_preflight::UpdateRestartOutcome::Cancelled);
+            return;
+        }
+        tauri::async_runtime::spawn(async move {
+            request_app_shutdown(
+                app,
+                close_preflight::ShutdownTargetAction::InstallUpdate,
+                Some(reply),
+                None,
+            )
+            .await;
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = app;
+        let _ = reply.send(close_preflight::UpdateRestartOutcome::Cancelled);
+    }
 }
 
 /// Result of a reachability probe for the connecting page or an open window
@@ -4847,15 +5289,377 @@ fn devserver_card_for_window(feed: &DevserverFeed, label: &str) -> Result<Option
 /// from a page that does not say. Generic over the runtime so that the mock
 /// runtime can invoke it as a page does, by its IPC name and argument keys.
 #[tauri::command]
-fn reload_window<R: tauri::Runtime>(
-    state: State<Arc<AppState>>,
+async fn reload_window<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
     window: tauri::WebviewWindow<R>,
     token_stored: Option<bool>,
-) -> Result<(), String> {
-    if route_window_reload(state.inner(), window.label(), token_stored)? {
-        return Ok(());
+) -> Result<close_preflight::LeaveOutcome, String> {
+    use close_preflight::{
+        classify_discard_reply, classify_prepare_reply, finalize_timeout_for_visibility,
+        prompt_single_window_unverified, reload_preflight_policy, run_window_finalize,
+        run_window_report, verify_commit_gate, ClaimKind, ClosePreflightAction,
+        ClosePreflightDecision, ClosePreflightFinalizeDetail, ClosePreflightMode, FinalizeIntent,
+        FinalizeStatus, LeaveOutcome, PrepareStepOutcome, PreparedTarget, ReloadPreflightPolicy,
+        ReportTarget, WindowReportResult, DRAIN_DEADLINE, NORMAL_DRAIN_MS,
+    };
+
+    let state_arc = Arc::clone(state.inner());
+    if state_arc.is_shutdown_admission_sealed()
+        || state_arc.close_preflight.is_draining_or_exiting()
+    {
+        return Ok(LeaveOutcome::StayedOnPage {
+            reason: "shutting_down".to_string(),
+        });
     }
-    reload_in_page(&window)
+    let label = window.label().to_string();
+    let eligible = serve::is_workspace_webview_label(&label)
+        || label.starts_with("control-terminal-")
+        || label == terminal_mode::WINDOW_LABEL;
+    let snapshot = state_arc.close_preflight.registry.snapshot_window(&label);
+    let policy = if eligible {
+        snapshot
+            .as_ref()
+            .map(|snap| reload_preflight_policy(&snap.support))
+            .unwrap_or(ReloadPreflightPolicy::BypassToReload)
+    } else {
+        ReloadPreflightPolicy::BypassToReload
+    };
+
+    match policy {
+        ReloadPreflightPolicy::BypassToReload => {
+            if route_window_reload(&state_arc, &label, token_stored)? {
+                return Ok(LeaveOutcome::Navigated);
+            }
+            reload_in_page(&window)?;
+            Ok(LeaveOutcome::Navigated)
+        }
+        ReloadPreflightPolicy::FailClosedConflict => {
+            let title = window.title().unwrap_or_else(|_| label.clone());
+            let choice = tokio::task::spawn_blocking(move || {
+                prompt_single_window_unverified(
+                    None,
+                    "Reload window?",
+                    &title,
+                    "conflicting bridge state",
+                    "Reload anyway",
+                )
+            })
+            .await
+            .unwrap_or(native_dialog::UnconfirmedCloseChoice::KeepEditing);
+            if choice == native_dialog::UnconfirmedCloseChoice::KeepEditing {
+                return Ok(LeaveOutcome::StayedOnPage {
+                    reason: "user_cancelled".to_string(),
+                });
+            }
+            if state_arc.is_shutdown_admission_sealed()
+                || state_arc.close_preflight.is_draining_or_exiting()
+            {
+                return Ok(LeaveOutcome::StayedOnPage {
+                    reason: "shutting_down".to_string(),
+                });
+            }
+            if route_window_reload(&state_arc, &label, token_stored)? {
+                return Ok(LeaveOutcome::Navigated);
+            }
+            reload_in_page(&window)?;
+            Ok(LeaveOutcome::Navigated)
+        }
+        ReloadPreflightPolicy::RunPreflight => {
+            let Some(snap) = snapshot else {
+                if route_window_reload(&state_arc, &label, token_stored)? {
+                    return Ok(LeaveOutcome::Navigated);
+                }
+                reload_in_page(&window)?;
+                return Ok(LeaveOutcome::Navigated);
+            };
+            let claim = match try_claim_single_window(&state_arc, &label, ClaimKind::Reload) {
+                Ok(claim) => claim,
+                Err(_) => {
+                    return Ok(LeaveOutcome::StayedOnPage {
+                        reason: "busy".to_string(),
+                    });
+                }
+            };
+            let expected_claimed = vec![(label.clone(), snap.native_incarnation, snap.started_gen)];
+            let expected_doc_id = match &snap.support {
+                close_preflight::DocumentSupport::Registered { document_id, .. } => {
+                    Some(document_id.clone())
+                }
+                _ => None,
+            };
+            let visible = window.is_visible().unwrap_or(true);
+            let focused = window.is_focused().unwrap_or(true);
+            let minimized = window.is_minimized().unwrap_or(false);
+            let ack_timeout =
+                close_preflight::ack_timeout_for_visibility(visible, focused, minimized);
+            let finalize_timeout = finalize_timeout_for_visibility(visible, focused, minimized);
+            let active_transfer = active_transfer_kind_for_window(&state_arc, &label);
+            let report_target = ReportTarget {
+                native_incarnation: snap.native_incarnation,
+                started_gen: snap.started_gen,
+                expected_document_id: expected_doc_id,
+            };
+            let report_res = run_window_report(
+                &state_arc.close_preflight.registry,
+                &window,
+                &report_target,
+                ClosePreflightAction::Reload,
+                ClosePreflightMode::Interactive,
+                NORMAL_DRAIN_MS,
+                active_transfer,
+                ack_timeout,
+                DRAIN_DEADLINE,
+                |_asking| {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                },
+            )
+            .await;
+
+            let (document_id, report) = match report_res {
+                WindowReportResult::Reported {
+                    document_id,
+                    report,
+                } => (document_id, report),
+                WindowReportResult::Unverified(reason) => {
+                    let title = window.title().unwrap_or_else(|_| label.clone());
+                    let desc = reason.description();
+                    let choice = tokio::task::spawn_blocking(move || {
+                        prompt_single_window_unverified(
+                            None,
+                            "Reload window?",
+                            &title,
+                            &desc,
+                            "Reload anyway",
+                        )
+                    })
+                    .await
+                    .unwrap_or(native_dialog::UnconfirmedCloseChoice::KeepEditing);
+                    drop(claim);
+                    if choice == native_dialog::UnconfirmedCloseChoice::KeepEditing {
+                        return Ok(LeaveOutcome::StayedOnPage {
+                            reason: "user_cancelled".to_string(),
+                        });
+                    }
+                    if state_arc.is_shutdown_admission_sealed()
+                        || state_arc.close_preflight.is_draining_or_exiting()
+                    {
+                        return Ok(LeaveOutcome::StayedOnPage {
+                            reason: "shutting_down".to_string(),
+                        });
+                    }
+                    if route_window_reload(&state_arc, &label, token_stored)? {
+                        return Ok(LeaveOutcome::Navigated);
+                    }
+                    reload_in_page(&window)?;
+                    return Ok(LeaveOutcome::Navigated);
+                }
+            };
+
+            let decision = report
+                .parsed_decision()
+                .unwrap_or(ClosePreflightDecision::Cancel);
+            if decision == ClosePreflightDecision::Cancel {
+                drop(claim);
+                return Ok(LeaveOutcome::StayedOnPage {
+                    reason: "user_cancelled".to_string(),
+                });
+            }
+            let (intent, keep_promised) = match decision {
+                ClosePreflightDecision::Clean => (FinalizeIntent::KeepOnDevice, false),
+                ClosePreflightDecision::KeepOnDevice => (
+                    FinalizeIntent::KeepOnDevice,
+                    report.unconfirmed_count > 0 && report.all_copies_stored,
+                ),
+                ClosePreflightDecision::Discard => (FinalizeIntent::Discard, false),
+                ClosePreflightDecision::Cancel => unreachable!(),
+            };
+            let op_id_str = claim.op_id().to_string();
+            let disarm_in_freeze = intent == FinalizeIntent::KeepOnDevice;
+            let freeze_sent = std::time::Instant::now();
+            let freeze_detail = ClosePreflightFinalizeDetail::freeze_and_verify(
+                op_id_str.clone(),
+                String::new(),
+                document_id.clone(),
+                intent,
+                disarm_in_freeze,
+                report.document_edit_revision,
+                report.expected_protected_tab_lifetime_ids(),
+                report.target_tokens(),
+            );
+            let freeze_reply = match run_window_finalize(
+                &state_arc.close_preflight.registry,
+                &window,
+                snap.native_incarnation,
+                snap.started_gen,
+                freeze_detail,
+                finalize_timeout,
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err(_) => {
+                    let restore = ClosePreflightFinalizeDetail::resume_and_restore(
+                        op_id_str,
+                        uuid::Uuid::new_v4().to_string(),
+                        document_id,
+                    );
+                    let _ = close_preflight::dispatch_finalize_event(&window, &restore);
+                    drop(claim);
+                    return Ok(LeaveOutcome::StayedOnPage {
+                        reason: "preflight_aborted".to_string(),
+                    });
+                }
+            };
+
+            let mut earliest_disarm_sent = disarm_in_freeze.then_some(freeze_sent);
+            let mut prepared = match classify_prepare_reply(intent, disarm_in_freeze, freeze_reply)
+            {
+                PrepareStepOutcome::Frozen {
+                    short_lease_disarmed,
+                    verified_targets,
+                    skip_discard_step,
+                } => {
+                    if short_lease_disarmed && earliest_disarm_sent.is_none() {
+                        earliest_disarm_sent = Some(freeze_sent);
+                    }
+                    let mut target = PreparedTarget {
+                        label: label.clone(),
+                        native_incarnation: snap.native_incarnation,
+                        started_gen: snap.started_gen,
+                        operation_id: op_id_str.clone(),
+                        document_id: document_id.clone(),
+                        intent,
+                        short_lease_disarmed,
+                        status: FinalizeStatus::FrozenOk,
+                        verified_targets,
+                        needs_abort_restore: true,
+                    };
+                    if intent == FinalizeIntent::Discard && !skip_discard_step {
+                        let discard_sent = std::time::Instant::now();
+                        earliest_disarm_sent = Some(
+                            earliest_disarm_sent
+                                .map_or(discard_sent, |prev| prev.min(discard_sent)),
+                        );
+                        let discard_detail = ClosePreflightFinalizeDetail::commit_discard(
+                            op_id_str.clone(),
+                            String::new(),
+                            document_id.clone(),
+                            report.document_edit_revision,
+                            target.verified_targets.clone(),
+                        );
+                        match run_window_finalize(
+                            &state_arc.close_preflight.registry,
+                            &window,
+                            snap.native_incarnation,
+                            snap.started_gen,
+                            discard_detail,
+                            finalize_timeout,
+                        )
+                        .await
+                        {
+                            Ok(reply) => match classify_discard_reply(reply) {
+                                PrepareStepOutcome::Discarded {
+                                    short_lease_disarmed,
+                                    verified_targets,
+                                } => {
+                                    target.status = FinalizeStatus::DiscardedOk;
+                                    target.short_lease_disarmed = short_lease_disarmed;
+                                    target.verified_targets = verified_targets;
+                                }
+                                _ => {
+                                    let restore = ClosePreflightFinalizeDetail::resume_and_restore(
+                                        op_id_str,
+                                        uuid::Uuid::new_v4().to_string(),
+                                        document_id,
+                                    );
+                                    let _ =
+                                        close_preflight::dispatch_finalize_event(&window, &restore);
+                                    drop(claim);
+                                    return Ok(LeaveOutcome::StayedOnPage {
+                                        reason: "preflight_aborted".to_string(),
+                                    });
+                                }
+                            },
+                            Err(_) => {
+                                let restore = ClosePreflightFinalizeDetail::resume_and_restore(
+                                    op_id_str,
+                                    uuid::Uuid::new_v4().to_string(),
+                                    document_id,
+                                );
+                                let _ = close_preflight::dispatch_finalize_event(&window, &restore);
+                                drop(claim);
+                                return Ok(LeaveOutcome::StayedOnPage {
+                                    reason: "preflight_aborted".to_string(),
+                                });
+                            }
+                        }
+                    }
+                    target
+                }
+                _ => {
+                    let restore = ClosePreflightFinalizeDetail::resume_and_restore(
+                        op_id_str,
+                        uuid::Uuid::new_v4().to_string(),
+                        document_id,
+                    );
+                    let _ = close_preflight::dispatch_finalize_event(&window, &restore);
+                    drop(claim);
+                    return Ok(LeaveOutcome::StayedOnPage {
+                        reason: "preflight_aborted".to_string(),
+                    });
+                }
+            };
+
+            let backstop = earliest_disarm_sent.map(close_preflight::backstop_commit_deadline_from);
+            let gate_ok = verify_commit_gate(
+                std::slice::from_ref(&prepared),
+                false,
+                None,
+                backstop,
+                std::time::Instant::now(),
+            )
+            .is_ok();
+            let claim_ok = state_arc
+                .close_preflight
+                .claims
+                .verify_claims(claim.op_id(), &expected_claimed)
+                .is_ok();
+            let sealed = state_arc.is_shutdown_admission_sealed()
+                || state_arc.close_preflight.is_draining_or_exiting();
+            if !gate_ok || !claim_ok || sealed {
+                let restore = ClosePreflightFinalizeDetail::resume_and_restore(
+                    op_id_str,
+                    uuid::Uuid::new_v4().to_string(),
+                    document_id,
+                );
+                let _ = close_preflight::dispatch_finalize_event(&window, &restore);
+                drop(claim);
+                return Ok(LeaveOutcome::StayedOnPage {
+                    reason: "preflight_aborted".to_string(),
+                });
+            }
+            if keep_promised {
+                state_arc.close_preflight.webview2.note_keep_promised();
+            }
+            prepared.needs_abort_restore = false;
+            let commit_detail = ClosePreflightFinalizeDetail::commit_point(
+                op_id_str,
+                uuid::Uuid::new_v4().to_string(),
+                document_id,
+            );
+            let _ = close_preflight::dispatch_finalize_event(&window, &commit_detail);
+            let _ = app;
+            drop(claim);
+            if route_window_reload(&state_arc, &label, token_stored)? {
+                return Ok(LeaveOutcome::Navigated);
+            }
+            reload_in_page(&window)?;
+            Ok(LeaveOutcome::Navigated)
+        }
+    }
 }
 
 /// Reload `window` in page, through the page's own `location.reload()` rather
@@ -4864,9 +5668,21 @@ fn reload_window<R: tauri::Runtime>(
 pub(crate) fn reload_in_page<R: tauri::Runtime>(
     window: &tauri::WebviewWindow<R>,
 ) -> Result<(), String> {
+    if let Some(state) = window.try_state::<Arc<AppState>>() {
+        if state.is_shutdown_admission_sealed() || state.close_preflight.is_draining_or_exiting() {
+            return Ok(());
+        }
+    }
     window
         .eval("window.location.reload()")
-        .map_err(|e| format!("reloading window: {e}"))
+        .map_err(|e| format!("reloading window: {e}"))?;
+    if let Some(state) = window.try_state::<Arc<AppState>>() {
+        state
+            .close_preflight
+            .registry
+            .on_navigation_dispatched(window.label(), None);
+    }
+    Ok(())
 }
 
 /// Hand a Reload of the window `label` to the window watcher that owns it.
@@ -5094,8 +5910,16 @@ async fn close_window_with_page(
     // attention; once the window itself is closed, reap the row/tenant so it
     // cannot linger flashing in the launcher.
     if let Some(id) = closing.strip_prefix("control-terminal-") {
-        let state = app.state::<Arc<AppState>>();
+        let state = Arc::clone(app.state::<Arc<AppState>>().inner());
         let id = id.to_string();
+        if state.devservers.is_connected(&id) {
+            run_sealed_connection_teardown(
+                &app,
+                &state,
+                SealedTeardownOptions::interactive_devserver(id.clone(), false),
+            )
+            .await?;
+        }
         close_devserver_control_terminal(&app, &state, &id).await;
         return Ok(());
     }
@@ -5215,8 +6039,19 @@ fn hide_from_close_confirm<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     label: &str,
 ) -> Result<(), String> {
-    last_window::check_window(app, label, last_window::Gesture::Hide)?;
     let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    let has_live_watcher = serve::has_live_watcher_view_for_lib(&state, label);
+    let has_remote_transfer = has_live_watcher && state.devserver_window_has_active_transfer(label);
+    if close_preflight::classify_hide_consequence(
+        label,
+        has_live_watcher,
+        has_remote_transfer,
+        false,
+    ) == close_preflight::HideConsequence::NoOpKeptOpen
+    {
+        return Ok(());
+    }
+    last_window::check_window(app, label, last_window::Gesture::Hide)?;
     serve::bury_window_now(app, &state, label);
     Ok(())
 }
@@ -5268,22 +6103,21 @@ async fn abandon_devserver_for_window(
 ) -> Result<(), String> {
     let devserver_id = devserver_id_for_window_label(&state.devserver_feed, window.label());
     if let Some(id) = devserver_id {
-        teardown_devserver_connection(&app, &state, &id).await;
+        let state_arc = Arc::clone(state.inner());
+        run_sealed_connection_teardown(
+            &app,
+            &state_arc,
+            SealedTeardownOptions::interactive_devserver(id.clone(), false),
+        )
+        .await?;
+        teardown_devserver_connection(&app, &state_arc, &id).await;
     }
     Ok(())
 }
 
 /// Reconnect the devserver backing a workspace window (the disconnect overlay's
-/// Reconnect button, desktop-only). Kill-then-act: resolve the owning devserver
-/// from the window's `<library_id>::<window_id>` label through the cached
-/// lookup, run the disconnect flow (the teardown's control-terminal reap kills
-/// a still-running connect script and clears the reconnect block), then run the
-/// connect flow, which re-runs the connect script. Tearing down first is what
-/// lets Reconnect act on a connection in ANY state: connect's `is_connected`
-/// guard would no-op a live-but-unreachable one. A connect already in flight is
-/// left alone, so a second Reconnect racing the first cannot tear down the
-/// attempt the first one just started. Inert on a local window or when no
-/// devserver matches the library.
+/// Reconnect button, desktop-only). Runs edit-aware preflight and sealed
+/// teardown before dialing again; cancelling returns `Err("cancelled")`.
 #[tauri::command]
 async fn reconnect_devserver_for_window(
     app: tauri::AppHandle,
@@ -5296,6 +6130,12 @@ async fn reconnect_devserver_for_window(
         if state_arc.devserver_connecting.lock().unwrap().contains(&id) {
             return Ok(());
         }
+        run_sealed_connection_teardown(
+            &app,
+            &state_arc,
+            SealedTeardownOptions::interactive_devserver(id.clone(), false),
+        )
+        .await?;
         teardown_devserver_connection(&app, &state_arc, &id).await;
         connect_devserver_impl(app.clone(), state_arc, id).await?;
     }
@@ -5474,12 +6314,89 @@ struct NativeVocabulary {
 /// caller; a locally served caller's grant differs at the edges but cannot
 /// skew from its host, which embeds the bundle it serves.
 #[tauri::command]
-fn native_vocabulary(app: tauri::AppHandle) -> NativeVocabulary {
+fn native_vocabulary(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    preflight_protocol: Option<u32>,
+) -> NativeVocabulary {
+    let label = window.label();
+    // Only remote `lib-*` windows may transition to `LegacyBootIpc`; local,
+    // control-terminal, and terminal-exec windows never do.
+    let is_remote = label.starts_with("lib-");
+    let state = app.state::<Arc<AppState>>();
+    state
+        .close_preflight
+        .registry
+        .record_native_vocabulary(label, is_remote, preflight_protocol);
     NativeVocabulary {
         version: app.package_info().version.to_string(),
         build: CHAN_DESKTOP_BUILD_ID,
         commands: runtime_capability::GATEWAY_WINDOW_COMMANDS,
     }
+}
+
+#[tauri::command]
+fn close_preflight_register(
+    state: State<'_, Arc<AppState>>,
+    window: tauri::WebviewWindow,
+    document_id: String,
+    protocol_version: u32,
+) -> Result<close_preflight::PageBridgeRegistration, String> {
+    state
+        .close_preflight
+        .registry
+        .register_page(window.label(), document_id, protocol_version)
+}
+
+#[tauri::command]
+fn close_preflight_ack(
+    state: State<'_, Arc<AppState>>,
+    window: tauri::WebviewWindow,
+    request_id: String,
+    document_id: String,
+) -> Result<(), String> {
+    state
+        .close_preflight
+        .registry
+        .handle_ack(window.label(), &request_id, &document_id)
+}
+
+#[tauri::command]
+fn close_preflight_report(
+    state: State<'_, Arc<AppState>>,
+    window: tauri::WebviewWindow,
+    report: close_preflight::ClosePreflightReport,
+) -> Result<(), String> {
+    state
+        .close_preflight
+        .registry
+        .handle_report(window.label(), report)
+}
+
+#[tauri::command]
+fn close_preflight_finalized(
+    state: State<'_, Arc<AppState>>,
+    window: tauri::WebviewWindow,
+    reply: close_preflight::ClosePreflightFinalized,
+) -> Result<(), String> {
+    state
+        .close_preflight
+        .registry
+        .handle_finalized(window.label(), reply)
+}
+
+#[tauri::command]
+async fn request_tmux_detach(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    window: tauri::WebviewWindow,
+    connection: String,
+) -> Result<close_preflight::TmuxDetachOutcome, String> {
+    let label = window.label().to_string();
+    let library_id = library_id_for_window_label(&label)
+        .ok_or_else(|| format!("window {label} does not belong to a chan library"))?
+        .to_string();
+    detach_tmux_connection(&app, state.inner(), &library_id, &connection).await
 }
 
 /// Browser-style zoom controls. Step size is
@@ -6025,6 +6942,11 @@ fn app_invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         titlebar_tabs::set_titlebar_tabs_preference,
         titlebar_tabs::titlebar_window_control,
         titlebar_tabs::titlebar_menu_popup,
+        close_preflight_register,
+        close_preflight_ack,
+        close_preflight_report,
+        close_preflight_finalized,
+        request_tmux_detach,
     ]
 }
 
@@ -6260,6 +7182,13 @@ fn main() {
             // Every window repaints after a display wake (wake_repaint.rs).
             #[cfg(target_os = "macos")]
             wake_repaint::install(app.handle());
+            #[cfg(target_os = "macos")]
+            {
+                close_preflight::set_macos_terminate_handler(|app| {
+                    handle_macos_application_should_terminate(app)
+                });
+                macos_terminate::install_application_should_terminate_hook(app.handle());
+            }
 
             tauri::async_runtime::spawn_blocking(|| {
                 let Some(dir) = download::downloads_dir() else {
@@ -6458,211 +7387,17 @@ fn main() {
                 // below use) so the bind + the spawned accept loop attach
                 // to it and survive after this returns.
                 let listener = tauri::async_runtime::block_on(async {
-                    chan_server::handoff::start_claimed_listener(claim, move |req| {
-                        let app = app_for_handoff.clone();
-                        let state = Arc::clone(&state_for_handoff);
-                        async move {
-                            use chan_server::handoff::{Capabilities, Request, Response, CHAN_VERSION};
-                            match req {
-                                Request::OpenWorkspace { workspace_path, .. } => {
-                                    match open_workspace_from_handoff(
-                                        app,
-                                        state,
-                                        PathBuf::from(workspace_path),
-                                    ) {
-                                        Ok(()) => Response::Opened {
-                                            desktop_version: CHAN_VERSION.into(),
-                                            capabilities: Capabilities {
-                                                open_local_workspace: true,
-                                            },
-                                        },
-                                        Err(message) => Response::Error { message },
-                                    }
-                                }
-                                Request::Upgrade { check_only, .. } => {
-                                    desktop_handle_upgrade(app, check_only).await
-                                }
-                                Request::OpenDevserver {
-                                    url, name, script, ..
-                                } => match register_devserver_from_handoff(
-                                    &app, &state, url, name, script,
-                                ) {
-                                    Ok(()) => {
-                                        let _ = app.emit(serve::SERVES_CHANGED, ());
-                                        Response::DevserverRegistered {
-                                            desktop_version: CHAN_VERSION.into(),
-                                        }
-                                    }
-                                    Err(message) => Response::Error { message },
-                                },
-                                Request::CloseWorkspace {
-                                    workspace_path,
-                                    remove,
-                                    discard_unsaved,
-                                    ..
-                                } => Response::from_close_outcome(
-                                    close_workspace_from_handoff(
-                                        app,
-                                        state,
-                                        PathBuf::from(workspace_path),
-                                        remove,
-                                        chan_workspace::UnsavedText::discard_if(discard_unsaved),
-                                    )
-                                    .await,
-                                ),
-                                Request::ListDevservers { .. } => Response::Devservers {
-                                    desktop_version: CHAN_VERSION.into(),
-                                    devservers: list_devservers_from_handoff(&state),
-                                },
-                                Request::ConnectDevserver { target, .. } => {
-                                    match resolve_devserver_target(&state, &target) {
-                                        // Fire-and-return, like Upgrade: the dial can
-                                        // spend seconds in the control script and token
-                                        // scrape, while the handoff client reads one
-                                        // line on a short timeout. The launcher owns
-                                        // the progress and any sign-in / trust prompt.
-                                        Ok(id) => {
-                                            let app = app.clone();
-                                            let state = Arc::clone(&state);
-                                            tauri::async_runtime::spawn(async move {
-                                                if let Err(e) =
-                                                    connect_devserver_impl(app, state, id).await
-                                                {
-                                                    tracing::warn!(
-                                                        error = %e,
-                                                        "handoff devserver connect failed"
-                                                    );
-                                                }
-                                            });
-                                            Response::DevserverConnectStarted {
-                                                desktop_version: CHAN_VERSION.into(),
-                                            }
-                                        }
-                                        Err(message) => Response::Error { message },
-                                    }
-                                }
-                                Request::DisconnectDevserver { target, .. } => {
-                                    match resolve_devserver_target(&state, &target) {
-                                        Ok(id) => {
-                                            teardown_devserver_connection(&app, &state, &id)
-                                                .await;
-                                            Response::DevserverDisconnected {
-                                                desktop_version: CHAN_VERSION.into(),
-                                            }
-                                        }
-                                        Err(message) => Response::Error { message },
-                                    }
-                                }
-                                Request::ForgetDevserver { target, force, .. } => {
-                                    match forget_devserver_from_handoff(&state, &target, force) {
-                                        Ok(()) => Response::DevserverForgotten {
-                                            desktop_version: CHAN_VERSION.into(),
-                                        },
-                                        Err(message) => Response::Error { message },
-                                    }
-                                }
-                                Request::ServeRemoteWorkspace {
-                                    target,
-                                    workspace_path,
-                                    ..
-                                } => match serve_remote_workspace_from_handoff(
-                                    &state,
-                                    &target,
-                                    &workspace_path,
-                                )
-                                .await
-                                {
-                                    Ok(prefix) => Response::RemoteWorkspaceServed {
-                                        desktop_version: CHAN_VERSION.into(),
-                                        prefix,
-                                    },
-                                    Err(message) => Response::Error { message },
-                                },
-                                Request::CloseRemoteWorkspace {
-                                    target,
-                                    workspace_path,
-                                    ..
-                                } => match close_remote_workspace_from_handoff(
-                                    &state,
-                                    &target,
-                                    &workspace_path,
-                                    false,
-                                )
-                                .await
-                                {
-                                    Ok((
-                                        chan_server::SetWorkspaceOnOutcome::Done { .. },
-                                        was_served,
-                                    )) => {
-                                        Response::RemoteWorkspaceClosed {
-                                            desktop_version: CHAN_VERSION.into(),
-                                            was_served,
-                                        }
-                                    }
-                                    Ok((
-                                        chan_server::SetWorkspaceOnOutcome::NeedsForce {
-                                            active_terminals,
-                                        },
-                                        _,
-                                    )) => Response::CloseRefused {
-                                        error: "live_terminals".into(),
-                                        active_terminals,
-                                    },
-                                    Err(message) => Response::Error { message },
-                                },
-                                Request::ForgetRemoteWorkspace {
-                                    target,
-                                    workspace_path,
-                                    ..
-                                } => match close_remote_workspace_from_handoff(
-                                    &state,
-                                    &target,
-                                    &workspace_path,
-                                    true,
-                                )
-                                .await
-                                {
-                                    Ok((chan_server::SetWorkspaceOnOutcome::Done { .. }, _)) => {
-                                        Response::RemoteWorkspaceForgotten {
-                                            desktop_version: CHAN_VERSION.into(),
-                                        }
-                                    }
-                                    Ok((
-                                        chan_server::SetWorkspaceOnOutcome::NeedsForce {
-                                            active_terminals,
-                                        },
-                                        _,
-                                    )) => Response::CloseRefused {
-                                        error: "live_terminals".into(),
-                                        active_terminals,
-                                    },
-                                    Err(message) => Response::Error { message },
-                                },
-                                Request::OpenTerminal { cwd, startup_id, .. } => {
-                                    match serve::spawn_throwaway_terminal_window(
-                                        Arc::clone(&state),
-                                        PathBuf::from(cwd),
-                                    )
-                                    .await
-                                    {
-                                        Ok(label) => {
-                                            raise_new_terminal_window(app.clone(), state, label, startup_id);
-                                            Response::TerminalOpened {
-                                                desktop_version: CHAN_VERSION.into(),
-                                            }
-                                        }
-                                        Err(message) => Response::Error { message },
-                                    }
-                                }
-                                Request::Activate { startup_id, .. } => {
-                                    single_instance::come_forward(&app, &state, startup_id.as_deref())
-                                }
-                                Request::OpenPath { path, .. } => {
-                                    serve::open_path_in_standalone_window(state, &path).await
-                                }
-                            }
-                        }
-                    })
+                    chan_server::handoff::start_claimed_listener_with_cancel(
+                        claim,
+                        move |req, retired| {
+                            dispatch_handoff_request(
+                                app_for_handoff.clone(),
+                                Arc::clone(&state_for_handoff),
+                                req,
+                                retired,
+                            )
+                        },
+                    )
                 });
                 single_instance::hold_endpoint(&state_for_setup, listener);
             }
@@ -6758,27 +7493,28 @@ fn main() {
             // requested. Kept for the code-None flows (e.g. last window
             // destroyed) where prevention does work.
             RunEvent::ExitRequested { api, .. } => {
-                use std::sync::atomic::Ordering;
-                if state_for_exit.quit_confirmed.load(Ordering::SeqCst) {
-                    return; // user already confirmed; let the exit run
+                let (allows_exit, is_draining) = {
+                    let guard = state_for_exit
+                        .close_preflight
+                        .shutdown
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (guard.allows_tauri_exit_requested(), guard.is_draining())
+                };
+                if allows_exit {
+                    return;
                 }
-                if state_for_exit.native_closes.closing() {
+                if is_draining || state_for_exit.native_closes.closing() {
                     api.prevent_exit();
                     return;
                 }
                 let open = _app
                     .webview_windows()
                     .into_keys()
-                    .filter(|l| serve::is_workspace_webview_label(l))
+                    .filter(|l| last_window::keeps_chan_running(l))
                     .count();
                 if open == 0 {
                     api.prevent_exit();
-                    // A window of the library is on its way: the watcher opens
-                    // every shown record, and a tmux connection opens its
-                    // windows while the window its tab came from closes, then
-                    // shows its control window again when it ends. The process
-                    // stays for such a window, and exits shortly after when
-                    // none opened.
                     if window_on_its_way(_app) {
                         schedule_exit_when_nothing_opened(_app.clone());
                         return;
@@ -6831,7 +7567,13 @@ fn main() {
                 label,
                 event: tauri::WindowEvent::Destroyed,
                 ..
-            } => state_for_exit.devserver_feed.window_focus(&label, false),
+            } => {
+                state_for_exit.devserver_feed.window_focus(&label, false);
+                state_for_exit
+                    .close_preflight
+                    .destroy_barriers
+                    .mark_destroyed(&label);
+            }
             _ => {}
         }
     });
@@ -7696,6 +8438,9 @@ pub fn unbury_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) 
 /// The desktop version is passed as a query param so `about.html` needs no
 /// `app`-plugin capability just to render it.
 fn open_about_window(app: &tauri::AppHandle) -> Result<(), String> {
+    if app.state::<Arc<AppState>>().is_shutdown_admission_sealed() {
+        return Err("shutting down".to_string());
+    }
     if let Some(win) = app.get_webview_window("about") {
         let _ = raise::raise_window(&win);
         return Ok(());
@@ -7735,6 +8480,11 @@ fn open_about_window(app: &tauri::AppHandle) -> Result<(), String> {
     .initialization_script(&init)
     .build()
     .map_err(|e| format!("building about window: {e}"))?;
+    #[cfg(windows)]
+    close_preflight::webview2_windows::register_tauri_window(
+        &app.state::<Arc<AppState>>().close_preflight.webview2,
+        &win,
+    );
     // Off macOS the About window is born menu-less like every window but
     // the launcher (there is no app-wide menu to inherit) -- a File/Edit/
     // Window bar on a fixed-size dialog would be noise. macOS keeps the
@@ -8126,16 +8876,16 @@ async fn run_devserver_hide_with_delays(
 async fn discard_devserver_window_by_id(
     app: &tauri::AppHandle,
     window_id: &str,
-) -> Result<bool, String> {
+    policy: chan_server::CloseOpPolicy,
+) -> Result<chan_server::CloseOutcome, String> {
     let state = app.state::<Arc<AppState>>();
     let Some((devserver_id, _)) = state.devserver_feed.record_for_window_id(window_id) else {
-        return Ok(false);
+        return Ok(chan_server::CloseOutcome::NotFound);
     };
     let Some(conn) = state.devservers.get(&devserver_id) else {
-        return Ok(false);
+        return Ok(chan_server::CloseOutcome::NotFound);
     };
-    devserver::discard_library_window(&conn, window_id).await?;
-    Ok(true)
+    devserver::discard_library_window_with_policy(&conn, window_id, policy).await
 }
 
 enum ShutdownAction {
@@ -8273,12 +9023,15 @@ fn window_on_its_way(app: &tauri::AppHandle) -> bool {
         return false;
     };
     let open: std::collections::HashSet<String> = app.webview_windows().into_keys().collect();
-    let buried = state
+    let mut buried = state
         .devserver_feed
         .buried
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    if let Some(view) = state.local_watcher_view() {
+        buried.extend(view.suppressed_snapshot());
+    }
     window_watcher::awaiting_native_window(&records, &open, &buried)
 }
 
@@ -8291,7 +9044,7 @@ fn schedule_exit_when_nothing_opened(app: tauri::AppHandle) {
         let open = app
             .webview_windows()
             .into_keys()
-            .filter(|l| serve::is_workspace_webview_label(l))
+            .filter(|l| last_window::keeps_chan_running(l))
             .count();
         if open == 0 {
             let _ = begin_normal_shutdown(app.clone(), ShutdownAction::Exit(0));
@@ -8299,12 +9052,10 @@ fn schedule_exit_when_nothing_opened(app: tauri::AppHandle) {
     });
 }
 
-/// Start the one normal-exit drain. Snapshot the mounted overlay before any
-/// tenant is removed, await every embedded tenant, then perform the process
-/// action. Synchronous Tauri hooks call this and return; the async task owns the
-/// remaining state. A second request while a drain is in flight is refused and
-/// handed back, so a caller holding something valuable (the Windows staged
-/// installer) can keep it rather than lose it silently.
+/// Start the one normal-exit drain when zero workspace windows require
+/// preflight. Transitions `ShutdownCoordinator` into `Draining`, snapshots
+/// workspaces, awaits embedded tenants, transitions `Draining -> Exiting`, and
+/// performs the sole terminal process action.
 fn begin_normal_shutdown(
     app: tauri::AppHandle,
     action: ShutdownAction,
@@ -8312,44 +9063,118 @@ fn begin_normal_shutdown(
     use std::sync::atomic::Ordering;
 
     let state = Arc::clone(&app.state::<Arc<AppState>>());
-    if state.shutdown_started.swap(true, Ordering::SeqCst) {
-        tracing::warn!("shutdown already in progress; a second shutdown request was not applied");
-        return Err(action);
+    let target_action = match &action {
+        ShutdownAction::Exit(code) => close_preflight::ShutdownTargetAction::Exit(*code),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        ShutdownAction::Restart => close_preflight::ShutdownTargetAction::Restart,
+        #[cfg(windows)]
+        ShutdownAction::InstallUpdate { .. } => {
+            close_preflight::ShutdownTargetAction::InstallUpdate
+        }
+    };
+    {
+        let mut guard = state
+            .close_preflight
+            .shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard
+            .try_begin_direct_draining(&state.close_preflight.claims, target_action, false)
+            .is_err()
+        {
+            tracing::warn!(
+                "shutdown already in progress; a second shutdown request was not applied"
+            );
+            return Err(action);
+        }
     }
+    state.close_preflight.seal_shutdown_admission();
+    state.shutdown_started.store(true, Ordering::SeqCst);
     state.quit_confirmed.store(true, Ordering::SeqCst);
     snapshot_workspaces(&state);
     tauri::async_runtime::spawn(async move {
         serve::stop_all(&state).await;
-        match action {
-            ShutdownAction::Exit(code) => app.exit(code),
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            ShutdownAction::Restart => {
-                single_instance::release_endpoint(&state);
-                relaunch(app)
-            }
-            #[cfg(windows)]
-            ShutdownAction::InstallUpdate { update, bytes } => {
-                tracing::info!(
-                    "handing the verified installer to the updater; it runs passively and relaunches \
-                     chan-desktop. If nothing relaunches, the staged installer is under %TEMP% in \
-                     the updater's Chan-<version> directory; run it by hand"
-                );
-                if let Err(e) = update.install(bytes) {
-                    // The tenants are already drained, so the current version
-                    // is relaunched rather than left half-stopped.
-                    tracing::error!(
-                        error = %e,
-                        "installing the downloaded update failed; relaunching the current version"
-                    );
-                    single_instance::release_endpoint(&state);
-                    app.restart();
-                }
-                // On success the plugin has already exited the process.
-                app.exit(0);
-            }
-        }
+        finish_and_run_terminal_shutdown(app, state, Some(action)).await;
     });
     Ok(())
+}
+
+/// Transition `Draining -> Exiting` and run the sole terminal shutdown action.
+/// Releases the single-instance handoff endpoint immediately before any
+/// relaunch or restart.
+async fn finish_and_run_terminal_shutdown(
+    app: tauri::AppHandle,
+    state: Arc<AppState>,
+    explicit_action: Option<ShutdownAction>,
+) {
+    let discharged =
+        close_preflight::discharge_draining_to_exiting(&state.close_preflight.shutdown, |_reply| {
+            #[cfg(target_os = "macos")]
+            macos_terminate::reply_to_application_should_terminate(true);
+        });
+    let Some(final_action) = discharged else {
+        return;
+    };
+    if final_action == close_preflight::ShutdownTargetAction::MacOsTerminateReply {
+        // AppKit owns final termination after receiving `replyToApplicationShouldTerminate:true`.
+        return;
+    }
+    let resolved_action = match explicit_action {
+        Some(action) => action,
+        None => match final_action {
+            close_preflight::ShutdownTargetAction::Exit(code) => ShutdownAction::Exit(code),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            close_preflight::ShutdownTargetAction::Restart => ShutdownAction::Restart,
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            close_preflight::ShutdownTargetAction::Restart => ShutdownAction::Exit(0),
+            #[cfg(windows)]
+            close_preflight::ShutdownTargetAction::InstallUpdate => {
+                match state
+                    .pending_update
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    Some(PendingUpdate { update, bytes, .. }) => ShutdownAction::InstallUpdate {
+                        update: Box::new(update),
+                        bytes,
+                    },
+                    None => ShutdownAction::Exit(0),
+                }
+            }
+            #[cfg(not(windows))]
+            close_preflight::ShutdownTargetAction::InstallUpdate => ShutdownAction::Exit(0),
+            close_preflight::ShutdownTargetAction::MacOsTerminateReply => return,
+        },
+    };
+    match resolved_action {
+        ShutdownAction::Exit(code) => app.exit(code),
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        ShutdownAction::Restart => {
+            single_instance::release_endpoint(&state);
+            relaunch(app)
+        }
+        #[cfg(windows)]
+        ShutdownAction::InstallUpdate { update, bytes } => {
+            tracing::info!(
+                "handing the verified installer to the updater; it runs passively and relaunches \
+                 chan-desktop. If nothing relaunches, the staged installer is under %TEMP% in \
+                 the updater's Chan-<version> directory; run it by hand"
+            );
+            if let Err(e) = update.install(bytes) {
+                // The tenants are already drained, so the current version
+                // is relaunched rather than left half-stopped.
+                tracing::error!(
+                    error = %e,
+                    "installing the downloaded update failed; relaunching the current version"
+                );
+                single_instance::release_endpoint(&state);
+                app.restart();
+            }
+            // On success the plugin has already exited the process.
+            app.exit(0);
+        }
+    }
 }
 
 /// Quit, asking first while ANY SPA window is alive -- visible or
@@ -8357,47 +9182,2773 @@ fn begin_normal_shutdown(
 /// `webview_windows()` scan covers both): quitting silently kills
 /// standalone-terminal shells and stops local workspaces. A bare
 /// launcher (or About) quits without ceremony.
-///
-/// The confirmation lives HERE, before any exit is requested, because
-/// the macOS predefined Quit item exits through a flow
-/// `RunEvent::ExitRequested` + `prevent_exit` cannot reliably stop, so a
-/// confirmation hooked there never shows. The custom chan-quit menu item
-/// (Cmd/Ctrl+Q) routes here on every platform; on Quit the
-/// `quit_confirmed` flag lets the resulting `ExitRequested` pass.
 fn request_quit(app: &tauri::AppHandle) {
-    use std::sync::atomic::Ordering;
-    let state = Arc::clone(&app.state::<Arc<AppState>>());
-    let open = app
-        .webview_windows()
-        .into_keys()
-        .filter(|l| serve::is_workspace_webview_label(l))
-        .count();
-    if open == 0 {
-        let _ = begin_normal_shutdown(app.clone(), ShutdownAction::Exit(0));
-        return;
-    }
-    // One dialog at a time: a second Cmd+Q while the ask is up must
-    // not stack another.
-    if state.quit_prompt_open.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let hidden = state.buried_windows.lock().unwrap().len();
-    let message = if hidden > 0 {
-        format!(
-            "Chan has {open} window(s) ({hidden} hidden). Quitting stops their terminals and local workspaces; remote servers keep running."
+    let app_for_quit = app.clone();
+    tauri::async_runtime::spawn(async move {
+        request_app_shutdown(
+            app_for_quit,
+            close_preflight::ShutdownTargetAction::Exit(0),
+            None,
+            None,
         )
-    } else {
-        format!(
-            "Chan has {open} window(s) open. Quitting stops their terminals and local workspaces; remote servers keep running."
-        )
-    };
-    let app_for_reply = app.clone();
-    native_dialog::confirm(app, "Quit Chan?", &message, "Quit", "Cancel", move |quit| {
-        state.quit_prompt_open.store(false, Ordering::SeqCst);
-        if quit {
-            let _ = begin_normal_shutdown(app_for_reply, ShutdownAction::Exit(0));
-        }
+        .await;
     });
+}
+
+// ---------------------------------------------------------------------------
+// Coordinated close-preflight, sealed teardown, tmux detach, and shutdown
+// ---------------------------------------------------------------------------
+
+fn focus_preflight_window(app: &tauri::AppHandle, label: &str) {
+    if let Some(w) = app.get_webview_window(label) {
+        let _ = raise::raise_window(&w);
+    }
+}
+
+async fn dispatch_handoff_request(
+    app: tauri::AppHandle,
+    state: Arc<AppState>,
+    req: chan_server::handoff::Request,
+    retired: chan_server::handoff::CallerRetired,
+) -> chan_server::handoff::Response {
+    use chan_server::handoff::{Capabilities, Request, Response, CHAN_VERSION};
+    match req {
+        Request::OpenWorkspace { workspace_path, .. } => {
+            match open_workspace_from_handoff(app, state, PathBuf::from(workspace_path)) {
+                Ok(()) => Response::Opened {
+                    desktop_version: CHAN_VERSION.into(),
+                    capabilities: Capabilities {
+                        open_local_workspace: true,
+                    },
+                },
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::Upgrade { check_only, .. } => desktop_handle_upgrade(app, check_only).await,
+        Request::OpenDevserver {
+            url, name, script, ..
+        } => match register_devserver_from_handoff(&app, &state, url, name, script) {
+            Ok(()) => {
+                let _ = app.emit(serve::SERVES_CHANGED, ());
+                Response::DevserverRegistered {
+                    desktop_version: CHAN_VERSION.into(),
+                }
+            }
+            Err(message) => Response::Error { message },
+        },
+        Request::CloseWorkspace {
+            workspace_path,
+            remove,
+            discard_unsaved,
+            ..
+        } => Response::from_close_outcome(
+            close_workspace_from_handoff(
+                app,
+                state,
+                PathBuf::from(workspace_path),
+                remove,
+                chan_workspace::UnsavedText::discard_if(discard_unsaved),
+            )
+            .await,
+        ),
+        Request::ListDevservers { .. } => Response::Devservers {
+            desktop_version: CHAN_VERSION.into(),
+            devservers: list_devservers_from_handoff(&state),
+        },
+        Request::ConnectDevserver { target, .. } => match resolve_devserver_target(&state, &target)
+        {
+            Ok(id) => {
+                let app = app.clone();
+                let state = Arc::clone(&state);
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = connect_devserver_impl(app, state, id).await {
+                        tracing::warn!(error = %e, "handoff devserver connect failed");
+                    }
+                });
+                Response::DevserverConnectStarted {
+                    desktop_version: CHAN_VERSION.into(),
+                }
+            }
+            Err(message) => Response::Error { message },
+        },
+        Request::DisconnectDevserver { target, .. } => {
+            let cli_deadline = std::time::Instant::now() + close_preflight::CLI_TEARDOWN_BUDGET;
+            match resolve_devserver_target(&state, &target) {
+                Ok(id) => match run_sealed_connection_teardown(
+                    &app,
+                    &state,
+                    SealedTeardownOptions::cli_devserver(id, false, false, cli_deadline, retired),
+                )
+                .await
+                {
+                    Ok(_) => Response::DevserverDisconnected {
+                        desktop_version: CHAN_VERSION.into(),
+                    },
+                    Err(message) => Response::Error { message },
+                },
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::ForgetDevserver { target, force, .. } => {
+            let cli_deadline = std::time::Instant::now() + close_preflight::CLI_TEARDOWN_BUDGET;
+            match forget_devserver_from_handoff(&app, &state, &target, force, cli_deadline, retired)
+                .await
+            {
+                Ok(()) => Response::DevserverForgotten {
+                    desktop_version: CHAN_VERSION.into(),
+                },
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::ServeRemoteWorkspace {
+            target,
+            workspace_path,
+            ..
+        } => match serve_remote_workspace_from_handoff(&state, &target, &workspace_path).await {
+            Ok(prefix) => Response::RemoteWorkspaceServed {
+                desktop_version: CHAN_VERSION.into(),
+                prefix,
+            },
+            Err(message) => Response::Error { message },
+        },
+        Request::CloseRemoteWorkspace {
+            target,
+            workspace_path,
+            ..
+        } => match close_remote_workspace_from_handoff(&state, &target, &workspace_path, false)
+            .await
+        {
+            Ok((chan_server::SetWorkspaceOnOutcome::Done { .. }, was_served)) => {
+                Response::RemoteWorkspaceClosed {
+                    desktop_version: CHAN_VERSION.into(),
+                    was_served,
+                }
+            }
+            Ok((chan_server::SetWorkspaceOnOutcome::NeedsForce { active_terminals }, _)) => {
+                Response::CloseRefused {
+                    error: "live_terminals".into(),
+                    active_terminals,
+                }
+            }
+            Err(message) => Response::Error { message },
+        },
+        Request::ForgetRemoteWorkspace {
+            target,
+            workspace_path,
+            ..
+        } => {
+            match close_remote_workspace_from_handoff(&state, &target, &workspace_path, true).await
+            {
+                Ok((chan_server::SetWorkspaceOnOutcome::Done { .. }, _)) => {
+                    Response::RemoteWorkspaceForgotten {
+                        desktop_version: CHAN_VERSION.into(),
+                    }
+                }
+                Ok((chan_server::SetWorkspaceOnOutcome::NeedsForce { active_terminals }, _)) => {
+                    Response::CloseRefused {
+                        error: "live_terminals".into(),
+                        active_terminals,
+                    }
+                }
+                Err(message) => Response::Error { message },
+            }
+        }
+        Request::OpenTerminal {
+            cwd, startup_id, ..
+        } => match serve::spawn_throwaway_terminal_window(Arc::clone(&state), PathBuf::from(cwd))
+            .await
+        {
+            Ok(label) => {
+                raise_new_terminal_window(app.clone(), state, label, startup_id);
+                Response::TerminalOpened {
+                    desktop_version: CHAN_VERSION.into(),
+                }
+            }
+            Err(message) => Response::Error { message },
+        },
+        Request::Activate { startup_id, .. } => {
+            single_instance::come_forward(&app, &state, startup_id.as_deref())
+        }
+        Request::OpenPath { path, .. } => serve::open_path_in_standalone_window(state, &path).await,
+    }
+}
+
+/// Return the host-observed active file transfer kind for `label`.
+pub(crate) fn active_transfer_kind_for_window(
+    state: &AppState,
+    label: &str,
+) -> close_preflight::ActiveTransferKind {
+    if let Some(window_id) = label.strip_prefix("local::") {
+        if state
+            .embedded()
+            .is_some_and(|embedded| embedded.window_has_active_transfer(window_id))
+        {
+            return close_preflight::ActiveTransferKind::Local;
+        }
+        return close_preflight::ActiveTransferKind::None;
+    }
+    if label.starts_with("lib-")
+        && serve::has_live_watcher_view_for_lib(state, label)
+        && state.devserver_window_has_active_transfer(label)
+    {
+        return close_preflight::ActiveTransferKind::Remote;
+    }
+    close_preflight::ActiveTransferKind::None
+}
+
+/// If hiding `label` would leave zero shown materialized windows for its tmux
+/// connection, return `Some((library_id, connection))` so the hide routes
+/// through tmux detach preflight instead of a single-window hide.
+pub(crate) fn last_shown_tmux_connection_for_window(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    label: &str,
+) -> Option<(String, String)> {
+    let record = focused_window_record(state, label)?;
+    let mark = record.tmux.as_ref()?;
+    if mark.control {
+        return None;
+    }
+    let library_id = record.library_id.clone();
+    let connection = mark.connection.clone();
+    let buried = last_window::put_away(state);
+    let records = if library_id == "local" {
+        state
+            .embedded()
+            .map(|e| e.assemble_window_records())
+            .unwrap_or_default()
+    } else {
+        state.devserver_feed.records_for_library(&library_id)
+    };
+    let other_shown = records.iter().any(|rec| {
+        if rec.library_id != library_id {
+            return false;
+        }
+        let same_conn = rec
+            .tmux
+            .as_ref()
+            .is_some_and(|m| !m.control && m.connection == connection);
+        if !same_conn {
+            return false;
+        }
+        let rec_label = window_watcher::native_label(rec);
+        rec_label != label
+            && !buried.contains(&rec_label)
+            && app.get_webview_window(&rec_label).is_some()
+    });
+    if other_shown {
+        None
+    } else {
+        Some((library_id, connection))
+    }
+}
+
+/// Acquire an exclusive non-quit claim on one window label under strict
+/// `shutdown -> claims` lock order.
+pub(crate) fn try_claim_single_window(
+    state: &AppState,
+    label: &str,
+    kind: close_preflight::ClaimKind,
+) -> Result<close_preflight::WindowClaimGuard, String> {
+    let (guard, _) = try_claim_batch_non_quit(state, &[label.to_string()], kind)?;
+    Ok(guard)
+}
+
+type ClaimedWindowIdentity = (String, u64, u64);
+type BatchClaimResult = (
+    close_preflight::WindowClaimGuard,
+    Vec<ClaimedWindowIdentity>,
+);
+
+/// Acquire exclusive non-quit claims on all `labels` atomically under strict
+/// `shutdown -> claims` lock order, returning the RAII guard and the expected
+/// `(label, native_incarnation, started_gen)` identity list for later gate checks.
+pub(crate) fn try_claim_batch_non_quit(
+    state: &AppState,
+    labels: &[String],
+    kind: close_preflight::ClaimKind,
+) -> Result<BatchClaimResult, String> {
+    let op_id = uuid::Uuid::new_v4();
+    let mut entries = Vec::with_capacity(labels.len());
+    let mut expected = Vec::with_capacity(labels.len());
+    for label in labels {
+        let snap = state.close_preflight.registry.snapshot_window(label);
+        let (inc, started_gen, doc_id) = match snap {
+            Some(s) => {
+                let doc = match s.support {
+                    close_preflight::DocumentSupport::Registered { document_id, .. } => {
+                        Some(document_id)
+                    }
+                    _ => None,
+                };
+                (s.native_incarnation, s.started_gen, doc)
+            }
+            None => (0, 0, None),
+        };
+        entries.push((
+            label.clone(),
+            close_preflight::WindowClaim {
+                op_id,
+                kind,
+                native_incarnation: inc,
+                document_id: doc_id,
+                started_gen,
+                invalidated: false,
+            },
+        ));
+        expected.push((label.clone(), inc, started_gen));
+    }
+    let shutdown_guard = state
+        .close_preflight
+        .shutdown
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !shutdown_guard.can_claim_non_quit() {
+        return Err("quit or shutdown is already in progress".to_string());
+    }
+    let guard = state
+        .close_preflight
+        .claims
+        .claim_batch(entries)
+        .map_err(|conflicts| {
+            format!(
+                "window {} already has a close or hide in progress",
+                conflicts.join(", ")
+            )
+        })?;
+    drop(shutdown_guard);
+    Ok((guard, expected))
+}
+
+fn surface_class_for_window(
+    label: &str,
+    page: serve::PageReading,
+) -> close_preflight::WindowSurfaceClass {
+    if matches!(label, "about" | "main") {
+        return close_preflight::WindowSurfaceClass::ExcludedStatic;
+    }
+    if label == terminal_mode::WINDOW_LABEL || label.starts_with("control-terminal-") {
+        return close_preflight::WindowSurfaceClass::ControlOrTerminalExec;
+    }
+    if label.starts_with("local::") {
+        return close_preflight::WindowSurfaceClass::LocalWorkspace;
+    }
+    if label.starts_with("lib-") {
+        if page == serve::PageReading::Connecting {
+            return close_preflight::WindowSurfaceClass::ExcludedStatic;
+        }
+        return close_preflight::WindowSurfaceClass::RemoteWorkspace;
+    }
+    close_preflight::WindowSurfaceClass::ExcludedStatic
+}
+
+fn remote_version_hint_for_label(state: &AppState, label: &str) -> Option<String> {
+    if !label.starts_with("lib-") {
+        return None;
+    }
+    let library_id = label.split("::").next()?;
+    let ds_id = state.devserver_feed.devserver_id_for_library(library_id)?;
+    state.devservers.get(&ds_id)?.devserver_version
+}
+
+/// Result of single-window edit-aware preflight before final UI-thread commit.
+pub(crate) struct SinglePreflightOutcome {
+    pub prepared: Option<close_preflight::PreparedTarget>,
+    pub expected_claimed: Vec<(String, u64, u64)>,
+    pub keep_promised: bool,
+    pub backstop_commit_deadline: Option<std::time::Instant>,
+}
+
+/// Dispatch informational one-way `commit_point` to all prepared windows on the
+/// main thread immediately before dispatching unprevented close or discard.
+pub(crate) fn emit_commit_point_on_main(
+    app: &tauri::AppHandle,
+    prepared: &[close_preflight::PreparedTarget],
+) {
+    for target in prepared {
+        if let Some(window) = app.get_webview_window(&target.label) {
+            let detail = close_preflight::ClosePreflightFinalizeDetail::commit_point(
+                target.operation_id.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                target.document_id.clone(),
+            );
+            let _ = close_preflight::dispatch_finalize_event(&window, &detail);
+        }
+    }
+}
+
+/// Dispatch `resume_and_restore` to all prepared windows on the main thread.
+pub(crate) async fn dispatch_resume_and_restore_on_main(
+    app: &tauri::AppHandle,
+    prepared: &[close_preflight::PreparedTarget],
+) {
+    if prepared.is_empty() {
+        return;
+    }
+    let app_clone = app.clone();
+    let owned = prepared.to_vec();
+    let _ = window_ops::on_main(app, move || {
+        close_preflight::dispatch_resume_and_restore_all(&app_clone, &owned);
+    })
+    .await;
+}
+
+/// Await `DestroyBarrier` up to `DESTROY_BARRIER_CLOSE_TIMEOUT`, fall back to
+/// `w.destroy()` + `DESTROY_BARRIER_FALLBACK_TIMEOUT` for any remaining windows,
+/// then bounce through one main-thread turn so synchronous `Destroyed` handlers
+/// finish. Returns any labels still undestroyed.
+pub(crate) async fn await_destroy_barrier_with_fallback(
+    app: &tauri::AppHandle,
+    barrier: &close_preflight::DestroyBarrierRegistration,
+    _labels: &[String],
+) -> Vec<String> {
+    let remaining = barrier
+        .wait_all(close_preflight::DESTROY_BARRIER_CLOSE_TIMEOUT)
+        .await;
+    if !remaining.is_empty() {
+        let app_destroy = app.clone();
+        let to_destroy = remaining.clone();
+        let _ = window_ops::on_main(app, move || {
+            for label in &to_destroy {
+                if let Some(w) = app_destroy.get_webview_window(label) {
+                    let _ = w.destroy();
+                }
+            }
+        })
+        .await;
+        let still = barrier
+            .wait_all(close_preflight::DESTROY_BARRIER_FALLBACK_TIMEOUT)
+            .await;
+        let _ = window_ops::on_main(app, || ()).await;
+        return still;
+    }
+    let _ = window_ops::on_main(app, || ()).await;
+    Vec::new()
+}
+
+/// Run single-window close-preflight report + freeze + optional discard for
+/// bridge `Hide` and `Close` operations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_single_window_preflight(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    label: &str,
+    action: close_preflight::ClosePreflightAction,
+    mode: close_preflight::ClosePreflightMode,
+    drain_ms: u64,
+    active_transfer: close_preflight::ActiveTransferKind,
+    unverified_confirm_label: &str,
+    op_id: uuid::Uuid,
+) -> Result<SinglePreflightOutcome, String> {
+    use close_preflight::{
+        ack_timeout_for_visibility, backstop_commit_deadline_from, classify_discard_reply,
+        classify_prepare_reply, finalize_timeout_for_visibility, prompt_single_window_unverified,
+        run_window_finalize, run_window_report, ClosePreflightDecision,
+        ClosePreflightFinalizeDetail, ClosePreflightMode, FinalizeIntent, FinalizeStatus,
+        PrepareStepOutcome, PreparedTarget, ReportTarget, SupportClassification,
+        WindowReportResult, DRAIN_DEADLINE,
+    };
+
+    let app_probe = app.clone();
+    let label_probe = label.to_string();
+    let probe = window_ops::on_main(app, move || {
+        let window = app_probe.get_webview_window(&label_probe)?;
+        let page = serve::read_page(&app_probe, &label_probe);
+        let title = window.title().unwrap_or_else(|_| label_probe.clone());
+        let visible = window.is_visible().unwrap_or(false);
+        let focused = window.is_focused().unwrap_or(false);
+        let minimized = window.is_minimized().unwrap_or(false);
+        Some((window, page, title, visible, focused, minimized))
+    })
+    .await?;
+
+    let Some((window, page, title, visible, focused, minimized)) = probe else {
+        return Ok(SinglePreflightOutcome {
+            prepared: None,
+            expected_claimed: Vec::new(),
+            keep_promised: false,
+            backstop_commit_deadline: None,
+        });
+    };
+
+    let surface = surface_class_for_window(label, page);
+    let version_hint = remote_version_hint_for_label(state, label);
+    let support = state
+        .close_preflight
+        .registry
+        .await_boot_evidence(label, surface, version_hint.as_deref(), None)
+        .await;
+
+    let (native_incarnation, started_gen, expected_document_id) = match support {
+        SupportClassification::UnsupportedOlder => {
+            return Ok(SinglePreflightOutcome {
+                prepared: None,
+                expected_claimed: Vec::new(),
+                keep_promised: mode == ClosePreflightMode::DrainOnly,
+                backstop_commit_deadline: None,
+            });
+        }
+        SupportClassification::Unverified(reason) => {
+            if mode == ClosePreflightMode::DrainOnly {
+                state.close_preflight.webview2.note_keep_promised();
+                return Ok(SinglePreflightOutcome {
+                    prepared: None,
+                    expected_claimed: Vec::new(),
+                    keep_promised: true,
+                    backstop_commit_deadline: None,
+                });
+            }
+            let app_raise = app.clone();
+            let label_raise = label.to_string();
+            let _ = window_ops::on_main(app, move || {
+                launcher_panel::hide_for_host(&app_raise, &label_raise);
+                focus_preflight_window(&app_raise, &label_raise);
+            })
+            .await;
+            let desc = reason.description();
+            let confirm_owned = unverified_confirm_label.to_string();
+            let title_owned = title.clone();
+            let parent_win = window.clone();
+            let choice = tokio::task::spawn_blocking(move || {
+                prompt_single_window_unverified(
+                    Some(&parent_win),
+                    "Unsaved edits could not be verified",
+                    &title_owned,
+                    &desc,
+                    &confirm_owned,
+                )
+            })
+            .await
+            .unwrap_or(native_dialog::UnconfirmedCloseChoice::KeepEditing);
+            if choice == native_dialog::UnconfirmedCloseChoice::KeepEditing {
+                return Err("cancelled".to_string());
+            }
+            return Ok(SinglePreflightOutcome {
+                prepared: None,
+                expected_claimed: Vec::new(),
+                keep_promised: false,
+                backstop_commit_deadline: None,
+            });
+        }
+        SupportClassification::Current {
+            native_incarnation,
+            started_gen,
+            document_id,
+        } => (native_incarnation, started_gen, document_id),
+    };
+
+    let expected_claimed = vec![(label.to_string(), native_incarnation, started_gen)];
+    let ack_timeout = ack_timeout_for_visibility(visible, focused, minimized);
+    let finalize_timeout = finalize_timeout_for_visibility(visible, focused, minimized);
+    let report_target = ReportTarget {
+        native_incarnation,
+        started_gen,
+        expected_document_id,
+    };
+
+    let app_for_asking = app.clone();
+    let label_for_asking = label.to_string();
+    let report_res = run_window_report(
+        &state.close_preflight.registry,
+        &window,
+        &report_target,
+        action,
+        mode,
+        drain_ms,
+        active_transfer,
+        ack_timeout,
+        DRAIN_DEADLINE,
+        move |_asking| {
+            // Hide covering launcher and raise window ONLY when the page
+            // actually opens its interactive prompt (`phase == "asking"`).
+            let app_ui = app_for_asking.clone();
+            let lbl_ui = label_for_asking.clone();
+            let _ = app_for_asking.run_on_main_thread(move || {
+                launcher_panel::hide_for_host(&app_ui, &lbl_ui);
+                focus_preflight_window(&app_ui, &lbl_ui);
+            });
+        },
+    )
+    .await;
+
+    let (document_id, report) = match report_res {
+        WindowReportResult::Reported {
+            document_id,
+            report,
+        } => (document_id, report),
+        WindowReportResult::Unverified(reason) => {
+            if mode == ClosePreflightMode::DrainOnly {
+                state.close_preflight.webview2.note_keep_promised();
+                return Ok(SinglePreflightOutcome {
+                    prepared: None,
+                    expected_claimed,
+                    keep_promised: true,
+                    backstop_commit_deadline: None,
+                });
+            }
+            let app_raise = app.clone();
+            let label_raise = label.to_string();
+            let _ = window_ops::on_main(app, move || {
+                launcher_panel::hide_for_host(&app_raise, &label_raise);
+                focus_preflight_window(&app_raise, &label_raise);
+            })
+            .await;
+            let desc = reason.description();
+            let confirm_owned = unverified_confirm_label.to_string();
+            let title_owned = title.clone();
+            let parent_win = window.clone();
+            let choice = tokio::task::spawn_blocking(move || {
+                prompt_single_window_unverified(
+                    Some(&parent_win),
+                    "Unsaved edits could not be verified",
+                    &title_owned,
+                    &desc,
+                    &confirm_owned,
+                )
+            })
+            .await
+            .unwrap_or(native_dialog::UnconfirmedCloseChoice::KeepEditing);
+            if choice == native_dialog::UnconfirmedCloseChoice::KeepEditing {
+                return Err("cancelled".to_string());
+            }
+            return Ok(SinglePreflightOutcome {
+                prepared: None,
+                expected_claimed,
+                keep_promised: false,
+                backstop_commit_deadline: None,
+            });
+        }
+    };
+
+    let (intent, keep_promised) = match mode {
+        ClosePreflightMode::DrainOnly => {
+            state.close_preflight.webview2.note_keep_promised();
+            (FinalizeIntent::KeepOnDevice, true)
+        }
+        ClosePreflightMode::ReportOnly => (
+            FinalizeIntent::KeepOnDevice,
+            report.unconfirmed_count > 0 && report.all_copies_stored,
+        ),
+        ClosePreflightMode::Interactive => {
+            match report
+                .parsed_decision()
+                .unwrap_or(ClosePreflightDecision::Cancel)
+            {
+                ClosePreflightDecision::Cancel => return Err("cancelled".to_string()),
+                ClosePreflightDecision::Clean => (FinalizeIntent::KeepOnDevice, false),
+                ClosePreflightDecision::KeepOnDevice => (
+                    FinalizeIntent::KeepOnDevice,
+                    report.unconfirmed_count > 0 && report.all_copies_stored,
+                ),
+                ClosePreflightDecision::Discard => (FinalizeIntent::Discard, false),
+            }
+        }
+    };
+
+    let op_id_str = op_id.to_string();
+    let disarm_in_freeze = intent == FinalizeIntent::KeepOnDevice;
+    let freeze_sent = std::time::Instant::now();
+    let freeze_detail = ClosePreflightFinalizeDetail::freeze_and_verify(
+        op_id_str.clone(),
+        String::new(),
+        document_id.clone(),
+        intent,
+        disarm_in_freeze,
+        report.document_edit_revision,
+        report.expected_protected_tab_lifetime_ids(),
+        report.target_tokens(),
+    );
+    let freeze_reply = match run_window_finalize(
+        &state.close_preflight.registry,
+        &window,
+        native_incarnation,
+        started_gen,
+        freeze_detail,
+        finalize_timeout,
+    )
+    .await
+    {
+        Ok(reply) => reply,
+        Err(_) => {
+            let restore = ClosePreflightFinalizeDetail::resume_and_restore(
+                op_id_str,
+                uuid::Uuid::new_v4().to_string(),
+                document_id,
+            );
+            let _ = close_preflight::dispatch_finalize_event(&window, &restore);
+            return Err("cancelled".to_string());
+        }
+    };
+
+    let mut earliest_disarm_sent = disarm_in_freeze.then_some(freeze_sent);
+    let mut prepared = match classify_prepare_reply(intent, disarm_in_freeze, freeze_reply) {
+        PrepareStepOutcome::Frozen {
+            short_lease_disarmed,
+            verified_targets,
+            skip_discard_step,
+        } => {
+            if short_lease_disarmed && earliest_disarm_sent.is_none() {
+                earliest_disarm_sent = Some(freeze_sent);
+            }
+            let mut target = PreparedTarget {
+                label: label.to_string(),
+                native_incarnation,
+                started_gen,
+                operation_id: op_id_str.clone(),
+                document_id: document_id.clone(),
+                intent,
+                short_lease_disarmed,
+                status: FinalizeStatus::FrozenOk,
+                verified_targets,
+                needs_abort_restore: true,
+            };
+            if intent == FinalizeIntent::Discard && !skip_discard_step {
+                let discard_sent = std::time::Instant::now();
+                earliest_disarm_sent =
+                    Some(earliest_disarm_sent.map_or(discard_sent, |prev| prev.min(discard_sent)));
+                let discard_detail = ClosePreflightFinalizeDetail::commit_discard(
+                    op_id_str.clone(),
+                    String::new(),
+                    document_id.clone(),
+                    report.document_edit_revision,
+                    target.verified_targets.clone(),
+                );
+                match run_window_finalize(
+                    &state.close_preflight.registry,
+                    &window,
+                    native_incarnation,
+                    started_gen,
+                    discard_detail,
+                    finalize_timeout,
+                )
+                .await
+                {
+                    Ok(reply) => match classify_discard_reply(reply) {
+                        PrepareStepOutcome::Discarded {
+                            short_lease_disarmed,
+                            verified_targets,
+                        } => {
+                            target.status = FinalizeStatus::DiscardedOk;
+                            target.short_lease_disarmed = short_lease_disarmed;
+                            target.verified_targets = verified_targets;
+                        }
+                        _ => {
+                            dispatch_resume_and_restore_on_main(app, std::slice::from_ref(&target))
+                                .await;
+                            return Err("discard verification failed".to_string());
+                        }
+                    },
+                    Err(_) => {
+                        dispatch_resume_and_restore_on_main(app, std::slice::from_ref(&target))
+                            .await;
+                        return Err("discard verification timed out".to_string());
+                    }
+                }
+            }
+            target
+        }
+        _ => {
+            let restore = ClosePreflightFinalizeDetail::resume_and_restore(
+                op_id_str,
+                uuid::Uuid::new_v4().to_string(),
+                document_id,
+            );
+            let _ = close_preflight::dispatch_finalize_event(&window, &restore);
+            return Err("cancelled".to_string());
+        }
+    };
+
+    let backstop = earliest_disarm_sent.map(backstop_commit_deadline_from);
+    if close_preflight::verify_commit_gate(
+        std::slice::from_ref(&prepared),
+        false,
+        None,
+        backstop,
+        std::time::Instant::now(),
+    )
+    .is_err()
+    {
+        dispatch_resume_and_restore_on_main(app, std::slice::from_ref(&prepared)).await;
+        return Err("commit gate refused unverified short lease".to_string());
+    }
+    prepared.needs_abort_restore = true;
+    Ok(SinglePreflightOutcome {
+        prepared: Some(prepared),
+        expected_claimed,
+        keep_promised,
+        backstop_commit_deadline: backstop,
+    })
+}
+
+/// Entity scope for the shared sealed single-owner teardown.
+#[derive(Clone, Debug)]
+pub(crate) enum TeardownScope {
+    Devserver { id: String, remove_row: bool },
+    Gateway { id: String, remove_row: bool },
+}
+
+/// Options driving `run_sealed_connection_teardown` across interactive UI ops,
+/// control-terminal closes, abandon/reconnect, and CLI handoff verbs.
+pub(crate) struct SealedTeardownOptions {
+    pub scope: TeardownScope,
+    pub mode: close_preflight::ClosePreflightMode,
+    pub drain_ms: u64,
+    pub report_deadline: std::time::Duration,
+    pub cli_deadline: Option<std::time::Instant>,
+    pub caller_retired: Option<chan_server::handoff::CallerRetired>,
+    pub allow_interactive_prompt: bool,
+}
+
+impl SealedTeardownOptions {
+    pub(crate) fn interactive_devserver(id: String, remove_row: bool) -> Self {
+        Self {
+            scope: TeardownScope::Devserver { id, remove_row },
+            mode: close_preflight::ClosePreflightMode::ReportOnly,
+            drain_ms: close_preflight::NORMAL_DRAIN_MS,
+            report_deadline: close_preflight::DRAIN_DEADLINE,
+            cli_deadline: None,
+            caller_retired: None,
+            allow_interactive_prompt: true,
+        }
+    }
+
+    pub(crate) fn force_drain_devserver(id: String, remove_row: bool) -> Self {
+        Self {
+            scope: TeardownScope::Devserver { id, remove_row },
+            mode: close_preflight::ClosePreflightMode::DrainOnly,
+            drain_ms: close_preflight::NORMAL_DRAIN_MS,
+            report_deadline: close_preflight::DRAIN_DEADLINE,
+            cli_deadline: None,
+            caller_retired: None,
+            allow_interactive_prompt: false,
+        }
+    }
+
+    pub(crate) fn interactive_gateway(id: String, remove_row: bool) -> Self {
+        Self {
+            scope: TeardownScope::Gateway { id, remove_row },
+            mode: close_preflight::ClosePreflightMode::ReportOnly,
+            drain_ms: close_preflight::NORMAL_DRAIN_MS,
+            report_deadline: close_preflight::DRAIN_DEADLINE,
+            cli_deadline: None,
+            caller_retired: None,
+            allow_interactive_prompt: true,
+        }
+    }
+
+    pub(crate) fn cli_devserver(
+        id: String,
+        remove_row: bool,
+        force: bool,
+        cli_deadline: std::time::Instant,
+        retired: chan_server::handoff::CallerRetired,
+    ) -> Self {
+        Self {
+            scope: TeardownScope::Devserver { id, remove_row },
+            mode: if force {
+                close_preflight::ClosePreflightMode::DrainOnly
+            } else {
+                close_preflight::ClosePreflightMode::ReportOnly
+            },
+            drain_ms: close_preflight::CLI_DRAIN_MS,
+            report_deadline: close_preflight::CLI_REPORT_DEADLINE,
+            cli_deadline: Some(cli_deadline),
+            caller_retired: Some(retired),
+            allow_interactive_prompt: false,
+        }
+    }
+}
+
+fn collect_live_labels_for_devservers(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    devserver_ids: &[String],
+) -> Vec<String> {
+    let mut labels = std::collections::BTreeSet::new();
+    let all_windows: Vec<String> = app.webview_windows().into_keys().collect();
+    let mut target_libraries = std::collections::HashSet::new();
+    for ds_id in devserver_ids {
+        let ct_label = serve::control_terminal_label(ds_id);
+        if all_windows.iter().any(|l| l == &ct_label) {
+            labels.insert(ct_label);
+        }
+        if let Some(lib_id) = state.devserver_feed.library_id_of(ds_id) {
+            target_libraries.insert(lib_id);
+        }
+    }
+    for win_label in &all_windows {
+        if let Some((lib_id, _)) = win_label.split_once("::") {
+            if lib_id.starts_with("lib-")
+                && (target_libraries.contains(lib_id)
+                    || state
+                        .devserver_feed
+                        .devserver_id_for_library(lib_id)
+                        .is_some_and(|ds| devserver_ids.contains(&ds)))
+            {
+                labels.insert(win_label.clone());
+            }
+        }
+    }
+    labels.into_iter().collect()
+}
+
+fn wake_watcher_views_for_devservers(state: &AppState, devserver_ids: &[String]) {
+    let views: Vec<Arc<window_watcher::WatcherViewState>> = {
+        let map = state
+            .devserver_watcher_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        devserver_ids
+            .iter()
+            .filter_map(|id| map.get(id).cloned())
+            .collect()
+    };
+    for view in views {
+        view.wake();
+    }
+}
+
+struct MultiWindowCollected {
+    label: String,
+    window: tauri::WebviewWindow,
+    title: String,
+    native_incarnation: u64,
+    started_gen: u64,
+    document_id: String,
+    report: close_preflight::ClosePreflightReport,
+    finalize_timeout: std::time::Duration,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_multi_window_reports(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    labels: &[String],
+    action: close_preflight::ClosePreflightAction,
+    mode: close_preflight::ClosePreflightMode,
+    drain_ms: u64,
+    report_deadline: std::time::Duration,
+    cli_deadline: Option<std::time::Instant>,
+    mut caller_retired: Option<chan_server::handoff::CallerRetired>,
+    action_label: &str,
+) -> Result<
+    (
+        Vec<MultiWindowCollected>,
+        close_preflight::MultiWindowPromptSummary,
+    ),
+    String,
+> {
+    use close_preflight::{
+        ack_timeout_for_visibility, clamp_timeout_to_deadline, finalize_timeout_for_visibility,
+        run_window_report, ActiveTransferKind, MultiWindowPromptSummary, ReportTarget,
+        SupportClassification, WindowReportResult,
+    };
+
+    let mut summary = MultiWindowPromptSummary {
+        action_label: action_label.to_string(),
+        all_copies_stored: true,
+        ..Default::default()
+    };
+    let mut collected = Vec::new();
+
+    for label in labels {
+        if caller_retired.as_ref().is_some_and(|r| r.is_retired()) {
+            return Err("cancelled".to_string());
+        }
+        if let Some(limit) = cli_deadline {
+            if std::time::Instant::now() >= limit {
+                return Err("timed out waiting for disconnect preflight".to_string());
+            }
+        }
+        let app_probe = app.clone();
+        let label_probe = label.clone();
+        let probe = window_ops::on_main(app, move || {
+            let window = app_probe.get_webview_window(&label_probe)?;
+            let page = serve::read_page(&app_probe, &label_probe);
+            let title = window.title().unwrap_or_else(|_| label_probe.clone());
+            let visible = window.is_visible().unwrap_or(false);
+            let focused = window.is_focused().unwrap_or(false);
+            let minimized = window.is_minimized().unwrap_or(false);
+            Some((window, page, title, visible, focused, minimized))
+        })
+        .await?;
+        let Some((window, page, title, visible, focused, minimized)) = probe else {
+            continue;
+        };
+        let active_transfer = active_transfer_kind_for_window(state, label);
+        if active_transfer != ActiveTransferKind::None {
+            summary.active_transfer_window_titles.push(title.clone());
+        }
+        let surface = surface_class_for_window(label, page);
+        let version_hint = remote_version_hint_for_label(state, label);
+        let support = match caller_retired.as_mut() {
+            Some(retired) => {
+                tokio::select! {
+                    _ = retired.retired() => return Err("cancelled".to_string()),
+                    res = state.close_preflight.registry.await_boot_evidence(
+                        label,
+                        surface,
+                        version_hint.as_deref(),
+                        cli_deadline,
+                    ) => res,
+                }
+            }
+            None => {
+                state
+                    .close_preflight
+                    .registry
+                    .await_boot_evidence(label, surface, version_hint.as_deref(), cli_deadline)
+                    .await
+            }
+        };
+        match support {
+            SupportClassification::UnsupportedOlder => {}
+            SupportClassification::Unverified(_) => {
+                summary.unverified_window_titles.push(title);
+            }
+            SupportClassification::Current {
+                native_incarnation,
+                started_gen,
+                document_id,
+            } => {
+                let now = std::time::Instant::now();
+                let ack = clamp_timeout_to_deadline(
+                    ack_timeout_for_visibility(visible, focused, minimized),
+                    cli_deadline,
+                    now,
+                );
+                let drain = clamp_timeout_to_deadline(report_deadline, cli_deadline, now);
+                let finalize_timeout = finalize_timeout_for_visibility(visible, focused, minimized);
+                let target = ReportTarget {
+                    native_incarnation,
+                    started_gen,
+                    expected_document_id: document_id,
+                };
+                let report_res = match caller_retired.as_mut() {
+                    Some(retired) => {
+                        tokio::select! {
+                            _ = retired.retired() => return Err("cancelled".to_string()),
+                            res = run_window_report(
+                                &state.close_preflight.registry,
+                                &window,
+                                &target,
+                                action,
+                                mode,
+                                drain_ms,
+                                active_transfer,
+                                ack,
+                                drain,
+                                |_| {},
+                            ) => res,
+                        }
+                    }
+                    None => {
+                        run_window_report(
+                            &state.close_preflight.registry,
+                            &window,
+                            &target,
+                            action,
+                            mode,
+                            drain_ms,
+                            active_transfer,
+                            ack,
+                            drain,
+                            |_| {},
+                        )
+                        .await
+                    }
+                };
+                match report_res {
+                    WindowReportResult::Reported {
+                        document_id,
+                        report,
+                    } => {
+                        if report.unconfirmed_count > 0 {
+                            let display = if report.window_title.trim().is_empty() {
+                                title.clone()
+                            } else {
+                                report.window_title.clone()
+                            };
+                            summary.unconfirmed_window_titles.push(display);
+                            if !report.all_copies_stored {
+                                summary.all_copies_stored = false;
+                                summary
+                                    .copy_failure_reasons
+                                    .extend(report.copy_failure_reasons.iter().cloned());
+                            }
+                        }
+                        collected.push(MultiWindowCollected {
+                            label: label.clone(),
+                            window,
+                            title,
+                            native_incarnation,
+                            started_gen,
+                            document_id,
+                            report,
+                            finalize_timeout,
+                        });
+                    }
+                    WindowReportResult::Unverified(_) => {
+                        summary.unverified_window_titles.push(title);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((collected, summary))
+}
+
+struct PreparedBatchEntry {
+    target: close_preflight::PreparedTarget,
+    window: tauri::WebviewWindow,
+    expected_rev: u64,
+    finalize_timeout: std::time::Duration,
+    host_commit_deadline: std::time::Instant,
+    skip_discard_step: bool,
+}
+
+enum BatchFreezeResult {
+    Ready {
+        entries: Vec<PreparedBatchEntry>,
+        earliest_disarm_sent: Option<std::time::Instant>,
+    },
+    NewlyProtected,
+    Aborted(String),
+}
+
+async fn run_batch_freeze_phase(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    collected: &[MultiWindowCollected],
+    op_id: uuid::Uuid,
+    intent: close_preflight::FinalizeIntent,
+    cli_deadline: Option<std::time::Instant>,
+    mut caller_retired: Option<chan_server::handoff::CallerRetired>,
+) -> BatchFreezeResult {
+    use close_preflight::{
+        clamp_timeout_to_deadline, classify_prepare_reply, run_window_finalize,
+        ClosePreflightFinalizeDetail, FinalizeIntent, FinalizeStatus, PrepareStepOutcome,
+        PreparedTarget, HOST_COMMIT_LEASE_MS,
+    };
+
+    let op_id_str = op_id.to_string();
+    let disarm_in_freeze = intent == FinalizeIntent::KeepOnDevice;
+    let mut entries: Vec<PreparedBatchEntry> = Vec::with_capacity(collected.len());
+    let mut earliest_disarm_sent: Option<std::time::Instant> = None;
+
+    for item in collected {
+        if caller_retired.as_ref().is_some_and(|r| r.is_retired()) {
+            let prepared: Vec<PreparedTarget> = entries.iter().map(|e| e.target.clone()).collect();
+            dispatch_resume_and_restore_on_main(app, &prepared).await;
+            return BatchFreezeResult::Aborted("cancelled".to_string());
+        }
+        let now = std::time::Instant::now();
+        let timeout = clamp_timeout_to_deadline(item.finalize_timeout, cli_deadline, now);
+        if timeout.is_zero() {
+            let prepared: Vec<PreparedTarget> = entries.iter().map(|e| e.target.clone()).collect();
+            dispatch_resume_and_restore_on_main(app, &prepared).await;
+            return BatchFreezeResult::Aborted("commit deadline expired".to_string());
+        }
+        let sent_at = std::time::Instant::now();
+        if disarm_in_freeze {
+            earliest_disarm_sent = Some(earliest_disarm_sent.map_or(sent_at, |p| p.min(sent_at)));
+        }
+        let detail = ClosePreflightFinalizeDetail::freeze_and_verify(
+            op_id_str.clone(),
+            String::new(),
+            item.document_id.clone(),
+            intent,
+            disarm_in_freeze,
+            item.report.document_edit_revision,
+            item.report.expected_protected_tab_lifetime_ids(),
+            item.report.target_tokens(),
+        );
+        let reply = match caller_retired.as_mut() {
+            Some(retired) => {
+                tokio::select! {
+                    _ = retired.retired() => {
+                        let prepared: Vec<PreparedTarget> =
+                            entries.iter().map(|e| e.target.clone()).collect();
+                        dispatch_resume_and_restore_on_main(app, &prepared).await;
+                        return BatchFreezeResult::Aborted("cancelled".to_string());
+                    }
+                    res = run_window_finalize(
+                        &state.close_preflight.registry,
+                        &item.window,
+                        item.native_incarnation,
+                        item.started_gen,
+                        detail,
+                        timeout,
+                    ) => res,
+                }
+            }
+            None => {
+                run_window_finalize(
+                    &state.close_preflight.registry,
+                    &item.window,
+                    item.native_incarnation,
+                    item.started_gen,
+                    detail,
+                    timeout,
+                )
+                .await
+            }
+        };
+        match reply {
+            Ok(reply) => match classify_prepare_reply(intent, disarm_in_freeze, reply) {
+                PrepareStepOutcome::Frozen {
+                    short_lease_disarmed,
+                    verified_targets,
+                    skip_discard_step,
+                } => {
+                    if short_lease_disarmed {
+                        earliest_disarm_sent =
+                            Some(earliest_disarm_sent.map_or(sent_at, |p| p.min(sent_at)));
+                    }
+                    entries.push(PreparedBatchEntry {
+                        target: PreparedTarget {
+                            label: item.label.clone(),
+                            native_incarnation: item.native_incarnation,
+                            started_gen: item.started_gen,
+                            operation_id: op_id_str.clone(),
+                            document_id: item.document_id.clone(),
+                            intent,
+                            short_lease_disarmed,
+                            status: FinalizeStatus::FrozenOk,
+                            verified_targets,
+                            needs_abort_restore: true,
+                        },
+                        window: item.window.clone(),
+                        expected_rev: item.report.document_edit_revision,
+                        finalize_timeout: item.finalize_timeout,
+                        host_commit_deadline: sent_at
+                            + std::time::Duration::from_millis(HOST_COMMIT_LEASE_MS),
+                        skip_discard_step,
+                    });
+                }
+                PrepareStepOutcome::NewlyProtected { .. } => {
+                    let mut prepared: Vec<PreparedTarget> =
+                        entries.iter().map(|e| e.target.clone()).collect();
+                    prepared.push(PreparedTarget {
+                        label: item.label.clone(),
+                        native_incarnation: item.native_incarnation,
+                        started_gen: item.started_gen,
+                        operation_id: op_id_str.clone(),
+                        document_id: item.document_id.clone(),
+                        intent,
+                        short_lease_disarmed: false,
+                        status: FinalizeStatus::NewlyProtected,
+                        verified_targets: Vec::new(),
+                        needs_abort_restore: true,
+                    });
+                    dispatch_resume_and_restore_on_main(app, &prepared).await;
+                    return BatchFreezeResult::NewlyProtected;
+                }
+                _ => {
+                    let prepared: Vec<PreparedTarget> =
+                        entries.iter().map(|e| e.target.clone()).collect();
+                    dispatch_resume_and_restore_on_main(app, &prepared).await;
+                    return BatchFreezeResult::Aborted(format!(
+                        "window {} changed during close preflight",
+                        item.title
+                    ));
+                }
+            },
+            Err(_) => {
+                let prepared: Vec<PreparedTarget> =
+                    entries.iter().map(|e| e.target.clone()).collect();
+                dispatch_resume_and_restore_on_main(app, &prepared).await;
+                return BatchFreezeResult::Aborted(format!(
+                    "window {} did not finish preparing",
+                    item.title
+                ));
+            }
+        }
+    }
+
+    BatchFreezeResult::Ready {
+        entries,
+        earliest_disarm_sent,
+    }
+}
+
+async fn run_batch_discard_phase(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    entries: &mut [PreparedBatchEntry],
+    earliest_disarm_sent: &mut Option<std::time::Instant>,
+    cli_deadline: Option<std::time::Instant>,
+    mut caller_retired: Option<chan_server::handoff::CallerRetired>,
+) -> Result<(), String> {
+    use close_preflight::{
+        can_fit_phase_in_cli_deadline, clamp_timeout_to_deadline, classify_discard_reply,
+        needs_lease_renewal, run_window_finalize, ClosePreflightFinalizeDetail, FinalizeIntent,
+        FinalizeStatus, PrepareStepOutcome, HOST_COMMIT_LEASE_MS,
+    };
+
+    for idx in 0..entries.len() {
+        if entries[idx].target.intent != FinalizeIntent::Discard || entries[idx].skip_discard_step {
+            continue;
+        }
+        if caller_retired.as_ref().is_some_and(|r| r.is_retired()) {
+            let prepared: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+            dispatch_resume_and_restore_on_main(app, &prepared).await;
+            return Err("cancelled".to_string());
+        }
+        let now = std::time::Instant::now();
+        if needs_lease_renewal(
+            entries[idx].host_commit_deadline,
+            entries[idx].finalize_timeout,
+            now,
+        ) {
+            if !can_fit_phase_in_cli_deadline(cli_deadline, entries[idx].finalize_timeout, now) {
+                let prepared: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+                dispatch_resume_and_restore_on_main(app, &prepared).await;
+                return Err("commit deadline expired before lease renewal".to_string());
+            }
+            let renew_sent = std::time::Instant::now();
+            let renew_detail = ClosePreflightFinalizeDetail::renew_lease(
+                entries[idx].target.operation_id.clone(),
+                String::new(),
+                entries[idx].target.document_id.clone(),
+            );
+            let renew_timeout =
+                clamp_timeout_to_deadline(entries[idx].finalize_timeout, cli_deadline, renew_sent);
+            let renew_res = run_window_finalize(
+                &state.close_preflight.registry,
+                &entries[idx].window,
+                entries[idx].target.native_incarnation,
+                entries[idx].target.started_gen,
+                renew_detail,
+                renew_timeout,
+            )
+            .await;
+            let renew_ok = matches!(
+                renew_res,
+                Ok(ref r) if r.status == FinalizeStatus::LeaseRenewed
+            );
+            if !renew_ok
+                || caller_retired.as_ref().is_some_and(|r| r.is_retired())
+                || cli_deadline.is_some_and(|limit| std::time::Instant::now() >= limit)
+            {
+                let prepared: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+                dispatch_resume_and_restore_on_main(app, &prepared).await;
+                return Err("lease renewal failed before discard".to_string());
+            }
+            entries[idx].host_commit_deadline =
+                renew_sent + std::time::Duration::from_millis(HOST_COMMIT_LEASE_MS);
+        }
+
+        let discard_sent = std::time::Instant::now();
+        let timeout =
+            clamp_timeout_to_deadline(entries[idx].finalize_timeout, cli_deadline, discard_sent);
+        if timeout.is_zero() {
+            let prepared: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+            dispatch_resume_and_restore_on_main(app, &prepared).await;
+            return Err("commit deadline expired before discard".to_string());
+        }
+        *earliest_disarm_sent =
+            Some(earliest_disarm_sent.map_or(discard_sent, |prev| prev.min(discard_sent)));
+        let discard_detail = ClosePreflightFinalizeDetail::commit_discard(
+            entries[idx].target.operation_id.clone(),
+            String::new(),
+            entries[idx].target.document_id.clone(),
+            entries[idx].expected_rev,
+            entries[idx].target.verified_targets.clone(),
+        );
+        let reply = match caller_retired.as_mut() {
+            Some(retired) => {
+                tokio::select! {
+                    _ = retired.retired() => {
+                        let prepared: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+                        dispatch_resume_and_restore_on_main(app, &prepared).await;
+                        return Err("cancelled".to_string());
+                    }
+                    res = run_window_finalize(
+                        &state.close_preflight.registry,
+                        &entries[idx].window,
+                        entries[idx].target.native_incarnation,
+                        entries[idx].target.started_gen,
+                        discard_detail,
+                        timeout,
+                    ) => res,
+                }
+            }
+            None => {
+                run_window_finalize(
+                    &state.close_preflight.registry,
+                    &entries[idx].window,
+                    entries[idx].target.native_incarnation,
+                    entries[idx].target.started_gen,
+                    discard_detail,
+                    timeout,
+                )
+                .await
+            }
+        };
+        match reply {
+            Ok(reply) => match classify_discard_reply(reply) {
+                PrepareStepOutcome::Discarded {
+                    short_lease_disarmed,
+                    verified_targets,
+                } => {
+                    entries[idx].target.status = FinalizeStatus::DiscardedOk;
+                    entries[idx].target.short_lease_disarmed = short_lease_disarmed;
+                    entries[idx].target.verified_targets = verified_targets;
+                }
+                _ => {
+                    let prepared: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+                    dispatch_resume_and_restore_on_main(app, &prepared).await;
+                    return Err("discard verification refused".to_string());
+                }
+            },
+            Err(_) => {
+                let prepared: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+                dispatch_resume_and_restore_on_main(app, &prepared).await;
+                return Err("discard verification timed out".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shared sealed single-owner teardown driving devserver/gateway disconnect,
+/// remove, control-terminal close, abandon/reconnect, and CLI disconnect/forget.
+pub(crate) async fn run_sealed_connection_teardown(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    options: SealedTeardownOptions,
+) -> Result<bool, String> {
+    use close_preflight::{
+        backstop_commit_deadline_from, prompt_multi_window_unconfirmed, verify_commit_gate,
+        ClaimKind, ClosePreflightAction, ClosePreflightMode, FinalizeIntent, MAX_INVENTORY_RERUNS,
+    };
+
+    if options.mode == ClosePreflightMode::DrainOnly {
+        state.close_preflight.webview2.note_keep_promised();
+    }
+
+    for _attempt in 0..=MAX_INVENTORY_RERUNS {
+        if options
+            .caller_retired
+            .as_ref()
+            .is_some_and(|r| r.is_retired())
+        {
+            return Err("cancelled".to_string());
+        }
+        if options
+            .cli_deadline
+            .is_some_and(|limit| std::time::Instant::now() >= limit)
+        {
+            return Err("disconnect timed out".to_string());
+        }
+
+        let (devserver_ids, gateway_ids, action_label, confirm_label) = match &options.scope {
+            TeardownScope::Devserver { id, remove_row } => (
+                vec![id.clone()],
+                Vec::new(),
+                if *remove_row {
+                    "remove this devserver"
+                } else {
+                    "disconnect this devserver"
+                },
+                if *remove_row {
+                    "Remove without these edits"
+                } else {
+                    "Disconnect without these edits"
+                },
+            ),
+            TeardownScope::Gateway { id, remove_row } => (
+                gateway::synthesized_devserver_ids_for_gateway(state, id),
+                vec![id.clone()],
+                if *remove_row {
+                    "remove this gateway"
+                } else {
+                    "disconnect this gateway"
+                },
+                if *remove_row {
+                    "Remove without these edits"
+                } else {
+                    "Disconnect without these edits"
+                },
+            ),
+        };
+
+        let live_labels = collect_live_labels_for_devservers(app, state, &devserver_ids);
+
+        // Zero-target path: still acquire `ConnectionSealGuard`, cancel
+        // retargets outside `connection_admission`, run an `on_main` barrier
+        // turn checking caller retirement, commit deadline, and newly opened
+        // windows, then execute atomic post-commit teardown while sealed.
+        if live_labels.is_empty() {
+            let state_wake = Arc::clone(state);
+            let ds_wake = devserver_ids.clone();
+            let mut seal_guard = state
+                .close_preflight
+                .connection_admission
+                .seal_entities(devserver_ids.clone(), gateway_ids.clone())
+                .with_on_unseal(move || wake_watcher_views_for_devservers(&state_wake, &ds_wake));
+            for ds_id in &devserver_ids {
+                cancel_devserver_retargets(state, ds_id);
+            }
+            let app_barrier = app.clone();
+            let state_barrier = Arc::clone(state);
+            let ds_barrier = devserver_ids.clone();
+            let retired_barrier = options.caller_retired.clone();
+            let cli_deadline = options.cli_deadline;
+            let barrier_res = window_ops::on_main(app, move || {
+                if retired_barrier.as_ref().is_some_and(|r| r.is_retired()) {
+                    return Err("cancelled".to_string());
+                }
+                if cli_deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+                    return Err("disconnect timed out".to_string());
+                }
+                let appeared =
+                    collect_live_labels_for_devservers(&app_barrier, &state_barrier, &ds_barrier);
+                Ok(appeared)
+            })
+            .await??;
+            if !barrier_res.is_empty() {
+                drop(seal_guard);
+                continue;
+            }
+            seal_guard.suppress_unseal_callback();
+            let removed =
+                execute_post_commit_connection_teardown(app, state, &options.scope, &devserver_ids)
+                    .await?;
+            drop(seal_guard);
+            return Ok(removed);
+        }
+
+        let (claim_guard, expected_claimed) =
+            try_claim_batch_non_quit(state, &live_labels, ClaimKind::Disconnect)?;
+        let (collected, summary) = collect_multi_window_reports(
+            app,
+            state,
+            &live_labels,
+            ClosePreflightAction::Disconnect,
+            options.mode,
+            options.drain_ms,
+            options.report_deadline,
+            options.cli_deadline,
+            options.caller_retired.clone(),
+            action_label,
+        )
+        .await?;
+
+        let needs_prompt = !summary.unconfirmed_window_titles.is_empty()
+            || !summary.unverified_window_titles.is_empty()
+            || !summary.active_transfer_window_titles.is_empty();
+
+        let (intent, keep_promised) = match options.mode {
+            ClosePreflightMode::DrainOnly => (FinalizeIntent::KeepOnDevice, true),
+            ClosePreflightMode::ReportOnly | ClosePreflightMode::Interactive => {
+                if needs_prompt {
+                    if !options.allow_interactive_prompt {
+                        let body = summary.format_body();
+                        drop(claim_guard);
+                        return Err(format!(
+                            "{body} Re-run with --force or disconnect from the desktop app."
+                        ));
+                    }
+                    let summary_owned = summary.clone();
+                    let confirm_owned = confirm_label.to_string();
+                    let choice = tokio::task::spawn_blocking(move || {
+                        prompt_multi_window_unconfirmed(
+                            None,
+                            "Unsaved edits before disconnecting",
+                            &summary_owned,
+                            &confirm_owned,
+                        )
+                    })
+                    .await
+                    .unwrap_or(native_dialog::UnconfirmedCloseChoice::KeepEditing);
+                    match choice {
+                        native_dialog::UnconfirmedCloseChoice::KeepEditing => {
+                            drop(claim_guard);
+                            return Err("cancelled".to_string());
+                        }
+                        native_dialog::UnconfirmedCloseChoice::KeepOnDeviceAndClose => {
+                            (FinalizeIntent::KeepOnDevice, true)
+                        }
+                        native_dialog::UnconfirmedCloseChoice::CloseWithoutEdits => {
+                            (FinalizeIntent::Discard, false)
+                        }
+                    }
+                } else {
+                    (FinalizeIntent::KeepOnDevice, false)
+                }
+            }
+        };
+
+        let (mut entries, mut earliest_disarm_sent) = match run_batch_freeze_phase(
+            app,
+            state,
+            &collected,
+            claim_guard.op_id(),
+            intent,
+            options.cli_deadline,
+            options.caller_retired.clone(),
+        )
+        .await
+        {
+            BatchFreezeResult::Ready {
+                entries,
+                earliest_disarm_sent,
+            } => (entries, earliest_disarm_sent),
+            BatchFreezeResult::NewlyProtected => {
+                drop(claim_guard);
+                if options.allow_interactive_prompt {
+                    continue;
+                }
+                return Err("unsaved edits appeared during disconnect preflight".to_string());
+            }
+            BatchFreezeResult::Aborted(reason) => {
+                drop(claim_guard);
+                return Err(reason);
+            }
+        };
+
+        // Seal target entities, cancel retargets outside `connection_admission`,
+        // run a main-thread barrier verifying claims and inventory, and execute
+        // any discard finalize round-trips while sealed.
+        let state_wake = Arc::clone(state);
+        let ds_wake = devserver_ids.clone();
+        let mut seal_guard = state
+            .close_preflight
+            .connection_admission
+            .seal_entities(devserver_ids.clone(), gateway_ids.clone())
+            .with_on_unseal(move || wake_watcher_views_for_devservers(&state_wake, &ds_wake));
+        for ds_id in &devserver_ids {
+            cancel_devserver_retargets(state, ds_id);
+        }
+
+        let app_barrier = app.clone();
+        let state_barrier = Arc::clone(state);
+        let ds_barrier = devserver_ids.clone();
+        let claimed_set: std::collections::HashSet<String> = live_labels.iter().cloned().collect();
+        let expected_for_barrier = expected_claimed.clone();
+        let op_id = claim_guard.op_id();
+        let retired_barrier = options.caller_retired.clone();
+        let cli_deadline = options.cli_deadline;
+        let pre_backstop = earliest_disarm_sent.map(backstop_commit_deadline_from);
+
+        enum SealBarrierResult {
+            Ok,
+            NewWindow,
+            Abort(String),
+        }
+
+        let barrier_check = window_ops::on_main(app, move || {
+            if retired_barrier.as_ref().is_some_and(|r| r.is_retired()) {
+                return SealBarrierResult::Abort("cancelled".to_string());
+            }
+            if let Some(limit) =
+                close_preflight::effective_commit_deadline(cli_deadline, pre_backstop)
+            {
+                if std::time::Instant::now() >= limit {
+                    return SealBarrierResult::Abort("disconnect timed out".to_string());
+                }
+            }
+            if state_barrier
+                .close_preflight
+                .claims
+                .verify_claims(op_id, &expected_for_barrier)
+                .is_err()
+            {
+                return SealBarrierResult::Abort("window changed during disconnect".to_string());
+            }
+            let current_live =
+                collect_live_labels_for_devservers(&app_barrier, &state_barrier, &ds_barrier);
+            if current_live.iter().any(|l| !claimed_set.contains(l)) {
+                return SealBarrierResult::NewWindow;
+            }
+            SealBarrierResult::Ok
+        })
+        .await?;
+
+        match barrier_check {
+            SealBarrierResult::Ok => {}
+            SealBarrierResult::NewWindow => {
+                let prepared: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+                dispatch_resume_and_restore_on_main(app, &prepared).await;
+                drop(seal_guard);
+                drop(claim_guard);
+                continue;
+            }
+            SealBarrierResult::Abort(reason) => {
+                let prepared: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+                dispatch_resume_and_restore_on_main(app, &prepared).await;
+                drop(seal_guard);
+                drop(claim_guard);
+                return Err(reason);
+            }
+        }
+
+        if let Err(err) = run_batch_discard_phase(
+            app,
+            state,
+            &mut entries,
+            &mut earliest_disarm_sent,
+            options.cli_deadline,
+            options.caller_retired.clone(),
+        )
+        .await
+        {
+            drop(seal_guard);
+            drop(claim_guard);
+            return Err(err);
+        }
+
+        let prepared_final: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+        let backstop_deadline = earliest_disarm_sent.map(backstop_commit_deadline_from);
+
+        // Commit UI turn: verify short-lease disarm + deadline + claims + no
+        // newly appeared window, then emit `commit_point` and dispatch
+        // unprevented `w.close()` to every live window in scope.
+        let app_commit = app.clone();
+        let state_commit = Arc::clone(state);
+        let ds_commit = devserver_ids.clone();
+        let claimed_set_commit: std::collections::HashSet<String> =
+            live_labels.iter().cloned().collect();
+        let expected_commit = expected_claimed.clone();
+        let prepared_commit = prepared_final.clone();
+        let retired_commit = options.caller_retired.clone();
+
+        let commit_res = window_ops::on_main(app, move || {
+            let retired_now = retired_commit.as_ref().is_some_and(|r| r.is_retired());
+            if verify_commit_gate(
+                &prepared_commit,
+                retired_now,
+                cli_deadline,
+                backstop_deadline,
+                std::time::Instant::now(),
+            )
+            .is_err()
+            {
+                close_preflight::dispatch_resume_and_restore_all(&app_commit, &prepared_commit);
+                return Err("commit gate refused disconnect".to_string());
+            }
+            if state_commit
+                .close_preflight
+                .claims
+                .verify_claims(op_id, &expected_commit)
+                .is_err()
+            {
+                close_preflight::dispatch_resume_and_restore_all(&app_commit, &prepared_commit);
+                return Err("window changed during disconnect".to_string());
+            }
+            let current_live =
+                collect_live_labels_for_devservers(&app_commit, &state_commit, &ds_commit);
+            if current_live.iter().any(|l| !claimed_set_commit.contains(l)) {
+                close_preflight::dispatch_resume_and_restore_all(&app_commit, &prepared_commit);
+                return Err("new window appeared during disconnect".to_string());
+            }
+            if keep_promised {
+                state_commit.close_preflight.webview2.note_keep_promised();
+            }
+            emit_commit_point_on_main(&app_commit, &prepared_commit);
+            let barrier = state_commit
+                .close_preflight
+                .destroy_barriers
+                .register(current_live.clone());
+            for label in &current_live {
+                if let Some(w) = app_commit.get_webview_window(label) {
+                    state_commit.close_preflight.mark_unprevented_close(label);
+                    if w.close().is_err() {
+                        state_commit.close_preflight.take_unprevented_close(label);
+                    }
+                } else {
+                    barrier.barrier().mark_destroyed(label);
+                }
+            }
+            Ok((barrier, current_live))
+        })
+        .await?;
+
+        let (barrier, closed_labels) = match commit_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                drop(seal_guard);
+                drop(claim_guard);
+                return Err(err);
+            }
+        };
+
+        seal_guard.suppress_unseal_callback();
+        let _ = await_destroy_barrier_with_fallback(app, &barrier, &closed_labels).await;
+        let removed =
+            execute_post_commit_connection_teardown(app, state, &options.scope, &devserver_ids)
+                .await?;
+        drop(seal_guard);
+        drop(claim_guard);
+        return Ok(removed);
+    }
+
+    Err("disconnect preflight exceeded rerun limit".to_string())
+}
+
+async fn execute_post_commit_connection_teardown(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    scope: &TeardownScope,
+    devserver_ids: &[String],
+) -> Result<bool, String> {
+    match scope {
+        TeardownScope::Devserver { id, remove_row } => {
+            cancel_devserver_retargets(state, id);
+            state
+                .close_preflight
+                .connection_admission
+                .invalidate_devserver_with(id, |_| {
+                    state.devservers.remove(id);
+                    state
+                        .devserver_connecting
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(id);
+                });
+            clear_devserver_active_transfers(state, id);
+            state
+                .control_terminal_dead
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            if let Some(task) = stop_devserver_watcher(state, id, DevserverWatcherStop::StopOnly) {
+                let _ = task.await;
+            }
+            reap_devserver_control_terminal(app, state, id).await;
+            state.devserver_feed.forget(id);
+            let removed = if *remove_row {
+                state.pending_window_hides.clear_devserver(id);
+                state.devserver_registry().remove_without_hook(id)?
+            } else {
+                false
+            };
+            refresh_launcher(app, state);
+            Ok(removed)
+        }
+        TeardownScope::Gateway { id, remove_row } => {
+            for ds_id in devserver_ids {
+                cancel_devserver_retargets(state, ds_id);
+                clear_devserver_active_transfers(state, ds_id);
+                if let Some(task) =
+                    stop_devserver_watcher(state, ds_id, DevserverWatcherStop::StopOnly)
+                {
+                    let _ = task.await;
+                }
+                reap_devserver_control_terminal(app, state, ds_id).await;
+                state.devserver_feed.forget(ds_id);
+            }
+            let reason = if *remove_row {
+                gateway::CascadeReason::Removed
+            } else {
+                gateway::CascadeReason::UserDisconnect
+            };
+            gateway::cascade_disconnect(app, state, id, reason).await;
+            let removed = if *remove_row {
+                state.gateway_registry().remove_without_hook(id)?
+            } else {
+                false
+            };
+            refresh_launcher(app, state);
+            Ok(removed)
+        }
+    }
+}
+
+/// Run edit-aware batch preflight across every live materialized window of
+/// `(library_id, connection)`, then invoke `TmuxRequest::Detach`, rolling back
+/// with `resume_and_restore` if the detach RPC fails.
+pub(crate) async fn detach_tmux_connection(
+    app: &tauri::AppHandle,
+    state: &Arc<AppState>,
+    library_id: &str,
+    connection: &str,
+) -> Result<close_preflight::TmuxDetachOutcome, String> {
+    use close_preflight::{
+        backstop_commit_deadline_from, prompt_multi_window_unconfirmed, verify_commit_gate,
+        ClaimKind, ClosePreflightAction, ClosePreflightMode, FinalizeIntent, TmuxDetachOutcome,
+        DRAIN_DEADLINE, MAX_INVENTORY_RERUNS, NORMAL_DRAIN_MS,
+    };
+
+    let collect_tmux_labels = |app: &tauri::AppHandle, state: &AppState| -> Vec<String> {
+        let records = if library_id == "local" {
+            state
+                .embedded()
+                .map(|e| e.assemble_window_records())
+                .unwrap_or_default()
+        } else {
+            state.devserver_feed.records_for_library(library_id)
+        };
+        let mut labels: Vec<String> = records
+            .iter()
+            .filter(|rec| {
+                rec.library_id == library_id
+                    && rec
+                        .tmux
+                        .as_ref()
+                        .is_some_and(|m| !m.control && m.connection == connection)
+            })
+            .map(window_watcher::native_label)
+            .filter(|label| app.get_webview_window(label).is_some())
+            .collect();
+        labels.sort();
+        labels.dedup();
+        labels
+    };
+
+    for _ in 0..=MAX_INVENTORY_RERUNS {
+        let labels = collect_tmux_labels(app, state);
+        let (claim_guard, expected_claimed) =
+            try_claim_batch_non_quit(state, &labels, ClaimKind::TmuxDetach)?;
+        let (collected, summary) = collect_multi_window_reports(
+            app,
+            state,
+            &labels,
+            ClosePreflightAction::Detach,
+            ClosePreflightMode::ReportOnly,
+            NORMAL_DRAIN_MS,
+            DRAIN_DEADLINE,
+            None,
+            None,
+            "detach this tmux session",
+        )
+        .await?;
+
+        let needs_prompt = !summary.unconfirmed_window_titles.is_empty()
+            || !summary.unverified_window_titles.is_empty()
+            || !summary.active_transfer_window_titles.is_empty();
+        let (intent, keep_promised) = if needs_prompt {
+            let summary_owned = summary.clone();
+            let choice = tokio::task::spawn_blocking(move || {
+                prompt_multi_window_unconfirmed(
+                    None,
+                    "Unsaved edits before detaching",
+                    &summary_owned,
+                    "Detach without these edits",
+                )
+            })
+            .await
+            .unwrap_or(native_dialog::UnconfirmedCloseChoice::KeepEditing);
+            match choice {
+                native_dialog::UnconfirmedCloseChoice::KeepEditing => {
+                    drop(claim_guard);
+                    return Ok(TmuxDetachOutcome::Cancelled);
+                }
+                native_dialog::UnconfirmedCloseChoice::KeepOnDeviceAndClose => {
+                    (FinalizeIntent::KeepOnDevice, true)
+                }
+                native_dialog::UnconfirmedCloseChoice::CloseWithoutEdits => {
+                    (FinalizeIntent::Discard, false)
+                }
+            }
+        } else {
+            (FinalizeIntent::KeepOnDevice, false)
+        };
+
+        let (mut entries, mut earliest_disarm_sent) = match run_batch_freeze_phase(
+            app,
+            state,
+            &collected,
+            claim_guard.op_id(),
+            intent,
+            None,
+            None,
+        )
+        .await
+        {
+            BatchFreezeResult::Ready {
+                entries,
+                earliest_disarm_sent,
+            } => (entries, earliest_disarm_sent),
+            BatchFreezeResult::NewlyProtected => {
+                drop(claim_guard);
+                continue;
+            }
+            BatchFreezeResult::Aborted(_) => {
+                drop(claim_guard);
+                return Ok(TmuxDetachOutcome::Cancelled);
+            }
+        };
+
+        if run_batch_discard_phase(
+            app,
+            state,
+            &mut entries,
+            &mut earliest_disarm_sent,
+            None,
+            None,
+        )
+        .await
+        .is_err()
+        {
+            drop(claim_guard);
+            return Ok(TmuxDetachOutcome::Cancelled);
+        }
+
+        let prepared: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+        let backstop = earliest_disarm_sent.map(backstop_commit_deadline_from);
+        let claimed_set: std::collections::HashSet<String> = labels.iter().cloned().collect();
+        let op_id = claim_guard.op_id();
+        let expected_verify = expected_claimed.clone();
+
+        let app_gate = app.clone();
+        let state_gate = Arc::clone(state);
+        let prepared_gate = prepared.clone();
+        let lib_owned = library_id.to_string();
+        let conn_owned = connection.to_string();
+        let gate_ok = window_ops::on_main(app, move || {
+            if verify_commit_gate(
+                &prepared_gate,
+                false,
+                None,
+                backstop,
+                std::time::Instant::now(),
+            )
+            .is_err()
+            {
+                close_preflight::dispatch_resume_and_restore_all(&app_gate, &prepared_gate);
+                return false;
+            }
+            if state_gate
+                .close_preflight
+                .claims
+                .verify_claims(op_id, &expected_verify)
+                .is_err()
+            {
+                close_preflight::dispatch_resume_and_restore_all(&app_gate, &prepared_gate);
+                return false;
+            }
+            let current_records = if lib_owned == "local" {
+                state_gate
+                    .embedded()
+                    .map(|e| e.assemble_window_records())
+                    .unwrap_or_default()
+            } else {
+                state_gate.devserver_feed.records_for_library(&lib_owned)
+            };
+            let new_window = current_records
+                .iter()
+                .filter(|rec| {
+                    rec.library_id == lib_owned
+                        && rec
+                            .tmux
+                            .as_ref()
+                            .is_some_and(|m| !m.control && m.connection == conn_owned)
+                })
+                .map(window_watcher::native_label)
+                .filter(|lbl| app_gate.get_webview_window(lbl).is_some())
+                .any(|lbl| !claimed_set.contains(&lbl));
+            if new_window {
+                close_preflight::dispatch_resume_and_restore_all(&app_gate, &prepared_gate);
+                return false;
+            }
+            if keep_promised {
+                state_gate.close_preflight.webview2.note_keep_promised();
+            }
+            emit_commit_point_on_main(&app_gate, &prepared_gate);
+            true
+        })
+        .await?;
+
+        if !gate_ok {
+            drop(claim_guard);
+            continue;
+        }
+
+        let rpc_res: Result<(), String> = if library_id == "local" {
+            let embedded = state
+                .embedded()
+                .ok_or_else(|| "embedded local server is unavailable".to_string())?;
+            if embedded.tmux_request(connection, chan_server::TmuxRequest::Detach) {
+                Ok(())
+            } else {
+                Err(format!("tmux connection {connection} was not found"))
+            }
+        } else {
+            let devserver_id = state
+                .devserver_feed
+                .devserver_id_for_library(library_id)
+                .ok_or_else(|| format!("library {library_id} is not connected"))?;
+            let conn = state
+                .devservers
+                .get(&devserver_id)
+                .ok_or_else(|| format!("devserver {devserver_id} is not connected"))?;
+            devserver::tmux_request(&conn, connection, chan_server::TmuxRequest::Detach).await
+        };
+
+        if let Err(err) = rpc_res {
+            dispatch_resume_and_restore_on_main(app, &prepared).await;
+            drop(claim_guard);
+            return Err(err);
+        }
+        drop(claim_guard);
+        return Ok(TmuxDetachOutcome::Detached);
+    }
+
+    Ok(TmuxDetachOutcome::Cancelled)
+}
+
+#[cfg(target_os = "macos")]
+fn handle_macos_application_should_terminate(app: &tauri::AppHandle) -> usize {
+    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    let app_start = app.clone();
+    let app_focus = app.clone();
+    let app_busy = app.clone();
+    close_preflight::dispatch_macos_should_terminate(
+        &state.close_preflight.shutdown,
+        &state.close_preflight.claims,
+        uuid::Uuid::new_v4(),
+        move |op_id| {
+            tauri::async_runtime::spawn(async move {
+                run_app_shutdown_preflight(
+                    app_start,
+                    op_id,
+                    close_preflight::ShutdownTargetAction::MacOsTerminateReply,
+                    None,
+                    None,
+                )
+                .await;
+            });
+        },
+        move |focus_label| {
+            if let Some(label) = focus_label {
+                focus_preflight_window(&app_focus, &label);
+            }
+        },
+        move |raise_label| {
+            if let Some(label) = raise_label {
+                focus_preflight_window(&app_busy, &label);
+            }
+            gateway::emit_notice(
+                &app_busy,
+                "info",
+                "desktop",
+                "desktop",
+                "chan-desktop",
+                "Close or disconnect in progress",
+                "Finish the open close or disconnect prompt before quitting Chan.",
+            );
+        },
+    )
+}
+
+/// Request whole-app shutdown (Quit or Update Restart) serialized through
+/// `ShutdownCoordinator`.
+async fn request_app_shutdown(
+    app: tauri::AppHandle,
+    requested_action: close_preflight::ShutdownTargetAction,
+    mut launcher_reply: Option<tokio::sync::oneshot::Sender<close_preflight::UpdateRestartOutcome>>,
+    upgrade_version: Option<String>,
+) {
+    use close_preflight::{QuitStartBlocked, UpdateRestartOutcome};
+
+    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    let op_id = uuid::Uuid::new_v4();
+    let start_res = {
+        let mut guard = state
+            .close_preflight
+            .shutdown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.try_begin_quit_preflight(&state.close_preflight.claims, op_id, requested_action)
+    };
+    match start_res {
+        Ok(()) => {
+            run_app_shutdown_preflight(
+                app,
+                op_id,
+                requested_action,
+                launcher_reply,
+                upgrade_version,
+            )
+            .await;
+        }
+        Err(QuitStartBlocked::AlreadyDraining | QuitStartBlocked::AlreadyExiting) => {
+            if let Some(tx) = launcher_reply.take() {
+                let _ = tx.send(UpdateRestartOutcome::Proceeding);
+            }
+        }
+        Err(
+            QuitStartBlocked::ActiveQuit { focus_label }
+            | QuitStartBlocked::NonQuitClaim {
+                holder_label: focus_label,
+            },
+        ) => {
+            if let Some(label) = focus_label {
+                let app_raise = app.clone();
+                let _ = window_ops::on_main(&app, move || {
+                    focus_preflight_window(&app_raise, &label);
+                })
+                .await;
+            }
+            if let Some(tx) = launcher_reply.take() {
+                let _ = tx.send(UpdateRestartOutcome::Busy);
+            }
+        }
+    }
+}
+
+async fn run_app_shutdown_preflight(
+    app: tauri::AppHandle,
+    op_id: uuid::Uuid,
+    requested_action: close_preflight::ShutdownTargetAction,
+    mut launcher_reply: Option<tokio::sync::oneshot::Sender<close_preflight::UpdateRestartOutcome>>,
+    upgrade_version: Option<String>,
+) {
+    use std::sync::atomic::Ordering;
+
+    use close_preflight::{
+        backstop_commit_deadline_from, prompt_multi_window_unconfirmed, ClaimKind,
+        ClosePreflightAction, ClosePreflightMode, FinalizeIntent, MacTerminateClaim,
+        QuitCommitRefusal, ShutdownTargetAction, UpdateRestartOutcome, DRAIN_DEADLINE,
+        MAX_INVENTORY_RERUNS, NORMAL_DRAIN_MS,
+    };
+
+    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    #[cfg(target_os = "macos")]
+    let mut mac_claim =
+        MacTerminateClaim::new_macos(Arc::clone(&state.close_preflight.shutdown), op_id);
+    #[cfg(not(target_os = "macos"))]
+    let mut mac_claim = MacTerminateClaim::with_reply_hook(
+        Arc::clone(&state.close_preflight.shutdown),
+        op_id,
+        |_| {},
+    );
+
+    let notify_upgrade_cancelled = |app: &tauri::AppHandle, version: &Option<String>| {
+        if let Some(version) = version {
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            notify_desktop_update_ready(app, version, cfg!(not(windows)));
+            gateway::emit_notice(
+                app,
+                "info",
+                "desktop",
+                "desktop",
+                "chan-desktop",
+                "Update ready to install",
+                &format!("Chan {version} is ready. Restart when you are ready to apply it."),
+            );
+        }
+    };
+
+    let is_restart = matches!(
+        requested_action,
+        ShutdownTargetAction::Restart | ShutdownTargetAction::InstallUpdate
+    );
+    let preflight_action = if is_restart {
+        ClosePreflightAction::RestartUpdate
+    } else {
+        ClosePreflightAction::Quit
+    };
+    let action_label = if is_restart {
+        "restart Chan for the update"
+    } else {
+        "quit Chan"
+    };
+    let confirm_label = if is_restart {
+        "Restart without these edits"
+    } else {
+        "Quit without these edits"
+    };
+
+    for _attempt in 0..=MAX_INVENTORY_RERUNS {
+        let mut eligible: Vec<String> = app
+            .webview_windows()
+            .into_keys()
+            .filter(|l| last_window::keeps_chan_running(l) || l == terminal_mode::WINDOW_LABEL)
+            .collect();
+        eligible.sort();
+
+        // Acquire quit claims on all live eligible windows (`active_quit` is
+        // already owned so non-quit claims cannot race).
+        let mut entries_claim = Vec::with_capacity(eligible.len());
+        let mut expected_claimed = Vec::with_capacity(eligible.len());
+        for label in &eligible {
+            let snap = state.close_preflight.registry.snapshot_window(label);
+            let (inc, started_gen, doc_id) = match snap {
+                Some(s) => {
+                    let doc = match s.support {
+                        close_preflight::DocumentSupport::Registered { document_id, .. } => {
+                            Some(document_id)
+                        }
+                        _ => None,
+                    };
+                    (s.native_incarnation, s.started_gen, doc)
+                }
+                None => (0, 0, None),
+            };
+            entries_claim.push((
+                label.clone(),
+                close_preflight::WindowClaim {
+                    op_id,
+                    kind: ClaimKind::Quit,
+                    native_incarnation: inc,
+                    document_id: doc_id,
+                    started_gen,
+                    invalidated: false,
+                },
+            ));
+            expected_claimed.push((label.clone(), inc, started_gen));
+        }
+        let claim_guard = match state.close_preflight.claims.claim_batch(entries_claim) {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(tx) = launcher_reply.take() {
+                    let _ = tx.send(UpdateRestartOutcome::Busy);
+                }
+                mac_claim.cancel_now();
+                return;
+            }
+        };
+
+        let (collected, summary) = match collect_multi_window_reports(
+            &app,
+            &state,
+            &eligible,
+            preflight_action,
+            ClosePreflightMode::ReportOnly,
+            NORMAL_DRAIN_MS,
+            DRAIN_DEADLINE,
+            None,
+            None,
+            action_label,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(_) => {
+                drop(claim_guard);
+                if let Some(tx) = launcher_reply.take() {
+                    let _ = tx.send(UpdateRestartOutcome::Cancelled);
+                }
+                notify_upgrade_cancelled(&app, &upgrade_version);
+                mac_claim.cancel_now();
+                return;
+            }
+        };
+
+        let needs_edit_prompt = !summary.unconfirmed_window_titles.is_empty()
+            || !summary.unverified_window_titles.is_empty()
+            || !summary.active_transfer_window_titles.is_empty();
+
+        let (intent, keep_promised) = if needs_edit_prompt {
+            let focus_label = eligible.first().cloned();
+            state
+                .close_preflight
+                .shutdown
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_active_quit_focus_label(op_id, focus_label);
+            let summary_owned = summary.clone();
+            let confirm_owned = confirm_label.to_string();
+            let title = if is_restart {
+                "Restart Chan for Update?"
+            } else {
+                "Quit Chan?"
+            };
+            let choice = tokio::task::spawn_blocking(move || {
+                prompt_multi_window_unconfirmed(None, title, &summary_owned, &confirm_owned)
+            })
+            .await
+            .unwrap_or(native_dialog::UnconfirmedCloseChoice::KeepEditing);
+            match choice {
+                native_dialog::UnconfirmedCloseChoice::KeepEditing => {
+                    drop(claim_guard);
+                    if let Some(tx) = launcher_reply.take() {
+                        let _ = tx.send(UpdateRestartOutcome::Cancelled);
+                    }
+                    notify_upgrade_cancelled(&app, &upgrade_version);
+                    mac_claim.cancel_now();
+                    return;
+                }
+                native_dialog::UnconfirmedCloseChoice::KeepOnDeviceAndClose => {
+                    (FinalizeIntent::KeepOnDevice, true)
+                }
+                native_dialog::UnconfirmedCloseChoice::CloseWithoutEdits => {
+                    (FinalizeIntent::Discard, false)
+                }
+            }
+        } else if !is_restart && !eligible.is_empty() {
+            let open = eligible.len();
+            let hidden = state
+                .buried_windows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            let message = if hidden > 0 {
+                format!(
+                    "Chan has {open} window(s) ({hidden} hidden). Quitting stops their terminals and local workspaces; remote servers keep running."
+                )
+            } else {
+                format!(
+                    "Chan has {open} window(s) open. Quitting stops their terminals and local workspaces; remote servers keep running."
+                )
+            };
+            let (confirm_tx, confirm_rx) = tokio::sync::oneshot::channel();
+            native_dialog::confirm(
+                &app,
+                "Quit Chan?",
+                &message,
+                "Quit",
+                "Cancel",
+                move |quit| {
+                    let _ = confirm_tx.send(quit);
+                },
+            );
+            let confirmed = confirm_rx.await.unwrap_or(false);
+            if !confirmed {
+                drop(claim_guard);
+                if let Some(tx) = launcher_reply.take() {
+                    let _ = tx.send(UpdateRestartOutcome::Cancelled);
+                }
+                mac_claim.cancel_now();
+                return;
+            }
+            (FinalizeIntent::KeepOnDevice, false)
+        } else {
+            (FinalizeIntent::KeepOnDevice, false)
+        };
+
+        let (mut entries, mut earliest_disarm_sent) =
+            match run_batch_freeze_phase(&app, &state, &collected, op_id, intent, None, None).await
+            {
+                BatchFreezeResult::Ready {
+                    entries,
+                    earliest_disarm_sent,
+                } => (entries, earliest_disarm_sent),
+                BatchFreezeResult::NewlyProtected => {
+                    drop(claim_guard);
+                    continue;
+                }
+                BatchFreezeResult::Aborted(_) => {
+                    drop(claim_guard);
+                    if let Some(tx) = launcher_reply.take() {
+                        let _ = tx.send(UpdateRestartOutcome::Cancelled);
+                    }
+                    notify_upgrade_cancelled(&app, &upgrade_version);
+                    mac_claim.cancel_now();
+                    return;
+                }
+            };
+
+        // Seal whole-app admission before running discard and the atomic commit gate.
+        state.close_preflight.seal_shutdown_admission();
+
+        let app_barrier = app.clone();
+        let claimed_set: std::collections::HashSet<String> = eligible.iter().cloned().collect();
+        let new_before_discard = window_ops::on_main(&app, move || {
+            app_barrier
+                .webview_windows()
+                .into_keys()
+                .filter(|l| last_window::keeps_chan_running(l) || l == terminal_mode::WINDOW_LABEL)
+                .any(|l| !claimed_set.contains(&l))
+        })
+        .await
+        .unwrap_or(false);
+        if new_before_discard {
+            let prepared: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+            state.close_preflight.unseal_shutdown_admission();
+            dispatch_resume_and_restore_on_main(&app, &prepared).await;
+            drop(claim_guard);
+            continue;
+        }
+
+        if run_batch_discard_phase(
+            &app,
+            &state,
+            &mut entries,
+            &mut earliest_disarm_sent,
+            None,
+            None,
+        )
+        .await
+        .is_err()
+        {
+            state.close_preflight.unseal_shutdown_admission();
+            drop(claim_guard);
+            if let Some(tx) = launcher_reply.take() {
+                let _ = tx.send(UpdateRestartOutcome::Cancelled);
+            }
+            notify_upgrade_cancelled(&app, &upgrade_version);
+            mac_claim.cancel_now();
+            return;
+        }
+
+        let prepared_final: Vec<_> = entries.iter().map(|e| e.target.clone()).collect();
+        let backstop_deadline = earliest_disarm_sent.map(backstop_commit_deadline_from);
+
+        // Atomic `Running -> Draining` commit gate on the main UI thread.
+        let app_commit = app.clone();
+        let state_commit = Arc::clone(&state);
+        let expected_commit = expected_claimed.clone();
+        let prepared_commit = prepared_final.clone();
+        let reply_for_commit = launcher_reply.take();
+
+        enum QuitCommitStep {
+            Committed {
+                committed: close_preflight::CommittedQuitDraining,
+                barrier: close_preflight::DestroyBarrierRegistration,
+                closed_labels: Vec<String>,
+                #[cfg(windows)]
+                taken_update: Option<Box<PendingUpdate>>,
+            },
+            Retry {
+                reply: Option<tokio::sync::oneshot::Sender<UpdateRestartOutcome>>,
+            },
+            Aborted {
+                reply: Option<tokio::sync::oneshot::Sender<UpdateRestartOutcome>>,
+            },
+        }
+
+        let commit_step = window_ops::on_main(&app, move || {
+            let live_eligible: Vec<String> = app_commit
+                .webview_windows()
+                .into_keys()
+                .filter(|l| last_window::keeps_chan_running(l) || l == terminal_mode::WINDOW_LABEL)
+                .collect();
+            let commit_res = {
+                let mut guard = state_commit
+                    .close_preflight
+                    .shutdown
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.try_commit_quit_draining(
+                    &state_commit.close_preflight.claims,
+                    op_id,
+                    &expected_commit,
+                    &live_eligible,
+                    &prepared_commit,
+                    keep_promised,
+                    None,
+                    backstop_deadline,
+                    std::time::Instant::now(),
+                )
+            };
+            match commit_res {
+                Ok(committed) => {
+                    state_commit.shutdown_started.store(true, Ordering::SeqCst);
+                    state_commit.quit_confirmed.store(true, Ordering::SeqCst);
+                    if committed.keep_promised {
+                        state_commit.close_preflight.webview2.note_keep_promised();
+                    }
+                    #[cfg(windows)]
+                    let taken_update =
+                        if committed.final_action == ShutdownTargetAction::InstallUpdate {
+                            state_commit
+                                .pending_update
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                .map(Box::new)
+                        } else {
+                            None
+                        };
+                    // Settle launcher reply BEFORE closing launcher webviews.
+                    if let Some(tx) = reply_for_commit {
+                        let _ = tx.send(UpdateRestartOutcome::Proceeding);
+                    }
+                    #[cfg(windows)]
+                    for win in app_commit.webview_windows().values() {
+                        close_preflight::webview2_windows::register_tauri_window(
+                            &state_commit.close_preflight.webview2,
+                            win,
+                        );
+                    }
+                    launcher_panel::close_all_on_main(&app_commit);
+                    emit_commit_point_on_main(&app_commit, &prepared_commit);
+                    let all_labels: Vec<String> =
+                        app_commit.webview_windows().into_keys().collect();
+                    let barrier = state_commit
+                        .close_preflight
+                        .destroy_barriers
+                        .register(all_labels.clone());
+                    for label in &all_labels {
+                        if let Some(w) = app_commit.get_webview_window(label) {
+                            let _ = w.close();
+                        } else {
+                            barrier.barrier().mark_destroyed(label);
+                        }
+                    }
+                    QuitCommitStep::Committed {
+                        committed,
+                        barrier,
+                        closed_labels: all_labels,
+                        #[cfg(windows)]
+                        taken_update,
+                    }
+                }
+                Err(QuitCommitRefusal::NewEligibleWindow { .. }) => {
+                    state_commit.close_preflight.unseal_shutdown_admission();
+                    close_preflight::dispatch_resume_and_restore_all(&app_commit, &prepared_commit);
+                    QuitCommitStep::Retry {
+                        reply: reply_for_commit,
+                    }
+                }
+                Err(_) => {
+                    state_commit.close_preflight.unseal_shutdown_admission();
+                    close_preflight::dispatch_resume_and_restore_all(&app_commit, &prepared_commit);
+                    QuitCommitStep::Aborted {
+                        reply: reply_for_commit,
+                    }
+                }
+            }
+        })
+        .await;
+
+        let (committed, barrier, closed_labels, taken_update) = match commit_step {
+            Ok(QuitCommitStep::Committed {
+                committed,
+                barrier,
+                closed_labels,
+                #[cfg(windows)]
+                taken_update,
+            }) => {
+                mac_claim.disarm();
+                #[cfg(windows)]
+                let taken = taken_update;
+                #[cfg(not(windows))]
+                let taken: Option<()> = None;
+                (committed, barrier, closed_labels, taken)
+            }
+            Ok(QuitCommitStep::Retry { reply }) => {
+                launcher_reply = reply;
+                drop(claim_guard);
+                continue;
+            }
+            other => {
+                let reply_opt = match other {
+                    Ok(QuitCommitStep::Aborted { reply }) => reply,
+                    _ => None,
+                };
+                if let Some(tx) = reply_opt {
+                    let _ = tx.send(UpdateRestartOutcome::Cancelled);
+                }
+                drop(claim_guard);
+                notify_upgrade_cancelled(&app, &upgrade_version);
+                mac_claim.cancel_now();
+                return;
+            }
+        };
+
+        // Post-commit off-UI-thread teardown.
+        snapshot_workspaces(&state);
+        let undestroyed = await_destroy_barrier_with_fallback(&app, &barrier, &closed_labels).await;
+
+        #[cfg(windows)]
+        {
+            let keep_active = state
+                .close_preflight
+                .webview2
+                .effective_keep_promised(committed.keep_promised);
+            if keep_active {
+                state
+                    .close_preflight
+                    .webview2
+                    .wait_all_exits(close_preflight::WEBVIEW2_EXIT_TIMEOUT)
+                    .await;
+                let mut proof = state
+                    .close_preflight
+                    .webview2
+                    .evaluate_and_update_keep_flag(&undestroyed);
+                if matches!(
+                    proof,
+                    close_preflight::TeardownFlushProof::Unverified(
+                        close_preflight::UnverifiedFlushReason::FlushTimeout(_)
+                    )
+                ) {
+                    state
+                        .close_preflight
+                        .webview2
+                        .wait_all_exits(close_preflight::WEBVIEW2_STORAGE_FALLBACK_TIMEOUT)
+                        .await;
+                    proof = state
+                        .close_preflight
+                        .webview2
+                        .evaluate_and_update_keep_flag(&undestroyed);
+                }
+                let _ = window_ops::on_main(&app, || {
+                    close_preflight::webview2_windows::retire_all_tokens_on_main();
+                })
+                .await;
+                if proof != close_preflight::TeardownFlushProof::VerifiedClean {
+                    tracing::warn!(
+                        ?proof,
+                        "WebView2 storage flush proof unverified at shutdown"
+                    );
+                    if committed.final_action == ShutdownTargetAction::InstallUpdate {
+                        // Abort InstallUpdate so the NSIS installer cannot run
+                        // while recovery copies remain unverified.
+                        if let Some(pending) = taken_update {
+                            *state
+                                .pending_update
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(*pending);
+                        }
+                        state.shutdown_started.store(false, Ordering::SeqCst);
+                        state.quit_confirmed.store(false, Ordering::SeqCst);
+                        state.close_preflight.unseal_shutdown_admission();
+                        let _ = state
+                            .close_preflight
+                            .shutdown
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .abort_draining_to_running();
+                        drop(claim_guard);
+                        emit_system_notice(
+                            &app,
+                            "warning",
+                            "Update postponed: browser storage flush could not be verified after saving recovery copies.",
+                        );
+                        return;
+                    }
+                    emit_system_notice(
+                        &app,
+                        "warning",
+                        "Browser storage flush could not be verified before exit; some recovery copies may be incomplete.",
+                    );
+                }
+            } else {
+                let _ = window_ops::on_main(&app, || {
+                    close_preflight::webview2_windows::retire_all_tokens_on_main();
+                })
+                .await;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (&undestroyed, &taken_update);
+
+        serve::stop_all(&state).await;
+        drop(claim_guard);
+
+        #[cfg(windows)]
+        let explicit_action = match (committed.final_action, taken_update) {
+            (ShutdownTargetAction::InstallUpdate, Some(pending)) => {
+                let PendingUpdate { update, bytes, .. } = *pending;
+                Some(ShutdownAction::InstallUpdate {
+                    update: Box::new(update),
+                    bytes,
+                })
+            }
+            _ => None,
+        };
+        #[cfg(not(windows))]
+        let explicit_action = {
+            let _ = committed.final_action;
+            None
+        };
+
+        finish_and_run_terminal_shutdown(app, state, explicit_action).await;
+        return;
+    }
+
+    if let Some(tx) = launcher_reply.take() {
+        let _ = tx.send(UpdateRestartOutcome::Cancelled);
+    }
+    notify_upgrade_cancelled(&app, &upgrade_version);
+    mac_claim.cancel_now();
 }
 
 /// Eval a `chan:command` dispatch on `window`'s webview -- the same
@@ -10816,6 +14367,7 @@ mod tests {
                 token: "ds-token".into(),
                 name: "ds".into(),
                 gateway: None,
+                devserver_version: None,
             },
         );
         let view = Arc::new(window_watcher::WatcherViewState::default());
@@ -11262,12 +14814,12 @@ mod tests {
             .split_once("\n#[cfg(test)]\nmod tests {")
             .expect("the test module separates the production code");
         assert!(production.contains("fn notify_desktop_update_ready"));
-        assert!(production.contains("fn restart_desktop_after_update"));
+        assert!(production.contains("fn request_update_restart_from_launcher"));
         // The launcher's Restart reaches it through the in-window launcher's
         // own IPC (launcher_panel.rs), not as a Tauri command.
         assert!(!production.contains("            restart_desktop_after_update,\n"));
         const LAUNCHER_PANEL_RS: &str = include_str!("launcher_panel.rs");
-        assert!(LAUNCHER_PANEL_RS.contains("crate::restart_desktop_after_update(app.clone())"));
+        assert!(LAUNCHER_PANEL_RS.contains("crate::request_update_restart_from_launcher("));
         assert!(
             !MAIN_RS.contains(concat!("prompt_restart", "_for_update")),
             "update-ready prompt must not use the native restart alert path",
@@ -11613,6 +15165,7 @@ mod tests {
                     token: "devserver-token".into(),
                     name: "test".into(),
                     gateway: None,
+                    devserver_version: None,
                 },
             );
             let record = chan_server::WindowRecord {
@@ -11825,6 +15378,7 @@ mod tests {
             token: "tok".into(),
             name: "test".into(),
             gateway: None,
+            devserver_version: None,
         };
         state.devservers.set("ds-close".to_string(), conn.clone());
         state
@@ -11880,6 +15434,7 @@ mod tests {
             token: "tok".into(),
             name: "test".into(),
             gateway: None,
+            devserver_version: None,
         };
 
         // Hide #1 claims gen1, then reopen cancels it, then Hide #2 queues and claims gen2.
@@ -11982,6 +15537,7 @@ mod tests {
             token: "tok".into(),
             name: "test".into(),
             gateway: None,
+            devserver_version: None,
         };
 
         // 0. Calling spawn_devserver_hide_with_delays without a queued/unanswered hide spawns nothing.
@@ -12637,7 +16193,7 @@ mod tests {
         const WIRING_RS: &str = include_str!("window_watcher_wiring.rs");
         let watcher = source_region(
             WIRING_RS,
-            "\npub(crate) async fn spawn_devserver_window_watcher(",
+            "\npub(crate) fn activate_devserver_window_watcher(",
             "\n    let surface = TauriNativeSurface {\n        app,\n        opener: WindowOpener::Remote",
         );
         assert!(
@@ -12935,7 +16491,7 @@ mod tests {
         // The ExitRequested backstop still guards non-menu exit paths.
         assert!(MAIN_RS.contains(concat!("RunEvent::Exit", "Requested { api, .. }")));
         assert!(MAIN_RS.contains(concat!("api.prevent", "_exit();")));
-        assert!(MAIN_RS.contains(concat!("quit_", "confirmed.load")));
+        assert!(MAIN_RS.contains("allows_tauri_exit_requested"));
     }
 
     #[test]
@@ -13210,6 +16766,7 @@ mod tests {
                 token: "devserver-token".into(),
                 name: "test".into(),
                 gateway: None,
+                devserver_version: None,
             },
         );
 
@@ -13299,6 +16856,7 @@ mod tests {
                 token: "devserver-token".into(),
                 name: "test".into(),
                 gateway: None,
+                devserver_version: None,
             },
         );
         assert!(
@@ -17115,6 +20673,344 @@ mod tests {
                 assert_eq!(result, (token.to_string(), port));
                 assert_eq!(calls.get(), 0, "must not read local config for {host:?}");
             }
+        }
+    }
+
+    mod close_preflight_integration {
+        use super::*;
+        use crate::close_preflight::{
+            classify_discard_reply, classify_hide_consequence, reload_preflight_policy,
+            verify_commit_gate, ClosePreflightFinalized, CommitGateRefusal, DocumentSupport,
+            FinalizeIntent, FinalizeStatus, HideConsequence, PrepareStepOutcome, PreparedTarget,
+            ReloadPreflightPolicy,
+        };
+
+        fn test_state(dir: &Path) -> Arc<AppState> {
+            let store = Arc::new(Mutex::new(ConfigStore::at_path(dir.join("config.json"))));
+            Arc::new(AppState::with_store(store))
+        }
+
+        #[test]
+        fn missing_watcher_view_takes_precedence_and_queues_no_pending_hide() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let label = "lib-alpha::w-1";
+            state
+                .devserver_feed
+                .seed_library_id("ds-alpha".to_string(), "lib-alpha".to_string());
+            state
+                .devserver_active_transfers
+                .lock()
+                .unwrap()
+                .insert(label.to_string());
+
+            // Watcher view absent: must classify as NoOpKeptOpen even when a
+            // stale transfer bit is still present.
+            assert!(!serve::has_live_watcher_view_for_lib(&state, label));
+            assert_eq!(
+                classify_hide_consequence(label, false, true, false),
+                HideConsequence::NoOpKeptOpen
+            );
+
+            let app = tauri::test::mock_app();
+            app.manage(Arc::clone(&state));
+            let res = hide_from_close_confirm(app.handle(), label);
+            assert!(res.is_ok(), "NoOpKeptOpen returns Ok without burying");
+            assert!(
+                !state.pending_window_hides.contains(label),
+                "NoOpKeptOpen must never queue a pending_window_hides entry"
+            );
+            assert!(
+                state.buried_snapshot().is_empty(),
+                "NoOpKeptOpen must not bury the kept-open window"
+            );
+
+            // Once a watcher view is live, remote active transfer classifies
+            // as LiveInPlace instead of NoOpKeptOpen.
+            let view = Arc::new(window_watcher::WatcherViewState::default());
+            state
+                .devserver_watcher_views
+                .lock()
+                .unwrap()
+                .insert("ds-alpha".to_string(), view);
+            assert!(serve::has_live_watcher_view_for_lib(&state, label));
+            assert_eq!(
+                classify_hide_consequence(label, true, true, false),
+                HideConsequence::LiveInPlace
+            );
+        }
+
+        #[test]
+        fn paused_connect_and_post_seed_watcher_are_fenced_across_zero_target_forget() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let id = "ds-race";
+
+            // Connect attempt starts and captures its fence before pausing.
+            let fence = state
+                .close_preflight
+                .connection_admission
+                .begin_devserver_connect(id, None)
+                .expect("connect admitted");
+            state
+                .devserver_connecting
+                .lock()
+                .unwrap()
+                .insert(id.to_string());
+
+            // Concurrent zero-target Forget seals and invalidates the devserver
+            // epoch while the connect attempt is paused.
+            let seal = state
+                .close_preflight
+                .connection_admission
+                .seal_entities(vec![id.to_string()], Vec::new());
+            state
+                .close_preflight
+                .connection_admission
+                .invalidate_devserver_with(id, |_| {
+                    state.devservers.remove(id);
+                    state.devserver_connecting.lock().unwrap().remove(id);
+                });
+            drop(seal);
+
+            // Paused connect resumes: publishing conn or seeding watcher must
+            // fail closed under `fence`.
+            let conn = devserver::DevserverConn {
+                host: "127.0.0.1".into(),
+                port: 9999,
+                token: "tok".into(),
+                name: "stale".into(),
+                gateway: None,
+                devserver_version: None,
+            };
+            assert!(
+                publish_devserver_conn_if_current(&state, id, None, fence, &conn).is_err(),
+                "stale connect must not publish after zero-target forget"
+            );
+            assert!(!state.devservers.is_connected(id));
+            let post_seed = state
+                .close_preflight
+                .connection_admission
+                .with_devserver_fence_locked(id, None, fence, || {
+                    state
+                        .devserver_feed
+                        .seed_library_id(id.into(), "lib-stale".into());
+                });
+            assert!(
+                post_seed.is_none(),
+                "post-seed watcher or feed mutation must be rejected once epoch moved"
+            );
+            assert!(
+                !state
+                    .close_preflight
+                    .connection_admission
+                    .clear_connecting_if_token(id, fence.token),
+                "stale connect must not clear a later connecting token"
+            );
+        }
+
+        #[test]
+        fn uncommitted_retarget_or_reload_retains_document_support_until_page_load_started() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let label = "lib-remote::w-1";
+            let inc = state.close_preflight.reserve_window(label);
+            state
+                .close_preflight
+                .registry
+                .register_page(label, "doc-1".to_string(), 1)
+                .expect("register page");
+
+            // Dispatching a reload or retarget advances dispatch_gen only and
+            // retains DocumentSupport::Registered until PageLoadEvent::Started.
+            assert!(state
+                .close_preflight
+                .registry
+                .on_navigation_dispatched(label, Some(inc)));
+            let snap_dispatched = state
+                .close_preflight
+                .registry
+                .snapshot_window(label)
+                .expect("window tracked");
+            assert_eq!(snap_dispatched.dispatch_gen, 1);
+            assert_eq!(snap_dispatched.started_gen, 0);
+            assert_eq!(
+                snap_dispatched.support,
+                DocumentSupport::Registered {
+                    document_id: "doc-1".to_string(),
+                    protocol_version: 1,
+                }
+            );
+
+            // Once PageLoadEvent::Started fires, started_gen advances and
+            // support resets to Unregistered.
+            let new_gen = state
+                .close_preflight
+                .on_page_load_started(label, inc)
+                .expect("started advances generation");
+            assert!(new_gen > snap_dispatched.started_gen);
+            let snap_started = state
+                .close_preflight
+                .registry
+                .snapshot_window(label)
+                .expect("window tracked");
+            assert_eq!(snap_started.started_gen, new_gen);
+            assert_eq!(snap_started.support, DocumentSupport::Unregistered);
+        }
+
+        #[test]
+        fn reload_window_policy_distinguishes_registered_conflict_and_unregistered() {
+            assert_eq!(
+                reload_preflight_policy(&DocumentSupport::Registered {
+                    document_id: "doc-1".to_string(),
+                    protocol_version: 1,
+                }),
+                ReloadPreflightPolicy::RunPreflight
+            );
+            assert_eq!(
+                reload_preflight_policy(&DocumentSupport::ProtocolDeclared(1)),
+                ReloadPreflightPolicy::RunPreflight
+            );
+            assert_eq!(
+                reload_preflight_policy(&DocumentSupport::ConflictUnverified),
+                ReloadPreflightPolicy::FailClosedConflict
+            );
+            assert_eq!(
+                reload_preflight_policy(&DocumentSupport::Unregistered),
+                ReloadPreflightPolicy::BypassToReload
+            );
+            assert_eq!(
+                reload_preflight_policy(&DocumentSupport::LegacyBootIpc),
+                ReloadPreflightPolicy::BypassToReload
+            );
+        }
+
+        #[test]
+        fn cli_deadline_expiry_and_caller_retired_refuse_commit_gate() {
+            let now = std::time::Instant::now();
+            let expired = now
+                .checked_sub(std::time::Duration::from_millis(5))
+                .unwrap_or(now);
+            let target = PreparedTarget {
+                label: "lib-a::w-1".to_string(),
+                native_incarnation: 1,
+                started_gen: 1,
+                operation_id: "op-cli".to_string(),
+                document_id: "doc-cli".to_string(),
+                intent: FinalizeIntent::KeepOnDevice,
+                short_lease_disarmed: true,
+                status: FinalizeStatus::FrozenOk,
+                verified_targets: Vec::new(),
+                needs_abort_restore: true,
+            };
+
+            assert_eq!(
+                verify_commit_gate(std::slice::from_ref(&target), true, None, None, now),
+                Err(CommitGateRefusal::CallerRetired)
+            );
+            assert_eq!(
+                verify_commit_gate(
+                    std::slice::from_ref(&target),
+                    false,
+                    Some(expired),
+                    None,
+                    now
+                ),
+                Err(CommitGateRefusal::CommitDeadlineExpired)
+            );
+            assert_eq!(
+                verify_commit_gate(
+                    std::slice::from_ref(&target),
+                    false,
+                    Some(now + std::time::Duration::from_secs(2)),
+                    None,
+                    now
+                ),
+                Ok(())
+            );
+        }
+
+        #[test]
+        fn short_lease_disarmed_false_and_omitted_field_are_refused_at_commit_gate() {
+            let omitted: ClosePreflightFinalized = serde_json::from_value(serde_json::json!({
+                "operationId": "op-1",
+                "requestId": "req-1",
+                "documentId": "doc-1",
+                "status": "frozen_ok"
+            }))
+            .expect("omitted shortLeaseDisarmed parses");
+            assert!(!omitted.short_lease_disarmed);
+
+            let explicit_false: ClosePreflightFinalized =
+                serde_json::from_value(serde_json::json!({
+                    "operationId": "op-1",
+                    "requestId": "req-2",
+                    "documentId": "doc-1",
+                    "status": "frozen_ok",
+                    "shortLeaseDisarmed": false
+                }))
+                .expect("explicit false parses");
+            assert!(!explicit_false.short_lease_disarmed);
+
+            let now = std::time::Instant::now();
+            for reply in [omitted, explicit_false] {
+                let target = PreparedTarget {
+                    label: "local::w-1".to_string(),
+                    native_incarnation: 1,
+                    started_gen: 1,
+                    operation_id: reply.operation_id,
+                    document_id: reply.document_id,
+                    intent: FinalizeIntent::KeepOnDevice,
+                    short_lease_disarmed: reply.short_lease_disarmed,
+                    status: reply.status,
+                    verified_targets: Vec::new(),
+                    needs_abort_restore: true,
+                };
+                assert_eq!(
+                    verify_commit_gate(std::slice::from_ref(&target), false, None, None, now),
+                    Err(CommitGateRefusal::ShortLeaseNotDisarmed {
+                        labels: vec!["local::w-1".to_string()],
+                    })
+                );
+            }
+        }
+
+        #[test]
+        fn not_frozen_error_and_duplicate_discarded_ok_classify_cleanly() {
+            let not_frozen: ClosePreflightFinalized = serde_json::from_value(serde_json::json!({
+                "operationId": "op-9",
+                "requestId": "req-9",
+                "documentId": "doc-9",
+                "status": "error",
+                "reasons": ["not-frozen"]
+            }))
+            .expect("not-frozen reply parses");
+            assert!(not_frozen.is_not_frozen_error());
+            assert_eq!(
+                classify_discard_reply(not_frozen),
+                PrepareStepOutcome::Error {
+                    not_frozen: true,
+                    reasons: vec!["not-frozen".to_string()],
+                }
+            );
+
+            let duplicate_discard: ClosePreflightFinalized =
+                serde_json::from_value(serde_json::json!({
+                    "operationId": "op-9",
+                    "requestId": "req-10",
+                    "documentId": "doc-9",
+                    "status": "discarded_ok",
+                    "shortLeaseDisarmed": true,
+                    "verifiedTargets": []
+                }))
+                .expect("duplicate discard reply parses");
+            assert_eq!(
+                classify_discard_reply(duplicate_discard),
+                PrepareStepOutcome::Discarded {
+                    short_lease_disarmed: true,
+                    verified_targets: Vec::new(),
+                }
+            );
         }
     }
 }

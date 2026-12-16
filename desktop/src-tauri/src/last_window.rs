@@ -4,8 +4,8 @@
 //! the same reading to prepare and recheck a Close and Quit decision before
 //! any discard. Hidden, buried and About surfaces do not keep a shown window.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -30,6 +30,178 @@ pub(crate) struct Reading {
     pub live: usize,
     /// Live terminal sessions the gesture's own window owns.
     pub own: usize,
+}
+
+/// Tracks native window labels whose close or hide has been admitted under the
+/// last-window guard but whose `Destroyed` event has not yet settled.
+///
+/// Each reservation mints a unique token so overlapping or re-incarnated close
+/// paths for the same label can roll back only their own reservation, while
+/// [`clear_label`](Self::clear_label) removes the label once the native window
+/// is destroyed or rebuilt.
+#[derive(Debug, Default)]
+pub(crate) struct LastWindowState {
+    pending_closing_labels: HashMap<String, HashSet<u64>>,
+    next_token: u64,
+}
+
+impl LastWindowState {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reserve `label` as closing or hiding and return a unique token for this
+    /// reservation.
+    pub(crate) fn reserve_closing(&mut self, label: &str) -> u64 {
+        let token = self.next_token.wrapping_add(1).max(1);
+        self.next_token = token;
+        self.pending_closing_labels
+            .entry(label.to_string())
+            .or_default()
+            .insert(token);
+        token
+    }
+
+    /// Release a single reservation `(label, token)` without disturbing any
+    /// other reservation held for `label`.
+    pub(crate) fn release_reservation(&mut self, label: &str, token: u64) {
+        let empty = match self.pending_closing_labels.get_mut(label) {
+            Some(tokens) => {
+                tokens.remove(&token);
+                tokens.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            self.pending_closing_labels.remove(label);
+        }
+    }
+
+    /// Drop every pending reservation for `label`, called when its native
+    /// window finishes destroying or is replaced by a fresh build.
+    pub(crate) fn clear_label(&mut self, label: &str) {
+        self.pending_closing_labels.remove(label);
+    }
+
+    /// Every label that currently holds at least one unsettled close or hide
+    /// reservation.
+    #[cfg(test)]
+    pub(crate) fn pending_labels(&self) -> HashSet<String> {
+        self.pending_closing_labels
+            .iter()
+            .filter(|(_, tokens)| !tokens.is_empty())
+            .map(|(label, _)| label.clone())
+            .collect()
+    }
+
+    fn contains(&self, label: &str) -> bool {
+        self.pending_closing_labels
+            .get(label)
+            .is_some_and(|tokens| !tokens.is_empty())
+    }
+
+    /// Compute the last-window reading for `label` against `shown`, treating
+    /// both `buried` and already-reserved closing labels as put away.
+    pub(crate) fn reading_for(
+        &self,
+        shown: &[String],
+        buried: &HashSet<String>,
+        label: &str,
+        live: usize,
+        own: usize,
+    ) -> Option<Reading> {
+        let effective: HashSet<&str> = shown
+            .iter()
+            .map(String::as_str)
+            .filter(|candidate| {
+                keeps_chan_running(candidate)
+                    && !buried.contains(*candidate)
+                    && !self.contains(candidate)
+            })
+            .collect();
+        if !effective.contains(label) {
+            return None;
+        }
+        Some(Reading {
+            others_shown: effective.len() - 1,
+            live,
+            own,
+        })
+    }
+
+    /// Atomically evaluate [`refusal`] against `buried U pending_closing_labels`
+    /// and reserve `label` when allowed. Returns the reading observed before
+    /// reserving (`None` if `label` was not counted as shown) and the minted
+    /// reservation token.
+    pub(crate) fn check_and_reserve_close(
+        &mut self,
+        shown: &[String],
+        buried: &HashSet<String>,
+        label: &str,
+        gesture: Gesture,
+        live: usize,
+        own: usize,
+    ) -> Result<(Option<Reading>, u64), String> {
+        let reading = self.reading_for(shown, buried, label, live, own);
+        if let Some(reading) = reading {
+            let skip_refusal = gesture == Gesture::Hide && label.starts_with("control-terminal-");
+            if !skip_refusal {
+                if let Some(sentence) = refusal(gesture, &reading) {
+                    return Err(sentence);
+                }
+            }
+        }
+        let token = self.reserve_closing(label);
+        Ok((reading, token))
+    }
+}
+
+/// RAII guard for a reservation in [`LastWindowState`].
+///
+/// Dropping an uncommitted guard immediately releases its `(label, token)` so
+/// cancelled, refused, or hide-in-place paths leave no stale entry behind.
+/// Calling [`commit_awaiting_destroy`](Self::commit_awaiting_destroy) transfers
+/// lifetime ownership to `on_destroyed`, which clears the label once the native
+/// window actually disappears.
+pub(crate) struct CloseReservation {
+    gate: Arc<Mutex<LastWindowState>>,
+    label: String,
+    token: u64,
+    committed_awaiting_destroy: bool,
+}
+
+impl CloseReservation {
+    pub(crate) fn new(
+        gate: Arc<Mutex<LastWindowState>>,
+        label: impl Into<String>,
+        token: u64,
+    ) -> Self {
+        Self {
+            gate,
+            label: label.into(),
+            token,
+            committed_awaiting_destroy: false,
+        }
+    }
+
+    /// Disarm automatic rollback on drop because destruction of a live native
+    /// webview has been committed and `on_destroyed` will call
+    /// [`LastWindowState::clear_label`].
+    pub(crate) fn commit_awaiting_destroy(&mut self) {
+        self.committed_awaiting_destroy = true;
+    }
+}
+
+impl Drop for CloseReservation {
+    fn drop(&mut self) {
+        if !self.committed_awaiting_destroy {
+            self.gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release_reservation(&self.label, self.token);
+        }
+    }
 }
 
 /// The refusal for `gesture` on chan's last shown window, or `None` when the
@@ -69,7 +241,10 @@ pub(crate) fn refusal(gesture: Gesture, reading: &Reading) -> Option<String> {
 /// closing it as the last window ends chan with no guard, so it cannot stand
 /// in for a shown window.
 pub(crate) fn shown_windows<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Vec<String> {
-    let gone = put_away(state);
+    shown_windows_excluding(app, &put_away(state))
+}
+
+fn shown_windows_excluding<R: Runtime>(app: &AppHandle<R>, gone: &HashSet<String>) -> Vec<String> {
     let app_hidden = crate::single_instance::app_is_hidden(app);
     app.webview_windows()
         .into_iter()
@@ -110,7 +285,18 @@ pub(crate) fn put_away(state: &AppState) -> HashSet<String> {
     gone
 }
 
-fn keeps_chan_running(label: &str) -> bool {
+/// [`put_away`] unioned with labels already reserved in `pending`.
+#[cfg(test)]
+pub(crate) fn put_away_with_pending(
+    state: &AppState,
+    pending: &LastWindowState,
+) -> HashSet<String> {
+    let mut gone = put_away(state);
+    gone.extend(pending.pending_labels());
+    gone
+}
+
+pub(crate) fn keeps_chan_running(label: &str) -> bool {
     crate::serve::is_workspace_webview_label(label) || label.starts_with("control-terminal-")
 }
 
@@ -201,6 +387,38 @@ fn own_sessions(
             .unwrap_or(0);
     }
     0
+}
+
+/// Atomically check [`refusal`] and reserve `label` under `gate` on the
+/// running desktop, returning the pre-reservation reading and an RAII
+/// [`CloseReservation`] guard.
+pub(crate) fn reserve_window<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    gate: &Arc<Mutex<LastWindowState>>,
+    label: &str,
+    gesture: Gesture,
+) -> Result<(Option<Reading>, CloseReservation), String> {
+    let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    let buried = put_away(state);
+    let shown = shown_windows_excluding(app, &buried);
+    let (live, own) = state
+        .embedded()
+        .map(|embedded| {
+            let own = match gesture {
+                Gesture::Hide => 0,
+                Gesture::Close => own_sessions(state, embedded, label),
+            };
+            (embedded.live_terminal_sessions(), own)
+        })
+        .unwrap_or((0, 0));
+    let (reading, token) =
+        guard.check_and_reserve_close(&shown, &buried, label, gesture, live, own)?;
+    drop(guard);
+    Ok((
+        reading,
+        CloseReservation::new(Arc::clone(gate), label, token),
+    ))
 }
 
 /// [`check`] for a Tauri command, which reaches the state through the app.
@@ -472,5 +690,140 @@ pub(crate) mod tests {
             Ok(()),
             "the connect script ends with its own window"
         );
+    }
+
+    #[test]
+    fn concurrent_close_reservations_on_last_two_shown_windows_serialize_under_gate() {
+        let mut state = LastWindowState::new();
+        let shown = vec!["local::w-a".to_string(), "local::w-b".to_string()];
+        let buried = HashSet::new();
+
+        // First close sees w-b still shown, so it passes and reserves w-a.
+        let (first_reading, first_token) = state
+            .check_and_reserve_close(&shown, &buried, "local::w-a", Gesture::Close, 2, 1)
+            .expect("first close should pass with sibling shown");
+        assert_eq!(first_reading, Some(reading(1, 2, 1)));
+        assert!(state.pending_labels().contains("local::w-a"));
+
+        // Second concurrent close sees w-a already reserved, so others_shown drops
+        // to zero and the remaining live session refuses the close.
+        let second =
+            state.check_and_reserve_close(&shown, &buried, "local::w-b", Gesture::Close, 2, 1);
+        assert!(
+            matches!(&second, Err(sentence) if sentence.contains("last shown window")),
+            "second close must see first reservation and refuse: {second:?}"
+        );
+        assert!(
+            !state.pending_labels().contains("local::w-b"),
+            "refused close must not leave a pending reservation"
+        );
+
+        // Even with zero live terminals, the second close observes others_shown == 0
+        // so callers route it to last-window quit instead of a stale non-last close.
+        let (second_zero_reading, second_zero_token) = state
+            .check_and_reserve_close(&shown, &buried, "local::w-b", Gesture::Close, 0, 0)
+            .expect("zero live terminals permits last-window close");
+        assert_eq!(second_zero_reading, Some(reading(0, 0, 0)));
+
+        // Releasing individual tokens frees only that reservation; clear_label
+        // drops all reservations on Destroyed.
+        state.release_reservation("local::w-b", second_zero_token);
+        assert!(!state.pending_labels().contains("local::w-b"));
+        assert!(state.pending_labels().contains("local::w-a"));
+        state.release_reservation("local::w-a", first_token);
+        assert!(state.pending_labels().is_empty());
+    }
+
+    #[test]
+    fn uncommitted_close_reservation_rolls_back_and_committed_waits_for_clear_label() {
+        let gate = Arc::new(Mutex::new(LastWindowState::new()));
+        let shown = vec!["local::w-a".to_string(), "local::w-b".to_string()];
+        let buried = HashSet::new();
+
+        {
+            let token = gate
+                .lock()
+                .unwrap()
+                .check_and_reserve_close(&shown, &buried, "local::w-a", Gesture::Close, 1, 0)
+                .expect("first reservation")
+                .1;
+            let _guard = CloseReservation::new(Arc::clone(&gate), "local::w-a", token);
+            assert!(gate.lock().unwrap().pending_labels().contains("local::w-a"));
+            // Guard drops uncommitted here, rolling back the reservation.
+        }
+        assert!(
+            !gate.lock().unwrap().pending_labels().contains("local::w-a"),
+            "dropping an uncommitted reservation must release the label"
+        );
+
+        // Overlapping tokens for the same label roll back independently.
+        let tok_one = gate.lock().unwrap().reserve_closing("local::w-a");
+        let tok_two = gate.lock().unwrap().reserve_closing("local::w-a");
+        {
+            let _first = CloseReservation::new(Arc::clone(&gate), "local::w-a", tok_one);
+            let mut second = CloseReservation::new(Arc::clone(&gate), "local::w-a", tok_two);
+            second.commit_awaiting_destroy();
+        }
+        assert!(
+            gate.lock().unwrap().pending_labels().contains("local::w-a"),
+            "committed reservation must survive guard drop until on_destroyed"
+        );
+
+        // Simulating serve::on_destroyed frees the label for future checks.
+        gate.lock().unwrap().clear_label("local::w-a");
+        assert!(gate.lock().unwrap().pending_labels().is_empty());
+        assert!(gate
+            .lock()
+            .unwrap()
+            .check_and_reserve_close(&shown, &buried, "local::w-b", Gesture::Close, 1, 0)
+            .is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reserve_window_serializes_concurrent_closes_on_mock_desktop() {
+        let desk = Desk::new().await;
+        desk.window("local::w-a");
+        desk.window("local::w-b");
+        let url = desk
+            .embedded()
+            .open_terminal_with_command("true".into())
+            .await
+            .unwrap()
+            .0;
+        desk.embedded()
+            .spawn_terminal_for_tests(&url, Some("w-a"))
+            .await;
+        desk.embedded()
+            .spawn_terminal_for_tests(&url, Some("w-b"))
+            .await;
+
+        let gate = Arc::new(Mutex::new(LastWindowState::new()));
+        let (first_reading, mut first_guard) = reserve_window(
+            desk.app.handle(),
+            &desk.state,
+            &gate,
+            "local::w-a",
+            Gesture::Close,
+        )
+        .expect("first close passes while w-b is shown");
+        assert_eq!(first_reading.map(|r| r.others_shown), Some(1));
+        first_guard.commit_awaiting_destroy();
+        drop(first_guard);
+
+        let second = reserve_window(
+            desk.app.handle(),
+            &desk.state,
+            &gate,
+            "local::w-b",
+            Gesture::Close,
+        );
+        assert!(
+            second.is_err(),
+            "second close must see w-a reserved and refuse while w-a's terminal still lives"
+        );
+        assert!(put_away_with_pending(&desk.state, &gate.lock().unwrap()).contains("local::w-a"));
+
+        gate.lock().unwrap().clear_label("local::w-a");
+        assert!(!gate.lock().unwrap().pending_labels().contains("local::w-a"));
     }
 }

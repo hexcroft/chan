@@ -660,6 +660,26 @@ impl DevserverConfigRegistry {
         self.pending_hides = Some(pending_hides);
         self
     }
+
+    /// Remove persisted devserver row `id` and clear its pending window hides
+    /// without firing the live-connection teardown hook. Preflighted removal
+    /// paths own teardown directly and call this so no detached hook races them.
+    pub(crate) fn remove_without_hook(&self, id: &str) -> Result<bool, String> {
+        {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = store.get().map_err(|e| e.to_string())?;
+            let before = cfg.devservers.len();
+            cfg.devservers.retain(|d| d.id != id);
+            if cfg.devservers.len() == before {
+                return Ok(false);
+            }
+            store.save(&cfg).map_err(|e| e.to_string())?;
+        }
+        if let Some(pending_hides) = &self.pending_hides {
+            pending_hides.clear_devserver(id);
+        }
+        Ok(true)
+    }
 }
 
 /// Project a rostered gateway devserver into a launcher row. The id is the
@@ -1104,23 +1124,13 @@ impl DevserverRegistry for DevserverConfigRegistry {
     }
 
     fn remove(&self, id: &str) -> Result<bool, String> {
-        {
-            let mut store = self.store.lock().unwrap();
-            let mut cfg = store.get().map_err(|e| e.to_string())?;
-            let before = cfg.devservers.len();
-            cfg.devservers.retain(|d| d.id != id);
-            if cfg.devservers.len() == before {
-                return Ok(false);
-            }
-            store.save(&cfg).map_err(|e| e.to_string())?;
-        }
-        if let Some(pending_hides) = &self.pending_hides {
-            pending_hides.clear_devserver(id);
+        if !self.remove_without_hook(id)? {
+            return Ok(false);
         }
         // Row dropped: reap any live connection/windows so the HTTP DELETE
-        // matches the Tauri command's teardown. The store lock is released
-        // above first -- the teardown locks the other AppState maps, never the
-        // store. A no-op when the devserver wasn't connected.
+        // matches the Tauri command's teardown. The store lock is already
+        // released above -- the teardown locks the other AppState maps, never
+        // the store. A no-op when the devserver wasn't connected.
         if let Some(hook) = self.on_remove.get() {
             std::mem::drop(hook(id));
         }
@@ -1219,6 +1229,37 @@ impl GatewayConfigRegistry {
     ) -> Self {
         self.pending_hides = Some(pending_hides);
         self
+    }
+
+    /// Remove persisted gateway row `id`, clear pending window hides for its
+    /// synthesized devservers, retire its WireGuard tunnel, and remove its
+    /// WireGuard key files without firing the cascade teardown hook.
+    pub(crate) fn remove_without_hook(&self, id: &str) -> Result<bool, String> {
+        let keys = {
+            let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cfg = store.get().map_err(|e| e.to_string())?;
+            let before = cfg.gateways.len();
+            cfg.gateways.retain(|g| g.id != id);
+            if cfg.gateways.len() == before {
+                return Ok(false);
+            }
+            store.save(&cfg).map_err(|e| e.to_string())?;
+            store.wireguard_dir()
+        };
+        if let Some(pending_hides) = &self.pending_hides {
+            pending_hides.clear_devservers_matching(|ds_id| {
+                crate::gateway::parse_synthesized_id(ds_id).is_some_and(|(gw_id, _, _)| gw_id == id)
+            });
+        }
+        if let Some(fabric) = self.fabric() {
+            fabric.retire(id);
+        }
+        // The row's key and client file go with it. The row is gone either
+        // way, so a file that cannot be deleted is logged, not refused.
+        if let Err(e) = crate::wireguard_keys::remove(&keys, id) {
+            tracing::warn!(gateway = %id, dir = %keys.display(), error = %e, "removing the gateway's WireGuard files");
+        }
+        Ok(true)
     }
 
     fn fabric(&self) -> Option<&crate::wireguard::WireguardFabric> {
@@ -1390,35 +1431,14 @@ impl GatewayRegistry for GatewayConfigRegistry {
     }
 
     fn remove(&self, id: &str) -> Result<bool, String> {
-        let keys = {
-            let mut store = self.store.lock().unwrap();
-            let mut cfg = store.get().map_err(|e| e.to_string())?;
-            let before = cfg.gateways.len();
-            cfg.gateways.retain(|g| g.id != id);
-            if cfg.gateways.len() == before {
-                return Ok(false);
-            }
-            store.save(&cfg).map_err(|e| e.to_string())?;
-            store.wireguard_dir()
-        };
-        if let Some(pending_hides) = &self.pending_hides {
-            pending_hides.clear_devservers_matching(|ds_id| {
-                crate::gateway::parse_synthesized_id(ds_id).is_some_and(|(gw_id, _, _)| gw_id == id)
-            });
+        if !self.remove_without_hook(id)? {
+            return Ok(false);
         }
         // Row dropped: run the cascade so the HTTP DELETE matches the Tauri
-        // command's teardown. Release the store first: every cascade takes it
-        // before locking gateway state.
+        // command's teardown. The store lock is already released above: every
+        // cascade takes it before locking gateway state.
         if let Some(hook) = self.on_remove.get() {
             hook(id);
-        }
-        if let Some(fabric) = self.fabric() {
-            fabric.retire(id);
-        }
-        // The row's key and client file go with it. The row is gone either
-        // way, so a file that cannot be deleted is logged, not refused.
-        if let Err(e) = crate::wireguard_keys::remove(&keys, id) {
-            tracing::warn!(gateway = %id, dir = %keys.display(), error = %e, "removing the gateway's WireGuard files");
         }
         Ok(true)
     }
@@ -2432,6 +2452,7 @@ mod tests {
                 token: "tok".into(),
                 name: "box".into(),
                 gateway: None,
+                devserver_version: None,
             },
         );
         assert_eq!(reg.list()[0].status, DevserverStatus::Connected);
@@ -2483,6 +2504,7 @@ mod tests {
                 token: "tok".into(),
                 name: "box".into(),
                 gateway: None,
+                devserver_version: None,
             },
         );
         // A live conn with a healthy feed reads Connected.
@@ -3587,6 +3609,7 @@ mod tests {
                     token: "tok".into(),
                     name: "box".into(),
                     gateway: None,
+                    devserver_version: None,
                 },
             );
         }
@@ -3638,6 +3661,7 @@ mod tests {
                     token: "tok".into(),
                     name: "box".into(),
                     gateway: None,
+                    devserver_version: None,
                 },
             );
         }
@@ -3720,6 +3744,7 @@ mod tests {
                 token: String::new(),
                 name: "laptop".to_string(),
                 gateway: None,
+                devserver_version: None,
             },
         );
         assert_eq!(
@@ -5134,5 +5159,129 @@ mod tests {
         assert!(gw.wireguard_hosts.is_empty());
         assert_eq!(gw.wireguard_enrolled_key, None);
         assert_eq!(gw.wireguard_public_key.as_deref(), Some(WG_PEER_KEY));
+    }
+
+    #[test]
+    fn devserver_registry_remove_without_hook_clears_row_and_pending_hides_without_firing_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(ConfigStore {
+            path: dir.path().join("config.json"),
+        }));
+        let fired: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hook_cell: Arc<OnceLock<DevserverRemoveHook>> = Arc::new(OnceLock::new());
+        let fired_for_hook = Arc::clone(&fired);
+        hook_cell
+            .set(Arc::new(move |id: &str| {
+                fired_for_hook.lock().unwrap().push(id.to_string());
+                tauri::async_runtime::spawn(async {})
+            }))
+            .ok();
+        let pending_hides = Arc::new(crate::window_watcher::PendingHideState::open(
+            dir.path().join("pending-window-hides.json"),
+        ));
+        let reg = DevserverConfigRegistry::new(
+            Arc::clone(&store),
+            Arc::clone(&hook_cell),
+            Arc::new(crate::devserver::DevserverConns::default()),
+            empty_connecting(),
+            Arc::new(crate::DevserverFeed::default()),
+            Arc::new(crate::gateway::GatewayManager::default()),
+        )
+        .with_pending_hides(Arc::clone(&pending_hides));
+
+        let id = reg
+            .add(DevserverInput {
+                host: "127.0.0.1".into(),
+                port: 8787,
+                ..Default::default()
+            })
+            .expect("add")
+            .id;
+        pending_hides.queue(&id, "lib-a::w-1", "w-1");
+        pending_hides.queue("other-ds", "lib-b::w-2", "w-2");
+
+        assert_eq!(reg.remove_without_hook(&id), Ok(true));
+        assert!(reg.list().is_empty());
+        assert!(
+            fired.lock().unwrap().is_empty(),
+            "remove_without_hook must not fire on_remove"
+        );
+        assert!(
+            !pending_hides.contains("lib-a::w-1"),
+            "pending hides owned by the removed devserver must clear"
+        );
+        assert!(
+            pending_hides.contains("lib-b::w-2"),
+            "pending hides owned by other devservers must stay intact"
+        );
+        assert_eq!(reg.remove_without_hook(&id), Ok(false));
+    }
+
+    #[tokio::test]
+    async fn gateway_registry_remove_without_hook_clears_row_hides_fabric_and_keys_without_firing_hook(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let gw_id = "gw-1a2b3c4d";
+        let (gateway, _peers) = crate::wireguard::tests::enrolled_peers(dir.path(), gw_id).await;
+        let store = Arc::new(Mutex::new(ConfigStore {
+            path: dir.path().join("config.json"),
+        }));
+        {
+            let mut guard = store.lock().unwrap();
+            let mut cfg = guard.get().unwrap();
+            cfg.gateways.push(gateway.clone());
+            guard.save(&cfg).unwrap();
+        }
+        let keys_dir = store.lock().unwrap().wireguard_dir();
+        crate::wireguard_keys::generate(&keys_dir, gw_id).expect("generate gateway wg key");
+        assert!(crate::wireguard_keys::key_path(&keys_dir, gw_id).exists());
+
+        let fabric = Arc::new(crate::wireguard::start(std::slice::from_ref(&gateway)).await);
+        assert!(fabric.tunnels() >= 1);
+        let manager = Arc::new(crate::gateway::GatewayManager::default());
+        manager.set_wireguard(Arc::clone(&fabric)).unwrap();
+
+        let hook_cell: Arc<OnceLock<GatewayRemoveHook>> = Arc::new(OnceLock::new());
+        let fired: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let fired_for_hook = Arc::clone(&fired);
+        hook_cell
+            .set(Arc::new(move |id: &str| {
+                fired_for_hook.lock().unwrap().push(id.to_string());
+            }))
+            .ok();
+        let pending_hides = Arc::new(crate::window_watcher::PendingHideState::open(
+            dir.path().join("pending-window-hides.json"),
+        ));
+        let synth_id = crate::gateway::synthesized_row_id(gw_id, "alice", &"a".repeat(64));
+        pending_hides.queue(&synth_id, "lib-gw::w-1", "w-1");
+        pending_hides.queue("plain-ds", "lib-plain::w-2", "w-2");
+
+        let reg = GatewayConfigRegistry::new(
+            Arc::clone(&store),
+            Arc::clone(&hook_cell),
+            Arc::clone(&manager),
+        )
+        .with_pending_hides(Arc::clone(&pending_hides));
+
+        assert_eq!(reg.remove_without_hook(gw_id), Ok(true));
+        assert!(reg.list().is_empty());
+        assert!(
+            fired.lock().unwrap().is_empty(),
+            "remove_without_hook must not fire on_remove"
+        );
+        assert!(
+            !pending_hides.contains("lib-gw::w-1"),
+            "synthesized devserver hides under the removed gateway must clear"
+        );
+        assert!(
+            pending_hides.contains("lib-plain::w-2"),
+            "unrelated pending hides must stay intact"
+        );
+        assert_eq!(fabric.tunnels(), 0, "gateway tunnel must be retired");
+        assert!(
+            !crate::wireguard_keys::key_path(&keys_dir, gw_id).exists(),
+            "gateway wireguard key file must be removed"
+        );
+        assert_eq!(reg.remove_without_hook(gw_id), Ok(false));
     }
 }

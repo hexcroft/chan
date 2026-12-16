@@ -27,6 +27,13 @@ struct NativeWindow {
     pending: Option<Pending>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct DocSnapshot {
+    identity: Option<(u64, u64)>,
+    registered_document_id: Option<String>,
+    conflict_unverified: bool,
+}
+
 #[derive(Clone)]
 struct Pending {
     decision: Decision,
@@ -35,6 +42,9 @@ struct Pending {
     reading: last_window::Reading,
     exit: Option<chan_server::NativeTerminalClaim>,
     page: Option<crate::serve::PageReading>,
+    document_edit_revision: Option<u64>,
+    doc_identity: Option<(u64, u64)>,
+    registered_document_id: Option<String>,
 }
 
 impl Pending {
@@ -43,13 +53,25 @@ impl Pending {
         occupancy: &str,
         reading: Option<last_window::Reading>,
         exit: Option<&chan_server::NativeTerminalClaim>,
+        document_edit_revision: Option<u64>,
+        doc: &DocSnapshot,
     ) -> bool {
+        if doc.conflict_unverified {
+            return false;
+        }
+        let doc_matches = self.doc_identity == doc.identity
+            && self
+                .registered_document_id
+                .as_ref()
+                .is_none_or(|expected| doc.registered_document_id.as_ref() == Some(expected));
         self.occupancy == occupancy
             && reading == Some(self.reading)
             && self
                 .exit
                 .as_ref()
                 .is_none_or(|expected| exit == Some(expected))
+            && self.document_edit_revision == document_edit_revision
+            && doc_matches
     }
 }
 
@@ -103,6 +125,7 @@ impl NativeCloses {
         self.windows.lock().unwrap().remove(label);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         &self,
         label: &str,
@@ -110,6 +133,8 @@ impl NativeCloses {
         reading: last_window::Reading,
         exit: Option<chan_server::NativeTerminalClaim>,
         page: Option<crate::serve::PageReading>,
+        document_edit_revision: Option<u64>,
+        doc: DocSnapshot,
     ) -> Decision {
         let native_window = self.identity(label);
         let decision = Decision {
@@ -125,6 +150,9 @@ impl NativeCloses {
             reading,
             exit,
             page,
+            document_edit_revision,
+            doc_identity: doc.identity,
+            registered_document_id: doc.registered_document_id,
         };
         if let Some(window) = self.windows.lock().unwrap().get_mut(label) {
             window.pending = Some(pending);
@@ -167,13 +195,163 @@ fn pending_exit(state: &AppState, label: &str) -> Option<chan_server::NativeTerm
     .then_some(claim)
 }
 
+fn doc_snapshot(state: &AppState, label: &str) -> DocSnapshot {
+    let Some(snap) = state.close_preflight.registry.snapshot_window(label) else {
+        return DocSnapshot::default();
+    };
+    let (registered_document_id, conflict_unverified) = match snap.support {
+        crate::close_preflight::DocumentSupport::Registered { document_id, .. } => {
+            (Some(document_id), false)
+        }
+        crate::close_preflight::DocumentSupport::ConflictUnverified => (None, true),
+        _ => (None, false),
+    };
+    DocSnapshot {
+        identity: Some((snap.native_incarnation, snap.started_gen)),
+        registered_document_id,
+        conflict_unverified,
+    }
+}
+
+fn try_claim_single_close(
+    state: &AppState,
+    label: &str,
+) -> Result<crate::close_preflight::WindowClaimGuard, String> {
+    if state.is_shutdown_admission_sealed() {
+        return Err("chan-desktop is shutting down".to_string());
+    }
+    let snapshot = state.close_preflight.registry.snapshot_window(label);
+    let (native_incarnation, started_gen, document_id) = match snapshot {
+        Some(snap) => {
+            let doc_id = match snap.support {
+                crate::close_preflight::DocumentSupport::Registered { document_id, .. } => {
+                    Some(document_id)
+                }
+                _ => None,
+            };
+            (snap.native_incarnation, snap.started_gen, doc_id)
+        }
+        None => (0, 0, None),
+    };
+    // Strict lock order: `shutdown -> window_claims`.
+    let shutdown = state
+        .close_preflight
+        .shutdown
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if !shutdown.can_claim_non_quit() {
+        return Err("chan-desktop is already quitting".to_string());
+    }
+    state.close_preflight.claims.claim_single(
+        label.to_string(),
+        crate::close_preflight::WindowClaim {
+            op_id: uuid::Uuid::new_v4(),
+            kind: crate::close_preflight::ClaimKind::SingleClose,
+            native_incarnation,
+            document_id,
+            started_gen,
+            invalidated: false,
+        },
+    )
+}
+
+fn verify_close_claim_available(state: &AppState, label: &str) -> Result<(), String> {
+    let guard = try_claim_single_close(state, label)?;
+    drop(guard);
+    Ok(())
+}
+
+fn read_close_with_gate<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    label: &str,
+) -> Option<last_window::Reading> {
+    // Read native visibility before locking `last_window_gate` so macOS
+    // `app_is_hidden` never hops to the main thread while the gate is held.
+    let base = last_window::read_close(app, state, label)?;
+    let buried = last_window::put_away(state);
+    let shown = last_window::shown_windows(app, state);
+    let gate = state
+        .last_window_gate
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    gate.reading_for(&shown, &buried, label, base.live, base.own)
+}
+
+/// Atomically verify `pending` against live visibility, `last_window_gate`,
+/// terminal exit claims, document identity, and edit revision, and reserve
+/// `label` under `state.last_window_gate` when `close` is true.
+///
+/// Runs on the main thread in production so macOS `app_is_hidden` executes
+/// synchronously while `last_window_gate` is held. Returns `None` when stale,
+/// including when a sibling close already reserved the other shown window.
+fn reserve_close_if_current<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    label: &str,
+    pending: &Pending,
+    occupancy: &str,
+    close: bool,
+    document_edit_revision: Option<u64>,
+) -> Option<Option<last_window::CloseReservation>> {
+    let base = last_window::read_close(app, state, label);
+    let current_exit = pending_exit(state, label);
+    let current_doc = doc_snapshot(state, label);
+
+    let mut gate = state
+        .last_window_gate
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let buried = last_window::put_away(state);
+    let shown = last_window::shown_windows(app, state);
+    let current_reading = base
+        .and_then(|reading| gate.reading_for(&shown, &buried, label, reading.live, reading.own));
+    if !pending.current(
+        occupancy,
+        current_reading,
+        current_exit.as_ref(),
+        document_edit_revision,
+        &current_doc,
+    ) {
+        return None;
+    }
+    if close {
+        let token = gate.reserve_closing(label);
+        drop(gate);
+        Some(Some(last_window::CloseReservation::new(
+            Arc::clone(&state.last_window_gate),
+            label,
+            token,
+        )))
+    } else {
+        Some(None)
+    }
+}
+
 pub(crate) fn prepare(
     app: &AppHandle,
     label: &str,
     occupancy: String,
     terminal_exit: bool,
 ) -> Result<Option<Decision>, String> {
-    prepare_with_page(app, label, occupancy, terminal_exit, None)
+    prepare_with_revision(app, label, occupancy, terminal_exit, None)
+}
+
+pub(crate) fn prepare_with_revision(
+    app: &AppHandle,
+    label: &str,
+    occupancy: String,
+    terminal_exit: bool,
+    document_edit_revision: Option<u64>,
+) -> Result<Option<Decision>, String> {
+    prepare_inner(
+        app,
+        label,
+        occupancy,
+        terminal_exit,
+        None,
+        document_edit_revision,
+    )
 }
 
 fn prepare_with_page(
@@ -183,12 +361,31 @@ fn prepare_with_page(
     terminal_exit: bool,
     page: Option<crate::serve::PageReading>,
 ) -> Result<Option<Decision>, String> {
+    prepare_inner(app, label, occupancy, terminal_exit, page, None)
+}
+
+fn prepare_inner<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    label: &str,
+    occupancy: String,
+    terminal_exit: bool,
+    page: Option<crate::serve::PageReading>,
+    document_edit_revision: Option<u64>,
+) -> Result<Option<Decision>, String> {
     // The separate terminal application keeps its process-owned lifecycle.
     if !crate::serve::is_workspace_webview_label(label) && !label.starts_with("control-terminal-") {
         return Ok(None);
     }
     let state = app.state::<Arc<AppState>>();
-    let reading = last_window::read_close(app, &state, label)
+    if state.close_preflight.is_draining_or_exiting() || state.is_shutdown_admission_sealed() {
+        return Ok(None);
+    }
+    verify_close_claim_available(&state, label)?;
+    let doc = doc_snapshot(&state, label);
+    if doc.conflict_unverified {
+        return Err("window close-preflight state is conflicted".to_string());
+    }
+    let reading = read_close_with_gate(app, &state, label)
         .ok_or_else(|| "the native window is no longer shown".to_string())?;
     let exit = if terminal_exit {
         let Some(exit) = pending_exit(&state, label) else {
@@ -198,11 +395,15 @@ fn prepare_with_page(
     } else {
         None
     };
-    Ok(Some(
-        state
-            .native_closes
-            .prepare(label, occupancy, reading, exit, page),
-    ))
+    Ok(Some(state.native_closes.prepare(
+        label,
+        occupancy,
+        reading,
+        exit,
+        page,
+        document_edit_revision,
+        doc,
+    )))
 }
 
 pub(crate) async fn answer(
@@ -213,21 +414,65 @@ pub(crate) async fn answer(
     close: bool,
     moved: Option<MovedTerminal>,
 ) -> Result<Answer, String> {
+    answer_with_revision(app, window, id, occupancy, close, moved, None).await
+}
+
+pub(crate) async fn answer_with_revision(
+    app: AppHandle,
+    window: WebviewWindow,
+    id: &str,
+    occupancy: &str,
+    close: bool,
+    moved: Option<MovedTerminal>,
+    document_edit_revision: Option<u64>,
+) -> Result<Answer, String> {
     let state = Arc::clone(app.state::<Arc<AppState>>().inner());
     let label = window.label().to_owned();
     let Some(pending) = state.native_closes.take(&label, id) else {
         return Ok(Answer::Stale);
     };
+
+    // Share exclusive `WindowClaim` with Quit, Disconnect, and bridge window
+    // ops when committing a close so two paths cannot race on one surface.
+    let mut window_claim = if close {
+        let Ok(claim) = try_claim_single_close(&state, &label) else {
+            return Ok(Answer::Stale);
+        };
+        Some(claim)
+    } else {
+        if state.close_preflight.is_draining_or_exiting() {
+            return Ok(Answer::Stale);
+        }
+        None
+    };
+
     // Both Keep and Close belong to the page and actual native reading that
-    // asked. A new shell, replacement surface, hide or changed consequence
-    // needs a new decision, never a reused Close and Quit answer.
-    if !pending.current(
-        occupancy,
-        last_window::read_close(&app, &state, &label),
-        pending_exit(&state, &label).as_ref(),
-    ) {
+    // asked. A new shell, replacement surface, hide, sibling close reservation,
+    // edit revision change, or changed consequence needs a new decision, never
+    // a reused Close and Quit answer.
+    let reservation_opt = {
+        let app_for_main = app.clone();
+        let state_for_main = Arc::clone(&state);
+        let label_for_main = label.clone();
+        let pending_for_main = pending.clone();
+        let occupancy_for_main = occupancy.to_owned();
+        crate::window_ops::on_main(&app, move || {
+            reserve_close_if_current(
+                &app_for_main,
+                &state_for_main,
+                &label_for_main,
+                &pending_for_main,
+                &occupancy_for_main,
+                close,
+                document_edit_revision,
+            )
+        })
+        .await?
+    };
+    let Some(mut reservation) = reservation_opt else {
         return Ok(Answer::Stale);
-    }
+    };
+
     // An owner can destroy the surface while its asynchronous teardown is
     // still running. Hold Tauri's implicit exit until cleanup finishes; an
     // explicit app quit still follows its existing confirmed shutdown path.
@@ -273,6 +518,10 @@ pub(crate) async fn answer(
             // The owner already removed the exact row. Its feed also closes
             // this surface; destroy directly so a missed frame cannot delay it.
             window.destroy().map_err(|error| error.to_string())?;
+            if let Some(res) = reservation.as_mut() {
+                res.commit_awaiting_destroy();
+            }
+            drop(window_claim.take());
             if pending.decision.last_shown {
                 quit_after_close(&app);
             }
@@ -313,12 +562,27 @@ pub(crate) async fn answer(
             .ok_or("window owner changed")?;
         close_remote_window(&state, &devserver_id, &record, None).await?;
         window.destroy().map_err(|error| error.to_string())?;
+        if let Some(res) = reservation.as_mut() {
+            res.commit_awaiting_destroy();
+        }
+        drop(window_claim.take());
         quit_after_close(&app);
         return Ok(Answer::Closed);
+    }
+    // A connected control terminal close runs multi-window preflight across
+    // itself and its devserver siblings inside `close_window_with_page`;
+    // release the single-window claim first so the batch claim does not
+    // self-conflict while `CloseReservation` keeps last-window exclusion held.
+    if label.starts_with("control-terminal-") {
+        drop(window_claim.take());
     }
     // Admission is complete. Registry/blob cleanup remains with its existing
     // local owner or the remote pending-delete path.
     crate::close_window_with_page(app.clone(), window, Some(page)).await?;
+    if let Some(res) = reservation.as_mut() {
+        res.commit_awaiting_destroy();
+    }
+    drop(window_claim.take());
     if pending.decision.last_shown {
         quit_after_close(&app);
     }
@@ -360,7 +624,7 @@ pub(super) async fn close_remote_window(
 }
 
 fn quit_after_close(app: &AppHandle) {
-    let _ = crate::begin_normal_shutdown(app.clone(), crate::ShutdownAction::Exit(0));
+    crate::request_quit(app);
 }
 
 /// A connecting/control page has no SPA modal. The same native decision is
@@ -380,7 +644,20 @@ pub(crate) fn request_without_page(app: &AppHandle, label: &str, page: crate::se
     let label = label.to_owned();
     let last = decision.last_shown;
     let other_sessions = decision.other_sessions;
+    // Hold a single-window claim while the native last-window dialog is open so
+    // Quit or Disconnect cannot stack a competing prompt; release right before
+    // `answer` acquires its execution claim.
+    let dialog_claim = if last {
+        let state = app.state::<Arc<AppState>>();
+        match try_claim_single_close(&state, &label) {
+            Ok(claim) => Some(claim),
+            Err(_) => return,
+        }
+    } else {
+        None
+    };
     let finish = move |close| {
+        drop(dialog_claim);
         if crate::serve::read_page(&app_answer, &label) != page {
             return;
         }
@@ -437,15 +714,39 @@ mod tests {
     #[test]
     fn native_close_questions_include_zero_and_only_count_other_process_owned_sessions() {
         let closes = NativeCloses::default();
-        let zero = closes.prepare("local::w", "empty".into(), reading(0, 0, 0), None, None);
+        let zero = closes.prepare(
+            "local::w",
+            "empty".into(),
+            reading(0, 0, 0),
+            None,
+            None,
+            None,
+            DocSnapshot::default(),
+        );
         assert!(zero.last_shown);
         assert_eq!(zero.other_sessions, 0);
-        let hidden = closes.prepare("local::w", "empty".into(), reading(0, 5, 2), None, None);
+        let hidden = closes.prepare(
+            "local::w",
+            "empty".into(),
+            reading(0, 5, 2),
+            None,
+            None,
+            None,
+            DocSnapshot::default(),
+        );
         assert!(hidden.last_shown);
         assert_eq!(hidden.other_sessions, 3);
         assert!(
             !closes
-                .prepare("local::w", "empty".into(), reading(1, 5, 2), None, None)
+                .prepare(
+                    "local::w",
+                    "empty".into(),
+                    reading(1, 5, 2),
+                    None,
+                    None,
+                    None,
+                    DocSnapshot::default(),
+                )
                 .last_shown
         );
     }
@@ -460,6 +761,8 @@ mod tests {
                 reading(others, 0, 0),
                 None,
                 Some(crate::serve::PageReading::Connecting),
+                None,
+                DocSnapshot::default(),
             );
             let pending = closes.take("lib-owner::w", &decision.id).unwrap();
             assert_eq!(pending.page, Some(crate::serve::PageReading::Connecting));
@@ -480,15 +783,39 @@ mod tests {
     #[test]
     fn native_close_answers_are_once_only_and_do_not_survive_supersession_or_rebuild() {
         let closes = NativeCloses::default();
-        let first = closes.prepare("local::w", "pane-a".into(), reading(0, 0, 0), None, None);
-        let second = closes.prepare("local::w", "pane-b".into(), reading(0, 0, 0), None, None);
+        let first = closes.prepare(
+            "local::w",
+            "pane-a".into(),
+            reading(0, 0, 0),
+            None,
+            None,
+            None,
+            DocSnapshot::default(),
+        );
+        let second = closes.prepare(
+            "local::w",
+            "pane-b".into(),
+            reading(0, 0, 0),
+            None,
+            None,
+            None,
+            DocSnapshot::default(),
+        );
         assert!(closes.take("local::w", &first.id).is_none());
         assert_eq!(
             closes.take("local::w", &second.id).unwrap().occupancy,
             "pane-b"
         );
         assert!(closes.take("local::w", &second.id).is_none());
-        let old = closes.prepare("local::w", "pane-b".into(), reading(0, 0, 0), None, None);
+        let old = closes.prepare(
+            "local::w",
+            "pane-b".into(),
+            reading(0, 0, 0),
+            None,
+            None,
+            None,
+            DocSnapshot::default(),
+        );
         let identity = closes.identity("local::w");
         closes.forget("local::w");
         assert_ne!(closes.identity("local::w"), identity);
@@ -507,29 +834,232 @@ mod tests {
             }),
             kept: false,
         };
+        let doc = DocSnapshot {
+            identity: Some((3, 1)),
+            registered_document_id: Some("doc-1".into()),
+            conflict_unverified: false,
+        };
         let decision = closes.prepare(
             "local::w",
             "pane".into(),
             reading(0, 3, 0),
             Some(claim.clone()),
             None,
+            Some(7),
+            doc.clone(),
         );
         let pending = closes.take("local::w", &decision.id).unwrap();
-        assert!(pending.current("pane", Some(reading(0, 3, 0)), Some(&claim)));
-        assert!(!pending.current("new pane", Some(reading(0, 3, 0)), Some(&claim)));
-        assert!(!pending.current("pane", None, Some(&claim)));
+        assert!(pending.current("pane", Some(reading(0, 3, 0)), Some(&claim), Some(7), &doc));
+        assert!(!pending.current(
+            "new pane",
+            Some(reading(0, 3, 0)),
+            Some(&claim),
+            Some(7),
+            &doc
+        ));
+        assert!(!pending.current("pane", None, Some(&claim), Some(7), &doc));
         for changed in [reading(1, 3, 0), reading(0, 4, 0), reading(0, 3, 1)] {
-            assert!(!pending.current("pane", Some(changed), Some(&claim)));
+            assert!(!pending.current("pane", Some(changed), Some(&claim), Some(7), &doc));
         }
-        assert!(!pending.current("pane", Some(reading(0, 3, 0)), None));
+        assert!(!pending.current("pane", Some(reading(0, 3, 0)), None, Some(7), &doc));
+        // Edit revision change, navigation generation change, document id
+        // change, or conflicted bridge support all mark the decision stale.
+        assert!(!pending.current("pane", Some(reading(0, 3, 0)), Some(&claim), Some(8), &doc));
+        assert!(!pending.current("pane", Some(reading(0, 3, 0)), Some(&claim), None, &doc));
+        assert!(!pending.current(
+            "pane",
+            Some(reading(0, 3, 0)),
+            Some(&claim),
+            Some(7),
+            &DocSnapshot {
+                identity: Some((3, 2)),
+                ..doc.clone()
+            }
+        ));
+        assert!(!pending.current(
+            "pane",
+            Some(reading(0, 3, 0)),
+            Some(&claim),
+            Some(7),
+            &DocSnapshot {
+                registered_document_id: Some("doc-2".into()),
+                ..doc.clone()
+            }
+        ));
+        assert!(!pending.current(
+            "pane",
+            Some(reading(0, 3, 0)),
+            Some(&claim),
+            Some(7),
+            &DocSnapshot {
+                conflict_unverified: true,
+                ..doc.clone()
+            }
+        ));
         let mut next = claim.clone();
         next.pending.as_mut().unwrap().generation += 1;
-        assert!(!pending.current("pane", Some(reading(0, 3, 0)), Some(&next)));
+        assert!(!pending.current("pane", Some(reading(0, 3, 0)), Some(&next), Some(7), &doc));
         next = claim.clone();
         next.native_window = "replacement native surface".into();
-        assert!(!pending.current("pane", Some(reading(0, 3, 0)), Some(&next)));
+        assert!(!pending.current("pane", Some(reading(0, 3, 0)), Some(&next), Some(7), &doc));
         next = claim;
         next.kept = true;
-        assert!(!pending.current("pane", Some(reading(0, 3, 0)), Some(&next)));
+        assert!(!pending.current("pane", Some(reading(0, 3, 0)), Some(&next), Some(7), &doc));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_native_close_and_bridge_close_serialize_under_last_window_gate() {
+        let desk = last_window::tests::Desk::new().await;
+        desk.window("local::w-a");
+        desk.window("local::w-b");
+        let handle = desk.app.handle();
+
+        let decision_a = prepare_inner(handle, "local::w-a", "occ-a".into(), false, None, Some(1))
+            .unwrap()
+            .expect("decision for w-a");
+        let decision_b = prepare_inner(handle, "local::w-b", "occ-b".into(), false, None, Some(2))
+            .unwrap()
+            .expect("decision for w-b");
+        assert!(!decision_a.last_shown);
+        assert!(!decision_b.last_shown);
+
+        let pending_a = desk
+            .state
+            .native_closes
+            .take("local::w-a", &decision_a.id)
+            .expect("pending w-a");
+        let pending_b = desk
+            .state
+            .native_closes
+            .take("local::w-b", &decision_b.id)
+            .expect("pending w-b");
+
+        // First native close reserves w-a under `last_window_gate`.
+        let mut res_a = reserve_close_if_current(
+            handle,
+            &desk.state,
+            "local::w-a",
+            &pending_a,
+            "occ-a",
+            true,
+            Some(1),
+        )
+        .expect("first close is current")
+        .expect("close returns a reservation");
+
+        // Concurrent second native close sees w-a reserved so others_shown
+        // dropped from 1 to 0, returning stale instead of closing both.
+        assert!(
+            reserve_close_if_current(
+                handle,
+                &desk.state,
+                "local::w-b",
+                &pending_b,
+                "occ-b",
+                true,
+                Some(2),
+            )
+            .is_none(),
+            "sibling native close must turn stale when the other shown window is reserved"
+        );
+
+        // Re-preparing w-b now observes `last_shown == true` so it routes to
+        // the last-window quit confirmation.
+        let refreshed_b = prepare_inner(handle, "local::w-b", "occ-b".into(), false, None, Some(2))
+            .unwrap()
+            .expect("refreshed decision for w-b");
+        assert!(refreshed_b.last_shown);
+
+        // Dropping an uncommitted reservation restores w-a; committing keeps
+        // it reserved until `clear_label` on Destroyed.
+        res_a.commit_awaiting_destroy();
+        drop(res_a);
+        assert!(desk
+            .state
+            .last_window_gate
+            .lock()
+            .unwrap()
+            .pending_labels()
+            .contains("local::w-a"));
+
+        // Clear w-a (simulating Destroyed) and verify a sibling `cs window rm`
+        // reservation via `last_window::reserve_window` also stales native close.
+        desk.state
+            .last_window_gate
+            .lock()
+            .unwrap()
+            .clear_label("local::w-a");
+        let fresh_b = prepare_inner(handle, "local::w-b", "occ-b".into(), false, None, Some(2))
+            .unwrap()
+            .expect("decision for w-b before bridge reserve");
+        assert!(!fresh_b.last_shown);
+        let pending_b2 = desk
+            .state
+            .native_closes
+            .take("local::w-b", &fresh_b.id)
+            .expect("pending w-b2");
+        let (_reading, _bridge_guard) = last_window::reserve_window(
+            handle,
+            &desk.state,
+            &desk.state.last_window_gate,
+            "local::w-a",
+            last_window::Gesture::Close,
+        )
+        .expect("bridge close reserves w-a");
+        assert!(
+            reserve_close_if_current(
+                handle,
+                &desk.state,
+                "local::w-b",
+                &pending_b2,
+                "occ-b",
+                true,
+                Some(2),
+            )
+            .is_none(),
+            "bridge reservation must stale concurrent native close on the sibling window"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn native_close_respects_exclusive_window_claims_and_shutdown_seal() {
+        let desk = last_window::tests::Desk::new().await;
+        desk.window("local::w-claimed");
+        let handle = desk.app.handle();
+
+        let claim = desk
+            .state
+            .close_preflight
+            .claims
+            .claim_single(
+                "local::w-claimed".to_string(),
+                crate::close_preflight::WindowClaim {
+                    op_id: uuid::Uuid::new_v4(),
+                    kind: crate::close_preflight::ClaimKind::Disconnect,
+                    native_incarnation: 0,
+                    document_id: None,
+                    started_gen: 0,
+                    invalidated: false,
+                },
+            )
+            .expect("disconnect claim");
+        assert!(
+            prepare_inner(handle, "local::w-claimed", "occ".into(), false, None, None).is_err(),
+            "active disconnect claim must block native close preparation"
+        );
+        drop(claim);
+
+        let prepared = prepare_inner(handle, "local::w-claimed", "occ".into(), false, None, None)
+            .unwrap()
+            .expect("unclaimed window prepares");
+        assert!(prepared.last_shown);
+
+        desk.state.close_preflight.seal_shutdown_admission();
+        assert!(
+            prepare_inner(handle, "local::w-claimed", "occ".into(), false, None, None)
+                .unwrap()
+                .is_none(),
+            "sealed shutdown returns Ok(None) without erroring"
+        );
     }
 }

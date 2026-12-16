@@ -128,6 +128,10 @@ pub const GATEWAY_WINDOW_COMMANDS: &[&str] = &[
     "begin_generated_download",
     "cancel_generated_download",
     "cancel_native_transfer",
+    "close_preflight_ack",
+    "close_preflight_finalized",
+    "close_preflight_register",
+    "close_preflight_report",
     "close_window_refusal",
     "create_library_window",
     "download_file_native",
@@ -155,6 +159,7 @@ pub const GATEWAY_WINDOW_COMMANDS: &[&str] = &[
     "reload_window",
     "request_app_quit",
     "request_close_window",
+    "request_tmux_detach",
     "set_launcher_focus_color",
     "set_privacy_settings",
     "set_terminal_background_opacity",
@@ -347,6 +352,31 @@ mod tests {
         "stub-computers"
     }
 
+    #[tauri::command]
+    fn close_preflight_register() -> &'static str {
+        "stub-preflight-register"
+    }
+
+    #[tauri::command]
+    fn close_preflight_ack() -> &'static str {
+        "stub-preflight-ack"
+    }
+
+    #[tauri::command]
+    fn close_preflight_report() -> &'static str {
+        "stub-preflight-report"
+    }
+
+    #[tauri::command]
+    fn close_preflight_finalized() -> &'static str {
+        "stub-preflight-finalized"
+    }
+
+    #[tauri::command]
+    fn request_tmux_detach() -> &'static str {
+        "stub-tmux-detach"
+    }
+
     /// Stub for `read_dropped_paths` - the one command a loopback
     /// workspace window holds that `lib-*` windows never get, on any
     /// origin. Registered so the out-of-set denial pin cannot pass
@@ -373,7 +403,12 @@ mod tests {
                 focus_library_window,
                 read_primary_selection,
                 write_primary_selection,
-                show_computers_for_window
+                show_computers_for_window,
+                close_preflight_register,
+                close_preflight_ack,
+                close_preflight_report,
+                close_preflight_finalized,
+                request_tmux_detach
             ])
             .build(crate::app_context())
             .expect("mock app builds from the real context")
@@ -695,11 +730,14 @@ mod tests {
         let install = connect
             .find("install_gateway_webview_session")
             .expect("the rostered connect installs the WebView session");
-        let watcher = connect
-            .find("spawn_devserver_window_watcher")
-            .expect("the rostered connect spawns the window watcher");
+        let prepare = connect
+            .find("prepare_devserver_window_watcher")
+            .expect("the rostered connect prepares the window watcher");
+        let wire = connect
+            .find("wire_devserver_watcher")
+            .expect("the rostered connect wires the window watcher");
         assert!(
-            mint < install && mint < watcher,
+            mint < install && mint < prepare && prepare < wire,
             "the grant must be in place before any window can be built on the origin"
         );
 
@@ -937,5 +975,43 @@ mod tests {
             invoke_from(&lib, other_port_page, "gateway_csrf_token").is_err(),
             "another port on the same IPv6 host cannot read gateway_csrf_token"
         );
+    }
+
+    #[test]
+    fn close_preflight_and_tmux_detach_commands_reach_workspace_and_gateway_windows() {
+        let app = mock_desktop_app();
+        let watched = lib_window(&app, WATCHED_LABEL, WATCHED_PAGE);
+        let commands = [
+            ("close_preflight_register", "stub-preflight-register"),
+            ("close_preflight_ack", "stub-preflight-ack"),
+            ("close_preflight_report", "stub-preflight-report"),
+            ("close_preflight_finalized", "stub-preflight-finalized"),
+            ("request_tmux_detach", "stub-tmux-detach"),
+        ];
+        for (cmd, _) in commands {
+            assert!(
+                invoke_from(&watched, WATCHED_PAGE, cmd).is_err(),
+                "{cmd} must be denied on a gateway origin before minting"
+            );
+        }
+        app.add_capability(production_json())
+            .expect("add_capability returned Ok");
+        let local = lib_window(&app, "local::preflight-1", "http://127.0.0.1:4090/");
+        for (cmd, expected) in commands {
+            assert_eq!(
+                invoke_from(&watched, WATCHED_PAGE, cmd),
+                Ok(expected.into()),
+                "{cmd} must reach minted gateway lib-* windows"
+            );
+            assert_eq!(
+                invoke_from(&local, "http://127.0.0.1:4090/", cmd),
+                Ok(expected.into()),
+                "{cmd} must reach loopback local::* windows"
+            );
+            assert!(
+                invoke_from(&watched, SIBLING_PAGE, cmd).is_err(),
+                "{cmd} must stay denied on a sibling gateway origin"
+            );
+        }
     }
 }

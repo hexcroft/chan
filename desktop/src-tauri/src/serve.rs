@@ -346,6 +346,10 @@ pub(crate) fn reload_watched_local_window<R: Runtime>(
     addr: SocketAddr,
     record: &WindowRecord,
 ) -> Result<RetargetOutcome, String> {
+    let state = app.state::<Arc<AppState>>();
+    if state.is_shutdown_admission_sealed() || state.close_preflight.is_draining_or_exiting() {
+        return Ok(RetargetOutcome::Sealed);
+    }
     let label = crate::window_watcher::native_label(record);
     let Some(window) = app.get_webview_window(&label) else {
         return Ok(RetargetOutcome::Gone);
@@ -367,6 +371,10 @@ pub(crate) fn reload_watched_local_window<R: Runtime>(
     window
         .navigate(target)
         .map_err(|e| format!("reloading {label}: {e}"))?;
+    state
+        .close_preflight
+        .registry
+        .on_navigation_dispatched(&label, None);
     Ok(RetargetOutcome::Navigated)
 }
 
@@ -412,12 +420,20 @@ pub(crate) struct RetargetTicket {
     identity: Arc<()>,
 }
 
+impl PartialEq for RetargetTicket {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label && Arc::ptr_eq(&self.identity, &other.identity)
+    }
+}
+
+impl Eq for RetargetTicket {}
+
 impl RetargetTickets {
     pub(crate) fn begin(&self, label: &str) -> RetargetTicket {
         let identity = Arc::new(());
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(label.to_string(), Arc::clone(&identity));
         RetargetTicket {
             label: label.to_string(),
@@ -426,13 +442,27 @@ impl RetargetTickets {
     }
 
     pub(crate) fn cancel(&self, label: &str) {
-        self.0.lock().unwrap().remove(label);
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(label);
+    }
+
+    pub(crate) fn cancel_if_current(&self, ticket: &RetargetTicket) -> bool {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let current = entries
+            .get(&ticket.label)
+            .is_some_and(|identity| Arc::ptr_eq(identity, &ticket.identity));
+        if current {
+            entries.remove(&ticket.label);
+        }
+        current
     }
 
     pub(crate) fn cancel_prefix(&self, prefix: &str) {
         self.0
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|label, _| !label.starts_with(prefix));
     }
 
@@ -443,13 +473,34 @@ impl RetargetTickets {
         ticket: &RetargetTicket,
         action: impl FnOnce() -> T,
     ) -> Option<T> {
-        let entries = self.0.lock().unwrap();
+        let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let result = entries
             .get(&ticket.label)
             .filter(|identity| Arc::ptr_eq(identity, &ticket.identity))
             .map(|_| action());
         drop(entries);
         result
+    }
+
+    pub(crate) fn with_lock<R>(
+        &self,
+        action: impl FnOnce(&dyn Fn(&RetargetTicket) -> bool) -> R,
+    ) -> R {
+        let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let is_current = |ticket: &RetargetTicket| {
+            entries
+                .get(&ticket.label)
+                .is_some_and(|identity| Arc::ptr_eq(identity, &ticket.identity))
+        };
+        action(&is_current)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, label: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(label)
     }
 }
 
@@ -459,6 +510,7 @@ pub(crate) enum RetargetOutcome {
     Gone,
     NotReady,
     Superseded,
+    Sealed,
 }
 
 async fn retarget_window<F: std::future::Future<Output = crate::ProbeResult>>(
@@ -490,6 +542,7 @@ pub(crate) async fn retarget_watched_remote_window(
     record: &WindowRecord,
     ticket: &RetargetTicket,
     raise: bool,
+    on_dispatched: impl FnOnce() + Send,
 ) -> Result<RetargetOutcome, String> {
     let label = crate::window_watcher::native_label(record);
     let Some(window) = app.get_webview_window(&label) else {
@@ -511,14 +564,48 @@ pub(crate) async fn retarget_watched_remote_window(
     // The window was built transparent; the page it navigates to must know.
     mark_transparent_window(&mut target);
     let state = app.state::<Arc<AppState>>();
+    // Resolve devserver and gateway identity before taking `retarget_tickets`
+    // so lock order never nests `devserver_feed` inside `retarget_tickets`.
+    let devserver_id = state
+        .devserver_feed
+        .devserver_id_for_library(&record.library_id);
+    let gateway_id = devserver_id
+        .as_deref()
+        .and_then(crate::gateway::parse_synthesized_id)
+        .map(|(gw, _, _)| gw);
     retarget_window(
         || crate::probe_url(window.clone(), url.to_string()),
         || app.get_webview_window(&label).is_some(),
         || {
+            let mut on_dispatched = Some(on_dispatched);
             state
                 .retarget_tickets
                 .with_current(ticket, || {
-                    navigate_in_place(&label, || window.navigate(target), || window.show(), raise)
+                    if state.is_shutdown_admission_sealed()
+                        || state.close_preflight.is_draining_or_exiting()
+                        || state
+                            .close_preflight
+                            .connection_admission
+                            .is_entity_sealed(devserver_id.as_deref(), gateway_id.as_deref())
+                    {
+                        return Ok(RetargetOutcome::Sealed);
+                    }
+                    let outcome = navigate_in_place(
+                        &label,
+                        || window.navigate(target),
+                        || window.show(),
+                        raise,
+                    )?;
+                    if outcome == RetargetOutcome::Navigated {
+                        if let Some(callback) = on_dispatched.take() {
+                            callback();
+                        }
+                        state
+                            .close_preflight
+                            .registry
+                            .on_navigation_dispatched(&label, None);
+                    }
+                    Ok(outcome)
                 })
                 .unwrap_or(Ok(RetargetOutcome::Superseded))
         },
@@ -686,7 +773,14 @@ pub async fn spawn_control_terminal_window(
                 kind: Some("control"),
                 start_terminal: false,
             },
-            Box::new(move |result| {
+            Box::new(move |outcome| {
+                let result = match outcome {
+                    crate::window_watcher_wiring::BuildOutcome::Built => Ok(()),
+                    crate::window_watcher_wiring::BuildOutcome::Sealed => {
+                        Err("control window build sealed by shutdown or disconnect".to_string())
+                    }
+                    crate::window_watcher_wiring::BuildOutcome::Failed(error) => Err(error),
+                };
                 let _ = built_tx.send(result);
             }),
         )?;
@@ -787,7 +881,14 @@ pub(crate) async fn spawn_terminal_mode_window(
             kind: Some("control"),
             start_terminal: false,
         },
-        Box::new(move |result| {
+        Box::new(move |outcome| {
+            let result = match outcome {
+                crate::window_watcher_wiring::BuildOutcome::Built => Ok(()),
+                crate::window_watcher_wiring::BuildOutcome::Sealed => {
+                    Err("terminal window build sealed by shutdown".to_string())
+                }
+                crate::window_watcher_wiring::BuildOutcome::Failed(error) => Err(error),
+            };
             let _ = built_tx.send(result);
         }),
     )?;
@@ -969,7 +1070,8 @@ struct WindowSpec<'a> {
     start_terminal: bool,
 }
 
-pub(crate) type WindowBuildCompletion = Box<dyn FnOnce(Result<(), String>) + Send>;
+pub(crate) type WindowBuildCompletion =
+    Box<dyn FnOnce(crate::window_watcher_wiring::BuildOutcome) + Send>;
 
 /// Mark a window URL as loading in a transparent native window. Every window
 /// chan-desktop builds is built transparent, whatever it shows: a window's
@@ -1185,7 +1287,31 @@ fn build_workspace_window_with_completion(
     let kind_owned = kind.unwrap_or("workspace").to_string();
     let caption_owned = caption.to_string();
     let library_owned = library_id.to_string();
+    let build_devserver_id = if let Some(ds_id) = window_label.strip_prefix("control-terminal-") {
+        Some(ds_id.to_string())
+    } else if library_id.starts_with("lib-") {
+        app.state::<Arc<AppState>>()
+            .devserver_feed
+            .devserver_id_for_library(library_id)
+    } else {
+        None
+    };
+    let build_gateway_id = build_devserver_id
+        .as_deref()
+        .and_then(crate::gateway::parse_synthesized_id)
+        .map(|(gw, _, _)| gw);
     let res = app.run_on_main_thread(move || {
+        let state = app_owned.state::<Arc<AppState>>();
+        let sealed = state.is_shutdown_admission_sealed()
+            || state.close_preflight.is_draining_or_exiting()
+            || state
+                .close_preflight
+                .connection_admission
+                .is_entity_sealed(build_devserver_id.as_deref(), build_gateway_id.as_deref());
+        if sealed {
+            completion(crate::window_watcher_wiring::BuildOutcome::Sealed);
+            return;
+        }
         // Defensive: window labels are unique-per-instance now, so
         // a collision shouldn't happen. If it ever does (e.g. some
         // future code reusing a stable label), destroy the stale
@@ -1193,7 +1319,7 @@ fn build_workspace_window_with_completion(
         if let Some(old) = app_owned.get_webview_window(&label_owned) {
             let _ = old.destroy();
         }
-        let state = app_owned.state::<Arc<AppState>>();
+        let native_incarnation = state.close_preflight.reserve_window(&label_owned);
         let initial_focus = requested_initial_focus(state.inner(), &library_owned, &session_owned);
         // The composed "{base} [caption]" title. It is registered below once
         // the window builds, so `GET /api/windows` reports what the title bar
@@ -1255,8 +1381,12 @@ fn build_workspace_window_with_completion(
         // title bar back as it starts, and a page of the same origin that does
         // not ask for the mode again soon after it has loaded gets it back
         // then (`titlebar_tabs.rs`).
-        .on_page_load(|window, payload| match payload.event() {
+        .on_page_load(move |window, payload| match payload.event() {
             tauri::webview::PageLoadEvent::Started => {
+                let state = window.state::<Arc<AppState>>();
+                let _ = state
+                    .close_preflight
+                    .on_page_load_started(window.label(), native_incarnation);
                 crate::titlebar_tabs::page_load_started(&window, payload.url());
             }
             tauri::webview::PageLoadEvent::Finished => {
@@ -1305,6 +1435,11 @@ fn build_workspace_window_with_completion(
                         },
                     );
                 }
+                #[cfg(windows)]
+                crate::close_preflight::webview2_windows::register_tauri_window(
+                    &state.close_preflight.webview2,
+                    &window,
+                );
                 let app_for_close = app_owned.clone();
                 let label_for_close = label_owned.clone();
                 let session_for_close = session_owned.clone();
@@ -1315,15 +1450,20 @@ fn build_workspace_window_with_completion(
                         &session_for_close,
                         api,
                     ),
-                    WindowEvent::Destroyed => on_destroyed(&app_for_close, &label_for_close),
+                    WindowEvent::Destroyed => {
+                        on_destroyed(&app_for_close, &label_for_close, native_incarnation)
+                    }
                     WindowEvent::Focused(true) => {
                         crate::single_instance::note_focused(&app_for_close, &label_for_close)
                     }
                     _ => {}
                 });
-                Ok(())
+                crate::window_watcher_wiring::BuildOutcome::Built
             }
             Err(e) => {
+                state
+                    .close_preflight
+                    .release_window(&label_owned, native_incarnation);
                 // Build failed: forget the title privacy mode recorded for
                 // the window, as the destroy path does, so its refresh does
                 // not keep it.
@@ -1332,7 +1472,9 @@ fn build_workspace_window_with_completion(
                     &label_owned,
                 );
                 tracing::warn!(label = %label_owned, error = %e, "opening workspace window failed");
-                Err(format!("opening workspace window {label_owned}: {e}"))
+                crate::window_watcher_wiring::BuildOutcome::Failed(format!(
+                    "opening workspace window {label_owned}: {e}"
+                ))
             }
         };
         completion(result);
@@ -1349,22 +1491,65 @@ pub(crate) fn requested_initial_focus(state: &AppState, library_id: &str, window
         .is_none_or(|embedded| embedded.requests_initial_focus(window_id))
 }
 
+/// Report whether a `lib-*` window currently has a live watcher view driving
+/// its visibility; non-`lib-*` labels return `true`.
+pub(crate) fn has_live_watcher_view_for_lib(state: &AppState, label: &str) -> bool {
+    if !label.starts_with("lib-") {
+        return true;
+    }
+    let library_id = label.split("::").next().unwrap_or(label);
+    let Some(ds_id) = state.devserver_feed.devserver_id_for_library(library_id) else {
+        return false;
+    };
+    state
+        .devserver_watcher_views
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&ds_id)
+}
+
 /// Hold the OS close request while a live SPA asks its close question. A page
 /// without the SPA uses the native last-window decision before closing or
-/// hiding. The separate default-terminal window retains its process-owned close.
-/// Confirmed closes and owner teardown call `destroy()` and bypass this handler.
+/// hiding. The separate default-terminal window retains its process-owned close
+/// unless its page registered close-preflight support. Confirmed closes and
+/// owner teardown either mark an unprevented close or call `destroy()`.
 fn on_close_requested(
     app: &AppHandle,
     label: &str,
     session_id: &str,
     api: &tauri::CloseRequestApi,
 ) {
-    // A default-terminal window is its whole process: closing it ends the
-    // command, so it real-closes with no prompt and no bury.
-    if label == crate::terminal_mode::WINDOW_LABEL {
+    let state = app.state::<Arc<AppState>>();
+    if state.close_preflight.is_draining_or_exiting()
+        || state
+            .quit_confirmed
+            .load(std::sync::atomic::Ordering::SeqCst)
+        || state.close_preflight.take_unprevented_close(label)
+    {
         return;
     }
-    let state = app.state::<Arc<AppState>>();
+    // A default-terminal window is its whole process: bypass unless the page
+    // registered close-preflight support (for example, an editor opened inside
+    // terminal mode).
+    if label == crate::terminal_mode::WINDOW_LABEL {
+        let needs_preflight = state
+            .close_preflight
+            .registry
+            .snapshot_window(label)
+            .is_some_and(|snap| {
+                matches!(
+                    snap.support,
+                    crate::close_preflight::DocumentSupport::Registered { .. }
+                        | crate::close_preflight::DocumentSupport::ProtocolDeclared(_)
+                )
+            });
+        if !needs_preflight {
+            return;
+        }
+        api.prevent_close();
+        crate::terminal_mode::request_terminal_exec_close(app.clone());
+        return;
+    }
     // A launcher Hide action (or `cs window hide`) routes
     // through this same close path but is an explicit hide
     // gesture, not a red-dot: consume its one-shot flag here
@@ -1396,7 +1581,9 @@ fn on_close_requested(
         prompt_transfer_close(app, &state, label);
         return;
     }
-    if state.devserver_window_has_active_transfer(label) {
+    let has_live_watcher = has_live_watcher_view_for_lib(&state, label);
+    let has_remote_transfer = has_live_watcher && state.devserver_window_has_active_transfer(label);
+    if has_remote_transfer {
         api.prevent_close();
         prompt_devserver_transfer_close(app, &state, label);
         return;
@@ -1411,6 +1598,15 @@ fn on_close_requested(
     // itself, so holding the OS close is correct for them too.
     if silent_hide {
         api.prevent_close();
+        if crate::close_preflight::classify_hide_consequence(
+            label,
+            has_live_watcher,
+            has_remote_transfer,
+            false,
+        ) == crate::close_preflight::HideConsequence::NoOpKeptOpen
+        {
+            return;
+        }
         bury_window_now(app, &state, label);
         return;
     }
@@ -1449,11 +1645,19 @@ fn on_close_requested(
 /// drops the zoom entry and the title bar mode, and clears a buried registry
 /// entry only when no watcher burial or pending hide keeps it in the hidden
 /// windows.
-fn on_destroyed(app: &AppHandle, label: &str) {
+fn on_destroyed(app: &AppHandle, label: &str, incarnation: u64) {
     // The window's launcher, if it built one, goes with it.
     crate::launcher_panel::forget_host(app, label);
     crate::dropped_files::forget(label);
     let state = app.state::<Arc<AppState>>();
+    state
+        .last_window_gate
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_label(label);
+    state
+        .close_preflight
+        .on_window_destroyed(label, Some(incarnation));
     state.retarget_tickets.cancel(label);
     state.native_closes.forget(label);
     state.take_silent_hide(label);
@@ -1853,10 +2057,30 @@ fn prompt_devserver_transfer_close(app: &AppHandle, state: &Arc<AppState>, label
                 // Keep open: `prevent_close` already kept it open + visible.
                 return;
             }
+            if !has_live_watcher_view_for_lib(&state_cb, &label_cb) {
+                return;
+            }
+            let _reservation = match crate::last_window::reserve_window(
+                &app_cb,
+                &state_cb,
+                &state_cb.last_window_gate,
+                &label_cb,
+                crate::last_window::Gesture::Hide,
+            ) {
+                Ok((_, reservation)) => reservation,
+                Err(error) => {
+                    tracing::warn!(%error, "remote transfer hide refused");
+                    use tauri_plugin_dialog::DialogExt;
+                    app_cb
+                        .dialog()
+                        .message(error)
+                        .title("Close Window")
+                        .show(|_| {});
+                    return;
+                }
+            };
             // Hide the normal devserver way: the webview stays alive (so the
-            // transfer continues), buried into the Window menu for reopen. Mirrors
-            // the `else`-branch bury in the close handler, minus the second bury
-            // notice (this prompt already explained the hide).
+            // transfer continues), buried into the Window menu for reopen.
             if let Some(w) = app_cb.get_webview_window(&label_cb) {
                 let t = w.title().unwrap_or_else(|_| label_cb.clone());
                 crate::launcher_panel::close_for_host(&app_cb, &label_cb);
@@ -2965,11 +3189,19 @@ mod tests {
         assert_eq!(
             code,
             concat!(
+                "if self.is_sealed() { return; } ",
+                "let state = self.app.state::<Arc<AppState>>(); ",
+                "self.remote_launches .settle_canceled(&state.retarget_tickets); ",
                 "self.sync_title(record); ",
                 "if record .native_terminal .as_ref() ",
                 ".is_some_and(|claim| claim.pending.is_some() && !claim.kept) { ",
                 "let label = native_label(record); let app = self.app.clone(); ",
+                "let devserver_id = self.devserver_id.clone(); ",
+                "let gateway_id = self.gateway_id.clone(); ",
                 "let _ = self.app.run_on_main_thread(move || { ",
+                "let state = app.state::<Arc<AppState>>(); ",
+                "if is_entity_sealed(&state, devserver_id.as_deref(), gateway_id.as_deref()) { ",
+                "return; } ",
                 "if let Some(window) = app.get_webview_window(&label) { ",
                 "let _ = window.eval(\"window.dispatchEvent(new Event('chan:terminal-exit'))\"); ",
                 "} }); } ",
