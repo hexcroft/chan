@@ -1073,7 +1073,11 @@ fn set_aside_pair_in(
 
 /// Move a drawing's record at `path`, which this reader cannot use for
 /// `reason`, aside, to the first free name past those earlier records of the
-/// path hold, so a name is always found. A record already gone is `None`.
+/// path hold, so a name is always found. A record already gone is `None`,
+/// and only a look at the record's own name, before the move, that finds
+/// nothing there says so. Every failure of the move is the error, a not
+/// found included: the move answers one from its destination's side too,
+/// with the record still at its name.
 fn move_aside_in(
     store: &SidecarStore,
     kind: RecoveryKind,
@@ -1081,6 +1085,9 @@ fn move_aside_in(
     reason: &str,
 ) -> Result<Option<UnusableRecord>, ChanError> {
     let from = recovery_path(kind, path)?;
+    if matches!(store.classify(&from)?, WorkspacePath::Missing) {
+        return Ok(None);
+    }
     let first = format!("{}/{path}.json", aside_dir(kind));
     let mut n: u64 = 1;
     loop {
@@ -1089,7 +1096,7 @@ fn move_aside_in(
         } else {
             format!("{first}~{n}")
         };
-        match store.move_record(&from, &to) {
+        match move_record(store, &from, &to) {
             Ok(()) => {
                 tracing::warn!(
                     path,
@@ -1109,9 +1116,68 @@ fn move_aside_in(
                     .checked_add(1)
                     .ok_or_else(|| ChanError::PathAlreadyExists(first.clone()))?;
             }
-            Err(ChanError::NotFound(_)) => return Ok(None),
             Err(error) => return Err(error),
         }
+    }
+}
+
+/// Move the record `from` to `to` in `store` ([`SidecarStore::move_record`]).
+/// In a test, a fault armed for the store answers in the move's place
+/// (`move_faults`).
+fn move_record(store: &SidecarStore, from: &str, to: &str) -> Result<(), ChanError> {
+    #[cfg(test)]
+    if let Some(fault) = move_faults::take(store.root()) {
+        return fault();
+    }
+    store.move_record(from, to)
+}
+
+/// A test's fault in the move of a drawing's record, which no seam of the
+/// store reaches: armed for a store's root, the next move of a record in
+/// that store answers what the fault answers, and moves nothing. Keyed by
+/// the root, so tests running at once do not meet each other's faults.
+#[cfg(test)]
+mod move_faults {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use chan_workspace::ChanError;
+
+    type Fault = Box<dyn FnOnce() -> Result<(), ChanError> + Send>;
+
+    static FAULTS: LazyLock<Mutex<HashMap<PathBuf, Fault>>> = LazyLock::new(Default::default);
+
+    /// Removes its fault if no move met it.
+    pub(super) struct Armed(PathBuf);
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            FAULTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Arm `fault` for the next move of a record in the store at `root`.
+    pub(super) fn arm(
+        root: &Path,
+        fault: impl FnOnce() -> Result<(), ChanError> + Send + 'static,
+    ) -> Armed {
+        FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(root.to_path_buf(), Box::new(fault));
+        Armed(root.to_path_buf())
+    }
+
+    /// The fault armed for the store at `root`, taken.
+    pub(super) fn take(root: &Path) -> Option<Fault> {
+        FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(root)
     }
 }
 
@@ -2218,6 +2284,68 @@ mod tests {
             )
         );
         assert!(aside.is_file());
+    }
+
+    /// A drawing's record this reader cannot use, whose move aside answers
+    /// not found while the record is still at its name, as the move does
+    /// where its destination's directory is gone at the rename: the load is
+    /// refused and the record stays at its name, and the next load sets it
+    /// aside. A record really absent needs no move: its set-aside goes on,
+    /// with nothing set aside.
+    #[test]
+    fn a_drawings_move_aside_that_answers_not_found_refuses_the_load_and_leaves_the_record() {
+        let (_config, _root, workspace) = fixture();
+        let rel = recovery_path(RecoveryKind::Scene, "a.excalidraw").unwrap();
+        let sessions = workspace.editor_sessions().unwrap();
+        sessions
+            .write_atomic_stream(&rel, AtomicWriteKind::Bytes, |sink| {
+                sink.write_chunk(b"{not json")
+            })
+            .unwrap();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let armed = {
+            let fired = std::sync::Arc::clone(&fired);
+            move_faults::arm(sessions.root(), move || {
+                fired.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(ChanError::NotFound(
+                    "the destination's directory is gone".into(),
+                ))
+            })
+        };
+        let refused = load(&workspace, RecoveryKind::Scene, "a.excalidraw");
+        drop(armed);
+        assert!(
+            refused.is_err(),
+            "the load is refused: {:?}",
+            refused.map(|load| (load.record.is_some(), load.aside))
+        );
+        assert_eq!(
+            std::fs::read(sessions.root().join(&rel)).ok(),
+            Some(b"{not json".to_vec()),
+            "the record stays at its name"
+        );
+        assert_eq!(
+            fired.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the fault fired"
+        );
+
+        let again = load(&workspace, RecoveryKind::Scene, "a.excalidraw").unwrap();
+        assert!(again.record.is_none());
+        assert_eq!(
+            again
+                .aside
+                .into_iter()
+                .map(|aside| aside.record)
+                .collect::<Vec<_>>(),
+            vec![sessions.root().join("unusable/scenes/a.excalidraw.json")]
+        );
+        assert!(
+            set_aside(&workspace, RecoveryKind::Scene, "b.excalidraw", "parse")
+                .unwrap()
+                .is_empty(),
+            "a record really absent is already gone"
+        );
     }
 
     /// A record set aside always finds a name: one more past every name its
