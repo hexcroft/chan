@@ -1389,6 +1389,11 @@ impl RootedFs {
             Ok(first) => first,
             Err(error) => return stat_failed(error, &rel_path, Some(file_stat_from_cap(&named))),
         };
+        // Taken now, before the first byte is read, as the chunked read takes
+        // it: on Windows the change time is the live handle's, not the
+        // stat's, so asked after the read it would already show a change
+        // made during the read.
+        let changed = change_time_cap(&file, &first);
         let stat = file_stat_from_cap(&first);
         if let Err(error) = regular_file(&first, rel, &rel_path) {
             return Look::CannotBeRead {
@@ -1421,7 +1426,7 @@ impl RootedFs {
         };
         if second.len() != first.len()
             || mtime_ns_cap(&second) != mtime_ns_cap(&first)
-            || change_time_cap(&file, &second) != change_time_cap(&file, &first)
+            || change_time_cap(&file, &second) != changed
         {
             return Look::NoLook(ChanError::Io(format!(
                 "{rel} changed while it was looked at: it held {} bytes at the first stat and {} \
@@ -3205,7 +3210,9 @@ fn mtime_ns_cap(meta: &cap_std::fs::Metadata) -> Option<i64> {
 /// on Windows. The system moves it on every change to the file's data or
 /// attributes, a modification time set back included; on Unix no call sets
 /// it back. Compared only for equality. `None` where the platform, or on
-/// Windows the handle, reports none.
+/// Windows the handle, reports none. On Windows it is what the handle
+/// answers when this is called, not what `meta` holds, so a caller that
+/// compares two change times around a read takes the first before the read.
 fn change_time_cap(file: &cap_std::fs::File, meta: &cap_std::fs::Metadata) -> Option<(i64, i64)> {
     #[cfg(unix)]
     {

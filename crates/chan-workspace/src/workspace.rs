@@ -15118,6 +15118,41 @@ mod look_tests {
         assert!(matches!(look, Look::NoLook(_)), "{look:?}");
     }
 
+    /// A write of the same length between the look's two stats, after every
+    /// byte was read, with the file's modification time put back, is no
+    /// look: the change time the look compares is the one taken before its
+    /// first byte was read, on every platform.
+    #[test]
+    fn a_look_whose_file_is_rewritten_with_its_time_put_back_is_no_look() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        std::fs::write(&file, "before").unwrap();
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let wrote = Arc::new(AtomicBool::new(false));
+        let _hook = look_hooks::before_second_stat(&workspace.root().join("a.md"), {
+            let (file, wrote) = (file.clone(), Arc::clone(&wrote));
+            move || {
+                use std::io::Write as _;
+                let mut same_length = std::fs::OpenOptions::new().write(true).open(&file)?;
+                same_length.write_all(b"BEFORE")?;
+                same_length.set_modified(modified)?;
+                wrote.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+
+        let look = workspace.look("a.md");
+
+        assert!(wrote.load(Ordering::SeqCst), "the write did not run");
+        let now = std::fs::metadata(&file).unwrap();
+        assert_eq!(
+            (now.len(), now.modified().unwrap()),
+            (6, modified),
+            "the length and the modification time are put back"
+        );
+        assert!(matches!(look, Look::NoLook(_)), "{look:?}");
+    }
+
     /// A stat of the look's handle that fails with a transport errno is no
     /// look.
     #[test]
