@@ -3847,7 +3847,7 @@ const tabLoadControllers = new Map<string, AbortController>();
 /// buffer to show.
 const tabLoadFailures = new Set<string>();
 /// The open of a new tab whose caret still waits for its read to end, by
-/// tab id (`restoreSavedCaretAfterLoad`). A caret command for the tab in
+/// tab id (`landAtTopAfterLoad`). A caret command for the tab in
 /// the meantime, from another open of it or any other caller, takes the
 /// claim away: the newest request decides the caret, whichever finishes
 /// last.
@@ -4400,10 +4400,16 @@ export async function openInPane(
     codeBlocksCollapsed: false,
   };
   // A brand-new tab mounts its editor fresh, so `initialCaret` (seeded from
-  // `caret`) lands the position with no imperative command needed. landAtTop
-  // forces top, overriding any restored position.
+  // `caret`) lands the position with no imperative command needed, and the
+  // editor opens with it in the middle of the view. landAtTop forces top,
+  // overriding any restored position; an implicit open (a link, Search, a
+  // reopen of a closed file) lands the file's remembered caret.
   if (opts.landAtTop) newTab.caret = { from: 0, to: 0 };
   else if (opts.initialSelection) newTab.caret = { ...opts.initialSelection };
+  else {
+    const saved = readCaret(path);
+    if (saved) newTab.caret = saved;
+  }
   tabs.push(newTab);
   placeCreatedTab(p, side, newTab.id, opts.focus);
   // Pull keyboard focus to the just-opened editor: making it the active tab
@@ -4416,7 +4422,7 @@ export async function openInPane(
   await loadTabContent(newTab.id, path);
   // A deck moved from another window keeps the Outline it had there.
   if (opts.outlineOpen === undefined) maybeAutoOpenSlidesOutline(paneId, newTab.id);
-  restoreSavedCaretAfterLoad(paneId, newTab.id, path, opts, caretClaim);
+  landAtTopAfterLoad(paneId, newTab.id, opts, caretClaim);
 }
 
 /// A freshly opened slides file auto-opens the Outline once. Slide-ness is
@@ -4442,47 +4448,33 @@ function maybeAutoOpenSlidesOutline(paneId: string, tabId: string): void {
   setTabOutlineOpen(t, true);
 }
 
-/// Once a fresh open finishes streaming, settle the caret and pull focus into
-/// the editor:
-///   - an explicit top-open (landAtTop, e.g. `cs open <file>`) issues a caret
-///     command at the document start so the editor re-claims focus once the
-///     content lands. An empty new file otherwise never grabs focus: the
-///     editor's own caret-restore bails on a zero-length doc.
-///   - an implicit open (a link / mention / reopen of a closed file) lands the
-///     per-file SAVED caret, and only while the caret is still parked at top,
-///     so it never overrides a caret the user moved while the file streamed in.
-///   - an open-at-selection (initialSelection) set its caret at open time and
-///     is skipped here.
-/// None of these lands once a caret command was sent to the tab while the
-/// file read (`openCaretClaims`), as another open of the tab at a selection
-/// sends one: that request is newer than this open's.
-/// Running AFTER the load lands on the FULL doc (the large-file park), never
-/// clamped to a partial stream.
-function restoreSavedCaretAfterLoad(
+/// Once a fresh explicit top-open (landAtTop, e.g. `cs open <file>`) finishes
+/// streaming, issue a caret command at the document start so the editor
+/// re-claims focus once the content lands. An empty new file otherwise never
+/// grabs focus: the editor's own caret-restore bails on a zero-length doc.
+/// Nothing lands once a caret command was sent to the tab while the file read
+/// (`openCaretClaims`), as another open of the tab at a selection sends one:
+/// that request is newer than this open's.
+///
+/// Any other open set its caret at open time (an open-at-selection's, or the
+/// file's remembered caret), so the editor mounts on it and opens with it in
+/// the middle of the view. A command here would move a mounted editor's
+/// caret and scroll it only as far as the edge of the view.
+function landAtTopAfterLoad(
   paneId: string,
   tabId: string,
-  path: string,
   opts: OpenFileOptions,
   claim: symbol,
 ): void {
   if (openCaretClaims.get(tabId) !== claim) return;
   openCaretClaims.delete(tabId);
-  if (opts.initialSelection) return;
+  if (!opts.landAtTop) return;
   const node = layout.nodes[paneId];
   if (!node || node.kind !== "leaf") return;
   const found = findTabInPane(node, tabId);
   const t = found?.tab.kind === "file" ? found.tab : undefined;
   if (!t || t.error || t.fileMissing) return;
-  // Explicit top-open: re-claim focus at the doc start regardless of any
-  // saved caret (so this never consults readCaret).
-  if (opts.landAtTop) {
-    issueCaretCommand(t, 0, 0);
-    return;
-  }
-  const saved = readCaret(path);
-  if (!saved) return;
-  if (t.caret && (t.caret.from !== 0 || t.caret.to !== 0)) return;
-  issueCaretCommand(t, saved.from, saved.to);
+  issueCaretCommand(t, 0, 0);
 }
 
 export function openInActivePane(
@@ -7013,9 +7005,9 @@ export function toggleActiveFileTabMode(): void {
 export function setTabCaret(tab: FileTab, from: number, to: number): void {
   tab.caret = { from, to };
   // Persist the caret per file (debounced) so a later reopen lands here.
-  // Skip while the file is still streaming: the editor parks at {0,0} during
-  // load, and recording that would clobber the saved offset before the
-  // post-load restore reads it back.
+  // Skip while the file is still streaming: an editor mounted before its
+  // text parks at {0,0}, and recording that would replace the file's
+  // remembered caret with its start.
   if (!tab.loading) recordCaret(tab.path, from, to);
 }
 /// Imperatively command a mounted editor to (re)place its caret. A

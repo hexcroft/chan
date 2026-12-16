@@ -105,6 +105,7 @@ import { queueOf } from "../state/replica/replica";
 import { resetSceneSyncForTests, sceneSessionFor } from "../state/sceneSync.svelte";
 import { refreshWorkspace, teardown } from "../state/store.svelte";
 import { configureTabDocs, resetTabDocsForTests, retireTabDoc, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
+import { workspace } from "../state/workspace.svelte";
 import {
   cancelPaneMode,
   clearRecentlyClosedTabsForTest,
@@ -560,14 +561,40 @@ describe("the scroll at a mount", () => {
     });
   });
 
-  test.each(modes)("a legacy mount in %s mode scrolls nothing to the middle of the view", async (mode) => {
+  /// Leaves `at` in the caret index as the caret `path` was left at, the
+  /// way `state/caretIndex.ts` keeps it: by workspace root and path.
+  function remember(path: string, at: number): void {
+    localStorage.setItem(`chan:caret-index:${workspace.info!.root}:${path}`, JSON.stringify({ from: at, to: at, updatedAt: Date.now(), path }));
+  }
+
+  // An implicit open (Search's path row, a link, a reopen) lands the caret
+  // the file was left at. The editor opens on it with the caret in the
+  // middle of the view, as a mount at any caret does; it is not mounted at
+  // the top and then scrolled the least distance that shows the caret,
+  // which puts a caret below the first screen on the view's bottom edge.
+  const arms = (["on", "off"] as const).flatMap((flag) => modes.map((mode) => [flag, mode] as const));
+  test.each(arms)("with the flag %s, an implicit open in %s mode of a file with a remembered caret opens the editor there, scrolled to the middle of the view and nowhere else, with the focus", async (flag, mode) => {
+    if (flag === "off") localStorage.removeItem("chan.replica");
+    remember(PATH, 17);
+    const scroll = vi.spyOn(EditorView, "scrollIntoView");
+    const target = await mountLayout();
+    const id = await open(PATH, { mode });
+    await frames();
+    const view = onlyView(target);
+
+    expect({ hub: isHub(id), head: view.state.selection.main.head, scrolls: scroll.mock.calls, command: live(id).caretCommand ?? null, focus: view.hasFocus }).toEqual({
+      hub: flag === "on", head: 17, scrolls: [[17, { y: "center" }]], command: null, focus: true,
+    });
+  });
+
+  test.each(modes)("a legacy mount in %s mode places its caret in the middle of the view once its text is in", async (mode) => {
     const scroll = vi.spyOn(EditorView, "scrollIntoView");
     const target = await mountLayout();
     capNextRead(8);
     const id = await open(PATH, { mode, initialSelection: { from: 17, to: 17 } });
 
-    expect({ doc: tabDocFor(id), head: onlyView(target).state.selection.main.head, centered: centered(scroll) }).toEqual({
-      doc: "legacy", head: 17, centered: [],
+    expect({ doc: tabDocFor(id), head: onlyView(target).state.selection.main.head, scrolls: scroll.mock.calls }).toEqual({
+      doc: "legacy", head: 17, scrolls: [[17, { y: "center" }]],
     });
   });
 });

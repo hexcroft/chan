@@ -465,9 +465,11 @@
     const target = caretPending ?? { from: 0, to: 0 };
     const from = Math.min(Math.max(0, target.from), lim);
     const to = Math.min(Math.max(0, target.to), lim);
+    // A mount's first caret goes to the middle of the view, as a seeded
+    // mount's does (Wysiwyg.svelte).
     view.dispatch({
       selection: { anchor: from, head: to },
-      effects: EditorView.scrollIntoView(from, { y: "nearest" }),
+      effects: EditorView.scrollIntoView(from, { y: "center" }),
     });
     caretRestored = true;
     caretPending = null;

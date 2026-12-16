@@ -994,27 +994,32 @@ describe("tab close confirmation", () => {
       expect(recordCaret).not.toHaveBeenCalled();
     });
 
-    test("an implicit fresh open restores the saved caret after load", async () => {
+    test("an implicit fresh open holds the saved caret while its file reads, so the editor mounts on it, and sends no caret command", async () => {
       vi.mocked(readCaret).mockReturnValueOnce({ from: 4, to: 6 });
-      vi.spyOn(api, "readStream").mockResolvedValue({
-        path: "notes/b.md",
-        content: "abcdefghij",
-        mtime: 1,
-        mtime_ns: "1",
-        writable: true,
-      });
+      let answer!: (response: Awaited<ReturnType<typeof api.readStream>>) => void;
+      vi.spyOn(api, "readStream").mockReturnValue(new Promise((resolve) => {
+        answer = resolve;
+      }));
       const pane = resetLayout([]);
-      await openInPane(pane.id, "notes/b.md", {});
+      const opening = openInPane(pane.id, "notes/b.md", {});
+      const reading = activePane().tabs[0];
+      if (reading?.kind !== "file") throw new Error("expected a file tab");
+      const during = { loading: reading.loading, caret: reading.caret ?? null };
+      answer({ path: "notes/b.md", content: "abcdefghij", mtime: 1, mtime_ns: "1", writable: true });
+      await opening;
       const t = activePane().tabs[0];
-      expect(t?.kind).toBe("file");
-      if (t?.kind !== "file") return;
-      expect(t.caretCommand).toEqual({ from: 4, to: 6 });
+      if (t?.kind !== "file") throw new Error("expected a file tab");
+      expect({ during, caret: t.caret, command: t.caretCommand ?? null }).toEqual({
+        during: { loading: true, caret: { from: 4, to: 6 } },
+        caret: { from: 4, to: 6 },
+        command: null,
+      });
     });
 
     test("an explicit landAtTop open ignores the saved caret and lands at top", async () => {
-      // restoreSavedCaretAfterLoad handles landAtTop before consulting
-      // readCaret, so the saved caret never overrides the explicit top, and it
-      // issues a caret command so the editor re-claims focus after the load.
+      // An explicit top-open never reads the caret index, so the saved caret
+      // never overrides the explicit top, and it issues a caret command so
+      // the editor re-claims focus after the load.
       vi.mocked(readCaret).mockClear();
       vi.spyOn(api, "readStream").mockResolvedValue({
         path: "notes/c.md",
