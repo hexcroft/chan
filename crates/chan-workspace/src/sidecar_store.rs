@@ -95,8 +95,9 @@ pub enum CopyAside {
     /// The verified copy is made, at the store-relative name answered.
     Done(String),
     /// The copy looked at its source's own name, under the directories its
-    /// walk opened, and nothing was there, or a directory on the way to it
-    /// is absent: there is nothing to preserve, and nothing was made.
+    /// walk opened, and nothing was there or the file system refuses the
+    /// name as too long, or a directory on the way to it is absent: there
+    /// is nothing to preserve, and nothing was made.
     SourceAbsent,
     /// It is known that nothing of the copy reached the store, and its
     /// source was not found absent: the source is not preserved.
@@ -462,6 +463,19 @@ fn split_leaf(path: &Path) -> Result<(Vec<&OsStr>, &OsStr)> {
     Ok((names, leaf))
 }
 
+/// Whether a look at a file's own name that failed with `error` found that
+/// the name holds no file: nothing has it, or the file system refuses it as
+/// a name (`ErrorKind::InvalidFilename`, as a name longer than it takes),
+/// and a name it refuses holds no file and can hold none. Only a file's own
+/// name is judged so; a directory on the way whose name is refused is an
+/// error, as is every other failure of a look.
+fn holds_no_file(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidFilename
+    )
+}
+
 /// The refusal of a walk at the store-relative path `rel`, which holds an
 /// entry of `kind` where a directory should be.
 fn not_a_directory(kind: &str, rel: &str) -> ChanError {
@@ -477,7 +491,8 @@ fn not_a_directory(kind: &str, rel: &str) -> ChanError {
 #[derive(Debug, PartialEq, Eq)]
 pub enum StrictRead {
     /// Nothing is at the name: a directory on the way is absent, or the name
-    /// is, under a directory that was opened.
+    /// is, under a directory that was opened, or the file system refuses the
+    /// name itself as too long, which holds no file.
     Absent,
     /// The name holds something other than a regular file, of the kind named
     /// (`directory`, `symlink`, `fifo`, ...): it was not followed, moved or
@@ -623,8 +638,8 @@ fn open_to_read(parent: &Dir, leaf: &OsStr) -> io::Result<Option<cap_std::fs::Fi
 /// read opens one: the name looked at without following it, then opened
 /// without following a link and without blocking on a special file, and the
 /// handle checked to be a regular file. `Ok(None)` is a name the look or
-/// the open found absent; anything else at it is `ChanError::SpecialFile`,
-/// left where it is.
+/// the open found holding no file ([`holds_no_file`]); anything else at it
+/// is `ChanError::SpecialFile`, left where it is.
 fn open_regular(parent: &Dir, leaf: &OsStr, rel: &str) -> Result<Option<cap_std::fs::File>> {
     let special = |kind: &str| ChanError::SpecialFile {
         kind: kind.to_string(),
@@ -636,7 +651,7 @@ fn open_regular(parent: &Dir, leaf: &OsStr, rel: &str) -> Result<Option<cap_std:
     match parent.symlink_metadata(leaf) {
         Ok(looked) if looked.is_file() && !looked.file_type().is_symlink() => {}
         Ok(looked) => return Err(special(describe_cap_file_kind(&looked.file_type()))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if holds_no_file(&error) => return Ok(None),
         Err(error) => return Err(failed(error)),
     }
     let file = match open_to_read(parent, leaf) {
@@ -1159,7 +1174,10 @@ impl SidecarStore {
 
     /// Read the whole of one file of the store, at most `max_bytes` of it,
     /// telling apart what is at its name ([`StrictRead`]); every other
-    /// failure is the error, never an absence.
+    /// failure is the error, never an absence. A file's own name that the
+    /// file system refuses as too long (`ErrorKind::InvalidFilename`) holds
+    /// no file and is absent; such a name of a directory on the way is the
+    /// error.
     ///
     /// The file's directory is reached by the walk that follows no link. The
     /// name is looked at without following it, before anything is opened,
@@ -1178,11 +1196,12 @@ impl SidecarStore {
         let failed = |error: io::Error| {
             ChanError::io_with_context(error, format!("reading sidecar record {rel}"))
         };
-        let looked = match parent.symlink_metadata(leaf) {
-            Ok(looked) => looked,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(StrictRead::Absent),
-            Err(error) => return Err(failed(error)),
-        };
+        let looked =
+            match reach!(self.root(), rel, ReadLook).and_then(|()| parent.symlink_metadata(leaf)) {
+                Ok(looked) => looked,
+                Err(error) if holds_no_file(&error) => return Ok(StrictRead::Absent),
+                Err(error) => return Err(failed(error)),
+            };
         if !looked.is_file() || looked.file_type().is_symlink() {
             return Ok(StrictRead::NotRegular(describe_cap_file_kind(
                 &looked.file_type(),
@@ -1407,7 +1426,9 @@ impl SidecarStore {
         let (dirs, leaf) = split_leaf(path)?;
         let (parent, dir_rel) = self.walk_making(&dirs)?;
         match parent.symlink_metadata(leaf) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // A name the file system refuses holds nothing to remove, and
+            // the create answers that refusal itself.
+            Err(error) if holds_no_file(&error) => {}
             Err(error) => {
                 return Err(ChanError::io_with_context(
                     error,
@@ -1428,10 +1449,11 @@ impl SidecarStore {
     /// answering what is known of it. The file's directory is reached by the
     /// walk that follows no link.
     ///
-    /// `Done`: the unlink succeeded, or the name was already absent, and
-    /// then the sync of the name's directory returned success. A removal
-    /// always syncs, an absent name included; where a directory on the way
-    /// is absent too, it syncs the deepest one that exists.
+    /// `Done`: the unlink succeeded, or the name was already absent, or the
+    /// file system refuses it as too long and so it holds nothing, and then
+    /// the sync of the name's directory returned success. A removal always
+    /// syncs, an absent name included; where a directory on the way is
+    /// absent too, it syncs the deepest one that exists.
     ///
     /// `NotDone`: nothing was removed. The name holds something other than a
     /// regular file, which is refused and left; the walk refused a component
@@ -1472,9 +1494,7 @@ impl SidecarStore {
                     path: PathBuf::from(rel),
                 })
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return self.sync_removal(parent, dir_rel)
-            }
+            Err(error) if holds_no_file(&error) => return self.sync_removal(parent, dir_rel),
             Err(error) => return Outcome::NotDone(failed(error, "looking at")),
         }
         match reach!(self.root(), rel, Unlink).and_then(|()| parent.remove_file(leaf)) {
@@ -1546,7 +1566,8 @@ impl SidecarStore {
     ///
     /// `Done`: all of it returned success. `SourceAbsent`: the look at the
     /// source's own name, or the open after it, found nothing there, or the
-    /// walk found a directory on the way absent; nothing was made, and this
+    /// file system refuses that name as too long, or the walk found a
+    /// directory on the way absent; nothing was made, and this
     /// is the only answer that says the source needs no copy. `NotDone`:
     /// any other failure before an exclusive create succeeded, the making
     /// walk's and the create's own included, whatever their error's kind;
@@ -1845,6 +1866,9 @@ pub mod stages {
         /// the walk found or made in it, named by the directory synced: the
         /// empty path is the store's root.
         WalkSync,
+        /// A strict read's look at its file's own name, before anything is
+        /// opened, named by the file. A failure here is the look's own.
+        ReadLook,
         /// A strict read's open of its file, named by the file.
         ReadOpen,
         /// A strict read's end, every byte read and the name not yet looked
@@ -2065,6 +2089,48 @@ mod tests {
             Err(ChanError::SpecialFile { .. })
         ));
         assert!(store.read_strict("../outside.json", 1024).is_err());
+    }
+
+    /// A name the file system refuses as too long holds no file and can hold
+    /// none: a strict read finds it absent, its removal has nothing to
+    /// remove and is done, a copy of it finds its source absent, and a
+    /// creation at it is not done. A directory on the way with such a name
+    /// is an error, never an absence.
+    #[test]
+    fn a_name_too_long_for_the_file_system_holds_no_file() {
+        let (dir, store) = store();
+        write(&store, "v1/documents/a.md.json", b"{}");
+        let long = format!("v1/documents/{}.journal", "n".repeat(248));
+        let looked = std::fs::symlink_metadata(dir.path().join("records").join(&long));
+        assert!(
+            matches!(&looked, Err(error) if error.kind() == io::ErrorKind::InvalidFilename),
+            "{looked:?}"
+        );
+        let read = store.read_strict(&long, 1024);
+        assert!(
+            matches!(read, Ok(StrictRead::Absent)),
+            "a strict read finds it absent: {read:?}"
+        );
+        let removed = store.remove_reported(&long);
+        assert!(
+            matches!(removed, Outcome::Done(())),
+            "its removal is done: {removed:?}"
+        );
+        let copied = store.copy_aside(&long, "unusable/documents/a.md.journal");
+        assert!(
+            matches!(copied, CopyAside::SourceAbsent),
+            "a copy finds its source absent: {copied:?}"
+        );
+        let created = store.create_exclusive(&long, b"journal");
+        assert!(matches!(created, Outcome::NotDone(_)), "{created:?}");
+
+        let deep = format!("v1/{}/a.md.journal", "d".repeat(256));
+        let read = store.read_strict(&deep, 1024);
+        assert!(read.is_err(), "{read:?}");
+        let removed = store.remove_reported(&deep);
+        assert!(matches!(removed, Outcome::NotDone(_)), "{removed:?}");
+        let copied = store.copy_aside(&deep, "unusable/documents/a.md.journal");
+        assert!(matches!(copied, CopyAside::NotDone(_)), "{copied:?}");
     }
 
     /// A symbolic link, a directory and a FIFO at a file's name are not

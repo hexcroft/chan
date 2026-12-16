@@ -2310,6 +2310,128 @@ mod tests {
         );
     }
 
+    /// A document path whose last name is `len` bytes.
+    fn named_by(len: usize) -> String {
+        format!("{}.md", "n".repeat(len - 3))
+    }
+
+    /// Write a dirty record of `path` as an older release wrote it, naming
+    /// no journal.
+    fn write_older(workspace: &Workspace, path: &str) {
+        let bytes = format!(
+            r#"{{"format":1,"kind":"document","path":"{path}","authority":"local","authority_version":2,"write_budget":1024,"flushed_mtime_ns":null,"baseline":{{"content":"disk","content_hash":14574953958323751556,"mtime_ns":null,"authority_version":1}},"lifecycle":{{"state":"dirty"}}}}"#
+        );
+        workspace
+            .editor_sessions()
+            .unwrap()
+            .write_atomic_stream(
+                &recovery_path(RecoveryKind::Document, path).unwrap(),
+                AtomicWriteKind::Bytes,
+                |sink| sink.write_chunk(bytes.as_bytes()),
+            )
+            .unwrap();
+    }
+
+    /// A record an older release wrote, naming no journal, loads where its
+    /// journal's name is longer than the file system takes and its own name
+    /// is not: a name the file system refuses as too long holds no journal.
+    #[test]
+    fn a_record_an_older_release_wrote_loads_where_its_journals_name_is_too_long() {
+        let (_config, _root, workspace) = fixture();
+        for len in [247, 248, 250] {
+            let path = named_by(len);
+            write_older(&workspace, &path);
+            let journal = workspace
+                .paths()
+                .editor_sessions
+                .join(journal_path(&path).unwrap());
+            let looked = std::fs::symlink_metadata(&journal).map(|_| ());
+            let refused = if len > 247 {
+                io::ErrorKind::InvalidFilename
+            } else {
+                io::ErrorKind::NotFound
+            };
+            assert!(
+                matches!(&looked, Err(error) if error.kind() == refused),
+                "{len}: {looked:?}"
+            );
+            let loaded = load(&workspace, RecoveryKind::Document, &path);
+            assert!(
+                matches!(
+                    &loaded,
+                    Ok(Load { record: Some(record), head: None, .. })
+                        if record.authority.content == "local" && record.journal.is_none()
+                ),
+                "{len}: the record loads: {loaded:?}"
+            );
+        }
+    }
+
+    /// Where a document's journal's name is longer than the file system
+    /// takes, the journal's removal and the pair's are `Done` and leave
+    /// nothing, and a creation of the journal is `NotDone`, so its writer
+    /// keeps a whole record instead.
+    #[test]
+    fn a_journal_name_too_long_for_the_file_system_removes_as_done_and_creates_nothing() {
+        let (_config, _root, workspace) = fixture();
+        let path = named_by(248);
+        write_older(&workspace, &path);
+        let store = workspace.editor_sessions().unwrap();
+        let made = store.create_exclusive(&journal_path(&path).unwrap(), b"journal");
+        assert!(matches!(made, Outcome::NotDone(_)), "{made:?}");
+        let removed = remove_document_journal(&workspace, &path);
+        assert!(
+            matches!(removed, Outcome::Done(())),
+            "the journal's removal is done: {removed:?}"
+        );
+        let removed = remove_pair(&workspace, &path);
+        assert!(
+            matches!(removed, Outcome::Done(())),
+            "the pair's removal is done: {removed:?}"
+        );
+        let documents = workspace.paths().editor_sessions.join("v1/documents");
+        assert_eq!(
+            std::fs::read_dir(&documents).unwrap().count(),
+            0,
+            "nothing is left"
+        );
+    }
+
+    /// A permission error at the look of a document's journal's name
+    /// refuses the load and leaves the record, whatever the name's length:
+    /// only a name the file system refuses as too long holds no journal.
+    #[test]
+    fn a_permission_error_at_a_journals_name_refuses_the_load() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let (_config, _root, workspace) = fixture();
+        for len in [247, 248] {
+            let path = named_by(len);
+            write_older(&workspace, &path);
+            let root = workspace.editor_sessions().unwrap().root().to_path_buf();
+            let journal = journal_path(&path).unwrap();
+            let fired = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&fired);
+            let guard = stages::observe(move |at, rel, stage| {
+                if at == root.as_path() && rel == journal && stage == Stage::ReadLook {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            });
+            let refused = load(&workspace, RecoveryKind::Document, &path);
+            drop(guard);
+            assert!(fired.load(Ordering::SeqCst) > 0, "{len}: the hook fired");
+            assert!(refused.is_err(), "{len}: the load is refused: {refused:?}");
+            let record = workspace
+                .paths()
+                .editor_sessions
+                .join(recovery_path(RecoveryKind::Document, &path).unwrap());
+            assert!(record.is_file(), "{len}: the record stays");
+        }
+    }
+
     /// A document's record with a journal id and an intent writes both and
     /// reads them back; a drawing's record is written without either, and
     /// one that would carry a journal is refused.
