@@ -17,15 +17,16 @@
 //! see.
 //!
 //! A layer that must tell another party what reached the disk creates,
-//! appends to and removes a file through the store's durable operations,
-//! each of which answers an [`Outcome`], and reads one back with
-//! [`SidecarStore::read_strict`]. Each reaches its file's directory by a walk
+//! appends to, removes and sets aside a file through the store's durable
+//! operations, each of which answers an [`Outcome`], and reads one back with
+//! [`SidecarStore::read_strict`]. A file is set aside by a verified copy
+//! that leaves its source ([`SidecarStore::copy_aside`]). Each reaches its file's directory by a walk
 //! from the store's root that follows no link, one directory at a time, and
 //! a creation makes the directories it needs one at a time, syncing each in
 //! its parent.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -237,6 +238,12 @@ pub struct SidecarStore {
     /// makes again after something else removed it is synced in its parent
     /// whatever this set says.
     anchored: Mutex<HashSet<String>>,
+    /// Every copy this store made that was `Done`
+    /// ([`copy_aside`](Self::copy_aside)), for its own life: the only
+    /// proof that a file at a live name is preserved. A file found at a
+    /// copy's name by anyone else proves nothing, since its bytes may be in
+    /// the page cache alone.
+    copies: Mutex<Vec<Copied>>,
 }
 
 /// What one component of a walk found at its name, looked at without
@@ -458,6 +465,240 @@ fn open_to_read(parent: &Dir, leaf: &OsStr) -> io::Result<Option<cap_std::fs::Fi
     parent.open_with(leaf, &options).map(Some)
 }
 
+/// Open the regular file `leaf` names in `parent` to read it, as the strict
+/// read opens one: the name looked at without following it, then opened
+/// without following a link and without blocking on a special file, and the
+/// handle checked to be a regular file. An absent name is
+/// `ChanError::NotFound`; anything else at it is `ChanError::SpecialFile`,
+/// left where it is.
+fn open_regular(parent: &Dir, leaf: &OsStr, rel: &str) -> Result<cap_std::fs::File> {
+    let absent = || ChanError::NotFound(format!("sidecar record {rel}"));
+    let special = |kind: &str| ChanError::SpecialFile {
+        kind: kind.to_string(),
+        path: PathBuf::from(rel),
+    };
+    let failed = |error: io::Error| {
+        ChanError::io_with_context(error, format!("opening sidecar record {rel}"))
+    };
+    match parent.symlink_metadata(leaf) {
+        Ok(looked) if looked.is_file() && !looked.file_type().is_symlink() => {}
+        Ok(looked) => return Err(special(describe_cap_file_kind(&looked.file_type()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(absent()),
+        Err(error) => return Err(failed(error)),
+    }
+    let file = match open_to_read(parent, leaf) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Err(special("symlink")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(absent()),
+        Err(error) => return Err(failed(error)),
+    };
+    let opened = file.metadata().map_err(failed)?;
+    if !opened.is_file() || opened.file_type().is_symlink() {
+        return Err(special(describe_cap_file_kind(&opened.file_type())));
+    }
+    Ok(file)
+}
+
+/// The bytes a copy reads, hashes and writes at a time.
+const COPY_CHUNK: usize = 64 * 1024;
+
+/// How many names a copy tries, `to` and then `to~2` up to `to~N`, before
+/// it refuses, so a file system that answers every create with "exists"
+/// cannot hold the call.
+const COPY_NAMES_MAX: u32 = 10_000;
+
+/// What a stat of an open file says moves when the file is written: its
+/// length, its modification time and its change time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Marks {
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+/// The [`Marks`] of the open file `file`, read through the handle itself
+/// (`fstat`), the times with their nanoseconds.
+#[cfg(unix)]
+fn marks_of(file: &cap_std::fs::File) -> io::Result<Marks> {
+    use cap_std::fs::MetadataExt as _;
+    let meta = file.metadata()?;
+    Ok(Marks {
+        len: meta.len(),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+    })
+}
+
+/// The [`Marks`] of the open file `file`, read through the handle itself:
+/// its size, and the last write and change times of its basic information,
+/// in 100 ns ticks.
+#[cfg(windows)]
+fn marks_of(file: &cap_std::fs::File) -> io::Result<Marks> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+    let len = file.metadata()?.len();
+    let size = u32::try_from(std::mem::size_of::<FILE_BASIC_INFO>()).map_err(io::Error::other)?;
+    // SAFETY: an all-zero `FILE_BASIC_INFO` is a valid value of the
+    // plain-data struct the call fills.
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle stays open for the borrow of `file`, and `info` is
+    // writable for `size` bytes, the size of the class asked for.
+    let filled = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size,
+        )
+    };
+    if filled == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Marks {
+        len,
+        modified: (info.LastWriteTime, 0),
+        changed: (info.ChangeTime, 0),
+    })
+}
+
+/// Any other target reads no change time, so no copy can tell its source
+/// was not written while it was read.
+#[cfg(not(any(unix, windows)))]
+fn marks_of(file: &cap_std::fs::File) -> io::Result<Marks> {
+    let _ = file;
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "this platform reads no change time of a file",
+    ))
+}
+
+/// A run of bytes as a copy knows it: how many, and their SHA-256.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Content {
+    len: u64,
+    sha256: [u8; 32],
+}
+
+/// Read `file` from where it is to its end through `buf`, handing each chunk
+/// to `each` before the next read, and answer what was read.
+fn stream_hashed(
+    file: &mut impl io::Read,
+    buf: &mut [u8],
+    mut each: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<Content> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    let mut len = 0u64;
+    loop {
+        let read = match file.read(buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let chunk = &buf[..read];
+        hasher.update(chunk);
+        len = len.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        each(chunk)?;
+    }
+    Ok(Content {
+        len,
+        sha256: hasher.finalize().into(),
+    })
+}
+
+/// A copy a store made that was `Done`: of which file, at which name, of
+/// what bytes, and the copy as a look at its name saw it when its read-back
+/// ended.
+#[derive(Clone, Debug)]
+struct Copied {
+    from: String,
+    to: String,
+    content: Content,
+    file: file_identity::FileId,
+}
+
+/// The file a copy reads: its store-relative name, its handle and the
+/// handle's stat as the copy began.
+struct Source<'a> {
+    rel: &'a str,
+    file: cap_std::fs::File,
+    first: Marks,
+}
+
+/// The file a copy created: its directory, its store-relative name, its leaf
+/// and the node its handle created.
+struct Made {
+    parent: Arc<Dir>,
+    rel: String,
+    name: OsString,
+    node: file_identity::NodeId,
+}
+
+impl Made {
+    /// Remove the file after an attempt that failed, but only while its name
+    /// still holds the node the attempt created, so another writer's file
+    /// put there is never removed. The removal is not synced: after a crash
+    /// the file may be back, as after a kill, and a file this cannot remove
+    /// stays; either is listed like every file of its directory.
+    fn discard(&self) {
+        match file_identity::file_at(&self.parent, &self.name) {
+            Ok(Some(now)) if now.node() == self.node => {
+                if let Err(error) = self.parent.remove_file(&self.name) {
+                    tracing::warn!(copy = self.rel, %error, "the file of a failed copy cannot be removed");
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                tracing::warn!(
+                    copy = self.rel,
+                    "the name of a failed copy holds another file, left"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(copy = self.rel, %error, "the file of a failed copy cannot be looked at, left");
+            }
+        }
+    }
+}
+
+/// Read the copy `made` back through a new open of its name, as the strict
+/// read opens one: it must be the file the copy created, hold `content`, and
+/// be at its name, unchanged, from before the read to its end. Answers the
+/// copy as the last look saw it.
+fn read_back(made: &Made, content: Content, buf: &mut [u8]) -> Result<file_identity::FileId> {
+    let rel = made.rel.as_str();
+    let failed = |error: io::Error| {
+        ChanError::io_with_context(error, format!("reading back the copy {rel}"))
+    };
+    let other = || ChanError::Io(format!("the name of the copy {rel} holds another file"));
+    let mut file = open_regular(&made.parent, &made.name, rel)?;
+    if file_identity::node_of(&file).map_err(failed)? != made.node {
+        return Err(other());
+    }
+    let look = || match file_identity::file_at(&made.parent, &made.name) {
+        Ok(Some(now)) if now.node() == made.node => Ok(now),
+        Ok(_) => Err(other()),
+        Err(error) => Err(failed(error)),
+    };
+    let before = look()?;
+    let read = stream_hashed(&mut file, buf, |_| Ok(())).map_err(failed)?;
+    if read != content {
+        return Err(ChanError::Io(format!(
+            "the copy {rel} does not hold the bytes copied"
+        )));
+    }
+    let after = look()?;
+    if after != before {
+        return Err(ChanError::Io(format!(
+            "the copy {rel} changed while it was read back"
+        )));
+    }
+    Ok(after)
+}
+
 /// What a listing of a directory of the store found.
 #[derive(Debug, Default)]
 pub struct SidecarListing {
@@ -480,6 +721,7 @@ impl SidecarStore {
         Ok(Self {
             fs: RootedFs::open(dir, transfer_max_bytes)?,
             anchored: Mutex::default(),
+            copies: Mutex::default(),
         })
     }
 
@@ -501,6 +743,7 @@ impl SidecarStore {
         Ok(Some(Self {
             fs: RootedFs::open(dir, 0)?,
             anchored: Mutex::default(),
+            copies: Mutex::default(),
         }))
     }
 
@@ -960,6 +1203,263 @@ impl SidecarStore {
         self.remove_reported(rel).into_result()
     }
 
+    /// Set the regular file `from` names aside by a verified copy at `to`,
+    /// leaving `from` where it is, and answer the store-relative name the
+    /// copy has. A caller that sets a file aside removes `from` afterwards,
+    /// by [`remove_reported`](Self::remove_reported), and only once this is
+    /// `Done`.
+    ///
+    /// The source is reached by the walk that follows no link and opened as
+    /// [`read_strict`](Self::read_strict) opens a file. Its bytes are
+    /// streamed, never held whole, with no bound on their size. The copy
+    /// takes the first free name of `to`, `to~2`, `to~3` and so on, each
+    /// tried by an exclusive create relative to its directory's handle once
+    /// the making walk has anchored the directories on the way, so a name
+    /// that holds anything is skipped, never opened, replaced or taken for
+    /// the copy. In this order: the source's stat is taken through its
+    /// handle; its bytes are streamed into the new file and hashed
+    /// (SHA-256); the stat is taken again through the same handle and must
+    /// equal the first in length, modification time and change time, and
+    /// the bytes streamed must be that length, else the source was written
+    /// during the copy; the file is synced, then its directory; then the
+    /// copy is read back through a new open of its name, which must be the
+    /// file the create made, hold the same length and hash, and still be at
+    /// its name, unchanged, when the read ends.
+    ///
+    /// The store remembers each copy of its own that was `Done`. A call
+    /// whose source holds, unwritten while it is hashed, exactly the bytes
+    /// of such a copy of the same `from`, whose name still holds that very
+    /// file unchanged, answers `Done` with that name and copies nothing. A
+    /// file merely found at a name, whatever it holds, proves nothing: its
+    /// bytes may be in the page cache alone.
+    ///
+    /// `Done`: all of it returned success. `NotDone`: the failure came
+    /// before an exclusive create succeeded; an absent source is
+    /// `ChanError::NotFound`, and anything but a regular file at its name is
+    /// `ChanError::SpecialFile`, left where it is. `Unknown`: anything else.
+    /// An attempt that fails after its create removes the file it made, but
+    /// only while the name still holds the node its handle created.
+    pub fn copy_aside(&self, from: &str, to: &str) -> Outcome<String> {
+        let (from_path, to_path) = match (fs_ops::validate_rel(from), fs_ops::validate_rel(to)) {
+            (Ok(from_path), Ok(to_path)) => (from_path, to_path),
+            (Err(error), _) | (_, Err(error)) => return Outcome::NotDone(error),
+        };
+        let mut file = match self.open_source(from, &from_path) {
+            Ok(file) => file,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let mut buf = vec![0; COPY_CHUNK];
+        if let Some(kept) = self.kept_copy(from, &mut file, &mut buf) {
+            return Outcome::Done(kept);
+        }
+        let first = match io::Seek::rewind(&mut file).and_then(|()| marks_of(&file)) {
+            Ok(first) => first,
+            Err(error) => {
+                return Outcome::NotDone(ChanError::io_with_context(
+                    error,
+                    format!("reading sidecar record {from}"),
+                ))
+            }
+        };
+        let source = Source {
+            rel: from,
+            file,
+            first,
+        };
+        self.copy_new(source, &to_path, &mut buf)
+    }
+
+    /// Open the regular file `from` names, at the validated `path`, for a
+    /// copy: its directory reached by the walk that follows no link, then
+    /// [`open_regular`]. A directory on the way that is absent is
+    /// `ChanError::NotFound`.
+    fn open_source(&self, from: &str, path: &Path) -> Result<cap_std::fs::File> {
+        let (dirs, leaf) = split_leaf(path)?;
+        match self.walk_existing(&dirs)? {
+            Reach::Whole { dir, .. } => open_regular(&dir, leaf, from),
+            Reach::Short { .. } => Err(ChanError::NotFound(format!("sidecar record {from}"))),
+        }
+    }
+
+    /// The name of a copy this store made of `from` that was `Done`, holds
+    /// exactly the bytes `file` holds and is still at its name, unchanged
+    /// since its read-back ended. The bytes are hashed through `file`, and
+    /// they count only when the file was not written while they were read.
+    /// `None` when there is no such copy or when it cannot be told, after
+    /// which the caller copies again.
+    fn kept_copy(
+        &self,
+        from: &str,
+        file: &mut cap_std::fs::File,
+        buf: &mut [u8],
+    ) -> Option<String> {
+        let first = marks_of(file).ok()?;
+        let candidates: Vec<Copied> = self
+            .copies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|copied| copied.from == from && copied.content.len == first.len)
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let content = stream_hashed(file, buf, |_| Ok(())).ok()?;
+        if content.len != first.len || marks_of(file).ok()? != first {
+            return None;
+        }
+        candidates
+            .into_iter()
+            .find(|copied| copied.content == content && self.still_holds(copied))
+            .map(|copied| copied.to)
+    }
+
+    /// Whether the name of `copied` holds, as a look that follows no link
+    /// sees it, the very file the copy made, unchanged since its read-back
+    /// ended: the same node, length, modification time and change time.
+    fn still_holds(&self, copied: &Copied) -> bool {
+        let Ok(path) = fs_ops::validate_rel(&copied.to) else {
+            return false;
+        };
+        let Ok((dirs, leaf)) = split_leaf(&path) else {
+            return false;
+        };
+        let Ok(Reach::Whole { dir, .. }) = self.walk_existing(&dirs) else {
+            return false;
+        };
+        matches!(file_identity::file_at(&dir, leaf), Ok(Some(now)) if now == copied.file)
+    }
+
+    /// Make a new copy of `source` at the first free name of the validated
+    /// `to`, as [`copy_aside`](Self::copy_aside) describes, and remember it
+    /// when it is `Done`.
+    fn copy_new(&self, mut source: Source<'_>, to: &Path, buf: &mut [u8]) -> Outcome<String> {
+        let created = split_leaf(to).and_then(|(dirs, leaf)| {
+            let (parent, dir_rel) = self.walk_making(&dirs)?;
+            let (rel, name, file) = self.create_free(&parent, &dir_rel, leaf)?;
+            Ok((parent, rel, name, file))
+        });
+        let (parent, rel, name, file) = match created {
+            Ok(created) => created,
+            Err(error) => return Outcome::NotDone(error),
+        };
+        let dest = cap_std::fs::File::from_std(file);
+        let node = match file_identity::node_of(&dest) {
+            Ok(node) => node,
+            // Without its node the file cannot be told from another
+            // writer's at its name, so it stays.
+            Err(error) => {
+                return Outcome::Unknown(ChanError::io_with_context(
+                    error,
+                    format!("looking at the copy {rel}"),
+                ))
+            }
+        };
+        let made = Made {
+            parent,
+            rel,
+            name,
+            node,
+        };
+        match self.fill_copy(&mut source, &made, dest, buf) {
+            Ok((content, file)) => {
+                self.copies
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Copied {
+                        from: source.rel.to_string(),
+                        to: made.rel.clone(),
+                        content,
+                        file,
+                    });
+                Outcome::Done(made.rel)
+            }
+            Err(error) => {
+                made.discard();
+                Outcome::Unknown(error)
+            }
+        }
+    }
+
+    /// Create, exclusively and without following a link, the first free
+    /// name of `leaf`, `leaf~2`, `leaf~3` and so on, in `parent`, the
+    /// store's directory at `dir_rel`. A name that holds anything fails its
+    /// create and is skipped. Answers the store-relative name, the leaf and
+    /// the new file's handle; an error means no file was created.
+    fn create_free(
+        &self,
+        parent: &Dir,
+        dir_rel: &str,
+        leaf: &OsStr,
+    ) -> Result<(String, OsString, std::fs::File)> {
+        for n in 1..=COPY_NAMES_MAX {
+            let mut name = leaf.to_os_string();
+            if n > 1 {
+                name.push(format!("~{n}"));
+            }
+            let rel = child_rel(dir_rel, &name);
+            match reach!(self.root(), &rel, CopyCreate).and_then(|()| create_new(parent, &name)) {
+                Ok(file) => return Ok((rel, name, file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(ChanError::io_with_context(
+                        error,
+                        format!("creating the copy {rel}"),
+                    ))
+                }
+            }
+        }
+        Err(ChanError::Io(format!(
+            "no free name for a copy at {}",
+            child_rel(dir_rel, leaf)
+        )))
+    }
+
+    /// The stages of a copy after its exclusive create made `made`, whose
+    /// handle `dest` is closed once the file is synced: stream, stat the
+    /// source again, sync the file and its directory, read back. Answers
+    /// what was copied and the copy as a look at its name saw it when the
+    /// read-back ended.
+    fn fill_copy(
+        &self,
+        source: &mut Source<'_>,
+        made: &Made,
+        mut dest: cap_std::fs::File,
+        buf: &mut [u8],
+    ) -> Result<(Content, file_identity::FileId)> {
+        let (from, rel) = (source.rel, made.rel.as_str());
+        let failed = |error: io::Error, doing: &str| {
+            ChanError::io_with_context(error, format!("{doing} the copy {rel} of {from}"))
+        };
+        let content = stream_hashed(&mut source.file, buf, |chunk| {
+            reach!(self.root(), rel, CopyWrite)?;
+            io::Write::write_all(&mut dest, chunk)
+        })
+        .map_err(|error| failed(error, "writing"))?;
+        let second = reach!(self.root(), from, CopySourceStat)
+            .and_then(|()| marks_of(&source.file))
+            .map_err(|error| failed(error, "taking the source's stat for"))?;
+        if second != source.first || content.len != source.first.len {
+            return Err(ChanError::Io(format!(
+                "sidecar record {from} was written while it was copied to {rel}"
+            )));
+        }
+        reach!(self.root(), rel, CopyFileSync)
+            .and_then(|()| dest.sync_all())
+            .map_err(|error| failed(error, "syncing"))?;
+        drop(dest);
+        reach!(self.root(), rel, CopyDirSync)
+            .map_err(ChanError::from)
+            .and_then(|()| fs_ops::sync_dir_handle(&made.parent))
+            .map_err(|error| {
+                ChanError::Io(format!("syncing the directory of the copy {rel}: {error}"))
+            })?;
+        reach!(self.root(), rel, CopyReadBack).map_err(|error| failed(error, "reading back"))?;
+        let file = read_back(made, content, buf)?;
+        Ok((content, file))
+    }
+
     /// Move one record to `to`, a name nothing in the store holds, creating
     /// its parent directories, and make the move durable in both
     /// directories. Anything but a regular file at `from` is refused and
@@ -1055,6 +1555,22 @@ pub mod stages {
         /// A removal's sync of a directory, named by the directory: the
         /// name's own, or the deepest that exists when that one is absent.
         UnlinkDirSync,
+        /// A copy's exclusive create, named by the name it tries: `to`,
+        /// then `to~2` and so on, each tried name a stage of its own.
+        CopyCreate,
+        /// A copy's write of one chunk of its source's bytes, named by the
+        /// copy. A failure here issues no write of that chunk.
+        CopyWrite,
+        /// A copy's second stat of its source, through the source's handle,
+        /// named by the source.
+        CopySourceStat,
+        /// A copy's sync of its file, named by the copy.
+        CopyFileSync,
+        /// A copy's sync of its file's directory, named by the copy.
+        CopyDirSync,
+        /// A copy's read-back of its file through a new open of its name,
+        /// named by the copy.
+        CopyReadBack,
     }
 
     type Observer = Arc<dyn Fn(&Path, &str, Stage) -> io::Result<()> + Send + Sync>;
@@ -1981,6 +2497,365 @@ mod tests {
         );
         assert!(store.move_record("v1/documents", "aside/v1").is_err());
         assert!(records.join("v1/documents").is_dir());
+    }
+
+    const FROM: &str = "v1/documents/a.md.json";
+    const TO: &str = "unusable/documents/a.md.json";
+
+    /// The name a copy at `TO` takes when `n - 1` names before it are taken.
+    fn numbered(n: u32) -> String {
+        format!("{TO}~{n}")
+    }
+
+    /// A copy aside of a record is done: the copy holds its bytes, the
+    /// record stays at its name, the directories on the way are anchored
+    /// before the create, and the file is synced before its directory and
+    /// before the read-back.
+    #[test]
+    fn a_copy_aside_anchors_its_directories_then_creates_syncs_and_reads_back() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        write(&store, FROM, b"record");
+        let (seen, _watching) = watch(&store, nothing);
+        assert_eq!(done(store.copy_aside(FROM, TO)), TO);
+        assert_eq!(
+            seen.take(),
+            vec![
+                at("unusable", Stage::WalkMkdir),
+                at("", Stage::WalkSync),
+                at("unusable/documents", Stage::WalkMkdir),
+                at("unusable", Stage::WalkSync),
+                at(TO, Stage::CopyCreate),
+                at(TO, Stage::CopyWrite),
+                at(FROM, Stage::CopySourceStat),
+                at(TO, Stage::CopyFileSync),
+                at(TO, Stage::CopyDirSync),
+                at(TO, Stage::CopyReadBack),
+            ]
+        );
+        assert_eq!(std::fs::read(records.join(TO)).unwrap(), b"record");
+        assert_eq!(std::fs::read(records.join(FROM)).unwrap(), b"record");
+    }
+
+    /// A copy whose read-back fails, or reads other bytes than were copied,
+    /// is unknown: the record stays at its name and the file the attempt
+    /// made is gone.
+    #[test]
+    fn a_copy_whose_read_back_fails_or_differs_is_unknown_and_leaves_no_file() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        write(&store, FROM, b"record");
+        for change in [false, true] {
+            let copy = records.join(TO);
+            let (seen, _watching) = watch(&store, move |rel, stage| {
+                if rel != TO || stage != Stage::CopyReadBack {
+                    return Ok(());
+                }
+                if change {
+                    std::fs::write(&copy, b"RECORD")
+                } else {
+                    Err(io::Error::other("injected failure"))
+                }
+            });
+            let copied = store.copy_aside(FROM, TO);
+            assert!(
+                matches!(copied, Outcome::Unknown(_)),
+                "{change}: {copied:?}"
+            );
+            assert!(seen.take().contains(&at(TO, Stage::CopyReadBack)));
+            assert_eq!(std::fs::read(records.join(FROM)).unwrap(), b"record");
+            assert!(!records.join(TO).exists(), "{change}");
+            assert!(store.list("unusable").unwrap().records.is_empty());
+        }
+    }
+
+    /// A record written during its copy, appended to or written again
+    /// shorter, is not copied: the attempt is unknown and removes the file
+    /// it made, and the record keeps what was written to it.
+    #[test]
+    fn a_copy_of_a_record_written_during_it_is_not_done() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        for rewrite in [false, true] {
+            write(&store, FROM, b"record");
+            let source = records.join(FROM);
+            let once = std::sync::atomic::AtomicBool::new(true);
+            let (seen, _watching) = watch(&store, move |_, stage| {
+                if stage != Stage::CopyWrite
+                    || !once.swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Ok(());
+                }
+                if rewrite {
+                    std::fs::write(&source, b"rec")
+                } else {
+                    let mut file = std::fs::OpenOptions::new().append(true).open(&source)?;
+                    io::Write::write_all(&mut file, b" and more")
+                }
+            });
+            let copied = store.copy_aside(FROM, TO);
+            assert!(
+                matches!(copied, Outcome::Unknown(_)),
+                "{rewrite}: {copied:?}"
+            );
+            assert!(seen.take().contains(&at(FROM, Stage::CopySourceStat)));
+            assert!(!records.join(TO).exists(), "{rewrite}");
+            let written: &[u8] = if rewrite { b"rec" } else { b"record and more" };
+            assert_eq!(std::fs::read(records.join(FROM)).unwrap(), written);
+        }
+    }
+
+    /// A file of the record's bytes found at the first free name is not
+    /// taken for its copy: the copy is made at the next name and answered,
+    /// every file found there is left as it was, and a second call answers
+    /// the copy the store made.
+    #[test]
+    fn a_copy_skips_a_found_file_of_its_bytes_and_answers_its_own() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        write(&store, FROM, b"record");
+        std::fs::create_dir_all(records.join("unusable/documents")).unwrap();
+        let (theirs, found) = (records.join(TO), records.join(numbered(2)));
+        std::fs::write(&theirs, b"theirs").unwrap();
+        std::fs::write(&found, b"record").unwrap();
+        let found_before = std::fs::symlink_metadata(&found).unwrap();
+        let untouched = || {
+            assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
+            assert_eq!(std::fs::read(&found).unwrap(), b"record");
+            let found_now = std::fs::symlink_metadata(&found).unwrap();
+            assert_eq!(
+                found_now.modified().unwrap(),
+                found_before.modified().unwrap()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                assert_eq!(found_now.ino(), found_before.ino());
+            }
+        };
+        let (seen, _watching) = watch(&store, nothing);
+        let copied = store.copy_aside(FROM, TO);
+        untouched();
+        assert_eq!(done(copied), numbered(3));
+        let creates: Vec<_> = seen
+            .take()
+            .into_iter()
+            .filter(|(_, stage)| *stage == Stage::CopyCreate)
+            .collect();
+        assert_eq!(
+            creates,
+            vec![
+                at(TO, Stage::CopyCreate),
+                at(&numbered(2), Stage::CopyCreate),
+                at(&numbered(3), Stage::CopyCreate),
+            ]
+        );
+        assert_eq!(std::fs::read(records.join(numbered(3))).unwrap(), b"record");
+        assert_eq!(done(store.copy_aside(FROM, TO)), numbered(3));
+        assert_eq!(seen.take(), Vec::new());
+        untouched();
+    }
+
+    /// A copy that fails at a write or at its file's sync is unknown and
+    /// removes the file it made, the record left at its name.
+    #[test]
+    fn a_copy_that_fails_after_its_create_removes_the_file_it_made() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        write(&store, FROM, b"record");
+        for stage in [Stage::CopyWrite, Stage::CopyFileSync] {
+            let (seen, _watching) = watch(&store, fail_at(TO, stage));
+            let copied = store.copy_aside(FROM, TO);
+            assert!(
+                matches!(copied, Outcome::Unknown(_)),
+                "{stage:?}: {copied:?}"
+            );
+            assert!(seen.take().contains(&at(TO, stage)), "{stage:?}");
+            assert!(!records.join(TO).exists(), "{stage:?}");
+            assert_eq!(std::fs::read(records.join(FROM)).unwrap(), b"record");
+        }
+    }
+
+    /// Another file renamed over a copy's name as the copy fails, at a
+    /// write or at its file's sync, is left: the attempt removes only the
+    /// node it created.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_copy_leaves_another_file_renamed_over_its_name() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        write(&store, FROM, b"record");
+        for stage in [Stage::CopyWrite, Stage::CopyFileSync] {
+            let theirs = dir.path().join("theirs");
+            std::fs::write(&theirs, b"theirs").unwrap();
+            let (from, to) = (theirs, records.join(TO));
+            let (seen, _watching) = watch(&store, move |rel, reached| {
+                if rel == TO && reached == stage {
+                    std::fs::rename(&from, &to)?;
+                    return Err(io::Error::other("injected failure"));
+                }
+                Ok(())
+            });
+            let copied = store.copy_aside(FROM, TO);
+            assert!(
+                matches!(copied, Outcome::Unknown(_)),
+                "{stage:?}: {copied:?}"
+            );
+            assert!(seen.take().contains(&at(TO, stage)), "{stage:?}");
+            assert_eq!(
+                std::fs::read(records.join(TO)).ok().as_deref(),
+                Some(&b"theirs"[..]),
+                "{stage:?}"
+            );
+            std::fs::remove_file(records.join(TO)).unwrap();
+        }
+    }
+
+    /// A second copy aside of the same bytes copies nothing and answers the
+    /// copy the store made. It copies again once that copy is gone from its
+    /// name, or once the record's bytes changed, to a new name; and a second
+    /// store over the same directory, which made no copy, copies again.
+    #[test]
+    fn a_copy_aside_answers_only_a_copy_this_store_made_that_is_still_there() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        write(&store, FROM, b"record");
+        assert_eq!(done(store.copy_aside(FROM, TO)), TO);
+        let (seen, _watching) = watch(&store, nothing);
+        assert_eq!(done(store.copy_aside(FROM, TO)), TO);
+        assert_eq!(seen.take(), Vec::new());
+
+        std::fs::remove_file(records.join(TO)).unwrap();
+        assert_eq!(done(store.copy_aside(FROM, TO)), TO);
+        assert!(seen.take().contains(&at(TO, Stage::CopyCreate)));
+        assert_eq!(std::fs::read(records.join(TO)).unwrap(), b"record");
+
+        write(&store, FROM, b"RECORD");
+        assert_eq!(done(store.copy_aside(FROM, TO)), numbered(2));
+        assert!(seen.take().contains(&at(&numbered(2), Stage::CopyCreate)));
+        assert_eq!(std::fs::read(records.join(numbered(2))).unwrap(), b"RECORD");
+        assert_eq!(std::fs::read(records.join(TO)).unwrap(), b"record");
+        assert_eq!(done(store.copy_aside(FROM, TO)), numbered(2));
+        assert_eq!(seen.take(), Vec::new());
+
+        let again = SidecarStore::open(records.clone(), 1 << 20).unwrap();
+        assert_eq!(done(again.copy_aside(FROM, TO)), numbered(3));
+        assert!(seen.take().contains(&at(&numbered(3), Stage::CopyCreate)));
+        assert_eq!(std::fs::read(records.join(numbered(3))).unwrap(), b"RECORD");
+    }
+
+    /// A copy aside of a record that is absent, under a directory that is
+    /// absent or one that exists, is not done and makes nothing.
+    #[test]
+    fn a_copy_aside_of_an_absent_record_is_not_done_and_makes_nothing() {
+        let (dir, store) = store();
+        let copied = store.copy_aside(FROM, TO);
+        assert!(
+            matches!(copied, Outcome::NotDone(ChanError::NotFound(_))),
+            "{copied:?}"
+        );
+        write(&store, "v1/documents/other.md.json", b"other");
+        let copied = store.copy_aside(FROM, TO);
+        assert!(
+            matches!(copied, Outcome::NotDone(ChanError::NotFound(_))),
+            "{copied:?}"
+        );
+        assert!(!dir.path().join("records/unusable").exists());
+    }
+
+    /// A symbolic link, a directory and a FIFO at a record's name are not
+    /// copied: each is refused and left where it is, nothing is followed or
+    /// made, and nothing blocks.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_a_directory_or_a_fifo_at_the_record_is_not_copied_and_left() {
+        let (dir, store) = store();
+        let store = Arc::new(store);
+        let records = dir.path().join("records");
+        let docs = records.join("v1/documents");
+        write(&store, "v1/documents/target.md.json", b"target");
+        std::os::unix::fs::symlink("target.md.json", docs.join("link.md.json")).unwrap();
+        std::fs::create_dir(docs.join("dir.md.json")).unwrap();
+        mkfifo(&docs.join("fifo.md.json"));
+        for (name, expected) in [
+            ("link.md.json", "symlink"),
+            ("dir.md.json", "directory"),
+            ("fifo.md.json", "fifo"),
+        ] {
+            let (copier, from) = (Arc::clone(&store), format!("v1/documents/{name}"));
+            let copied = bounded(move || copier.copy_aside(&from, TO));
+            assert!(
+                matches!(&copied, Outcome::NotDone(ChanError::SpecialFile { kind: found, .. }) if found == expected),
+                "{name}: {copied:?}"
+            );
+            assert_eq!(kind(&docs.join(name)), expected, "{name} is left");
+        }
+        assert!(!records.join("unusable").exists());
+        assert_eq!(
+            std::fs::read(docs.join("target.md.json")).unwrap(),
+            b"target"
+        );
+    }
+
+    /// A copy whose exclusive create fails is not done and leaves nothing
+    /// at the name.
+    #[test]
+    fn a_copy_whose_create_fails_is_not_done_and_leaves_nothing() {
+        let (dir, store) = store();
+        write(&store, FROM, b"record");
+        let (seen, _watching) = watch(&store, fail_at(TO, Stage::CopyCreate));
+        let copied = store.copy_aside(FROM, TO);
+        assert!(matches!(copied, Outcome::NotDone(_)), "{copied:?}");
+        let seen = seen.take();
+        assert!(seen.contains(&at(TO, Stage::CopyCreate)), "{seen:?}");
+        assert!(!seen.contains(&at(TO, Stage::CopyWrite)), "{seen:?}");
+        assert!(!dir.path().join("records").join(TO).exists());
+        assert!(store.list("unusable").unwrap().records.is_empty());
+    }
+
+    /// Copies of three records aside to one name take that name, then
+    /// `~2`, then `~3`.
+    #[test]
+    fn copies_to_one_name_take_it_then_the_numbered_names_in_order() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        let sources = [
+            "v1/documents/a.md.json",
+            "v1/documents/b.md.json",
+            "v1/documents/c.md.json",
+        ];
+        let mut names = Vec::new();
+        for from in sources {
+            write(&store, from, from.as_bytes());
+            names.push(done(store.copy_aside(from, TO)));
+        }
+        assert_eq!(names, vec![TO.to_string(), numbered(2), numbered(3)]);
+        for (name, from) in names.iter().zip(sources) {
+            assert_eq!(std::fs::read(records.join(name)).unwrap(), from.as_bytes());
+        }
+    }
+
+    /// A record larger than the copy's stream buffer, and than the store's
+    /// transfer bound, is copied whole, in as many writes as it has chunks.
+    #[test]
+    fn a_record_larger_than_the_stream_buffer_copies_whole() {
+        let (dir, store) = store();
+        let records = dir.path().join("records");
+        let bytes: Vec<u8> = (0..3 * 1024 * 1024 + 17u32)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        std::fs::create_dir_all(records.join("v1/documents")).unwrap();
+        std::fs::write(records.join(FROM), &bytes).unwrap();
+        let (seen, _watching) = watch(&store, nothing);
+        assert_eq!(done(store.copy_aside(FROM, TO)), TO);
+        let writes = seen
+            .take()
+            .iter()
+            .filter(|(_, stage)| *stage == Stage::CopyWrite)
+            .count();
+        assert!(writes > 1, "{writes}");
+        assert_eq!(writes, bytes.len().div_ceil(COPY_CHUNK));
+        assert!(std::fs::read(records.join(TO)).unwrap() == bytes);
     }
 
     /// Opening a store to read it creates nothing where there is none.
