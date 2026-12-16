@@ -2104,10 +2104,14 @@ pub(crate) enum Durability {
     /// The file's folder, then every directory above it up to and with
     /// `top`, met by a [`climb`] from the folder the file was named in; a
     /// climb that does not meet `top` fails the write with nothing above
-    /// the folder synced. Off Unix nothing above the folder is synced and
-    /// no climb is made: a directory sync is no call there. A create takes
-    /// its name whole or not at all, never by a copy into place
-    /// ([`Publication::publish`]).
+    /// the folder synced. After the last sync the climb is made again
+    /// ([`climb_still_meets`]), and a directory above the folder replaced
+    /// while the climb was synced, by one that now holds the folder, fails
+    /// the write after its publication: the name was taken, and the chain
+    /// that makes it durable is not the chain synced. Off Unix nothing above
+    /// the folder is synced and no climb is made: a directory sync is no
+    /// call there. A create takes its name whole or not at all, never by a
+    /// copy into place ([`Publication::publish`]).
     ToTop(ClimbTop),
 }
 
@@ -2118,7 +2122,10 @@ impl Durability {
         match self {
             Self::Folder => Ok(()),
             #[cfg(unix)]
-            Self::ToTop(top) => sync_climb_to(folder, top, rel),
+            Self::ToTop(top) => {
+                let synced = sync_climb_to(folder, top, rel)?;
+                climb_still_meets(folder, top, &synced, rel)
+            }
             #[cfg(not(unix))]
             Self::ToTop(_) => {
                 let _ = (folder, rel);
@@ -2246,9 +2253,14 @@ pub(crate) fn climb(from: &cap_std::fs::Dir, top: Option<ClimbTop>) -> Climb {
 /// Sync every directory above `folder`, the folder the file `rel` was named
 /// in, up to and with `top`: all are opened first ([`climb`]), and only a
 /// climb that met `top` syncs anything, nearest first. A climb that did not
-/// meet it, and a sync that fails, is the error.
+/// meet it, and a sync that fails, is the error. The answer is the
+/// directories synced, nearest first, for [`climb_still_meets`].
 #[cfg(unix)]
-pub(crate) fn sync_climb_to(folder: &cap_std::fs::Dir, top: ClimbTop, rel: &Path) -> Result<()> {
+pub(crate) fn sync_climb_to(
+    folder: &cap_std::fs::Dir,
+    top: ClimbTop,
+    rel: &Path,
+) -> Result<Vec<cap_std::fs::Dir>> {
     let climb = climb(folder, Some(top));
     match climb.end {
         ClimbEnd::Met => {}
@@ -2272,7 +2284,51 @@ pub(crate) fn sync_climb_to(folder: &cap_std::fs::Dir, top: ClimbTop, rel: &Path
     for dir in &climb.dirs {
         sync_dir_observed(dir)?;
     }
-    Ok(())
+    Ok(climb.dirs)
+}
+
+/// Climb from `folder` once more ([`climb`]) and require the directories it
+/// meets on its way to `top` to be `synced`, the directories a
+/// [`sync_climb_to`] from `folder` synced: each the one at the same depth by
+/// device and inode, as many, in the same order. A directory above `folder`
+/// moved and replaced while the climb was synced, by one that now holds
+/// `folder` or a directory above it, is met here in place of the one that
+/// was synced, whose entries no longer lead to `folder`. A difference, a
+/// climb that does not meet `top`, and an identity that cannot be read, is
+/// the error.
+#[cfg(unix)]
+pub(crate) fn climb_still_meets(
+    folder: &cap_std::fs::Dir,
+    top: ClimbTop,
+    synced: &[cap_std::fs::Dir],
+    rel: &Path,
+) -> Result<()> {
+    let climb = climb(folder, Some(top));
+    let met = match climb.end {
+        ClimbEnd::Met => climb.dirs.len() == synced.len(),
+        ClimbEnd::TreeTop => false,
+        ClimbEnd::Failed(error) => {
+            return Err(ChanError::io_with_context(
+                error,
+                format!(
+                    "open a parent of the folder of {} again on its way to the workspace root",
+                    rel.display()
+                ),
+            ))
+        }
+    };
+    let mut same = met;
+    for (now, then) in climb.dirs.iter().zip(synced) {
+        same = same && same_dir(now, then).map_err(|error| map_cap_err(error, rel))?;
+    }
+    if same {
+        return Ok(());
+    }
+    Err(ChanError::Io(format!(
+        "the folders above the folder of {} changed while they were synced: the climb to the \
+         workspace root no longer meets the directories it synced",
+        rel.display()
+    )))
 }
 
 /// The folder `rel`'s path names under `dir` now, when it is `made_in`, the

@@ -1611,8 +1611,10 @@ impl RootedFs {
     ///
     /// After the file's folder it syncs every directory above it up to and
     /// with the root ([`fs_ops::Durability::ToTop`], from the folder the
-    /// file was named in): a climb that does not meet the root, or a sync
-    /// of one of them that fails, is a failure after the publication.
+    /// file was named in): a climb that does not meet the root, a sync of
+    /// one of them that fails, and a second climb after the last sync that
+    /// does not meet the directories synced, by identity and in order
+    /// ([`fs_ops::climb_still_meets`]), is a failure after the publication.
     pub(crate) fn write_text_if_unchanged_reported(
         &self,
         rel: &str,
@@ -2997,7 +2999,11 @@ impl LookedFile {
     /// through (the name is never opened again); then the file's folder,
     /// and each directory above it up to and with the root, found by a climb
     /// through `..` from that folder and synced nearest first, a climb that
-    /// does not meet the root failing; then the handle's
+    /// does not meet the root failing; then, after the last sync, a second
+    /// climb from the same folder must meet, by identity, the directories
+    /// synced, as many and in the same order, so a directory above the folder
+    /// replaced while the climb was synced by one that now holds the folder,
+    /// whose entries were never synced, fails; then the handle's
     /// identity must still be the one the read took (the inode, the length,
     /// and the modification and change times, so no write reached the file
     /// since); then the look's own path is resolved again from the
@@ -3030,7 +3036,9 @@ impl LookedFile {
                 .sync_all()
                 .map_err(|error| ChanError::io_with_context(error, "fsync file"))?;
             fs_ops::sync_dir_observed(&self.folder)?;
-            fs_ops::sync_climb_to(&self.folder, self.top, std::path::Path::new(&self.rel))?;
+            let rel = std::path::Path::new(&self.rel);
+            let synced = fs_ops::sync_climb_to(&self.folder, self.top, rel)?;
+            fs_ops::climb_still_meets(&self.folder, self.top, &synced, rel)?;
             let now = self
                 .file
                 .metadata()
@@ -6806,5 +6814,173 @@ mod create_and_judged_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod sync_as_read_tests {
+    use super::*;
+    use crate::fs_ops::durability_hooks::{self, Node, ObserverGuard, Op};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn node(path: &Path) -> Node {
+        durability_hooks::node(path).expect("node")
+    }
+
+    fn present(look: Look) -> LookedFile {
+        match look {
+            Look::Present(looked) => looked,
+            other => panic!("not present: {other:?}"),
+        }
+    }
+
+    /// A root holding `real/sub/doc.md` and a link `link -> real/sub`, with
+    /// its file system.
+    fn linked_tree() -> (tempfile::TempDir, RootedFs) {
+        let root = tempfile::tempdir().expect("tempdir");
+        let sub = root.path().join("real/sub");
+        std::fs::create_dir_all(&sub).expect("make real/sub");
+        std::fs::write(sub.join("doc.md"), "mine").expect("write doc.md");
+        std::os::unix::fs::symlink("real/sub", root.path().join("link")).expect("make link");
+        let fs = RootedFs::open(root.path().to_path_buf(), 1 << 20).expect("open rooted fs");
+        (root, fs)
+    }
+
+    /// Move `root/real` aside, make a new `root/real` and move the same
+    /// `sub` into it: the link, `sub` and the file in it are unchanged.
+    fn rebuild_real_around_sub(root: &Path) {
+        let (real, aside) = (root.join("real"), root.join("real-aside"));
+        std::fs::rename(&real, &aside).expect("move real aside");
+        std::fs::create_dir(&real).expect("make a new real");
+        std::fs::rename(aside.join("sub"), real.join("sub")).expect("move sub into the new real");
+    }
+
+    /// Run `then` once, on this thread, where the sync of the directory `at`
+    /// is met, just before that sync; the flag says whether it ran.
+    fn at_sync_of(
+        at: Node,
+        then: impl Fn() + Send + Sync + 'static,
+    ) -> (ObserverGuard, Arc<AtomicBool>) {
+        let on = std::thread::current().id();
+        let fired = Arc::new(AtomicBool::new(false));
+        let guard = durability_hooks::observe({
+            let fired = Arc::clone(&fired);
+            move |op| {
+                if std::thread::current().id() == on
+                    && *op == Op::SyncDir(at)
+                    && !fired.swap(true, Ordering::SeqCst)
+                {
+                    then();
+                }
+                Ok(())
+            }
+        });
+        (guard, fired)
+    }
+
+    /// A file looked at through a link to `real/sub`: when `real` is moved
+    /// aside while it is synced and a new `real` holding the same `sub` is
+    /// made, the sync of what was read fails, since the new `real`, whose
+    /// entry now leads to the file, was never synced; with nothing moved the
+    /// same sync succeeds.
+    #[test]
+    fn syncing_what_was_read_through_a_link_fails_once_a_real_parent_is_replaced_while_it_is_synced(
+    ) {
+        for replaced in [false, true] {
+            let (root, fs) = linked_tree();
+            let looked = present(fs.look("link/doc.md"));
+            let held: PathBuf = root.path().to_path_buf();
+            let (guard, fired) = at_sync_of(node(&root.path().join("real")), move || {
+                if replaced {
+                    rebuild_real_around_sub(&held);
+                }
+            });
+
+            let synced = looked.sync_as_read();
+
+            drop(guard);
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "replaced {replaced}: the sync of real was met"
+            );
+            if replaced {
+                assert!(
+                    matches!(&synced, Err(error) if error.to_string().contains("changed while they were synced")),
+                    "replaced: the sync fails: {synced:?}"
+                );
+            } else {
+                assert!(
+                    synced.is_ok(),
+                    "not replaced: the sync succeeds: {synced:?}"
+                );
+            }
+        }
+    }
+
+    /// A reported write through a link to `real/sub`: when `real` is moved
+    /// aside while the climb above the published file syncs it and a new
+    /// `real` holding the same `sub` is made, the write is not known to be
+    /// published, since the new `real`, whose entry now leads to the file,
+    /// was never synced, and the name holds the new text; with nothing moved
+    /// the same write succeeds.
+    #[test]
+    fn a_reported_write_through_a_link_is_unknown_once_a_real_parent_is_replaced_while_it_is_synced(
+    ) {
+        for replaced in [false, true] {
+            let (root, fs) = linked_tree();
+            let token = fs.stat("link/doc.md").expect("stat").mtime_ns;
+            let held: PathBuf = root.path().to_path_buf();
+            let (guard, fired) = at_sync_of(node(&root.path().join("real")), move || {
+                if replaced {
+                    rebuild_real_around_sub(&held);
+                }
+            });
+
+            let written = fs.write_text_if_unchanged_reported("link/doc.md", token, None, "theirs");
+
+            drop(guard);
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "replaced {replaced}: the sync of real was met"
+            );
+            if replaced {
+                assert!(
+                    matches!(&written, Err(failure) if failure.published == fs_ops::Published::Unknown
+                        && failure.error.to_string().contains("changed while they were synced")),
+                    "replaced: the write is not known to be published: {written:?}"
+                );
+            } else {
+                assert!(
+                    written.is_ok(),
+                    "not replaced: the write succeeds: {written:?}"
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("real/sub/doc.md")).expect("read"),
+                "theirs",
+                "replaced {replaced}: the name holds the new text"
+            );
+        }
+    }
+
+    /// A file looked at by its direct path `real/sub/doc.md`: `real` moved
+    /// aside while it is synced and a new `real` holding the same `sub`
+    /// made, the sync of what was read fails.
+    #[test]
+    fn syncing_what_was_read_by_its_direct_path_fails_once_its_parent_is_replaced_while_it_is_synced(
+    ) {
+        let (root, fs) = linked_tree();
+        let looked = present(fs.look("real/sub/doc.md"));
+        let held: PathBuf = root.path().to_path_buf();
+        let (guard, fired) = at_sync_of(node(&root.path().join("real")), move || {
+            rebuild_real_around_sub(&held)
+        });
+
+        let synced = looked.sync_as_read();
+
+        drop(guard);
+        assert!(fired.load(Ordering::SeqCst), "the sync of real was met");
+        assert!(synced.is_err(), "the sync fails: {synced:?}");
     }
 }
