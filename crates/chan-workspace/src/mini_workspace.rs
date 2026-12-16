@@ -1564,69 +1564,80 @@ mod tests {
         assert_eq!(names_below(outside.path()), ["notes", "notes/sub"]);
     }
 
-    /// A facade over a root that is not `/`, whose root is renamed aside
-    /// and replaced by a new empty directory, before the facade resolves the
-    /// target or after it did and before the promotion stages anything. The
-    /// facade's handle still reaches the moved tree, but the root's path
-    /// names another directory: the promotion is a write conflict, the
-    /// moved tree holds nothing it made, nothing reaches the new directory,
-    /// and the draft is kept.
+    /// A facade over a root that is not `/`, whose root is renamed aside,
+    /// with a new empty directory put at its path or nothing, before the
+    /// facade resolves the target or after it did and before the promotion
+    /// stages anything. The facade's handle still reaches the moved tree,
+    /// but the root's path names another directory or nothing: either way
+    /// the promotion is a write conflict, the moved tree holds nothing it
+    /// made, nothing reaches the root's path, and the draft is kept.
     #[cfg(unix)]
     #[test]
-    fn draft_promotion_keeps_the_draft_when_the_root_is_replaced() {
+    fn draft_promotion_keeps_the_draft_when_the_root_is_moved_or_replaced() {
         use std::cell::Cell;
         use std::rc::Rc;
 
-        for before_resolution in [true, false] {
-            let case = format!("before resolution {before_resolution}");
-            let base = tempfile::tempdir().unwrap();
-            let root = base.path().join("root");
-            stdfs::create_dir_all(root.join("home/user/notes/sub")).unwrap();
-            let mini = MiniWorkspace::open(&root, &root.join("home/user"), 1 << 20).unwrap();
-            let store = crate::draft_store::DraftStore::open(&base.path().join("state")).unwrap();
-            store.create_draft("untitled", "draft.md", "mine").unwrap();
-            let moved = base.path().join("moved");
-            let swapped = Rc::new(Cell::new(false));
-            let swap = {
-                let (root, moved, swapped) = (root.clone(), moved.clone(), Rc::clone(&swapped));
-                move || {
-                    swapped.set(true);
-                    stdfs::rename(&root, moved)?;
-                    stdfs::create_dir(root)
+        for replaced in [true, false] {
+            for before_resolution in [true, false] {
+                let case = format!("replaced {replaced}, before resolution {before_resolution}");
+                let base = tempfile::tempdir().unwrap();
+                let root = base.path().join("root");
+                stdfs::create_dir_all(root.join("home/user/notes/sub")).unwrap();
+                let mini = MiniWorkspace::open(&root, &root.join("home/user"), 1 << 20).unwrap();
+                let store =
+                    crate::draft_store::DraftStore::open(&base.path().join("state")).unwrap();
+                store.create_draft("untitled", "draft.md", "mine").unwrap();
+                let moved = base.path().join("moved");
+                let swapped = Rc::new(Cell::new(false));
+                let swap = {
+                    let (root, moved, swapped) = (root.clone(), moved.clone(), Rc::clone(&swapped));
+                    move || {
+                        swapped.set(true);
+                        stdfs::rename(&root, moved)?;
+                        if replaced {
+                            stdfs::create_dir(root)?;
+                        }
+                        Ok(())
+                    }
+                };
+                if before_resolution {
+                    swap().unwrap();
+                } else {
+                    crate::drafts::steps::at(crate::drafts::steps::Step::Resolved, swap);
                 }
-            };
-            if before_resolution {
-                swap().unwrap();
-            } else {
-                crate::drafts::steps::at(crate::drafts::steps::Step::Resolved, swap);
+
+                let result = mini
+                    .resolve_write_target("home/user/notes/sub/note.md")
+                    .and_then(|(rel, target)| store.promote_to("untitled", &target, &rel));
+
+                assert!(swapped.get(), "{case}: the other writer never acted");
+                assert!(
+                    matches!(result, Err(ChanError::WriteConflict { .. })),
+                    "{case}: {result:?}"
+                );
+                let draft = store.drafts_dir().join("untitled");
+                assert_eq!(names_below(&draft), ["draft.md"], "{case}: draft");
+                assert_eq!(
+                    stdfs::read_to_string(draft.join("draft.md")).unwrap(),
+                    "mine",
+                    "{case}: draft text"
+                );
+                assert_eq!(
+                    names_below(&moved),
+                    [
+                        "home",
+                        "home/user",
+                        "home/user/notes",
+                        "home/user/notes/sub"
+                    ],
+                    "{case}: moved root"
+                );
+                if replaced {
+                    assert_eq!(names_below(&root), Vec::<String>::new(), "{case}: new root");
+                } else {
+                    assert!(!root.exists(), "{case}: something took the root's path");
+                }
             }
-
-            let result = mini
-                .resolve_write_target("home/user/notes/sub/note.md")
-                .and_then(|(rel, target)| store.promote_to("untitled", &target, &rel));
-
-            assert!(swapped.get(), "{case}: the other writer never acted");
-            assert!(
-                matches!(result, Err(ChanError::WriteConflict { .. })),
-                "{case}: {result:?}"
-            );
-            let draft = store.drafts_dir().join("untitled");
-            assert_eq!(names_below(&draft), ["draft.md"], "{case}: draft");
-            assert_eq!(
-                stdfs::read_to_string(draft.join("draft.md")).unwrap(),
-                "mine"
-            );
-            assert_eq!(
-                names_below(&moved),
-                [
-                    "home",
-                    "home/user",
-                    "home/user/notes",
-                    "home/user/notes/sub"
-                ],
-                "{case}: moved root"
-            );
-            assert_eq!(names_below(&root), Vec::<String>::new(), "{case}: new root");
         }
     }
 

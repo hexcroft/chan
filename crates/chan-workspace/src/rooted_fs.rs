@@ -969,16 +969,21 @@ impl RootedFs {
     /// that answers `std::io::Error`, such as the one a facade gives
     /// [`crate::drafts::PromotionTarget::resolve`]: `Ok` while `root_path`
     /// names `root`; [`crate::no_replace::moved`] naming `root_path` while
-    /// it names another directory or anything else, since another writer
-    /// moved or replaced the root; and a look that fails, the root error's
-    /// message as `ErrorKind::Other`.
+    /// it names another directory, anything else or nothing
+    /// ([`ChanError::WorkspaceRootMissing`]), since another writer moved,
+    /// replaced or removed the root and the directory the caller works in
+    /// is not at its path; and a look that fails another way, the root
+    /// error's message as `ErrorKind::Other`, since a root that cannot be
+    /// looked at is not known to be moved.
     pub(crate) fn ensure_path_names_root(
         root_path: &std::path::Path,
         root: &cap_std::fs::Dir,
     ) -> std::io::Result<()> {
         match Self::path_names_root(root_path, root) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(crate::no_replace::moved(root_path.to_path_buf())),
+            Ok(false) | Err(ChanError::WorkspaceRootMissing(_)) => {
+                Err(crate::no_replace::moved(root_path.to_path_buf()))
+            }
             Err(error) => Err(std::io::Error::other(error.to_string())),
         }
     }
@@ -4517,6 +4522,46 @@ mod root_availability_tests {
             fs.ensure_root_available(),
             Err(ChanError::WorkspaceRootMissing(_))
         ));
+    }
+
+    /// A root path whose look fails for another reason than absence, here
+    /// a parent the process may not search, is not known to name another
+    /// directory or nothing: the opener's answer is the look's own failure,
+    /// never a moved root.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_path_that_cannot_be_looked_at_is_not_answered_as_moved() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// Gives the parent its search permission back, also when an
+        /// assertion fails, so the temporary tree can be removed.
+        struct Searchable(std::path::PathBuf);
+        impl Drop for Searchable {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let base = tempfile::tempdir().expect("tempdir");
+        let parent = base.path().join("parent");
+        let root = parent.join("root");
+        std::fs::create_dir_all(&root).expect("create root");
+        let held = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())
+            .expect("open root");
+        let _searchable = Searchable(parent.clone());
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000))
+            .expect("take the parent's permissions");
+        let privileged = std::fs::symlink_metadata(&root).is_ok();
+
+        let looked = RootedFs::ensure_path_names_root(&root, &held);
+
+        if privileged {
+            eprintln!("SKIPPED: this process looks through a 0o000 directory");
+            return;
+        }
+        let error = looked.expect_err("a root path that cannot be looked at");
+        assert!(!crate::no_replace::was_moved(&error), "{error}");
+        assert_eq!(error.kind(), std::io::ErrorKind::Other, "{error}");
     }
 }
 
