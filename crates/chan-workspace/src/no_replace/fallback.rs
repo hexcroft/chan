@@ -185,11 +185,11 @@ fn copy_exclusive(
     // The handle stays open to the end, so this inode cannot be reused by
     // another file while the checks below compare against it.
     let created = NodeId::from_metadata(&target.metadata()?);
-    let mut written = 0;
+    let mut written = Written::default();
     let copied = (|| {
         hook!(Copy)?;
-        let digest = copy_hashed(&mut source, &mut target, &mut written)?;
-        if written != staged_len {
+        copy_hashed(&mut source, &mut target, &mut written)?;
+        if written.len != staged_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -202,22 +202,19 @@ fn copy_exclusive(
         target.set_permissions(source_meta.permissions())?;
         target.sync_all()?;
         hook!(CopySynced)?;
-        Ok(digest)
+        Ok(())
     })();
-    let digest = match copied {
-        Ok(digest) => digest,
-        Err(error) => {
-            let _ = hook!(CopyFailed);
-            remove_partial(ends, created, written);
-            return Err(error);
-        }
-    };
+    if let Err(error) = copied {
+        let _ = hook!(CopyFailed);
+        remove_partial(ends, &mut target, created, &written);
+        return Err(error);
+    }
     let copy = prove_copy(
         ends,
         &mut target,
         created,
-        written,
-        verify.then_some(digest),
+        written.len,
+        verify.then(|| written.digest()),
     )?;
     drop(source);
     if unlink_stage {
@@ -228,31 +225,49 @@ fn copy_exclusive(
 
 type Sha256Sum = [u8; 32];
 
-/// Copy `from` into `to` to the end, counting in `written` each byte as it
-/// is written, so a failure part way still says how much this call wrote.
-/// Answers the SHA-256 of what was read.
+/// What a copy has written so far: how many bytes, and the SHA-256 of
+/// exactly those bytes. Both move write by write, so a copy that fails part
+/// way, or at a later step, still knows which bytes are its own.
+#[derive(Default)]
+struct Written {
+    len: u64,
+    hasher: sha2::Sha256,
+}
+
+impl Written {
+    fn record(&mut self, bytes: &[u8]) {
+        use sha2::Digest as _;
+        self.hasher.update(bytes);
+        self.len += bytes.len() as u64;
+    }
+
+    fn digest(&self) -> Sha256Sum {
+        use sha2::Digest as _;
+        self.hasher.clone().finalize().into()
+    }
+}
+
+/// Copy `from` into `to` to the end, recording in `written` each byte as it
+/// is written, so a failure part way still says what this call wrote.
 fn copy_hashed(
     from: &mut impl io::Read,
     to: &mut impl io::Write,
-    written: &mut u64,
-) -> io::Result<Sha256Sum> {
-    use sha2::{Digest as _, Sha256};
-    let mut hasher = Sha256::new();
+    written: &mut Written,
+) -> io::Result<()> {
     let mut buf = vec![0; 64 * 1024];
     loop {
         let read = match from.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => return Ok(()),
             Ok(read) => read,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
-        hasher.update(&buf[..read]);
         let mut chunk = &buf[..read];
         while !chunk.is_empty() {
             match to.write(chunk) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(wrote) => {
-                    *written += wrote as u64;
+                    written.record(&chunk[..wrote]);
                     chunk = &chunk[wrote..];
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -260,36 +275,97 @@ fn copy_hashed(
             }
         }
     }
-    Ok(hasher.finalize().into())
 }
 
 /// The SHA-256 of `from`, read to the end.
 fn hash_to_end(from: &mut impl io::Read) -> io::Result<Sha256Sum> {
-    copy_hashed(from, &mut io::sink(), &mut 0)
+    let mut read = Written::default();
+    copy_hashed(from, &mut io::sink(), &mut read)?;
+    Ok(read.digest())
 }
 
-/// Remove the partial file a failed copy left, only while the name still
-/// holds the file this call created and the file is exactly as long as what
-/// this call wrote: anything else there is another writer's, or holds
-/// another writer's bytes. What stays open is the window between this look
-/// and the unlink, two adjacent calls.
-fn remove_partial(ends: &Ends<'_>, created: NodeId, written: u64) {
-    let still_ours = ends
-        .to_dir
-        .symlink_metadata(ends.to_leaf)
-        .map(|meta| NodeId::from_metadata(&meta) == created && meta.len() == written);
-    match still_ours {
-        Ok(true) => {
+/// How the file behind a copy's held handle compares with what the copy
+/// wrote.
+enum Readback {
+    /// Exactly that, unchanged while it was read: the file's identity.
+    Same(FileId),
+    /// Not a regular file.
+    NotAFile,
+    /// Another length.
+    Length,
+    /// Other bytes, or a file written while it was read.
+    Bytes,
+}
+
+/// Compare the file behind `target` with a copy of `len` bytes and, when
+/// `digest` is given, those bytes: read back through the handle from the
+/// start, with the identity (`FileId`: length and times included) the same
+/// before and after the read.
+fn read_back(
+    target: &mut cap_std::fs::File,
+    len: u64,
+    digest: Option<Sha256Sum>,
+) -> io::Result<Readback> {
+    use std::io::Seek as _;
+    let meta = target.metadata()?;
+    let Some(before) = FileId::from_metadata(&meta) else {
+        return Ok(Readback::NotAFile);
+    };
+    if meta.len() != len {
+        return Ok(Readback::Length);
+    }
+    if let Some(digest) = digest {
+        target.seek(io::SeekFrom::Start(0))?;
+        let read = hash_to_end(target)?;
+        let after = FileId::from_metadata(&target.metadata()?);
+        if read != digest || after != Some(before) {
+            return Ok(Readback::Bytes);
+        }
+    }
+    Ok(Readback::Same(before))
+}
+
+/// Remove the partial file a failed copy left, only when it is provably what
+/// this call wrote and nothing else. First through the held handle: the file
+/// is `written.len` bytes long and reads back as `written`'s digest, its
+/// identity unchanged while it is read. Then the name, looked at last and
+/// without following a link: it still holds the created file, as a regular
+/// file. Every other case is another writer's entry or holds another
+/// writer's bytes, and the destination is left with a warning that names the
+/// case; so it is when the proof cannot read the file. What stays open is
+/// the window between the look at the name and the unlink, two adjacent
+/// calls.
+fn remove_partial(
+    ends: &Ends<'_>,
+    target: &mut cap_std::fs::File,
+    created: NodeId,
+    written: &Written,
+) {
+    let left = |case: &str| {
+        tracing::warn!(name = ?ends.to_leaf, case, "a failed copy's destination is not removed");
+    };
+    match read_back(target, written.len, Some(written.digest())) {
+        Ok(Readback::Same(_)) => {}
+        Ok(Readback::NotAFile) => return left("the created entry is not a regular file"),
+        Ok(Readback::Length) => return left("it is not as long as what the copy wrote"),
+        Ok(Readback::Bytes) => return left("it holds bytes the copy did not write"),
+        Err(error) => {
+            tracing::warn!(name = ?ends.to_leaf, %error, "a failed copy's destination is not removed: it could not be read back");
+            return;
+        }
+    }
+    match ends.to_dir.symlink_metadata(ends.to_leaf) {
+        Ok(meta) if meta.file_type().is_file() && NodeId::from_metadata(&meta) == created => {
             if let Err(cleanup) = ends.to_dir.remove_file(ends.to_leaf) {
                 tracing::warn!(name = ?ends.to_leaf, %cleanup, "partial copy left at its destination");
             }
         }
-        Ok(false) => {
-            tracing::warn!(name = ?ends.to_leaf, "a failed copy's destination is left: it holds another writer's entry or bytes");
+        Ok(_) => left("its name holds another writer's entry"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            left("another writer removed its name");
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            tracing::warn!(name = ?ends.to_leaf, %error, "a failed copy's destination is left: it could not be looked at");
+            tracing::warn!(name = ?ends.to_leaf, %error, "a failed copy's destination is not removed: its name could not be looked at");
         }
     }
 }
@@ -306,7 +382,6 @@ fn prove_copy(
     copied: u64,
     digest: Option<Sha256Sum>,
 ) -> io::Result<FileId> {
-    use std::io::Seek as _;
     let not_ours = |what: &str| {
         io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -316,20 +391,18 @@ fn prove_copy(
             ),
         )
     };
-    let meta = target.metadata()?;
-    let before = FileId::from_metadata(&meta)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "copied entry is not a file"))?;
-    if meta.len() != copied {
-        return Err(not_ours("was written by another writer"));
-    }
-    if let Some(digest) = digest {
-        target.seek(io::SeekFrom::Start(0))?;
-        let read = hash_to_end(target)?;
-        let after = FileId::from_metadata(&target.metadata()?);
-        if read != digest || after != Some(before) {
-            return Err(not_ours("was written by another writer"));
+    let before = match read_back(target, copied, digest)? {
+        Readback::Same(before) => before,
+        Readback::NotAFile => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "copied entry is not a file",
+            ))
         }
-    }
+        Readback::Length | Readback::Bytes => {
+            return Err(not_ours("was written by another writer"))
+        }
+    };
     match ends.to_dir.symlink_metadata(ends.to_leaf) {
         Ok(meta) if meta.file_type().is_file() && NodeId::from_metadata(&meta) == created => {
             Ok(before)

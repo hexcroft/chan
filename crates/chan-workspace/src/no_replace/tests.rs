@@ -887,6 +887,72 @@ mod unix {
         assert_no_reserved(tmp.path());
     }
 
+    /// Another writer rewrites the created file in place, to the length the
+    /// copy wrote, once the copy's bytes are in, and the copy then fails at
+    /// its sync: the name and the length are still the copy's, the bytes are
+    /// not, so the file is left.
+    #[test]
+    fn a_failed_copy_leaves_a_destination_rewritten_in_place_to_the_same_length() {
+        for tracked in [false, true] {
+            let _forced = hooks::force(Arm::Copy);
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = open(&tmp);
+            let out = tmp.path().join("out.txt");
+            stdfs::write(tmp.path().join(".stage"), "staged").unwrap();
+            let created = Rc::new(Cell::new(0));
+            let failing = at(Point::CopySynced, {
+                let (created, out) = (Rc::clone(&created), out.clone());
+                move || {
+                    created.set(stdfs::symlink_metadata(&out)?.ino());
+                    stdfs::OpenOptions::new()
+                        .write(true)
+                        .open(&out)?
+                        .write_all(b"THEIRS")?;
+                    Err(injected())
+                }
+            });
+
+            let error = publish_stage_file(&dir, tracked).unwrap_err();
+
+            assert!(failing.get(), "tracked {tracked}");
+            assert!(is_injected(&error), "tracked {tracked}: {error}");
+            assert_eq!(
+                snapshot(tmp.path()),
+                tree(&[(".stage", "staged"), ("out.txt", "THEIRS")]),
+                "tracked {tracked}"
+            );
+            assert_eq!(ino(&out), created.get(), "tracked {tracked}");
+            assert_no_reserved(tmp.path());
+        }
+    }
+
+    /// With no other writer, a copy that fails once all its bytes are in
+    /// removes the file it created and wrote.
+    #[test]
+    fn a_copy_that_fails_after_its_bytes_are_in_removes_the_file_it_wrote() {
+        let _forced = hooks::force(Arm::Copy);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let out = tmp.path().join("out.txt");
+        stdfs::write(tmp.path().join(".stage"), "staged").unwrap();
+        let held = Rc::new(std::cell::RefCell::new(String::new()));
+        let failing = at(Point::CopySynced, {
+            let (held, out) = (Rc::clone(&held), out.clone());
+            move || {
+                *held.borrow_mut() = stdfs::read_to_string(&out)?;
+                Err(injected())
+            }
+        });
+
+        let error = published(&dir, Path::new(".stage"), Path::new("out.txt")).unwrap_err();
+
+        assert!(failing.get());
+        assert!(is_injected(&error), "{error}");
+        assert_eq!(*held.borrow(), "staged", "the bytes were in when it failed");
+        assert_eq!(snapshot(tmp.path()), tree(&[(".stage", "staged")]));
+        assert_no_reserved(tmp.path());
+    }
+
     #[test]
     fn the_copy_arm_refuses_a_stage_name_that_now_holds_another_file() {
         let _forced = hooks::force(Arm::Copy);
