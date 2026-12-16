@@ -1007,27 +1007,61 @@ fn empty_record(path: &str) -> RecoveryRecord {
 /// the slot owes anything, so a guard dropped with its step in flight is met
 /// by the flusher's next tick.
 struct SlotHeld {
+    /// The mark of a push's step from before its first I/O until the step is
+    /// known `NotDone` or committed. Declared first, so a mark dropped armed
+    /// marks the path before the slot's guard is released and no load passes
+    /// between the two.
+    mark: Option<recovery::ArmedMark>,
     /// What a test runs where a push lets go of the slot.
     #[cfg(test)]
     at_release: AtRelease,
     slot: tokio::sync::OwnedMutexGuard<RecordSlot>,
+    /// The workspace of a push's step, set where its mark is armed and
+    /// declared after the guard, so it goes after the mark, whoever drops
+    /// this and wherever: while a handle of the workspace lives the process
+    /// refuses a second open of it, so no new session of the workspace can
+    /// load the pair before the mark is in the set.
+    _workspace: Option<Arc<Workspace>>,
     session: Arc<DocSession>,
 }
 
 impl SlotHeld {
     fn new(slot: tokio::sync::OwnedMutexGuard<RecordSlot>, session: Arc<DocSession>) -> Self {
         Self {
+            mark: None,
             #[cfg(test)]
             at_release: AtRelease(None),
             slot,
+            _workspace: None,
             session,
+        }
+    }
+
+    /// Issue a push's step, before its first I/O into `workspace`'s store:
+    /// arm its mark, keep a handle of the workspace until after the mark,
+    /// and mark the slot in flight ([`RecordSlot::issue_push`]), answering
+    /// the version the slot held before it.
+    fn issue_push(&mut self, workspace: &Arc<Workspace>) -> Option<u64> {
+        self.mark = Some(recovery::ArmedMark::arm(workspace, &self.session.path));
+        self._workspace = Some(Arc::clone(workspace));
+        self.slot.issue_push()
+    }
+
+    /// A push's step is settled with nothing of it in the store that the
+    /// session does not hold: known `NotDone`, or committed. Clears
+    /// `in_flight` and disarms the step's mark, the two together.
+    fn push_settled(&mut self) {
+        self.slot.in_flight = false;
+        if let Some(mark) = self.mark.take() {
+            mark.disarm();
         }
     }
 }
 
 /// A test's hook on the release of a push's hold on its slot, called with
-/// the session's path: a field of [`SlotHeld`] declared before its guard, so
-/// it runs after `SlotHeld`'s own drop and before the guard is released.
+/// the session's path: a field of [`SlotHeld`] declared after its mark and
+/// before its guard, so it runs after `SlotHeld`'s own drop and the mark's,
+/// and before the guard is released.
 #[cfg(test)]
 struct AtRelease(Option<(String, ReleaseHook)>);
 
@@ -1234,7 +1268,7 @@ impl PushJob {
         if !word.advance(JobState::Preparing, JobState::Writing) {
             return JobEnd::Abandoned;
         }
-        let before = held.slot.issue_push();
+        let before = held.issue_push(&workspace);
         let path = held.session.path.clone();
         let ran = match step {
             PushStep::Append(frame) => PushRan::Appended {
@@ -1282,19 +1316,10 @@ impl PushJob {
         };
         if !word.advance(JobState::Writing, JobState::Landed) {
             // The push stopped waiting: what the store holds is not known to
-            // it. `in_flight` stays set as the guard goes, so the next holder
-            // of the slot takes the pair as unsettled; a journal this step
-            // may have created holds nothing the session needs.
-            if matches!(
-                ran,
-                PushRan::Created { .. }
-                    | PushRan::Recorded {
-                        creation_unknown: true,
-                        ..
-                    }
-            ) {
-                held.slot.journal = SlotJournal::None { owed: true };
-            }
+            // it. The guard goes with `in_flight` set and the step's mark
+            // armed, so the path is marked, and the next holder of the slot
+            // takes the pair as unsettled and a file this step may have left
+            // at the journal's name as owed ([`DocSession::step_held`]).
             return JobEnd::Abandoned;
         }
         JobEnd::Stepped(Box::new(Stepped {
@@ -2599,14 +2624,26 @@ impl DocSession {
             Arc::clone(&self.record_slot).lock_owned().await,
             Arc::clone(self),
         );
-        self.step_held(held, workspace, recording).await.1
+        let (held, stepped) = self.step_held(held, workspace, recording).await;
+        // `closed` is set under the slot: a closed session's path may be
+        // another session's by now, and its journal is not this one's.
+        if let Some(held) =
+            held.filter(|held| held.slot.journal_owed() && !self.closed.load(Ordering::SeqCst))
+        {
+            self.remove_owed_journal(held, workspace).await;
+        }
+        stepped
     }
 
     /// The record step under `held`, a guard on this session's slot its
-    /// caller holds: all [`Self::record_step`] does once it has the guard. A
-    /// push repairs an unsettled slot with it under the guard it already
-    /// holds. Gives the guard back with the step's result, or none where a
-    /// blocking job that owned it failed; a caller dropped meanwhile leaves
+    /// caller holds: all [`Self::record_step`] does once it has the guard,
+    /// but the removal of an owed journal, which `record_step` runs after
+    /// it. A push repairs an unsettled slot with it under the guard it
+    /// already holds and leaves that removal owed: cleanup fails no caller,
+    /// so it never runs inside a push's deadline, and the push's own
+    /// creation of a journal replaces what is at the name, or the tick
+    /// removes it. Gives the guard back with the step's result, or none where
+    /// a blocking job that owned it failed; a caller dropped meanwhile leaves
     /// the guard with the job, as the record step does.
     async fn step_held(
         self: &Arc<Self>,
@@ -2618,7 +2655,13 @@ impl DocSession {
             return (Some(held), Ok(()));
         }
         if std::mem::take(&mut held.slot.in_flight) {
+            // Nobody settled the last step: the store may hold it, and a
+            // push's step may have left a file at the journal's name, its
+            // handle closed, that no journal of the slot's covers.
             held.slot.holds = Holds::Unsettled;
+            if let SlotJournal::None { owed } = &mut held.slot.journal {
+                *owed = true;
+            }
         }
         let plan = self.record_plan(&held.slot, recording);
         #[cfg(test)]
@@ -2660,17 +2703,20 @@ impl DocSession {
                 }
             };
             stepped = held.slot.settle(ran, before);
-            if let Err(error) = &stepped {
-                tracing::debug!(
-                    path = self.path,
-                    %error,
-                    first = held.slot.fault.as_deref(),
-                    "a record step of a document is not done"
-                );
+            match &stepped {
+                // The record's name holds the committed state's record, or
+                // nothing, and any journal beside it is void: nothing of a
+                // push's step this session refused is left to load.
+                Ok(()) => recovery::unmark(workspace, &self.path),
+                Err(error) => {
+                    tracing::debug!(
+                        path = self.path,
+                        %error,
+                        first = held.slot.fault.as_deref(),
+                        "a record step of a document is not done"
+                    );
+                }
             }
-        }
-        if held.slot.journal_owed() {
-            return (self.remove_owed_journal(held, workspace).await, stepped);
         }
         (Some(held), stepped)
     }
@@ -4350,7 +4396,7 @@ impl DocAttachHandle {
         match held.slot.took(ran) {
             Ok(()) => {}
             Err(Missed::NotDone(error)) => {
-                held.slot.in_flight = false;
+                held.push_settled();
                 held.slot.recorded_version = before;
                 let fault = held.slot.fault.clone();
                 return Err(self.not_recorded(&error, fault));
@@ -4400,7 +4446,7 @@ impl DocAttachHandle {
         }
         st.mark_dirty();
         st.fan(&frame);
-        held.slot.in_flight = false;
+        held.push_settled();
         held.slot.recorded_version = Some(st.version);
         let ok = serialize(&ServerFrame::PushOk {
             version: st.version,
@@ -4718,7 +4764,8 @@ fn replayed_over(mut record: RecoveryRecord, head: Option<journal::Replayed>) ->
 
 /// Load `path`'s pair for `loader`: the one load both loaders' jobs run,
 /// under the path's lock, which differ only in what they do with its
-/// answer. In this order:
+/// answer. A path marked in its store ([`recovery::marked`]) is loaded as
+/// [`load_marked`] says, first of all the steps. Any other, in this order:
 ///
 /// 1. Read the pair and set the store right for its class
 ///    ([`recovery::load`]); an I/O error refuses the load.
@@ -4750,6 +4797,9 @@ fn load_pair(
     loader: Loader,
     notices: &Mutex<Vec<KeptNotice>>,
 ) -> Loaded {
+    if recovery::marked(workspace, path) {
+        return load_marked(workspace, path, loader, notices);
+    }
     let loaded = match recovery::load(workspace, RecoveryKind::Document, path) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -5019,6 +5069,88 @@ fn keep_unadmitted(
             Loaded::Refused(error.into())
         }
     }
+}
+
+/// The load of `path` where it is marked in its store ([`recovery::marked`]):
+/// its pair may hold a push's step that was refused once its I/O began, and
+/// the session that refused it is gone, so no session is built from the
+/// pair. The pair is read and set right for its class as every load does
+/// ([`recovery::load`]); then a pair that holds unwritten text is replayed
+/// and its text kept as a draft ([`recovery::keep_as_draft`]: the draft
+/// proven, then the record's removal `Done`, then the journal's) and the
+/// draft told of, and a record that holds nothing unwritten (clean, removed,
+/// the empty record, an older release's marker) is swept with no draft.
+/// Only then is the mark cleared, and a session is built from the file as
+/// where no pair holds text. A load that cannot go on, and a draft not kept,
+/// refuse the load and leave the mark for the next.
+///
+/// An open that keeps no draft ([`GoneFiles::Leave`]: an Everything reset's,
+/// which wipes the drafts) does not load the path: its pair and its mark
+/// stay, and the reset's look at the store names the path where its pair
+/// holds unwritten text ([`recovery::unsettled`]).
+fn load_marked(
+    workspace: &Workspace,
+    path: &str,
+    loader: Loader,
+    notices: &Mutex<Vec<KeptNotice>>,
+) -> Loaded {
+    if loader == Loader::Open(GoneFiles::Leave) {
+        tracing::info!(
+            path,
+            "a document's pair may hold a push it refused; left for an open that keeps it as a \
+             draft"
+        );
+        return Loaded::Left;
+    }
+    let loaded = match recovery::load(workspace, RecoveryKind::Document, path) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            tracing::warn!(
+                path,
+                %error,
+                "a document's pair that may hold a push it refused cannot be loaded; left for a \
+                 later load"
+            );
+            return Loaded::Refused(error.into());
+        }
+    };
+    tell(notices, set_aside_notices(&loaded.aside));
+    let foreign = loaded.head.is_some();
+    let slot = match loaded.record {
+        Some(record)
+            if !matches!(
+                record.lifecycle,
+                RecoveryState::Clean | RecoveryState::Removed
+            ) =>
+        {
+            let record = replayed_over(record, loaded.head);
+            match recovery::keep_as_draft(workspace, &record, &record.authority.content) {
+                Ok(draft) => {
+                    tell(notices, vec![KeptNotice::of(draft)]);
+                    RecordSlot::absent()
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path,
+                        %error,
+                        "keeping a document's pair that may hold a push it refused as a draft \
+                         failed; left for a later load"
+                    );
+                    return Loaded::Refused(error.into());
+                }
+            }
+        }
+        None if !loaded.skipped => RecordSlot::absent(),
+        record => {
+            let slot = match &record {
+                Some(record) => RecordSlot::loaded(record, foreign),
+                None => RecordSlot::marker(),
+            };
+            slot.removed_at_load(sweep_pair(workspace, path))
+        }
+    };
+    recovery::unmark(workspace, path);
+    Loaded::NoPair { slot }
 }
 
 /// The session an attach builds from `path`'s file, `seed`, where no pair
@@ -17480,6 +17612,909 @@ mod tests {
                     slot_line("recorded", "none", Some(1), false, false, false)
                 ),
                 "(the slot at the load, after the tick)"
+            );
+        }
+    }
+
+    // ---- a push's step refused after its I/O began is never loaded --------
+
+    mod void_mark {
+        use super::pair_load::{copy_tree, fail_stage, journal_file, StageHold};
+        use super::record_slot::{pair_on_disk, seen, slot_line};
+        use super::*;
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+
+        const RECORD: &str = "v1/documents/a.md.json";
+        const JOURNAL: &str = "v1/documents/a.md.journal";
+
+        /// What `handle`'s push of `text` at the end of its session's text,
+        /// at `base`, answers, as its Debug form.
+        async fn append(handle: &DocAttachHandle, fx: &Fixture, base: u64, text: &str) -> String {
+            let end = handle
+                .session()
+                .http_read_view()
+                .content
+                .encode_utf16()
+                .count();
+            let pushed = handle
+                .push(
+                    Ok(&fx.workspace),
+                    base,
+                    None,
+                    vec![update("c1", json!([end, [0, text]]))],
+                )
+                .await;
+            format!("{:?}", pushed.map(|_| ()))
+        }
+
+        /// Whether `a.md` is marked in `fx`'s store.
+        fn marked(fx: &Fixture) -> bool {
+            recovery::marked(&fx.workspace, "a.md")
+        }
+
+        /// Whether `a.md` was marked in `fx`'s store where the next push of
+        /// `session` lets go of its slot, read there by the push's release
+        /// hook.
+        fn marked_at_release(
+            fx: &Fixture,
+            session: &DocSession,
+        ) -> std::sync::mpsc::Receiver<bool> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let workspace = Arc::clone(&fx.workspace);
+            session.test_on_next_push_release(move |path| {
+                let _ = tx.send(recovery::marked(&workspace, path));
+            });
+            rx
+        }
+
+        /// What the release hook of [`marked_at_release`] read, within the
+        /// test's bound.
+        fn read_at_release(
+            rx: &std::sync::mpsc::Receiver<bool>,
+        ) -> Result<bool, std::sync::mpsc::RecvTimeoutError> {
+            tokio::task::block_in_place(|| rx.recv_timeout(GATE_BOUND))
+        }
+
+        /// What `session`'s slot holds once the guard a job let go of is
+        /// released.
+        async fn seen_once_free(session: &DocSession) -> String {
+            drop(session.record_slot.lock().await);
+            seen(session)
+        }
+
+        /// A test's ends of a gate at a push's commit: the push says it is
+        /// there, then waits for its release.
+        fn commit_gate(
+            session: &DocSession,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (entered, at_gate) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            session.test_hold_next_push_commit(RecordGate {
+                entered,
+                release: released,
+            });
+            (at_gate, release)
+        }
+
+        /// A session of `a.md` (`hello`) whose push of `X` is refused after
+        /// its record step's rename, the outcome not known: the store holds
+        /// `helloX` and the session `hello`.
+        async fn a_record_step_not_known(
+            fx: &Arc<Fixture>,
+        ) -> (
+            DocAttachHandle,
+            mpsc::UnboundedReceiver<String>,
+            Arc<DocSession>,
+        ) {
+            let (handle, rx) = attach(fx, "a.md", "w1", None).await;
+            let session = Arc::clone(handle.session());
+            let (failing, failed) = fail_stage(fx, Stage::PublishEnd, RECORD);
+            let refused = append(&handle, fx, 0, "X").await;
+            drop(failing);
+            assert_eq!(
+                (
+                    refused.as_str(),
+                    failed.load(Ordering::SeqCst),
+                    session.http_read_view().content.as_str(),
+                    pair_on_disk(fx, "a.md").0.map(|(text, ..)| text)
+                ),
+                ("Err(NotRecorded)", 1, "hello", Some("helloX".to_string())),
+                "fixture: (the push's answer, its failures, the text, the record)"
+            );
+            (handle, rx, session)
+        }
+
+        /// Close `fx`'s sessions for good, each record step of the close
+        /// failing at `stage` named `rel`, and answer how many failed and
+        /// which sessions' text the close lost.
+        async fn close_for_good_failing(
+            fx: &Fixture,
+            stage: Stage,
+            rel: &'static str,
+        ) -> (usize, Vec<String>) {
+            let (failing, failed) = fail_stage(fx, stage, rel);
+            let closed = fx
+                .registry
+                .close_all_at_shutdown(Some(&fx.workspace), &fx.self_writes, StopKind::Close)
+                .await;
+            drop(failing);
+            (failed.load(Ordering::SeqCst), closed.lost)
+        }
+
+        /// What a first attach of `a.md` through `registry` serves, or why it
+        /// was refused.
+        fn attach_doc(
+            registry: &Arc<DocRegistry>,
+            workspace: &Arc<Workspace>,
+        ) -> tokio::task::JoinHandle<Result<Value, String>> {
+            let (registry, workspace) = (Arc::clone(registry), Arc::clone(workspace));
+            tokio::spawn(async move {
+                let mut handle = registry
+                    .attach(&workspace, "a.md", "w-later", None)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let answer = drain(&mut handle.take_frames()).remove(0);
+                Ok(answer["doc"].clone())
+            })
+        }
+
+        /// What a later session serves for `a.md` or why its attach was
+        /// refused, then the drafts, the pair and whether the path is marked.
+        type Later = (
+            Result<Value, String>,
+            Vec<(String, String)>,
+            (Option<(String, u64, Option<String>)>, bool),
+            bool,
+        );
+
+        /// What a new registry of this process serves for `a.md` in `fx`,
+        /// then the drafts, the pair and whether the path is marked.
+        async fn served_by_a_later_session(fx: &Fixture) -> Later {
+            let later = Arc::new(DocRegistry::new());
+            let served = tokio::time::timeout(GATE_BOUND, attach_doc(&later, &fx.workspace))
+                .await
+                .expect("the attach ends")
+                .unwrap();
+            (served, drafts(fx), pair_on_disk(fx, "a.md"), marked(fx))
+        }
+
+        /// What [`served_by_a_later_session`] answers where the refused
+        /// `helloX` is kept as a draft and the file's `hello` served.
+        fn kept_as_a_draft() -> Later {
+            (
+                Ok(json!("hello")),
+                vec![("recovered-a.md".to_string(), "helloX".to_string())],
+                (None, false),
+                false,
+            )
+        }
+
+        /// A copy of `fx` as a crash leaves it at this instant, its drafts
+        /// included.
+        fn copy_with_drafts(fx: &Fixture) -> Fixture {
+            let copy = crashed_copy(fx);
+            if fx.workspace.drafts_dir().is_dir() {
+                copy_tree(fx.workspace.drafts_dir(), copy.workspace.drafts_dir());
+            }
+            copy
+        }
+
+        /// The text of each draft of `fx`, by name.
+        fn drafts(fx: &Fixture) -> Vec<(String, String)> {
+            let Ok(names) = std::fs::read_dir(fx.workspace.drafts_dir()) else {
+                return Vec::new();
+            };
+            let mut drafts: Vec<(String, String)> = names
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter_map(|name| {
+                    let primary = fx.workspace.drafts_dir().join(&name).join("draft.md");
+                    std::fs::read_to_string(primary)
+                        .ok()
+                        .map(|text| (name, text))
+                })
+                .collect();
+            drafts.sort();
+            drafts
+        }
+
+        /// What a load over `copy` serves for `a.md`, and the drafts it holds.
+        async fn what_a_copy_keeps(copy: &Fixture) -> (Value, Vec<(String, String)>) {
+            (served(copy, "a.md").await.1, drafts(copy))
+        }
+
+        /// A record step held past its push's deadline lands once the push
+        /// is answered `not-recorded`, and the session's repair fails at its
+        /// close for good. A new registry of the same process then attaches:
+        /// the refused edit is not served, its text is kept as a draft, the
+        /// pair is removed and the mark cleared, and a copy taken after the
+        /// draft, and one taken after the record's removal, each keep the
+        /// refused text.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_step_refused_after_its_io_began_is_not_served_by_a_later_session() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            let at_release = marked_at_release(&fx, &session);
+            fx.registry
+                .test_set_push_deadline(Duration::from_millis(300));
+            let held = StageHold::new(&fx, Stage::PublishStart, RECORD, RECORD);
+            let pushing = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move { append(&ha, &fx, 0, "X").await })
+            };
+            let entered = held.entered();
+            let refused = tokio::time::timeout(GATE_BOUND, pushing)
+                .await
+                .expect("the push is answered by its deadline")
+                .unwrap();
+            held.release();
+            let released = read_at_release(&at_release);
+            let (failed, lost) = close_for_good_failing(&fx, Stage::Unlink, RECORD).await;
+            let before = (
+                entered,
+                refused,
+                released,
+                failed,
+                lost,
+                session.closed.load(Ordering::SeqCst),
+                marked(&fx),
+            );
+
+            let later = Arc::new(DocRegistry::new());
+            let at_draft = StageHold::new(&fx, Stage::Unlink, RECORD, RECORD);
+            let attaching = attach_doc(&later, &fx.workspace);
+            let drafted = at_draft.entered();
+            let kept_at_draft = copy_with_drafts(&fx);
+            let at_removal =
+                StageHold::new(&fx, Stage::UnlinkDirSync, "v1/documents", "v1/documents");
+            at_draft.release();
+            let removed = at_removal.entered();
+            let kept_at_removal = copy_with_drafts(&fx);
+            at_removal.release();
+            let served = tokio::time::timeout(GATE_BOUND, attaching)
+                .await
+                .expect("the attach ends")
+                .unwrap();
+            assert_eq!(
+                (
+                    before,
+                    (drafted, removed),
+                    (served, drafts(&fx), pair_on_disk(&fx, "a.md"), marked(&fx)),
+                    what_a_copy_keeps(&kept_at_draft).await,
+                    what_a_copy_keeps(&kept_at_removal).await,
+                ),
+                (
+                    (
+                        true,
+                        "Err(NotRecorded)".to_string(),
+                        Ok(true),
+                        1,
+                        vec![],
+                        true,
+                        true
+                    ),
+                    (true, true),
+                    kept_as_a_draft(),
+                    (
+                        json!("helloX"),
+                        vec![("recovered-a.md".to_string(), "helloX".to_string())]
+                    ),
+                    (
+                        json!("hello"),
+                        vec![("recovered-a.md".to_string(), "helloX".to_string())]
+                    ),
+                ),
+                "((the push's step held, its answer, marked at its slot's release, the close's \
+                 failed repairs, its losses, closed, marked), (the attach's job reached the \
+                 record's removal after the draft, then that removal's sync), (what the attach \
+                 serves, the drafts, the pair, marked); what a copy taken at the draft and one \
+                 taken after the record's removal serve and keep)"
+            );
+        }
+
+        /// An Everything reset's load (`GoneFiles::Leave`) does not load a
+        /// marked path: no session, no draft, the pair and the mark stay,
+        /// and the reset's look at the store names the path. The open's load
+        /// (`GoneFiles::Draft`) then keeps the refused text as a draft and
+        /// tells of it, removes the pair and clears the mark.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_everything_resets_load_leaves_a_marked_path_and_the_opens_load_drafts_it() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (_ha, _rxa, _session) = a_record_step_not_known(&fx).await;
+            close_for_good_failing(&fx, Stage::Unlink, RECORD).await;
+            let later = Arc::new(DocRegistry::new());
+            later
+                .load_recoveries_with(&fx.workspace, GoneFiles::Leave)
+                .await;
+            let at_reset = (
+                later.get("a.md").is_some(),
+                drafts(&fx),
+                pair_on_disk(&fx, "a.md").0.map(|(text, ..)| text),
+                marked(&fx),
+                recovery::unsettled(&fx.workspace, RecoveryKind::Document).paths,
+            );
+            later
+                .load_recoveries_with(&fx.workspace, GoneFiles::Draft)
+                .await;
+            let notices = later.recovery_notices();
+            assert_eq!(
+                (
+                    at_reset,
+                    (
+                        later.get("a.md").is_some(),
+                        drafts(&fx),
+                        pair_on_disk(&fx, "a.md"),
+                        marked(&fx)
+                    ),
+                    matches!(
+                        notices.as_slice(),
+                        [RecoveryNotice::Draft { path, draft, .. }]
+                            if path == "a.md" && draft == "recovered-a.md"
+                    ),
+                ),
+                (
+                    (
+                        false,
+                        vec![],
+                        Some("helloX".to_string()),
+                        true,
+                        vec!["a.md".to_string()]
+                    ),
+                    (
+                        false,
+                        vec![("recovered-a.md".to_string(), "helloX".to_string())],
+                        (None, false),
+                        false
+                    ),
+                    true
+                ),
+                "((after the reset's load: a session, the drafts, the record, marked, what \
+                 the reset's look names), (after the open's load: a session, the drafts, the \
+                 pair, marked), the draft told of: {notices:?})"
+            );
+        }
+
+        /// A marked path's load whose attach is cancelled after its draft,
+        /// before the pair's removal: a second attach does not pass the
+        /// path's lock while the job runs, and once it ends the pair is gone,
+        /// the mark cleared, one draft made and told of, and the file served.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_marked_paths_load_whose_attach_is_cancelled_ends_with_its_draft_told() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (_ha, _rxa, _session) = a_record_step_not_known(&fx).await;
+            close_for_good_failing(&fx, Stage::Unlink, RECORD).await;
+            let later = Arc::new(DocRegistry::new());
+            let hold = StageHold::new(&fx, Stage::Unlink, RECORD, RECORD);
+            let first = attach_doc(&later, &fx.workspace);
+            let entered = hold.entered();
+            first.abort();
+            let cancelled = first.await.unwrap_err().is_cancelled();
+            let second = attach_doc(&later, &fx.workspace);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let waited = !second.is_finished();
+            hold.release();
+            let served = tokio::time::timeout(GATE_BOUND, second)
+                .await
+                .expect("the second attach ends")
+                .unwrap();
+            let notices = later.recovery_notices();
+            assert_eq!(
+                (
+                    (entered, cancelled, waited),
+                    (served, drafts(&fx), pair_on_disk(&fx, "a.md"), marked(&fx)),
+                    matches!(
+                        notices.as_slice(),
+                        [RecoveryNotice::Draft { path, draft, .. }]
+                            if path == "a.md" && draft == "recovered-a.md"
+                    ),
+                ),
+                ((true, true, true), kept_as_a_draft(), true),
+                "((the first load's job reached the record's removal after its draft, its \
+                 attach cancelled, the second attach waited), (what the second serves, the \
+                 drafts, the pair, marked), the draft told of: {notices:?})"
+            );
+        }
+
+        /// A push whose task is aborted while its job writes: the job lands
+        /// and lets the guard go with the mark armed, which marks the path
+        /// before the slot is released. Once the clean session is closed for
+        /// good, its repair failing, a new registry of the same process does
+        /// not serve the step.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_aborted_while_its_step_writes_marks_its_path_before_the_slot_goes() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            let at_release = marked_at_release(&fx, &session);
+            let held = StageHold::new(&fx, Stage::PublishStart, RECORD, RECORD);
+            let pushing = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move { append(&ha, &fx, 0, "X").await })
+            };
+            let entered = held.entered();
+            pushing.abort();
+            let cancelled = pushing.await.unwrap_err().is_cancelled();
+            held.release();
+            let released = read_at_release(&at_release);
+            let in_flight = seen_once_free(&session).await;
+            let (failed, lost) = close_for_good_failing(&fx, Stage::Unlink, RECORD).await;
+            assert_eq!(
+                (
+                    (entered, cancelled, released, in_flight, failed, lost),
+                    served_by_a_later_session(&fx).await
+                ),
+                (
+                    (
+                        true,
+                        true,
+                        Ok(true),
+                        slot_line("absent", "none", None, false, false, false) + ", in flight",
+                        1,
+                        vec![]
+                    ),
+                    kept_as_a_draft()
+                ),
+                "((the step held, the push cancelled, marked at the slot's release, the \
+                 slot, the close's failed repairs, its losses), what a later session serves, \
+                 the drafts, the pair, marked)"
+            );
+        }
+
+        /// A push whose task is aborted after its step was `Done` and before
+        /// its commit: the guard goes with the mark armed, which marks the
+        /// path before the slot is released, and once the clean session is
+        /// closed for good, its repair failing, a new registry of the same
+        /// process does not serve the step.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_aborted_between_its_done_and_its_commit_is_not_served_later() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            let at_release = marked_at_release(&fx, &session);
+            let (at_gate, _release) = commit_gate(&session);
+            let pushing = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move { append(&ha, &fx, 0, "X").await })
+            };
+            let entered = tokio::time::timeout(GATE_BOUND, at_gate).await.is_ok();
+            pushing.abort();
+            let cancelled = pushing.await.unwrap_err().is_cancelled();
+            let released = read_at_release(&at_release);
+            let text = session.http_read_view().content;
+            let (failed, lost) = close_for_good_failing(&fx, Stage::Unlink, RECORD).await;
+            assert_eq!(
+                (
+                    (entered, cancelled, released, text, failed, lost),
+                    served_by_a_later_session(&fx).await
+                ),
+                (
+                    (true, true, Ok(true), "hello".to_string(), 1, vec![]),
+                    kept_as_a_draft()
+                ),
+                "((the push at its commit, cancelled, marked at the slot's release, the \
+                 text, the close's failed repairs, its losses), what a later session serves, \
+                 the drafts, the pair, marked)"
+            );
+        }
+
+        /// A journal's creation whose outcome is not known, followed by a
+        /// record step that is `NotDone`: the push is refused, the slot is
+        /// unsettled and owes the journal's removal, and the path is marked.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_record_step_not_done_after_a_creation_not_known_marks_the_path() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            assert_eq!(
+                append(&ha, &fx, 0, "X").await,
+                "Ok(())",
+                "fixture: a record step"
+            );
+            let at_release = marked_at_release(&fx, &session);
+            let (creating, created) = fail_stage(&fx, Stage::FileSync, JOURNAL);
+            let (recording, recorded) = fail_stage(&fx, Stage::PublishStart, RECORD);
+            let refused = append(&ha, &fx, 1, "Y").await;
+            drop((creating, recording));
+            assert_eq!(
+                (
+                    refused,
+                    created.load(Ordering::SeqCst),
+                    recorded.load(Ordering::SeqCst),
+                    session.http_read_view().content,
+                    seen(&session),
+                    read_at_release(&at_release),
+                    marked(&fx)
+                ),
+                (
+                    "Err(NotRecorded)".to_string(),
+                    1,
+                    1,
+                    "helloX".to_string(),
+                    slot_line("unsettled", "none", None, true, false, true) + ", in flight",
+                    Ok(true),
+                    true
+                ),
+                "(the answer, the creation's and the record's failures, the text, the slot, \
+                 marked at the slot's release, marked)"
+            );
+        }
+
+        /// A push whose step is `Done` but held at its commit past its
+        /// deadline is refused and not committed: the slot is unsettled and
+        /// the path marked.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_done_held_past_the_deadline_before_its_commit_marks_the_path() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            fx.registry
+                .test_set_push_deadline(Duration::from_millis(300));
+            let (at_gate, release) = commit_gate(&session);
+            let pushing = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move { append(&ha, &fx, 0, "X").await })
+            };
+            let entered = tokio::time::timeout(GATE_BOUND, at_gate).await.is_ok();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = release.send(());
+            let refused = tokio::time::timeout(GATE_BOUND, pushing)
+                .await
+                .expect("the push ends")
+                .unwrap();
+            assert_eq!(
+                (
+                    entered,
+                    refused,
+                    session.http_read_view().content,
+                    seen(&session),
+                    marked(&fx)
+                ),
+                (
+                    true,
+                    "Err(NotRecorded)".to_string(),
+                    "hello".to_string(),
+                    slot_line("unsettled", "none", None, false, false, false) + ", in flight",
+                    true
+                ),
+                "(the push at its commit, its answer, the text, the slot, marked)"
+            );
+        }
+
+        /// A marked path whose repairs end in the empty record, its
+        /// publication not known with the rename done, stays marked; once
+        /// its clean session is closed for good, a new registry of the same
+        /// process sweeps that record with no draft, clears the mark and
+        /// serves the file.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_marked_path_whose_record_holds_nothing_unwritten_is_swept_with_no_draft() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (_ha, _rxa, session) = a_record_step_not_known(&fx).await;
+            let (failing, removal) = fail_stage(&fx, Stage::Unlink, RECORD);
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(failing);
+            let after_removal = (removal.load(Ordering::SeqCst), marked(&fx));
+            let (failed, lost) = close_for_good_failing(&fx, Stage::PublishEnd, RECORD).await;
+            let empty = recovery::read(&fx.workspace, RecoveryKind::Document, "a.md");
+            let empty = matches!(
+                empty,
+                Ok(recovery::Stored::Record(record))
+                    if matches!(record.lifecycle, RecoveryState::Clean)
+                        && record.authority.content.is_empty()
+            );
+            assert_eq!(
+                (
+                    after_removal,
+                    (failed, lost, empty, marked(&fx)),
+                    served_by_a_later_session(&fx).await
+                ),
+                (
+                    (1, true),
+                    (1, vec![], true, true),
+                    (Ok(json!("hello")), vec![], (None, false), false)
+                ),
+                "((the tick's failed removal, marked), (the close's failed publications, its \
+                 losses, the empty record at the name, marked), what a later session serves, \
+                 the drafts, the pair, marked)"
+            );
+        }
+
+        /// A push whose task is aborted while its job creates the journal:
+        /// the creation lands after the push abandoned it, so the file is at
+        /// the journal's name with its handle closed and nothing of the slot
+        /// covering it. The tick's repair takes the step left in flight as
+        /// owing that file's removal, and removes it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_journal_a_push_left_with_nobody_to_take_it_is_removed_by_the_repair() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            assert_eq!(
+                append(&ha, &fx, 0, "X").await,
+                "Ok(())",
+                "fixture: a record step"
+            );
+            let at_release = marked_at_release(&fx, &session);
+            let held = StageHold::new(&fx, Stage::FileSync, JOURNAL, JOURNAL);
+            let pushing = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move { append(&ha, &fx, 1, "Y").await })
+            };
+            let entered = held.entered();
+            pushing.abort();
+            let cancelled = pushing.await.unwrap_err().is_cancelled();
+            held.release();
+            let released = read_at_release(&at_release);
+            let left = (
+                journal_file(&fx, "a.md").exists(),
+                seen_once_free(&session).await,
+                session.lock_state().recovery_pending,
+            );
+            session.persist_pending_recovery(&fx.workspace).await;
+            assert_eq!(
+                (
+                    (entered, cancelled, released, left),
+                    pair_on_disk(&fx, "a.md")
+                        .0
+                        .map(|(text, version, _)| (text, version)),
+                    journal_file(&fx, "a.md").exists(),
+                    seen(&session),
+                    marked(&fx)
+                ),
+                (
+                    (
+                        true,
+                        true,
+                        Ok(true),
+                        (
+                            true,
+                            slot_line("recorded", "none", None, false, false, false)
+                                + ", in flight",
+                            true
+                        )
+                    ),
+                    Some(("helloX".to_string(), 1)),
+                    false,
+                    slot_line("recorded", "none", Some(1), false, false, false),
+                    false
+                ),
+                "((the creation held, the push cancelled, marked at the slot's release, (the \
+                 journal's file, the slot, the record due) once the job ended), the record \
+                 after the tick, the journal's file, the slot, marked)"
+            );
+        }
+
+        /// A hold on the first removal of `rel` in `fx`'s store that is not a
+        /// creation's removal of what it found at its name: that removal says
+        /// it is there, then waits for its release, within ten seconds.
+        fn hold_a_removal_outside_a_creation(
+            fx: &Fixture,
+            rel: &'static str,
+        ) -> (
+            stages::Observing,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (entered_tx, released) = (Mutex::new(entered_tx), Mutex::new(released));
+            let (creating, held) = (AtomicBool::new(false), AtomicBool::new(false));
+            let observing = stages::observe(move |at, named, reached| {
+                if at != root.as_path() || named != rel {
+                    return Ok(());
+                }
+                match reached {
+                    Stage::RemoveBeforeCreate => creating.store(true, Ordering::SeqCst),
+                    Stage::Unlink if creating.swap(false, Ordering::SeqCst) => {}
+                    Stage::Unlink if !held.swap(true, Ordering::SeqCst) => {
+                        let _ = entered_tx.lock().unwrap().send(());
+                        let _ = released
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10));
+                    }
+                    _ => {}
+                }
+                Ok(())
+            });
+            (observing, entered, release)
+        }
+
+        /// A push whose repair is `Done` over a slot that then owes the
+        /// removal of its old journal leaves that removal owed: a removal
+        /// that stalls does not carry the push past its deadline, and the
+        /// push is committed in time, its own creation of the journal
+        /// replacing what is at the name.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_whose_repair_owes_a_journals_removal_is_committed_in_time() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(ha.session());
+            assert_eq!(
+                append(&ha, &fx, 0, "X").await,
+                "Ok(())",
+                "fixture: a record step"
+            );
+            assert_eq!(append(&ha, &fx, 1, "Y").await, "Ok(())", "fixture: a delta");
+            let (failing, failed) = fail_stage(&fx, Stage::AppendSync, JOURNAL);
+            let refused = append(&ha, &fx, 2, "Z").await;
+            drop(failing);
+            let unsettled = (refused, failed.load(Ordering::SeqCst), seen(&session));
+            let deadline = Duration::from_millis(1000);
+            fx.registry.test_set_push_deadline(deadline);
+            let (_holding, entered, release) = hold_a_removal_outside_a_creation(&fx, JOURNAL);
+            let started = Instant::now();
+            let pushed = append(&ha, &fx, 2, "W").await;
+            let took = started.elapsed();
+            let cleanup_held = entered.try_recv().is_ok();
+            let _ = release.send(());
+            assert_eq!(
+                (
+                    unsettled,
+                    pushed,
+                    took < deadline,
+                    cleanup_held,
+                    session.http_read_view().content,
+                    loaded_copy(&fx).await
+                ),
+                (
+                    (
+                        "Err(NotRecorded)".to_string(),
+                        1,
+                        slot_line("unsettled", "own", None, true, false, false) + ", in flight"
+                    ),
+                    "Ok(())".to_string(),
+                    true,
+                    false,
+                    "helloXYW".to_string(),
+                    json!("helloXYW")
+                ),
+                "((the refusal, its failures, the slot), the next push's answer, answered \
+                 within its deadline, a removal outside a creation held meanwhile, the text, \
+                 a copy's)"
+            );
+        }
+
+        /// The text a load over a copy of `fx` taken now serves for `a.md`.
+        async fn loaded_copy(fx: &Fixture) -> Value {
+            served(&crashed_copy(fx), "a.md").await.1
+        }
+
+        /// What the release hook of the next push of `session` reads there:
+        /// whether `workspace` still upgrades, and whether `a.md` is marked
+        /// by then.
+        fn handle_at_release(
+            session: &DocSession,
+            workspace: std::sync::Weak<Workspace>,
+        ) -> std::sync::mpsc::Receiver<(bool, bool)> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            session.test_on_next_push_release(move |path| {
+                let alive = workspace.upgrade();
+                let marked = alive
+                    .as_deref()
+                    .is_some_and(|workspace| recovery::marked(workspace, path));
+                let _ = tx.send((alive.is_some(), marked));
+            });
+            rx
+        }
+
+        /// A push whose task owned the fixture's one handle of its workspace
+        /// is aborted while its record step is held, so its job's handle is
+        /// the last. The job lands, finds the push gone and lets its guard go
+        /// with the mark armed: the workspace is still open when the mark is
+        /// in the set, and closes after.
+        #[tokio::test]
+        async fn an_abandoned_jobs_workspace_stays_open_until_its_mark_is_in() {
+            let Fixture {
+                _cfg,
+                root: _root,
+                workspace,
+                registry,
+                ..
+            } = fixture(&[("a.md", "hello")]);
+            let store = workspace.editor_sessions().unwrap().root().to_path_buf();
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (entered_tx, released) = (Mutex::new(entered_tx), Mutex::new(released));
+            let held = AtomicBool::new(false);
+            let _holding = stages::observe(move |at, named, reached| {
+                if at == store.as_path()
+                    && named == RECORD
+                    && reached == Stage::PublishStart
+                    && !held.swap(true, Ordering::SeqCst)
+                {
+                    let _ = entered_tx.lock().unwrap().send(());
+                    let _ = released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
+                }
+                Ok(())
+            });
+            let mut handle = registry
+                .attach(&workspace, "a.md", "w1", None)
+                .await
+                .expect("attach");
+            let frames = handle.take_frames();
+            let at_release = handle_at_release(handle.session(), Arc::downgrade(&workspace));
+            let weak = Arc::downgrade(&workspace);
+            let pushing = tokio::spawn(async move {
+                let _frames = frames;
+                let pushed = handle
+                    .push(
+                        Ok(&workspace),
+                        0,
+                        None,
+                        vec![update("c1", json!([5, [0, "X"]]))],
+                    )
+                    .await;
+                format!("{:?}", pushed.map(|_| ()))
+            });
+            let reached = tokio::time::timeout(GATE_BOUND, async {
+                while entered.try_recv().is_err() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok();
+            pushing.abort();
+            let cancelled = pushing.await.unwrap_err().is_cancelled();
+            let job_only = weak.strong_count();
+            let _ = release.send(());
+            let read = at_release.recv_timeout(GATE_BOUND);
+            let closed = tokio::time::timeout(GATE_BOUND, async {
+                while weak.strong_count() > 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok();
+            assert_eq!(
+                (reached, cancelled, job_only, read, closed),
+                (true, true, 2, Ok((true, true)), true),
+                "(the step held, the push cancelled, the job's handles of the workspace, \
+                 (the workspace open, the path marked) at the slot's release, the workspace \
+                 closed after)"
+            );
+        }
+
+        /// A push's guard whose step was issued, dropped on another thread
+        /// with its mark armed as a landed step's result nobody receives is:
+        /// the workspace the step was issued into stays open, through the
+        /// guard's own handle, until the mark is in the set.
+        #[tokio::test]
+        async fn a_guard_dropped_with_its_step_issued_keeps_its_workspace_until_its_mark_is_in() {
+            let Fixture {
+                _cfg,
+                root: _root,
+                workspace,
+                registry,
+                ..
+            } = fixture(&[("a.md", "hello")]);
+            let mut handle = registry
+                .attach(&workspace, "a.md", "w1", None)
+                .await
+                .expect("attach");
+            let _frames = handle.take_frames();
+            let session = Arc::clone(handle.session());
+            let at_release = handle_at_release(&session, Arc::downgrade(&workspace));
+            let weak = Arc::downgrade(&workspace);
+            let mut held = SlotHeld::new(
+                Arc::clone(&session.record_slot).lock_owned().await,
+                Arc::clone(&session),
+            );
+            held.at_release = session.push_hooks.at_release(&session.path);
+            held.issue_push(&workspace);
+            drop(workspace);
+            std::thread::spawn(move || drop(held)).join().unwrap();
+            assert_eq!(
+                (at_release.recv_timeout(GATE_BOUND), weak.strong_count()),
+                (Ok((true, true)), 0),
+                "((the workspace open, the path marked) at the slot's release, the handles \
+                 left after)"
             );
         }
     }

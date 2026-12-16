@@ -2927,6 +2927,41 @@ mod tests {
         assert_eq!(std::fs::read_to_string(file).unwrap(), "helloY");
     }
 
+    /// A record whose path is marked in its store, as a push's step refused
+    /// once its I/O began marks it, is not loaded by an Everything reset:
+    /// none of its text is written to the file, and the reset refuses,
+    /// naming the path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_refuses_over_a_marked_path_and_writes_none_of_it() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "hello").unwrap();
+        leave_dirty_record(&state, "a.md", serde_json::json!([5, [0, "Y"]])).await;
+        drop(crate::doc_sessions::recovery::ArmedMark::arm(
+            &workspace, "a.md",
+        ));
+        drop(workspace);
+        let file = state.workspace_root.join("a.md");
+
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                body["paths"].clone(),
+                std::fs::read_to_string(file).unwrap()
+            ),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!("unsaved_documents"),
+                serde_json::json!(["a.md"]),
+                "hello".to_string()
+            ),
+            "{body}"
+        );
+    }
+
     /// A record whose file the reset cannot look at (behind a directory it
     /// may not search), which no open could load, is text no session holds:
     /// an Everything reset refuses while it is there, naming its path, and

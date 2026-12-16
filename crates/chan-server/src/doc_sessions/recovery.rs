@@ -35,8 +35,10 @@
 //! A record a read fails on for an I/O error is not judged: it stays where it
 //! is for a later read ([`Stored::Unreadable`]).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use std::borrow::Cow;
 
@@ -1300,6 +1302,83 @@ pub(crate) fn remove_void_journal(workspace: &Workspace, path: &str) {
         Ok(store) => remove_journal(store, path),
         Err(error) => {
             tracing::warn!(path, %error, "a document's journal could not be removed; left");
+        }
+    }
+}
+
+/// The documents whose store may hold a push's step that was refused once
+/// its I/O began, by the store's root and the document's path. The set is
+/// the process's, not a registry's or a tenant's: a session can be closed,
+/// reaped or lost with its tenant, and the same process can serve the
+/// workspace again from a new registry, whose load must not serve the
+/// refused step. Keyed by the store's root, so a copy of a store carries no
+/// mark.
+static VOID_MARKS: Mutex<BTreeMap<PathBuf, BTreeSet<String>>> = Mutex::new(BTreeMap::new());
+
+/// The set of void marks, entered also after a holder panicked: it holds
+/// only paths, and a mark lost to a poisoned lock would let a load serve a
+/// refused step.
+fn void_marks() -> MutexGuard<'static, BTreeMap<PathBuf, BTreeSet<String>>> {
+    VOID_MARKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The root the void marks of `workspace`'s store are keyed by: its path,
+/// known without opening the store.
+fn marks_root(workspace: &Workspace) -> &Path {
+    &workspace.paths().editor_sessions
+}
+
+/// The mark of a push's step that carries text no commit holds yet, armed
+/// before the step's first I/O. It is disarmed ([`Self::disarm`]) where the
+/// step is known `NotDone` and where it is committed. Dropped armed, in every
+/// other case (a step whose outcome is not known, a `Done` the push did not
+/// commit, a job its push abandoned or whose result nobody received, a task
+/// cancelled or unwound), it marks its document's path in its store
+/// ([`marked`]), with no I/O and no way to fail.
+pub(crate) struct ArmedMark(Option<(PathBuf, String)>);
+
+impl ArmedMark {
+    /// Arm the mark of `path` in `workspace`'s store.
+    pub(crate) fn arm(workspace: &Workspace, path: &str) -> Self {
+        Self(Some((
+            marks_root(workspace).to_path_buf(),
+            path.to_string(),
+        )))
+    }
+
+    /// The step is settled, and the store holds nothing of it that the
+    /// session does not.
+    pub(crate) fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ArmedMark {
+    fn drop(&mut self) {
+        if let Some((root, path)) = self.0.take() {
+            void_marks().entry(root).or_default().insert(path);
+        }
+    }
+}
+
+/// Whether `path` is marked in `workspace`'s store: its pair may hold a
+/// push's step that was refused once its I/O began, so no load builds a
+/// session from that pair.
+pub(crate) fn marked(workspace: &Workspace, path: &str) -> bool {
+    void_marks()
+        .get(marks_root(workspace))
+        .is_some_and(|paths| paths.contains(path))
+}
+
+/// Clear `path`'s mark in `workspace`'s store: its pair holds nothing of a
+/// refused step, or what it held is kept as a draft.
+pub(crate) fn unmark(workspace: &Workspace, path: &str) {
+    let root = marks_root(workspace);
+    let mut marks = void_marks();
+    if let Some(paths) = marks.get_mut(root) {
+        paths.remove(path);
+        if paths.is_empty() {
+            marks.remove(root);
         }
     }
 }
