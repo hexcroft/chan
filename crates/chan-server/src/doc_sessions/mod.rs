@@ -1378,27 +1378,32 @@ impl DocSession {
                 },
             },
         };
-        Some(RecoveryRecord::new(
-            RecoveryKind::Document,
-            self.path.clone(),
-            RecoveryAuthority {
-                content: st.text.clone(),
-                version: st.version,
-                write_budget: st.write_budget,
-                flushed_mtime_ns: st.flushed_mtime_ns,
-            },
-            RecoveryBaseline {
-                content: st.baseline.content.clone(),
-                content_hash: st.baseline.content_hash,
-                mtime_ns: st.baseline.mtime_ns,
-                authority_version: st.baseline.authority_version,
-            },
-            lifecycle,
-        ))
+        Some(
+            RecoveryRecord::new(
+                RecoveryKind::Document,
+                self.path.clone(),
+                RecoveryAuthority {
+                    content: st.text.clone(),
+                    version: st.version,
+                    write_budget: st.write_budget,
+                    flushed_mtime_ns: st.flushed_mtime_ns,
+                },
+                RecoveryBaseline {
+                    content: st.baseline.content.clone(),
+                    content_hash: st.baseline.content_hash,
+                    mtime_ns: st.baseline.mtime_ns,
+                    authority_version: st.baseline.authority_version,
+                },
+                lifecycle,
+            )
+            .with_journal(journal::new_id()),
+        )
     }
 
     /// Whether this session's record, with its text in both copies, fits the
-    /// record budget. Sized without writing.
+    /// record budget in the record's worst shape ([`recovery::fits`]): with
+    /// a journal id, an intent and a conflict, every number at its longest.
+    /// Sized without writing.
     fn record_fits(&self) -> bool {
         let st = self.lock_state();
         recovery::fits(&RecoveryRecord::new(
@@ -1459,7 +1464,7 @@ impl DocSession {
                 gate.hold();
             }
             let stored = match record {
-                Some(record) => recovery::store(&workspace, &record),
+                Some(record) => recovery::store_reported(&workspace, &record).into_result(),
                 None => recovery::remove(&workspace, RecoveryKind::Document, &session.path),
             };
             #[cfg(test)]
@@ -3399,15 +3404,19 @@ impl DocRegistry {
             // record's merge with the disk and the record's size check are
             // bounded, not cheap, and a worker of the runtime serves sockets.
             let (built, set_aside) = tokio::task::spawn_blocking(move || {
-                let (recovery, set_aside) =
-                    recovery::load(&ws, RecoveryKind::Document, &read_path)?;
-                let seed = seed_read(&ws, &read_path, recovery)?;
-                Ok::<_, ChanError>((build_attached(&read_path, seed), set_aside))
+                let loaded = recovery::load(&ws, RecoveryKind::Document, &read_path)?;
+                let seed = seed_read(&ws, &read_path, loaded.record)?;
+                Ok::<_, ChanError>((build_attached(&read_path, seed), loaded.aside))
             })
             .await
             .map_err(|e| AttachError::Task(e.to_string()))??;
-            if let Some(aside) = set_aside {
-                self.keep_notices(vec![KeptNotice::of(aside.notice())]);
+            if !set_aside.is_empty() {
+                self.keep_notices(
+                    set_aside
+                        .iter()
+                        .map(|aside| KeptNotice::of(aside.notice()))
+                        .collect(),
+                );
             }
             let session = built?;
             #[cfg(test)]
@@ -4110,38 +4119,24 @@ impl LoadedRecovery {
 /// a settled record's removal. The session it builds is the caller's to
 /// insert, under the same lock.
 fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> LoadedRecovery {
-    let record = match recovery::read(workspace, RecoveryKind::Document, path) {
-        Ok(recovery::Stored::Record(record)) => record,
-        Ok(recovery::Stored::Skipped) => {
-            sweep_record(workspace, RecoveryKind::Document, path);
-            return LoadedRecovery::default();
-        }
-        Ok(recovery::Stored::Missing) => return LoadedRecovery::default(),
-        Ok(recovery::Stored::Unusable(error)) => {
-            let reason = error.to_string();
-            if let Err(error) =
-                recovery::set_aside(workspace, RecoveryKind::Document, path, &reason)
-            {
-                tracing::warn!(
-                    path,
-                    %error,
-                    "setting aside an unusable document recovery record failed; left"
-                );
-            }
-            return LoadedRecovery::default();
-        }
-        Ok(recovery::Stored::Unreadable(error)) => {
+    // What this sets aside is told of by the listing of every file set
+    // aside, once every path is loaded.
+    let loaded = match recovery::load(workspace, RecoveryKind::Document, path) {
+        Ok(loaded) => loaded,
+        Err(error) => {
             tracing::warn!(
                 path,
                 %error,
-                "a document recovery record cannot be read; left for a later open"
+                "a document recovery record cannot be loaded; left for a later open"
             );
             return LoadedRecovery::default();
         }
-        Err(error) => {
-            tracing::warn!(path, %error, "reading a document recovery record failed");
-            return LoadedRecovery::default();
+    };
+    let Some(record) = loaded.record else {
+        if loaded.skipped {
+            sweep_record(workspace, RecoveryKind::Document, path);
         }
+        return LoadedRecovery::default();
     };
     if matches!(
         record.lifecycle,
@@ -4172,16 +4167,24 @@ fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> Loa
             );
             return LoadedRecovery::default();
         }
-        Ok(WorkspacePath::Missing) => match recovery::keep_as_draft(workspace, &record) {
-            Ok(draft) => return LoadedRecovery::told(KeptNotice::of(draft)),
-            // No draft to hold the text: the session holds it, in
-            // conflict with the missing file, as an attach would build it.
-            Err(error) => tracing::warn!(
-                path,
-                %error,
-                "keeping a recovered document as a draft failed; loading it in conflict"
-            ),
-        },
+        Ok(WorkspacePath::Missing) => {
+            // The text the person last had: the journal replayed over the
+            // record, where it replayed a change.
+            let text = match loaded.head.as_ref().map(|head| &head.text) {
+                Some(changes::Effect::Changed(applied)) => applied.text.as_str(),
+                _ => record.authority.content.as_str(),
+            };
+            match recovery::keep_as_draft(workspace, &record, text) {
+                Ok(draft) => return LoadedRecovery::told(KeptNotice::of(draft)),
+                // No draft to hold the text: the session holds it, in
+                // conflict with the missing file, as an attach would build it.
+                Err(error) => tracing::warn!(
+                    path,
+                    %error,
+                    "keeping a recovered document as a draft failed; loading it in conflict"
+                ),
+            }
+        }
         Ok(_) => {}
     }
     let seed = match seed_read(workspace, path, Some(record)) {
@@ -10830,6 +10833,107 @@ mod tests {
         )
     }
 
+    /// Above about 4 MiB of write budget the record's limit is flat: a
+    /// session whose record fits it plain, but not with a journal id, an
+    /// intent and a conflict at their longest, could write a record it
+    /// cannot hold, so `record_fits` refuses it.
+    #[test]
+    fn record_fits_counts_a_journal_an_intent_and_a_conflict_at_their_longest() {
+        struct Count(u64);
+        impl std::io::Write for Count {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len() as u64;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let size = |record: &RecoveryRecord| {
+            let mut count = Count(0);
+            serde_json::to_writer(&mut count, record).unwrap();
+            count.0
+        };
+        let fx = fixture(&[("a.md", "x")]);
+        let stat = fx.workspace.stat("a.md").unwrap();
+        let session = DocSession::new("a.md", String::new(), &stat);
+        let write_budget = 8 * 1024 * 1024;
+        let limit = recovery::record_budget(write_budget);
+        assert_eq!(limit, recovery::record_budget(2 * write_budget), "flat");
+
+        // The record with both texts empty, a journal id and an intent at
+        // their longest and every number too, and no conflict.
+        let mut no_conflict = RecoveryRecord::new(
+            RecoveryKind::Document,
+            "a.md".into(),
+            RecoveryAuthority {
+                content: String::new(),
+                version: u64::MAX,
+                write_budget: u64::MAX,
+                flushed_mtime_ns: Some(i64::MIN),
+            },
+            RecoveryBaseline {
+                content: String::new(),
+                content_hash: u64::MAX,
+                mtime_ns: Some(i64::MIN),
+                authority_version: u64::MAX,
+            },
+            RecoveryState::Dirty,
+        )
+        .with_journal("f".repeat(32));
+        no_conflict.intent = Some(journal::Intent {
+            version: u64::MAX,
+            len: u64::MAX,
+            sha256: "f".repeat(64),
+        });
+        // Each text escapes to `escaped` bytes: control characters six
+        // each, the rest one.
+        let escaped = (limit - size(&no_conflict)) / 2;
+        let text = format!(
+            "{}{}",
+            "\u{1}".repeat((escaped / 6) as usize),
+            "a".repeat((escaped % 6) as usize)
+        );
+        {
+            let mut st = session.lock_state();
+            st.text = text.clone();
+            st.baseline.content = text.clone();
+            st.write_budget = write_budget;
+        }
+        let plain = {
+            let st = session.lock_state();
+            RecoveryRecord::new(
+                RecoveryKind::Document,
+                "a.md".into(),
+                RecoveryAuthority {
+                    content: st.text.clone(),
+                    version: st.version,
+                    write_budget: st.write_budget,
+                    flushed_mtime_ns: st.flushed_mtime_ns,
+                },
+                RecoveryBaseline {
+                    content: st.baseline.content.clone(),
+                    content_hash: st.baseline.content_hash,
+                    mtime_ns: st.baseline.mtime_ns,
+                    authority_version: st.baseline.authority_version,
+                },
+                RecoveryState::Dirty,
+            )
+        };
+        assert!(size(&plain) <= limit, "the record fits plain");
+        let mut longest = no_conflict;
+        longest.authority.content = text.clone();
+        longest.baseline.content = text;
+        assert!(
+            size(&longest) <= limit,
+            "and with a journal id and an intent"
+        );
+        assert!(
+            !session.record_fits(),
+            "and not with a conflict beside them"
+        );
+    }
+
     /// Leave `text` as the dirty record of `path` the way a process that
     /// ended before its flush leaves it: confirmed, recorded, not written.
     async fn leave_dirty_record(fx: &Fixture, path: &str, changes: Value) {
@@ -12141,9 +12245,9 @@ mod tests {
         assert!(draft_names(&fx).contains(draft));
     }
 
-    /// An open that made the draft and ended before it removed the record
-    /// leaves both; the next open finds its own draft holding the text and
-    /// does not make a second one.
+    /// An open that made the draft and did not remove the record leaves
+    /// both; the next open in the same process finds the draft it published
+    /// still holding the text and does not make a second one.
     #[tokio::test]
     async fn an_open_that_ended_after_its_draft_finds_that_draft_again() {
         let fx = fixture(&[("notes/a.md", "hello")]);
@@ -12155,7 +12259,8 @@ mod tests {
         };
         // The first open's draft, as `keep_as_draft` made it, with the record
         // still in place.
-        let first = recovery::keep_as_draft(&fx.workspace, &record).unwrap();
+        let first =
+            recovery::keep_as_draft(&fx.workspace, &record, &record.authority.content).unwrap();
         recovery::store(&fx.workspace, &record).unwrap();
         let RecoveryNotice::Draft { draft: made, .. } = first else {
             panic!("a draft notice");
@@ -12173,6 +12278,162 @@ mod tests {
             "one draft for one recovered text"
         );
         assert_eq!(record_state(&fx, "notes/a.md"), None);
+    }
+
+    /// Leave a dirty record of `a.md` holding `helloY` and, beside it, its
+    /// journal of one batch for each of `texts`, the text it makes, and
+    /// remove the file. Answers the journal's bytes.
+    async fn leave_a_gone_files_pair(fx: &Fixture, texts: &[&str]) -> Vec<u8> {
+        leave_dirty_record(fx, "a.md", json!([5, [0, "Y"]])).await;
+        let Ok(recovery::Stored::Record(record)) =
+            recovery::read(&fx.workspace, RecoveryKind::Document, "a.md")
+        else {
+            panic!("the dirty record");
+        };
+        let id = record.journal.clone().expect("a journal id");
+        let version = record.authority.version;
+        let mut bytes = journal::start(&id, version).unwrap();
+        let mut previous = record.authority.content.clone();
+        for (n, next) in texts.iter().enumerate() {
+            let update = UpdateJson {
+                client_id: "c1".into(),
+                changes: changes::replace_diff(&previous, next),
+            };
+            bytes.extend(journal::batch_frame(version + n as u64, &[update], next).unwrap());
+            previous = next.to_string();
+        }
+        let made = fx
+            .workspace
+            .editor_sessions()
+            .unwrap()
+            .create_exclusive("v1/documents/a.md.journal", &bytes);
+        assert!(matches!(
+            made,
+            chan_workspace::sidecar_store::Outcome::Done(_)
+        ));
+        std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+        bytes
+    }
+
+    /// Record, in order, the first publication of a draft in `fx`'s drafts
+    /// and its last sync, and every removal in its record store.
+    fn watch_draft_and_removals(
+        fx: &Fixture,
+    ) -> (
+        chan_workspace::sidecar_store::stages::Observing,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        use chan_workspace::draft_hold;
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let published = Arc::clone(&events);
+        draft_hold::on_step(
+            fx.workspace.drafts_dir(),
+            draft_hold::DRAFT_SYNCING,
+            move |dir| {
+                let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+                published.lock().unwrap().push(format!("published {name}"));
+                Ok(())
+            },
+        );
+        let synced = Arc::clone(&events);
+        draft_hold::on_step(
+            fx.workspace.drafts_dir(),
+            draft_hold::ROOT_SYNCING,
+            move |_| {
+                synced.lock().unwrap().push("synced".to_string());
+                Ok(())
+            },
+        );
+        let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+        let removed = Arc::clone(&events);
+        let guard = stages::observe(move |at, rel, stage| {
+            if at == root.as_path() && stage == Stage::Unlink {
+                removed.lock().unwrap().push(format!("removed {rel}"));
+            }
+            Ok(())
+        });
+        (guard, events)
+    }
+
+    /// A record whose file is gone, with its journal of batches beside it:
+    /// the open keeps the replayed text as a draft, published and synced
+    /// before the record's removal is issued, and removes the record before
+    /// the journal.
+    #[tokio::test]
+    async fn a_gone_files_draft_holds_the_replayed_text_and_is_synced_before_the_pair_goes() {
+        let fx = fixture(&[("a.md", "hello")]);
+        leave_a_gone_files_pair(&fx, &["helloY!", "helloY!!"]).await;
+        let (guard, events) = watch_draft_and_removals(&fx);
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        drop(guard);
+        let notices = restarted.recovery_notices();
+        let [RecoveryNotice::Draft { draft, .. }] = notices.as_slice() else {
+            panic!("one draft notice: {notices:?}");
+        };
+        let primary = fx.workspace.drafts_dir().join(draft).join("draft.md");
+        assert_eq!(std::fs::read_to_string(primary).unwrap(), "helloY!!");
+        assert_eq!(
+            events.lock().unwrap().clone(),
+            vec![
+                "published recovered-a.md".to_string(),
+                "synced".to_string(),
+                "removed v1/documents/a.md.json".to_string(),
+                "removed v1/documents/a.md.journal".to_string(),
+            ]
+        );
+        assert!(!sidecar_record(&fx, "a.md").exists());
+        assert!(!fx
+            .workspace
+            .paths()
+            .editor_sessions
+            .join("v1/documents/a.md.journal")
+            .exists());
+    }
+
+    /// A draft another process left under the first name, holding this very
+    /// text, is no proof: the open leaves it untouched, keeps the text under
+    /// the next name, and removes the pair after its own draft's syncs.
+    #[tokio::test]
+    async fn a_found_draft_holding_the_text_is_left_and_the_next_name_is_taken() {
+        let fx = fixture(&[("a.md", "hello")]);
+        leave_a_gone_files_pair(&fx, &[]).await;
+        let other = fx
+            .workspace
+            .create_draft("recovered-a.md", "draft.md", "helloY")
+            .unwrap();
+        let (guard, events) = watch_draft_and_removals(&fx);
+        let restarted = Arc::new(DocRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        drop(guard);
+        let notices = restarted.recovery_notices();
+        let [RecoveryNotice::Draft { draft, .. }] = notices.as_slice() else {
+            panic!("one draft notice: {notices:?}");
+        };
+        assert_eq!(draft, "recovered-a.md-2");
+        let drafts = fx.workspace.drafts_dir();
+        assert_eq!(
+            std::fs::read_to_string(drafts.join("recovered-a.md-2/draft.md")).unwrap(),
+            "helloY"
+        );
+        assert_eq!(
+            (
+                fx.workspace.draft_id("recovered-a.md").unwrap(),
+                std::fs::read_to_string(drafts.join("recovered-a.md/draft.md")).unwrap()
+            ),
+            (other, "helloY".to_string()),
+            "the found draft is untouched"
+        );
+        assert_eq!(
+            events.lock().unwrap().clone(),
+            vec![
+                "published recovered-a.md-2".to_string(),
+                "synced".to_string(),
+                "removed v1/documents/a.md.json".to_string(),
+                "removed v1/documents/a.md.journal".to_string(),
+            ]
+        );
     }
 
     /// The warning that a recovery became a conflict lasts while the conflict

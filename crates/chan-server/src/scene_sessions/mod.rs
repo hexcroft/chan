@@ -2235,16 +2235,23 @@ impl SceneRegistry {
             // document's is: the parse, a record's merge and the record's
             // size check grow with the drawing.
             let (built, set_aside) = tokio::task::spawn_blocking(move || {
-                let (recovery, mut set_aside) =
-                    recovery::load(&ws, RecoveryKind::Scene, &read_path)?;
+                let recovery::Load {
+                    record: recovery,
+                    aside: mut set_aside,
+                    ..
+                } = recovery::load(&ws, RecoveryKind::Scene, &read_path)?;
                 // A record whose drawing this reader cannot read is set
                 // aside as any record it cannot use.
                 let recovery = match recovery.map(|record| usable_scene_record(&read_path, record))
                 {
                     Some(Ok(record)) => Some(record),
                     Some(Err(reason)) => {
-                        set_aside =
-                            recovery::set_aside(&ws, RecoveryKind::Scene, &read_path, &reason)?;
+                        set_aside.extend(recovery::set_aside(
+                            &ws,
+                            RecoveryKind::Scene,
+                            &read_path,
+                            &reason,
+                        )?);
                         None
                     }
                     None => None,
@@ -2254,8 +2261,13 @@ impl SceneRegistry {
             })
             .await
             .map_err(|e| AttachError::Task(e.to_string()))??;
-            if let Some(aside) = set_aside {
-                self.keep_notices(vec![KeptNotice::of(aside.notice())]);
+            if !set_aside.is_empty() {
+                self.keep_notices(
+                    set_aside
+                        .iter()
+                        .map(|aside| KeptNotice::of(aside.notice()))
+                        .collect(),
+                );
             }
             let session = built?;
 
@@ -2845,14 +2857,16 @@ fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> Loa
             );
             return LoadedRecovery::default();
         }
-        Ok(WorkspacePath::Missing) => match recovery::keep_as_draft(workspace, &record) {
-            Ok(draft) => return LoadedRecovery::told(KeptNotice::of(draft)),
-            Err(error) => tracing::warn!(
-                path,
-                %error,
-                "keeping a recovered drawing as a draft failed; loading it in conflict"
-            ),
-        },
+        Ok(WorkspacePath::Missing) => {
+            match recovery::keep_as_draft(workspace, &record, &record.authority.content) {
+                Ok(draft) => return LoadedRecovery::told(KeptNotice::of(draft)),
+                Err(error) => tracing::warn!(
+                    path,
+                    %error,
+                    "keeping a recovered drawing as a draft failed; loading it in conflict"
+                ),
+            }
+        }
         Ok(_) => {}
     }
     let (disk, unreadable_disk, record) = match scene_seed_read(workspace, path, Some(record)) {
