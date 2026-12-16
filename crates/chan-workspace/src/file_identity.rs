@@ -358,7 +358,19 @@ pub(crate) fn open_dir_at(parent: &Dir, leaf: &OsStr, node: NodeId) -> io::Resul
     // checked to be what it saw.
     #[cfg(not(unix))]
     let dir = match dir_at(parent, leaf) {
-        Ok(Some(now)) if now == node => parent.open_dir(leaf)?,
+        Ok(Some(now)) if now == node => match parent.open_dir(leaf) {
+            Ok(dir) => dir,
+            // The name lost its directory between the look and the open.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(error) => return Err(error),
+        },
         Ok(_) => return Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),

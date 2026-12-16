@@ -486,6 +486,9 @@ impl Placed {
                     tracing::warn!(path = %to.display(), "published directory kept where it is: it was moved away or replaced");
                     return;
                 }
+                // Windows does not remove a directory this process holds
+                // open, so the handle is closed first.
+                drop(placed.handle);
                 if let Err(error) = parent.remove_dir(leaf) {
                     tracing::warn!(path = %to.display(), %error, "published directory kept: it is not empty");
                 }
