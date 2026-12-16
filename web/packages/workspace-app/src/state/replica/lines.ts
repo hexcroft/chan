@@ -138,9 +138,10 @@ export interface Span {
 /// as long on both sides is narrowed line by line, any other run over its
 /// whole span.
 ///
-/// `preedits` are the spans of `from` that hold a live composition. Where
-/// the change above would delete some of a preedit's characters and insert
-/// text, the preedit is mapped on its own:
+/// `preedits` are the spans of `from` that hold a live composition; spans
+/// side by side are separate compositions and are mapped each on its own.
+/// Where the change above would delete some of a preedit's characters and
+/// insert text, the preedit is mapped on its own:
 /// - its text found exactly once in `to` is that occurrence, kept as it
 ///   stands, and the texts on either side of it are changed on their own,
 ///   so the composition's end replaces it in place;
@@ -149,10 +150,10 @@ export interface Span {
 ///   text that takes its place: the end then lands beside that text, no
 ///   copy of the preedit is added, and a cancelled composition leaves
 ///   exactly `to`.
-/// A preedit the change above leaves whole, or only deletes from, is
-/// mapped as that change maps it. Only text that holds a preedit is
-/// searched, so the cost stays that of the change above times the number
-/// of preedits.
+/// A preedit the change above leaves whole, an insertion inside it
+/// included, or only deletes from, is mapped as that change maps it. Only
+/// text that holds a preedit is searched, so the cost stays that of the
+/// change above times the number of preedits.
 ///
 /// Throws a `TypeError` when either text holds a carriage return: callers
 /// normalize line breaks first, and an editor reads a `\r` as a line break
@@ -172,22 +173,25 @@ export function textChange(from: string, to: string, preedits: readonly Span[] =
 /// did without them.
 ///
 /// Throws a `TypeError`, as `textChange` does, when the old text a hunk
-/// covers holds a carriage return. Only `oldDoc` can: a hunk's inserted
-/// text is a `Text`, which reads a `\r` as a line break, while a `Text`
-/// built from lines keeps a `\r` inside one.
+/// covers or the text it inserts holds a carriage return. `ChangeSet.of`
+/// splits a string at a `\r`, but a `Text` built from lines keeps a `\r`
+/// inside one, in `oldDoc` and in a hunk's inserted text alike, and the
+/// change rebuilt here from strings would turn it into a line break.
 export function narrowPerHunk(change: ChangeSet, oldDoc: Text, preedits: readonly Span[] = []): ChangeSet {
   const specs: Spec[] = [];
   change.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
     const a = oldDoc.sliceString(fromA, toA);
     const b = inserted.toString();
-    if (a.includes("\r")) throw new TypeError("textChange: text holds a carriage return");
+    if (a.includes("\r") || b.includes("\r")) throw new TypeError("textChange: text holds a carriage return");
     pushKeeping(specs, fromA, a, b, liveSpans(preedits, fromA, toA));
   });
   return ChangeSet.of(specs, oldDoc.length);
 }
 
 /// The spans that hold characters of `[from, to)`, cut to it and shifted to
-/// start at `from`, in order, with overlapping spans joined.
+/// start at `from`, in order, with overlapping spans joined. Spans that only
+/// touch stay apart: two compositions side by side are found in the new
+/// text each by its own text.
 function liveSpans(spans: readonly Span[], from: number, to: number): Span[] {
   const cut: Span[] = [];
   for (const s of spans) {
@@ -199,7 +203,7 @@ function liveSpans(spans: readonly Span[], from: number, to: number): Span[] {
   const out: Span[] = [];
   for (const s of cut) {
     const last = out[out.length - 1];
-    if (last !== undefined && s.from <= last.to) last.to = Math.max(last.to, s.to);
+    if (last !== undefined && s.from < last.to) last.to = Math.max(last.to, s.to);
     else out.push({ ...s });
   }
   return out;
@@ -226,8 +230,8 @@ function pushLines(specs: Spec[], at: number, a: string, b: string): void {
   }
 }
 
-/// `pushLines`, with `preedits` (spans of `a`, in order, apart) mapped as
-/// `textChange` describes.
+/// `pushLines`, with `preedits` (spans of `a`, in order, none overlapping
+/// another) mapped as `textChange` describes.
 function pushKeeping(specs: Spec[], at: number, a: string, b: string, preedits: readonly Span[]): void {
   if (preedits.length === 0) {
     pushLines(specs, at, a, b);
@@ -235,7 +239,10 @@ function pushKeeping(specs: Spec[], at: number, a: string, b: string, preedits: 
   }
   const base: Spec[] = [];
   pushLines(base, 0, a, b);
-  const hit = preedits.filter((p) => base.some((s) => s.insert !== "" && s.from < p.to && s.to > p.from));
+  // A hunk that only inserts inside a preedit deletes none of it: mapped
+  // as it stands, the insertion stays and the composition's end replaces
+  // the preedit's characters alone.
+  const hit = preedits.filter((p) => base.some((s) => s.insert !== "" && s.from < s.to && s.from < p.to && s.to > p.from));
   if (hit.length === 0) {
     for (const s of base) specs.push({ from: at + s.from, to: at + s.to, insert: s.insert });
     return;

@@ -412,6 +412,51 @@ describe("a preedit the server holds, then its line replaced whole", () => {
         });
       }
     }
+
+    // `anXihb` only inserts inside the preedit and deletes none of it, so
+    // the preedit is not replaced: the insertion stays and the end lands
+    // over the preedit alone.
+    for (const [ending, commit, expected] of [["commit", J, `a${J}Xb`], ["cancel", "", "aXb"]] as const) {
+      test(`${arrival} to anXihb keeps the insertion inside the preedit: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+        const { v, updates } = pushed();
+        arrive(v, updates, "anXihb");
+        expect(v.hub.text()).toBe("anXihb");
+        expect(v.hub.lagOf(v.composing)?.toJSON()).toEqual([2, [0, "X"], 3]);
+        await end(v, 1, 4, commit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+});
+
+describe("two compositions side by side in two views, then their line replaced whole", () => {
+  // `nih` composed in one view and `ka` right after it in another give
+  // `anihkab`. `ZaXkabY` holds `ka` once and `nih` not at all, so `ka` is
+  // kept in place and only `nih` is replaced.
+  for (const [ending, commit, expected] of [["commit", "KA", "ZaXKAbY"], ["cancel", "", "ZaXbY"]] as const) {
+    test(`the second keeps its own text: its ${ending} gives ${JSON.stringify(expected)}`, async () => {
+      const { hub } = newHub("ab");
+      const first = open(hub);
+      const second = open(hub);
+      const firstIme = seam(first);
+      const secondIme = seam(second);
+      firstIme.composing = true;
+      edit(first, { from: 1, insert: "nih" }, "input.type.compose");
+      secondIme.composing = true;
+      edit(second, { from: 4, insert: "ka" }, "input.type.compose");
+      expect(hub.text()).toBe("anihkab");
+
+      hub.applyStep(stepTo("ZaXkabY", lineChange("anihkab", "ZaXkabY")));
+      expect(hub.text()).toBe("ZaXkabY");
+      expect(hub.lagOf(second)?.toJSON()).toEqual([[4, "ZaX"], 3, [0, "Y"]]);
+
+      await end({ hub, composing: second, ime: secondIme }, 4, 6, commit);
+      expect(hub.text()).toBe(expected);
+      // The first view's cancel removes nothing more: the update replaced
+      // its preedit.
+      await end({ hub, composing: first, ime: firstIme }, 1, 4, "");
+      expectInStep(hub, expected);
+    });
   }
 });
 

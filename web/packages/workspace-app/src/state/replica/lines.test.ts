@@ -284,10 +284,14 @@ describe("narrowPerHunk", () => {
     expect(() => narrowPerHunk(ChangeSet.of([{ from: 0, to: 3, insert: "x" }], old.length), old)).toThrow(TypeError);
   });
 
-  test("a carriage return a hunk inserts reaches it as a line break", () => {
+  test("a hunk whose inserted text holds a carriage return inside a line throws", () => {
     const old = doc("ab");
-    const narrowed = narrowPerHunk(ChangeSet.of([{ from: 1, insert: "\r" }], old.length), old);
-    expect(narrowed.apply(old).toString()).toBe("a\nb");
+    // A `Text` built from lines keeps a `\r` inside one, and a change
+    // inserts it as it is.
+    const change = ChangeSet.of([{ from: 1, insert: Text.of(["x\ry"]) }], old.length);
+    expect(change.apply(old).toString()).toBe("ax\ryb");
+    expect(() => narrowPerHunk(change, old)).toThrow(TypeError);
+    expect(() => narrowPerHunk(change, old, [{ from: 0, to: 1 }])).toThrow(TypeError);
   });
 
   test("hunks that only delete stay deletion-only", () => {
@@ -345,6 +349,17 @@ describe("textChange around live preedits", () => {
     }
   });
 
+  test("an insertion inside a preedit that deletes none of it is mapped as without it", () => {
+    expect(textChange("anihb", "anXihb", P).toJSON()).toEqual([2, [0, "X"], 3]);
+    // A hunk that replaces text on another line leaves it so too.
+    expect(textChange("anihb\nx", "anXihb\ny", P).toJSON()).toEqual([2, [0, "X"], 4, [1, "y"]]);
+    const old = doc("top\nanihb\nend");
+    const change = ChangeSet.of([{ from: 4, to: 10, insert: "anXihb\n" }], old.length);
+    const narrowed = narrowPerHunk(change, old, [{ from: 5, to: 8 }]);
+    expect(narrowed.toJSON()).toEqual([6, [0, "X"], 7]);
+    expect(narrowed.apply(old).toString()).toBe("top\nanXihb\nend");
+  });
+
   test.each([
     ["absent from the new text", "anihb", "aXb", [1, [3, "X"], 1]],
     ["absent from the new text, only its middle replaced", "anihb", "anXhb", [1, [3, "nXh"], 1]],
@@ -364,6 +379,27 @@ describe("textChange around live preedits", () => {
     const change = textChange(from, to, [{ from: 1, to: 4 }, { from: 6, to: 9 }]);
     expect(change.toJSON()).toEqual([[1, "A"], 3, [2, "BC"], 3, [1, "D"]]);
     expect(change.apply(doc(from)).toString()).toBe(to);
+  });
+
+  describe("two preedits side by side, `nih` at [1, 4) and `ka` at [4, 6) in `anihkab`", () => {
+    const SIDE = [{ from: 1, to: 4 }, { from: 4, to: 6 }];
+
+    test("each is mapped on its own: `ka` occurs once and is kept though `nih` is gone", () => {
+      for (const spans of [SIDE, [...SIDE].reverse()]) {
+        const change = textChange("anihkab", "ZaXkabY", spans);
+        expect(change.toJSON()).toEqual([[4, "ZaX"], 3, [0, "Y"]]);
+        expect(change.apply(doc("anihkab")).toString()).toBe("ZaXkabY");
+      }
+      const old = doc("anihkab");
+      const engine = ChangeSet.of([{ from: 0, to: 7, insert: "ZaXkabY" }], old.length);
+      expect(narrowPerHunk(engine, old, SIDE).toJSON()).toEqual([[4, "ZaX"], 3, [0, "Y"]]);
+    });
+
+    test("a replacement of one leaves the other whole", () => {
+      const change = textChange("anihkab", "aXkab", SIDE);
+      expect(change.toJSON()).toEqual([1, [3, "X"], 3]);
+      expect(change.apply(doc("anihkab")).toString()).toBe("aXkab");
+    });
   });
 
   test("a preedit over several lines of a hunk keeps the lines around it narrowed", () => {
@@ -408,9 +444,10 @@ describe("textChange around live preedits", () => {
       // characters the change deletes anyway; with one, the rule is whole.
       for (const span of spans.length === 1 ? spans : []) {
         change.iterChanges((fromA, toA, fromB, toB) => {
-          const partial = fromA < span.to && toA > span.from && (fromA > span.from || toA < span.to);
+          const partial = fromA < toA && fromA < span.to && toA > span.from && (fromA > span.from || toA < span.to);
           // A hunk that deletes some of a preedit and inserts holds all of it,
-          // give or take a pair the span's edge cut.
+          // give or take a pair the span's edge cut; one that only inserts
+          // inside it deletes nothing of it.
           if (partial && toB > fromB) {
             expect(fromA).toBeGreaterThanOrEqual(span.from - 1);
             expect(toA).toBeLessThanOrEqual(span.to + 1);
