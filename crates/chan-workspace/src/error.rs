@@ -171,7 +171,12 @@ fn unsaved_recovery_text(
             store.display()
         );
         if !records.is_empty() {
-            part.push_str(&format!(" in {}", named(records)));
+            // A document's record and journals are named once, by the group.
+            let documents: Vec<String> = crate::sidecar_store::group_held_files(records)
+                .into_iter()
+                .map(|group| group.name)
+                .collect();
+            part.push_str(&format!(" in {}", named(&documents)));
         }
         if !unreadable.is_empty() {
             part.push_str(&format!(

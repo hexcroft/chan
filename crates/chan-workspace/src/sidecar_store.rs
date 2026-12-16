@@ -104,6 +104,20 @@ pub const RECOVERY_SET_ASIDE: &str = "unusable";
 /// it holds, so whatever the editor can or cannot read of one keeps it; a
 /// draft by whether any file in it has a byte. A store or a drafts directory
 /// that does not exist holds nothing.
+///
+/// A document's journal (`<path>.journal`) has meaning only beside its
+/// record (`<path>.json`). Under [`RECOVERY_RECORDS`], a journal beside its
+/// record is listed with it and holds nothing back on its own; a journal
+/// with no record beside it is read, under the journal's bound, and holds
+/// nothing back when its frames are whole or end torn
+/// ([`journal_frames::walk`](crate::journal_frames::walk)), since nothing
+/// will read it; one with damaged framing, over the bound, or that cannot be
+/// read may be an artifact a person wants, and is listed. Only a regular
+/// file is a journal, as only one is a record: a directory, a link or a
+/// special file at a journal's name is skipped and holds nothing back. Under
+/// [`RECOVERY_SET_ASIDE`] every file is listed, since each has to be removed
+/// by hand. The text of the error names each document once
+/// ([`group_held_files`]).
 pub fn refuse_over_unsaved_text(dir: &Path, drafts: Option<&Path>) -> Result<()> {
     let mut records = Vec::new();
     let mut unreadable = Vec::new();
@@ -112,6 +126,10 @@ pub fn refuse_over_unsaved_text(dir: &Path, drafts: Option<&Path>) -> Result<()>
         Ok(Some(store)) => {
             for held in [RECOVERY_RECORDS, RECOVERY_SET_ASIDE] {
                 match store.list(held) {
+                    Ok(listing) if held == RECOVERY_RECORDS => {
+                        records.extend(store.held_in_use(&listing.records));
+                        unreadable.extend(listing.unreadable);
+                    }
                     Ok(listing) => {
                         records.extend(listing.records);
                         unreadable.extend(listing.unreadable);
@@ -140,6 +158,108 @@ pub fn refuse_over_unsaved_text(dir: &Path, drafts: Option<&Path>) -> Result<()>
         unreadable,
         drafts: held_drafts,
     })
+}
+
+/// The directory, under [`RECOVERY_RECORDS`] and [`RECOVERY_SET_ASIDE`], of
+/// the documents' files: a record `<path>.json` and a journal
+/// `<path>.journal`, each set aside with `~N` after it where an earlier one
+/// holds its name.
+const DOCUMENTS: &str = "documents";
+
+/// The files of one document, or one other file, among those a wipe's guard
+/// holds back ([`group_held_files`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldGroup {
+    /// The file the group is named by: its first file.
+    pub name: String,
+    /// Every file of the group, store-relative: a document's records, then
+    /// its journals, each with no `~N` first and then by `N`.
+    pub files: Vec<String>,
+}
+
+/// Which file of a document a store file is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum DocumentFile {
+    Record,
+    Journal,
+}
+
+/// The store-relative `files` by document, sorted by name: a document's
+/// record and journal that spell the same path in one directory under
+/// `documents/`, live or set aside (`<path>.json`, `<path>.json~N`,
+/// `<path>.journal`, `<path>.journal~N`), are one group with all its files,
+/// named by its record where it has one. Every other file, a drawing's
+/// record included, is a group of its own.
+pub fn group_held_files(files: &[String]) -> Vec<HeldGroup> {
+    let mut documents: std::collections::BTreeMap<&str, Vec<(DocumentFile, u64, &str)>> =
+        std::collections::BTreeMap::new();
+    let mut groups = Vec::new();
+    for file in files {
+        match document_file(file) {
+            Some((path, which, number)) => {
+                documents
+                    .entry(path)
+                    .or_default()
+                    .push((which, number, file.as_str()));
+            }
+            None => groups.push(HeldGroup {
+                name: file.clone(),
+                files: vec![file.clone()],
+            }),
+        }
+    }
+    for mut parts in documents.into_values() {
+        parts.sort_unstable();
+        let files: Vec<String> = parts
+            .into_iter()
+            .map(|(_, _, file)| file.to_string())
+            .collect();
+        if let Some(name) = files.first().cloned() {
+            groups.push(HeldGroup { name, files });
+        }
+    }
+    groups.sort_by(|a, b| a.name.cmp(&b.name));
+    groups
+}
+
+/// The store-relative `file` as a document's file: the path its name
+/// spells (its directory and the name before `.json` or `.journal`), which
+/// file it is, and its number, 1 for a name with no `~N`. `None` for a file
+/// outside a documents directory or of another name.
+fn document_file(file: &str) -> Option<(&str, DocumentFile, u64)> {
+    let in_documents = [RECOVERY_RECORDS, RECOVERY_SET_ASIDE]
+        .into_iter()
+        .any(|top| {
+            file.strip_prefix(top)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .and_then(|rest| rest.strip_prefix(DOCUMENTS))
+                .is_some_and(|rest| rest.starts_with('/'))
+        });
+    if !in_documents {
+        return None;
+    }
+    let (name, number) = match file.rsplit_once('~') {
+        Some((name, n)) if !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()) => {
+            (name, n.parse().ok()?)
+        }
+        _ => (file, 1),
+    };
+    if let Some(path) = name.strip_suffix(".json") {
+        return Some((path, DocumentFile::Record, number));
+    }
+    name.strip_suffix(".journal")
+        .map(|path| (path, DocumentFile::Journal, number))
+}
+
+/// The record beside the live journal `file`: `v1/documents/<path>.json`
+/// for `v1/documents/<path>.journal`. `None` for any other file.
+fn record_beside(file: &str) -> Option<String> {
+    file.strip_prefix(RECOVERY_RECORDS)?
+        .strip_prefix('/')?
+        .strip_prefix(DOCUMENTS)?
+        .strip_prefix('/')?;
+    let path = file.strip_suffix(".journal")?;
+    Some(format!("{path}.json"))
 }
 
 /// The drafts in the drafts directory `dir` that hold text, by name, sorted:
@@ -1043,6 +1163,47 @@ impl SidecarStore {
             }
         }
         Ok(listing)
+    }
+
+    /// The files under [`RECOVERY_RECORDS`] that hold a wipe of the store
+    /// back ([`refuse_over_unsaved_text`]), from `files`, the regular files a
+    /// listing there found: every one, but a journal with no record beside
+    /// it that holds nothing anyone will read
+    /// ([`journal_is_void`](Self::journal_is_void)). Like a record's name, a
+    /// journal's name that holds anything but a regular file is no journal:
+    /// the listing skips it, and it holds nothing back.
+    fn held_in_use(&self, files: &[String]) -> Vec<String> {
+        let regular: HashSet<&str> = files.iter().map(String::as_str).collect();
+        files
+            .iter()
+            .filter(|file| match record_beside(file) {
+                Some(record) if !regular.contains(record.as_str()) => !self.journal_is_void(file),
+                _ => true,
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the journal `rel`, a regular file when it was listed, with no
+    /// record beside it, holds nothing anyone will read: its frames are
+    /// whole or end torn, or by the time it is read its name holds nothing,
+    /// or something other than a regular file, which is no journal. A journal
+    /// over its bound, with damaged framing, or that cannot be read, may be
+    /// an artifact a person wants, and is not void.
+    fn journal_is_void(&self, rel: &str) -> bool {
+        let bound = u64::try_from(crate::journal_frames::FILE_LIMIT).unwrap_or(u64::MAX);
+        match self.read_strict(rel, bound) {
+            Ok(StrictRead::Bytes(bytes)) => matches!(
+                crate::journal_frames::walk(&bytes).end,
+                crate::journal_frames::End::Whole | crate::journal_frames::End::Torn
+            ),
+            Ok(StrictRead::Absent | StrictRead::NotRegular(_)) => true,
+            Ok(StrictRead::OverBound { .. }) => false,
+            Err(error) => {
+                tracing::warn!(journal = rel, %error, "a journal with no record cannot be read");
+                false
+            }
+        }
     }
 
     /// The records under `dir`, which must list; what is under it and
@@ -3073,6 +3234,263 @@ mod tests {
         assert!(matches!(published, Outcome::Unknown(_)), "{published:?}");
         assert!(seen.take().contains(&at(RECORD, Stage::PublishEnd)));
         assert_eq!(std::fs::read(&name).unwrap(), b"newer");
+    }
+
+    const JOURNAL: &str = "v1/documents/a.md.journal";
+
+    /// The bytes of a journal of one frame, whole.
+    fn whole_journal() -> Vec<u8> {
+        let mut bytes = crate::journal_frames::MAGIC.to_vec();
+        bytes.extend(crate::journal_frames::frame(b"{\"batch\":1}").unwrap());
+        bytes
+    }
+
+    /// The guard's refusal of a wipe of `store`: the files it holds back,
+    /// and its text.
+    fn refusal(store: &SidecarStore) -> (Vec<String>, String) {
+        match refuse_over_unsaved_text(store.root(), None) {
+            Err(error @ ChanError::UnsavedRecoveryText { .. }) => {
+                let text = error.to_string();
+                let ChanError::UnsavedRecoveryText { records, .. } = error else {
+                    unreachable!()
+                };
+                (records, text)
+            }
+            other => panic!("the guard answered {other:?}"),
+        }
+    }
+
+    fn times(text: &str, name: &str) -> usize {
+        text.matches(name).count()
+    }
+
+    /// A record and its journal hold a wipe back as one document, named once
+    /// by its record, both files listed.
+    #[test]
+    fn the_guard_names_a_record_and_its_journal_once() {
+        let (_dir, store) = store();
+        write(&store, RECORD, b"{}");
+        write(&store, JOURNAL, &whole_journal());
+        let (records, text) = refusal(&store);
+        assert_eq!(records, vec![JOURNAL.to_string(), RECORD.to_string()]);
+        assert_eq!(times(&text, "v1/documents/a.md"), 1, "{text}");
+        assert!(text.contains(RECORD), "{text}");
+    }
+
+    /// A journal with no record beside it whose frames are whole, or end
+    /// torn, holds nothing back: nothing will read it.
+    #[test]
+    fn the_guard_holds_nothing_back_for_a_void_journal_alone() {
+        use crate::journal_frames::{walk, End};
+        let whole = whole_journal();
+        let torn = whole[..whole.len() - 3].to_vec();
+        for (bytes, end) in [(whole, End::Whole), (torn, End::Torn)] {
+            assert_eq!(walk(&bytes).end, end);
+            let (_dir, store) = store();
+            write(&store, JOURNAL, &bytes);
+            let guarded = refuse_over_unsaved_text(store.root(), None);
+            assert!(guarded.is_ok(), "{end:?}: {guarded:?}");
+            assert!(store.root().join(JOURNAL).is_file());
+        }
+    }
+
+    /// A record and its journal set aside hold a wipe back as one document:
+    /// named once, both files listed.
+    #[test]
+    fn the_guard_names_a_set_aside_record_and_journal_once_and_lists_both() {
+        let (_dir, store) = store();
+        let (record, journal) = (
+            "unusable/documents/a.md.json",
+            "unusable/documents/a.md.journal",
+        );
+        write(&store, record, b"not json");
+        write(&store, journal, &whole_journal());
+        let (records, text) = refusal(&store);
+        assert_eq!(records, vec![journal.to_string(), record.to_string()]);
+        assert_eq!(times(&text, "unusable/documents/a.md"), 1, "{text}");
+        assert!(text.contains(record), "{text}");
+        assert_eq!(
+            group_held_files(&records),
+            vec![HeldGroup {
+                name: record.to_string(),
+                files: vec![record.to_string(), journal.to_string()],
+            }]
+        );
+    }
+
+    /// A journal set aside alone is listed whatever it holds, and named once.
+    #[test]
+    fn the_guard_names_a_journal_set_aside_alone_once() {
+        let (_dir, store) = store();
+        let journal = "unusable/documents/a.md.journal";
+        write(&store, journal, &whole_journal());
+        let (records, text) = refusal(&store);
+        assert_eq!(records, vec![journal.to_string()]);
+        assert_eq!(times(&text, "unusable/documents/a.md"), 1, "{text}");
+        assert!(text.contains(journal), "{text}");
+    }
+
+    /// A journal with no record beside it whose framing is damaged may be an
+    /// artifact a person wants: it holds a wipe back, named once.
+    #[test]
+    fn the_guard_holds_back_a_damaged_journal_alone_and_names_it_once() {
+        let (_dir, store) = store();
+        write(&store, JOURNAL, b"these bytes are not a journal");
+        assert_eq!(
+            crate::journal_frames::walk(b"these bytes are not a journal").end,
+            crate::journal_frames::End::Damaged
+        );
+        let (records, text) = refusal(&store);
+        assert_eq!(records, vec![JOURNAL.to_string()]);
+        assert_eq!(times(&text, "v1/documents/a.md"), 1, "{text}");
+        assert!(text.contains(JOURNAL), "{text}");
+    }
+
+    /// Only a regular file is a journal, as only one is a record: a
+    /// directory, a FIFO or a symbolic link at the name of a journal with no
+    /// record beside it is skipped, holds nothing back and is left where it
+    /// is, and the link is not followed to the damaged bytes it names.
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_skips_a_directory_a_fifo_or_a_link_at_a_journals_name() {
+        let (dir, store) = store();
+        let (folder, fifo, link) = (
+            "v1/documents/d.md.journal",
+            "v1/documents/f.md.journal",
+            "v1/documents/l.md.journal",
+        );
+        std::fs::create_dir_all(store.root().join(folder)).unwrap();
+        mkfifo(&store.root().join(fifo));
+        let damaged = dir.path().join("damaged");
+        std::fs::write(&damaged, b"these bytes are not a journal").unwrap();
+        std::os::unix::fs::symlink(&damaged, store.root().join(link)).unwrap();
+        let root = store.root().to_path_buf();
+        let guarded =
+            bounded(move || refuse_over_unsaved_text(&root, None).map_err(|e| e.to_string()));
+        assert_eq!(guarded, Ok(()));
+        assert_eq!(kind(&store.root().join(folder)), "directory");
+        assert_eq!(kind(&store.root().join(fifo)), "fifo");
+        assert_eq!(kind(&store.root().join(link)), "symlink");
+    }
+
+    /// A workspace folder whose name ends in `.journal` leaves a directory
+    /// of that name in the store once its records are gone: it is no
+    /// journal, and a wipe goes ahead over it, empty or holding only a void
+    /// journal.
+    #[test]
+    fn a_directory_left_at_a_journals_name_holds_nothing_back() {
+        let (_dir, store) = store();
+        let folder = store.root().join("v1/documents/x.journal");
+        std::fs::create_dir_all(&folder).unwrap();
+        let guarded = refuse_over_unsaved_text(store.root(), None);
+        assert!(guarded.is_ok(), "empty: {guarded:?}");
+        write(
+            &store,
+            "v1/documents/x.journal/a.md.journal",
+            &whole_journal(),
+        );
+        let guarded = refuse_over_unsaved_text(store.root(), None);
+        assert!(guarded.is_ok(), "with a void journal: {guarded:?}");
+        assert!(folder.is_dir());
+    }
+
+    /// A journal that is a regular file when it is listed and something else
+    /// when it is read is no journal: it holds nothing back.
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_that_is_no_regular_file_when_it_is_read_holds_nothing_back() {
+        let (_dir, store) = store();
+        write(&store, JOURNAL, b"these bytes are not a journal");
+        let name = store.root().join(JOURNAL);
+        let (seen, _watching) = watch(&store, move |rel, stage| {
+            if rel == JOURNAL && stage == Stage::ReadOpen {
+                std::fs::remove_file(&name)?;
+                std::fs::create_dir(&name)?;
+            }
+            Ok(())
+        });
+        let guarded = refuse_over_unsaved_text(store.root(), None);
+        assert!(seen.take().contains(&at(JOURNAL, Stage::ReadOpen)));
+        assert!(guarded.is_ok(), "{guarded:?}");
+        assert!(store.root().join(JOURNAL).is_dir());
+    }
+
+    /// A journal with no record beside it that cannot be read holds a wipe
+    /// back, named once, whatever it would hold.
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_holds_back_a_journal_alone_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, store) = store();
+        write(&store, JOURNAL, &whole_journal());
+        let path = store.root().join(JOURNAL);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&path).is_ok() {
+            eprintln!("SKIPPED: this process reads a file of mode 0o000");
+            return;
+        }
+        let (records, text) = refusal(&store);
+        assert_eq!(records, vec![JOURNAL.to_string()]);
+        assert_eq!(times(&text, "v1/documents/a.md"), 1, "{text}");
+    }
+
+    /// A document's records and journals, live or set aside with their
+    /// numbers, group by the path they spell in one directory, records first
+    /// and the unnumbered first; a drawing's records, and any other file,
+    /// stand alone.
+    #[test]
+    fn grouping_joins_a_documents_files_and_leaves_every_other_file_alone() {
+        let files: Vec<String> = [
+            "unusable/documents/a.md.journal~2",
+            "unusable/documents/a.md.json~2",
+            "unusable/documents/a.md.journal",
+            "unusable/documents/a.md.json",
+            "unusable/scenes/x.excalidraw.json",
+            "unusable/scenes/x.excalidraw.json~2",
+            "v1/documents/a.md.json",
+            "v1/documents/sub/b.md.journal",
+            "v1/other.json",
+        ]
+        .map(String::from)
+        .to_vec();
+        let groups: Vec<(String, Vec<String>)> = group_held_files(&files)
+            .into_iter()
+            .map(|group| (group.name, group.files))
+            .collect();
+        let group = |name: &str, files: &[&str]| {
+            (
+                name.to_string(),
+                files.iter().map(|file| file.to_string()).collect(),
+            )
+        };
+        assert_eq!(
+            groups,
+            vec![
+                group(
+                    "unusable/documents/a.md.json",
+                    &[
+                        "unusable/documents/a.md.json",
+                        "unusable/documents/a.md.json~2",
+                        "unusable/documents/a.md.journal",
+                        "unusable/documents/a.md.journal~2",
+                    ]
+                ),
+                group(
+                    "unusable/scenes/x.excalidraw.json",
+                    &["unusable/scenes/x.excalidraw.json"]
+                ),
+                group(
+                    "unusable/scenes/x.excalidraw.json~2",
+                    &["unusable/scenes/x.excalidraw.json~2"]
+                ),
+                group("v1/documents/a.md.json", &["v1/documents/a.md.json"]),
+                group(
+                    "v1/documents/sub/b.md.journal",
+                    &["v1/documents/sub/b.md.journal"]
+                ),
+                group("v1/other.json", &["v1/other.json"]),
+            ]
+        );
     }
 
     /// Opening a store to read it creates nothing where there is none.
