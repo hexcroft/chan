@@ -101,6 +101,10 @@ pub fn exact_origin_remote_urls(exact_origin: &str) -> Result<Vec<String>, Strin
 /// this build provides before invoking a command.
 pub const GATEWAY_WINDOW_COMMANDS: &[&str] = &[
     "abandon_devserver_for_window",
+    "close_preflight_ack",
+    "close_preflight_finalized",
+    "close_preflight_register",
+    "close_preflight_report",
     "close_window_refusal",
     "create_library_window",
     "focus_library_window",
@@ -134,6 +138,10 @@ pub fn exact_origin_capability_json(exact_origin: &str) -> Result<String, String
         "windows": ["main"],
         "permissions": [
             "allow-abandon-devserver-for-window",
+            "allow-close-preflight-ack",
+            "allow-close-preflight-finalized",
+            "allow-close-preflight-register",
+            "allow-close-preflight-report",
             "allow-close-window-refusal",
             "allow-create-library-window",
             "allow-focus-library-window",

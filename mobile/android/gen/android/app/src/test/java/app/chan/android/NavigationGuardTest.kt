@@ -107,6 +107,111 @@ class NavigationGuardTest {
         assertEquals(listOf("started $remote"), driver.calls)
     }
 
+    @Test
+    fun loadSequenceIncrementsOnPageStartedAndFlowsToCallbacks() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        driver.guard.onPageStarted(driver.page, launcher, null)
+        driver.guard.onPageCommitVisible(driver.page, launcher)
+        driver.guard.onPageFinished(driver.page, launcher)
+        driver.guard.onPageStarted(driver.page, remote, null)
+        driver.guard.recordMainFrameError(remote, WebViewClient.ERROR_TIMEOUT) {
+            driver.calls += "wry-error"
+        }
+        assertEquals(
+            listOf(
+                "cb:started 1 $launcher",
+                "started $launcher",
+                "commit $launcher",
+                "cb:commit 1 $launcher",
+                "cb:finished 1 $launcher",
+                "finished $launcher",
+                "clear",
+                "cb:started 2 $remote",
+                "started $remote",
+                "wry-error",
+                "cb:error 2 $remote ${WebViewClient.ERROR_TIMEOUT} false",
+            ),
+            driver.calls,
+        )
+    }
+
+    @Test
+    fun onFinishedRunsBeforeWryDelegateOnPageFinished() {
+        val driver = Driver(recordCallbacks = true)
+        driver.guard.onPageStarted(driver.page, remote, null)
+        driver.guard.onPageFinished(driver.page, remote)
+        val callbackIdx = driver.calls.indexOf("cb:finished 1 $remote")
+        val delegateIdx = driver.calls.indexOf("finished $remote")
+        assertTrue("onFinished callback must fire", callbackIdx >= 0)
+        assertTrue("delegate onPageFinished must fire", delegateIdx > callbackIdx)
+    }
+
+    @Test
+    fun errorConnectRetryTracksPendingRedirectWithoutMarkingErrored() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        // Initial allowed request sets lastInterceptedUrl to launcher.
+        driver.load(launcher, main = true)
+        driver.guard.onPageStarted(driver.page, remote, null)
+        // ERROR_CONNECT for remote != launcher mirrors wry's retry path.
+        driver.guard.recordMainFrameError(remote, WebViewClient.ERROR_CONNECT) {
+            driver.calls += "wry-error-1"
+        }
+        assertTrue(
+            driver.calls.contains("cb:error 1 $remote ${WebViewClient.ERROR_CONNECT} true"),
+        )
+        // A disallowed main-frame request answered with 204 never reaches wry
+        // and must not clear pendingUrlRedirect or update lastInterceptedUrl.
+        driver.load(wryPage, main = true)
+        // First request passed to wry after retrying clears pendingUrlRedirect
+        // without updating lastInterceptedUrl (still launcher).
+        driver.load(launcher, main = false)
+        // A second ERROR_CONNECT before remote is intercepted still reports retrying.
+        driver.guard.recordMainFrameError(remote, WebViewClient.ERROR_CONNECT) {
+            driver.calls += "wry-error-2"
+        }
+        assertEquals(
+            2,
+            driver.calls.count { it == "cb:error 1 $remote ${WebViewClient.ERROR_CONNECT} true" },
+        )
+        // Consuming pendingUrlRedirect then intercepting remote updates lastInterceptedUrl.
+        driver.load(launcher, main = false)
+        driver.load(launcher, main = true)
+        driver.load(remote, main = false)
+        // Retrying error never set lastErroredUrl, so a non-errored commit/finish succeeds.
+        driver.guard.onPageCommitVisible(driver.page, remote)
+        driver.guard.onPageFinished(driver.page, remote)
+        assertTrue(driver.calls.contains("cb:commit 1 $remote"))
+        assertTrue(driver.calls.contains("cb:finished 1 $remote"))
+        // Once lastInterceptedUrl equals remote, ERROR_CONNECT is no longer retrying.
+        driver.guard.recordMainFrameError(remote, WebViewClient.ERROR_CONNECT) {
+            driver.calls += "wry-error-3"
+        }
+        assertTrue(
+            driver.calls.contains("cb:error 1 $remote ${WebViewClient.ERROR_CONNECT} false"),
+        )
+    }
+
+    @Test
+    fun nonRetryingErrorSuppressesSyntheticErrorPageCommitAndFinishUntilNextStart() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        driver.guard.onPageStarted(driver.page, remote, null)
+        driver.guard.recordMainFrameError(remote, WebViewClient.ERROR_HOST_LOOKUP) {
+            driver.calls += "wry-error"
+        }
+        driver.calls.clear()
+        // Chromium's synthetic error page fires commit/finish for the errored URL.
+        driver.guard.onPageCommitVisible(driver.page, remote)
+        driver.guard.onPageFinished(driver.page, remote)
+        assertEquals(listOf("commit $remote", "finished $remote"), driver.calls)
+        // The next real navigation clears lastErroredUrl.
+        driver.calls.clear()
+        driver.guard.onPageStarted(driver.page, remote, null)
+        driver.guard.onPageCommitVisible(driver.page, remote)
+        driver.guard.onPageFinished(driver.page, remote)
+        assertTrue(driver.calls.contains("cb:commit 2 $remote"))
+        assertTrue(driver.calls.contains("cb:finished 2 $remote"))
+    }
+
     private fun response() = WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(ByteArray(0)))
 
     private class Request(val target: String, private val main: Boolean) : WebResourceRequest {
@@ -119,20 +224,48 @@ class NavigationGuardTest {
         override fun getRequestHeaders(): Map<String, String> = emptyMap()
     }
 
-    private class Driver(overrides: Boolean = false, served: WebResourceResponse? = null) {
+    private class Driver(
+        overrides: Boolean = false,
+        served: WebResourceResponse? = null,
+        recordCallbacks: Boolean = false,
+        provideRequestUrl: Boolean = false,
+    ) {
         val calls = mutableListOf<String>()
         val asked = mutableListOf<String>()
         val page = Page(calls)
         private val wry = Wry(calls, overrides, served)
-        val guard = NavigationGuard(
-            wry,
-            allowed = { request ->
-                val target = (request as Request).target
-                asked += target
-                target.startsWith("http://127.0.0.1:4000/")
-            },
-            home = { it == "http://127.0.0.1:4000/" },
-        )
+        val guard = if (recordCallbacks || provideRequestUrl) {
+            NavigationGuard(
+                wry,
+                allowed = { request ->
+                    val target = (request as Request).target
+                    asked += target
+                    target.startsWith("http://127.0.0.1:4000/")
+                },
+                home = { it == "http://127.0.0.1:4000/" },
+                onStarted = { seq, url -> if (recordCallbacks) calls += "cb:started $seq $url" },
+                onCommitVisible = { seq, url -> if (recordCallbacks) calls += "cb:commit $seq $url" },
+                onFinished = { seq, url -> if (recordCallbacks) calls += "cb:finished $seq $url" },
+                onMainFrameError = { seq, url, code, retrying ->
+                    if (recordCallbacks) calls += "cb:error $seq $url $code $retrying"
+                },
+                requestUrl = if (provideRequestUrl) {
+                    { request -> (request as Request).target }
+                } else {
+                    { request -> runCatching { request.url?.toString() }.getOrNull() }
+                },
+            )
+        } else {
+            NavigationGuard(
+                wry,
+                allowed = { request ->
+                    val target = (request as Request).target
+                    asked += target
+                    target.startsWith("http://127.0.0.1:4000/")
+                },
+                home = { it == "http://127.0.0.1:4000/" },
+            )
+        }
 
         fun navigate(target: String, main: Boolean) = guard.shouldOverrideUrlLoading(page, Request(target, main))
 
@@ -163,6 +296,10 @@ class NavigationGuardTest {
 
         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
             calls += "started $url"
+        }
+
+        override fun onPageCommitVisible(view: WebView, url: String?) {
+            calls += "commit $url"
         }
 
         override fun onPageFinished(view: WebView, url: String?) {

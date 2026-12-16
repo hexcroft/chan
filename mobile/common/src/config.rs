@@ -1948,6 +1948,7 @@ impl GatewayRegistry for GatewayConfigRegistry {
             self.manager
                 .invalidate_transport(id, fabric.route_change(id, &prepared, gw.enabled));
             fabric.reconcile(&gw, prepared)?;
+            self.manager.notify_transport_reconciled(id);
         }
         if previous.as_deref() != gw.wireguard.as_deref() {
             self.manager.clear_discovery_error(id);
@@ -2074,6 +2075,7 @@ pub(crate) async fn generate_wireguard_key(
         let prepared = crate::wireguard::prepare(&gw);
         manager.invalidate_transport(id, fabric.route_change(id, &prepared, gw.enabled));
         fabric.reconcile(&gw, prepared)?;
+        manager.notify_transport_reconciled(id);
     }
     for key in previous {
         if !key_referenced(&cfg, &dir, &key.path) {

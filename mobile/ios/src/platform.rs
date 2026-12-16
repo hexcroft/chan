@@ -132,4 +132,12 @@ impl MobilePlatform for IosPlatform {
         crate::mobile_auth_ios::ensure_mobile_lifecycle_observer(&self.app);
         Ok(())
     }
+
+    fn show_back_confirm(&self, request_id: u64, title: &str, message: &str) -> Result<(), String> {
+        crate::ios::show_back_confirm(&self.app, request_id, title, message)
+    }
+
+    fn dismiss_back_confirm(&self, request_id: u64) {
+        crate::ios::dismiss_back_confirm(&self.app, request_id);
+    }
 }

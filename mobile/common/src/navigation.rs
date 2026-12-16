@@ -206,14 +206,8 @@ fn is_parked_origin(state: &AppState, url: &Url) -> bool {
     let Some(origin) = http_origin(url) else {
         return false;
     };
-    let parked = state.last_remote_origin.lock().unwrap().clone();
-    let shown = state
-        .main_url
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(http_origin);
-    parked.is_some_and(|(parked, _)| parked == origin) || shown.as_deref() == Some(origin.as_str())
+    let (parked, shown) = state.parked_and_committed_origins();
+    parked.as_deref() == Some(origin.as_str()) || shown.as_deref() == Some(origin.as_str())
 }
 
 /// Whether `url` carries a `t` query parameter to one of chan's own origins:
@@ -288,30 +282,31 @@ pub(crate) fn main_may_show(state: &AppState, url: &Url) -> bool {
     decide(url, |origin| main_origin_allowed(state, origin)) == Decision::Allow
         || http_origin(url).is_some_and(|origin| {
             state
-                .last_remote_origin
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|(parked, _)| *parked == origin)
+                .last_remote_origin_snapshot()
+                .is_some_and(|(parked, _)| parked == origin)
         })
 }
 
 /// Send `"main"` home from a page it must not keep: to the launcher when its
-/// listener is proved, else to the native Computers page, recorded as shown
-/// so no check reads the page it left.
+/// listener is proved, else to the native Computers page, routed through
+/// `NavigationClaim::Force` so security and off-list evictions are never
+/// blocked by a stale ticket.
 pub(crate) fn send_main_home<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     window: &tauri::WebviewWindow<R>,
     state: &AppState,
 ) {
     if state.listeners_proved.load(Ordering::Acquire) {
-        if let Err(error) = crate::mobile_auth::navigate_main_to_launcher(window, state) {
+        if let Err(error) = crate::mobile_auth::navigate_main_to_launcher_with_claim(
+            app,
+            window,
+            state,
+            crate::state::NavigationClaim::Force,
+        ) {
             tracing::warn!(%error, "returning main home failed");
         }
     } else {
         crate::show_computers_unavailable(window, state);
-        state.last_remote_origin.lock().unwrap().take();
-        *state.main_url.lock().unwrap() = Some(crate::computers_unavailable_url());
         crate::mobile_auth::schedule_listener_recovery(app);
     }
 }
@@ -390,7 +385,7 @@ pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
 ) {
     let origin = match retired {
         Some(retired) => crate::devserver::conn_base_origin(retired),
-        None => match state.last_remote_origin.lock().unwrap().clone() {
+        None => match state.last_remote_origin_snapshot() {
             Some((origin, held)) if held == id => origin,
             _ => return,
         },
@@ -398,22 +393,11 @@ pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
     if main_origin_allowed(state, &origin) {
         return;
     }
-    let shown = state
-        .main_url
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(http_origin);
+    let shown = state.committed_url().as_ref().and_then(http_origin);
     if shown.as_deref() != Some(origin.as_str()) {
         return;
     }
-    if state
-        .selected_wireguard
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|selected| selected.id == id)
-    {
+    if state.has_selected_wireguard_for(id) {
         return;
     }
     let Some(window) = app.get_webview_window("main") else {
@@ -1021,7 +1005,7 @@ mod tests {
         let app = crate::runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(state));
         let main = crate::runtime_capability::tests::window_at(&app, "main", page);
-        *state.main_url.lock().unwrap() = Some(url(page));
+        state.set_committed_url_for_test(Some(url(page)));
         (app, main)
     }
 
@@ -1048,7 +1032,7 @@ mod tests {
 
         crate::teardown_devserver_connection(app.handle(), &state, "tail").await;
         assert_eq!(main.url().unwrap(), home);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
+        assert_eq!(state.committed_url(), Some(home));
     }
 
     /// With the launcher's listeners not proved, `"main"` goes to the native
@@ -1172,9 +1156,9 @@ mod tests {
 
         leave_retired_connection(app.handle(), &state, "tail", Some(&conn));
         assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
-        assert!(state.selected_wireguard.lock().unwrap().is_some());
+        assert!(state.selected_wireguard_snapshot().is_some());
 
-        state.selected_wireguard.lock().unwrap().take();
+        state.clear_selected_wireguard_for_test();
         leave_retired_connection(app.handle(), &state, "tail", Some(&conn));
         assert_ne!(main.url().unwrap(), url(DEVSERVER_PAGE));
     }
@@ -1249,7 +1233,7 @@ mod tests {
     #[test]
     fn a_parked_pages_reload_after_its_connection_left_stays_in_place() {
         let (_dir, state) = test_state();
-        *state.main_url.lock().unwrap() = Some(url(DEVSERVER_PAGE));
+        state.set_committed_url_for_test(Some(url(DEVSERVER_PAGE)));
         crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
         let gate = ExternalOpenGate::default();
         let now = Instant::now();
@@ -1266,9 +1250,9 @@ mod tests {
         }
         assert!(opened.is_empty(), "{opened:?}");
 
-        state.last_remote_origin.lock().unwrap().take();
+        state.set_committed_last_remote_origin(None);
         let gateway_page = "https://carol--cccccccccccc.p1.devserver.example.test/notes/index.html";
-        *state.main_url.lock().unwrap() = Some(url(gateway_page));
+        state.set_committed_url_for_test(Some(url(gateway_page)));
         assert!(!filter_main_with(
             &state,
             &url(gateway_page),
@@ -1298,7 +1282,7 @@ mod tests {
         state
             .devservers
             .set("tail".into(), direct_conn(DEVSERVER, "tok").unwrap());
-        *state.main_url.lock().unwrap() = Some(url(DEVSERVER_PAGE));
+        state.set_committed_url_for_test(Some(url(DEVSERVER_PAGE)));
         crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
         let links = [
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s",
@@ -1416,12 +1400,12 @@ mod tests {
             .set("lan".into(), direct_conn(disconnected, "tok").unwrap());
         main.navigate(url(&format!("{disconnected}/api/notes-2/index.html?t=y")))
             .unwrap();
-        *state.main_url.lock().unwrap() = Some(main.url().unwrap());
+        state.set_committed_url_for_test(Some(main.url().unwrap()));
         crate::mobile_auth::record_last_remote_origin(&state, disconnected, "lan");
         crate::disconnect_devserver(app.handle(), &state, "lan").await;
         assert_eq!(main.url().unwrap(), home);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(home));
+        assert!(state.last_remote_origin_snapshot().is_none());
 
         let gate = ExternalOpenGate::default();
         let now = Instant::now();
@@ -1458,8 +1442,8 @@ mod tests {
         assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
         crate::disconnect_devserver(app.handle(), &state, "tail").await;
         assert_eq!(main.url().unwrap(), home);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(home));
+        assert!(state.last_remote_origin_snapshot().is_none());
     }
 
     /// The same for a gateway page with no WireGuard selection, retired by
@@ -1485,8 +1469,8 @@ mod tests {
         assert_ne!(main.url().unwrap(), home);
         crate::teardown_devserver_connection(app.handle(), &state, "gw:carol").await;
         assert_eq!(main.url().unwrap(), home);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(home));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(home));
+        assert!(state.last_remote_origin_snapshot().is_none());
     }
 
     /// Without a proved launcher, the final disconnect after a reconnect's
@@ -1507,8 +1491,8 @@ mod tests {
         crate::disconnect_devserver(app.handle(), &state, "tail").await;
         let computers = crate::computers_unavailable_url();
         assert_eq!(main.url().unwrap(), computers);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(computers));
+        assert!(state.last_remote_origin_snapshot().is_none());
         state.cancel_listener_recovery();
     }
 
@@ -1536,8 +1520,8 @@ mod tests {
         crate::teardown_devserver_connection(app.handle(), &state, "gw:carol").await;
         let computers = crate::computers_unavailable_url();
         assert_eq!(main.url().unwrap(), computers);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(computers));
+        assert!(state.last_remote_origin_snapshot().is_none());
         state.cancel_listener_recovery();
     }
 
@@ -1601,8 +1585,8 @@ mod tests {
         crate::teardown_devserver_connection(app.handle(), &state, "tail").await;
         let computers = crate::computers_unavailable_url();
         assert_eq!(main.url().unwrap(), computers);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
-        assert!(state.last_remote_origin.lock().unwrap().is_none());
+        assert_eq!(state.committed_url(), Some(computers));
+        assert!(state.last_remote_origin_snapshot().is_none());
         state.cancel_listener_recovery();
     }
 
@@ -1618,10 +1602,10 @@ mod tests {
         let app = crate::runtime_capability::tests::mock_mobile_app();
         app.manage(Arc::clone(&state));
         let main = crate::runtime_capability::tests::window_at(&app, "main", off.as_str());
-        *state.main_url.lock().unwrap() = Some(home.clone());
+        state.set_committed_url_for_test(Some(home.clone()));
 
         crate::on_main_page_load(main.as_ref(), tauri::webview::PageLoadEvent::Finished, &off);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(home.clone()));
+        assert_eq!(state.committed_url(), Some(home.clone()));
         assert_eq!(main.url().unwrap(), home);
 
         crate::mobile_auth::record_last_remote_origin(&state, DEVSERVER, "tail");
@@ -1631,7 +1615,7 @@ mod tests {
             tauri::webview::PageLoadEvent::Finished,
             &url(DEVSERVER_PAGE),
         );
-        assert_eq!(*state.main_url.lock().unwrap(), Some(url(DEVSERVER_PAGE)));
+        assert_eq!(state.committed_url(), Some(url(DEVSERVER_PAGE)));
         assert_eq!(main.url().unwrap(), url(DEVSERVER_PAGE));
     }
 
@@ -1649,7 +1633,7 @@ mod tests {
         crate::on_main_page_load(main.as_ref(), tauri::webview::PageLoadEvent::Finished, &off);
         let computers = crate::computers_unavailable_url();
         assert_eq!(main.url().unwrap(), computers);
-        assert_eq!(*state.main_url.lock().unwrap(), Some(computers));
+        assert_eq!(state.committed_url(), Some(computers));
         state.cancel_listener_recovery();
     }
 

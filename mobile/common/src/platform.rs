@@ -149,6 +149,20 @@ pub trait MobilePlatform: Send + Sync + 'static {
     fn share_download(&self, _path: &Path) -> Result<(), String> {
         Err("this platform has no share sheet for downloads".to_string())
     }
+
+    /// Present a native two-button confirmation alert for a Back or swipe
+    /// gesture when the current page could not be verified. The platform
+    /// settles the prompt asynchronously via `settle_back_confirm`.
+    fn show_back_confirm(&self, request_id: u64, title: &str, message: &str) -> Result<(), String> {
+        let _ = (request_id, title, message);
+        Ok(())
+    }
+
+    /// Dismiss a previously presented native Back confirmation alert for
+    /// `request_id` after navigation or destruction invalidates the prompt.
+    fn dismiss_back_confirm(&self, request_id: u64) {
+        let _ = request_id;
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +172,12 @@ pub(crate) struct FakePlatform {
     pub(crate) pat: std::sync::Mutex<Option<StoredPat>>,
     pub(crate) fail_signin: std::sync::atomic::AtomicBool,
     pub(crate) fail_stop: std::sync::atomic::AtomicBool,
+    pub(crate) fail_back_confirm: std::sync::atomic::AtomicBool,
+    pub(crate) back_confirm_requests: std::sync::Mutex<Vec<(u64, String, String)>>,
+    pub(crate) dismissed_back_confirms: std::sync::Mutex<Vec<u64>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_show_back_confirm:
+        std::sync::Mutex<Option<Arc<dyn Fn(u64, &str, &str) -> Result<(), String> + Send + Sync>>>,
     /// Act as a platform that clears nothing from Rust, as Android does.
     pub(crate) no_cache_clear: std::sync::atomic::AtomicBool,
     #[allow(clippy::type_complexity)]
@@ -249,5 +269,38 @@ impl MobilePlatform for FakePlatform {
             .unwrap()
             .push(format!("open-tunnel-view:{url}"));
         Ok(())
+    }
+    fn show_back_confirm(&self, request_id: u64, title: &str, message: &str) -> Result<(), String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("back-confirm:{request_id}"));
+        self.back_confirm_requests.lock().unwrap().push((
+            request_id,
+            title.to_string(),
+            message.to_string(),
+        ));
+        let hook = self.on_show_back_confirm.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            return hook(request_id, title, message);
+        }
+        if self
+            .fail_back_confirm
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            Err("fake back confirm failed".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn dismiss_back_confirm(&self, request_id: u64) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("dismiss-back-confirm:{request_id}"));
+        self.dismissed_back_confirms
+            .lock()
+            .unwrap()
+            .push(request_id);
     }
 }

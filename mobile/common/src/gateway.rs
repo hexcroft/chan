@@ -184,12 +184,15 @@ pub struct FetchEffect {
 pub(crate) type TransportInvalidateHook =
     Arc<dyn Fn(&str, crate::wireguard::RouteChange) + Send + Sync>;
 
+pub(crate) type TransportReconciledHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Process-wide gateway runtime map. Lives in [`AppState`] and is shared
 /// with the config registry for its live-state projection.
 #[derive(Default)]
 pub struct GatewayManager {
     pub(crate) fabric: std::sync::OnceLock<Arc<crate::wireguard::Fabric>>,
     pub(crate) transport_invalidate: std::sync::OnceLock<TransportInvalidateHook>,
+    pub(crate) transport_reconciled: std::sync::OnceLock<TransportReconciledHook>,
     state: Mutex<GatewayState>,
     #[cfg(test)]
     after_cancel_intent: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -204,6 +207,12 @@ impl GatewayManager {
         }
         if let Some(invalidate) = self.transport_invalidate.get() {
             invalidate(id, change);
+        }
+    }
+
+    pub(crate) fn notify_transport_reconciled(&self, id: &str) {
+        if let Some(reconciled) = self.transport_reconciled.get() {
+            reconciled(id);
         }
     }
 }
@@ -1318,6 +1327,9 @@ fn publish_discovery<R: tauri::Runtime>(
                     fabric.route_change(gateway_id, &prepared, gateway.enabled),
                 );
                 fabric.reconcile(&gateway, prepared)?;
+                state
+                    .gateway_manager
+                    .notify_transport_reconciled(&gateway.id);
             }
             return Ok(Some(discovery));
         }

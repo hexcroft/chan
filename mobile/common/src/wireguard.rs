@@ -672,6 +672,22 @@ impl Fabric {
         self.proxy.local_addr()
     }
 
+    /// Monotonic generation bumped after each completed proxy listener restart.
+    pub(crate) fn proxy_listener_generation(&self) -> u64 {
+        self.proxy.listener_generation()
+    }
+
+    /// Active tunnel ingress instance serving `(gateway_id, origin)`, covering
+    /// both explicit host/IP routes and single-ingress manual-DNS gateways.
+    pub(crate) fn target_ingress_instance(&self, gateway_id: &str, origin: &str) -> Option<u64> {
+        let policy = self.policy.lock().unwrap_or_else(|err| err.into_inner());
+        match resolve_target_ingress(&policy, gateway_id, origin, true) {
+            TargetIngress::Ingress { instance, .. }
+            | TargetIngress::ManualDns(ManualDnsTarget::Live { instance, .. }) => Some(instance),
+            _ => None,
+        }
+    }
+
     pub(crate) fn can_probe_proxy_listener(&self) -> bool {
         #[cfg(test)]
         return !self.probe_unavailable.load(Ordering::Relaxed);
@@ -2507,7 +2523,7 @@ pub(crate) fn invalidate_native<R: tauri::Runtime>(
     crate::refresh_launcher(app, state);
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selected {
     pub(crate) id: String,
     origin: String,
@@ -2516,22 +2532,42 @@ pub(crate) struct Selected {
 }
 
 impl Selected {
+    pub(crate) fn new(id: String, origin: String, generation: u64, navigation_epoch: u64) -> Self {
+        Self {
+            id,
+            origin,
+            generation,
+            navigation_epoch,
+        }
+    }
+
     fn can_stop(&self, state: &crate::AppState) -> bool {
-        state.navigation_epoch.load(Ordering::Acquire) == self.navigation_epoch
-            && state.selected_wireguard.lock().unwrap().is_none()
-            && state.native_policy_generation(&self.id) != self.generation
+        let nav_matches = {
+            let nav = state
+                .navigation_lock
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            nav.navigation_epoch == self.navigation_epoch
+                && nav.committed.selected_wireguard.is_none()
+                && nav
+                    .pending
+                    .as_ref()
+                    .and_then(|pending| pending.target_selected_wireguard.as_ref())
+                    .is_none()
+        };
+        nav_matches && state.native_policy_generation(&self.id) != self.generation
     }
 }
 
 #[cfg(test)]
 pub(crate) fn select_for_test(state: &crate::AppState, id: &str, origin: &str) {
-    let navigation_epoch = state.navigation_epoch.load(Ordering::Acquire);
-    *state.selected_wireguard.lock().unwrap() = Some(Selected {
+    let navigation_epoch = state.navigation_epoch();
+    state.set_selected_wireguard_for_test(Some(Selected {
         id: id.to_string(),
         origin: origin.to_string(),
         generation: state.native_policy_generation(id),
         navigation_epoch,
-    });
+    }));
 }
 
 pub(crate) fn stop_selected<R: tauri::Runtime>(
@@ -2540,15 +2576,7 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
     id: &str,
 ) {
     use tauri::Manager;
-    let selected = {
-        let mut selected = state.selected_wireguard.lock().unwrap();
-        if selected.as_ref().is_some_and(|selected| selected.id == id) {
-            selected.take()
-        } else {
-            None
-        }
-    };
-    let Some(selected) = selected else {
+    let Some(selected) = state.take_selected_wireguard_for(id) else {
         return;
     };
     let Some(window) = app.get_webview_window("main") else {
@@ -2558,12 +2586,12 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
     let (send, receive) = tokio::sync::oneshot::channel();
     if let Err(error) = app.run_on_main_thread(move || {
         let state = app_for_stop.state::<Arc<crate::AppState>>();
+        let matches_origin = window
+            .url()
+            .is_ok_and(|url| url.origin().ascii_serialization() == selected.origin)
+            || state.pending_target_origin().as_deref() == Some(selected.origin.as_str());
         // A queued return home must not replace a successor's navigation.
-        if selected.can_stop(&state)
-            && window
-                .url()
-                .is_ok_and(|url| url.origin().ascii_serialization() == selected.origin)
-        {
+        if selected.can_stop(&state) && matches_origin {
             #[cfg(any(test, target_os = "ios", target_os = "android"))]
             if let Err(error) = state
                 .platform()
@@ -2609,16 +2637,21 @@ pub(crate) async fn navigate<R: tauri::Runtime>(
             operation_epoch: epoch,
             reconnect: None,
             opened: None,
+            claim: crate::state::NavigationClaim::Force,
+            prepared_commit: None,
+            departure_tx: None,
         },
     )
     .await
 }
 
-#[derive(Clone, Copy)]
 pub(crate) struct NavigationFence {
     pub operation_epoch: Option<u64>,
     pub reconnect: Option<(u64, u64)>,
     pub opened: Option<OpenedConnection>,
+    pub claim: crate::state::NavigationClaim,
+    pub prepared_commit: Option<crate::close_preflight::PreparedMobileCommit>,
+    pub departure_tx: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
 /// The connection an Open looked up before it awaited the devserver: which
@@ -2644,68 +2677,123 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
         .gateway
         .as_ref()
         .and_then(|gateway| gateway.access.clone());
+    let origin = url.origin().ascii_serialization();
+    let proxy_generation = state
+        .gateway_manager
+        .fabric
+        .get()
+        .map_or(0, |fabric| fabric.proxy_listener_generation());
+    let target_transport_seed =
+        if let Some((gateway_id, _, _)) = crate::gateway::parse_synthesized_id(id) {
+            let ingress_instance = state
+                .gateway_manager
+                .fabric
+                .get()
+                .and_then(|fabric| fabric.target_ingress_instance(&gateway_id, &origin));
+            Some(crate::state::PageTransportSeed {
+                origin: origin.clone(),
+                target: crate::state::PageTransportTarget::Gateway { gateway_id },
+                proxy_generation,
+                ingress_instance,
+            })
+        } else {
+            Some(crate::state::PageTransportSeed {
+                origin: origin.clone(),
+                target: crate::state::PageTransportTarget::Direct {
+                    devserver_id: id.to_string(),
+                },
+                proxy_generation,
+                ingress_instance: None,
+            })
+        };
+    let abort_restore = fence
+        .prepared_commit
+        .as_ref()
+        .map(|prep| (prep.operation_id.clone(), prep.document_id.clone()));
+    let window_for_abort = window.clone();
+    let app_for_main = app.clone();
     let state = Arc::clone(state);
     let id = id.to_string();
     let (send, receive) = tokio::sync::oneshot::channel();
     let expired = CancellationToken::new();
     let queued = expired.clone();
-    app.run_on_main_thread(move || {
-        let navigate = || {
+    let NavigationFence {
+        operation_epoch,
+        reconnect,
+        opened,
+        claim,
+        prepared_commit,
+        departure_tx,
+    } = fence;
+    let main_abort_restore = abort_restore.clone();
+    let dispatch_result = app.run_on_main_thread(move || {
+        let mut handed_to_commit = false;
+        let window_for_main_abort = window.clone();
+        let navigate = || -> Result<(), String> {
             if queued.is_cancelled() {
                 return Err("gateway navigation expired".into());
             }
-            if let Some(opened) = fence.opened {
+            if let Some(opened) = opened {
                 if !state.devservers.is_serial(&id, opened.serial) {
                     return Err("the devserver connection changed while opening".into());
                 }
             }
-            let origin = url.origin().ascii_serialization();
             if let Some(access) = &access {
-                let epoch = fence
-                    .operation_epoch
-                    .ok_or("WireGuard: navigation has no operation epoch")?;
+                let epoch =
+                    operation_epoch.ok_or("WireGuard: navigation has no operation epoch")?;
                 access.check_epoch(&origin, epoch)?;
             }
-            let navigation_epoch = if let Some((_, expected)) = fence.reconnect {
-                let next = expected.wrapping_add(1);
-                state
-                    .navigation_epoch
-                    .compare_exchange(expected, next, Ordering::AcqRel, Ordering::Acquire)
-                    .map_err(|_| "a newer navigation superseded the reconnect".to_string())?;
-                next
+            let effective_claim = if let Some((_, expected_epoch)) = reconnect {
+                match claim {
+                    crate::state::NavigationClaim::Exact(ticket) => {
+                        if ticket.navigation_epoch != expected_epoch {
+                            return Err("a newer navigation superseded the reconnect".to_string());
+                        }
+                        crate::state::NavigationClaim::Exact(ticket)
+                    }
+                    crate::state::NavigationClaim::Force => {
+                        let current = state.capture_navigation_ticket();
+                        if current.navigation_epoch != expected_epoch {
+                            return Err("a newer navigation superseded the reconnect".to_string());
+                        }
+                        crate::state::NavigationClaim::Exact(current)
+                    }
+                }
             } else {
-                state.navigation_epoch.fetch_add(1, Ordering::AcqRel) + 1
+                claim
             };
-            let previous_selected = {
-                let mut selected = state.selected_wireguard.lock().unwrap();
-                let previous = selected.clone();
-                *selected = access.map(|access| Selected {
+            let target_selected_wireguard =
+                access.map(|access| crate::state::StagedWireguardSelection {
                     id: id.clone(),
                     origin: origin.clone(),
                     generation: access.generation,
-                    navigation_epoch,
                 });
-                previous
+            let meta = crate::state::StagedNavigationMeta {
+                target_selected_wireguard,
+                target_last_remote_origin: Some((origin, id.clone())),
+                target_computers_error_page: false,
+                target_transport_seed,
+                pending_show_card_written: false,
+                prepared_commit,
+                departure_tx,
             };
-            if let Err(error) = crate::navigate_main(&window, &state, url.clone()) {
-                if state.navigation_epoch.load(Ordering::Acquire) == navigation_epoch {
-                    *state.selected_wireguard.lock().unwrap() = previous_selected;
-                }
-                return Err(error.to_string());
-            }
-            *state.main_url.lock().unwrap() = Some(url);
-            if state.navigation_epoch.load(Ordering::Acquire) == navigation_epoch {
-                crate::mobile_auth::record_last_remote_origin(&state, &origin, &id);
-            }
-            Ok(())
+            handed_to_commit = true;
+            crate::navigate_main_on_ui_thread(
+                &app_for_main,
+                &window,
+                &state,
+                url,
+                effective_claim,
+                meta,
+            )
+            .map(|_dispatch_id| ())
         };
         // Abandon and a disconnect move the generation under the same lock,
         // so a navigation either lands first, where their teardown finds its
         // page, or does not land at all.
-        let generation = fence
-            .reconnect
+        let generation = reconnect
             .map(|(generation, _)| generation)
-            .or(fence.opened.map(|opened| opened.generation));
+            .or(opened.map(|opened| opened.generation));
         let result = if let Some(generation) = generation {
             state
                 .at_native_policy_generation(&id, generation, navigate)
@@ -2714,14 +2802,56 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
         } else {
             navigate()
         };
+        if result.is_err() && !handed_to_commit {
+            if let Some((op_id, doc_id)) = main_abort_restore {
+                crate::close_preflight::dispatch_resume_and_restore_op(
+                    &window_for_main_abort,
+                    &op_id,
+                    &uuid::Uuid::new_v4().to_string(),
+                    &doc_id,
+                );
+            }
+        }
         let _ = send.send(result);
-    })
-    .map_err(|error| error.to_string())?;
+    });
+    if let Err(error) = dispatch_result {
+        if let Some((op_id, doc_id)) = abort_restore {
+            crate::close_preflight::dispatch_resume_and_restore_op(
+                &window_for_abort,
+                &op_id,
+                &uuid::Uuid::new_v4().to_string(),
+                &doc_id,
+            );
+        }
+        return Err(error.to_string());
+    }
     let result = tokio::time::timeout(Duration::from_secs(5), receive).await;
     expired.cancel();
-    result
-        .map_err(|_| "gateway navigation timed out".to_string())?
-        .map_err(|_| "gateway navigation cancelled".to_string())?
+    match result {
+        Ok(Ok(inner)) => inner,
+        Ok(Err(_)) => {
+            if let Some((op_id, doc_id)) = abort_restore {
+                crate::close_preflight::dispatch_resume_and_restore_op(
+                    &window_for_abort,
+                    &op_id,
+                    &uuid::Uuid::new_v4().to_string(),
+                    &doc_id,
+                );
+            }
+            Err("gateway navigation cancelled".to_string())
+        }
+        Err(_) => {
+            if let Some((op_id, doc_id)) = abort_restore {
+                crate::close_preflight::dispatch_resume_and_restore_op(
+                    &window_for_abort,
+                    &op_id,
+                    &uuid::Uuid::new_v4().to_string(),
+                    &doc_id,
+                );
+            }
+            Err("gateway navigation timed out".to_string())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2945,7 +3075,7 @@ pub(crate) mod tests {
             id: "old".into(),
             origin: origin.into(),
             generation: state.native_policy_generation("old"),
-            navigation_epoch: state.navigation_epoch.load(Ordering::Acquire),
+            navigation_epoch: state.navigation_epoch(),
         };
         state.bump_native_policy_generation("old");
         assert!(selected.can_stop(&state));
@@ -2976,7 +3106,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert!(state.selected_wireguard.lock().unwrap().is_none());
+        assert!(state.selected_wireguard_snapshot().is_none());
         assert!(!selected.can_stop(&state));
     }
 

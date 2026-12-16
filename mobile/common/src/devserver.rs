@@ -70,6 +70,10 @@ pub(crate) fn ws_connector() -> Result<tokio_tungstenite::Connector, String> {
 /// workspace poll, matching `probe_url`'s connect timeout.
 const HTTP_TIMEOUT_SECS: u64 = 5;
 
+/// Bounded wait for the best-effort gateway `/api/build-info` version hint so
+/// slow or unreachable origins never stall navigation or preflight.
+const BUILD_INFO_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Older proxies may omit cookie lifetime attributes. Refresh those sessions
 /// conservatively instead of caching them until the process exits.
 const GATE_SESSION_FALLBACK_TTL_SECS: u64 = 5 * 60;
@@ -2739,10 +2743,158 @@ fn library_window_path(window_id: &str, suffix: Option<&str>) -> Result<String, 
     Ok(url.path().to_string())
 }
 
-/// Discard a remote library window (`DELETE /api/library/windows/{window_id}`).
-/// A 404 (already gone) is treated as success.
-pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Result<(), String> {
-    let path = library_window_path(window_id, None)?;
+#[derive(Deserialize)]
+struct BuildInfoVersion {
+    version: String,
+}
+
+/// Best-effort bounded probe of `GET {tenant_prefix}/api/build-info` over a
+/// gateway connection to learn the remote devserver's version string. Returns
+/// `None` on non-gateway connections, timeouts, HTTP errors, or unreadable
+/// payloads so callers never block or fail on the hint.
+pub(crate) async fn fetch_gateway_build_info_version(
+    conn: &DevserverConn,
+    tenant_prefix: &str,
+) -> Option<String> {
+    let gw = conn.gateway.as_ref()?;
+    let trimmed = tenant_prefix.trim().trim_end_matches('/');
+    let path = if trimmed.is_empty() {
+        "/api/build-info".to_string()
+    } else if trimmed.starts_with('/') {
+        format!("{trimmed}/api/build-info")
+    } else {
+        format!("/{trimmed}/api/build-info")
+    };
+    let probe = async {
+        let resp = gateway_request(
+            gw,
+            reqwest::Method::GET,
+            &path,
+            None::<&()>,
+            Some(BUILD_INFO_PROBE_TIMEOUT),
+        )
+        .await
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let info = resp.json::<BuildInfoVersion>().await.ok()?;
+        let version = info.version.trim();
+        (!version.is_empty()).then(|| version.to_owned())
+    };
+    tokio::time::timeout(BUILD_INFO_PROBE_TIMEOUT, probe)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[derive(Deserialize)]
+struct LibraryWindowLiveTerminals {
+    count: Option<usize>,
+}
+
+/// Extract a sanitized conflict refusal message for an unforced window discard.
+async fn discard_conflict_error(
+    conn: &DevserverConn,
+    window_id: &str,
+    resp: reqwest::Response,
+    label: PerArmLabel<'_>,
+) -> String {
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    let parsed = serde_json::from_str::<serde_json::Value>(&body).ok();
+    if let Some(message) = parsed
+        .as_ref()
+        .and_then(|value| value.get("error"))
+        .and_then(serde_json::Value::as_str)
+        .map(peer_message)
+        .filter(|message| has_visible_content(message) && !is_bare_discriminator(message))
+    {
+        return message;
+    }
+    if let Some(live) = parsed
+        .as_ref()
+        .and_then(|value| value.get("active_terminals"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|count| usize::try_from(count).ok())
+    {
+        return format!(
+            "window {window_id} has {live} live terminal session(s); \
+             re-run with --force to remove them"
+        );
+    }
+    let fallback = format!("HTTP {status}");
+    format!(
+        "{} returned {}",
+        label.for_conn(conn),
+        refusal_message(status, &body, &fallback)
+    )
+}
+
+/// Discard a remote library window under `policy`.
+///
+/// For [`chan_server::CloseOpPolicy::InteractiveCheckTerminals`], preflights
+/// `GET /api/library/windows/{window_id}/live-terminals` so older devservers
+/// that ignore unknown query parameters still refuse live terminals, then
+/// issues `DELETE /api/library/windows/{window_id}?if_no_live_terminals=true`
+/// for atomic server-side enforcement. Other policies issue a bare `DELETE`.
+pub(crate) async fn discard_library_window_with_policy(
+    conn: &DevserverConn,
+    window_id: &str,
+    policy: chan_server::CloseOpPolicy,
+) -> Result<chan_server::CloseOutcome, String> {
+    let discard_label = PerArmLabel {
+        gateway: "gateway library window discard",
+        raw: "library window discard",
+    };
+    let path = match policy {
+        chan_server::CloseOpPolicy::InteractiveCheckTerminals => {
+            let live_path = library_window_path(window_id, Some("live-terminals"))?;
+            let live_label = PerArmLabel {
+                gateway: "gateway library window live terminals",
+                raw: "library window live terminals",
+            };
+            let live_resp = devserver_request(
+                conn,
+                reqwest::Method::GET,
+                &live_path,
+                None::<&()>,
+                "checking library window live terminals",
+            )
+            .await?;
+            if live_resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(chan_server::CloseOutcome::NotFound);
+            }
+            if !live_resp.status().is_success() {
+                return Err(devserver_status_error(conn, live_resp, live_label).await);
+            }
+            let live = live_resp
+                .json::<LibraryWindowLiveTerminals>()
+                .await
+                .map_err(|e| format!("decoding {}: {e}", live_label.for_conn(conn)))?;
+            match live.count {
+                Some(0) => format!(
+                    "{}?if_no_live_terminals=true",
+                    library_window_path(window_id, None)?
+                ),
+                Some(active) => {
+                    return Err(format!(
+                        "window {window_id} has {active} live terminal session(s); \
+                         re-run with --force to remove them"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "cannot verify live terminal sessions for window {window_id}; \
+                         re-run with --force to remove it"
+                    ));
+                }
+            }
+        }
+        chan_server::CloseOpPolicy::InteractiveAllowTerminals
+        | chan_server::CloseOpPolicy::ForceDrainOnly => library_window_path(window_id, None)?,
+    };
+
     let resp = devserver_request(
         conn,
         reqwest::Method::DELETE,
@@ -2751,18 +2903,28 @@ pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Re
         "discarding library window",
     )
     .await?;
-    if !resp.status().is_success() && resp.status() != reqwest::StatusCode::NOT_FOUND {
-        return Err(devserver_status_error(
-            conn,
-            resp,
-            PerArmLabel {
-                gateway: "gateway library window discard",
-                raw: "library window discard",
-            },
-        )
-        .await);
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(chan_server::CloseOutcome::NotFound);
     }
-    Ok(())
+    if resp.status() == reqwest::StatusCode::CONFLICT {
+        return Err(discard_conflict_error(conn, window_id, resp, discard_label).await);
+    }
+    if !resp.status().is_success() {
+        return Err(devserver_status_error(conn, resp, discard_label).await);
+    }
+    Ok(chan_server::CloseOutcome::Removed)
+}
+
+/// Discard a remote library window (`DELETE /api/library/windows/{window_id}`).
+/// A 404 (already gone) is treated as success.
+pub async fn discard_library_window(conn: &DevserverConn, window_id: &str) -> Result<(), String> {
+    discard_library_window_with_policy(
+        conn,
+        window_id,
+        chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Persist a remote window's hidden state (`POST /api/library/windows/{window_id}/visibility`).
@@ -5538,6 +5700,281 @@ mod tests {
             serde_json::to_value(chan_server::TmuxRequest::Detach).unwrap()
         )));
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn discard_library_window_with_policy_enforces_preflight_and_query_vs_bare_delete() {
+        use axum::extract::{Path, RawQuery};
+        use axum::http::StatusCode;
+        use chan_server::{CloseOpPolicy, CloseOutcome};
+
+        let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let live_mode = Arc::new(Mutex::new(String::from("two")));
+        let delete_mode = Arc::new(Mutex::new(String::from("ok")));
+
+        let calls_live = Arc::clone(&calls);
+        let live_state = Arc::clone(&live_mode);
+        let calls_del = Arc::clone(&calls);
+        let del_state = Arc::clone(&delete_mode);
+
+        let router = axum::Router::new()
+            .route(
+                "/api/library/windows/{id}/live-terminals",
+                axum::routing::get(move |Path(id): Path<String>| {
+                    let calls = Arc::clone(&calls_live);
+                    let mode = Arc::clone(&live_state);
+                    async move {
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push(("GET".into(), format!("/api/library/windows/{id}/live-terminals")));
+                        match mode.lock().unwrap().as_str() {
+                            "two" => (StatusCode::OK, r#"{"count":2}"#.to_string()),
+                            "null" => (StatusCode::OK, r#"{"count":null}"#.to_string()),
+                            "missing" => (StatusCode::NOT_FOUND, r#"{"error":"window not found"}"#.to_string()),
+                            _ => (StatusCode::OK, r#"{"count":0}"#.to_string()),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/library/windows/{id}",
+                axum::routing::delete(
+                    move |Path(id): Path<String>, RawQuery(query): RawQuery| {
+                        let calls = Arc::clone(&calls_del);
+                        let mode = Arc::clone(&del_state);
+                        async move {
+                            let path = match query {
+                                Some(q) => format!("/api/library/windows/{id}?{q}"),
+                                None => format!("/api/library/windows/{id}"),
+                            };
+                            calls.lock().unwrap().push(("DELETE".into(), path));
+                            match mode.lock().unwrap().as_str() {
+                                "conflict" => (
+                                    StatusCode::CONFLICT,
+                                    r#"{"error":"window w-1 has 1 live terminal session(s); re-run with --force to remove them","active_terminals":1}"#.to_string(),
+                                ),
+                                "missing" => (StatusCode::NOT_FOUND, r#"{"error":"window not found"}"#.to_string()),
+                                _ => (StatusCode::NO_CONTENT, String::new()),
+                            }
+                        }
+                    },
+                ),
+            );
+        let (addr, server) = start_stub_server(router).await;
+        let conn = local_raw_conn(addr, "raw-tok");
+
+        let err_live = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_live.contains("2 live terminal") && err_live.contains("--force"));
+
+        *live_mode.lock().unwrap() = "null".into();
+        let err_null = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_null.contains("--force"));
+
+        *live_mode.lock().unwrap() = "missing".into();
+        assert_eq!(
+            discard_library_window_with_policy(
+                &conn,
+                "w-1",
+                CloseOpPolicy::InteractiveCheckTerminals,
+            )
+            .await
+            .unwrap(),
+            CloseOutcome::NotFound
+        );
+
+        *live_mode.lock().unwrap() = "zero".into();
+        *delete_mode.lock().unwrap() = "conflict".into();
+        let err_conflict = discard_library_window_with_policy(
+            &conn,
+            "w-1",
+            CloseOpPolicy::InteractiveCheckTerminals,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_conflict.contains("1 live terminal") && err_conflict.contains("--force"));
+
+        *delete_mode.lock().unwrap() = "ok".into();
+        assert_eq!(
+            discard_library_window_with_policy(
+                &conn,
+                "w-1",
+                CloseOpPolicy::InteractiveCheckTerminals,
+            )
+            .await
+            .unwrap(),
+            CloseOutcome::Removed
+        );
+
+        *delete_mode.lock().unwrap() = "missing".into();
+        assert_eq!(
+            discard_library_window_with_policy(
+                &conn,
+                "w-1",
+                CloseOpPolicy::InteractiveCheckTerminals,
+            )
+            .await
+            .unwrap(),
+            CloseOutcome::NotFound
+        );
+
+        *delete_mode.lock().unwrap() = "ok".into();
+        assert_eq!(
+            discard_library_window_with_policy(&conn, "w-1", CloseOpPolicy::ForceDrainOnly)
+                .await
+                .unwrap(),
+            CloseOutcome::Removed
+        );
+        assert_eq!(
+            discard_library_window_with_policy(
+                &conn,
+                "w-1",
+                CloseOpPolicy::InteractiveAllowTerminals,
+            )
+            .await
+            .unwrap(),
+            CloseOutcome::Removed
+        );
+
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (
+                    "GET".into(),
+                    "/api/library/windows/w-1/live-terminals".into()
+                ),
+                (
+                    "GET".into(),
+                    "/api/library/windows/w-1/live-terminals".into()
+                ),
+                (
+                    "GET".into(),
+                    "/api/library/windows/w-1/live-terminals".into()
+                ),
+                (
+                    "GET".into(),
+                    "/api/library/windows/w-1/live-terminals".into()
+                ),
+                (
+                    "DELETE".into(),
+                    "/api/library/windows/w-1?if_no_live_terminals=true".into()
+                ),
+                (
+                    "GET".into(),
+                    "/api/library/windows/w-1/live-terminals".into()
+                ),
+                (
+                    "DELETE".into(),
+                    "/api/library/windows/w-1?if_no_live_terminals=true".into()
+                ),
+                (
+                    "GET".into(),
+                    "/api/library/windows/w-1/live-terminals".into()
+                ),
+                (
+                    "DELETE".into(),
+                    "/api/library/windows/w-1?if_no_live_terminals=true".into()
+                ),
+                ("DELETE".into(), "/api/library/windows/w-1".into()),
+                ("DELETE".into(), "/api/library/windows/w-1".into()),
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_gateway_build_info_version_reads_version_and_fails_softly() {
+        use axum::http::StatusCode;
+
+        let paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let paths_ok = Arc::clone(&paths);
+        let paths_err = Arc::clone(&paths);
+        let paths_bad = Arc::clone(&paths);
+        let router = axum::Router::new()
+            .route(
+                "/terminal/api/build-info",
+                axum::routing::get(move || {
+                    let paths = Arc::clone(&paths_ok);
+                    async move {
+                        paths
+                            .lock()
+                            .unwrap()
+                            .push("/terminal/api/build-info".into());
+                        (StatusCode::OK, r#"{"version":"0.139.0","build":"git-abc"}"#)
+                    }
+                }),
+            )
+            .route(
+                "/workspace-1/api/build-info",
+                axum::routing::get(move || {
+                    let paths = Arc::clone(&paths_err);
+                    async move {
+                        paths
+                            .lock()
+                            .unwrap()
+                            .push("/workspace-1/api/build-info".into());
+                        (StatusCode::INTERNAL_SERVER_ERROR, "boom")
+                    }
+                }),
+            )
+            .route(
+                "/bad-json/api/build-info",
+                axum::routing::get(move || {
+                    let paths = Arc::clone(&paths_bad);
+                    async move {
+                        paths
+                            .lock()
+                            .unwrap()
+                            .push("/bad-json/api/build-info".into());
+                        (StatusCode::OK, "not json")
+                    }
+                }),
+            );
+        let (addr, server) = start_stub_server(router).await;
+        let raw_conn = local_raw_conn(addr, "raw-tok");
+        let gw_conn = local_gateway_conn(addr, "csrf-tok");
+
+        assert_eq!(
+            fetch_gateway_build_info_version(&raw_conn, "/terminal").await,
+            None,
+            "direct connections do not probe gateway build-info"
+        );
+        assert_eq!(
+            fetch_gateway_build_info_version(&gw_conn, "/terminal")
+                .await
+                .as_deref(),
+            Some("0.139.0")
+        );
+        assert_eq!(
+            fetch_gateway_build_info_version(&gw_conn, "workspace-1").await,
+            None
+        );
+        assert_eq!(
+            fetch_gateway_build_info_version(&gw_conn, "/bad-json/").await,
+            None
+        );
+        assert_eq!(
+            paths.lock().unwrap().as_slice(),
+            [
+                "/terminal/api/build-info",
+                "/workspace-1/api/build-info",
+                "/bad-json/api/build-info",
+            ]
+        );
         server.abort();
     }
 }

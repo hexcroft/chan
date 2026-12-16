@@ -108,12 +108,8 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
             };
             let _ = reply.send(result);
         }
-        DesktopWindowOp::Close {
-            id,
-            policy: _,
-            reply,
-        } => {
-            close_window(app, state, id, reply).await;
+        DesktopWindowOp::Close { id, policy, reply } => {
+            close_window(app, state, id, policy, reply).await;
         }
         DesktopWindowOp::ConnectDevserver { id, reply } => {
             // The launcher's Connect button fires this over the bridge. A
@@ -339,6 +335,7 @@ async fn close_window(
     app: AppHandle,
     state: Arc<AppState>,
     id: String,
+    policy: chan_server::CloseOpPolicy,
     reply: tokio::sync::oneshot::Sender<Result<CloseOutcome, String>>,
 ) {
     if let Err(refusal) = close_refusal(&app, &state, &id) {
@@ -360,15 +357,7 @@ async fn close_window(
         .or_else(|| state.devserver_feed.record_for_native_label(&id))
         .is_some()
     {
-        let outcome = crate::discard_devserver_window_by_id(&app, &id)
-            .await
-            .map(|removed| {
-                if removed {
-                    CloseOutcome::Removed
-                } else {
-                    CloseOutcome::NotFound
-                }
-            });
+        let outcome = crate::discard_devserver_window_by_id(&app, &id, policy).await;
         let _ = reply.send(outcome);
         return;
     }
@@ -376,10 +365,43 @@ async fn close_window(
     let label = serve::resolve_window_label(&app, &id);
     // Drop the authoritative row before destroying the view so a watcher
     // reconcile cannot briefly recreate it.
-    let discarded = state
-        .embedded()
-        .and_then(|embedded| embedded.discard_window(&id).ok())
-        .unwrap_or(false);
+    let discarded = if policy == chan_server::CloseOpPolicy::ForceDrainOnly {
+        state
+            .embedded()
+            .and_then(|embedded| {
+                embedded
+                    .discard_window_with_policy(&id, chan_server::DiscardPolicy::AllowLiveTerminals)
+                    .ok()
+            })
+            .is_some_and(|outcome| outcome == chan_server::DiscardWindowOutcome::Discarded)
+    } else {
+        let discard_policy = match policy {
+            chan_server::CloseOpPolicy::InteractiveCheckTerminals => {
+                chan_server::DiscardPolicy::RequireNoLiveTerminals
+            }
+            chan_server::CloseOpPolicy::InteractiveAllowTerminals
+            | chan_server::CloseOpPolicy::ForceDrainOnly => {
+                chan_server::DiscardPolicy::AllowLiveTerminals
+            }
+        };
+        match state
+            .embedded()
+            .map(|embedded| embedded.discard_window_with_policy(&id, discard_policy))
+        {
+            Some(Ok(chan_server::DiscardWindowOutcome::Discarded)) => true,
+            Some(Ok(chan_server::DiscardWindowOutcome::NotFound)) | None => false,
+            Some(Ok(chan_server::DiscardWindowOutcome::HasLiveTerminals(n))) => {
+                let _ = reply.send(Err(format!(
+                    "window {id} has {n} live terminal session(s); re-run with --force to remove them"
+                )));
+                return;
+            }
+            Some(Err(err)) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        }
+    };
     let label2 = label.clone();
     let app2 = app.clone();
     let destroyed = on_main(&app, move || match app2.get_webview_window(&label2) {

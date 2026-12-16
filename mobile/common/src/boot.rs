@@ -115,6 +115,13 @@ pub fn run(
                 let state = app_for_invalidate.state::<Arc<AppState>>();
                 crate::wireguard::invalidate_native(&app_for_invalidate, &state, id, change);
             }));
+            let app_for_reconciled = app.handle().clone();
+            let _ = state_for_setup
+                .gateway_manager
+                .transport_reconciled
+                .set(Arc::new(move |id| {
+                    crate::mobile_auth::on_transport_reconciled(&app_for_reconciled, id);
+                }));
 
             let registry_deps = embedded::RegistryDeps {
                 config_store: Arc::clone(&state_for_setup.store),
@@ -297,7 +304,7 @@ pub fn run(
                 main.navigate(page)?;
             }
             let unavailable = !clear_cache && url.scheme() == "data";
-            *state_for_setup.main_url.lock().unwrap() = Some(url);
+            state_for_setup.init_boot_committed_document(url, unavailable);
             if unavailable {
                 crate::mobile_auth::schedule_listener_recovery(app.handle());
             }
@@ -421,9 +428,7 @@ fn boot_page_url(state: &AppState) -> Result<url::Url, String> {
     {
         crate::mobile_auth::mobile_launcher_url(state)
     } else {
-        state
-            .computers_error_page
-            .store(true, std::sync::atomic::Ordering::Release);
+        state.set_committed_computers_error_page(true);
         Ok(crate::computers_unavailable_url())
     }
 }
@@ -783,9 +788,7 @@ mod tests {
         state.embedded.set(embedded).ok().unwrap();
 
         assert_eq!(boot_page_url(&state).unwrap().scheme(), "data");
-        assert!(state
-            .computers_error_page
-            .load(std::sync::atomic::Ordering::Acquire));
+        assert!(state.is_computers_error_page());
         state
             .listeners_proved
             .store(true, std::sync::atomic::Ordering::Release);
