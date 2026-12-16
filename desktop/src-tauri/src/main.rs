@@ -474,6 +474,17 @@ impl AppState {
         .with_pending_hides(Arc::clone(&self.pending_window_hides))
     }
 
+    /// The persisted gateway registry, built from the same shared handles the
+    /// embedded library's registry uses for its HTTP surface.
+    pub(crate) fn gateway_registry(&self) -> config::GatewayConfigRegistry {
+        config::GatewayConfigRegistry::new(
+            Arc::clone(&self.store),
+            Arc::clone(&self.gateway_remove_hook),
+            Arc::clone(&self.gateway_manager),
+        )
+        .with_pending_hides(Arc::clone(&self.pending_window_hides))
+    }
+
     /// The window watcher's view state, once the watcher has
     /// spawned. Close handlers bury/unbury local windows through it.
     pub(crate) fn local_watcher_view(&self) -> Option<&Arc<window_watcher::WatcherViewState>> {

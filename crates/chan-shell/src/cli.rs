@@ -642,23 +642,26 @@ pub enum WindowAction {
     /// Destroy a window by id and delete its saved layout
     ///
     /// Unlike the close button, which only hides. Refuses to kill a window
-    /// hosted here when it has live terminals unless `--force` is passed. A
-    /// connected devserver's window is removed without that local check.
-    /// The desktop refuses, even with `--force`, to remove its last shown
-    /// window while other terminals would end with chan.
+    /// with live terminals unless `--force` is passed, locally and on a
+    /// connected devserver alike, and confirms unconfirmed edits
+    /// interactively when needed. `--force` runs a bounded non-interactive
+    /// drain and recovery-copy flush while still refusing to remove the
+    /// desktop's last shown window while other terminals would end with
+    /// chan.
     #[command(verbatim_doc_comment)]
     Rm {
         /// The window id (see `cs window list`).
         id: String,
-        /// Destroy even with live terminal shells.
+        /// Force removal past live terminals with a bounded recovery flush.
         #[arg(long)]
         force: bool,
     },
     /// Hide a window by id, keeping it reopenable
     ///
     /// The OS close-button behavior: terminals and layout stay warm.
-    /// Refused for the desktop's last shown window while any terminal
-    /// runs, since hiding it would quit chan and end them.
+    /// Confirms unconfirmed edits interactively when needed, and refuses
+    /// the desktop's last shown window while any terminal runs, since
+    /// hiding it would quit chan and end them.
     #[command(verbatim_doc_comment)]
     Hide {
         /// The window id (see `cs window list`).
@@ -1341,9 +1344,20 @@ pub async fn dispatch(
             WindowAction::New { focus } => cmd_window_op(ControlRequest::WindowNew { focus }).await,
             WindowAction::Open { id } => cmd_window_op(ControlRequest::WindowOpen { id }).await,
             WindowAction::Rm { id, force } => {
-                cmd_window_op(ControlRequest::WindowClose { id, force }).await
+                cmd_window_op(ControlRequest::WindowClose {
+                    id,
+                    force,
+                    cancel_on_eof: true,
+                })
+                .await
             }
-            WindowAction::Hide { id } => cmd_window_op(ControlRequest::WindowHide { id }).await,
+            WindowAction::Hide { id } => {
+                cmd_window_op(ControlRequest::WindowHide {
+                    id,
+                    cancel_on_eof: true,
+                })
+                .await
+            }
         },
         ShellAction::Session { action } => match action {
             SessionAction::List { json, pretty } => cmd_session_list(json, pretty).await,
@@ -1470,16 +1484,33 @@ async fn cmd_window_list(json: bool, pretty: bool) -> Result<()> {
     )
 }
 
-/// `cs window <new|open|rm|hide>`: send a one-shot window-lifecycle
-/// request and print the server's reply (the new window id for `new`, a
-/// short confirmation otherwise). Session-scoped like `cs window list`:
-/// needs only $CHAN_CONTROL_SOCKET, no window id. `rm` refuses a window hosted
-/// here when it has live terminals unless `--force` is passed. A connected
-/// devserver's window is removed without that local check.
+/// `cs window <new|open|rm|hide>`: send a window-lifecycle request and print
+/// the server's reply (the new window id for `new`, a short confirmation
+/// otherwise). Session-scoped like `cs window list`: needs only
+/// $CHAN_CONTROL_SOCKET, no window id. `rm` and `hide` hold the client's write
+/// half open (`cancel_on_eof: true`) so EOF cancels a waiting confirmation if
+/// the caller exits. Unforced `rm` refuses live terminals locally and on
+/// connected devservers alike and confirms unconfirmed edits interactively
+/// when needed; `--force` runs a bounded non-interactive drain and
+/// recovery-copy flush while keeping the desktop's last-window guard.
 async fn cmd_window_op(req: ControlRequest) -> Result<()> {
     let socket = control_socket_env()?;
     let is_new = matches!(req, ControlRequest::WindowNew { .. });
-    let result = send_control_request(&socket, req).await;
+    let held = matches!(
+        req,
+        ControlRequest::WindowClose {
+            cancel_on_eof: true,
+            ..
+        } | ControlRequest::WindowHide {
+            cancel_on_eof: true,
+            ..
+        }
+    );
+    let result = if held {
+        send_control_request_held(&socket, req).await
+    } else {
+        send_control_request(&socket, req).await
+    };
     let message = if is_new {
         match classify_control_result(result)? {
             ControlOutcome::Replied(message) => message,

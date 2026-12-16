@@ -132,6 +132,12 @@ pub(super) enum TmuxWork {
     EndPane { id: String, exit: TerminalExit },
     /// Name a pane session `name`, what tmux calls its pane.
     RenamePane { id: String, name: String },
+    /// Bind a pane session to a minted chan window under the registry's
+    /// window-lifecycle lock, closing the pane if the window already closed.
+    BindPaneWindow {
+        session: Arc<Session>,
+        window_id: String,
+    },
     /// Ask the host for a chan window for a tmux window; answered with
     /// [`WorkDone::WindowMinted`].
     MintWindow { key: WindowId, title: String },
@@ -737,7 +743,10 @@ impl TmuxConnection {
                     .and_then(|w| w.sizes.get(&pane_id).copied())
                     .unwrap_or((80, 24));
                 if let Some(chan_window) = window.and_then(|w| w.chan_window.clone()) {
-                    session.set_window_id(Some(chan_window.clone()));
+                    steps.push(Step::Action(Action::Work(TmuxWork::BindPaneWindow {
+                        session: Arc::clone(&session),
+                        window_id: chan_window.clone(),
+                    })));
                     if window.is_some_and(|w| w.layout.is_none()) {
                         steps.push(Step::Action(Action::Work(TmuxWork::AttachTab {
                             window_id: chan_window,
@@ -781,7 +790,10 @@ impl TmuxConnection {
                             if let Some(session) =
                                 self.panes.get(pane).and_then(|p| p.session.as_ref())
                             {
-                                session.set_window_id(Some(window_id.clone()));
+                                steps.push(Step::Action(Action::Work(TmuxWork::BindPaneWindow {
+                                    session: Arc::clone(session),
+                                    window_id: window_id.clone(),
+                                })));
                                 if window.layout.is_none() {
                                     steps.push(Step::Action(Action::Work(TmuxWork::AttachTab {
                                         window_id: window_id.clone(),

@@ -2051,13 +2051,15 @@ SIDE EFFECTS:
 CAUTIONS:
   `rm` is destructive and has no undo: the saved layout is gone, so
   the window cannot be reopened. Use `hide` when you want it back.
-  `rm` of a window hosted here with live terminals is REFUSED --
+  Unforced `rm` of a window with live terminals is REFUSED --
   "window <id> has N live terminal session(s); re-run with --force
-  to remove them" -- so a removal never kills a local agent by
-  surprise. `--force` removes it and those shells with it. The guard
-  runs server-side, so it holds headless too. A connected
-  devserver's window, removed from a desktop terminal, skips that
-  check: the devserver discards it and its shells either way.
+  to remove them" -- locally, headless, and on a connected devserver
+  alike, so a removal never kills a running agent by surprise.
+  `cs window hide` and `cs window rm` confirm unconfirmed edits
+  interactively when needed, waiting until answered or the caller
+  exits. `cs window rm --force` skips the interactive prompt, removes
+  the window and its shells, and runs a bounded non-interactive drain
+  and recovery-copy flush.
   Closing chan's last shown window quits the desktop and ends every
   terminal it holds, the hidden windows' too, so the desktop refuses
   `hide` of its last shown window while any terminal runs, and `rm`

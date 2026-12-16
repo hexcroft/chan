@@ -18,7 +18,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use chan_server::{DesktopWindowOp, NewWindowKind};
+use chan_server::{
+    CloseOutcome, DesktopWindowOp, DevserverRegistry, GatewayRegistry, NewWindowKind,
+};
 use tauri::{AppHandle, Manager, Runtime};
 use tokio::sync::mpsc;
 
@@ -75,7 +77,11 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
                 .and_then(|inner| inner);
             let _ = reply.send(result);
         }
-        DesktopWindowOp::Close { id, reply } => {
+        DesktopWindowOp::Close {
+            id,
+            policy: _,
+            reply,
+        } => {
             close_window(app, state, id, reply).await;
         }
         DesktopWindowOp::ConnectDevserver { id, reply } => {
@@ -90,6 +96,9 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
         DesktopWindowOp::DisconnectDevserver { id, reply } => {
             crate::teardown_devserver_connection(&app, &state, &id).await;
             let _ = reply.send(Ok(()));
+        }
+        DesktopWindowOp::RemoveDevserver { id, reply } => {
+            let _ = reply.send(state.devserver_registry().remove(&id));
         }
         DesktopWindowOp::GrantDevserverNativeTrust { id, reply } => {
             let _ = reply.send(crate::grant_devserver_native_trust(&app, &state, &id).await);
@@ -118,6 +127,9 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
             )
             .await;
             let _ = reply.send(Ok(()));
+        }
+        DesktopWindowOp::RemoveGateway { id, reply } => {
+            let _ = reply.send(state.gateway_registry().remove(&id));
         }
         DesktopWindowOp::OpenDevserverTerminal { id, reply } => {
             let _ = reply.send(crate::open_devserver_terminal_impl(&state, id).await);
@@ -269,15 +281,15 @@ fn hide_window<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(), String> {
 }
 
 /// Truly destroy a window after the caller applies its live-terminal guard or
-/// confirmation. Reply: `Ok(true)` destroyed, `Ok(false)` no live window (the
-/// server then deletes any saved layout), or an error when destruction fails
-/// or [`close_refusal`] refuses it, which happens before anything is
+/// confirmation. Reply reports whether a durable row was removed, a native
+/// window closed without a row, or no matching window existed, or an error
+/// when destruction fails or [`close_refusal`] refuses it before anything is
 /// discarded or destroyed.
 async fn close_window(
     app: AppHandle,
     state: Arc<AppState>,
     id: String,
-    reply: tokio::sync::oneshot::Sender<Result<bool, String>>,
+    reply: tokio::sync::oneshot::Sender<Result<CloseOutcome, String>>,
 ) {
     if let Err(refusal) = close_refusal(&app, &state, &id) {
         let _ = reply.send(Err(refusal));
@@ -285,28 +297,38 @@ async fn close_window(
     }
     if let Some(devserver_id) = id.strip_prefix("control-terminal-") {
         crate::close_devserver_control_terminal(&app, &state, devserver_id).await;
-        let _ = reply.send(Ok(true));
+        let _ = reply.send(Ok(CloseOutcome::Closed));
         return;
     }
 
     // A remote row's registry lives on its devserver. Delete it there and let
     // the devserver watch reconcile close the local native view. This preserves
     // the existing remote-close behavior while local rows below gain proper
-    // bare-id → composite-label resolution.
+    // bare-id to composite-label resolution.
     if state.devserver_feed.record_for_window_id(&id).is_some() {
-        let _ = reply.send(crate::discard_devserver_window_by_id(&app, &id).await);
+        let outcome = crate::discard_devserver_window_by_id(&app, &id)
+            .await
+            .map(|removed| {
+                if removed {
+                    CloseOutcome::Removed
+                } else {
+                    CloseOutcome::NotFound
+                }
+            });
+        let _ = reply.send(outcome);
         return;
     }
 
     let label = serve::resolve_window_label(&app, &id);
     // Drop the authoritative row before destroying the view so a watcher
     // reconcile cannot briefly recreate it.
-    if let Some(embedded) = state.embedded() {
-        let _ = embedded.discard_window(&id);
-    }
+    let discarded = state
+        .embedded()
+        .and_then(|embedded| embedded.discard_window(&id).ok())
+        .unwrap_or(false);
     let label2 = label.clone();
     let app2 = app.clone();
-    let result = on_main(&app, move || match app2.get_webview_window(&label2) {
+    let destroyed = on_main(&app, move || match app2.get_webview_window(&label2) {
         Some(w) => w
             .destroy()
             .map(|()| true)
@@ -315,6 +337,15 @@ async fn close_window(
     })
     .await
     .and_then(|inner| inner);
+    let result = destroyed.map(|destroyed| {
+        if discarded {
+            CloseOutcome::Removed
+        } else if destroyed {
+            CloseOutcome::Closed
+        } else {
+            CloseOutcome::NotFound
+        }
+    });
     let _ = reply.send(result);
 }
 

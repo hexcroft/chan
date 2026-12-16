@@ -384,6 +384,7 @@ pub struct ConnectProxy {
     supervisor: JoinHandle<()>,
     restart_lock: tokio::sync::Mutex<()>,
     state: Mutex<ListenerState>,
+    listener_generation: AtomicU64,
     #[cfg(test)]
     test_hooks: Arc<TestHooks>,
 }
@@ -561,6 +562,7 @@ impl ConnectProxy {
             supervisor,
             restart_lock: tokio::sync::Mutex::new(()),
             state,
+            listener_generation: AtomicU64::new(0),
             #[cfg(test)]
             test_hooks,
         })
@@ -569,6 +571,15 @@ impl ConnectProxy {
     /// The address clients connect to.
     pub fn local_addr(&self) -> SocketAddr {
         self.local
+    }
+
+    /// Monotonic count of completed listener restarts, starting at `0`.
+    ///
+    /// Lock-free so callers can sample the current listener incarnation without
+    /// blocking behind an in-flight restart. Only a restart that binds and
+    /// installs a replacement listener advances the counter.
+    pub fn listener_generation(&self) -> u64 {
+        self.listener_generation.load(Ordering::Acquire)
     }
 
     /// Allow or refuse loopback destinations on subsequent requests.
@@ -1010,6 +1021,8 @@ impl ConnectProxy {
             );
             state.accept = Some(accept);
             state.generation += 1;
+            self.listener_generation
+                .store(state.generation, Ordering::Release);
         }
         tracing::debug!(local = %self.local, "proxy listener restarted");
         Ok(self.local)
@@ -7634,6 +7647,51 @@ mod tests {
             .await;
             ping(&mut client, &mut server).await;
         }
+    }
+
+    #[tokio::test]
+    async fn listener_generation_tracks_completed_restarts_only() {
+        let proxy = Arc::new(
+            ConnectProxy::bind_routed(Vec::new(), loopback())
+                .await
+                .unwrap(),
+        );
+        let addr = proxy.local_addr();
+        assert_eq!(proxy.listener_generation(), 0);
+
+        for expected in 1..=2 {
+            assert_eq!(
+                timeout(WAIT, proxy.restart_listener())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                addr
+            );
+            assert_eq!(proxy.listener_generation(), expected);
+        }
+
+        // A failed rebind (port held by another listener) must not advance the generation.
+        let (entered, release) = proxy.pause_next_restart_before_bind_for_test();
+        let restart = tokio::spawn({
+            let proxy = Arc::clone(&proxy);
+            async move { proxy.restart_listener().await }
+        });
+        timeout(WAIT, entered).await.unwrap().unwrap();
+        let squatter = TcpListener::bind(addr).await.unwrap();
+        let _ = release.send(());
+        let err = timeout(WAIT, restart).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(proxy.listener_generation(), 2);
+        drop(squatter);
+
+        // A restart on a shut-down proxy also fails without advancing the generation.
+        proxy.shut_down_for_test();
+        let err = timeout(WAIT, proxy.restart_listener())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(proxy.listener_generation(), 2);
     }
 
     // Current-thread runtime keeps the aborted listener task from finishing

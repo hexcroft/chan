@@ -41,10 +41,10 @@ use crate::error::{live_terminals_refusal, workspace_open_elsewhere, workspace_s
 use crate::extract::{Bytes, Json, Path as AxumPath, Query};
 use crate::static_assets::{serve_launcher, serve_phone_launcher, LauncherSurface};
 use crate::{
-    CreateWindow, DesktopWindowOp, DevserverEntry, DevserverInput, GatewayEntry, GatewayInput,
-    LauncherWorkspace, SetWorkspaceOnOutcome, TmuxRequest, TmuxWindowMark, WindowKind,
-    WindowOrigin, WindowRecord, WindowSet, WireguardKeyOutcome, WorkspaceHost,
-    WorkspaceLifecycleOutcome, WorkspaceStatus,
+    CloseOpPolicy, CloseOutcome, CreateWindow, DesktopWindowOp, DevserverEntry, DevserverInput,
+    DiscardPolicy, DiscardWindowOutcome, GatewayEntry, GatewayInput, LauncherWorkspace,
+    SetWorkspaceOnOutcome, TmuxRequest, TmuxWindowMark, WindowKind, WindowOrigin, WindowRecord,
+    WindowSet, WireguardKeyOutcome, WorkspaceHost, WorkspaceLifecycleOutcome, WorkspaceStatus,
 };
 
 /// State shared by the `/api/library/workspaces` handlers: a host handle plus
@@ -1779,12 +1779,15 @@ fn leader_gate(target_leader: Option<String>, acting: Option<&str>) -> Result<()
     }
 }
 
-/// Query params carrying the caller's acting window id for the leader gate on a
-/// bodyless route (DELETE): `?acting_window_id=<id>`.
+/// Query params for the window DELETE route: `?acting_window_id=<id>` (leader
+/// gate) and `?if_no_live_terminals=true` (refuse with 409 when live terminals
+/// belong to the window).
 #[derive(Deserialize)]
 struct ActingWindow {
     #[serde(default)]
     acting_window_id: Option<String>,
+    #[serde(default)]
+    if_no_live_terminals: bool,
 }
 
 fn create_window_root_error(error: crate::Error) -> Response {
@@ -1872,9 +1875,25 @@ async fn handle_discard_library_window(
     ) {
         return *resp;
     }
-    match host.discard_window(&window_id) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => crate::error::err(StatusCode::NOT_FOUND, "window not found".into()),
+    let policy = if q.if_no_live_terminals {
+        DiscardPolicy::RequireNoLiveTerminals
+    } else {
+        DiscardPolicy::AllowLiveTerminals
+    };
+    match host.discard_window_with_policy(&window_id, policy) {
+        Ok(DiscardWindowOutcome::Discarded) => StatusCode::NO_CONTENT.into_response(),
+        Ok(DiscardWindowOutcome::NotFound) => {
+            crate::error::err(StatusCode::NOT_FOUND, "window not found".into())
+        }
+        Ok(DiscardWindowOutcome::HasLiveTerminals(live)) => crate::error::err_code(
+            StatusCode::CONFLICT,
+            format!(
+                "window {window_id} has {live} live terminal session(s); \
+                 re-run with --force to remove them"
+            ),
+            "live_terminals",
+            serde_json::json!({ "active_terminals": live }),
+        ),
         Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -2164,31 +2183,30 @@ async fn handle_close_library_window(
     Host(host): Host,
     AxumPath(window_id): AxumPath<String>,
 ) -> Response {
-    // A hidden local window has no webview to destroy, but the desktop still
-    // discards its row before replying false. Remember ownership so that
-    // successful discard is not mistaken for an unknown id below.
-    let owned = host.window_registry().is_some_and(|registry| {
-        registry
-            .snapshot()
-            .iter()
-            .any(|row| row.window_id == window_id)
-    });
-    let destroyed = match host
+    let outcome = match host
         .desktop_bridge()
         .dispatch(|reply| DesktopWindowOp::Close {
             id: window_id.clone(),
+            policy: CloseOpPolicy::InteractiveAllowTerminals,
             reply,
         })
         .await
     {
-        Ok(destroyed) => destroyed,
+        Ok(outcome) => outcome,
         Err(msg) => return crate::error::err(StatusCode::CONFLICT, msg),
     };
-    match host.discard_window(&window_id) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) if destroyed || owned => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => crate::error::err(StatusCode::NOT_FOUND, "window not found".into()),
-        Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    match outcome {
+        CloseOutcome::Removed | CloseOutcome::Closed => {
+            if host.window_registry().is_some() {
+                let _ = host.discard_window(&window_id);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        CloseOutcome::NotFound => match host.discard_window(&window_id) {
+            Ok(true) => StatusCode::NO_CONTENT.into_response(),
+            Ok(false) => crate::error::err(StatusCode::NOT_FOUND, "window not found".into()),
+            Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        },
     }
 }
 
@@ -2196,21 +2214,23 @@ async fn handle_close_phone_library_window(
     Host(host): Host,
     AxumPath(window_id): AxumPath<String>,
 ) -> Response {
-    let destroyed = match host
+    let outcome = match host
         .desktop_bridge()
         .dispatch(|reply| DesktopWindowOp::Close {
             id: window_id,
+            policy: CloseOpPolicy::InteractiveAllowTerminals,
             reply,
         })
         .await
     {
-        Ok(destroyed) => destroyed,
+        Ok(outcome) => outcome,
         Err(msg) => return crate::error::err(StatusCode::CONFLICT, msg),
     };
-    if destroyed {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        crate::error::err(StatusCode::NOT_FOUND, "window not found".into())
+    match outcome {
+        CloseOutcome::Removed | CloseOutcome::Closed => StatusCode::NO_CONTENT.into_response(),
+        CloseOutcome::NotFound => {
+            crate::error::err(StatusCode::NOT_FOUND, "window not found".into())
+        }
     }
 }
 
@@ -3043,6 +3063,17 @@ async fn handle_remove_devserver(
             "devserver registry is not available on this surface".into(),
         );
     };
+    if host.desktop_bridge().window_ops.is_some() {
+        return match host
+            .desktop_bridge()
+            .dispatch(|reply| DesktopWindowOp::RemoveDevserver { id, reply })
+            .await
+        {
+            Ok(true) => StatusCode::NO_CONTENT.into_response(),
+            Ok(false) => crate::error::err(StatusCode::NOT_FOUND, "devserver not found".into()),
+            Err(msg) => crate::error::err(StatusCode::CONFLICT, msg),
+        };
+    }
     match reg.remove(&id) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => crate::error::err(StatusCode::NOT_FOUND, "devserver not found".into()),
@@ -3140,6 +3171,17 @@ async fn handle_remove_gateway(
             "gateway registry is not available on this surface".into(),
         );
     };
+    if host.desktop_bridge().window_ops.is_some() {
+        return match host
+            .desktop_bridge()
+            .dispatch(|reply| DesktopWindowOp::RemoveGateway { id, reply })
+            .await
+        {
+            Ok(true) => StatusCode::NO_CONTENT.into_response(),
+            Ok(false) => crate::error::err(StatusCode::NOT_FOUND, "gateway not found".into()),
+            Err(msg) => crate::error::err(StatusCode::CONFLICT, msg),
+        };
+    }
     match reg.remove(&id) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => crate::error::err(StatusCode::NOT_FOUND, "gateway not found".into()),
@@ -6695,6 +6737,76 @@ mod devserver_route_tests {
         let (status, _) = request(&launcher, "POST", &off_uri, Some(r#"{"force":true}"#)).await;
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
+
+    #[tokio::test]
+    async fn devserver_delete_dispatches_through_desktop_bridge_when_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_at(dir.path().join("config.toml")).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::DesktopWindowOp>(4);
+        let bridge = crate::DesktopBridge {
+            window_ops: Some(tx),
+            window_titles: Default::default(),
+        };
+        let host = Arc::new(WorkspaceHost::with_desktop_bridge(
+            lib,
+            bridge,
+            crate::route_builder(),
+        ));
+        let registry = Arc::new(FakeRegistry::seeded());
+        host.install_devserver_registry(Arc::clone(&registry) as Arc<dyn DevserverRegistry>);
+        let cell = OnceLock::new();
+        let _ = cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap());
+        let router = launcher_router(host, None, Some(Arc::new(cell)));
+
+        let reg_for_desktop = Arc::clone(&registry);
+        let desktop = tokio::spawn(async move {
+            let Some(crate::DesktopWindowOp::RemoveDevserver { id, reply }) = rx.recv().await
+            else {
+                panic!("expected RemoveDevserver op for cancel");
+            };
+            assert_eq!(id, "ds1");
+            let _ = reply.send(Err("cancelled".into()));
+
+            let Some(crate::DesktopWindowOp::RemoveDevserver { id, reply }) = rx.recv().await
+            else {
+                panic!("expected RemoveDevserver op for missing");
+            };
+            assert_eq!(id, "ds-missing");
+            let _ = reply.send(Ok(false));
+
+            let Some(crate::DesktopWindowOp::RemoveDevserver { id, reply }) = rx.recv().await
+            else {
+                panic!("expected RemoveDevserver op for remove");
+            };
+            assert_eq!(id, "ds1");
+            let removed = reg_for_desktop.remove(&id).unwrap();
+            let _ = reply.send(Ok(removed));
+        });
+
+        let (status, body) = request(&router, "DELETE", "/api/library/devservers/ds1", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "cancelled");
+        assert!(
+            registry.list().iter().any(|row| row.id == "ds1"),
+            "cancelled delete must leave registry row intact"
+        );
+
+        let (status, body) = request(
+            &router,
+            "DELETE",
+            "/api/library/devservers/ds-missing",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "devserver not found");
+
+        let (status, _) = request(&router, "DELETE", "/api/library/devservers/ds1", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(registry.list().iter().all(|row| row.id != "ds1"));
+
+        desktop.await.expect("desktop bridge task");
+    }
 }
 
 #[cfg(test)]
@@ -7071,6 +7183,70 @@ mod gateway_route_tests {
             request(&router, "DELETE", "/api/library/gateways/gw-1a2b3c4d", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
+
+    #[tokio::test]
+    async fn gateway_delete_dispatches_through_desktop_bridge_when_attached() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_at(dir.path().join("config.toml")).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<crate::DesktopWindowOp>(4);
+        let bridge = crate::DesktopBridge {
+            window_ops: Some(tx),
+            window_titles: Default::default(),
+        };
+        let host = Arc::new(WorkspaceHost::with_desktop_bridge(
+            lib,
+            bridge,
+            crate::route_builder(),
+        ));
+        let registry = Arc::new(FakeGatewayRegistry::seeded());
+        host.install_gateway_registry(Arc::clone(&registry) as Arc<dyn GatewayRegistry>);
+        let cell = OnceLock::new();
+        let _ = cell.set("127.0.0.1:8080".parse::<SocketAddr>().unwrap());
+        let router = launcher_router(host, None, Some(Arc::new(cell)));
+
+        let reg_for_desktop = Arc::clone(&registry);
+        let desktop = tokio::spawn(async move {
+            let Some(crate::DesktopWindowOp::RemoveGateway { id, reply }) = rx.recv().await else {
+                panic!("expected RemoveGateway op for cancel");
+            };
+            assert_eq!(id, "gw-1a2b3c4d");
+            let _ = reply.send(Err("cancelled".into()));
+
+            let Some(crate::DesktopWindowOp::RemoveGateway { id, reply }) = rx.recv().await else {
+                panic!("expected RemoveGateway op for missing");
+            };
+            assert_eq!(id, "gw-missing");
+            let _ = reply.send(Ok(false));
+
+            let Some(crate::DesktopWindowOp::RemoveGateway { id, reply }) = rx.recv().await else {
+                panic!("expected RemoveGateway op for remove");
+            };
+            assert_eq!(id, "gw-1a2b3c4d");
+            let removed = reg_for_desktop.remove(&id).unwrap();
+            let _ = reply.send(Ok(removed));
+        });
+
+        let (status, body) =
+            request(&router, "DELETE", "/api/library/gateways/gw-1a2b3c4d", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "cancelled");
+        assert!(
+            registry.list().iter().any(|row| row.id == "gw-1a2b3c4d"),
+            "cancelled delete must leave registry row intact"
+        );
+
+        let (status, body) =
+            request(&router, "DELETE", "/api/library/gateways/gw-missing", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"], "gateway not found");
+
+        let (status, _) =
+            request(&router, "DELETE", "/api/library/gateways/gw-1a2b3c4d", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(registry.list().iter().all(|row| row.id != "gw-1a2b3c4d"));
+
+        desktop.await.expect("desktop bridge task");
+    }
 }
 
 #[cfg(test)]
@@ -7089,9 +7265,9 @@ mod window_op_route_tests {
     use super::{launcher_router, leader_gate};
     use crate::route_authority::test_support::Caller;
     use crate::{
-        DesktopBridge, DesktopWindowOp, DevserverFeedSource, LauncherWorkspace,
-        SetWorkspaceOnOutcome, WindowKind, WindowOrigin, WindowRecord, WireguardKeyOutcome,
-        WorkspaceHost, WorkspaceStatus, NO_DESKTOP,
+        CloseOpPolicy, CloseOutcome, DesktopBridge, DesktopWindowOp, DevserverFeedSource,
+        LauncherWorkspace, SetWorkspaceOnOutcome, WindowKind, WindowOrigin, WindowRecord,
+        WireguardKeyOutcome, WorkspaceHost, WorkspaceStatus, NO_DESKTOP,
     };
 
     struct RemoteWindowFeed(WindowRecord);
@@ -7497,14 +7673,19 @@ mod window_op_route_tests {
         let desktop_host = Arc::clone(&host);
         tokio::spawn(async move {
             while let Some(op) = rx.recv().await {
-                if let DesktopWindowOp::Close { id, reply } = op {
-                    let destroyed = id == "desktop-only";
-                    if id == desktop_discard_id {
+                if let DesktopWindowOp::Close { id, policy, reply } = op {
+                    assert_eq!(policy, CloseOpPolicy::InteractiveAllowTerminals);
+                    let outcome = if id == "desktop-only" {
+                        CloseOutcome::Closed
+                    } else if id == desktop_discard_id {
                         // The real desktop discards the row before discovering
                         // that a hidden/offline window has no native webview.
                         let _ = desktop_host.discard_window(&id).expect("desktop discard");
-                    }
-                    let _ = reply.send(Ok(destroyed));
+                        CloseOutcome::Removed
+                    } else {
+                        CloseOutcome::NotFound
+                    };
+                    let _ = reply.send(Ok(outcome));
                 }
             }
         });
@@ -7612,6 +7793,103 @@ mod window_op_route_tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn discard_window_if_no_live_terminals_guards_live_and_preserves_bare_delete() {
+        let store = tempfile::tempdir().unwrap();
+        let host = Arc::new(WorkspaceHost::new(library(), crate::route_builder()));
+        host.install_window_registry(
+            Arc::new(WindowRegistry::open(store.path().join("windows.json"))),
+            "local".into(),
+        );
+        let mut config = super::tenant_config("127.0.0.1:0".parse().unwrap(), "/terminal");
+        config.no_token = true;
+        host.open_terminal_session(config, None, None)
+            .await
+            .expect("mount terminal tenant");
+        let live = host
+            .mint_window(WindowKind::Terminal, None)
+            .expect("mint live window");
+        let idle = host
+            .mint_window(WindowKind::Terminal, None)
+            .expect("mint idle window");
+
+        let terminal = host.clone().router();
+        let create = serde_json::json!({
+            "name": "guarded",
+            "command": "sleep 60",
+            "window_id": live.window_id,
+        })
+        .to_string();
+        let (status, _) = send(&terminal, "POST", "/terminal/api/terminals", Some(&create)).await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let router = launcher_router(host.clone(), None, None);
+
+        // Guarded DELETE refuses a window with live terminals with 409 JSON.
+        let (status, body) = send(
+            &router,
+            "DELETE",
+            &format!(
+                "/api/library/windows/{}?if_no_live_terminals=true",
+                live.window_id
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["code"], "live_terminals");
+        assert_eq!(json["active_terminals"], 1);
+        assert!(
+            json["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("1 live terminal")),
+            "unexpected error payload: {json}"
+        );
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == live.window_id));
+
+        // Guarded DELETE removes an idle window with 204 and reports 404 when absent.
+        let (status, _) = send(
+            &router,
+            "DELETE",
+            &format!(
+                "/api/library/windows/{}?if_no_live_terminals=true",
+                idle.window_id
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = send(
+            &router,
+            "DELETE",
+            &format!(
+                "/api/library/windows/{}?if_no_live_terminals=true",
+                idle.window_id
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Bare DELETE without if_no_live_terminals still discards even with live terminals.
+        let (status, _) = send(
+            &router,
+            "DELETE",
+            &format!("/api/library/windows/{}", live.window_id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .all(|row| row.window_id != live.window_id));
     }
 
     #[tokio::test]
@@ -9725,10 +10003,11 @@ mod refusal_envelopes {
         let app = launcher_router(host, None, None);
         let request = send(&app, "POST", "/api/library/windows/missing/close", None);
         let reply = async {
-            let DesktopWindowOp::Close { reply, .. } = rx.recv().await.unwrap() else {
+            let DesktopWindowOp::Close { policy, reply, .. } = rx.recv().await.unwrap() else {
                 panic!("close op expected")
             };
-            reply.send(Ok(false)).unwrap();
+            assert_eq!(policy, CloseOpPolicy::InteractiveAllowTerminals);
+            reply.send(Ok(CloseOutcome::NotFound)).unwrap();
         };
         let (response, ()) = tokio::join!(request, reply);
         assert_refusal(response, StatusCode::NOT_FOUND, "window not found").await;
@@ -9740,10 +10019,11 @@ mod refusal_envelopes {
         let app = launcher_router(host, None, None);
         let request = send(&app, "POST", "/api/library/windows/missing/close", None);
         let reply = async {
-            let DesktopWindowOp::Close { reply, .. } = rx.recv().await.unwrap() else {
+            let DesktopWindowOp::Close { policy, reply, .. } = rx.recv().await.unwrap() else {
                 panic!("close op expected")
             };
-            reply.send(Ok(false)).unwrap();
+            assert_eq!(policy, CloseOpPolicy::InteractiveAllowTerminals);
+            reply.send(Ok(CloseOutcome::NotFound)).unwrap();
         };
         let (response, ()) = tokio::join!(request, reply);
         assert_refusal(
@@ -10568,8 +10848,9 @@ mod phone_launcher_policy_tests {
 
     use super::installed_phone_launcher_router;
     use crate::{
-        DesktopBridge, DesktopWindowOp, DevserverFeedSource, LauncherWorkspace, LocalColorStore,
-        LocalThemeStore, WindowKind, WindowOrigin, WindowRecord, WorkspaceHost,
+        CloseOpPolicy, CloseOutcome, DesktopBridge, DesktopWindowOp, DevserverFeedSource,
+        LauncherWorkspace, LocalColorStore, LocalThemeStore, WindowKind, WindowOrigin,
+        WindowRecord, WorkspaceHost,
     };
 
     struct RemoteWindowFeed(WindowRecord);
@@ -10780,8 +11061,9 @@ mod phone_launcher_policy_tests {
                     | DesktopWindowOp::DisconnectGateway { reply, .. } => {
                         let _ = reply.send(Ok(()));
                     }
-                    DesktopWindowOp::Close { reply, .. } => {
-                        let _ = reply.send(Ok(true));
+                    DesktopWindowOp::Close { policy, reply, .. } => {
+                        assert_eq!(policy, CloseOpPolicy::InteractiveAllowTerminals);
+                        let _ = reply.send(Ok(CloseOutcome::Removed));
                     }
                     DesktopWindowOp::SetWindowLabel { id, label, reply } => {
                         assert_eq!(id, "remote");

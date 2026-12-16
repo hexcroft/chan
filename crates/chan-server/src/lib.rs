@@ -99,8 +99,8 @@ pub use config_watch::ServerConfigHook;
 // route layer names them through `crate::`.
 pub use chan_library::connection_reading;
 pub use chan_library::desktop_window_ops::{
-    DesktopBridge, DesktopWindowOp, DesktopWindowSender, NewWindowKind, SetWorkspaceOnOutcome,
-    WireguardKeyOutcome, NO_DESKTOP,
+    CloseOpPolicy, CloseOutcome, DesktopBridge, DesktopWindowOp, DesktopWindowSender,
+    NewWindowKind, SetWorkspaceOnOutcome, WireguardKeyOutcome, NO_DESKTOP,
 };
 pub use chan_library::terminal_sessions::TerminalExit;
 /// AppImage environment policy for CLI and desktop child commands: host
@@ -129,8 +129,9 @@ pub(crate) use chan_library::{
 };
 pub use chan_library::{
     ConnectionFace, ConnectionHealth, DevserverEntry, DevserverFeedSource, DevserverInput,
-    DevserverRegistry, DevserverStatus, GatewayEntry, GatewayInput, GatewayRegistry, GatewayStatus,
-    HostedWorkspace, LauncherWorkspace, LocalColorStore, LocalThemeStore, PersistedWorkspace,
+    DevserverRegistry, DevserverStatus, DiscardPolicy, DiscardWindowOutcome, GatewayEntry,
+    GatewayInput, GatewayRegistry, GatewayStatus, HostedWorkspace, LauncherWorkspace,
+    LocalColorStore, LocalThemeStore, PersistedWorkspace, ResolvedWindowTarget, WindowOwner,
     WireguardIngressStatus, WorkspaceHost, WorkspaceLifecycleOutcome, WorkspaceOverlay,
     WorkspaceStatus, CONNECTION_SAMPLE_CAP, WIREGUARD_NOT_OFFERED,
 };
