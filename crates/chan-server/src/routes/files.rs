@@ -6061,6 +6061,37 @@ mod file_browser_listing_tests {
             Err(chan_workspace::ChanError::PathEscape)
         ));
     }
+
+    /// An upload's file name loses the white space around the whole name
+    /// and around the part after its last separator, and keeps white space
+    /// inside the name; a name of white space alone is no name.
+    #[test]
+    fn upload_leaf_filename_trims_white_space_around_the_name_and_its_leaf() {
+        let names: Vec<_> = [
+            " out.pdf",
+            "out.pdf ",
+            "\tout.pdf\n",
+            "notes/ out.pdf",
+            r"notes\out.pdf ",
+            "my out.pdf",
+            "notes/  ",
+        ]
+        .into_iter()
+        .map(|name| upload_leaf_filename(name).map_err(|error| error.to_string()))
+        .collect();
+        assert_eq!(
+            names,
+            [
+                Ok("out.pdf".to_string()),
+                Ok("out.pdf".to_string()),
+                Ok("out.pdf".to_string()),
+                Ok("out.pdf".to_string()),
+                Ok("out.pdf".to_string()),
+                Ok("my out.pdf".to_string()),
+                Err(chan_workspace::ChanError::PathEmpty.to_string()),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]

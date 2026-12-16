@@ -3530,8 +3530,8 @@ where
     // the one spelling the upload route resolves a path to
     // (`fs_ops::validate_rel`, then `rel_path_text`): `./notes/out.pdf` and
     // `notes//out.pdf` are both `notes/out.pdf`, and the job's commit
-    // compares that spelling. An output that does not resolve is refused
-    // before a job is made.
+    // compares that spelling. An output that does not resolve, or whose
+    // file name the upload would not keep, is refused before a job is made.
     let out = match chan_workspace::fs_ops::validate_rel(out.trim_matches('/')) {
         Ok(rel) => chan_workspace::fs_ops::rel_path_text(&rel),
         Err(error) => {
@@ -3540,6 +3540,9 @@ where
             }
         }
     };
+    if let Some(message) = export_leaf_refusal(&out) {
+        return ControlResponse::Error { message };
+    }
     let (request_id, mut rx, mut progress) = window_bus.register_export(out.clone());
     let _handler_guard = ExportHandlerGuard {
         window_id,
@@ -3625,6 +3628,27 @@ where
                 }
             }
         }
+    }
+}
+
+/// Why an export may not register `out`, an output path already in its one
+/// spelling, if it may not: the upload that commits the output takes its
+/// file name through [`crate::routes::upload_leaf_filename`], and a name
+/// that changes there (white space around it, a backslash, nothing but
+/// white space) would be committed at another path than the job's, which
+/// the job's commit refuses.
+fn export_leaf_refusal(out: &str) -> Option<String> {
+    let leaf = out.rsplit_once('/').map_or(out, |(_, leaf)| leaf);
+    match crate::routes::upload_leaf_filename(leaf) {
+        Ok(saved) if saved == leaf => None,
+        Ok(saved) => Some(format!(
+            "export output {out:?} cannot be committed: an upload saves its file name {leaf:?} \
+             as {saved:?}"
+        )),
+        Err(error) => Some(format!(
+            "export output {out:?} cannot be committed: an upload takes no file name from \
+             {leaf:?}: {error}"
+        )),
     }
 }
 
@@ -7029,6 +7053,93 @@ mod tests {
             );
             assert!(events.try_recv().is_err(), "{out:?}: a page was asked");
         }
+    }
+
+    /// An export output whose file name the upload that commits it would
+    /// not keep (white space around it, or nothing but white space) is
+    /// refused before a job is made or a page is asked to export, with a
+    /// message naming the output and what an upload makes of its name. An
+    /// output whose name the upload keeps registers and is dispatched.
+    #[tokio::test]
+    async fn an_export_output_whose_file_name_an_upload_would_change_is_refused_before_dispatch() {
+        for (out, message) in [
+            (
+                "notes/ out.pdf",
+                r#"export output "notes/ out.pdf" cannot be committed: an upload saves its file name " out.pdf" as "out.pdf""#.to_string(),
+            ),
+            (
+                "notes/out.pdf ",
+                r#"export output "notes/out.pdf " cannot be committed: an upload saves its file name "out.pdf " as "out.pdf""#.to_string(),
+            ),
+            (
+                "notes/  ",
+                format!(
+                    r#"export output "notes/  " cannot be committed: an upload takes no file name from "  ": {}"#,
+                    chan_workspace::ChanError::PathEmpty
+                ),
+            ),
+        ] {
+            let (events_tx, mut events) = broadcast::channel(4);
+            let bus = Arc::new(crate::window_bus::WindowBus::new());
+            let (registry, _guard) = live_window("w-refused");
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                export_round_trip(
+                    "w-refused",
+                    "notes/doc.md".into(),
+                    "pdf".into(),
+                    out.into(),
+                    &registry,
+                    &events_tx,
+                    &bus,
+                ),
+            )
+            .await;
+            assert!(
+                matches!(&response, Ok(ControlResponse::Error { message: answered }) if *answered == message),
+                "{out:?}: {response:?}"
+            );
+            assert!(events.try_recv().is_err(), "{out:?}: a page was asked");
+        }
+
+        let (events_tx, mut events) = broadcast::channel(4);
+        let bus = Arc::new(crate::window_bus::WindowBus::new());
+        let (registry, _guard) = live_window("w-kept");
+        let round_trip = tokio::spawn({
+            let bus = Arc::clone(&bus);
+            async move {
+                export_round_trip(
+                    "w-kept",
+                    "notes/doc.md".into(),
+                    "pdf".into(),
+                    "notes/out.pdf".into(),
+                    &registry,
+                    &events_tx,
+                    &bus,
+                )
+                .await
+            }
+        });
+        let frame = recv_command(&mut events, "export-job").await;
+        let id = frame["id"].as_str().expect("id key").to_string();
+        let registered = bus.export_job(&id).is_some();
+        assert!(bus.complete(
+            &id,
+            serde_json::json!({ "ok": true, "out": "notes/out.pdf" })
+        ));
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), round_trip)
+            .await
+            .expect("the export is answered")
+            .unwrap();
+        assert_eq!(
+            (
+                frame["out"].as_str(),
+                registered,
+                matches!(response, ControlResponse::Export { ref out_path, .. } if out_path == "notes/out.pdf"),
+            ),
+            (Some("notes/out.pdf"), true, true),
+            "(the dispatched output, a job registered for it, answered with it)"
+        );
     }
 
     fn commit_test_pdf(job: &Arc<crate::window_bus::ExportJob>) -> tempfile::TempDir {
