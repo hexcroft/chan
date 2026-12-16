@@ -1246,6 +1246,27 @@ async fn seed_devserver_color(
     }
 }
 
+/// Run a devserver watcher publication action atomically under
+/// `connection_admission` only while `fence` is still current for `id` (and
+/// its parent gateway, if synthesized). Returns `Err` without running
+/// `publish` if a concurrent disconnect or forget invalidated `fence`.
+fn publish_fenced_devserver_watcher(
+    state: &AppState,
+    id: &str,
+    fence: close_preflight::ConnectFence,
+    publish: impl FnOnce(),
+) -> Result<(), String> {
+    let gateway_id = gateway::parse_synthesized_id(id).map(|(gw, _, _)| gw);
+    let wired = state
+        .close_preflight
+        .connection_admission
+        .with_devserver_fence_locked(id, gateway_id.as_deref(), fence, publish);
+    if wired.is_none() {
+        return Err(format!("devserver {id} disconnected while connecting"));
+    }
+    Ok(())
+}
+
 /// Wire a devserver's prepared window watcher into the launcher atomically
 /// under `connection_admission`: verify `fence`, activate the watcher tasks,
 /// clear any down flag, register the live window snapshot, seed `rows` when
@@ -1261,61 +1282,53 @@ fn wire_devserver_watcher(
     prepared: window_watcher_wiring::PreparedDevserverWatcher,
     rows: Option<Vec<devserver::DevserverWorkspaceRow>>,
 ) -> Result<(), String> {
-    let gateway_id = gateway::parse_synthesized_id(id).map(|(gw, _, _)| gw);
-    let wired = state
-        .close_preflight
-        .connection_admission
-        .with_devserver_fence_locked(id, gateway_id.as_deref(), fence, || {
-            let activated = window_watcher_wiring::activate_devserver_window_watcher(prepared);
-            let cancel = activated.cancel_tx;
-            let snapshot = activated.snapshot;
-            let view = activated.view;
-            let loop_task = activated.loop_task;
-            state.devserver_feed.set_down(id, false);
-            state
-                .devserver_feed
-                .register_windows(id.to_string(), snapshot);
-            if let Some(rows) = rows {
-                let library_id = state.devserver_feed.library_id_of(id);
-                let mapped = rows
-                    .into_iter()
-                    .map(|r| to_launcher_workspace(id, library_id.clone(), r))
-                    .collect();
-                state.devserver_feed.set_workspaces(id.to_string(), mapped);
-            }
-            spawn_devserver_workspace_poll(
-                app.clone(),
-                Arc::clone(state),
-                id.to_string(),
-                conn.clone(),
-                cancel.subscribe(),
-            );
-            window_watcher_wiring::spawn_devserver_color_watch(
-                Arc::clone(state),
-                id.to_string(),
-                conn,
-                cancel.subscribe(),
-            );
-            state
-                .devserver_watcher_views
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id.to_string(), view);
-            state
-                .devserver_watchers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id.to_string(), cancel);
-            state
-                .devserver_watcher_tasks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id.to_string(), loop_task);
-        });
-    if wired.is_none() {
-        return Err(format!("devserver {id} disconnected while connecting"));
-    }
-    Ok(())
+    publish_fenced_devserver_watcher(state, id, fence, || {
+        let activated = window_watcher_wiring::activate_devserver_window_watcher(prepared);
+        let cancel = activated.cancel_tx;
+        let snapshot = activated.snapshot;
+        let view = activated.view;
+        let loop_task = activated.loop_task;
+        state.devserver_feed.set_down(id, false);
+        state
+            .devserver_feed
+            .register_windows(id.to_string(), snapshot);
+        if let Some(rows) = rows {
+            let library_id = state.devserver_feed.library_id_of(id);
+            let mapped = rows
+                .into_iter()
+                .map(|r| to_launcher_workspace(id, library_id.clone(), r))
+                .collect();
+            state.devserver_feed.set_workspaces(id.to_string(), mapped);
+        }
+        spawn_devserver_workspace_poll(
+            app.clone(),
+            Arc::clone(state),
+            id.to_string(),
+            conn.clone(),
+            cancel.subscribe(),
+        );
+        window_watcher_wiring::spawn_devserver_color_watch(
+            Arc::clone(state),
+            id.to_string(),
+            conn,
+            cancel.subscribe(),
+        );
+        state
+            .devserver_watcher_views
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), view);
+        state
+            .devserver_watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), cancel);
+        state
+            .devserver_watcher_tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.to_string(), loop_task);
+    })
 }
 
 /// Poll a connected devserver's served-workspace list into the feed cache so the
@@ -20788,18 +20801,18 @@ mod tests {
                 "stale connect must not publish after zero-target forget"
             );
             assert!(!state.devservers.is_connected(id));
-            let post_seed = state
-                .close_preflight
-                .connection_admission
-                .with_devserver_fence_locked(id, None, fence, || {
-                    state
-                        .devserver_feed
-                        .seed_library_id(id.into(), "lib-stale".into());
-                });
+            let mut wired = false;
+            let post_seed = publish_fenced_devserver_watcher(&state, id, fence, || {
+                wired = true;
+                state
+                    .devserver_feed
+                    .seed_library_id(id.into(), "lib-stale".into());
+            });
             assert!(
-                post_seed.is_none(),
+                post_seed.is_err() && !wired,
                 "post-seed watcher or feed mutation must be rejected once epoch moved"
             );
+            assert_eq!(state.devserver_feed.library_id_of(id), None);
             assert!(
                 !state
                     .close_preflight

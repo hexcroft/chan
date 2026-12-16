@@ -11587,7 +11587,11 @@ mod tests {
         );
 
         assert!(fail_pending_navigation(app.handle(), &state, dispatch_home));
-        let restore = finalize_rx.recv().await.unwrap();
+        let restore =
+            tokio::time::timeout(std::time::Duration::from_millis(250), finalize_rx.recv())
+                .await
+                .expect("expected resume_and_restore finalize event before timeout")
+                .expect("finalize channel closed");
         assert_eq!(
             restore.action,
             close_preflight::FinalizeAction::ResumeAndRestore
@@ -11638,7 +11642,11 @@ mod tests {
 
         on_android_main_frame_error(app.handle(), 42, Some(remote_b.as_str()), -6, false);
         assert!(!state.has_pending_navigation());
-        let restore_b = finalize_rx.recv().await.unwrap();
+        let restore_b =
+            tokio::time::timeout(std::time::Duration::from_millis(250), finalize_rx.recv())
+                .await
+                .expect("expected resume_and_restore finalize event before timeout")
+                .expect("finalize channel closed");
         assert_eq!(
             restore_b.action,
             close_preflight::FinalizeAction::ResumeAndRestore
@@ -11719,7 +11727,11 @@ mod tests {
         assert!(finalize_rx.try_recv().is_err());
 
         assert!(fail_pending_navigation(app.handle(), &state, n2));
-        let inherited = finalize_rx.recv().await.unwrap();
+        let inherited =
+            tokio::time::timeout(std::time::Duration::from_millis(250), finalize_rx.recv())
+                .await
+                .expect("expected resume_and_restore finalize event before timeout")
+                .expect("finalize channel closed");
         assert_eq!(
             inherited.action,
             close_preflight::FinalizeAction::ResumeAndRestore

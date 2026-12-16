@@ -1312,16 +1312,21 @@ impl TauriNativeSurface {
 
 impl NativeSurface for TauriNativeSurface {
     fn retain_attempts(&self, desired: &HashSet<String>, actual: &HashSet<String>) {
-        if self.is_sealed() {
-            return;
-        }
         let state = self.app.state::<Arc<AppState>>();
-        self.remote_launches
-            .settle_canceled(&state.retarget_tickets);
-        self.remote_launches
-            .retain_attempts(&self.builds, desired, actual, |label| {
-                state.close_preflight.registry.current_incarnation(label)
-            });
+        let sealed = is_entity_sealed(
+            &state,
+            self.devserver_id.as_deref(),
+            self.gateway_id.as_deref(),
+        );
+        retain_surface_attempts(
+            sealed,
+            &self.remote_launches,
+            &self.builds,
+            &state.retarget_tickets,
+            desired,
+            actual,
+            |label| state.close_preflight.registry.current_incarnation(label),
+        );
     }
 
     fn retry_deadline(&self) -> Option<tokio::time::Instant> {
@@ -1518,6 +1523,28 @@ fn is_entity_sealed(
             .close_preflight
             .connection_admission
             .is_entity_sealed(devserver_id, gateway_id)
+}
+
+/// Reconcile-time attempt retention shared by `TauriNativeSurface::retain_attempts`
+/// and tests.
+///
+/// No-ops while the surface's entity is sealed so a transient `!desired` or
+/// `!actual` observation during teardown preflight never drops loaded keys or
+/// in-flight retries.
+fn retain_surface_attempts(
+    sealed: bool,
+    remote_launches: &RemoteLaunches,
+    builds: &WindowBuilds,
+    tickets: &serve::RetargetTickets,
+    desired: &HashSet<String>,
+    actual: &HashSet<String>,
+    live_incarnation: impl FnMut(&str) -> Option<u64>,
+) {
+    if sealed {
+        return;
+    }
+    remote_launches.settle_canceled(tickets);
+    remote_launches.retain_attempts(builds, desired, actual, live_incarnation);
 }
 
 /// Entry-side close admission shared by `TauriNativeSurface::close` and tests.
@@ -3452,14 +3479,15 @@ mod tests {
 
     impl NativeSurface for Arc<RetrySurface> {
         fn retain_attempts(&self, desired: &HashSet<String>, actual: &HashSet<String>) {
-            if self.sealed.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            self.launches.settle_canceled(&self.tickets);
-            self.launches
-                .retain_attempts(&self.builds, desired, actual, |label| {
-                    self.current_incarnation(label)
-                });
+            retain_surface_attempts(
+                self.sealed.load(std::sync::atomic::Ordering::SeqCst),
+                &self.launches,
+                &self.builds,
+                &self.tickets,
+                desired,
+                actual,
+                |label| self.current_incarnation(label),
+            );
         }
 
         fn retry_deadline(&self) -> Option<tokio::time::Instant> {
@@ -5232,7 +5260,6 @@ mod tests {
         harness.surface.resolve_opens();
         let reads = harness.feed.reads.load(std::sync::atomic::Ordering::SeqCst);
         harness.surface.land_builds();
-        harness.after_pass(reads).await;
 
         let live_inc = harness
             .surface
@@ -5251,6 +5278,8 @@ mod tests {
             Some(live_inc),
             "remote_completion must stamp the live incarnation before nudging reconcile"
         );
+
+        harness.after_pass(reads).await;
 
         // Run a second reconcile pass after the post-build pass and assert no
         // spurious retargets are dispatched.
@@ -5362,6 +5391,22 @@ mod tests {
             .entries
             .contains_key(&label));
         assert_eq!(harness.surface.retry_deadline(), None);
+        // A transient `!actual` observation while sealed must also preserve
+        // `RemoteLaunches` until unseal.
+        harness
+            .surface
+            .retain_attempts(&HashSet::new(), &HashSet::new());
+        assert!(
+            harness
+                .surface
+                .launches
+                .0
+                .lock()
+                .unwrap()
+                .entries
+                .contains_key(&label),
+            "retain_attempts while sealed must preserve loaded launch entries"
+        );
 
         // Restore desired and unseal; abort wake must dispatch zero navigations.
         harness.feed.records.lock().unwrap().windows = vec![record.clone()];
