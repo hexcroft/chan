@@ -34,8 +34,8 @@
     docText: string;
     tabId: string;
     /// Whether the editor holds input it has not read yet or has not caught
-    /// up with `docText`; while it does, the bar dispatches nothing into it.
-    /// Absent, it never does.
+    /// up with `docText`; while it does, the bar dispatches nothing into it
+    /// and takes no focus from it. Absent, it never does.
     busy?: () => boolean;
   } = $props();
 
@@ -50,9 +50,10 @@
   /// What the bar owes the editor from a time it was busy, when any dispatch
   /// into it (a highlight, a clear, a scroll, a caret) would have thrown away
   /// input it had not read: the steps Next (+1) and Prev (-1) asked for
-  /// meanwhile, in order. The scan that runs once the editor has caught up
-  /// paints the matches of the text it then shows and takes these steps over
-  /// them. Null while nothing waits.
+  /// meanwhile under the query and case flag now set, in order. The scan
+  /// that runs once the editor has caught up paints the matches of the text
+  /// it then shows and takes these steps over them. Null while nothing
+  /// waits.
   let owed: { steps: Array<1 | -1> } | null = null;
 
   /// Whether an action that dispatches into the editor waits: the editor is
@@ -149,6 +150,9 @@
     }, SCAN_DEBOUNCE_MS);
   }
 
+  /// The query and case flag the scan effect last ran with.
+  let searched: { query: string; caseSensitive: boolean } | undefined;
+
   // Re-scan whenever the query, the case-sensitivity flag, the
   // adapter (mode toggle), the doc text (edits / external reloads),
   // or the tab id changes. The tabId dependency is so a fresh
@@ -161,13 +165,23 @@
     docText;
     adapter;
     tabId;
+    // A step owed is one over the matches of the query and case flag it was
+    // asked under. Taken over the matches of others, it would move the
+    // current match and the caret where no step was asked, so a change to
+    // either drops it, whether or not the editor is still busy: the scan
+    // owed may not have run yet once it is idle.
+    const changed = searched !== undefined && (searched.query !== find.query || searched.caseSensitive !== find.caseSensitive);
+    if (changed && owed !== null) owed.steps.length = 0;
+    searched = { query: find.query, caseSensitive: find.caseSensitive };
     if (!find.open) return;
     if (!adapter) return;
     if (find.query === "") {
-      // Empty query clears the highlight layer without touching
-      // currentIndex (next typed char resumes near where it was).
-      if (find.matches.length > 0) {
-        setFindResults(find, [], -1, false);
+      // An empty query paints nothing. The view may still paint highlights
+      // the bar holds no matches for: a bar closed while the editor was busy
+      // leaves their clear to the one opened before the editor is idle.
+      const painted = adapter.painted().length > 0;
+      if (find.matches.length > 0 || painted) {
+        if (find.matches.length > 0) setFindResults(find, [], -1, false);
         if (untrack(waiting)) owe();
         else adapter.clearHighlights();
       }
@@ -207,14 +221,28 @@
     find.open;
     tabId;
     find.focusNonce;
-    void tick().then(() => {
-      inputEl?.focus();
-      if (find.query) inputEl?.select();
-    });
+    void tick().then(focusOnceIdle);
   });
+
+  // Focus taken from a busy editor makes CodeMirror redraw it for the blur
+  // before it has read its input, which throws that input away, so the
+  // input takes focus once the editor is idle.
+  let focusTimer: ReturnType<typeof setTimeout> | undefined;
+  function focusOnceIdle(): void {
+    if (focusTimer) clearTimeout(focusTimer);
+    focusTimer = undefined;
+    if (!inputEl?.isConnected) return;
+    if (busy?.() === true) {
+      focusTimer = setTimeout(focusOnceIdle, SCAN_DEBOUNCE_MS);
+      return;
+    }
+    inputEl.focus();
+    if (find.query) inputEl.select();
+  }
 
   onDestroy(() => {
     if (scanTimer) clearTimeout(scanTimer);
+    if (focusTimer) clearTimeout(focusTimer);
     clearOnceIdle(adapter, find, busy);
   });
 

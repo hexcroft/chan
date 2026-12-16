@@ -443,7 +443,7 @@ describe("Find over a commit the IME wrote before CodeMirror's frame", () => {
       openFind(id);
       await settle();
       setFindQuery(live(id).find!, "c");
-      await vi.waitFor(() => expect(painted(view)).toHaveLength(text.split("c").length - 1));
+      await vi.waitFor(() => expect(painted(view)).toHaveLength(text.toLowerCase().split("c").length - 1));
       await onPainted?.(id);
     });
     if (composing > 0) await new Promise((r) => setTimeout(r, composing));
@@ -472,11 +472,11 @@ describe("Find over a commit the IME wrote before CodeMirror's frame", () => {
     };
   }
 
-  /// The matches of "c" in `text`, and the highlights of them with match
-  /// `current` the current one.
-  function cs(text: string, current: number) {
-    const matches = [...text].flatMap((ch, at) => (ch === "c" ? [{ from: at, to: at + 1 }] : []));
-    return { matches, painted: matches.map((_, i) => ({ text: "c", current: i === current })) };
+  /// The matches of `of` (one character, case kept) in `text`, and the
+  /// highlights of them with match `current` the current one.
+  function cs(text: string, current: number, of = "c") {
+    const matches = [...text].flatMap((ch, at) => (ch === of ? [{ from: at, to: at + 1 }] : []));
+    return { matches, painted: matches.map((_, i) => ({ text: of, current: i === current })) };
   }
 
   test.each([
@@ -544,6 +544,71 @@ describe("Find over a commit the IME wrote before CodeMirror's frame", () => {
     const committed = `ab${N}c`;
     expect({ bar: target.querySelector(".find-bar") !== null, ...held(id, view).shown }).toEqual({
       bar: false, view: committed, tab: committed, hub: committed, matches: [], current: -1, painted: [],
+    });
+  });
+
+  // The closed bar's clear yields to the bar opened after it, which holds no
+  // matches for the empty query but still owes the clear of what the view
+  // paints. The new bar's input takes focus only once the editor is idle: a
+  // blur before then has CodeMirror redraw over the commit.
+  test("an emptied query, then a close and an open of Find, clear the highlights and focus the find input once the editor has read the commit, and the commit is kept", async () => {
+    const { target, id, view } = await commitUnderFind("abc");
+    setFindQuery(live(id).find!, "");
+    await tick();
+    closeFind(id);
+    await tick();
+    const closed = target.querySelector(".find-bar") === null;
+    openFind(id);
+    await tick();
+    await tick();
+    const reopened = { closed, bar: target.querySelector(".find-bar") !== null, busy: hubOf(id)!.busy(), focus: document.activeElement === view.contentDOM ? "editor" : "elsewhere" };
+    await caughtUp();
+
+    const committed = `ab${N}c`;
+    const focus = document.activeElement === target.querySelector(".find-input") ? "find input" : "elsewhere";
+    expect({ reopened, focus, ...held(id, view).shown }).toEqual({
+      reopened: { closed: true, bar: true, busy: true, focus: "editor" },
+      focus: "find input",
+      view: committed, tab: committed, hub: committed, matches: [], current: -1, painted: [],
+    });
+  });
+
+  // A step waits with the scan, over the matches of the search it was asked
+  // under. Once the search changes, the scan paints the new matches as a
+  // fresh one does: the first is current and the caret stays where the
+  // commit left it.
+  test("a click on next match, then a new query, leaves the first match of the new query current and the caret where the commit left it once the editor has read the commit", async () => {
+    const { target, id, view } = await commitUnderFind("abccxxyy");
+    target.querySelector<HTMLButtonElement>('button[aria-label="next match"]')!.click();
+    await tick();
+    setFindQuery(live(id).find!, "x");
+    await tick();
+    const busy = hubOf(id)!.busy();
+    await caughtUp();
+
+    const committed = `ab${N}ccxxyy`;
+    expect({ busy, ...held(id, view) }).toEqual({
+      busy: true,
+      shown: { view: committed, tab: committed, hub: committed, current: 0, ...cs(committed, 0, "x") },
+      caret: { from: 3, to: 3 },
+    });
+  });
+
+  test("a click on next match, then a click on match case, leaves the first match of the case-sensitive search current and the caret where the commit left it once the editor has read the commit", async () => {
+    const { target, id, view } = await commitUnderFind("abCcc");
+    target.querySelector<HTMLButtonElement>('button[aria-label="next match"]')!.click();
+    await tick();
+    target.querySelector<HTMLButtonElement>('button[aria-label="match case"]')!.click();
+    await tick();
+    const busy = hubOf(id)!.busy();
+    await caughtUp();
+
+    const committed = `ab${N}Ccc`;
+    expect({ busy, sensitive: live(id).find!.caseSensitive, ...held(id, view) }).toEqual({
+      busy: true,
+      sensitive: true,
+      shown: { view: committed, tab: committed, hub: committed, current: 0, ...cs(committed, 0) },
+      caret: { from: 3, to: 3 },
     });
   });
 });
