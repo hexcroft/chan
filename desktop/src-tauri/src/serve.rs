@@ -328,6 +328,8 @@ pub(crate) fn open_watched_local_window(
             connecting: None,
             kind,
             start_terminal: record.start_terminal,
+            connect_fence: None,
+            built_incarnation: None,
         },
         completion,
     )
@@ -406,6 +408,8 @@ pub(crate) fn open_watched_remote_window(
             connecting: Some(url),
             kind,
             start_terminal: record.start_terminal,
+            connect_fence: None,
+            built_incarnation: None,
         },
         completion,
     )
@@ -719,11 +723,13 @@ pub async fn open_path_in_standalone_window(
 
 /// A spawned control terminal: its terminal tenant prefix, used to scrape the
 /// token the connect script prints, to mint the control window's chan-library
-/// registry row, and to reap the tenant on disconnect. The window is
-/// addressed by its deterministic `control_terminal_label`, so the struct doesn't
-/// carry the label.
+/// registry row, and to reap the tenant on disconnect, plus its reserved native
+/// window incarnation so stale-connect cleanup never destroys a newer window.
+/// The window is addressed by its deterministic `control_terminal_label`, so
+/// the struct doesn't carry the label.
 pub struct ControlTerminal {
     pub prefix: String,
+    pub incarnation: u64,
 }
 
 /// Spawn a control terminal: a standalone terminal window whose PTY runs a
@@ -739,6 +745,7 @@ pub async fn spawn_control_terminal_window(
     devserver_id: &str,
     script: String,
     display_name: &str,
+    connect_fence: Option<crate::close_preflight::ConnectFence>,
 ) -> Result<ControlTerminal, String> {
     let Some(embedded) = state.embedded.get() else {
         return Err("embedded local server is unavailable".to_string());
@@ -753,6 +760,8 @@ pub async fn spawn_control_terminal_window(
     let label_for_build = label.clone();
     let control = build_control_terminal(embedded, script, |url| async move {
         let (built_tx, built_rx) = tokio::sync::oneshot::channel();
+        let incarnation_slot = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let incarnation_done = Arc::clone(&incarnation_slot);
         build_workspace_window_with_completion(
             &app_for_build,
             WindowSpec {
@@ -772,10 +781,14 @@ pub async fn spawn_control_terminal_window(
                 // keeping it distinct from persisted standalone terminals.
                 kind: Some("control"),
                 start_terminal: false,
+                connect_fence,
+                built_incarnation: Some(incarnation_slot),
             },
             Box::new(move |outcome| {
                 let result = match outcome {
-                    crate::window_watcher_wiring::BuildOutcome::Built => Ok(()),
+                    crate::window_watcher_wiring::BuildOutcome::Built => {
+                        Ok(incarnation_done.load(std::sync::atomic::Ordering::SeqCst))
+                    }
                     crate::window_watcher_wiring::BuildOutcome::Sealed => {
                         Err("control window build sealed by shutdown or disconnect".to_string())
                     }
@@ -784,10 +797,10 @@ pub async fn spawn_control_terminal_window(
                 let _ = built_tx.send(result);
             }),
         )?;
-        built_rx
+        let incarnation = built_rx
             .await
             .map_err(|_| "control window build was cancelled".to_string())??;
-        Ok(())
+        Ok(incarnation)
     })
     .await?;
     raise_new_control_terminal_window(&app, &state, &label);
@@ -839,16 +852,22 @@ async fn build_control_terminal<F, Fut>(
 ) -> Result<ControlTerminal, String>
 where
     F: FnOnce(String) -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    Fut: std::future::Future<Output = Result<u64, String>>,
 {
     let (url, prefix) = embedded.open_terminal_with_command(script).await?;
-    if let Err(error) = build(url).await {
-        if let Err(cleanup_error) = embedded.close_terminal_tenant(&prefix).await {
-            tracing::warn!(%prefix, %cleanup_error, "closing a failed control window's tenant failed");
+    let incarnation = match build(url).await {
+        Ok(incarnation) => incarnation,
+        Err(error) => {
+            if let Err(cleanup_error) = embedded.close_terminal_tenant(&prefix).await {
+                tracing::warn!(%prefix, %cleanup_error, "closing a failed control window's tenant failed");
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
-    Ok(ControlTerminal { prefix })
+    };
+    Ok(ControlTerminal {
+        prefix,
+        incarnation,
+    })
 }
 
 /// Stable window label for a devserver's control terminal.
@@ -880,6 +899,8 @@ pub(crate) async fn spawn_terminal_mode_window(
             connecting: None,
             kind: Some("control"),
             start_terminal: false,
+            connect_fence: None,
+            built_incarnation: None,
         },
         Box::new(move |outcome| {
             let result = match outcome {
@@ -1068,6 +1089,8 @@ struct WindowSpec<'a> {
     /// workspace mode. Also the kind `GET /api/windows` reports.
     kind: Option<&'a str>,
     start_terminal: bool,
+    connect_fence: Option<crate::close_preflight::ConnectFence>,
+    built_incarnation: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 pub(crate) type WindowBuildCompletion =
@@ -1203,6 +1226,8 @@ fn build_workspace_window_with_completion(
         connecting,
         kind,
         start_terminal,
+        connect_fence,
+        built_incarnation,
     } = spec;
     app.state::<Arc<AppState>>()
         .native_closes
@@ -1302,12 +1327,21 @@ fn build_workspace_window_with_completion(
         .map(|(gw, _, _)| gw);
     let res = app.run_on_main_thread(move || {
         let state = app_owned.state::<Arc<AppState>>();
+        let stale_fence = connect_fence.is_some_and(|fence| {
+            !build_devserver_id.as_deref().is_some_and(|ds_id| {
+                state
+                    .close_preflight
+                    .connection_admission
+                    .is_devserver_fence_current(ds_id, build_gateway_id.as_deref(), fence)
+            })
+        });
         let sealed = state.is_shutdown_admission_sealed()
             || state.close_preflight.is_draining_or_exiting()
             || state
                 .close_preflight
                 .connection_admission
-                .is_entity_sealed(build_devserver_id.as_deref(), build_gateway_id.as_deref());
+                .is_entity_sealed(build_devserver_id.as_deref(), build_gateway_id.as_deref())
+            || stale_fence;
         if sealed {
             completion(crate::window_watcher_wiring::BuildOutcome::Sealed);
             return;
@@ -1320,6 +1354,9 @@ fn build_workspace_window_with_completion(
             let _ = old.destroy();
         }
         let native_incarnation = state.close_preflight.reserve_window(&label_owned);
+        if let Some(slot) = built_incarnation.as_ref() {
+            slot.store(native_incarnation, std::sync::atomic::Ordering::SeqCst);
+        }
         let initial_focus = requested_initial_focus(state.inner(), &library_owned, &session_owned);
         // The composed "{base} [caption]" title. It is registered below once
         // the window builds, so `GET /api/windows` reports what the title bar
@@ -1559,18 +1596,44 @@ fn on_close_requested(
     // still run for a silent hide -- a hide mid-transfer must
     // not tear the transfer down without the prompt.
     let silent_hide = state.take_silent_hide(label);
+    // Last-shown tmux window detach is destructive across all panes of that
+    // tmux connection, so it takes precedence over active-transfer and silent
+    // hide routing.
+    if let Some((library_id, connection)) =
+        crate::last_shown_tmux_connection_for_window(app, &state, label)
+    {
+        api.prevent_close();
+        let app_detach = app.clone();
+        let state_detach = Arc::clone(&state);
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = crate::detach_tmux_connection(
+                &app_detach,
+                &state_detach,
+                &library_id,
+                &connection,
+                None,
+                None,
+            )
+            .await
+            {
+                tracing::warn!(%error, "last-tmux close detach failed");
+            }
+        });
+        return;
+    }
     // Active-transfer guard (BEFORE any bury/close path): a
     // window with an in-flight upload/download must never close
     // silently and kill the transfer. A LOCAL window reports its
     // count through the embedded host (keyed on the `?w=` session
-    // id), and its red-dot close DESTROYS it -- so the prompt
-    // offers "Cancel transfer & close" vs "Keep open". A
-    // connected-DEVSERVER window's transfer lives in the remote
-    // SPA + server, surfaced via the `active_transfer` feed bit
-    // (cached, keyed by composite label); its red-dot close only
-    // HIDES it (the transfer keeps running in the live webview),
-    // so that prompt is "Hide" vs "Keep open" -- the desktop never
-    // cancels a remote transfer (the user does, from the SPA).
+    // id), and its red-dot close DESTROYS it -- so it runs the
+    // unified edit + active-transfer preflight instead of a
+    // transfer-only dialog. A connected-DEVSERVER window's transfer
+    // lives in the remote SPA + server, surfaced via the
+    // `active_transfer` feed bit (cached, keyed by composite label);
+    // its red-dot close only HIDES it (the transfer keeps running in
+    // the live webview), so that prompt is "Hide" vs "Keep open" --
+    // the desktop never cancels a remote transfer (the user does,
+    // from the SPA).
     if state
         .embedded
         .get()
@@ -1578,7 +1641,13 @@ fn on_close_requested(
         .unwrap_or(false)
     {
         api.prevent_close();
-        prompt_transfer_close(app, &state, label);
+        let app_task = app.clone();
+        let state_task = Arc::clone(&state);
+        let label_task = label.to_string();
+        tauri::async_runtime::spawn(async move {
+            let _ = crate::run_local_transfer_close_preflight(&app_task, &state_task, &label_task)
+                .await;
+        });
         return;
     }
     let has_live_watcher = has_live_watcher_view_for_lib(&state, label);
@@ -1966,77 +2035,17 @@ pub(crate) fn bury_window_now(app: &AppHandle<impl Runtime>, state: &Arc<AppStat
     crate::rebuild_window_menu(app);
 }
 
-/// The active-transfer close guard's prompt (mirror of the live-shells confirm).
-/// The caller has ALREADY `prevent_close`d, so:
-/// - "Keep open" (the safe default / Escape) leaves the window untouched and
-///   VISIBLE so the user watches the transfer's bubble finish -- a hold, NOT a
-///   bury.
-/// - "Cancel transfer & close" buries the watcher view (so the reconcile won't
-///   reopen it) + keeps it in the Window menu, then DESTROYS the webview now.
-///   That teardown triggers the SPA's pagehide cancellation for native and
-///   browser transfers (server upload cleanup is already safe -- no
-///   orphan/partial); the workspace's terminal PTYs survive server-side, so a
-///   later reopen reconnects them with no transfer.
-///
-/// The result callback runs on the main thread (where the view/menu/destroy
-/// mutations are safe); on macOS `native_dialog::confirm` defers the modal to a
-/// later main-loop turn so this close handler stays non-blocking.
-fn prompt_transfer_close(app: &AppHandle, state: &Arc<AppState>, label: &str) {
-    let title = window_title_or_label(app, label);
-    let app_cb = app.clone();
-    let state_cb = Arc::clone(state);
-    let label_cb = label.to_string();
-    crate::native_dialog::confirm(
-        app,
-        "Transfer in progress",
-        &format!(
-            "\"{title}\" has a file transfer in progress. Cancel it and close the \
-             window, or keep the window open until the transfer finishes?"
-        ),
-        "Cancel transfer & close",
-        "Keep open",
-        move |cancel_and_close| {
-            if !cancel_and_close {
-                // Keep open: `prevent_close` already kept it open + visible.
-                return;
-            }
-            if let Err(error) = close_transfer_window(&app_cb, &state_cb, &label_cb) {
-                tracing::warn!(%error, "transfer close refused");
-                use tauri_plugin_dialog::DialogExt;
-                app_cb
-                    .dialog()
-                    .message(error)
-                    .title("Close Window")
-                    .show(|_| {});
-            }
-        },
-    );
-}
-
-fn close_transfer_window(
-    app: &AppHandle<impl Runtime>,
-    state: &Arc<AppState>,
-    label: &str,
-) -> Result<(), String> {
-    crate::last_window::check(app, state, label, crate::last_window::Gesture::Hide)?;
-    bury_window_now(app, state, label);
-    if let Some(window) = app.get_webview_window(label) {
-        window.destroy().map_err(|error| error.to_string())?;
-    }
-    Ok(())
-}
-
 /// Active-transfer guard prompt for a CONNECTED-DEVSERVER window. The transfer
 /// lives in the remote SPA the webview hosts (and on the remote server), so the
 /// desktop can't cancel it cleanly -- and DESTROYING the webview would just make
 /// the devserver watcher reopen the window on its next feed push. So the choice
 /// is hold vs hide, never "cancel": "Keep open" (default/Escape) stays visible to
-/// watch it; "Hide" buries the window the normal devserver way (the webview stays
-/// ALIVE and hidden, so the transfer keeps running, reopenable from the Window
-/// menu). To actually cancel, the user uses the SPA's transfer bar. The result
-/// callback runs on the main thread (where the hide/menu mutations are safe); on
-/// macOS `native_dialog::confirm` defers the modal so this handler stays
-/// non-blocking.
+/// watch it; "Hide" buries the window in place (the webview stays ALIVE and
+/// hidden, so the transfer keeps running, reopenable from the Window menu). To
+/// actually cancel, the user uses the SPA's transfer bar. The result callback
+/// runs on the main thread and re-checks tmux, watcher, and transfer state
+/// before committing so a window whose transfer ended or became last-tmux while
+/// the dialog was open routes through destructive preflight or tmux detach.
 fn prompt_devserver_transfer_close(app: &AppHandle, state: &Arc<AppState>, label: &str) {
     let title = window_title_or_label(app, label);
     let app_cb = app.clone();
@@ -2057,7 +2066,57 @@ fn prompt_devserver_transfer_close(app: &AppHandle, state: &Arc<AppState>, label
                 // Keep open: `prevent_close` already kept it open + visible.
                 return;
             }
+            if let Some((library_id, connection)) =
+                crate::last_shown_tmux_connection_for_window(&app_cb, &state_cb, &label_cb)
+            {
+                let app_detach = app_cb.clone();
+                let state_detach = Arc::clone(&state_cb);
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = crate::detach_tmux_connection(
+                        &app_detach,
+                        &state_detach,
+                        &library_id,
+                        &connection,
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, "remote transfer hide tmux detach failed");
+                    }
+                });
+                return;
+            }
             if !has_live_watcher_view_for_lib(&state_cb, &label_cb) {
+                return;
+            }
+            if !state_cb.devserver_window_has_active_transfer(&label_cb) {
+                // Transfer ended while the dialog was open; hiding now tears
+                // down the webview, so escalate to destructive hide preflight.
+                let app_hide = app_cb.clone();
+                let state_hide = Arc::clone(&state_cb);
+                let label_hide = label_cb.clone();
+                tauri::async_runtime::spawn(async move {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    crate::window_ops::hide_window_async(
+                        app_hide.clone(),
+                        state_hide,
+                        label_hide,
+                        tx,
+                    )
+                    .await;
+                    if let Ok(Err(error)) = rx.await {
+                        if error != "cancelled" {
+                            tracing::warn!(%error, "escalated remote hide refused");
+                            use tauri_plugin_dialog::DialogExt;
+                            app_hide
+                                .dialog()
+                                .message(error)
+                                .title("Close Window")
+                                .show(|_| {});
+                        }
+                    }
+                });
                 return;
             }
             let _reservation = match crate::last_window::reserve_window(
@@ -2348,6 +2407,28 @@ pub fn close_window_by_label(app: &AppHandle, label: &str) {
     });
 }
 
+/// Destroy a window by exact label only if its currently reserved incarnation
+/// still matches `expected_incarnation`, preventing stale connect cleanup from
+/// destroying a newer connect's replacement window.
+pub(crate) fn close_window_if_incarnation(app: &AppHandle, label: &str, expected_incarnation: u64) {
+    let app_owned = app.clone();
+    let label = label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        let state = app_owned.state::<Arc<AppState>>();
+        let matches = state
+            .close_preflight
+            .registry
+            .snapshot_window(&label)
+            .is_some_and(|snap| snap.native_incarnation == expected_incarnation);
+        if !matches {
+            return;
+        }
+        if let Some(w) = app_owned.get_webview_window(&label) {
+            let _ = w.destroy();
+        }
+    });
+}
+
 /// Native keyboard shortcuts for workspace webviews. Translates chords
 /// into the host-agnostic `chan:command` window event that chan's
 /// App.svelte listens for. Runs before any page script, in capture
@@ -2402,7 +2483,7 @@ mod tests {
                     std::future::ready(if build_fails {
                         Err("injected native build error".to_string())
                     } else {
-                        Ok(())
+                        Ok(1)
                     })
                 })
                 .await;
@@ -2417,7 +2498,9 @@ mod tests {
                     assert_eq!(result.err().as_deref(), Some("injected native build error"));
                     assert!(!retained, "failed build retained its unregistered tenant");
                 } else {
-                    assert_eq!(result.expect("built window").prefix, mounted_prefix);
+                    let built = result.expect("built window");
+                    assert_eq!(built.prefix, mounted_prefix);
+                    assert_eq!(built.incarnation, 1);
                     assert!(
                         retained,
                         "successful build must retain its tenant for tracking"
@@ -5052,7 +5135,8 @@ mod tests {
             .split("fn close_devserver_window")
             .next()
             .unwrap();
-        assert!(close_owner.contains("close_devserver_control_terminal"));
+        assert!(close_owner.contains("run_sealed_connection_teardown"));
+        assert!(!close_owner.contains("close_devserver_control_terminal"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5066,9 +5150,13 @@ mod tests {
             let windows = desk.embedded().host_for_tests().window_registry().unwrap();
             let row = windows.create(chan_server::WindowKind::Terminal, None);
             let label = format!("local::{}", row.window_id);
-            desk.window(&label);
+            let driver = crate::preflight_driver::test_driver::ScriptedDesktopDriver::new(
+                Arc::clone(&desk.state),
+            );
+            driver.install_clean_page_responders();
+            driver.add_registered_window(&label, "Transfer Window", "doc-transfer");
             if another_shown {
-                desk.window("local::other");
+                driver.add_registered_window("local::other", "Other Window", "doc-other");
             }
             let url = desk
                 .embedded()
@@ -5079,7 +5167,8 @@ mod tests {
             desk.embedded()
                 .spawn_terminal_for_tests(&url, Some(&row.window_id))
                 .await;
-            let result = close_transfer_window(desk.app.handle(), &desk.state, &label);
+            let result =
+                crate::run_local_transfer_close_preflight(&driver, &desk.state, &label).await;
             let retained = windows
                 .snapshot()
                 .into_iter()
@@ -5092,30 +5181,74 @@ mod tests {
             );
             assert_eq!(retained.hidden, another_shown);
             assert_eq!(result.is_ok(), another_shown);
+            if another_shown {
+                assert_eq!(driver.destroyed_windows(), vec![label.clone()]);
+                assert!(
+                    driver.dispatched_preflight().iter().any(|(lbl, detail)| {
+                        lbl == &label
+                            && detail.active_transfer
+                                == crate::close_preflight::ActiveTransferKind::Local
+                    }),
+                    "local transfer close must dispatch preflight with ActiveTransferKind::Local"
+                );
+            } else {
+                assert!(
+                    driver.dispatched_preflight().is_empty(),
+                    "last-shown refusal must abort before touching the page"
+                );
+                assert!(!driver.warnings().is_empty());
+            }
         }
     }
 
     #[test]
     fn transfer_close_dispatches_native_destruction_after_hide_admission() {
-        // MockRuntime removes its native window without emitting Destroyed,
-        // so Tauri's manager retains the handle. Pin this dispatch separately
-        // from the live-shell and registry behavior exercised above.
-        let close = source_section(
+        let on_close = source_section(
             include_str!("serve.rs"),
-            "fn close_transfer_window(",
+            "\nfn on_close_requested(",
             "\n}\n",
         );
-        let body = close.split_once(") -> Result<(), String> {").unwrap().1;
-        let code = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(
-            code,
-            concat!(
-                "crate::last_window::check(app, state, label, crate::last_window::Gesture::Hide)?; ",
-                "bury_window_now(app, state, label); ",
-                "if let Some(window) = app.get_webview_window(label) { ",
-                "window.destroy().map_err(|error| error.to_string())?; } Ok(())",
-            ),
-            "transfer close must admit hiding before burying and destroying the native window"
+        let last_tmux_pos = on_close
+            .find("last_shown_tmux_connection_for_window(")
+            .expect("on_close_requested checks last-shown tmux before transfer guards");
+        let local_transfer_pos = on_close
+            .find("window_has_active_transfer(session_id)")
+            .expect("on_close_requested checks local active transfers");
+        let remote_transfer_pos = on_close
+            .find("prompt_devserver_transfer_close(")
+            .expect("on_close_requested routes remote active transfers");
+        assert!(last_tmux_pos < local_transfer_pos);
+        assert!(local_transfer_pos < remote_transfer_pos);
+        assert!(on_close.contains("run_local_transfer_close_preflight("));
+        assert!(!on_close.contains("prompt_transfer_close("));
+
+        let flow = source_section(
+            include_str!("main.rs"),
+            "\npub(crate) async fn run_local_transfer_close_preflight<",
+            "\n/// Guard binding a control-terminal close",
+        );
+        let order = [
+            "try_claim_single_window(",
+            "last_window_check(",
+            "run_single_window_preflight(",
+            "ActiveTransferKind::Local",
+            "verify_native_target_on_main(",
+            "last_window_reserve(",
+            "bury_window_now(",
+            "close_window_graceful(",
+            "destroy_window(",
+        ];
+        let positions: Vec<usize> = order
+            .iter()
+            .map(|needle| {
+                flow.find(needle).unwrap_or_else(|| {
+                    panic!("missing {needle} in run_local_transfer_close_preflight")
+                })
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "local transfer close preflight order drifted: {order:?} -> {positions:?}"
         );
     }
 

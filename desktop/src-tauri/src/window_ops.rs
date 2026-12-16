@@ -27,7 +27,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::close_preflight::{
     classify_hide_consequence, ActiveTransferKind, ClaimKind, ClosePreflightAction,
-    ClosePreflightMode, HideConsequence, TmuxDetachOutcome, NORMAL_DRAIN_MS,
+    ClosePreflightMode, ExpectedNativeTarget, HideConsequence, TargetChange, TmuxDetachOutcome,
+    MAX_INVENTORY_RERUNS, NORMAL_DRAIN_MS,
 };
 use crate::last_window::{self, Gesture};
 use crate::preflight_driver::{DesktopActionHost, RemoteCloseTarget};
@@ -92,23 +93,24 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
         // desktop bridge. Each reuses the same connection state the connect
         // flow set up; the reply unblocks the route's `dispatch_window_op`.
         DesktopWindowOp::DisconnectDevserver { id, reply } => {
-            let result = crate::run_sealed_connection_teardown(
-                &app,
-                &state,
-                crate::SealedTeardownOptions::interactive_devserver(id, false),
-            )
-            .await
-            .map(|_| ());
-            let _ = reply.send(result);
+            run_with_reply_retirement(reply, move |retired| async move {
+                let mut options = crate::SealedTeardownOptions::interactive_devserver(id, false);
+                options.caller_retired = Some(retired);
+                Some(
+                    crate::run_sealed_connection_teardown(&app, &state, options)
+                        .await
+                        .map(|_| ()),
+                )
+            })
+            .await;
         }
         DesktopWindowOp::RemoveDevserver { id, reply } => {
-            let result = crate::run_sealed_connection_teardown(
-                &app,
-                &state,
-                crate::SealedTeardownOptions::interactive_devserver(id, true),
-            )
+            run_with_reply_retirement(reply, move |retired| async move {
+                let mut options = crate::SealedTeardownOptions::interactive_devserver(id, true);
+                options.caller_retired = Some(retired);
+                Some(crate::run_sealed_connection_teardown(&app, &state, options).await)
+            })
             .await;
-            let _ = reply.send(result);
         }
         DesktopWindowOp::GrantDevserverNativeTrust { id, reply } => {
             let _ = reply.send(crate::grant_devserver_native_trust(&app, &state, &id).await);
@@ -129,23 +131,24 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
             );
         }
         DesktopWindowOp::DisconnectGateway { id, reply } => {
-            let result = crate::run_sealed_connection_teardown(
-                &app,
-                &state,
-                crate::SealedTeardownOptions::interactive_gateway(id, false),
-            )
-            .await
-            .map(|_| ());
-            let _ = reply.send(result);
+            run_with_reply_retirement(reply, move |retired| async move {
+                let mut options = crate::SealedTeardownOptions::interactive_gateway(id, false);
+                options.caller_retired = Some(retired);
+                Some(
+                    crate::run_sealed_connection_teardown(&app, &state, options)
+                        .await
+                        .map(|_| ()),
+                )
+            })
+            .await;
         }
         DesktopWindowOp::RemoveGateway { id, reply } => {
-            let result = crate::run_sealed_connection_teardown(
-                &app,
-                &state,
-                crate::SealedTeardownOptions::interactive_gateway(id, true),
-            )
+            run_with_reply_retirement(reply, move |retired| async move {
+                let mut options = crate::SealedTeardownOptions::interactive_gateway(id, true);
+                options.caller_retired = Some(retired);
+                Some(crate::run_sealed_connection_teardown(&app, &state, options).await)
+            })
             .await;
-            let _ = reply.send(result);
         }
         DesktopWindowOp::OpenDevserverTerminal { id, reply } => {
             let _ = reply.send(crate::open_devserver_terminal_impl(&state, id).await);
@@ -259,822 +262,956 @@ async fn new_workspace_window(
     Ok(record.window_id)
 }
 
+/// Observe `reply.closed()` cooperatively via a [`CallerRetired`] signal
+/// without dropping `op`, so in-flight preflight restore cleanup always runs
+/// and post-commit teardown finishes independently of caller EOF.
+async fn run_with_reply_retirement<T, F, Fut>(reply: oneshot::Sender<T>, op: F)
+where
+    F: FnOnce(chan_server::handoff::CallerRetired) -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let retired = chan_server::handoff::CallerRetired::from_receiver(rx);
+    if reply.is_closed() {
+        let _ = tx.send(true);
+        return;
+    }
+    let op_fut = op(retired);
+    tokio::pin!(op_fut);
+    let mut reply_opt = Some(reply);
+    let result = loop {
+        tokio::select! {
+            biased;
+            res = &mut op_fut => break res,
+            _ = async {
+                match reply_opt.as_mut() {
+                    Some(r) => r.closed().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let _ = tx.send(true);
+                reply_opt = None;
+            }
+        }
+    };
+    if let (Some(tx_reply), Some(val)) = (reply_opt, result) {
+        let _ = tx_reply.send(val);
+    }
+}
+
 /// `cs window hide` / the launcher window hide: classify the hide gesture's
 /// real native consequence before touching watcher or bury state, run
 /// edit-aware preflight when hiding tears down the webview (or detaches the
-/// last tmux window), and check caller cancellation right into the final
-/// main-thread commit closure.
+/// last tmux window), re-classify on the UI commit turn, and observe caller
+/// cancellation cooperatively without dropping in-flight cleanup.
 pub(crate) async fn hide_window_async<D: DesktopActionHost>(
     app: D,
     state: Arc<AppState>,
     id: String,
-    mut reply: oneshot::Sender<Result<(), String>>,
+    reply: oneshot::Sender<Result<(), String>>,
 ) {
-    if reply.is_closed() {
-        return;
-    }
-
-    // Re-evaluate up to 3 times if remote active-transfer status flips while a
-    // dialog is open.
-    for _ in 0..3 {
-        if reply.is_closed() {
-            return;
-        }
-        let app_probe = app.clone();
-        let state_probe = Arc::clone(&state);
-        let id_probe = id.clone();
-        let probe = match app
-            .on_main(move || {
-                let label = app_probe.resolve_window_label(&id_probe);
-                let probed = app_probe.probe_window(&label)?;
-                let has_live_watcher = serve::has_live_watcher_view_for_lib(&state_probe, &label);
-                let has_remote_transfer =
-                    has_live_watcher && state_probe.devserver_window_has_active_transfer(&label);
-                let last_tmux = app_probe.last_shown_tmux_connection(&state_probe, &label);
-                Some((
-                    label,
-                    probed.title,
-                    has_live_watcher,
-                    has_remote_transfer,
-                    last_tmux,
-                ))
-            })
-            .await
-        {
-            Ok(Some(probe)) => probe,
-            Ok(None) => {
-                // Already-gone native window is an idempotent no-op.
-                let _ = reply.send(Ok(()));
-                return;
+    run_with_reply_retirement(reply, move |mut retired| async move {
+        // Re-evaluate up to MAX_INVENTORY_RERUNS times if transfer, watcher,
+        // or last-tmux status flips before the UI commit turn.
+        for _ in 0..=MAX_INVENTORY_RERUNS {
+            if retired.is_retired() {
+                return None;
             }
-            Err(error) => {
-                let _ = reply.send(Err(error));
-                return;
-            }
-        };
+            let app_probe = app.clone();
+            let state_probe = Arc::clone(&state);
+            let id_probe = id.clone();
+            let probe = match app
+                .on_main(move || {
+                    let label = app_probe.resolve_window_label(&id_probe);
+                    let probed = app_probe.probe_window(&label)?;
+                    let has_live_watcher =
+                        serve::has_live_watcher_view_for_lib(&state_probe, &label);
+                    let has_remote_transfer = has_live_watcher
+                        && state_probe.devserver_window_has_active_transfer(&label);
+                    let last_tmux = app_probe.last_shown_tmux_connection(&state_probe, &label);
+                    Some((
+                        label,
+                        probed.title,
+                        has_live_watcher,
+                        has_remote_transfer,
+                        last_tmux,
+                    ))
+                })
+                .await
+            {
+                Ok(Some(probe)) => probe,
+                Ok(None) => {
+                    // Already-gone native window is an idempotent no-op.
+                    return Some(Ok(()));
+                }
+                Err(error) => {
+                    return Some(Err(error));
+                }
+            };
 
-        let (label, title, has_live_watcher, has_remote_transfer, last_tmux) = probe;
-        let consequence = classify_hide_consequence(
-            &label,
-            has_live_watcher,
-            has_remote_transfer,
-            last_tmux.is_some(),
-        );
+            let (label, title, has_live_watcher, has_remote_transfer, last_tmux) = probe;
+            let consequence = classify_hide_consequence(
+                &label,
+                has_live_watcher,
+                has_remote_transfer,
+                last_tmux.is_some(),
+            );
 
-        match consequence {
-            HideConsequence::NoOpKeptOpen => {
-                // Missing watcher view on a `lib-*` window makes burying a
-                // no-op; return early before `bury_window_now` so no pending
-                // hide is queued and no freeze or discard runs.
-                let _ = reply.send(Ok(()));
-                return;
-            }
-            HideConsequence::LiveInPlace => {
-                if label.starts_with("control-terminal-") {
+            match consequence {
+                HideConsequence::NoOpKeptOpen => {
+                    // Missing watcher view on a `lib-*` window makes burying a
+                    // no-op; return early before `bury_window_now` so no pending
+                    // hide is queued and no freeze or discard runs.
+                    return Some(Ok(()));
+                }
+                HideConsequence::LiveInPlace => {
+                    if label.starts_with("control-terminal-") {
+                        let app_commit = app.clone();
+                        let state_commit = Arc::clone(&state);
+                        let label_commit = label.clone();
+                        let retired_commit = retired.clone();
+                        let committed = match app
+                            .on_main(move || {
+                                if retired_commit.is_retired() {
+                                    return None;
+                                }
+                                let res = app_commit
+                                    .hide_control_terminal_in_place(&state_commit, &label_commit)
+                                    .map_err(|err| {
+                                        tracing::debug!(
+                                            label = %label_commit,
+                                            %err,
+                                            "control-terminal hide refused"
+                                        );
+                                        err
+                                    });
+                                Some(res)
+                            })
+                            .await
+                        {
+                            Ok(res) => res,
+                            Err(err) => return Some(Err(err)),
+                        };
+                        return committed;
+                    }
+
+                    // Remote active-transfer window: ask "Hide" / "Keep open" and
+                    // recheck transfer and last-tmux status at admission before
+                    // hiding in place.
+                    let message = format!(
+                        "\"{title}\" has a file transfer in progress. Keep the window open to \
+                         watch it finish, or hide it; the transfer keeps running in the \
+                         background (cancel it from the transfer bar if you need to)."
+                    );
+                    let chose_hide = tokio::select! {
+                        _ = retired.retired() => return None,
+                        ans = app.prompt_confirm("Transfer in progress", &message, "Hide", "Keep open") => ans,
+                    };
+                    if !chose_hide {
+                        return Some(Err("cancelled".to_string()));
+                    }
+
+                    enum TransferCommit {
+                        Done(Result<(), String>),
+                        Rerun,
+                        CallerClosed,
+                    }
                     let app_commit = app.clone();
                     let state_commit = Arc::clone(&state);
                     let label_commit = label.clone();
-                    let committed = match app
+                    let retired_commit = retired.clone();
+                    let commit_step = match app
                         .on_main(move || {
-                            if reply.is_closed() {
-                                return (reply, None);
+                            if retired_commit.is_retired() {
+                                return TransferCommit::CallerClosed;
                             }
-                            let res = app_commit
-                                .hide_control_terminal_in_place(&state_commit, &label_commit)
-                                .map_err(|err| {
-                                    tracing::debug!(label = %label_commit, %err, "control-terminal hide refused");
-                                    err
-                                });
-                            (reply, Some(res))
+                            let live_watcher =
+                                serve::has_live_watcher_view_for_lib(&state_commit, &label_commit);
+                            if !live_watcher {
+                                return TransferCommit::Done(Ok(()));
+                            }
+                            if app_commit
+                                .last_shown_tmux_connection(&state_commit, &label_commit)
+                                .is_some()
+                            {
+                                return TransferCommit::Rerun;
+                            }
+                            if !state_commit.devserver_window_has_active_transfer(&label_commit) {
+                                // Transfer ended while the prompt was open; hiding now
+                                // tears down the webview, so re-run destructive preflight.
+                                return TransferCommit::Rerun;
+                            }
+                            let _reservation = match app_commit.last_window_reserve(
+                                &state_commit,
+                                &label_commit,
+                                Gesture::Hide,
+                            ) {
+                                Ok((_, res)) => res,
+                                Err(err) => return TransferCommit::Done(Err(err)),
+                            };
+                            app_commit.hide_window_in_place(&state_commit, &label_commit);
+                            TransferCommit::Done(Ok(()))
                         })
                         .await
                     {
-                        Ok((r, res)) => {
-                            reply = r;
-                            res
-                        }
-                        Err(_) => return,
+                        Ok(step) => step,
+                        Err(err) => return Some(Err(err)),
                     };
-                    if let Some(res) = committed {
-                        let _ = reply.send(res);
+                    match commit_step {
+                        TransferCommit::CallerClosed => return None,
+                        TransferCommit::Done(res) => return Some(res),
+                        TransferCommit::Rerun => continue,
                     }
-                    return;
                 }
+                HideConsequence::DestructiveTeardown => {
+                    if let Some((library_id, connection)) = last_tmux {
+                        let res = crate::detach_tmux_connection(
+                            &app,
+                            &state,
+                            &library_id,
+                            &connection,
+                            None,
+                            Some(retired.clone()),
+                        )
+                        .await;
+                        return Some(match res {
+                            Ok(TmuxDetachOutcome::Detached) => Ok(()),
+                            Ok(TmuxDetachOutcome::Cancelled) => Err("cancelled".to_string()),
+                            Err(err) => Err(err),
+                        });
+                    }
 
-                // Remote active-transfer window: ask "Hide" / "Keep open" and
-                // recheck transfer status at admission before hiding in place.
-                let message = format!(
-                    "\"{title}\" has a file transfer in progress. Keep the window open to \
-                     watch it finish, or hide it; the transfer keeps running in the \
-                     background (cancel it from the transfer bar if you need to)."
-                );
-                let chose_hide = tokio::select! {
-                    _ = reply.closed() => return,
-                    ans = app.prompt_confirm("Transfer in progress", &message, "Hide", "Keep open") => ans,
-                };
-                if !chose_hide {
-                    let _ = reply.send(Err("cancelled".to_string()));
-                    return;
-                }
-
-                enum TransferCommit {
-                    Done(Result<(), String>),
-                    TransferEndedRerun,
-                    CallerClosed,
-                }
-                let app_commit = app.clone();
-                let state_commit = Arc::clone(&state);
-                let label_commit = label.clone();
-                let commit_step = match app
-                    .on_main(move || {
-                        if reply.is_closed() {
-                            return (reply, TransferCommit::CallerClosed);
-                        }
-                        let live_watcher =
-                            serve::has_live_watcher_view_for_lib(&state_commit, &label_commit);
-                        if !live_watcher {
-                            return (reply, TransferCommit::Done(Ok(())));
-                        }
-                        if !state_commit.devserver_window_has_active_transfer(&label_commit) {
-                            // Transfer ended while the prompt was open; hiding now
-                            // tears down the webview, so re-run destructive preflight.
-                            return (reply, TransferCommit::TransferEndedRerun);
-                        }
-                        let _reservation = match app_commit.last_window_reserve(
-                            &state_commit,
-                            &label_commit,
-                            Gesture::Hide,
-                        ) {
-                            Ok((_, res)) => res,
-                            Err(err) => return (reply, TransferCommit::Done(Err(err))),
+                    let initial_transfer = crate::active_transfer_kind_for_window(&state, &label);
+                    let (claim, _claimed_target) =
+                        match crate::try_claim_single_window(&state, &label, ClaimKind::SingleHide)
+                        {
+                            Ok(claimed) => claimed,
+                            Err(err) => return Some(Err(err)),
                         };
-                        app_commit.hide_window_in_place(&state_commit, &label_commit);
-                        (reply, TransferCommit::Done(Ok(())))
-                    })
-                    .await
-                {
-                    Ok((r, step)) => {
-                        reply = r;
-                        step
-                    }
-                    Err(_) => return,
-                };
-                match commit_step {
-                    TransferCommit::CallerClosed => return,
-                    TransferCommit::Done(res) => {
-                        let _ = reply.send(res);
-                        return;
-                    }
-                    TransferCommit::TransferEndedRerun => continue,
-                }
-            }
-            HideConsequence::DestructiveTeardown => {
-                if let Some((library_id, connection)) = last_tmux {
-                    let result = tokio::select! {
-                        _ = reply.closed() => return,
-                        res = crate::detach_tmux_connection(&app, &state, &library_id, &connection, None) => {
-                            match res {
-                                Ok(TmuxDetachOutcome::Detached) => Ok(()),
-                                Ok(TmuxDetachOutcome::Cancelled) => Err("cancelled".to_string()),
-                                Err(err) => Err(err),
-                            }
-                        }
-                    };
-                    if !reply.is_closed() {
-                        let _ = reply.send(result);
-                    }
-                    return;
-                }
-
-                let claim =
-                    match crate::try_claim_single_window(&state, &label, ClaimKind::SingleHide) {
-                        Ok(claim) => claim,
-                        Err(err) => {
-                            let _ = reply.send(Err(err));
-                            return;
-                        }
-                    };
-                let preflight = tokio::select! {
-                    _ = reply.closed() => {
-                        drop(claim);
-                        return;
-                    }
-                    res = crate::run_single_window_preflight(
+                    let outcome = match crate::run_single_window_preflight(
                         &app,
                         &state,
                         &label,
                         ClosePreflightAction::Hide,
                         ClosePreflightMode::Interactive,
                         NORMAL_DRAIN_MS,
-                        crate::active_transfer_kind_for_window(&state, &label),
+                        initial_transfer,
                         "Hide without these edits",
                         claim.op_id(),
-                    ) => res,
-                };
-                let outcome = match preflight {
-                    Ok(outcome) => outcome,
-                    Err(err) => {
+                        Some(retired.clone()),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            drop(claim);
+                            return if retired.is_retired() {
+                                None
+                            } else {
+                                Some(Err(err))
+                            };
+                        }
+                    };
+
+                    let mut restore_guard = crate::PreparedRestoreGuard::new(app.clone());
+                    restore_guard.record_option(outcome.prepared.clone());
+
+                    if retired.is_retired() {
+                        restore_guard.restore_now().await;
                         drop(claim);
-                        if !reply.is_closed() {
-                            let _ = reply.send(Err(err));
-                        }
-                        return;
+                        return None;
                     }
-                };
 
-                if reply.is_closed() {
-                    if let Some(prepared) = outcome.prepared.as_ref() {
-                        crate::dispatch_resume_and_restore_on_main(
-                            &app,
-                            std::slice::from_ref(prepared),
-                        )
-                        .await;
+                    let app_commit = app.clone();
+                    let state_commit = Arc::clone(&state);
+                    let label_commit = label.clone();
+                    let op_id = claim.op_id();
+                    let expected_claimed = outcome.expected_claimed.clone();
+                    let expected_target = outcome.expected_target;
+                    let prepared_for_commit = outcome.prepared.clone();
+                    let keep_promised = outcome.keep_promised;
+                    let backstop_deadline = outcome.backstop_commit_deadline;
+                    let retired_commit = retired.clone();
+
+                    enum HideCommitStep {
+                        CallerClosed,
+                        Rerun,
+                        Aborted(Result<(), String>),
+                        CommittedGraceful {
+                            barrier: crate::close_preflight::DestroyBarrierRegistration,
+                            reservation: last_window::CloseReservation,
+                        },
+                        CommittedImmediate,
                     }
-                    drop(claim);
-                    return;
-                }
 
-                // Recheck remote active transfer before committing: if a transfer
-                // started while the preflight prompt was open, restore the page
-                // and route to the live-in-place transfer prompt.
-                let transfer_started = label.starts_with("lib-")
-                    && serve::has_live_watcher_view_for_lib(&state, &label)
-                    && state.devserver_window_has_active_transfer(&label);
-                if transfer_started {
-                    if let Some(prepared) = outcome.prepared.as_ref() {
-                        crate::dispatch_resume_and_restore_on_main(
-                            &app,
-                            std::slice::from_ref(prepared),
-                        )
-                        .await;
-                    }
-                    drop(claim);
-                    continue;
-                }
-
-                let app_commit = app.clone();
-                let state_commit = Arc::clone(&state);
-                let label_commit = label.clone();
-                let op_id = claim.op_id();
-                let expected_claimed = outcome.expected_claimed.clone();
-                let prepared_for_commit = outcome.prepared.clone();
-                let keep_promised = outcome.keep_promised;
-                let backstop_deadline = outcome.backstop_commit_deadline;
-
-                enum HideCommitStep {
-                    CallerClosed,
-                    Aborted(Result<(), String>),
-                    CommittedGraceful {
-                        barrier: crate::close_preflight::DestroyBarrierRegistration,
-                        reservation: last_window::CloseReservation,
-                    },
-                    CommittedImmediate,
-                }
-
-                let commit_step = match app
-                    .on_main(move || {
-                        if reply.is_closed() {
-                            if let Some(p) = prepared_for_commit.as_ref() {
-                                crate::dispatch_resume_and_restore_host(
-                                    &app_commit,
-                                    std::slice::from_ref(p),
-                                );
-                            }
-                            return (reply, HideCommitStep::CallerClosed);
-                        }
-                        let live_watcher =
-                            serve::has_live_watcher_view_for_lib(&state_commit, &label_commit);
-                        if !live_watcher {
-                            if let Some(p) = prepared_for_commit.as_ref() {
-                                crate::dispatch_resume_and_restore_host(
-                                    &app_commit,
-                                    std::slice::from_ref(p),
-                                );
-                            }
-                            return (reply, HideCommitStep::Aborted(Ok(())));
-                        }
-                        if let Some(p) = prepared_for_commit.as_ref() {
-                            let gate = crate::close_preflight::verify_commit_gate(
-                                std::slice::from_ref(p),
-                                false,
-                                None,
-                                backstop_deadline,
-                                std::time::Instant::now(),
-                            );
-                            let claim_ok = state_commit
-                                .close_preflight
-                                .claims
-                                .verify_claims(op_id, &expected_claimed);
-                            if gate.is_err() || claim_ok.is_err() {
-                                crate::dispatch_resume_and_restore_host(
-                                    &app_commit,
-                                    std::slice::from_ref(p),
-                                );
-                                return (
-                                    reply,
-                                    HideCommitStep::Aborted(Err(
-                                        "window changed during hide preflight".to_string(),
-                                    )),
-                                );
-                            }
-                        }
-                        let mut reservation = match app_commit.last_window_reserve(
-                            &state_commit,
-                            &label_commit,
-                            Gesture::Hide,
-                        ) {
-                            Ok((_, res)) => res,
-                            Err(err) => {
+                    let commit_step = match app
+                        .on_main(move || {
+                            let retired_now = retired_commit.is_retired();
+                            if retired_now {
                                 if let Some(p) = prepared_for_commit.as_ref() {
                                     crate::dispatch_resume_and_restore_host(
                                         &app_commit,
                                         std::slice::from_ref(p),
                                     );
                                 }
-                                return (reply, HideCommitStep::Aborted(Err(err)));
+                                return HideCommitStep::CallerClosed;
                             }
-                        };
-                        if let Some(p) = prepared_for_commit.as_ref() {
-                            crate::emit_commit_point_on_main(&app_commit, std::slice::from_ref(p));
-                        }
-                        if keep_promised {
-                            state_commit.close_preflight.webview2.note_keep_promised();
-                            let barrier = state_commit
-                                .close_preflight
-                                .destroy_barriers
-                                .register(vec![label_commit.clone()]);
-                            app_commit.bury_window_now(&state_commit, &label_commit);
-                            if app_commit.probe_window(&label_commit).is_some() {
-                                state_commit
+                            if expected_target == ExpectedNativeTarget::Absent {
+                                return match crate::verify_native_target_on_main(
+                                    &app_commit,
+                                    &state_commit,
+                                    &label_commit,
+                                    None,
+                                    expected_target,
+                                    &[],
+                                ) {
+                                    Ok(()) => HideCommitStep::Aborted(Ok(())),
+                                    Err(TargetChange::NewlyPresent) => HideCommitStep::Rerun,
+                                    Err(TargetChange::IdentityChanged) => {
+                                        HideCommitStep::Aborted(Err(
+                                            "window changed during hide preflight".to_string(),
+                                        ))
+                                    }
+                                };
+                            }
+                            let live_watcher =
+                                serve::has_live_watcher_view_for_lib(&state_commit, &label_commit);
+                            let has_remote_transfer = live_watcher
+                                && state_commit.devserver_window_has_active_transfer(&label_commit);
+                            let current_transfer = crate::active_transfer_kind_for_window(
+                                &state_commit,
+                                &label_commit,
+                            );
+                            let has_local_transfer = current_transfer == ActiveTransferKind::Local;
+                            let last_tmux_now = app_commit
+                                .last_shown_tmux_connection(&state_commit, &label_commit);
+                            match classify_hide_consequence(
+                                &label_commit,
+                                live_watcher,
+                                has_remote_transfer,
+                                last_tmux_now.is_some(),
+                            ) {
+                                HideConsequence::NoOpKeptOpen => {
+                                    if let Some(p) = prepared_for_commit.as_ref() {
+                                        crate::dispatch_resume_and_restore_host(
+                                            &app_commit,
+                                            std::slice::from_ref(p),
+                                        );
+                                    }
+                                    return HideCommitStep::Aborted(Ok(()));
+                                }
+                                HideConsequence::LiveInPlace => {
+                                    if let Some(p) = prepared_for_commit.as_ref() {
+                                        crate::dispatch_resume_and_restore_host(
+                                            &app_commit,
+                                            std::slice::from_ref(p),
+                                        );
+                                    }
+                                    return HideCommitStep::Rerun;
+                                }
+                                HideConsequence::DestructiveTeardown => {
+                                    if last_tmux_now.is_some()
+                                        || (initial_transfer == ActiveTransferKind::None
+                                            && has_local_transfer)
+                                    {
+                                        if let Some(p) = prepared_for_commit.as_ref() {
+                                            crate::dispatch_resume_and_restore_host(
+                                                &app_commit,
+                                                std::slice::from_ref(p),
+                                            );
+                                        }
+                                        return HideCommitStep::Rerun;
+                                    }
+                                }
+                            }
+                            if crate::verify_native_target_on_main(
+                                &app_commit,
+                                &state_commit,
+                                &label_commit,
+                                Some(op_id),
+                                expected_target,
+                                &expected_claimed,
+                            )
+                            .is_err()
+                            {
+                                if let Some(p) = prepared_for_commit.as_ref() {
+                                    crate::dispatch_resume_and_restore_host(
+                                        &app_commit,
+                                        std::slice::from_ref(p),
+                                    );
+                                }
+                                return HideCommitStep::Aborted(Err(
+                                    "window changed during hide preflight".to_string(),
+                                ));
+                            }
+                            if let Some(p) = prepared_for_commit.as_ref() {
+                                let gate = crate::close_preflight::verify_commit_gate(
+                                    std::slice::from_ref(p),
+                                    retired_now,
+                                    None,
+                                    backstop_deadline,
+                                    std::time::Instant::now(),
+                                );
+                                if gate.is_err() {
+                                    crate::dispatch_resume_and_restore_host(
+                                        &app_commit,
+                                        std::slice::from_ref(p),
+                                    );
+                                    return HideCommitStep::Aborted(Err(
+                                        "window changed during hide preflight".to_string(),
+                                    ));
+                                }
+                            }
+                            let mut reservation = match app_commit.last_window_reserve(
+                                &state_commit,
+                                &label_commit,
+                                Gesture::Hide,
+                            ) {
+                                Ok((_, res)) => res,
+                                Err(err) => {
+                                    if let Some(p) = prepared_for_commit.as_ref() {
+                                        crate::dispatch_resume_and_restore_host(
+                                            &app_commit,
+                                            std::slice::from_ref(p),
+                                        );
+                                    }
+                                    return HideCommitStep::Aborted(Err(err));
+                                }
+                            };
+                            if let Some(p) = prepared_for_commit.as_ref() {
+                                crate::emit_commit_point_on_main(
+                                    &app_commit,
+                                    std::slice::from_ref(p),
+                                );
+                            }
+                            if keep_promised {
+                                state_commit.close_preflight.webview2.note_keep_promised();
+                                let barrier = state_commit
                                     .close_preflight
-                                    .mark_unprevented_close(&label_commit);
-                                if app_commit.close_window_graceful(&label_commit).is_err() {
+                                    .destroy_barriers
+                                    .register(vec![label_commit.clone()]);
+                                app_commit.bury_window_now(&state_commit, &label_commit);
+                                if app_commit.probe_window(&label_commit).is_some() {
                                     state_commit
                                         .close_preflight
-                                        .take_unprevented_close(&label_commit);
+                                        .mark_unprevented_close(&label_commit);
+                                    if app_commit.close_window_graceful(&label_commit).is_err() {
+                                        state_commit
+                                            .close_preflight
+                                            .take_unprevented_close(&label_commit);
+                                    }
+                                } else {
+                                    barrier.barrier().mark_destroyed(&label_commit);
                                 }
-                            } else {
-                                barrier.barrier().mark_destroyed(&label_commit);
-                            }
-                            reservation.commit_awaiting_destroy();
-                            (
-                                reply,
+                                reservation.commit_awaiting_destroy();
                                 HideCommitStep::CommittedGraceful {
                                     barrier,
                                     reservation,
-                                },
-                            )
-                        } else {
-                            app_commit.bury_window_now(&state_commit, &label_commit);
-                            reservation.commit_awaiting_destroy();
-                            (reply, HideCommitStep::CommittedImmediate)
+                                }
+                            } else {
+                                app_commit.bury_window_now(&state_commit, &label_commit);
+                                reservation.commit_awaiting_destroy();
+                                HideCommitStep::CommittedImmediate
+                            }
+                        })
+                        .await
+                    {
+                        Ok(step) => step,
+                        Err(err) => {
+                            restore_guard.restore_now().await;
+                            drop(claim);
+                            tracing::warn!(%err, "scheduling hide commit failed");
+                            return Some(Err(err));
                         }
-                    })
-                    .await
-                {
-                    Ok((r, step)) => {
-                        reply = r;
-                        step
-                    }
-                    Err(err) => {
-                        if let Some(p) = outcome.prepared.as_ref() {
-                            crate::dispatch_resume_and_restore_on_main(
+                    };
+
+                    match commit_step {
+                        HideCommitStep::CallerClosed => {
+                            restore_guard.disarm();
+                            drop(claim);
+                            return None;
+                        }
+                        HideCommitStep::Rerun => {
+                            restore_guard.disarm();
+                            drop(claim);
+                            continue;
+                        }
+                        HideCommitStep::Aborted(res) => {
+                            restore_guard.disarm();
+                            drop(claim);
+                            return Some(res);
+                        }
+                        HideCommitStep::CommittedImmediate => {
+                            restore_guard.disarm();
+                            drop(claim);
+                            return Some(Ok(()));
+                        }
+                        HideCommitStep::CommittedGraceful {
+                            barrier,
+                            reservation,
+                        } => {
+                            restore_guard.disarm();
+                            crate::await_destroy_barrier_with_fallback(
                                 &app,
-                                std::slice::from_ref(p),
+                                &barrier,
+                                std::slice::from_ref(&label),
                             )
                             .await;
+                            drop(reservation);
+                            drop(claim);
+                            return Some(Ok(()));
                         }
-                        drop(claim);
-                        tracing::warn!(%err, "scheduling hide commit failed");
-                        return;
-                    }
-                };
-
-                match commit_step {
-                    HideCommitStep::CallerClosed => {
-                        drop(claim);
-                        return;
-                    }
-                    HideCommitStep::Aborted(res) => {
-                        drop(claim);
-                        let _ = reply.send(res);
-                        return;
-                    }
-                    HideCommitStep::CommittedImmediate => {
-                        drop(claim);
-                        let _ = reply.send(Ok(()));
-                        return;
-                    }
-                    HideCommitStep::CommittedGraceful {
-                        barrier,
-                        reservation,
-                    } => {
-                        crate::await_destroy_barrier_with_fallback(
-                            &app,
-                            &barrier,
-                            std::slice::from_ref(&label),
-                        )
-                        .await;
-                        drop(reservation);
-                        drop(claim);
-                        let _ = reply.send(Ok(()));
-                        return;
                     }
                 }
             }
         }
-    }
-    let _ = reply.send(Err("hide preflight could not settle".to_string()));
+        Some(Err("hide preflight could not settle".to_string()))
+    })
+    .await;
 }
 
 /// Truly destroy a window after applying last-window admission, target
-/// resolution, policy-driven close preflight, and caller cancellation checks.
+/// resolution, policy-driven close preflight, exact target identity checks,
+/// and cooperative caller retirement.
 pub(crate) async fn close_window<D: DesktopActionHost>(
     app: D,
     state: Arc<AppState>,
     id: String,
     policy: CloseOpPolicy,
-    mut reply: oneshot::Sender<Result<CloseOutcome, String>>,
+    reply: oneshot::Sender<Result<CloseOutcome, String>>,
 ) {
-    // Point 1: caller cancellation check at entry.
-    if reply.is_closed() {
-        return;
-    }
-
-    // Refuse malformed/mismatched composite ids and resolve authoritative owner.
-    let resolved = match state
-        .embedded()
-        .map(|embedded| embedded.resolve_window_target(&id))
-    {
-        Some(Ok(target)) => target,
-        Some(Err(error)) => {
-            let _ = reply.send(Err(error.to_string()));
-            return;
+    run_with_reply_retirement(reply, move |retired| async move {
+        if retired.is_retired() {
+            return None;
         }
-        None => None,
-    };
-    let resolved_was_some = resolved.is_some();
 
-    // Refuse unmanaged desktop windows (about, main, terminal-exec).
-    if resolved.is_none()
-        && matches!(
-            id.as_str(),
-            "about" | "main" | crate::terminal_mode::WINDOW_LABEL
-        )
-    {
-        let _ = reply.send(Ok(CloseOutcome::NotFound));
-        return;
-    }
+        // Refuse malformed/mismatched composite ids and resolve authoritative owner.
+        let resolved = match state
+            .embedded()
+            .map(|embedded| embedded.resolve_window_target(&id))
+        {
+            Some(Ok(target)) => target,
+            Some(Err(error)) => return Some(Err(error.to_string())),
+            None => None,
+        };
+        let resolved_was_some = resolved.is_some();
 
-    if let Err(refusal) = close_refusal_host(&app, &state, &id) {
-        let _ = reply.send(Err(refusal));
-        return;
-    }
+        // Refuse unmanaged desktop windows (about, main, terminal-exec).
+        if resolved.is_none()
+            && matches!(
+                id.as_str(),
+                "about" | "main" | crate::terminal_mode::WINDOW_LABEL
+            )
+        {
+            return Some(Ok(CloseOutcome::NotFound));
+        }
 
-    let target = match resolved {
-        Some(target) => target,
-        None => {
-            if let Some(ds_id) = id.strip_prefix("control-terminal-") {
-                let exists = app.probe_window(&id).is_some();
-                if exists {
-                    chan_server::ResolvedWindowTarget {
-                        owner: WindowOwner::ControlTerminal(ds_id.to_string()),
-                        bare_id: id.clone(),
-                        label: id.clone(),
-                    }
-                } else {
-                    let _ = reply.send(Ok(CloseOutcome::NotFound));
-                    return;
-                }
-            } else if policy == CloseOpPolicy::ForceDrainOnly {
-                let label = app.resolve_window_label(&id);
-                if serve::is_workspace_webview_label(&label) && app.probe_window(&label).is_some() {
-                    let (owner, bare_id) = if let Some(bare) = label.strip_prefix("local::") {
-                        (WindowOwner::Local, bare.to_string())
-                    } else if let Some((lib, bare)) = label.split_once("::") {
-                        (WindowOwner::Devserver(lib.to_string()), bare.to_string())
+        if let Err(refusal) = close_refusal_host(&app, &state, &id) {
+            return Some(Err(refusal));
+        }
+
+        let target = match resolved {
+            Some(target) => target,
+            None => {
+                if let Some(ds_id) = id.strip_prefix("control-terminal-") {
+                    let exists = app.probe_window(&id).is_some();
+                    if exists {
+                        chan_server::ResolvedWindowTarget {
+                            owner: WindowOwner::ControlTerminal(ds_id.to_string()),
+                            bare_id: id.clone(),
+                            label: id.clone(),
+                        }
                     } else {
-                        let _ = reply.send(Ok(CloseOutcome::NotFound));
-                        return;
-                    };
-                    chan_server::ResolvedWindowTarget {
-                        owner,
-                        bare_id,
-                        label,
+                        return Some(Ok(CloseOutcome::NotFound));
+                    }
+                } else if policy == CloseOpPolicy::ForceDrainOnly {
+                    let label = app.resolve_window_label(&id);
+                    if serve::is_workspace_webview_label(&label)
+                        && app.probe_window(&label).is_some()
+                    {
+                        let (owner, bare_id) = if let Some(bare) = label.strip_prefix("local::") {
+                            (WindowOwner::Local, bare.to_string())
+                        } else if let Some((lib, bare)) = label.split_once("::") {
+                            (WindowOwner::Devserver(lib.to_string()), bare.to_string())
+                        } else {
+                            return Some(Ok(CloseOutcome::NotFound));
+                        };
+                        chan_server::ResolvedWindowTarget {
+                            owner,
+                            bare_id,
+                            label,
+                        }
+                    } else {
+                        return Some(Ok(CloseOutcome::NotFound));
                     }
                 } else {
-                    let _ = reply.send(Ok(CloseOutcome::NotFound));
-                    return;
+                    return Some(Ok(CloseOutcome::NotFound));
                 }
-            } else {
-                let _ = reply.send(Ok(CloseOutcome::NotFound));
-                return;
             }
-        }
-    };
+        };
 
-    if let WindowOwner::ControlTerminal(devserver_id) = target.owner {
-        let captured_run = state
-            .control_terminal_runs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&devserver_id)
-            .cloned();
-        let expected_generation = captured_run.as_ref().map(|r| r.generation);
-        let expected_tenant = captured_run
-            .as_ref()
-            .map_or(chan_server::ExpectedControlTenant::Absent, |r| {
-                chan_server::ExpectedControlTenant::Exact(r.prefix.clone())
-            });
-        let discard_policy = match policy {
-            CloseOpPolicy::InteractiveCheckTerminals => DiscardPolicy::RequireNoLiveTerminals,
-            CloseOpPolicy::InteractiveAllowTerminals | CloseOpPolicy::ForceDrainOnly => {
-                DiscardPolicy::AllowLiveTerminals
-            }
-        };
-        let reap_guard = crate::ControlTerminalReapGuard {
-            label: target.label.clone(),
-            expected_generation,
-            expected_tenant,
-            policy: discard_policy,
-        };
-        let is_connected_or_connecting = state.devservers.is_connected(&devserver_id)
-            || state
-                .devserver_connecting
+        if let WindowOwner::ControlTerminal(devserver_id) = target.owner {
+            let captured_run = state
+                .control_terminal_runs
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(&devserver_id);
-        if is_connected_or_connecting {
-            let mut options = if policy == CloseOpPolicy::ForceDrainOnly {
-                crate::SealedTeardownOptions::force_drain_devserver(devserver_id.clone(), false)
-            } else {
-                crate::SealedTeardownOptions::interactive_devserver(devserver_id.clone(), false)
-            };
-            options.control_reap = Some(reap_guard);
-            let result = tokio::select! {
-                _ = reply.closed() => return,
-                res = crate::run_sealed_connection_teardown(&app, &state, options) => res,
-            };
-            match result {
-                Ok(_) => {
-                    if !reply.is_closed() {
-                        let _ = reply.send(Ok(CloseOutcome::Closed));
-                    }
+                .get(&devserver_id)
+                .cloned();
+            let expected_generation = captured_run.as_ref().map(|r| r.generation);
+            let expected_tenant = captured_run
+                .as_ref()
+                .map_or(chan_server::ExpectedControlTenant::Absent, |r| {
+                    chan_server::ExpectedControlTenant::Exact(r.prefix.clone())
+                });
+            let discard_policy = match policy {
+                CloseOpPolicy::InteractiveCheckTerminals => DiscardPolicy::RequireNoLiveTerminals,
+                CloseOpPolicy::InteractiveAllowTerminals | CloseOpPolicy::ForceDrainOnly => {
+                    DiscardPolicy::AllowLiveTerminals
                 }
-                Err(err) => {
-                    if !reply.is_closed() {
-                        let _ = reply.send(Err(err));
-                    }
-                }
-            }
-            return;
-        }
-
-        // Disconnected or dead control terminal: run single-window preflight
-        // (bypasses when unregistered), keep the claim held through teardown,
-        // seal the devserver entity, and atomically reap only the captured
-        // control tenant before closing the native surface.
-        let mode = match policy {
-            CloseOpPolicy::ForceDrainOnly => ClosePreflightMode::DrainOnly,
-            CloseOpPolicy::InteractiveCheckTerminals | CloseOpPolicy::InteractiveAllowTerminals => {
-                ClosePreflightMode::Interactive
-            }
-        };
-        if policy == CloseOpPolicy::ForceDrainOnly {
-            state.close_preflight.webview2.note_keep_promised();
-        }
-        let mut claim_guard = None;
-        let mut preflight_outcome = None;
-        if app.probe_window(&target.label).is_some() {
-            let claim =
-                match crate::try_claim_single_window(&state, &target.label, ClaimKind::SingleClose)
-                {
-                    Ok(claim) => claim,
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                        return;
-                    }
+            };
+            let reap_guard = crate::ControlTerminalReapGuard {
+                label: target.label.clone(),
+                expected_generation,
+                expected_tenant,
+                policy: discard_policy,
+            };
+            let is_connected_or_connecting = state.devservers.is_connected(&devserver_id)
+                || state
+                    .devserver_connecting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&devserver_id);
+            if is_connected_or_connecting {
+                let mut options = if policy == CloseOpPolicy::ForceDrainOnly {
+                    crate::SealedTeardownOptions::force_drain_devserver(devserver_id.clone(), false)
+                } else {
+                    crate::SealedTeardownOptions::interactive_devserver(devserver_id.clone(), false)
                 };
-            let preflight = tokio::select! {
-                _ = reply.closed() => {
-                    drop(claim);
-                    return;
-                }
-                res = crate::run_single_window_preflight(
-                    &app,
-                    &state,
-                    &target.label,
-                    ClosePreflightAction::Close,
-                    mode,
-                    NORMAL_DRAIN_MS,
-                    ActiveTransferKind::None,
-                    "Close without these edits",
-                    claim.op_id(),
-                ) => res,
+                options.control_reap = Some(reap_guard);
+                options.caller_retired = Some(retired.clone());
+                let result = crate::run_sealed_connection_teardown(&app, &state, options).await;
+                return Some(result.map(|_| CloseOutcome::Closed));
+            }
+
+            // Disconnected or dead control terminal: run single-window preflight
+            // (bypasses when unregistered), keep the claim held through teardown,
+            // seal the devserver entity, verify exact target identity on the UI
+            // thread, and atomically reap only the captured control tenant.
+            let mode = match policy {
+                CloseOpPolicy::ForceDrainOnly => ClosePreflightMode::DrainOnly,
+                CloseOpPolicy::InteractiveCheckTerminals
+                | CloseOpPolicy::InteractiveAllowTerminals => ClosePreflightMode::Interactive,
             };
-            match preflight {
-                Ok(outcome) => {
-                    claim_guard = Some(claim);
-                    preflight_outcome = Some(outcome);
-                }
-                Err(err) => {
-                    drop(claim);
-                    if !reply.is_closed() {
-                        let _ = reply.send(Err(err));
-                    }
-                    return;
-                }
+            if policy == CloseOpPolicy::ForceDrainOnly {
+                state.close_preflight.webview2.note_keep_promised();
             }
-        }
 
-        if reply.is_closed() {
-            if let Some(p) = preflight_outcome.as_ref().and_then(|o| o.prepared.as_ref()) {
-                crate::dispatch_resume_and_restore_on_main(&app, std::slice::from_ref(p)).await;
-            }
-            drop(claim_guard);
-            return;
-        }
-
-        let state_wake = Arc::clone(&state);
-        let ds_wake = vec![devserver_id.clone()];
-        let mut seal_guard = state
-            .close_preflight
-            .connection_admission
-            .seal_entities(vec![devserver_id.clone()], Vec::new())
-            .with_on_unseal(move || {
-                crate::wake_watcher_views_for_devservers(&state_wake, &ds_wake)
-            });
-        crate::cancel_devserver_retargets(&state, &devserver_id);
-
-        enum ControlMainGate {
-            CallerClosed,
-            Aborted(String),
-            Reserved {
-                reservation: Option<last_window::CloseReservation>,
-                barrier: Option<crate::close_preflight::DestroyBarrierRegistration>,
-            },
-        }
-
-        let app_gate = app.clone();
-        let state_gate = Arc::clone(&state);
-        let label_gate = target.label.clone();
-        let ds_gate = devserver_id.clone();
-        let guard_gate = reap_guard.clone();
-        let op_id = claim_guard.as_ref().map(|c| c.op_id());
-        let expected_claimed = preflight_outcome
-            .as_ref()
-            .map(|o| o.expected_claimed.clone())
-            .unwrap_or_default();
-        let prepared_for_gate = preflight_outcome.as_ref().and_then(|o| o.prepared.clone());
-        let backstop_deadline = preflight_outcome
-            .as_ref()
-            .and_then(|o| o.backstop_commit_deadline);
-        let keep_promised = preflight_outcome.as_ref().is_some_and(|o| o.keep_promised)
-            || policy == CloseOpPolicy::ForceDrainOnly;
-
-        let gate_step = match app
-            .on_main(move || {
-                if reply.is_closed() {
-                    if let Some(p) = prepared_for_gate.as_ref() {
-                        crate::dispatch_resume_and_restore_host(&app_gate, std::slice::from_ref(p));
-                    }
-                    return (reply, ControlMainGate::CallerClosed);
+            let mut committed_control = None;
+            for _ in 0..=MAX_INVENTORY_RERUNS {
+                if retired.is_retired() {
+                    return None;
                 }
-                if let (Some(p), Some(op_id)) = (prepared_for_gate.as_ref(), op_id) {
-                    let gate_ok = crate::close_preflight::verify_commit_gate(
-                        std::slice::from_ref(p),
-                        false,
-                        None,
-                        backstop_deadline,
-                        std::time::Instant::now(),
-                    );
-                    let claim_ok = state_gate
-                        .close_preflight
-                        .claims
-                        .verify_claims(op_id, &expected_claimed);
-                    if gate_ok.is_err() || claim_ok.is_err() {
-                        crate::dispatch_resume_and_restore_host(&app_gate, std::slice::from_ref(p));
-                        return (
-                            reply,
-                            ControlMainGate::Aborted(
-                                "window changed during close preflight".to_string(),
-                            ),
-                        );
-                    }
-                }
-                let still_disconnected = !state_gate.devservers.is_connected(&ds_gate)
-                    && !state_gate
-                        .devserver_connecting
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains(&ds_gate);
-                if !still_disconnected
-                    || !crate::control_run_matches(&state_gate, &ds_gate, &guard_gate)
-                {
-                    if let Some(p) = prepared_for_gate.as_ref() {
-                        crate::dispatch_resume_and_restore_host(&app_gate, std::slice::from_ref(p));
-                    }
-                    return (
-                        reply,
-                        ControlMainGate::Aborted(
-                            "control terminal changed during close".to_string(),
-                        ),
-                    );
-                }
-                let reservation = if app_gate.probe_window(&label_gate).is_some() {
-                    match app_gate.last_window_reserve(&state_gate, &label_gate, Gesture::Close) {
-                        Ok((_, res)) => Some(res),
+                let mut claim_guard = None;
+                let mut preflight_outcome = None;
+                let mut restore_guard = crate::PreparedRestoreGuard::new(app.clone());
+                if app.probe_window(&target.label).is_some() {
+                    let (claim, _claimed_target) = match crate::try_claim_single_window(
+                        &state,
+                        &target.label,
+                        ClaimKind::SingleClose,
+                    ) {
+                        Ok(claimed) => claimed,
+                        Err(err) => return Some(Err(err)),
+                    };
+                    match crate::run_single_window_preflight(
+                        &app,
+                        &state,
+                        &target.label,
+                        ClosePreflightAction::Close,
+                        mode,
+                        NORMAL_DRAIN_MS,
+                        ActiveTransferKind::None,
+                        "Close without these edits",
+                        claim.op_id(),
+                        Some(retired.clone()),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            restore_guard.record_option(outcome.prepared.clone());
+                            claim_guard = Some(claim);
+                            preflight_outcome = Some(outcome);
+                        }
                         Err(err) => {
+                            drop(claim);
+                            return if retired.is_retired() {
+                                None
+                            } else {
+                                Some(Err(err))
+                            };
+                        }
+                    }
+                }
+
+                if retired.is_retired() {
+                    restore_guard.restore_now().await;
+                    drop(claim_guard);
+                    return None;
+                }
+
+                let state_wake = Arc::clone(&state);
+                let ds_wake = vec![devserver_id.clone()];
+                let seal_guard = state
+                    .close_preflight
+                    .connection_admission
+                    .seal_entities(vec![devserver_id.clone()], Vec::new())
+                    .with_on_unseal(move || {
+                        crate::wake_watcher_views_for_devservers(&state_wake, &ds_wake)
+                    });
+                crate::cancel_devserver_retargets(&state, &devserver_id);
+
+                enum ControlMainGate {
+                    CallerClosed,
+                    Rerun,
+                    Aborted(String),
+                    Reserved {
+                        reservation: Option<last_window::CloseReservation>,
+                        barrier: Option<crate::close_preflight::DestroyBarrierRegistration>,
+                    },
+                }
+
+                let app_gate = app.clone();
+                let state_gate = Arc::clone(&state);
+                let label_gate = target.label.clone();
+                let ds_gate = devserver_id.clone();
+                let guard_gate = reap_guard.clone();
+                let op_id = claim_guard.as_ref().map(|c| c.op_id());
+                let expected_claimed = preflight_outcome
+                    .as_ref()
+                    .map(|o| o.expected_claimed.clone())
+                    .unwrap_or_default();
+                let expected_target = preflight_outcome
+                    .as_ref()
+                    .map_or(ExpectedNativeTarget::Absent, |o| o.expected_target);
+                let prepared_for_gate = preflight_outcome.as_ref().and_then(|o| o.prepared.clone());
+                let backstop_deadline = preflight_outcome
+                    .as_ref()
+                    .and_then(|o| o.backstop_commit_deadline);
+                let keep_promised = preflight_outcome.as_ref().is_some_and(|o| o.keep_promised)
+                    || policy == CloseOpPolicy::ForceDrainOnly;
+                let retired_gate = retired.clone();
+
+                let expected_claimed_gate = expected_claimed.clone();
+                let gate_step = match app
+                    .on_main(move || {
+                        let retired_now = retired_gate.is_retired();
+                        if retired_now {
                             if let Some(p) = prepared_for_gate.as_ref() {
                                 crate::dispatch_resume_and_restore_host(
                                     &app_gate,
                                     std::slice::from_ref(p),
                                 );
                             }
-                            return (reply, ControlMainGate::Aborted(err));
+                            return ControlMainGate::CallerClosed;
                         }
+                        if let Err(change) = crate::verify_native_target_on_main(
+                            &app_gate,
+                            &state_gate,
+                            &label_gate,
+                            op_id,
+                            expected_target,
+                            &expected_claimed_gate,
+                        ) {
+                            if let Some(p) = prepared_for_gate.as_ref() {
+                                crate::dispatch_resume_and_restore_host(
+                                    &app_gate,
+                                    std::slice::from_ref(p),
+                                );
+                            }
+                            return match change {
+                                TargetChange::NewlyPresent => ControlMainGate::Rerun,
+                                TargetChange::IdentityChanged => ControlMainGate::Aborted(
+                                    "window changed during close preflight".to_string(),
+                                ),
+                            };
+                        }
+                        if let Some(p) = prepared_for_gate.as_ref() {
+                            if crate::close_preflight::verify_commit_gate(
+                                std::slice::from_ref(p),
+                                retired_now,
+                                None,
+                                backstop_deadline,
+                                std::time::Instant::now(),
+                            )
+                            .is_err()
+                            {
+                                crate::dispatch_resume_and_restore_host(
+                                    &app_gate,
+                                    std::slice::from_ref(p),
+                                );
+                                return ControlMainGate::Aborted(
+                                    "window changed during close preflight".to_string(),
+                                );
+                            }
+                        }
+                        let still_disconnected = !state_gate.devservers.is_connected(&ds_gate)
+                            && !state_gate
+                                .devserver_connecting
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .contains(&ds_gate);
+                        if !still_disconnected
+                            || !crate::control_run_matches(&state_gate, &ds_gate, &guard_gate)
+                        {
+                            if let Some(p) = prepared_for_gate.as_ref() {
+                                crate::dispatch_resume_and_restore_host(
+                                    &app_gate,
+                                    std::slice::from_ref(p),
+                                );
+                            }
+                            return ControlMainGate::Aborted(
+                                "control terminal changed during close".to_string(),
+                            );
+                        }
+                        let reservation = if expected_target != ExpectedNativeTarget::Absent {
+                            match app_gate.last_window_reserve(
+                                &state_gate,
+                                &label_gate,
+                                Gesture::Close,
+                            ) {
+                                Ok((_, res)) => Some(res),
+                                Err(err) => {
+                                    if let Some(p) = prepared_for_gate.as_ref() {
+                                        crate::dispatch_resume_and_restore_host(
+                                            &app_gate,
+                                            std::slice::from_ref(p),
+                                        );
+                                    }
+                                    return ControlMainGate::Aborted(err);
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if keep_promised {
+                            state_gate.close_preflight.webview2.note_keep_promised();
+                        }
+                        let barrier = if expected_target != ExpectedNativeTarget::Absent {
+                            Some(
+                                state_gate
+                                    .close_preflight
+                                    .destroy_barriers
+                                    .register(vec![label_gate.clone()]),
+                            )
+                        } else {
+                            None
+                        };
+                        ControlMainGate::Reserved {
+                            reservation,
+                            barrier,
+                        }
+                    })
+                    .await
+                {
+                    Ok(step) => step,
+                    Err(err) => {
+                        restore_guard.restore_now().await;
+                        drop(seal_guard);
+                        drop(claim_guard);
+                        tracing::warn!(%err, "scheduling control-terminal close gate failed");
+                        return Some(Err(err));
                     }
-                } else {
-                    None
                 };
-                if keep_promised {
-                    state_gate.close_preflight.webview2.note_keep_promised();
-                }
-                let barrier = if app_gate.probe_window(&label_gate).is_some() {
-                    Some(
-                        state_gate
-                            .close_preflight
-                            .destroy_barriers
-                            .register(vec![label_gate.clone()]),
-                    )
-                } else {
-                    None
-                };
-                (
-                    reply,
+
+                match gate_step {
+                    ControlMainGate::CallerClosed => {
+                        restore_guard.disarm();
+                        drop(seal_guard);
+                        drop(claim_guard);
+                        return None;
+                    }
+                    ControlMainGate::Rerun => {
+                        restore_guard.disarm();
+                        drop(seal_guard);
+                        drop(claim_guard);
+                        continue;
+                    }
+                    ControlMainGate::Aborted(err) => {
+                        restore_guard.disarm();
+                        drop(seal_guard);
+                        drop(claim_guard);
+                        return Some(Err(err));
+                    }
                     ControlMainGate::Reserved {
                         reservation,
                         barrier,
-                    },
-                )
-            })
-            .await
-        {
-            Ok((r, step)) => {
-                reply = r;
-                step
-            }
-            Err(err) => {
-                if let Some(p) = preflight_outcome.as_ref().and_then(|o| o.prepared.as_ref()) {
-                    crate::dispatch_resume_and_restore_on_main(&app, std::slice::from_ref(p)).await;
+                    } => {
+                        committed_control = Some((
+                            claim_guard,
+                            preflight_outcome,
+                            restore_guard,
+                            seal_guard,
+                            expected_target,
+                            expected_claimed,
+                            keep_promised,
+                            reservation,
+                            barrier,
+                        ));
+                        break;
+                    }
                 }
-                drop(seal_guard);
-                drop(claim_guard);
-                tracing::warn!(%err, "scheduling control-terminal close gate failed");
-                return;
             }
-        };
 
-        let (mut reservation, barrier) = match gate_step {
-            ControlMainGate::CallerClosed => {
-                drop(seal_guard);
-                drop(claim_guard);
-                return;
-            }
-            ControlMainGate::Aborted(err) => {
-                drop(seal_guard);
-                drop(claim_guard);
-                let _ = reply.send(Err(err));
-                return;
-            }
-            ControlMainGate::Reserved {
-                reservation,
+            let Some((
+                claim_guard,
+                preflight_outcome,
+                mut restore_guard,
+                mut seal_guard,
+                expected_target,
+                expected_claimed,
+                keep_promised,
+                mut reservation,
                 barrier,
-            } => (reservation, barrier),
-        };
+            )) = committed_control
+            else {
+                return Some(Err("close preflight could not settle".to_string()));
+            };
 
-        if let Err(err) = crate::reap_control_window_guarded(&state, &reap_guard).await {
-            if let Some(p) = preflight_outcome.as_ref().and_then(|o| o.prepared.as_ref()) {
-                crate::dispatch_resume_and_restore_on_main(&app, std::slice::from_ref(p)).await;
+            if let Err(err) = crate::reap_control_window_guarded(&state, &reap_guard).await {
+                restore_guard.restore_now().await;
+                drop(reservation);
+                drop(seal_guard);
+                drop(claim_guard);
+                return Some(Err(err));
             }
-            drop(reservation);
-            drop(seal_guard);
-            drop(claim_guard);
-            let _ = reply.send(Err(err));
-            return;
-        }
 
-        seal_guard.suppress_unseal_callback();
-        let app_close = app.clone();
-        let state_close = Arc::clone(&state);
-        let label_close = target.label.clone();
-        let prepared_close = preflight_outcome.as_ref().and_then(|o| o.prepared.clone());
-        let closed_native = app
-            .on_main(move || {
-                if let Some(p) = prepared_close.as_ref() {
-                    crate::emit_commit_point_on_main(&app_close, std::slice::from_ref(p));
-                }
-                if app_close.probe_window(&label_close).is_some() {
+            restore_guard.disarm();
+            seal_guard.suppress_unseal_callback();
+            let app_close = app.clone();
+            let state_close = Arc::clone(&state);
+            let label_close = target.label.clone();
+            let prepared_close = preflight_outcome.as_ref().and_then(|o| o.prepared.clone());
+            let op_id_close = claim_guard.as_ref().map(|c| c.op_id());
+            let closed_native = app
+                .on_main(move || {
+                    if expected_target == ExpectedNativeTarget::Absent {
+                        return Ok(false);
+                    }
+                    if crate::verify_native_target_on_main(
+                        &app_close,
+                        &state_close,
+                        &label_close,
+                        op_id_close,
+                        expected_target,
+                        &expected_claimed,
+                    )
+                    .is_err()
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(p) = prepared_close.as_ref() {
+                        crate::emit_commit_point_on_main(&app_close, std::slice::from_ref(p));
+                    }
                     if keep_promised {
                         state_close
                             .close_preflight
@@ -1090,303 +1227,388 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
                     } else {
                         app_close.destroy_window(&label_close).map(|()| true)
                     }
-                } else {
-                    Ok(false)
-                }
-            })
-            .await
-            .and_then(|inner| inner);
+                })
+                .await
+                .and_then(|inner| inner);
 
-        if matches!(closed_native, Ok(true)) {
-            if let Some(res) = reservation.as_mut() {
-                res.commit_awaiting_destroy();
-            }
-            if let Some(barrier) = barrier.as_ref() {
-                if keep_promised {
-                    crate::await_destroy_barrier_with_fallback(
-                        &app,
-                        barrier,
-                        std::slice::from_ref(&target.label),
-                    )
-                    .await;
+            if matches!(closed_native, Ok(true)) {
+                if let Some(res) = reservation.as_mut() {
+                    res.commit_awaiting_destroy();
                 }
-            }
-        }
-        crate::close_devserver_control_terminal_guarded(&app, &state, &devserver_id, &reap_guard)
-            .await;
-        drop(reservation);
-        drop(seal_guard);
-        drop(claim_guard);
-        if !reply.is_closed() {
-            let _ = reply.send(closed_native.map(|_| CloseOutcome::Closed));
-        }
-        return;
-    }
-
-    let remote_target: Option<RemoteCloseTarget> = match &target.owner {
-        WindowOwner::Devserver(library_id) => {
-            match crate::capture_remote_close_target(&state, library_id, &target.bare_id) {
-                Some(captured) => Some(captured),
-                None => {
-                    if resolved_was_some {
-                        let _ = reply.send(Err(
-                            "window owner or connection changed during close".to_string()
-                        ));
-                    } else {
-                        let _ = reply.send(Ok(CloseOutcome::NotFound));
+                if let Some(barrier) = barrier.as_ref() {
+                    if keep_promised {
+                        crate::await_destroy_barrier_with_fallback(
+                            &app,
+                            barrier,
+                            std::slice::from_ref(&target.label),
+                        )
+                        .await;
                     }
-                    return;
                 }
             }
-        }
-        WindowOwner::Local => None,
-        WindowOwner::ControlTerminal(_) => unreachable!("handled above"),
-    };
-
-    let label = target.label.clone();
-    let bare_id = target.bare_id.clone();
-    let mode = match policy {
-        CloseOpPolicy::ForceDrainOnly => ClosePreflightMode::DrainOnly,
-        CloseOpPolicy::InteractiveCheckTerminals | CloseOpPolicy::InteractiveAllowTerminals => {
-            ClosePreflightMode::Interactive
-        }
-    };
-    if policy == CloseOpPolicy::ForceDrainOnly {
-        state.close_preflight.webview2.note_keep_promised();
-    }
-
-    let live_exists = app.probe_window(&label).is_some();
-    let mut claim_guard = None;
-    let mut preflight_outcome = None;
-
-    if live_exists {
-        let claim = match crate::try_claim_single_window(&state, &label, ClaimKind::SingleClose) {
-            Ok(claim) => claim,
-            Err(err) => {
-                let _ = reply.send(Err(err));
-                return;
-            }
-        };
-        // Point 2: caller cancellation via `tokio::select!` during preflight.
-        let preflight = tokio::select! {
-            _ = reply.closed() => {
-                drop(claim);
-                return;
-            }
-            res = crate::run_single_window_preflight(
+            crate::close_devserver_control_terminal_guarded(
                 &app,
                 &state,
-                &label,
-                ClosePreflightAction::Close,
-                mode,
-                NORMAL_DRAIN_MS,
-                crate::active_transfer_kind_for_window(&state, &label),
-                "Close without these edits",
-                claim.op_id(),
-            ) => res,
+                &devserver_id,
+                &reap_guard,
+            )
+            .await;
+            drop(reservation);
+            drop(seal_guard);
+            drop(claim_guard);
+            return Some(closed_native.map(|_| CloseOutcome::Closed));
+        }
+
+        let remote_target: Option<RemoteCloseTarget> = match &target.owner {
+            WindowOwner::Devserver(library_id) => {
+                match crate::capture_remote_close_target(&state, library_id, &target.bare_id) {
+                    Some(captured) => Some(captured),
+                    None => {
+                        return if resolved_was_some {
+                            Some(Err(
+                                "window owner or connection changed during close".to_string()
+                            ))
+                        } else {
+                            Some(Ok(CloseOutcome::NotFound))
+                        };
+                    }
+                }
+            }
+            WindowOwner::Local => None,
+            WindowOwner::ControlTerminal(_) => unreachable!("handled above"),
         };
-        match preflight {
-            Ok(outcome) => {
-                claim_guard = Some(claim);
-                preflight_outcome = Some(outcome);
+
+        let label = target.label.clone();
+        let bare_id = target.bare_id.clone();
+        let mode = match policy {
+            CloseOpPolicy::ForceDrainOnly => ClosePreflightMode::DrainOnly,
+            CloseOpPolicy::InteractiveCheckTerminals | CloseOpPolicy::InteractiveAllowTerminals => {
+                ClosePreflightMode::Interactive
             }
-            Err(err) => {
-                drop(claim);
-                if !reply.is_closed() {
-                    let _ = reply.send(Err(err));
-                }
-                return;
-            }
+        };
+        if policy == CloseOpPolicy::ForceDrainOnly {
+            state.close_preflight.webview2.note_keep_promised();
         }
-    }
 
-    // Point 3: caller cancellation check right before scheduling `on_main`.
-    if reply.is_closed() {
-        if let Some(p) = preflight_outcome.as_ref().and_then(|o| o.prepared.as_ref()) {
-            crate::dispatch_resume_and_restore_on_main(&app, std::slice::from_ref(p)).await;
-        }
-        drop(claim_guard);
-        return;
-    }
-
-    // Point 4: atomic main-thread reservation and gate check (including
-    // `reply.is_closed()` INSIDE the queued main-thread closure).
-    enum CloseMainGate {
-        CallerClosed,
-        Aborted(String),
-        Reserved {
-            reservation: Option<last_window::CloseReservation>,
-            barrier: Option<crate::close_preflight::DestroyBarrierRegistration>,
-        },
-    }
-
-    let app_gate = app.clone();
-    let state_gate = Arc::clone(&state);
-    let label_gate = label.clone();
-    let op_id = claim_guard.as_ref().map(|c| c.op_id());
-    let expected_claimed = preflight_outcome
-        .as_ref()
-        .map(|o| o.expected_claimed.clone())
-        .unwrap_or_default();
-    let prepared_for_gate = preflight_outcome.as_ref().and_then(|o| o.prepared.clone());
-    let backstop_deadline = preflight_outcome
-        .as_ref()
-        .and_then(|o| o.backstop_commit_deadline);
-    let keep_promised = preflight_outcome.as_ref().is_some_and(|o| o.keep_promised)
-        || policy == CloseOpPolicy::ForceDrainOnly;
-
-    let gate_step = match app
-        .on_main(move || {
-            if reply.is_closed() {
-                if let Some(p) = prepared_for_gate.as_ref() {
-                    crate::dispatch_resume_and_restore_host(&app_gate, std::slice::from_ref(p));
-                }
-                return (reply, CloseMainGate::CallerClosed);
+        let mut committed_gate = None;
+        for _ in 0..=MAX_INVENTORY_RERUNS {
+            if retired.is_retired() {
+                return None;
             }
-            if let (Some(p), Some(op_id)) = (prepared_for_gate.as_ref(), op_id) {
-                let gate_ok = crate::close_preflight::verify_commit_gate(
-                    std::slice::from_ref(p),
-                    false,
-                    None,
-                    backstop_deadline,
-                    std::time::Instant::now(),
-                );
-                let claim_ok = state_gate
-                    .close_preflight
-                    .claims
-                    .verify_claims(op_id, &expected_claimed);
-                if gate_ok.is_err() || claim_ok.is_err() {
-                    crate::dispatch_resume_and_restore_host(&app_gate, std::slice::from_ref(p));
-                    return (
-                        reply,
-                        CloseMainGate::Aborted("window changed during close preflight".to_string()),
-                    );
-                }
-            }
-            let reservation = if app_gate.probe_window(&label_gate).is_some() {
-                match app_gate.last_window_reserve(&state_gate, &label_gate, Gesture::Close) {
-                    Ok((_, res)) => Some(res),
+            let live_exists = app.probe_window(&label).is_some();
+            let initial_transfer = if live_exists {
+                crate::active_transfer_kind_for_window(&state, &label)
+            } else {
+                ActiveTransferKind::None
+            };
+            let mut claim_guard = None;
+            let mut preflight_outcome = None;
+            let mut restore_guard = crate::PreparedRestoreGuard::new(app.clone());
+
+            if live_exists {
+                let (claim, _claimed_target) =
+                    match crate::try_claim_single_window(&state, &label, ClaimKind::SingleClose) {
+                        Ok(claimed) => claimed,
+                        Err(err) => return Some(Err(err)),
+                    };
+                match crate::run_single_window_preflight(
+                    &app,
+                    &state,
+                    &label,
+                    ClosePreflightAction::Close,
+                    mode,
+                    NORMAL_DRAIN_MS,
+                    initial_transfer,
+                    "Close without these edits",
+                    claim.op_id(),
+                    Some(retired.clone()),
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        restore_guard.record_option(outcome.prepared.clone());
+                        claim_guard = Some(claim);
+                        preflight_outcome = Some(outcome);
+                    }
                     Err(err) => {
+                        drop(claim);
+                        return if retired.is_retired() {
+                            None
+                        } else {
+                            Some(Err(err))
+                        };
+                    }
+                }
+            }
+
+            if retired.is_retired() {
+                restore_guard.restore_now().await;
+                drop(claim_guard);
+                return None;
+            }
+
+            enum CloseMainGate {
+                CallerClosed,
+                Rerun,
+                Aborted(String),
+                Reserved {
+                    reservation: Option<last_window::CloseReservation>,
+                    barrier: Option<crate::close_preflight::DestroyBarrierRegistration>,
+                },
+            }
+
+            let app_gate = app.clone();
+            let state_gate = Arc::clone(&state);
+            let label_gate = label.clone();
+            let op_id = claim_guard.as_ref().map(|c| c.op_id());
+            let expected_claimed = preflight_outcome
+                .as_ref()
+                .map(|o| o.expected_claimed.clone())
+                .unwrap_or_default();
+            let expected_target = preflight_outcome
+                .as_ref()
+                .map_or(ExpectedNativeTarget::Absent, |o| o.expected_target);
+            let prepared_for_gate = preflight_outcome.as_ref().and_then(|o| o.prepared.clone());
+            let backstop_deadline = preflight_outcome
+                .as_ref()
+                .and_then(|o| o.backstop_commit_deadline);
+            let keep_promised = preflight_outcome.as_ref().is_some_and(|o| o.keep_promised)
+                || policy == CloseOpPolicy::ForceDrainOnly;
+            let retired_gate = retired.clone();
+
+            let expected_claimed_gate = expected_claimed.clone();
+            let gate_step = match app
+                .on_main(move || {
+                    let retired_now = retired_gate.is_retired();
+                    if retired_now {
                         if let Some(p) = prepared_for_gate.as_ref() {
                             crate::dispatch_resume_and_restore_host(
                                 &app_gate,
                                 std::slice::from_ref(p),
                             );
                         }
-                        return (reply, CloseMainGate::Aborted(err));
+                        return CloseMainGate::CallerClosed;
                     }
+                    if let Err(change) = crate::verify_native_target_on_main(
+                        &app_gate,
+                        &state_gate,
+                        &label_gate,
+                        op_id,
+                        expected_target,
+                        &expected_claimed_gate,
+                    ) {
+                        if let Some(p) = prepared_for_gate.as_ref() {
+                            crate::dispatch_resume_and_restore_host(
+                                &app_gate,
+                                std::slice::from_ref(p),
+                            );
+                        }
+                        return match change {
+                            TargetChange::NewlyPresent => CloseMainGate::Rerun,
+                            TargetChange::IdentityChanged => CloseMainGate::Aborted(
+                                "window changed during close preflight".to_string(),
+                            ),
+                        };
+                    }
+                    if let Some(p) = prepared_for_gate.as_ref() {
+                        if crate::close_preflight::verify_commit_gate(
+                            std::slice::from_ref(p),
+                            retired_now,
+                            None,
+                            backstop_deadline,
+                            std::time::Instant::now(),
+                        )
+                        .is_err()
+                        {
+                            crate::dispatch_resume_and_restore_host(
+                                &app_gate,
+                                std::slice::from_ref(p),
+                            );
+                            return CloseMainGate::Aborted(
+                                "window changed during close preflight".to_string(),
+                            );
+                        }
+                    }
+                    if mode == ClosePreflightMode::Interactive
+                        && initial_transfer == ActiveTransferKind::None
+                        && crate::active_transfer_kind_for_window(&state_gate, &label_gate)
+                            != ActiveTransferKind::None
+                    {
+                        if let Some(p) = prepared_for_gate.as_ref() {
+                            crate::dispatch_resume_and_restore_host(
+                                &app_gate,
+                                std::slice::from_ref(p),
+                            );
+                        }
+                        return CloseMainGate::Rerun;
+                    }
+                    let reservation = if expected_target != ExpectedNativeTarget::Absent {
+                        match app_gate.last_window_reserve(&state_gate, &label_gate, Gesture::Close)
+                        {
+                            Ok((_, res)) => Some(res),
+                            Err(err) => {
+                                if let Some(p) = prepared_for_gate.as_ref() {
+                                    crate::dispatch_resume_and_restore_host(
+                                        &app_gate,
+                                        std::slice::from_ref(p),
+                                    );
+                                }
+                                return CloseMainGate::Aborted(err);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if keep_promised {
+                        state_gate.close_preflight.webview2.note_keep_promised();
+                    }
+                    let barrier = if expected_target != ExpectedNativeTarget::Absent {
+                        Some(
+                            state_gate
+                                .close_preflight
+                                .destroy_barriers
+                                .register(vec![label_gate.clone()]),
+                        )
+                    } else {
+                        None
+                    };
+                    CloseMainGate::Reserved {
+                        reservation,
+                        barrier,
+                    }
+                })
+                .await
+            {
+                Ok(step) => step,
+                Err(err) => {
+                    restore_guard.restore_now().await;
+                    drop(claim_guard);
+                    tracing::warn!(%err, "scheduling close gate failed");
+                    return Some(Err(err));
                 }
-            } else {
-                None
             };
-            if keep_promised {
-                state_gate.close_preflight.webview2.note_keep_promised();
-            }
-            let barrier = if app_gate.probe_window(&label_gate).is_some() {
-                Some(
-                    state_gate
-                        .close_preflight
-                        .destroy_barriers
-                        .register(vec![label_gate.clone()]),
-                )
-            } else {
-                None
-            };
-            (
-                reply,
+
+            match gate_step {
+                CloseMainGate::CallerClosed => {
+                    restore_guard.disarm();
+                    drop(claim_guard);
+                    return None;
+                }
+                CloseMainGate::Rerun => {
+                    restore_guard.disarm();
+                    drop(claim_guard);
+                    continue;
+                }
+                CloseMainGate::Aborted(err) => {
+                    restore_guard.disarm();
+                    drop(claim_guard);
+                    return Some(Err(err));
+                }
                 CloseMainGate::Reserved {
                     reservation,
                     barrier,
-                },
-            )
-        })
-        .await
-    {
-        Ok((r, step)) => {
-            reply = r;
-            step
-        }
-        Err(err) => {
-            if let Some(p) = preflight_outcome.as_ref().and_then(|o| o.prepared.as_ref()) {
-                crate::dispatch_resume_and_restore_on_main(&app, std::slice::from_ref(p)).await;
-            }
-            drop(claim_guard);
-            tracing::warn!(%err, "scheduling close gate failed");
-            return;
-        }
-    };
-
-    let (mut reservation, barrier) = match gate_step {
-        CloseMainGate::CallerClosed => {
-            drop(claim_guard);
-            return;
-        }
-        CloseMainGate::Aborted(err) => {
-            drop(claim_guard);
-            let _ = reply.send(Err(err));
-            return;
-        }
-        CloseMainGate::Reserved {
-            reservation,
-            barrier,
-        } => (reservation, barrier),
-    };
-
-    // Execute authoritative discard according to owner and policy.
-    let author_outcome: Result<CloseOutcome, String> = match target.owner {
-        WindowOwner::Local => {
-            let discard_policy = match policy {
-                CloseOpPolicy::InteractiveCheckTerminals => DiscardPolicy::RequireNoLiveTerminals,
-                CloseOpPolicy::InteractiveAllowTerminals | CloseOpPolicy::ForceDrainOnly => {
-                    DiscardPolicy::AllowLiveTerminals
+                } => {
+                    committed_gate = Some((
+                        claim_guard,
+                        preflight_outcome,
+                        restore_guard,
+                        expected_target,
+                        expected_claimed,
+                        keep_promised,
+                        reservation,
+                        barrier,
+                    ));
+                    break;
                 }
-            };
-            match state
-                .embedded()
-                .ok_or_else(|| "embedded local server is unavailable".to_string())
-                .and_then(|embedded| embedded.discard_window_with_policy(&bare_id, discard_policy))
-            {
-                Ok(DiscardWindowOutcome::Discarded) => Ok(CloseOutcome::Removed),
-                Ok(DiscardWindowOutcome::NotFound) => Ok(CloseOutcome::NotFound),
-                Ok(DiscardWindowOutcome::HasLiveTerminals(n)) => Err(format!(
-                    "window {bare_id} has {n} live terminal session(s); re-run with --force to remove them"
-                )),
-                Err(err) => Err(err),
             }
         }
-        WindowOwner::Devserver(_) => {
-            let remote = remote_target
-                .as_ref()
-                .expect("remote close target captured before preflight");
-            app.discard_remote_window(&state, remote, policy).await
-        }
-        WindowOwner::ControlTerminal(_) => unreachable!("handled above"),
-    };
 
-    let authoritative = match author_outcome {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            if let Some(p) = preflight_outcome.as_ref().and_then(|o| o.prepared.as_ref()) {
-                crate::dispatch_resume_and_restore_on_main(&app, std::slice::from_ref(p)).await;
-            }
-            drop(reservation);
-            drop(claim_guard);
-            let _ = reply.send(Err(err));
-            return;
-        }
-    };
+        let Some((
+            claim_guard,
+            preflight_outcome,
+            mut restore_guard,
+            expected_target,
+            expected_claimed,
+            keep_promised,
+            mut reservation,
+            barrier,
+        )) = committed_gate
+        else {
+            return Some(Err("close preflight could not settle".to_string()));
+        };
 
-    // Authoritative discard succeeded: close native surface.
-    let app_close = app.clone();
-    let state_close = Arc::clone(&state);
-    let label_close = label.clone();
-    let prepared_close = preflight_outcome.as_ref().and_then(|o| o.prepared.clone());
-    let closed_native = app
-        .on_main(move || {
-            if let Some(p) = prepared_close.as_ref() {
-                crate::emit_commit_point_on_main(&app_close, std::slice::from_ref(p));
+        // Execute authoritative discard according to owner and policy.
+        let author_outcome: Result<CloseOutcome, String> = match target.owner {
+            WindowOwner::Local => {
+                let discard_policy = match policy {
+                    CloseOpPolicy::InteractiveCheckTerminals => {
+                        DiscardPolicy::RequireNoLiveTerminals
+                    }
+                    CloseOpPolicy::InteractiveAllowTerminals | CloseOpPolicy::ForceDrainOnly => {
+                        DiscardPolicy::AllowLiveTerminals
+                    }
+                };
+                match state
+                    .embedded()
+                    .ok_or_else(|| "embedded local server is unavailable".to_string())
+                    .and_then(|embedded| {
+                        embedded.discard_window_with_policy(&bare_id, discard_policy)
+                    }) {
+                    Ok(DiscardWindowOutcome::Discarded) => Ok(CloseOutcome::Removed),
+                    Ok(DiscardWindowOutcome::NotFound) => Ok(CloseOutcome::NotFound),
+                    Ok(DiscardWindowOutcome::HasLiveTerminals(n)) => Err(format!(
+                        "window {bare_id} has {n} live terminal session(s); re-run with --force to remove them"
+                    )),
+                    Err(err) => Err(err),
+                }
             }
-            if app_close.probe_window(&label_close).is_some() {
+            WindowOwner::Devserver(_) => {
+                let remote = remote_target
+                    .as_ref()
+                    .expect("remote close target captured before preflight");
+                app.discard_remote_window(&state, remote, policy).await
+            }
+            WindowOwner::ControlTerminal(_) => unreachable!("handled above"),
+        };
+
+        let authoritative = match author_outcome {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                restore_guard.restore_now().await;
+                drop(reservation);
+                drop(claim_guard);
+                return Some(Err(err));
+            }
+        };
+
+        // Authoritative discard succeeded: disarm abort restore and close only
+        // the exact verified native surface that was preflighted.
+        restore_guard.disarm();
+        let app_close = app.clone();
+        let state_close = Arc::clone(&state);
+        let label_close = label.clone();
+        let prepared_close = preflight_outcome.as_ref().and_then(|o| o.prepared.clone());
+        let op_id_close = claim_guard.as_ref().map(|c| c.op_id());
+        let closed_native = app
+            .on_main(move || {
+                if expected_target == ExpectedNativeTarget::Absent {
+                    return Ok(false);
+                }
+                if crate::verify_native_target_on_main(
+                    &app_close,
+                    &state_close,
+                    &label_close,
+                    op_id_close,
+                    expected_target,
+                    &expected_claimed,
+                )
+                .is_err()
+                {
+                    return Ok(false);
+                }
+                if let Some(p) = prepared_close.as_ref() {
+                    crate::emit_commit_point_on_main(&app_close, std::slice::from_ref(p));
+                }
                 if keep_promised {
                     state_close
                         .close_preflight
@@ -1402,44 +1624,43 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
                 } else {
                     app_close.destroy_window(&label_close).map(|()| true)
                 }
-            } else {
-                Ok(false)
-            }
-        })
-        .await
-        .and_then(|inner| inner);
+            })
+            .await
+            .and_then(|inner| inner);
 
-    if matches!(closed_native, Ok(true)) {
-        if let Some(res) = reservation.as_mut() {
-            res.commit_awaiting_destroy();
-        }
-        if let Some(barrier) = barrier.as_ref() {
-            if keep_promised {
-                crate::await_destroy_barrier_with_fallback(
-                    &app,
-                    barrier,
-                    std::slice::from_ref(&label),
-                )
-                .await;
+        if matches!(closed_native, Ok(true)) {
+            if let Some(res) = reservation.as_mut() {
+                res.commit_awaiting_destroy();
+            }
+            if let Some(barrier) = barrier.as_ref() {
+                if keep_promised {
+                    crate::await_destroy_barrier_with_fallback(
+                        &app,
+                        barrier,
+                        std::slice::from_ref(&label),
+                    )
+                    .await;
+                }
             }
         }
-    }
-    drop(reservation);
-    drop(claim_guard);
+        drop(reservation);
+        drop(claim_guard);
 
-    let is_local_owner = matches!(target.owner, WindowOwner::Local);
-    let final_result = closed_native.map(|destroyed| match authoritative {
-        CloseOutcome::Removed => CloseOutcome::Removed,
-        CloseOutcome::Closed => CloseOutcome::Closed,
-        CloseOutcome::NotFound => {
-            if is_local_owner && destroyed {
-                CloseOutcome::Closed
-            } else {
-                CloseOutcome::NotFound
+        let is_local_owner = matches!(target.owner, WindowOwner::Local);
+        let final_result = closed_native.map(|destroyed| match authoritative {
+            CloseOutcome::Removed => CloseOutcome::Removed,
+            CloseOutcome::Closed => CloseOutcome::Closed,
+            CloseOutcome::NotFound => {
+                if is_local_owner && destroyed {
+                    CloseOutcome::Closed
+                } else {
+                    CloseOutcome::NotFound
+                }
             }
-        }
-    });
-    let _ = reply.send(final_result);
+        });
+        Some(final_result)
+    })
+    .await;
 }
 
 /// The last shown window guard for a removal of window `id` (`cs window rm`,

@@ -735,6 +735,11 @@ impl WatcherViewState {
         std::mem::take(&mut self.requests.lock().unwrap().reconcile)
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_reconcile_request(&self) -> bool {
+        self.requests.lock().unwrap().reconcile
+    }
+
     pub(crate) fn with_pending_deletes(pending_deletes: Arc<PendingDeleteState>) -> Self {
         Self::with_pending(pending_deletes, Arc::new(PendingHideState::default()))
     }

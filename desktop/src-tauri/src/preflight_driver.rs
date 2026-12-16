@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
 use crate::close_preflight::{
-    self, ClosePreflightEventDetail, ClosePreflightFinalizeDetail, MultiWindowPromptSummary,
-    ShutdownTargetAction,
+    self, ActiveTransferKind, ClosePreflightEventDetail, ClosePreflightFinalizeDetail,
+    MultiWindowPromptSummary, ShutdownTargetAction,
 };
 use crate::gateway;
 use crate::last_window;
@@ -75,6 +75,10 @@ pub(crate) trait PreflightPageHost: Send + Sync + Clone + 'static {
         f: impl FnOnce() -> T + Send + 'static,
     ) -> impl Future<Output = Result<T, String>> + Send;
 
+    /// Best-effort synchronous main-thread scheduling used by RAII drop paths
+    /// that cannot await a round-trip.
+    fn schedule_on_main(&self, f: impl FnOnce() + Send + 'static);
+
     fn probe_window(&self, label: &str) -> Option<WindowProbe>;
 
     fn list_window_labels(&self) -> Vec<String>;
@@ -99,6 +103,7 @@ pub(crate) trait PreflightPageHost: Send + Sync + Clone + 'static {
         title: &str,
         window_title: &str,
         reason: &str,
+        active_transfer: ActiveTransferKind,
         confirm_label: &str,
     ) -> impl Future<Output = UnconfirmedCloseChoice> + Send;
 
@@ -213,6 +218,10 @@ impl PreflightPageHost for tauri::AppHandle {
         crate::window_ops::on_main(self, f)
     }
 
+    fn schedule_on_main(&self, f: impl FnOnce() + Send + 'static) {
+        let _ = self.run_on_main_thread(f);
+    }
+
     fn probe_window(&self, label: &str) -> Option<WindowProbe> {
         let window = self.get_webview_window(label)?;
         let page = serve::read_page(self, label);
@@ -271,6 +280,7 @@ impl PreflightPageHost for tauri::AppHandle {
         title: &str,
         window_title: &str,
         reason: &str,
+        active_transfer: ActiveTransferKind,
         confirm_label: &str,
     ) -> impl Future<Output = UnconfirmedCloseChoice> + Send {
         let app = self.clone();
@@ -287,6 +297,7 @@ impl PreflightPageHost for tauri::AppHandle {
                     &title,
                     &window_title,
                     &reason,
+                    active_transfer,
                     &confirm_label,
                 )
             })
@@ -593,6 +604,10 @@ impl<R: tauri::Runtime> PreflightPageHost for TauriReloadHost<R> {
         }
     }
 
+    fn schedule_on_main(&self, f: impl FnOnce() + Send + 'static) {
+        let _ = self.app.run_on_main_thread(f);
+    }
+
     fn probe_window(&self, label: &str) -> Option<WindowProbe> {
         let window = self.app.get_webview_window(label)?;
         let page = serve::read_page(&self.app, label);
@@ -654,6 +669,7 @@ impl<R: tauri::Runtime> PreflightPageHost for TauriReloadHost<R> {
         title: &str,
         window_title: &str,
         reason: &str,
+        active_transfer: ActiveTransferKind,
         confirm_label: &str,
     ) -> impl Future<Output = UnconfirmedCloseChoice> + Send {
         let title = title.to_string();
@@ -667,6 +683,7 @@ impl<R: tauri::Runtime> PreflightPageHost for TauriReloadHost<R> {
                     &title,
                     &window_title,
                     &reason,
+                    active_transfer,
                     &confirm_label,
                 )
             })
@@ -734,9 +751,9 @@ pub(crate) mod test_driver {
 
     use super::{DesktopActionHost, HostNotice, PreflightPageHost, RemoteCloseTarget, WindowProbe};
     use crate::close_preflight::{
-        self, ClosePreflightEventDetail, ClosePreflightFinalizeDetail, ClosePreflightFinalized,
-        ClosePreflightReport, FinalizeAction, FinalizeStatus, MultiWindowPromptSummary,
-        ShutdownTargetAction, CLOSE_PREFLIGHT_PROTOCOL_VERSION,
+        self, ActiveTransferKind, ClosePreflightEventDetail, ClosePreflightFinalizeDetail,
+        ClosePreflightFinalized, ClosePreflightReport, FinalizeAction, FinalizeStatus,
+        MultiWindowPromptSummary, ShutdownTargetAction, CLOSE_PREFLIGHT_PROTOCOL_VERSION,
     };
     use crate::gateway;
     use crate::last_window;
@@ -791,6 +808,16 @@ pub(crate) mod test_driver {
     type OnMainHook = Arc<dyn Fn(&ScriptedDesktopDriver, usize) + Send + Sync>;
     type TmuxDetachHook =
         Arc<dyn Fn(&AppState, &str, &str, Option<(&str, u64)>) -> Result<(), String> + Send + Sync>;
+    type RemoteDiscardHook = Arc<
+        dyn Fn(
+                &ScriptedDesktopDriver,
+                &AppState,
+                &RemoteCloseTarget,
+                chan_server::CloseOpPolicy,
+            ) -> Result<chan_server::CloseOutcome, String>
+            + Send
+            + Sync,
+    >;
 
     struct ScriptedDriverInner {
         state: Arc<AppState>,
@@ -799,6 +826,7 @@ pub(crate) mod test_driver {
         on_finalize: Mutex<Option<FinalizeHandler>>,
         single_prompt_choices: Mutex<VecDeque<UnconfirmedCloseChoice>>,
         single_prompt_hook: Mutex<Option<SinglePromptHandler>>,
+        single_prompt_bodies: Mutex<Vec<(String, String, String)>>,
         multi_prompt_choices: Mutex<VecDeque<UnconfirmedCloseChoice>>,
         multi_prompt_hook: Mutex<Option<MultiPromptHandler>>,
         confirm_choices: Mutex<VecDeque<bool>>,
@@ -806,6 +834,7 @@ pub(crate) mod test_driver {
         on_main_hook: Mutex<Option<OnMainHook>>,
         on_main_fail_at: Mutex<Option<usize>>,
         tmux_detach_hook: Mutex<Option<TmuxDetachHook>>,
+        remote_discard_hook: Mutex<Option<RemoteDiscardHook>>,
         on_main_calls: AtomicUsize,
         dispatched_preflight: Mutex<Vec<(String, ClosePreflightEventDetail)>>,
         dispatched_finalize: Mutex<Vec<(String, ClosePreflightFinalizeDetail)>>,
@@ -852,6 +881,7 @@ pub(crate) mod test_driver {
                     on_finalize: Mutex::new(None),
                     single_prompt_choices: Mutex::new(VecDeque::new()),
                     single_prompt_hook: Mutex::new(None),
+                    single_prompt_bodies: Mutex::new(Vec::new()),
                     multi_prompt_choices: Mutex::new(VecDeque::new()),
                     multi_prompt_hook: Mutex::new(None),
                     confirm_choices: Mutex::new(VecDeque::new()),
@@ -859,6 +889,7 @@ pub(crate) mod test_driver {
                     on_main_hook: Mutex::new(None),
                     on_main_fail_at: Mutex::new(None),
                     tmux_detach_hook: Mutex::new(None),
+                    remote_discard_hook: Mutex::new(None),
                     on_main_calls: AtomicUsize::new(0),
                     dispatched_preflight: Mutex::new(Vec::new()),
                     dispatched_finalize: Mutex::new(Vec::new()),
@@ -1094,6 +1125,67 @@ pub(crate) mod test_driver {
             *self.inner.tmux_detach_hook.lock().unwrap() = Some(Arc::new(hook));
         }
 
+        pub(crate) fn set_remote_discard_hook<F>(&self, hook: F)
+        where
+            F: Fn(
+                    &ScriptedDesktopDriver,
+                    &AppState,
+                    &RemoteCloseTarget,
+                    chan_server::CloseOpPolicy,
+                ) -> Result<chan_server::CloseOutcome, String>
+                + Send
+                + Sync
+                + 'static,
+        {
+            *self.inner.remote_discard_hook.lock().unwrap() = Some(Arc::new(hook));
+        }
+
+        /// Simulate native window destruction and replacement with a new
+        /// incarnation and optional fresh document registration.
+        pub(crate) fn replace_window(
+            &self,
+            label: &str,
+            title: impl Into<String>,
+            document_id: Option<&str>,
+        ) -> u64 {
+            self.remove_window_and_notify_destroyed(label);
+            let inc = self.add_window(ScriptedWindow::new(label, title));
+            if let Some(doc) = document_id {
+                self.inner
+                    .state
+                    .close_preflight
+                    .registry
+                    .register_page(label, doc.to_string(), CLOSE_PREFLIGHT_PROTOCOL_VERSION)
+                    .expect("register replacement window");
+            }
+            inc
+        }
+
+        pub(crate) fn single_prompt_bodies(&self) -> Vec<(String, String, String)> {
+            self.inner.single_prompt_bodies.lock().unwrap().clone()
+        }
+
+        pub(crate) fn buried_labels(&self) -> Vec<String> {
+            self.inner.buried_labels.lock().unwrap().clone()
+        }
+
+        pub(crate) fn hidden_in_place(&self) -> Vec<String> {
+            self.inner.hidden_in_place.lock().unwrap().clone()
+        }
+
+        pub(crate) fn warnings(&self) -> Vec<(String, String)> {
+            self.inner.warnings.lock().unwrap().clone()
+        }
+
+        pub(crate) fn is_window_visible(&self, label: &str) -> Option<bool> {
+            self.inner
+                .windows
+                .lock()
+                .unwrap()
+                .get(label)
+                .map(|w| w.visible)
+        }
+
         pub(crate) fn dispatched_preflight(&self) -> Vec<(String, ClosePreflightEventDetail)> {
             self.inner.dispatched_preflight.lock().unwrap().clone()
         }
@@ -1216,6 +1308,10 @@ pub(crate) mod test_driver {
             }
         }
 
+        fn schedule_on_main(&self, f: impl FnOnce() + Send + 'static) {
+            f();
+        }
+
         fn probe_window(&self, label: &str) -> Option<WindowProbe> {
             self.inner
                 .windows
@@ -1293,12 +1389,23 @@ pub(crate) mod test_driver {
         fn prompt_single_window_unverified(
             &self,
             _parent_label: Option<&str>,
-            _title: &str,
+            title: &str,
             window_title: &str,
             reason: &str,
-            _confirm_label: &str,
+            active_transfer: ActiveTransferKind,
+            confirm_label: &str,
         ) -> impl Future<Output = UnconfirmedCloseChoice> + Send {
             let driver = self.clone();
+            let body = close_preflight::format_single_window_unverified_prompt(
+                window_title,
+                reason,
+                active_transfer,
+            );
+            self.inner.single_prompt_bodies.lock().unwrap().push((
+                title.to_string(),
+                body,
+                confirm_label.to_string(),
+            ));
             let window_title = window_title.to_string();
             let reason = reason.to_string();
             async move {
@@ -1464,6 +1571,9 @@ pub(crate) mod test_driver {
                 if let Some(view) = state.local_watcher_view() {
                     view.bury(label);
                 }
+                crate::persist_window_hidden(state, label, true);
+            } else if label.starts_with("control-terminal-") {
+                crate::persist_window_hidden(state, label, true);
             }
         }
 
@@ -1558,7 +1668,16 @@ pub(crate) mod test_driver {
                 target.conn_gen,
                 policy,
             ));
-            crate::discard_devserver_window_exact(state, target, policy)
+            let hook = self.inner.remote_discard_hook.lock().unwrap().clone();
+            let driver = self.clone();
+            let target_owned = target.clone();
+            async move {
+                if let Some(hook) = hook {
+                    hook(&driver, state, &target_owned, policy)
+                } else {
+                    crate::discard_devserver_window_exact(state, &target_owned, policy).await
+                }
+            }
         }
 
         fn tmux_detach_rpc(

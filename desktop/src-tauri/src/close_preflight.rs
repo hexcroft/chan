@@ -2143,10 +2143,22 @@ impl MultiWindowPromptSummary {
 }
 
 /// Format the unknown-existence fallback prompt for a single unverified window.
-pub(crate) fn format_single_window_unverified_prompt(window_title: &str, reason: &str) -> String {
-    format!(
+/// When a local active file transfer is in progress, the single fallback prompt
+/// names both the transfer that will be cancelled and the unverified edits.
+pub(crate) fn format_single_window_unverified_prompt(
+    window_title: &str,
+    reason: &str,
+    active_transfer: ActiveTransferKind,
+) -> String {
+    let edits = format!(
         "Cannot verify whether {window_title} has unsaved edits ({reason}). If this window saved a device copy, it could not be removed automatically."
-    )
+    );
+    match active_transfer {
+        ActiveTransferKind::Local => format!(
+            "\"{window_title}\" has an active file transfer in progress that will be cancelled if you continue.\n\n{edits}"
+        ),
+        ActiveTransferKind::None | ActiveTransferKind::Remote => edits,
+    }
 }
 
 /// Present the native multi-window unconfirmed-edits dialog.
@@ -2173,10 +2185,30 @@ pub(crate) fn prompt_single_window_unverified(
     title: &str,
     window_title: &str,
     reason: &str,
+    active_transfer: ActiveTransferKind,
     confirm_label: &str,
 ) -> crate::native_dialog::UnconfirmedCloseChoice {
-    let body = format_single_window_unverified_prompt(window_title, reason);
+    let body = format_single_window_unverified_prompt(window_title, reason, active_transfer);
     crate::native_dialog::quit_unconfirmed_edits(parent, title, &body, false, confirm_label)
+}
+
+/// Expected native window presence and identity captured at admission before
+/// preflight so commit turns reject newly opened or replaced windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpectedNativeTarget {
+    Absent,
+    Present {
+        native_incarnation: u64,
+        started_gen: u64,
+    },
+}
+
+/// Mismatch detected when re-verifying expected native target identity on the
+/// UI thread immediately before mutating a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetChange {
+    NewlyPresent,
+    IdentityChanged,
 }
 
 // ---------------------------------------------------------------------------
@@ -2444,6 +2476,9 @@ impl ConnectionAdmissionInner {
         if self.devserver_epoch(devserver_id) != fence.epoch {
             return false;
         }
+        if self.connecting_tokens.get(devserver_id).copied() != Some(fence.token) {
+            return false;
+        }
         if let Some(gw_id) = gateway_id {
             if fence.gateway_epoch != Some(self.gateway_epoch(gw_id)) {
                 return false;
@@ -2566,6 +2601,7 @@ impl ConnectionAdmission {
 
     /// Start a devserver connect attempt, rejecting if the devserver or its
     /// owning gateway is sealed and returning the epoch/token fence.
+    #[cfg(test)]
     pub(crate) fn begin_devserver_connect(
         &self,
         devserver_id: &str,
@@ -2591,6 +2627,39 @@ impl ConnectionAdmission {
         })
     }
 
+    /// Atomically admit a devserver connect attempt and mark `devserver_id` in
+    /// `connecting_set` under strict `connection_admission -> devserver_connecting`
+    /// lock order. Returns `Ok(None)` when another connect is already in flight.
+    pub(crate) fn begin_devserver_connect_atomic(
+        &self,
+        devserver_id: &str,
+        gateway_id: Option<&str>,
+        connecting_set: &Mutex<HashSet<String>>,
+    ) -> Result<Option<ConnectFence>, String> {
+        let mut inner = lock_or_recover(&self.inner);
+        if inner.is_sealed(Some(devserver_id), gateway_id) {
+            return Err(format!(
+                "devserver {devserver_id} is closing or disconnecting"
+            ));
+        }
+        let mut connecting = lock_or_recover(connecting_set);
+        if !connecting.insert(devserver_id.to_string()) {
+            return Ok(None);
+        }
+        let epoch = inner.devserver_epoch(devserver_id);
+        let gateway_epoch = gateway_id.map(|gw| inner.gateway_epoch(gw));
+        inner.next_token = inner.next_token.saturating_add(1);
+        let token = inner.next_token;
+        inner
+            .connecting_tokens
+            .insert(devserver_id.to_string(), token);
+        Ok(Some(ConnectFence {
+            epoch,
+            gateway_epoch,
+            token,
+        }))
+    }
+
     /// Start a gateway connect attempt, rejecting if sealed and returning the
     /// current gateway epoch.
     pub(crate) fn begin_gateway_connect(&self, gateway_id: &str) -> Result<u64, String> {
@@ -2602,6 +2671,7 @@ impl ConnectionAdmission {
     }
 
     /// Check whether `devserver_id` is still at `expected_epoch`.
+    #[cfg(test)]
     pub(crate) fn is_devserver_epoch_current(
         &self,
         devserver_id: &str,
@@ -2740,10 +2810,30 @@ impl ConnectionAdmission {
 
     /// Clear `devserver_id`'s connecting token ONLY if it still equals `token`,
     /// preventing a failed older connect from clearing a newer attempt's flag.
+    #[cfg(test)]
     pub(crate) fn clear_connecting_if_token(&self, devserver_id: &str, token: u64) -> bool {
         let mut inner = lock_or_recover(&self.inner);
         if inner.connecting_tokens.get(devserver_id).copied() == Some(token) {
             inner.connecting_tokens.remove(devserver_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically clear `devserver_id`'s connecting token and remove it from
+    /// `connecting_set` iff the active token still matches `token`, under strict
+    /// `connection_admission -> devserver_connecting` lock order.
+    pub(crate) fn clear_connecting_atomic(
+        &self,
+        devserver_id: &str,
+        token: u64,
+        connecting_set: &Mutex<HashSet<String>>,
+    ) -> bool {
+        let mut inner = lock_or_recover(&self.inner);
+        if inner.connecting_tokens.get(devserver_id).copied() == Some(token) {
+            inner.connecting_tokens.remove(devserver_id);
+            lock_or_recover(connecting_set).remove(devserver_id);
             true
         } else {
             false
@@ -4964,11 +5054,22 @@ mod tests {
             "Could not verify whether Remote Box, Legacy Box have unsaved edits; if those windows hold device copies, those copies could not be removed automatically."
         ));
 
-        let single = format_single_window_unverified_prompt("Notes", "page did not respond");
+        let single = format_single_window_unverified_prompt(
+            "Notes",
+            "page did not respond",
+            ActiveTransferKind::None,
+        );
         assert_eq!(
             single,
             "Cannot verify whether Notes has unsaved edits (page did not respond). If this window saved a device copy, it could not be removed automatically."
         );
+        let single_transfer = format_single_window_unverified_prompt(
+            "Notes",
+            "page did not respond",
+            ActiveTransferKind::Local,
+        );
+        assert!(single_transfer.contains("active file transfer in progress"));
+        assert!(single_transfer.contains("Cannot verify whether Notes has unsaved edits"));
     }
 
     #[tokio::test]
@@ -5066,5 +5167,45 @@ mod tests {
             unrelated_fence
         ));
         assert!(admission.is_connecting_token_current(unrelated, unrelated_fence.token));
+    }
+
+    #[test]
+    fn same_epoch_dual_connect_token_is_rejected_and_atomic_connect_prevents_overlap() {
+        let admission = ConnectionAdmission::default();
+        let connecting = Mutex::new(HashSet::new());
+
+        let fence_a = admission
+            .begin_devserver_connect_atomic("ds-dup", None, &connecting)
+            .expect("first connect admitted")
+            .expect("first connect gets a fence");
+        assert!(connecting.lock().unwrap().contains("ds-dup"));
+        assert!(admission.is_devserver_fence_current("ds-dup", None, fence_a));
+
+        // Second concurrent connect on the same devserver is atomically no-opped.
+        assert_eq!(
+            admission
+                .begin_devserver_connect_atomic("ds-dup", None, &connecting)
+                .expect("overlap returns Ok(None)"),
+            None
+        );
+
+        // Even if a second token is minted at the exact same epoch (epoch == 0),
+        // `fence_matches` rejects the older token and refuses stale clearing.
+        let fence_b = admission
+            .begin_devserver_connect("ds-dup", None)
+            .expect("second token at same epoch");
+        assert_eq!(fence_a.epoch, fence_b.epoch);
+        assert_ne!(fence_a.token, fence_b.token);
+        assert!(!admission.is_devserver_fence_current("ds-dup", None, fence_a));
+        assert!(admission
+            .with_devserver_fence_locked("ds-dup", None, fence_a, || true)
+            .is_none());
+        assert!(!admission.clear_connecting_atomic("ds-dup", fence_a.token, &connecting));
+        assert!(connecting.lock().unwrap().contains("ds-dup"));
+
+        assert!(admission.is_devserver_fence_current("ds-dup", None, fence_b));
+        assert!(admission.clear_connecting_atomic("ds-dup", fence_b.token, &connecting));
+        assert!(!connecting.lock().unwrap().contains("ds-dup"));
+        assert!(!admission.is_devserver_fence_current("ds-dup", None, fence_b));
     }
 }

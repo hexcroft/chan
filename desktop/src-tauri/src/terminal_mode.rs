@@ -541,6 +541,7 @@ async fn prompt_unverified_terminal_exec(
             "Close Terminal?",
             &window_title,
             &reason,
+            crate::close_preflight::ActiveTransferKind::None,
             "Close without these edits",
         )
     })
