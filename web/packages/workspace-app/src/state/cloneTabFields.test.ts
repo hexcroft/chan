@@ -102,6 +102,7 @@ function loadedFileTab(): FileTab {
     kind: "file",
     fileKind: "document",
     id: "file-loaded",
+    tabLifetimeId: "lifetime-loaded",
     path: "notes/loaded.md",
     content: "body",
     saved: "body",

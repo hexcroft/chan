@@ -14,6 +14,7 @@ import FileEditorTab from "./FileEditorTab.svelte";
 import { api } from "../api/client";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
+import { newUuid } from "../state/ids";
 import { dismissStatus, refreshWorkspace } from "../state/store.svelte";
 import { layout, reloadTabFromDisk, type FileTab, type LeafNode } from "../state/tabs.svelte";
 
@@ -81,6 +82,7 @@ function missingTab(content: string, saved: string): FileTab {
     kind: "file",
     fileKind: "document",
     id: "gone-tab",
+    tabLifetimeId: newUuid(),
     path: GONE,
     content,
     saved,

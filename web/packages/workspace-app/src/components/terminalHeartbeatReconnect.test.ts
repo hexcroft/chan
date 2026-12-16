@@ -22,6 +22,7 @@ import {
   WS_RECONNECT_BACKOFF_MAX_MS,
 } from "../api/transport";
 import { acquireDocSession, resetDocSyncForTests } from "../state/docSync.svelte";
+import { newUuid } from "../state/ids";
 import { acquireSceneSession, resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { ui } from "../state/store.svelte";
 import { WAKE_PROBE_MS } from "../wakeGap";
@@ -409,6 +410,7 @@ describe("the shared reconnect backoff", () => {
       kind: "file",
       fileKind: mode === "canvas" ? "text" : "document",
       id: `sync-${path}`,
+      tabLifetimeId: newUuid(),
       path,
       content,
       saved: content,

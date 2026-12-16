@@ -16,6 +16,7 @@ import { setSocketFactory } from "../api/transport";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { DOC_FLUSH_TIMEOUT_MS, docSessionFor, resetDocSyncForTests } from "../state/docSync.svelte";
+import { newUuid } from "../state/ids";
 import { refreshWorkspace } from "../state/store.svelte";
 import {
   activeLayout, cancelPaneMode, commitPaneMode, enterPaneMode,
@@ -165,6 +166,7 @@ function makeTab(mode: "source" | "wysiwyg" = "source"): FileTab {
     kind: "file",
     fileKind: "document",
     id: "remount-tab",
+    tabLifetimeId: newUuid(),
     path: PATH,
     content: "hello",
     saved: "hello",

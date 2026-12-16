@@ -88,6 +88,7 @@ import {
   recordCaret,
   rekeyCaret,
 } from "./caretIndex";
+import { newUuid } from "./ids";
 // `uiPathPrompt` lives in store.svelte, which has a TOP-LEVEL side
 // effect (`registerDraftPromotionSink(...)`) that calls back into THIS
 // module. A static `import { uiPathPrompt } from "./store.svelte"`
@@ -403,6 +404,13 @@ export type FileTab = {
   /// "contact" identity surfaces everywhere it matters.
   fileKind: FileKind;
   id: string;
+  /// One id per open life of the tab: an open, a restore from a saved layout
+  /// and a reopen of a closed tab each mint a new one, even where a reopen
+  /// takes the closed tab's `id` back, while a reorder, a move to another
+  /// pane or side, a detach and an editor remount keep it. It keys the tab's
+  /// recovery copy and its close bookkeeping, which belong to one life and
+  /// must not pass to the next. Not persisted: a reload is a new life.
+  tabLifetimeId: string;
   path: string;
   /// In-memory buffer; flushed on save.
   content: string;
@@ -1854,6 +1862,10 @@ function tabForReopen(src: Tab): Tab {
     tab.teamWorkPending = undefined;
   }
   if (tab.kind === "file") {
+    // The reopened tab is a new life even where it takes the closed tab's id
+    // back, so what the closed life's recovery copy and close bookkeeping
+    // were keyed by does not pass to it.
+    tab.tabLifetimeId = newUuid();
     tab.doc = undefined;
     tab.externalChange = undefined;
     // `openedEmpty` is a claim about what a load found on disk. A reopened
@@ -4372,6 +4384,7 @@ export async function openInPane(
     kind: "file",
     fileKind,
     id: id("tab"),
+    tabLifetimeId: newUuid(),
     path,
     content: "",
     saved: "",
@@ -5680,6 +5693,9 @@ const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
   styleToolbarOpen: "carry",
   submitAgent: "carry",
   syntaxHighlight: "carry",
+  // A move, a reorder and Hybrid Nav are the same life of the tab; a reopen
+  // mints a new one in `tabForReopen`.
+  tabLifetimeId: "carry",
   teamWorkPending: "carry",
   terminalActivity: "carry",
   terminalActivityPulsing: "carry",
@@ -10211,6 +10227,8 @@ function restoreFileTabFromSer(sertab: SerTab): FileTab {
     kind: "file",
     fileKind: restoredFileKind,
     id: id("tab"),
+    // A saved layout holds no lifetime: the restored tab is a new life.
+    tabLifetimeId: newUuid(),
     path: restoredPath,
     content: "",
     saved: "",

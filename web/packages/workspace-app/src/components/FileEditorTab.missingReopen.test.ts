@@ -15,6 +15,7 @@ import { api } from "../api/client";
 import { ApiError } from "../api/errors";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
+import { newUuid } from "../state/ids";
 import { dismissStatus, refreshWorkspace, ui, setTransientStatus } from "../state/store.svelte";
 import { layout, openInPane, MISSING_FILE_REOPEN_STATUS, type FileTab, type FileMissingState, type LeafNode } from "../state/tabs.svelte";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
@@ -79,6 +80,7 @@ function missingTab(fileMissing: FileMissingState): FileTab {
     kind: "file",
     fileKind: "document",
     id: "moved-tab",
+    tabLifetimeId: newUuid(),
     path: "notes/moved.md",
     content: "",
     saved: "",
