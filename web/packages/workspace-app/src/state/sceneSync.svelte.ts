@@ -305,7 +305,9 @@ export type SceneCanvasBinding = {
   /// Peer pointers changed; read `peerCursorSnapshot()` and repaint the
   /// collaborators layer.
   collaboratorsChanged(): void;
-  /// Locally-changed elements not yet handed to `pushScene`?
+  /// Anything a push would offer and `pushScene` has not been handed: a
+  /// locally-changed element, an appState key this window changed, or a
+  /// file the authority is not known to hold?
   hasPendingLocal(): boolean;
   /// Hand pending local deltas to `pushScene` now (the maybePush
   /// analogue; called after snapshots and when the save funnel needs
@@ -332,6 +334,12 @@ export type SceneCanvasBinding = {
 // ---- session ---------------------------------------------------------------
 
 const registry = new Map<string, SceneSession>();
+/// Moves whenever a session joins or leaves `registry`, so an effect that
+/// read a tab's answer (`localUnflushed`) runs again for the session that
+/// came or went since. Written from a plain count, so a move made inside an
+/// effect does not make that effect depend on it.
+let registryRevision = $state(0);
+let registryMoves = 0;
 
 /// The paths a resolution's request to the resolve route (a Reload's or an
 /// Overwrite's) is out for, each with the number of such requests. The server
@@ -532,8 +540,8 @@ export class SceneSession {
     return liveFileTabById(this.tabId) ?? this.boundTab;
   }
 
-  private status: DocSyncStatus = "connecting";
-  private ws: WebSocket | null = null;
+  private status: DocSyncStatus = $state("connecting");
+  private ws: WebSocket | null = $state.raw(null);
   private sawFrameOnSocket = false;
   private closedByUs = false;
   private retryStopped = false;
@@ -545,7 +553,7 @@ export class SceneSession {
   private attachTimer: ReturnType<typeof setTimeout> | null = null;
   private releaseTimer: ReturnType<typeof setTimeout> | null = null;
 
-  private binding: SceneCanvasBinding | null = null;
+  private binding: SceneCanvasBinding | null = $state.raw(null);
   /// Whether the canvas bound last has adopted this session's scene, at its
   /// bind's replay or at a snapshot applied since. One bound before the
   /// current socket's snapshot shows the buffer it seeded from until that
@@ -579,7 +587,7 @@ export class SceneSession {
   /// own has landed, a push would be applied after it and handed back by it
   /// as never accepted, and a replay could hand the canvas a push a drop
   /// discarded. Both wait for it.
-  private snapshotSocket: WebSocket | null = null;
+  private snapshotSocket: WebSocket | null = $state.raw(null);
   /// A socket's first snapshot from an authority that names no file time,
   /// kept while the session waits for the `removed` that follows such a
   /// snapshot, and the bound on that wait (`onSnapshot`).
@@ -601,6 +609,13 @@ export class SceneSession {
   /// naming the flush's file time would write over it (`destroy`). A clean
   /// flush or snapshot ends it.
   private handedUnwritten = false;
+  /// Whether a push of this window's changed the scene and the authority has
+  /// not said the file holds it: set by the ack of a push that changed the
+  /// scene, and by a dirty snapshot that settles a push left in doubt, which
+  /// may be among what the authority holds unwritten. Only a flush or a
+  /// snapshot that says the scene is written ends it, and another writer's
+  /// change never sets it (`localUnflushed`).
+  private ownPushUnflushed = $state(false);
   /// The highest version of each element the board has offered, the last
   /// appState it offered since it last took the authority's, and the file
   /// ids it has offered (`noteOffer`).
@@ -655,8 +670,8 @@ export class SceneSession {
   /// save of that path clears it.
   private flushError: string | null = null;
 
-  private pushInFlight = false;
-  private pushOutcomeUnresolved = false;
+  private pushInFlight = $state(false);
+  private pushOutcomeUnresolved = $state(false);
   /// Fallback-settle waiters receive a positive result only after all
   /// queued pushes are acknowledged.
   private pushSettleWaiters: {
@@ -668,7 +683,7 @@ export class SceneSession {
   /// back to the canvas: whether the authority read it is not known. Cleared
   /// by the ack.
   private unacked: QueuedPush | null = null;
-  private queued: QueuedPush | null = null;
+  private queued: QueuedPush | null = $state.raw(null);
   /// Whether a push of this session's was held for a resolution's request
   /// (`resolutionsOut`): one a canvas offered, which stays the canvas's, or
   /// the queued one at its turn, which stays queued. What was held goes when
@@ -686,7 +701,7 @@ export class SceneSession {
   private removedHeld = false;
   /// Elements and files released without a canvas survive until a new
   /// canvas can replay and offer them after the next socket's snapshot.
-  private unboundClaims: QueuedPush | null = null;
+  private unboundClaims: QueuedPush | null = $state.raw(null);
   /// The appState keys this window changed that no authority has confirmed,
   /// each with the value picked, and null with none. A canvas offers
   /// `pushScene` the keys its user changed, and they join the claim whether
@@ -702,7 +717,7 @@ export class SceneSession {
   /// Each offer makes a new object, so a push tells the claim it carried
   /// from a later one by identity. A session starts with the claim its tab's
   /// last session held when it was torn down, if one was handed on.
-  private appStateClaim: WireAppState | null = null;
+  private appStateClaim: WireAppState | null = $state.raw(null);
 
   private cursors = new Map<number, ScenePeerCursor>();
   private cursorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -896,6 +911,30 @@ export class SceneSession {
     return this.binding?.hasPendingLocal() ?? false;
   }
 
+  /// True while this window holds a change of the scene that no file is
+  /// known to hold: a push on the wire or in doubt, one queued, a claim or
+  /// a canvas-less hand-back no authority has confirmed, a push of its own
+  /// that changed the scene and has not been flushed, or a change the board
+  /// has not offered. Unlike `hasUnflushedState`, another writer's unwritten
+  /// change alone answers false.
+  ///
+  /// The board's own term is asked only of an attached session with this
+  /// socket's snapshot. Before that snapshot the board has noted nothing of
+  /// the authority's, so its whole scene reads as its own, and a degraded
+  /// session's classic saves move no mark the board reads; a change of the
+  /// person's there is in the buffer once the board mirrors it.
+  ///
+  /// Every term is reactive but the board's, which reads the library's
+  /// scene: a change there reaches the tab's buffer at the board's next
+  /// mirror, and leaves this term through a push or a snapshot, which move
+  /// the reactive ones.
+  localUnflushed(): boolean {
+    if (this.pushInFlight || this.pushOutcomeUnresolved || !this.nothingClaimed()) return true;
+    if (this.ownPushUnflushed) return true;
+    if (!this.haveSnapshot || this.status !== "attached") return false;
+    return this.binding?.hasPendingLocal() ?? false;
+  }
+
   /// A classic PUT for this tab just landed on disk while the session was
   /// degraded with its channel still up. The authority's scene is now
   /// behind the file, so promoting on the snapshot it already has would
@@ -1041,6 +1080,15 @@ export class SceneSession {
       ...(files !== undefined ? { files } : {}),
     });
     return true;
+  }
+
+  /// The board put a change in its tab's buffer without offering it
+  /// (`holdPendingEdits`), and its serialize timer will offer the same
+  /// parts to `pushScene` later. Those parts are counted now as that offer
+  /// would count them, so the offer finds them noted and counts nothing;
+  /// nothing is claimed, folded into the scene or sent.
+  noteHeldOffer(elements: WireElement[], appState: WireAppState | undefined, files: WireFiles | undefined): void {
+    this.noteOffer(elements, appState, files);
   }
 
   /// The canvas has mirrored its board into the tab's buffer. A mirror that
@@ -1805,7 +1853,7 @@ export class SceneSession {
         // frame that says the push changed nothing, or does not say, leaves
         // the flag as it was: nothing is written after it, and a save held
         // on it would wait out its bound and fall back to the classic PUT.
-        if (f.changed === true) this.serverDirty = true;
+        if (f.changed === true) this.serverDirty = this.ownPushUnflushed = true;
         this.pushInFlight = false;
         // The authority holds the appState its push sent, and the ack is its
         // answer for the claim that appState carried. A claim that a key
@@ -1962,6 +2010,10 @@ export class SceneSession {
     this.shadowFiles = f.files;
     this.snapshotSocket = this.ws;
     this.tab.authorityVersion = f.version;
+    // A push in doubt that a socket's first snapshot settles may have landed
+    // in what the authority holds unwritten; the snapshot cannot tell it from
+    // another writer's change.
+    let pushWasInDoubt = false;
     if (later) {
       for (const push of [this.unacked, this.queued]) {
         if (push === null) continue;
@@ -1985,6 +2037,7 @@ export class SceneSession {
       // one. Hand its elements and files back before dropping them;
       // `applySnapshot` below marks those the authority holds, so only those
       // it lacks are offered again.
+      pushWasInDoubt = this.pushInFlight || this.pushOutcomeUnresolved || this.tab.unresolvedLivePush === true;
       this.releaseUnaccepted();
       this.clearPushInFlight("unresolved");
       this.pushOutcomeUnresolved = this.unboundClaims !== null;
@@ -2000,6 +2053,8 @@ export class SceneSession {
     }
     this.serverDirty = f.dirty;
     this.handedUnwritten = f.dirty;
+    if (!f.dirty) this.ownPushUnflushed = false;
+    else if (pushWasInDoubt) this.ownPushUnflushed = true;
     if (!f.dirty) this.retireUnboundRefusal();
     this.stampMtime(f.mtime_ns ?? null);
     // A conflicted authority's token and size are those of its last flush,
@@ -2118,7 +2173,7 @@ export class SceneSession {
     }
     this.flushError = null;
     this.serverDirty = f.dirty;
-    if (!f.dirty) this.handedUnwritten = false;
+    if (!f.dirty) this.handedUnwritten = this.ownPushUnflushed = false;
     if (f.mtime_ns !== undefined) {
       this.stampMtime(f.mtime_ns);
       noteSavedStat(this.path, f.mtime_ns, f.size);
@@ -2257,6 +2312,7 @@ export class SceneSession {
     this.cursors.clear();
     this.retireUnboundRefusal();
     registry.delete(this.tabId);
+    registryRevision = ++registryMoves;
     setTabDocState(this.tab, null);
   }
 
@@ -2438,6 +2494,7 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
   }
   const session = new SceneSession(tab);
   registry.set(tab.id, session);
+  registryRevision = ++registryMoves;
   return session;
 }
 
@@ -2465,6 +2522,7 @@ export function sceneSyncRosterChanged(): void {
 export function resetSceneSyncForTests(): void {
   for (const s of [...registry.values()]) s.release({ immediate: true });
   registry.clear();
+  registryRevision = ++registryMoves;
   resolutionsOut.clear();
   for (const tabId of [...handedOnClaims.keys()]) takeHandedOnClaim(tabId);
   for (const session of [...releasedAwaitingAnswer.values()]) session.endAnswerWait(true);
@@ -2521,6 +2579,10 @@ registerLiveSessionKind({
   },
   unflushed(tabId: string) {
     return registry.get(tabId)?.hasUnflushedState() ?? false;
+  },
+  localUnflushed(tabId: string) {
+    void registryRevision;
+    return registry.get(tabId)?.localUnflushed() ?? false;
   },
   fallbackSaved(tabId: string) {
     registry.get(tabId)?.healAfterFallbackSave();

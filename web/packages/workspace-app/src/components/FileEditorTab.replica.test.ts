@@ -41,7 +41,7 @@ vi.mock("./Terminals.svelte", () => ({ default: () => {} }));
 /// The board island, replaced by a stand-in that answers the calls
 /// FileEditorTab makes on a board with no live session.
 vi.mock("../editor/ExcalidrawCanvas.svelte", () => ({
-  default: () => ({ focusCanvas() {}, flushPendingEdits() {}, restoreOverScene: () => "not-live" as const }),
+  default: () => ({ focusCanvas() {}, flushPendingEdits() {}, holdPendingEdits() {}, restoreOverScene: () => "not-live" as const }),
 }));
 
 vi.mock("../state/tabs.svelte", async (importOriginal) => {

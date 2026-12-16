@@ -10,6 +10,9 @@
 // serde pins in crates/chan-server/src/routes/doc.rs (d117edb2).
 
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
+import { flushSync } from "svelte";
+// @ts-expect-error Svelte publishes no type for the effect its rune transform compiles to.
+import { effect_root, user_effect } from "svelte/internal/client";
 import { ChangeSet, EditorState, Text } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { history, redo, undo } from "@codemirror/commands";
@@ -47,6 +50,7 @@ import {
   isDocSavePaused,
   isDocUnflushed,
   isDirty,
+  isLocalUnflushed,
   layout,
   overwriteDiskConflict,
   overwriteConflictedTab,
@@ -3903,5 +3907,92 @@ describe("a session follows its tab through a move", () => {
 
     expect(write).toHaveBeenCalledTimes(1);
     cleanup();
+  });
+});
+
+describe("what this window holds of a document that no file is known to hold", () => {
+  test("a push whose own echo came stays unflushed until a flush says the text is written, which a dirty flush does not", async () => {
+    const tab = fileTab();
+    const { sock, view, cleanup } = await attached(tab, "hello");
+    type(view, "!");
+    await flushMicro();
+    const onWire = isLocalUnflushed(tab.id);
+    await ackLastPush(sock, 0);
+    const echoed = isLocalUnflushed(tab.id);
+    sock.frame({ type: "flush", dirty: true, mtime_ns: "2000000000" });
+    const dirtyFlush = isLocalUnflushed(tab.id);
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "3000000000" });
+    const written = isLocalUnflushed(tab.id);
+    cleanup();
+
+    expect({ onWire, echoed, dirtyFlush, written }).toEqual({ onWire: true, echoed: true, dirtyFlush: true, written: false });
+  });
+
+  test("another writer's unwritten update leaves a clean document with nothing of this window's unflushed", async () => {
+    const tab = fileTab();
+    const { sock, cleanup } = await attached(tab, "hello");
+    sock.frame({ type: "updates", version: 0, updates: [{ clientID: "peer", changes: changesJSON(5, 5, 5, "?") }] });
+    await flushMicro();
+    const answer = { text: tab.content, server: isDocUnflushed(tab.id), local: isLocalUnflushed(tab.id) };
+    cleanup();
+
+    expect(answer).toEqual({ text: "hello?", server: true, local: false });
+  });
+
+  test.each([
+    ["a clean snapshot", snap("hello!", 1, { dirty: false })],
+    ["a clean flush", { type: "flush", dirty: false, mtime_ns: "3000000000" }],
+  ])("a dirty snapshot that finds a push left in doubt landed keeps it unflushed through a dirty flush until %s", async (_clean, frame) => {
+    const tab = fileTab();
+    const old = await attached(tab, "hello");
+    type(old.view, "!");
+    await flushMicro();
+    releaseDocSession(tab.id, { immediate: true });
+    old.cleanup();
+    const session = acquireDocSession(tab)!;
+    const mounted = mountEditor(tab, session);
+    const sock = lastSocket();
+    sock.open();
+    sock.frame(snap("hello!", 1, { dirty: true }));
+    await flushMicro();
+    const settled = { inDoubt: tab.unresolvedLivePush, pushes: sock.frames("push").length, local: isLocalUnflushed(tab.id) };
+    sock.frame({ type: "flush", dirty: true, mtime_ns: "2000000000" });
+    const dirtyFlush = isLocalUnflushed(tab.id);
+    sock.frame(frame);
+    await flushMicro();
+    const clean = isLocalUnflushed(tab.id);
+    mounted.cleanup();
+
+    expect({ settled, dirtyFlush, clean }).toEqual({
+      settled: { inDoubt: false, pushes: 0, local: true },
+      dirtyFlush: true,
+      clean: false,
+    });
+  });
+
+  test("an effect reading the answer runs again as a push goes out, its echo lands and the flush writes it", async () => {
+    const tab = fileTab();
+    const { sock, view, cleanup } = await attached(tab, "hello");
+    const runs: boolean[] = [];
+    const stop = effect_root(() => {
+      user_effect(() => {
+        runs.push(isLocalUnflushed(tab.id));
+      });
+    });
+    flushSync();
+    const seen: boolean[] = [];
+    const step = async (act: () => void | Promise<void>) => {
+      await act();
+      await flushMicro();
+      flushSync();
+      seen.push(runs.at(-1)!);
+    };
+    await step(() => type(view, "!"));
+    await step(() => ackLastPush(sock, 0));
+    await step(() => sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" }));
+    stop();
+    cleanup();
+
+    expect({ first: runs[0], seen }).toEqual({ first: false, seen: [true, true, false] });
   });
 });

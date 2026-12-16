@@ -128,7 +128,7 @@ const island = vi.hoisted(() => {
     module: {
       default: (_anchor: unknown, props: Record<string, unknown>) => {
         island.props = props;
-        return { focusCanvas() {}, flushPendingEdits() {}, restoreOverScene: () => "not-live" as const };
+        return { focusCanvas() {}, flushPendingEdits() {}, holdPendingEdits() {}, restoreOverScene: () => "not-live" as const };
       },
     },
   };

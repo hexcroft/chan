@@ -527,6 +527,12 @@ type FlushWaiter = {
   quietMs: number;
   quietTimer: ReturnType<typeof setTimeout>;
   capTimer: ReturnType<typeof setTimeout>;
+/// Moves whenever a session joins or leaves `registry`, so an effect that
+/// read a tab's answer (`localUnflushed`) runs again for the session that
+/// came or went since. Written from a plain count, so a move made inside an
+/// effect does not make that effect depend on it.
+let registryRevision = $state(0);
+let registryMoves = 0;
 };
 
 // ---- session ---------------------------------------------------------------
@@ -629,7 +635,7 @@ export class DocSession {
   /// and its name. Undefined where none named it (`diskConflictAt`).
   private conflictDisk: ConflictDisk | undefined = undefined;
   private haveSnapshot = false;
-  private firstAttachChoice = false;
+  private firstAttachChoice = $state(false);
   /// The two texts the person said yes over when asked whether Overwrite
   /// server text may take out text another tab of this page shows: the
   /// server's as the session holds it and the editor's
@@ -681,6 +687,13 @@ export class DocSession {
   /// session with the unsaved mark an earlier one left. Until a snapshot
   /// has been judged against it, or the person has chosen, the tab is not
   /// clean, and a session that ends before then leaves the mark.
+  /// Whether a push of this window's landed and the server has not said its
+  /// file holds it: set when the push's own echo comes, and by a dirty
+  /// snapshot that settles a push left in doubt, which may be among what the
+  /// server holds unwritten. Only a flush or a snapshot that says the text is
+  /// written ends it, and another writer's update never sets it
+  /// (`localUnflushed`).
+  private ownPushUnflushed = $state(false);
   private savedTextInDoubt = false;
   /// Authority-side dirty flag, tracked from snapshot/updates/flush
   /// frames so `flush()` can resolve immediately when there is nothing
@@ -708,11 +721,11 @@ export class DocSession {
   /// and the next bind, a hold and the session's end judge from it.
   private unboundBase: UnboundBase | null = null;
 
-  private pushInFlight = false;
+  private pushInFlight = $state(false);
   /// The socket that sent the currently in-flight push, so an initial or
   /// mid-session snapshot cannot retire a push owned by this socket.
   private pushSocket: WebSocket | null = null;
-  private pushOutcomeUnresolved = false;
+  private pushOutcomeUnresolved = $state(false);
   /// push-stale latch: the authority version our next push must reach
   /// before re-pushing (the missed broadcasts are already in flight on
   /// this socket).
@@ -882,6 +895,22 @@ export class DocSession {
     if (this.firstAttachChoice) return true;
     if (this.serverDirty || this.pushOutcomeUnresolved) return true;
     if (this.view && this.collabInstalled) {
+  /// True while this window holds a change of the document that no file is
+  /// known to hold: text held for the person's choice at a first attach, a
+  /// push on the wire or in doubt, a push of its own that landed and has not
+  /// been flushed, or an edit the editor has not sent. Unlike
+  /// `hasUnflushedState`, another writer's unwritten change alone answers
+  /// false. Text typed before collab is installed is the tab's buffer past
+  /// its saved text, which the tab shows itself.
+  ///
+  /// Every term is reactive but the editor's unsent edits, which CodeMirror
+  /// holds: typing changes the tab's buffer, and the edit leaves this term
+  /// through a push, which moves the reactive ones.
+  localUnflushed(): boolean {
+    if (this.firstAttachChoice || this.pushInFlight || this.pushOutcomeUnresolved || this.ownPushUnflushed) return true;
+    return this.view !== null && this.collabInstalled && sendableUpdates(this.view.state).length > 0;
+  }
+
       return sendableUpdates(this.view.state).length > 0;
     }
     return lf(this.tab.content) !== (this.haveSnapshot ? this.shadowText.toString() : lf(this.tab.saved ?? ""));
@@ -2672,6 +2701,11 @@ export class DocSession {
   private onSnapshot(f: Extract<ServerFrame, { type: "snapshot" }>): void {
     if (!Number.isSafeInteger(f.version) || f.version < 0 || typeof f.doc !== "string" || !Array.isArray(f.cursors)) {
       this.needsSnapshot = true;
+    // A push in doubt that this snapshot settles may have landed in what the
+    // server holds unwritten; the snapshot cannot tell it from another
+    // writer's change.
+    const pushWasInDoubt = this.pushInFlight || this.pushOutcomeUnresolved ||
+      (this.batch !== null && !this.batch.echoed) || this.tab.unresolvedLivePush === true;
       this.onSocketClosed();
       return;
     }
@@ -2901,6 +2935,8 @@ export class DocSession {
     // also survives an unchanged-base snapshot.
     if (!sameSocket && !pushOwnedByThisSocket) {
       this.clearPushInFlight("unresolved");
+    if (!f.dirty) this.ownPushUnflushed = false;
+    else if (pushWasInDoubt && !this.pushInFlight) this.ownPushUnflushed = true;
       this.pushOutcomeUnresolved = this.batch !== null || this.discardedVersion !== null;
       this.tab.unresolvedLivePush = this.pushOutcomeUnresolved;
     }
@@ -3352,7 +3388,10 @@ export class DocSession {
       return false;
     }
     if (this.batch && f.version === this.batch.baseVersion &&
-        sameUpdates(this.batch.updates, f.updates.slice(0, this.batch.updates.length))) this.batch.echoed = true;
+        sameUpdates(this.batch.updates, f.updates.slice(0, this.batch.updates.length))) {
+      this.batch.echoed = true;
+      this.ownPushUnflushed = true;
+    }
     this.shadowText = text;
     this.shadowVersion += parsed.length;
     // The shadow now continues in the object this socket is attached to,
@@ -3459,6 +3498,7 @@ export class DocSession {
       // standing error again right after the snapshot that opened it); the
       // error is the line once the choice ends (`endFirstAttachChoice`).
       withholdLiveSave(this.tab, this.firstAttachChoice ? this.tab.saveError ?? this.flushError : this.flushError);
+    if (!f.dirty) this.ownPushUnflushed = false;
       this.settleFlushWaiters("write-error");
       return;
     }
@@ -3644,6 +3684,7 @@ export class DocSession {
     this.endSession();
     // A save that waits on a released session is the classic path's.
     this.settleFlushWaiters("stopped");
+    registryRevision = ++registryMoves;
     this.view = null;
     this.slot = null;
     this.collabInstalled = false;
@@ -3696,6 +3737,7 @@ export function acquireDocSession(tab: FileTab): DocSession | null {
   // snapshot judges the tab's text against the server's. The dialog does
   // not outlive the change, or its Overwrite would adopt a token for a
   // write beside the session.
+  registryRevision = ++registryMoves;
   if (conflictDialog.open && conflictDialog.kind === "classic" && conflictDialog.tabId === tab.id) {
     dismissConflict();
   }
@@ -3724,6 +3766,7 @@ export function docSyncRosterChanged(): void {
   for (const s of registry.values()) s.restampPeerNames();
 }
 
+  registryRevision = ++registryMoves;
 /// Test seam: drop every session and reset the module-wide capability
 /// latch. Never called in production.
 export function resetDocSyncForTests(): void {
@@ -3812,6 +3855,10 @@ registerLiveSessionKind({
   // True in every state of a session that has not stopped for good,
   // whatever its socket's state.
   savePaused(tabId: string) {
+  localUnflushed(tabId: string) {
+    void registryRevision;
+    return registry.get(tabId)?.localUnflushed() ?? false;
+  },
     return registry.get(tabId)?.ownsSaves() ?? false;
   },
   unflushed(tabId: string) {

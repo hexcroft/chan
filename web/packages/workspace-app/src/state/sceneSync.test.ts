@@ -8,6 +8,9 @@
 // crates/chan-server/src/routes/scene.rs.
 
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
+import { flushSync } from "svelte";
+// @ts-expect-error Svelte publishes no type for the effect its rune transform compiles to.
+import { effect_root, user_effect } from "svelte/internal/client";
 import { api, sessionWindowId } from "../api/client";
 import { ApiError } from "../api/errors";
 import { draftPath } from "../__tests__/drafts";
@@ -48,6 +51,7 @@ import {
   isDocSavePaused,
   isDocUnflushed,
   isDirty,
+  isLocalUnflushed,
   overwriteDiskConflict,
   ownMoveIsOut,
   rekeyTabsForRename,
@@ -5276,5 +5280,156 @@ describe("the save line once a push left in doubt is settled", () => {
       settled: { line: DOC_SAVE_SENTENCES.waitingForDisk, inDoubt: false, offered: 1, dirty: true },
       written: { line: null, dirty: false },
     });
+  });
+});
+
+describe("what this window holds of a drawing that no file is known to hold", () => {
+  /// Drop the socket and run the redial to the snapshot that opens the
+  /// next socket's epoch. Returns the reconnected socket.
+  function dropAndRedial(snapshot: Record<string, unknown>): FakeSocket {
+    lastSocket().drop();
+    vi.advanceTimersByTime(600);
+    const beforeRedial = sockets.length;
+    for (let i = 0; i < 40 && sockets.length === beforeRedial; i += 1) vi.advanceTimersByTime(250);
+    const back = lastSocket();
+    back.open();
+    back.frame(snapshot);
+    return back;
+  }
+
+  /// An attached drawing whose board has `a` pushed and on the wire.
+  function pushedStroke() {
+    const [tab] = installTabs([sceneTab()]);
+    const attachedTab = attached(tab!);
+    attachedTab.binding.pending = [elem("a", 2)];
+    attachedTab.binding.flushPendingLocal();
+    expect(attachedTab.sock.frames("push")).toHaveLength(1);
+    return { tab: tab!, ...attachedTab };
+  }
+
+  test("a push acked as changing the scene stays unflushed until the flush frame, which a dirty flush does not end", () => {
+    const { tab, sock } = pushedStroke();
+    const onWire = isLocalUnflushed(tab.id);
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    const acked = isLocalUnflushed(tab.id);
+    sock.frame({ type: "flush", dirty: true, mtime_ns: "2000000000" });
+    const dirtyFlush = isLocalUnflushed(tab.id);
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "3000000000" });
+
+    expect({ onWire, acked, dirtyFlush, written: isLocalUnflushed(tab.id) }).toEqual({
+      onWire: true,
+      acked: true,
+      dirtyFlush: true,
+      written: false,
+    });
+  });
+
+  test("a push acked as changing nothing leaves nothing unflushed", () => {
+    const { tab, sock } = pushedStroke();
+    sock.frame({ type: "push-ok", version: 0, changed: false });
+
+    expect(isLocalUnflushed(tab.id)).toBe(false);
+  });
+
+  test("another writer's unwritten update leaves a clean drawing with nothing of this window's unflushed", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const { sock } = attached(tab!);
+    sock.frame({ type: "update", version: 1, elements: [elem("peer", 1)] });
+
+    expect({ server: isDocUnflushed(tab!.id), local: isLocalUnflushed(tab!.id) }).toEqual({ server: true, local: false });
+  });
+
+  test("a dirty snapshot that settles a push left in doubt keeps it unflushed until a clean snapshot", () => {
+    vi.useFakeTimers();
+    const { tab } = pushedStroke();
+    const back = dropAndRedial(snap([elem("a", 2)], { dirty: true }));
+    const settled = { pushes: back.frames("push").length, local: isLocalUnflushed(tab.id) };
+    back.frame(snap([elem("a", 2)], { dirty: false }));
+
+    expect({ settled, clean: isLocalUnflushed(tab.id) }).toEqual({ settled: { pushes: 0, local: true }, clean: false });
+  });
+
+  test("a dirty snapshot that settles a push left in doubt keeps it unflushed through a dirty flush until a clean one", () => {
+    vi.useFakeTimers();
+    const { tab } = pushedStroke();
+    const back = dropAndRedial(snap([elem("a", 2)], { dirty: true }));
+    back.frame({ type: "flush", dirty: true, mtime_ns: "2000000000" });
+    const dirtyFlush = isLocalUnflushed(tab.id);
+    back.frame({ type: "flush", dirty: false, mtime_ns: "3000000000" });
+
+    expect({ dirtyFlush, written: isLocalUnflushed(tab.id) }).toEqual({ dirtyFlush: true, written: false });
+  });
+
+  test("a clean snapshot that settles a push left in doubt leaves nothing unflushed", () => {
+    vi.useFakeTimers();
+    const { tab } = pushedStroke();
+    dropAndRedial(snap([elem("a", 2)], { dirty: false }));
+
+    expect(isLocalUnflushed(tab.id)).toBe(false);
+  });
+
+  test("a dirty snapshot with no push of this window's in doubt sets nothing", () => {
+    vi.useFakeTimers();
+    const [tab] = installTabs([sceneTab()]);
+    attached(tab!);
+    dropAndRedial(snap([elem("peer", 1)], { dirty: true }));
+
+    expect({ server: isDocUnflushed(tab!.id), local: isLocalUnflushed(tab!.id) }).toEqual({ server: true, local: false });
+  });
+
+  test("a change the board has not offered counts only once the session is attached with this socket's snapshot", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const session = acquireSceneSession(tab!)!;
+    const sock = lastSocket();
+    const binding = new FakeBinding();
+    binding.session = session;
+    session.bindCanvas(binding);
+    // Before any snapshot the board has noted nothing of the authority's.
+    binding.pending = [elem("seeded", 1)];
+    const beforeSnapshot = { local: isLocalUnflushed(tab!.id), unflushed: session.hasUnflushedState() };
+    sock.open();
+    sock.frame(snap([elem("seeded", 1)]));
+    binding.pending = [elem("drawn", 1)];
+    const attachedNow = isLocalUnflushed(tab!.id);
+    // Degraded with the socket still up: the classic save holds the buffer.
+    session.degrade();
+    const degraded = { local: isLocalUnflushed(tab!.id), pending: binding.hasPendingLocal() };
+
+    expect({ beforeSnapshot, attachedNow, degraded }).toEqual({
+      beforeSnapshot: { local: false, unflushed: true },
+      attachedNow: true,
+      degraded: { local: false, pending: true },
+    });
+  });
+
+  test("an effect reading the answer runs again as a push goes out, is acked and is written, for a session acquired after it first ran", () => {
+    const [tab] = installTabs([sceneTab()]);
+    const runs: boolean[] = [];
+    const stop = effect_root(() => {
+      user_effect(() => {
+        runs.push(isLocalUnflushed(tab!.id));
+      });
+    });
+    flushSync();
+    const seen: boolean[] = [];
+    const step = (act: () => void) => {
+      act();
+      flushSync();
+      seen.push(runs.at(-1)!);
+    };
+    let sock: FakeSocket | null = null;
+    let binding: FakeBinding | null = null;
+    step(() => {
+      ({ sock, binding } = attached(tab!));
+    });
+    step(() => {
+      binding!.pending = [elem("a", 2)];
+      binding!.flushPendingLocal();
+    });
+    step(() => sock!.frame({ type: "push-ok", version: 1, changed: true }));
+    step(() => sock!.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" }));
+    stop();
+
+    expect({ first: runs[0], seen }).toEqual({ first: false, seen: [false, true, true, false] });
   });
 });

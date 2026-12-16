@@ -9,11 +9,16 @@ import ExcalidrawCanvas, { canonicalJson, distinctIds, noteVersions, sceneDeltas
 import { boardPropsFromRender } from "../__tests__/excalidrawLibrary";
 // Build-time contract: the offscreen shell is display: none (WKWebView leaks the island through visibility: hidden), and the island imports Excalidraw's stylesheet so it rides the island's chunk; vitest drops CSS.
 import canvasSrc from "./ExcalidrawCanvas.svelte?raw";
-import type {
-  SceneCanvasBinding,
-  SceneSession,
-  WireElement,
+import {
+  acquireSceneSession,
+  resetSceneSyncForTests,
+  type SceneCanvasBinding,
+  type SceneSession,
+  type WireElement,
 } from "../state/sceneSync.svelte";
+import { setSocketFactory } from "../api/transport";
+import { isLocalUnflushed, localEditsForTests, type FileTab } from "../state/tabs.svelte";
+import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 
 // Excalidraw + React are heavy; mock the three runtime modules the wrapper
 // dynamic-imports so mounting the island in jsdom never pulls the real
@@ -110,6 +115,8 @@ vi.mock("react", () => modules.react);
 vi.mock("@excalidraw/excalidraw", () => modules["@excalidraw/excalidraw"]);
 
 const mounted: Array<Record<string, unknown>> = [];
+/// The exports of a mounted canvas the tests call.
+type Canvas = { holdPendingEdits(): void; flushPendingEdits(): void };
 const renderedBoard = () => boardPropsFromRender(renderMock.mock.calls.at(-1)![0]);
 
 const resizeObservers = new Set<{ targets: Set<Element>; notify: () => void }>();
@@ -433,6 +440,7 @@ type SessionStub = {
   keepsAppStateClaim: () => boolean;
   sendCursor: ReturnType<typeof vi.fn>;
   bufferMirrored: ReturnType<typeof vi.fn>;
+  noteHeldOffer: ReturnType<typeof vi.fn>;
   peerCursorSnapshot: () => Map<number, { w: string; x: number; y: number }>;
 };
 
@@ -442,7 +450,7 @@ type SessionStub = {
 async function mountBound(
   initial: WireElement[] = [],
   onSceneChange: (json: string) => void = () => {},
-): Promise<{ api: FakeApi; session: SessionStub; binding: SceneCanvasBinding }> {
+): Promise<{ api: FakeApi; session: SessionStub; binding: SceneCanvasBinding; canvas: Canvas }> {
   const target = document.createElement("div");
   document.body.append(target);
   let bound: SceneCanvasBinding | null = null;
@@ -455,25 +463,25 @@ async function mountBound(
     keepsAppStateClaim: () => true,
     sendCursor: vi.fn(),
     bufferMirrored: vi.fn(),
+    noteHeldOffer: vi.fn(),
     peerCursorSnapshot: () => new Map([[7, { w: "win-peer", x: 1.5, y: 2 }]]),
   };
-  mounted.push(
-    mount(ExcalidrawCanvas, {
-      target,
-      props: {
-        content: JSON.stringify({ elements: initial }),
-        dark: false,
-        onSceneChange,
-        session: session as unknown as SceneSession,
-      },
-    }),
-  );
+  const canvas = mount(ExcalidrawCanvas, {
+    target,
+    props: {
+      content: JSON.stringify({ elements: initial }),
+      dark: false,
+      onSceneChange,
+      session: session as unknown as SceneSession,
+    },
+  });
+  mounted.push(canvas);
   await vi.waitFor(() => expect(renderMock).toHaveBeenCalled());
   const rendered = renderedBoard();
   const api = fakeApi(initial, () => rendered.onChange());
   rendered.excalidrawAPI(api);
   await vi.waitFor(() => expect(session.bindCanvas).toHaveBeenCalled());
-  return { api, session, binding: bound! };
+  return { api, session, binding: bound!, canvas };
 }
 
 /// The appStates the canvas handed the session to push.
@@ -620,6 +628,7 @@ describe("a board that has not taken its first seed", () => {
       keepsAppStateClaim: () => true,
       sendCursor: vi.fn(),
       bufferMirrored: vi.fn(),
+      noteHeldOffer: vi.fn(),
       peerCursorSnapshot: () => new Map(),
     };
     mounted.push(
@@ -1110,6 +1119,7 @@ describe("what a board has noted as its session's is of that session alone", () 
     keepsAppStateClaim = () => true;
     sendCursor = vi.fn();
     bufferMirrored = vi.fn();
+    noteHeldOffer = vi.fn();
     peerCursorSnapshot = () => new Map<number, { w: string; x: number; y: number }>();
   }
   const stubSession = (): SessionStub => new StubSession();
@@ -1263,5 +1273,464 @@ describe("distinctIds", () => {
   test("an element whose id is not a string is left as it is and repeats nothing", () => {
     const scene = [{ id: 7 }, { id: 7 }, { x: 1 }, { x: 2 }, null, { id: "a" }, { id: "a" }];
     expect(distinctIds(scene)).toEqual([{ id: 7 }, { id: 7 }, { x: 1 }, { x: 2 }, null, { id: "a" }, { id: "a-2" }]);
+  });
+});
+
+describe("what a board holds that a push would offer", () => {
+  test("a file the authority is not known to hold is pending, as an element is, until a push takes it", async () => {
+    const { api, binding } = await mountBound([]);
+    binding.applySnapshot([], undefined, {});
+    const before = binding.hasPendingLocal();
+    api.setFiles({ "file-a": { id: "file-a", dataURL: "data:image/png;base64,AAA" } });
+    const added = binding.hasPendingLocal();
+    binding.flushPendingLocal();
+
+    expect({ before, added, taken: binding.hasPendingLocal() }).toEqual({ before: false, added: true, taken: false });
+  });
+
+  test("an appState key the board kept over an adopt is pending until it is offered", async () => {
+    vi.useFakeTimers();
+    try {
+      const { api, binding, session } = await mountBound([]);
+      binding.applySnapshot([], { ...boardAppState }, {});
+      vi.advanceTimersByTime(300);
+      // Picked inside the serialize wait, so no offer carries it when a
+      // peer's appState arrives.
+      api.setAppState({ gridModeEnabled: true });
+      binding.applyUpdate({ elements: [], appState: { ...boardAppState, viewBackgroundColor: "#fafafa" } });
+      const kept = binding.hasPendingLocal();
+      binding.flushPendingLocal();
+
+      expect({ kept, offered: pushedAppStates(session), after: binding.hasPendingLocal() }).toEqual({
+        kept: true,
+        offered: [{ gridModeEnabled: true }],
+        after: false,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a hold of a bound board's pending change", () => {
+  test("mirrors the change, sends nothing, and leaves the timer to send it once", async () => {
+    const onSceneChange = vi.fn();
+    const { api, session, canvas } = await mountBound([], onSceneChange);
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      canvas.holdPendingEdits();
+      const atHold = {
+        mirrored: String(onSceneChange.mock.calls.at(-1)?.[0] ?? "").includes('"id":"stroke"'),
+        reported: session.bufferMirrored.mock.calls.length,
+        pushed: session.pushScene.mock.calls.length,
+      };
+      vi.advanceTimersByTime(300);
+      const sent = session.pushScene.mock.calls.map((call) => (call[0] as WireElement[]).map((el) => el.id));
+      vi.advanceTimersByTime(1000);
+
+      expect({ atHold, sent, later: session.pushScene.mock.calls.length, mirrors: onSceneChange.mock.calls.length }).toEqual({
+        atHold: { mirrored: true, reported: 1, pushed: 0 },
+        sent: [["stroke"]],
+        later: 1,
+        mirrors: 1,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("counts exactly what the timer's push then offers, and none of what the authority holds", async () => {
+    const { api, session, binding, canvas } = await mountBound([wireEl("kept", 1)]);
+    vi.useFakeTimers();
+    try {
+      binding.applySnapshot([wireEl("kept", 1)], { ...boardAppState }, {});
+      vi.advanceTimersByTime(300);
+      api.setElements([wireEl("kept", 1), wireEl("drawn", 1)]);
+      api.setAppState({ gridModeEnabled: true });
+      api.setFiles({ "file-a": { id: "file-a", dataURL: "data:image/png;base64,AAA" } });
+      libraryChange();
+      canvas.holdPendingEdits();
+      vi.advanceTimersByTime(300);
+
+      expect({ counted: session.noteHeldOffer.mock.calls, pushed: session.pushScene.mock.calls }).toEqual({
+        counted: [[[expect.objectContaining({ id: "drawn" })], { gridModeEnabled: true }, { "file-a": expect.anything() }]],
+        pushed: [[[expect.objectContaining({ id: "drawn" })], { gridModeEnabled: true }, { "file-a": expect.anything() }]],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a second hold with nothing new mirrors, reports and counts nothing more", async () => {
+    const onSceneChange = vi.fn();
+    const { api, session, canvas } = await mountBound([], onSceneChange);
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      canvas.holdPendingEdits();
+      canvas.holdPendingEdits();
+
+      expect({
+        mirrored: onSceneChange.mock.calls.length,
+        reported: session.bufferMirrored.mock.calls.length,
+        counted: session.noteHeldOffer.mock.calls.length,
+      }).toEqual({ mirrored: 1, reported: 1, counted: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("with no serialize pending, leaves the buffer as it is", async () => {
+    const onSceneChange = vi.fn();
+    const { api, session, canvas } = await mountBound([], onSceneChange);
+    // The seed's own change has armed a serialize; it finds nothing new.
+    canvas.flushPendingEdits();
+    api.setElements([wireEl("unreported", 1)]);
+    canvas.holdPendingEdits();
+
+    expect({ mirrored: onSceneChange.mock.calls.length, counted: session.noteHeldOffer.mock.calls.length }).toEqual({
+      mirrored: 0,
+      counted: 0,
+    });
+  });
+
+  test("a count that throws leaves the stroke mirrored and the timer to send it", async () => {
+    const onSceneChange = vi.fn();
+    const { api, session, canvas } = await mountBound([], onSceneChange);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.useFakeTimers();
+    try {
+      session.noteHeldOffer.mockImplementation(() => {
+        throw new Error("count failed");
+      });
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      canvas.holdPendingEdits();
+      const mirrored = String(onSceneChange.mock.calls.at(-1)?.[0] ?? "").includes('"id":"stroke"');
+      vi.advanceTimersByTime(300);
+
+      expect({
+        mirrored,
+        warned: warn.mock.calls.length,
+        sent: session.pushScene.mock.calls.map((call) => (call[0] as WireElement[]).map((el) => el.id)),
+      }).toEqual({ mirrored: true, warned: 1, sent: [["stroke"]] });
+    } finally {
+      vi.useRealTimers();
+      warn.mockRestore();
+    }
+  });
+
+  test("a send that throws after a hold leaves the stroke mirrored", async () => {
+    const onSceneChange = vi.fn();
+    const { api, session, canvas } = await mountBound([], onSceneChange);
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      canvas.holdPendingEdits();
+      session.pushScene.mockImplementation(() => {
+        throw new Error("send failed");
+      });
+
+      expect(() => canvas.flushPendingEdits()).toThrow("send failed");
+      expect(String(onSceneChange.mock.calls.at(-1)?.[0] ?? "")).toContain('"id":"stroke"');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("a board with no session counts the person's changes", () => {
+  async function soloBoard() {
+    const target = document.createElement("div");
+    document.body.append(target);
+    const onSceneChange = vi.fn();
+    const onLocalEdit = vi.fn();
+    const canvas = mount(ExcalidrawCanvas, {
+      target,
+      props: { content: JSON.stringify({ elements: [] }), dark: false, onSceneChange, onLocalEdit },
+    });
+    mounted.push(canvas);
+    await vi.waitFor(() => expect(renderMock).toHaveBeenCalled());
+    const rendered = renderedBoard();
+    const api = fakeApi([], () => rendered.onChange());
+    rendered.excalidrawAPI(api);
+    return { api, canvas: canvas as Canvas, onSceneChange, onLocalEdit };
+  }
+
+  test("a hold counts a change once, and the flush its timer runs counts nothing more", async () => {
+    const { api, canvas, onSceneChange, onLocalEdit } = await soloBoard();
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      canvas.holdPendingEdits();
+      const atHold = onLocalEdit.mock.calls.length;
+      vi.advanceTimersByTime(300);
+
+      expect({ atHold, after: onLocalEdit.mock.calls.length, mirrors: onSceneChange.mock.calls.length }).toEqual({
+        atHold: 1,
+        after: 1,
+        mirrors: 1,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a flush counts each change it publishes and nothing when the scene is unchanged", async () => {
+    const { api, onLocalEdit } = await soloBoard();
+    vi.useFakeTimers();
+    try {
+      api.setElements([wireEl("stroke", 1)]);
+      libraryChange();
+      vi.advanceTimersByTime(300);
+      const drawn = onLocalEdit.mock.calls.length;
+      libraryChange();
+      vi.advanceTimersByTime(300);
+
+      expect({ drawn, unchanged: onLocalEdit.mock.calls.length }).toEqual({ drawn: 1, unchanged: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// A board over a live scene session, with the server played over a fake
+// socket and the tab held by the layout, as the host runs it.
+describe("a hold of a live board's pending change", () => {
+  class SceneSocket {
+    readyState = 0;
+    sent: string[] = [];
+    onopen: (() => void) | null = null;
+    onmessage: ((e: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(readonly url: string) {
+      sockets.push(this);
+    }
+    send(s: string): void {
+      this.sent.push(s);
+    }
+    close(): void {
+      this.readyState = 3;
+    }
+    open(): void {
+      this.readyState = 1;
+      this.onopen?.();
+    }
+    frame(f: Record<string, unknown>): void {
+      this.onmessage?.({ data: JSON.stringify(f) });
+    }
+    /// The pushes sent, as the server reads them.
+    pushes(): { type: string; elements: WireElement[]; appState?: Record<string, unknown>; files?: Record<string, unknown> }[] {
+      return this.sent.map((s) => JSON.parse(s) as ReturnType<SceneSocket["pushes"]>[number]).filter((f) => f.type === "push");
+    }
+  }
+  const sockets: SceneSocket[] = [];
+  const PATH = "boards/held.excalidraw";
+  const MTIME = "1751234567890123456";
+  const FILE = { "file-a": { id: "file-a", dataURL: "data:image/png;base64,AAA" } };
+
+  beforeEach(() => {
+    localStorage.setItem("chan.scenesync", "1");
+    sockets.length = 0;
+    setSocketFactory((url) => new SceneSocket(url) as unknown as WebSocket);
+  });
+
+  afterEach(() => {
+    for (const c of mounted.splice(0)) unmount(c);
+    vi.useRealTimers();
+    resetSceneSyncForTests();
+    setSocketFactory(null);
+    resetLayout();
+    localStorage.clear();
+  });
+
+  /// The drawing tab, its session and socket, and a board bound to the
+  /// session whose host writes each mirror into the tab and hands the tab's
+  /// text back as the board's content at once, its effects run before the
+  /// mirror returns. The socket has taken `elements` as its first snapshot,
+  /// and the board has shown what that snapshot handed it.
+  async function liveBoard(elements: WireElement[] = [], tabExtra: Partial<FileTab> = {}) {
+    const buffer = JSON.stringify({ elements });
+    resetLayout([
+      fileTab({ id: "held", path: PATH, fileKind: "text", mode: "canvas", content: buffer, saved: buffer, savedMtimeNs: MTIME, ...tabExtra }),
+    ]);
+    const tab = readTab("held")!;
+    const session = acquireSceneSession(tab)!;
+    const sock = sockets.at(-1)!;
+    const props = proxy({
+      content: tab.content,
+      dark: false,
+      readonly: tabExtra.readMode === true,
+      session,
+      onSceneChange: (json: string) => {
+        tab.content = json;
+        props.content = json;
+        flushSync();
+      },
+    });
+    const target = document.createElement("div");
+    document.body.append(target);
+    const canvas = mount(ExcalidrawCanvas, { target, props: props as ComponentProps<typeof ExcalidrawCanvas> });
+    mounted.push(canvas);
+    await vi.waitFor(() => expect(renderMock).toHaveBeenCalled());
+    const rendered = renderedBoard();
+    const api = fakeApi(elements, () => rendered.onChange());
+    rendered.excalidrawAPI(api);
+    flushSync();
+    vi.useFakeTimers();
+    sock.open();
+    sock.frame({
+      type: "snapshot", path: PATH, version: 0, elements, appState: {}, files: {}, dirty: false, conflicted: false,
+      mtime_ns: MTIME, cursors: [],
+    });
+    vi.advanceTimersByTime(500);
+    flushSync();
+    return { tab, session, sock, api, canvas: canvas as Canvas };
+  }
+
+  const peerUpdate = (elements: WireElement[]) => ({ type: "update", version: 1, elements });
+
+  test("a pending stroke at a hold is in the tab's text, nothing goes on the wire, and the timer sends it once", async () => {
+    const { tab, sock, api, canvas } = await liveBoard();
+    const sentBefore = sock.sent.length;
+    api.setElements([wireEl("stroke", 1)]);
+    libraryChange();
+    canvas.holdPendingEdits();
+    const atHold = { text: tab.content.includes('"id":"stroke"'), frames: sock.sent.length - sentBefore, unsaved: tab.content !== tab.saved };
+    vi.advanceTimersByTime(300);
+    const sent = sock.pushes().map((push) => push.elements.map((el) => el.id));
+    vi.advanceTimersByTime(1000);
+
+    expect({ atHold, sent, later: sock.pushes().length }).toEqual({
+      atHold: { text: true, frames: 0, unsaved: true },
+      sent: [["stroke"]],
+      later: 1,
+    });
+  });
+
+  test("a background picked before a hold stays this window's change and is sent when the timer runs", async () => {
+    const { tab, sock, api, canvas } = await liveBoard();
+    api.setAppState({ viewBackgroundColor: "#123456" });
+    libraryChange();
+    canvas.holdPendingEdits();
+    flushSync();
+    vi.advanceTimersByTime(300);
+
+    expect({ text: tab.content.includes("#123456"), sent: sock.pushes().map((push) => push.appState?.viewBackgroundColor) }).toEqual({
+      text: true,
+      sent: ["#123456"],
+    });
+  });
+
+  test("a hold that mirrors only a peer's change reads saved and sends nothing", async () => {
+    const { tab, sock, canvas } = await liveBoard();
+    sock.frame(peerUpdate([wireEl("peer", 1)]));
+    vi.advanceTimersByTime(0);
+    canvas.holdPendingEdits();
+
+    expect({
+      text: tab.content.includes('"id":"peer"'),
+      saved: tab.saved === tab.content,
+      pushes: sock.pushes().length,
+      localUnflushed: isLocalUnflushed(tab.id),
+    }).toEqual({ text: true, saved: true, pushes: 0, localUnflushed: false });
+  });
+
+  test("a held appState pick keeps the tab unsaved and unflushed until its push is acked and written", async () => {
+    const { tab, session, sock, api, canvas } = await liveBoard();
+    api.setAppState({ gridModeEnabled: true });
+    libraryChange();
+    canvas.holdPendingEdits();
+    const atHold = { saved: tab.saved === tab.content, unflushed: session.hasUnflushedState(), local: isLocalUnflushed(tab.id) };
+    vi.advanceTimersByTime(300);
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    const acked = { saved: tab.saved === tab.content, local: isLocalUnflushed(tab.id) };
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "1751234567890123457" });
+
+    expect({ atHold, acked, written: isLocalUnflushed(tab.id) }).toEqual({
+      atHold: { saved: false, unflushed: true, local: true },
+      acked: { saved: true, local: true },
+      written: false,
+    });
+  });
+
+  test("a file the authority lacks keeps a held mirror unsaved and the tab unflushed, and the timer sends the file", async () => {
+    const { tab, session, sock, api, canvas } = await liveBoard();
+    api.setFiles(FILE);
+    sock.frame(peerUpdate([wireEl("peer", 1)]));
+    vi.advanceTimersByTime(0);
+    canvas.holdPendingEdits();
+    const atHold = {
+      text: tab.content.includes('"id":"peer"'),
+      saved: tab.saved === tab.content,
+      unflushed: session.hasUnflushedState(),
+      local: isLocalUnflushed(tab.id),
+      pushes: sock.pushes().length,
+    };
+    vi.advanceTimersByTime(300);
+
+    expect({ atHold, sent: sock.pushes().map((push) => Object.keys(push.files ?? {})) }).toEqual({
+      atHold: { text: true, saved: false, unflushed: true, local: true, pushes: 0 },
+      sent: [["file-a"]],
+    });
+  });
+
+  test("a file the authority lacks reads unflushed on a board with nothing else pending", async () => {
+    const { session, api } = await liveBoard();
+    const before = session.hasUnflushedState();
+    api.setFiles(FILE);
+
+    expect({ before, after: session.hasUnflushedState() }).toEqual({ before: false, after: true });
+  });
+
+  test("a file on a read-only board keeps the tab unconfirmed when a peer's change is mirrored", async () => {
+    const { tab, sock, api } = await liveBoard([], { readMode: true });
+    api.setFiles(FILE);
+    sock.frame(peerUpdate([wireEl("peer", 1)]));
+    vi.advanceTimersByTime(300);
+
+    expect({ text: tab.content.includes('"id":"peer"'), saved: tab.saved === tab.content, pushes: sock.pushes().length }).toEqual({
+      text: true,
+      saved: false,
+      pushes: 0,
+    });
+  });
+
+  test("a stroke held and then sent by the timer is counted as one edit", async () => {
+    const { tab, sock, api, canvas } = await liveBoard();
+    const before = localEditsForTests(tab.id);
+    api.setElements([wireEl("stroke", 1)]);
+    libraryChange();
+    canvas.holdPendingEdits();
+    const atHold = localEditsForTests(tab.id) - before;
+    vi.advanceTimersByTime(300);
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+
+    expect({ atHold, sent: sock.pushes().length, counted: localEditsForTests(tab.id) - before }).toEqual({
+      atHold: 1,
+      sent: 1,
+      counted: 1,
+    });
+  });
+
+  test("a peer's newer version of an element, on the board at a hold, is not counted", async () => {
+    const { tab, sock, canvas } = await liveBoard([wireEl("shared", 1)]);
+    const before = localEditsForTests(tab.id);
+    sock.frame(peerUpdate([wireEl("shared", 2)]));
+    vi.advanceTimersByTime(0);
+    canvas.holdPendingEdits();
+    vi.advanceTimersByTime(300);
+
+    expect({ text: tab.content.includes('"version":2'), counted: localEditsForTests(tab.id) - before, pushes: sock.pushes().length }).toEqual({
+      text: true,
+      counted: 0,
+      pushes: 0,
+    });
   });
 });

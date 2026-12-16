@@ -133,6 +133,9 @@
     /// or partial buffer of a read in flight. Defaults true so standalone
     /// mounts (tests, a host that never loads) behave as a loaded tab.
     loaded?: boolean;
+    /// The person changed a board that has no session. A board with one
+    /// counts its changes through the session's offers instead.
+    onLocalEdit?: () => void;
   };
   let {
     content,
@@ -142,6 +145,7 @@
     session = null,
     readonly = false,
     loaded = true,
+    onLocalEdit,
   }: Props = $props();
 
   let host: HTMLDivElement | undefined = $state();
@@ -445,31 +449,48 @@
     return Object.keys(changed).length > 0 ? changed : undefined;
   }
 
-  /// Hand pending local deltas to the session: the elements `pendingDeltas`
-  /// answers, file entries the authority has not seen, and the appState keys
-  /// this window changed. A board that has not taken its first seed
-  /// holds what the library's handover or init put there, none of it the
-  /// user's, so it offers nothing, as it binds nothing.
-  function pushDeltas(): void {
-    if (!api || !session || !seededOnce) return;
-    const deltas = pendingDeltas();
+  /// Whether the board holds a file whose id the authority is not known to
+  /// hold.
+  function hasUnknownFiles(): boolean {
+    return api !== null && Object.keys(api.getFiles()).some((k) => !knownFiles.has(k));
+  }
+
+  /// What a push would offer the session now, and null with nothing: the
+  /// elements `pendingDeltas` answers, the file entries the authority has
+  /// not seen, and the appState keys this window changed. A hold counts
+  /// what this answers, so the push that sends it later finds the same
+  /// parts already noted.
+  function pendingOffer(): {
+    elements: WireElement[];
+    appState: WireAppState | undefined;
+    files: WireFiles | undefined;
+  } | null {
+    if (!api) return null;
+    const elements = pendingDeltas() as WireElement[];
     const newFiles: WireFiles = {};
     for (const [k, v] of Object.entries(api.getFiles())) {
       if (!knownFiles.has(k)) newFiles[k] = v as WireFiles[string];
     }
     const appState = changedAppState();
-    const hasFiles = Object.keys(newFiles).length > 0;
-    if (deltas.length === 0 && appState === undefined && !hasFiles) return;
-    const taken = session.pushScene(
-      deltas as WireElement[],
-      appState,
-      hasFiles ? newFiles : undefined,
-    );
+    const files = Object.keys(newFiles).length > 0 ? newFiles : undefined;
+    if (elements.length === 0 && appState === undefined && files === undefined) return null;
+    return { elements, appState, files };
+  }
+
+  /// Hand pending local deltas to the session (`pendingOffer`). A board that
+  /// has not taken its first seed holds what the library's handover or init
+  /// put there, none of it the user's, so it offers nothing, as it binds
+  /// nothing.
+  function pushDeltas(): void {
+    if (!api || !session || !seededOnce) return;
+    const offer = pendingOffer();
+    if (offer === null) return;
+    const taken = session.pushScene(offer.elements, offer.appState, offer.files);
     // The session keeps the offered keys as this window's claim whether or
     // not it took the push, and offers them again itself after a reattach,
     // so the baseline moves at the offer: the board keeps no second copy to
     // offer, and its next change is compared with what it offered.
-    if (appState !== undefined) appStateBaseline = cleanedAppState;
+    if (offer.appState !== undefined) appStateBaseline = cleanedAppState;
     // What follows records "the authority has this", so it runs only when
     // the session took the push. A refused one leaves the elements and the
     // files unmarked for the next flush; marking them first is how a shape
@@ -477,8 +498,8 @@
     // adopted before that flush marks what it holds, so after a reattach the
     // elements and files the snapshot lacks are offered.
     if (!taken) return;
-    noteAuthority(deltas);
-    for (const k of Object.keys(newFiles)) knownFiles.add(k);
+    noteAuthority(offer.elements);
+    for (const k of Object.keys(offer.files ?? {})) knownFiles.add(k);
   }
 
   const binding: SceneCanvasBinding = {
@@ -509,9 +530,12 @@
         collaborators,
       } as unknown as Parameters<ExcalidrawImperativeAPI["updateScene"]>[0]);
     },
+    // Every part a push would offer, so the session's saved mark and its
+    // unflushed answer see an appState pick or a file the authority lacks
+    // as they see an element.
     hasPendingLocal() {
       if (!api) return false;
-      return pendingDeltas().length > 0;
+      return pendingDeltas().length > 0 || changedAppState() !== undefined || hasUnknownFiles();
     },
     flushPendingLocal() {
       pushDeltas();
@@ -755,6 +779,9 @@
     // it. The session knows what of this board's the authority has not
     // taken: the elements, and the appState it holds as a claim.
     session?.bufferMirrored();
+    // With no session, every change that reaches the buffer here is the
+    // person's: the board's own reseeds set the baseline and publish nothing.
+    if (!session) onLocalEdit?.();
   }
 
   // The library's App reads its initial data once, when it mounts, from the
@@ -924,6 +951,53 @@
     if (serializeTimer === null) return;
     clearTimeout(serializeTimer);
     flushSerialize();
+  }
+
+  /// Put the board's pending change in the tab's buffer now and send
+  /// nothing, for a page that may be frozen or put away before its timers
+  /// run again. The serialize timer stays armed and no push mark moves, so
+  /// every element, file and appState key stays pending, and the timer's
+  /// flush sends each once.
+  ///
+  /// The buffer takes the scene and its baseline in one synchronous run, so
+  /// the content effect finds its own output at the next flush and does not
+  /// seed again over a pending appState pick. The session judges the mirror
+  /// as at a flush: one holding only a peer's change reads saved, and one
+  /// holding a change of this window's waits for that change's push. The
+  /// change is counted as the person's edit now, by the offer the session
+  /// notes or, with no session, through `onLocalEdit`; the push that sends
+  /// it finds that offer noted. A failed count leaves the mirror and the
+  /// timer as they are.
+  export function holdPendingEdits(): void {
+    if (serializeTimer === null) return;
+    if (!api || !ex) return;
+    const json = serializeScene(api, ex);
+    if (!seeded || !loaded || json === lastSerialized) return;
+    if (decodeMarks(api, ex, json)) {
+      setBaseline(api, json);
+      return;
+    }
+    if (session) {
+      try {
+        const parsed = JSON.parse(json) as { appState?: WireAppState };
+        cleanedAppState = parsed.appState ?? {};
+      } catch {
+        // As at a flush: the mirror below still runs.
+      }
+    }
+    setBaseline(api, json);
+    onSceneChange(json);
+    session?.bufferMirrored();
+    try {
+      if (!session) {
+        onLocalEdit?.();
+      } else if (seededOnce) {
+        const offer = pendingOffer();
+        if (offer !== null) session.noteHeldOffer(offer.elements, offer.appState, offer.files);
+      }
+    } catch (e) {
+      console.warn("[chan] drawing: the held change was not counted", e);
+    }
   }
 
   /// Lay a recovery entry's scene over a live session's board as a local

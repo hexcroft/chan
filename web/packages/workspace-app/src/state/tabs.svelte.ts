@@ -7226,7 +7226,8 @@ export function isDirty(t: Tab): boolean {
 const AUTOSAVE_DEBOUNCE_MS = 800;
 const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 /// The running save of each tab that has one, which a later call joins.
-const savingTabs = new Map<string, Promise<SaveHold>>();
+/// Reactive, for `saveInFlightOrFailed`.
+const savingTabs = new SvelteMap<string, Promise<SaveHold>>();
 const savingTabActivity = $state<Record<string, boolean>>({});
 
 /// Reactive membership for session acquisition. The editor observes this
@@ -8171,6 +8172,13 @@ const diskConflictQueries: ((tabId: string) => ConflictDisk | undefined)[] = [];
 const readConflictDiskHooks: ((path: string, disk: ConflictDisk) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const docFirstAttachChoices: ((tabId: string, action: "reload" | "overwrite") => boolean)[] = [];
+  /// Does `tabId`'s session hold a change of this window's that no file is
+  /// known to hold: a local edit it has not confirmed, a push in flight or
+  /// in doubt, a change not yet offered, or a push of its own that changed
+  /// the document and has not been flushed? Another writer's unflushed
+  /// change alone answers false. The answer is reactive: an effect or a
+  /// derived that reads it runs again when it changes.
+  localUnflushed?: (tabId: string) => boolean;
 
 /// Register a live-session kind, once per sync module at ITS module load.
 /// A kind answers for the tab ids it holds and defers on the rest, so the
@@ -8213,6 +8221,7 @@ export function registerSavedStatSink(sink: SavedStatSink): () => void {
 }
 
 /// Report the disk state a save's answer or a live session's frame names for
+const localUnflushedQueries: ((tabId: string) => boolean)[] = [];
 /// `path`.
 export function noteSavedStat(
   path: string,
@@ -8232,6 +8241,7 @@ export function isDocUnflushed(tabId: string): boolean {
 /// now (a detach also asks the server for a prompt flush).
 export function releaseDocSessionForTab(tabId: string, immediate = false, leavingPath = false): void {
   for (const hook of docReleaseHooks) hook(tabId, immediate, leavingPath);
+  if (kind.localUnflushed) localUnflushedQueries.push(kind.localUnflushed);
 }
 
 /// How many times a resolution let go of each tab's live session for the tab
@@ -8278,6 +8288,19 @@ export function isDocSavePaused(t: FileTab): boolean {
 /// Mirror mutator for docSync's status/peers writes. Called from socket
 /// callbacks (never effects); deduped so keystroke-scale frame traffic
 /// does not wake reactive consumers spuriously.
+/// Whether `tabId`'s live session holds a change of this window's that no
+/// file is known to hold (`LiveSessionKind.localUnflushed`). Reactive.
+export function isLocalUnflushed(tabId: string): boolean {
+  return localUnflushedQueries.some((q) => q(tabId));
+}
+
+/// Whether a classic save of `t` is running, or a save error stands on it
+/// while its text is not its saved text. An error left on a tab whose text
+/// is its saved text guards nothing. Reactive.
+export function saveInFlightOrFailed(t: FileTab): boolean {
+  return savingTabs.has(t.id) || (t.saveError != null && t.content !== t.saved);
+}
+
 export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
   const was = t.doc?.state;
   if (doc === null) {
@@ -8316,7 +8339,9 @@ export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
 /// and reads the tab as the save left it; a save that fails fails each of
 /// them.
 function performSave(t: FileTab): Promise<SaveHold> {
-  const running = savingTabs.get(t.id);
+  // Read untracked: a save started from an effect must not make that effect
+  // depend on the entry the save then writes.
+  const running = untrack(() => savingTabs.get(t.id));
   if (running) {
     saveAgainAfterCurrent.add(t.id);
     return running;
