@@ -2,10 +2,10 @@
 //
 // The recovery-copy registry: what a tab's lifetime writes, under which key
 // form, when its copy counts as stored, what a hide writes before and after
-// it arms the doubt, what a wake check does with a copy id the page lost,
-// what uncaptured editor input does to the status, what `preds` keeps
-// naming, how a page with no lock manager writes, and what the 7-day TTL at
-// app load removes.
+// it arms the doubt, what a wake check does with a copy id the page lost or
+// the browser took back, what uncaptured editor input does to the status,
+// what `preds` keeps naming, how a page with no lock manager or a failed one
+// writes, and what the 7-day TTL at app load removes.
 //
 // Each page is loaded through `openPage` (fresh module instances over the one
 // jsdom localStorage and one FakeLockManager), with fake timers for the
@@ -59,12 +59,21 @@ interface Op {
   key: string;
   holder: string | null;
   value?: Record<string, unknown>;
+  /// Whether the watched page's doubt was armed at the write.
+  armed?: boolean;
 }
 
 let ops: Op[] = [];
+/// Every key read through `getItem`, in order.
+let reads: string[] = [];
 let writeFault: ((key: string) => unknown) | null = null;
 let removeFault: ((key: string) => boolean) | null = null;
 let readFault: ((key: string) => boolean) | null = null;
+/// What `getItem` answers for a key instead of what the store holds
+/// (undefined: the store's answer; an exception: thrown).
+let readOverride: ((key: string) => string | null | DOMException | undefined) | null = null;
+/// The page whose doubt each write records.
+let watched: Page | null = null;
 
 function holderOf(key: string): string | null {
   const parts = parseCopyKey(key);
@@ -85,7 +94,7 @@ function watchStorage(): void {
       } catch {
         parsed = undefined;
       }
-      ops.push({ op: "set", key, holder: holderOf(key), value: parsed });
+      ops.push({ op: "set", key, holder: holderOf(key), value: parsed, armed: watched?.copies.doubtArmed() });
     }
     realSet.call(this, key, value);
   });
@@ -95,7 +104,13 @@ function watchStorage(): void {
     realRemove.call(this, key);
   });
   vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key: string) {
+    reads.push(key);
     if (readFault?.(key)) throw new DOMException("the read failed", "UnknownError");
+    const over = readOverride?.(key);
+    // jsdom's DOMException is no Error instance: anything but a string or
+    // null is thrown.
+    if (over !== undefined && over !== null && typeof over !== "string") throw over;
+    if (over !== undefined) return over;
     return realGet.call(this, key);
   });
 }
@@ -106,9 +121,12 @@ beforeEach(() => {
   manager = new FakeLockManager();
   localStorage.clear();
   ops = [];
+  reads = [];
   writeFault = null;
   removeFault = null;
   readFault = null;
+  readOverride = null;
+  watched = null;
   vi.useFakeTimers();
   watchStorage();
 });
@@ -117,6 +135,8 @@ afterEach(() => {
   writeFault = null;
   removeFault = null;
   readFault = null;
+  readOverride = null;
+  watched = null;
   closePages();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -302,6 +322,83 @@ describe("writes", () => {
     expect({ stored: now.stored, failure: now.failure, kept: localStorage.getItem(key) === before }).toEqual({
       stored: false, failure: "error", kept: true,
     });
+  });
+
+  test.each([
+    ["other bytes", (): string | null | DOMException => "not what was written", "error"],
+    ["nothing", (): string | null | DOMException => null, "error"],
+    ["a read the page may not make", (): string | null | DOMException => new DOMException("closed", "SecurityError"), "unavailable"],
+  ] as const)("a write the store takes but reads back as %s reads unstored, refused for its reason", async (_name, answer, reason) => {
+    const p = await load();
+    seat(p, { content: "unsaved one" });
+    await settle(p);
+    readOverride = (k) => (k.startsWith(PREFIX) ? answer() : undefined);
+    const now = p.copies.storeCopyNow(life(p));
+    const later = status(p);
+    readOverride = null;
+
+    expect({
+      now: { needed: now.needed, stored: now.stored, proved: now.proved, failure: now.failure },
+      later: { stored: later.stored, failure: later.failure },
+    }).toEqual({ now: { needed: true, stored: false, proved: false, failure: reason }, later: { stored: false, failure: reason } });
+  });
+
+  test.each([
+    ["its protected key", async (): Promise<{ p: Page; key: string }> => proved()],
+    ["the unprotected key it wrote before the grant", async (): Promise<{ p: Page; key: string }> => {
+      const p = await load();
+      seat(p, { content: "unsaved one" });
+      p.copies.storeCopyNow(life(p));
+      return { p, key: keyHolding("unsaved one") };
+    }],
+  ])("a newer write refused at quota leaves %s stored through the tab's close, its lock let go", async (_name, start) => {
+    const { p, key } = await start();
+    const bytes = localStorage.getItem(key);
+    writeFault = (k) => (k.startsWith(PREFIX) ? quota() : undefined);
+    // The grant's rewrite or a newer edit meets the full store.
+    await settle(p);
+    type(p, "unsaved two");
+    const now = p.copies.storeCopyNow(life(p));
+    p.harness.resetLayout([]);
+    await settle(p);
+
+    expect({
+      failure: now.failure,
+      kept: localStorage.getItem(key) === bytes,
+      text: stored(key)?.text,
+      held: p.locks.requests.filter((r) => r.name.startsWith("chan:copy:")).map((r) => manager.holder(r.name)),
+    }).toEqual({ failure: "quota", kept: true, text: "unsaved one", held: [null] });
+  });
+
+  test("a proved key whose removal fails when the tab stops needing a copy is removed at the tab's close", async () => {
+    const { p, key } = await proved();
+    removeFault = (k) => k === key;
+    tab(p).saved = "unsaved one";
+    p.flush();
+    const failed = localStorage.getItem(key) !== null;
+    const needed = status(p).needed;
+    removeFault = null;
+    p.harness.resetLayout([]);
+    p.flush();
+
+    expect({ failed, needed, after: localStorage.getItem(key) }).toEqual({ failed: true, needed: false, after: null });
+  });
+
+  test.each([
+    ["storeCopyNow", (p: Page): unknown => {
+      const now = p.copies.storeCopyNowForTab("t1");
+      return { needed: now.needed, stored: now.stored };
+    }, { needed: true, stored: true }],
+    ["storeAllCopiesNow", (p: Page): unknown => p.copies.storeAllCopiesNow(), { allCopiesStored: true, failures: [] }],
+  ])("%s in the turn a tab opens, before its effects run, writes the tab's copy", async (_name, store, answered) => {
+    const p = await load();
+    p.harness.resetLayout([p.harness.fileTab({ id: "t1", path: PATH, content: "typed at once", saved: SAVED })]);
+    const answer = store(p);
+    const keys = keysOf().map((k) => stored(k)?.text);
+    p.flush();
+    await settle(p);
+
+    expect({ answer, keys, stored: status(p).stored }).toEqual({ answer: answered, keys: ["typed at once"], stored: true });
   });
 
   const SENTENCES = {
@@ -570,6 +667,33 @@ describe("the hide sequence and the doubt", () => {
     });
   });
 
+  test.each([
+    ["over the budget", "budget"],
+    ["meeting a full store", "quota"],
+  ] as const)("under the armed doubt a write %s fails as it stands, reading and removing no other key", async (_name, reason) => {
+    // A value no release writes: a prune outside the doubt removes it.
+    const disposable = `${copyPathPrefix(copyPath(OTHER))}junk`;
+    localStorage.setItem(disposable, "not json at all");
+    if (reason === "budget") plantText({ path: OTHER, id: "big", keyGen: 1, text: "x".repeat(RECOVERY_BUDGET_UNITS - 200_000) });
+    const { p } = await proved();
+    pagehide(p, true);
+    type(p, reason === "budget" ? "y".repeat(250_000) : "typed while in doubt");
+    if (reason === "quota") writeFault = (k) => (k.startsWith(PREFIX) ? quota() : undefined);
+    const mark = ops.length;
+    reads = [];
+    freeze(p);
+    const read = [...new Set(reads)];
+    const now = status(p);
+
+    expect({
+      failure: now.failure,
+      stored: now.stored,
+      read,
+      removed: ops.slice(mark).filter((o) => o.op === "remove").map((o) => o.key),
+      disposable: localStorage.getItem(disposable),
+    }).toEqual({ failure: reason, stored: false, read: [], removed: [], disposable: "not json at all" });
+  });
+
   test("pagehide then beforeunload writes once", async () => {
     const { p } = await proved();
     type(p, "typed before leaving");
@@ -656,6 +780,65 @@ describe("the doubt's end", () => {
 
     expect({ during, whileArmed, after: keysOf(), needed: status(p).needed }).toEqual({ during: 2, whileArmed: 2, after: [], needed: false });
   });
+
+  // A page in the back/forward cache sees no storage event, so a key
+  // another window removed while it slept is found only by reading it.
+  test("a proved key another window removed while the page slept is written again once the check ends the doubt", async () => {
+    const { p, key } = await proved();
+    pagehide(p, true);
+    localStorage.removeItem(key);
+    pageshow(p, true);
+    await settle(p);
+
+    expect({ armed: p.copies.doubtArmed(), text: stored(key)?.text, stored: status(p).stored }).toEqual({
+      armed: false, text: "unsaved one", stored: true,
+    });
+  });
+
+  test("a tab that went clean in a doubt that lost its id writes a doubt copy when it needs one again under the next doubt", async () => {
+    const { p, key } = await proved();
+    const lostId = idOf(key);
+    pagehide(p, true);
+    tab(p).saved = "unsaved one";
+    p.flush();
+    manager.release(`chan:copy:${lostId}`);
+    holdName(manager, "w", `chan:copy:${lostId}`);
+    pageshow(p, true);
+    await settle(p);
+    const settled = keysOf();
+    pagehide(p, true);
+    // The file is removed on disk: the same text is again the tab's only copy.
+    tab(p).fileMissing = { path: PATH, fragment: null };
+    p.flush();
+    freeze(p);
+    const doubtKeys = keysOf().filter((k) => k !== key);
+
+    expect({
+      settled,
+      doubtCopies: doubtKeys.map((k) => ({ form: form(k), text: stored(k)?.text, fresh: idOf(k) !== lostId })),
+      stored: status(p).stored,
+    }).toEqual({ settled: [key], doubtCopies: [{ form: "unprotected", text: "unsaved one", fresh: true }], stored: true });
+  });
+
+  test("a doubt copy stays stored through the tab's close when the id is lost and the store refuses every rewrite under the new one", async () => {
+    const { p, key } = await proved();
+    pagehide(p, true);
+    type(p, "typed while in doubt");
+    freeze(p);
+    const doubtKey = keyHolding("typed while in doubt");
+    manager.release(`chan:copy:${idOf(key)}`);
+    holdName(manager, "w", `chan:copy:${idOf(key)}`);
+    writeFault = (k) => (k.startsWith(PREFIX) ? quota() : undefined);
+    pageshow(p, true);
+    await settle(p);
+    const failure = status(p).failure;
+    p.harness.resetLayout([]);
+    await settle(p);
+
+    expect({ failure, doubtCopy: stored(doubtKey)?.text, lostKey: stored(key)?.text }).toEqual({
+      failure: "quota", doubtCopy: "typed while in doubt", lostKey: "unsaved one",
+    });
+  });
 });
 
 describe("paths and roots", () => {
@@ -692,6 +875,25 @@ describe("paths and roots", () => {
     expect({ old: localStorage.getItem(key), names: predKeys(moved).some((x) => x.key === key), order: order.slice(-2) }).toEqual({
       old: null, names: true, order: ["set new", "remove old"],
     });
+  });
+
+  test("a rename and back, the old key's removal failing, writes the copy at its old key without naming that key as its own predecessor", async () => {
+    const { p, key } = await proved();
+    removeFault = (k) => k === key;
+    tab(p).path = OTHER;
+    p.flush();
+    p.copies.storeCopyNow(life(p));
+    const moved = keyHolding("unsaved one", OTHER);
+    tab(p).path = PATH;
+    p.flush();
+    p.copies.storeCopyNow(life(p));
+    removeFault = null;
+
+    expect({
+      text: stored(key)?.text,
+      preds: predKeys(key).map((x) => (x.key === key ? "itself" : x.key === moved ? "moved" : x.key)),
+      moved: localStorage.getItem(moved),
+    }).toEqual({ text: "unsaved one", preds: ["moved"], moved: null });
   });
 
   test("a store another window cleared is written again at the storage event that says so", async () => {
@@ -745,6 +947,58 @@ describe("the wake check", () => {
       holder: manager.holder(`chan:copy:${lostId}`),
       stored: status(p).stored,
     }).toEqual({ newId: true, form: "protected", namesLost: true, lostKept: true, lostTouched: [], holder: "w", stored: true });
+  });
+
+  // WebKit takes a cached page's granted locks back and rejects their
+  // requests with an AbortError once the page wakes; its manager still works.
+  test("a copy lock the browser takes back across the back/forward cache re-keys the tab onto a fresh protected id, and the page keeps using locks", async () => {
+    const { p, key } = await proved();
+    const lostId = idOf(key);
+    const lostGen = stored(key)!.gen as number;
+    pagehide(p, true);
+    manager.evict("a");
+    pageshow(p, true);
+    await settle(p);
+    type(p, "typed after the wake");
+    vi.advanceTimersByTime(500);
+    await settle(p);
+    const next = keyHolding("typed after the wake");
+
+    expect({
+      lockFree: p.copies.lockFree(),
+      failedMidLife: p.copies.failedMidLife(),
+      armed: p.copies.doubtArmed(),
+      form: form(next),
+      newId: idOf(next) !== lostId,
+      holder: manager.holder(`chan:copy:${idOf(next)}`),
+      namesLost: predKeys(next).some((x) => x.key === key && x.gen === lostGen),
+      lostKept: stored(key)?.text,
+      stored: status(p).stored,
+    }).toEqual({
+      lockFree: false, failedMidLife: false, armed: false, form: "protected", newId: true, holder: "a", namesLost: true, lostKept: "unsaved one", stored: true,
+    });
+  });
+
+  test("a copy lock the browser takes back while the doubt is armed is followed at once by a doubt copy of the text, never by trust in the lost key", async () => {
+    const { p, key } = await proved();
+    watched = p;
+    pagehide(p, true);
+    const mark = ops.length;
+    manager.evict("a");
+    await settle(p);
+    const first = writesSince(mark)[0];
+
+    expect({
+      first: first && { form: form(first.key), text: first.value?.text, fresh: idOf(first.key) !== idOf(key), armed: first.armed },
+      lockFree: p.copies.lockFree(),
+      now: keysOf().filter((k) => k !== key).map((k) => ({ form: form(k), text: stored(k)?.text })),
+      stored: status(p).stored,
+    }).toEqual({
+      first: { form: "unprotected", text: "unsaved one", fresh: true, armed: true },
+      lockFree: false,
+      now: [{ form: "protected", text: "unsaved one" }],
+      stored: true,
+    });
   });
 });
 
@@ -924,6 +1178,69 @@ describe("no lock manager", () => {
       warned: true, forms: ["unprotected", "unprotected"], fresh: [true, true], names: [true, true], kept: [true, true], copyRequests: 0, lockFree: true,
     });
   });
+
+  test.each([
+    ["its wake check's query is refused", (p: Page) => {
+      p.faults.query = "reject";
+      pageshow(p, true);
+    }],
+    ["a request throws while the doubt is armed", (p: Page) => {
+      p.faults.request = "throw";
+      // A tab opened during the doubt asks for its copy id.
+      p.harness.resetLayout([tab(p), p.harness.fileTab({ id: "t2", path: OTHER, content: SAVED, saved: SAVED })]);
+      p.flush();
+    }],
+    ["a request throws while the wake check waits on its query", (p: Page) => {
+      pageshow(p, true);
+      p.faults.request = "throw";
+      p.harness.resetLayout([tab(p), p.harness.fileTab({ id: "t2", path: OTHER, content: SAVED, saved: SAVED })]);
+      p.flush();
+    }],
+  ])("a manager that fails while a doubt is armed (%s) ends the doubt and is asked nothing more: later writes go out unprotected, superseded ones go, and no protected key is removed", async (_name, fail) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { p, key } = await proved();
+    const bytes = localStorage.getItem(key);
+    pagehide(p, true);
+    type(p, "typed while in doubt");
+    freeze(p);
+    const doubtKey = keyHolding("typed while in doubt");
+    const mark = ops.length;
+    const events: string[] = [];
+    p.copies.onLifetimeChange((event) => events.push(event));
+    const genBefore = p.copies.lifeGen();
+    fail(p);
+    await settle(p);
+    const armed = p.copies.doubtArmed();
+    const queries = p.locks.queries;
+    pageshow(p, true);
+    focus(p);
+    await settle(p);
+    const asked = p.locks.queries - queries;
+    type(p, "typed after the failure");
+    vi.advanceTimersByTime(500);
+    await settle(p);
+    const after = keyHolding("typed after the failure");
+    const left = keysOf();
+    tab(p).saved = "typed after the failure";
+    p.flush();
+
+    expect({
+      warned: warn.mock.calls.length > 0,
+      armed,
+      events: events.filter((e) => e !== "stored"),
+      genPassed: p.copies.lifeGen() > genBefore,
+      asked,
+      lockFree: p.copies.lockFree(),
+      form: form(after),
+      fresh: ![idOf(key), idOf(doubtKey)].includes(idOf(after)),
+      left,
+      kept: localStorage.getItem(key) === bytes,
+      removedProtected: ops.slice(mark).filter((o) => o.op === "remove" && form(o.key) === "protected").map((o) => o.key),
+      clean: keysOf(),
+    }).toEqual({
+      warned: true, armed: false, events: ["lock-failed"], genPassed: true, asked: 0, lockFree: true, form: "unprotected", fresh: true, left: [after, key].sort(), kept: true, removedProtected: [], clean: [key],
+    });
+  });
 });
 
 describe("the TTL at app load", () => {
@@ -951,6 +1268,34 @@ describe("the TTL at app load", () => {
     await settle(p);
 
     expect(stored(key)?.text).toBe("rewritten by its holder");
+  });
+
+  test.each([
+    ["while the doubt is armed", true, async (p: Page) => pagehide(p, true)],
+    ["after an arm whose check has ended the doubt", false, async (p: Page) => {
+      pagehide(p, true);
+      pageshow(p, true);
+      await settle(p);
+    }],
+  ])("an old protected key whose ifAvailable grant reaches the page %s is kept, and the hold let go", async (_name, inDoubt, between) => {
+    const key = plantText({ path: OTHER, id: "old", keyGen: null, text: "old", writtenAt: OLD() });
+    const p = await load("a", { install: false });
+    let grant!: () => void;
+    p.faults.late = { names: (n) => n === "chan:copy:old", until: new Promise<void>((resolve) => (grant = resolve)) };
+    p.install();
+    await settle(p);
+    await between(p);
+    const armed = p.copies.doubtArmed();
+    grant();
+    await settle(p);
+
+    expect({
+      text: stored(key)?.text,
+      asked: p.locks.requests.filter((r) => r.name === "chan:copy:old").length,
+      removed: ops.filter((o) => o.op === "remove" && o.key === key).length,
+      armed,
+      holder: manager.holder("chan:copy:old"),
+    }).toEqual({ text: "old", asked: 1, removed: 0, armed: inDoubt, holder: null });
   });
 
   test("an old protected key whose id another window holds is kept", async () => {

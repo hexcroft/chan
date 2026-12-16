@@ -304,9 +304,10 @@ export function plantReplica(spec: { path: string; id: string; copy: ReplicaCopy
 }
 
 /// Makes the window `client` hold `name` until it is killed or the name is
-/// released, as a live page holds its copy id.
+/// released, as a live page holds its copy id. An eviction's rejection of the
+/// request is the window's own, and nothing here reads it.
 export function holdName(manager: FakeLockManager, client: string, name: string): void {
-  void manager.client(client).request(name, () => new Promise<void>(() => {}));
+  manager.client(client).request(name, () => new Promise<void>(() => {})).catch(() => {});
 }
 
 /// Every stored key under the recovery prefix, sorted.

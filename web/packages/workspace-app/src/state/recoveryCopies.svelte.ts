@@ -224,16 +224,20 @@ function sizePrune(): void {
 
 type WriteRefusal = StorageRefusal | "too-large" | "budget";
 
-/// One `setItem` within the recovery budget, with one rescan, prune and
-/// retry on a full store. The budget is a headroom target; the store's own
-/// refusal is the authority.
+/// One `setItem` within the recovery budget, read back before it counts.
+/// Outside a doubt, a write over the budget or refused as full rescans,
+/// prunes and tries once more; the budget is a headroom target, and the
+/// store's own refusal is the authority. Under an armed doubt no other key
+/// may be read or removed, so such a write fails as it stands.
 function put(key: string, value: string): WriteRefusal | null {
   const s = store();
   if (!s) return "unavailable";
   const units = copyUnits(key, value);
   if (units > RECOVERY_BUDGET_UNITS) return "too-large";
+  const doubt = doubtArmed();
   const fits = (): boolean => ledgerTotal - (ledger.get(key) ?? 0) + units <= RECOVERY_BUDGET_UNITS;
   if (!fits()) {
+    if (doubt) return "budget";
     rescanLedger();
     if (!fits()) sizePrune();
     if (!fits()) return "budget";
@@ -242,7 +246,7 @@ function put(key: string, value: string): WriteRefusal | null {
     s.setItem(key, value);
   } catch (error) {
     const refusal = classifyStorageError(error);
-    if (refusal !== "quota") return refusal;
+    if (refusal !== "quota" || doubt) return refusal;
     rescanLedger();
     sizePrune();
     try {
@@ -251,6 +255,10 @@ function put(key: string, value: string): WriteRefusal | null {
       return classifyStorageError(again);
     }
   }
+  // A store that took the write without keeping these bytes kept nothing.
+  const check = readKey(key);
+  if ("error" in check) return classifyStorageError(check.error);
+  if (check.raw !== value) return "error";
   ledgerSet(key, units);
   return null;
 }
@@ -307,12 +315,16 @@ export function pageLockManager(): PageLocks | null {
   return noLock ? null : pageLocks;
 }
 
+/// The life generation once the manager failed: one past its last arm, so a
+/// continuation that started before the failure is void, as after an arm.
+let failedLifeGen = 0;
+
 export function lifeGen(): number {
-  return pageLife?.lifeGen ?? 0;
+  return pageLife?.lifeGen ?? failedLifeGen;
 }
 
 export function doubtArmed(): boolean {
-  return pageLife?.doubtArmed ?? false;
+  return !noLock && (pageLife?.doubtArmed ?? false);
 }
 
 export function lockFree(): boolean {
@@ -359,6 +371,10 @@ interface Lifetime {
   /// every copy of this history names it.
   preds: Map<string, number>;
   proof: Proof | null;
+  /// The key of the latest write that was proved, while this lifetime still
+  /// owns it. It outlives the proof when a later write fails, and is never
+  /// removed as superseded: it holds the last text storage kept.
+  lastGoodKey: string | null;
   failure: WriteRefusal | null;
   /// The id of this lifetime's copies while a doubt is armed.
   doubtId: string | null;
@@ -382,7 +398,7 @@ const uncaptured = new SvelteSet<string>();
 /// status read re-runs.
 const statusTicks = new SvelteMap<string, number>();
 /// Listeners of lifetime changes (the offers' module).
-export type LifetimeEvent = "lost" | "doubt-ended" | "ended" | "stored";
+export type LifetimeEvent = "lost" | "doubt-ended" | "ended" | "stored" | "lock-failed";
 const lifetimeListeners = new Set<(event: LifetimeEvent, lifetime: string) => void>();
 
 export function onLifetimeChange(listener: (event: LifetimeEvent, lifetime: string) => void): () => void {
@@ -463,6 +479,9 @@ function writeCopy(l: Lifetime, tab: FileTab): boolean {
   if (!doubt) pruneSeenPreds(l);
   const preds = new Map(l.preds);
   for (const [k, entry] of l.owned) if (k !== key) preds.set(k, entry.gen);
+  // A key this history left and comes back to (a rename and back) is the
+  // copy itself, never its own predecessor.
+  preds.delete(key);
   const value = encodeCopy({
     format: 2,
     kind: "text",
@@ -490,8 +509,8 @@ function writeCopy(l: Lifetime, tab: FileTab): boolean {
   l.history = history;
   l.failure = null;
   l.proof = { key, copyId: id, prefix: copyPathPrefix(path), lock, text: tab.content, value };
+  l.lastGoodKey = key;
   l.owned.set(key, { gen, value });
-  preds.delete(key);
   l.preds = preds;
   removeSuperseded(l);
   tick(l.id);
@@ -507,14 +526,15 @@ function pruneSeenPreds(l: Lifetime): void {
   }
 }
 
-/// Removes every key `l` owns but its proved one: protected keys of its held
-/// id under that hold, unprotected keys by their exact key. Nothing is
-/// removed while a doubt is armed. A removal that fails stays owned and is
-/// tried again at the next write, a clean settle and the close.
+/// Removes every key `l` owns but its proved one and its last good one:
+/// protected keys of its held id under that hold, unprotected keys by their
+/// exact key. Nothing is removed while a doubt is armed. A removal that
+/// fails stays owned and is tried again at the next write, a clean settle
+/// and the close.
 function removeSuperseded(l: Lifetime): void {
   if (doubtArmed()) return;
   for (const [key, entry] of [...l.owned]) {
-    if (key === l.proof?.key) continue;
+    if (key === l.proof?.key || key === l.lastGoodKey) continue;
     if (removeOwned(l, key, entry.value)) {
       l.owned.delete(key);
       l.preds.delete(key);
@@ -522,12 +542,17 @@ function removeSuperseded(l: Lifetime): void {
   }
 }
 
-function removeOwned(l: Lifetime, key: string, value: string): boolean {
+/// Whether `l` may remove `key` itself: an unprotected key by its exact key,
+/// a protected key only under its held id.
+function mayRemove(l: Lifetime, key: string): boolean {
   const parts = parseCopyKey(key);
   if (!parts) return false;
-  if (parts.gen !== null) return removeKey(key);
-  if (parts.id !== l.copyId || l.idState !== "held" || l.hold === null) return false;
-  return removeHeldKey(key, value);
+  return parts.gen !== null || (parts.id === l.copyId && l.idState === "held" && l.hold !== null);
+}
+
+function removeOwned(l: Lifetime, key: string, value: string): boolean {
+  if (!mayRemove(l, key)) return false;
+  return parseCopyKey(key)?.gen === null ? removeHeldKey(key, value) : removeKey(key);
 }
 
 /// The tab no longer needs a copy: its own keys go, never another's.
@@ -538,14 +563,17 @@ function removeOwnCopy(l: Lifetime): void {
     if (removeOwned(l, key, entry.value)) {
       l.owned.delete(key);
       l.preds.delete(key);
-    } else if (key === proved) {
-      // A proved key that stays (its lock is not held here) is left to its
-      // holder; this lifetime keeps naming it as superseded.
+    } else if (key === proved && !mayRemove(l, key)) {
+      // A proved key whose lock is not held here is left to its holder;
+      // this lifetime keeps naming it as superseded. A key it may remove
+      // stays owned, so a later write, a clean settle or the close tries
+      // again, and every later copy names it.
       l.preds.set(key, entry.gen);
       l.owned.delete(key);
     }
   }
   l.proof = null;
+  l.lastGoodKey = null;
   tick(l.id);
 }
 
@@ -587,14 +615,15 @@ export function noteInputHold(tabId: string, stillUncaptured: boolean): void {
 }
 
 /// A write trigger (the debounce, a wake, a grant): a tab with uncaptured
-/// input is held again first.
-function writeTrigger(l: Lifetime): void {
+/// input is held again first. With `verify`, a proof counts only while
+/// storage still holds its bytes.
+function writeTrigger(l: Lifetime, verify = false): void {
   if (l.ended) return;
   if (uncaptured.has(l.id)) holdLifetime(l);
   const tab = tabOf(l);
   if (!tab) return;
   if (needsCopy(tab)) {
-    if (!provedCurrent(l, tab, false)) writeCopy(l, tab);
+    if (!provedCurrent(l, tab, verify)) writeCopy(l, tab);
   }
 }
 
@@ -612,6 +641,7 @@ function startLifetime(tab: FileTab): Lifetime {
     owned: new Map(),
     preds: new Map(),
     proof: null,
+    lastGoodKey: null,
     failure: null,
     doubtId: null,
     timer: null,
@@ -704,6 +734,11 @@ function rekey(l: Lifetime): void {
       l.preds.set(key, entry.gen);
     }
   }
+  // A proof may name the lost id's key, which another window may now take
+  // or remove; under a doubt it would still read current. The last good
+  // key is kept only while this lifetime still owns it.
+  l.proof = null;
+  if (l.lastGoodKey !== null && !l.owned.has(l.lastGoodKey)) l.lastGoodKey = null;
   l.take?.abort();
   l.take = null;
   l.hold = null;
@@ -733,35 +768,53 @@ function onLost(names: readonly string[]): void {
   }
 }
 
+/// The browser took back a hold it had granted (a page it put in the
+/// back/forward cache, whose request it rejects at the wake): the name is
+/// lost as a wake check would find it, and a check settles the rest.
+function onRevoked(name: string): void {
+  if (noLock) return;
+  onLost([name]);
+  pageLife?.check();
+}
+
 /// The doubt ended: each tab writes its copy in its normal form (its doubt
-/// keys go once that is proved), or, if it stopped needing one while the
-/// doubt held removals back, removes its keys now.
+/// keys go once that is proved), its proof read against storage, since
+/// another window may have removed its key while this page slept unseen;
+/// or, if it stopped needing one while the doubt held removals back,
+/// removes its keys and drops its proof now.
 function onDoubtEnded(): void {
   for (const l of lifetimes.values()) {
     l.doubtId = null;
     tick(l.id);
     const tab = tabOf(l);
-    if (tab && !needsCopy(tab) && l.owned.size > 0) removeOwnCopy(l);
-    else writeTrigger(l);
+    if (tab && !needsCopy(tab)) removeOwnCopy(l);
+    else writeTrigger(l, true);
   }
   for (const listener of lifetimeListeners) listener("doubt-ended", "");
 }
 
-/// The manager refused in a way that proves nothing: every lifetime moves to
-/// a page-private id whose copies are written unprotected.
+/// The manager refused in a way that proves nothing: it is asked nothing
+/// more, the doubt it armed ends, and every lifetime moves to a
+/// page-private id whose copies are written unprotected.
 function onLockFailure(failure: LockManagerFailure): void {
   if (noLock) return;
   console.warn("[chan] recovery copies: the lock manager failed; copies are kept without locks", failure.cause);
   noLock = true;
   lockFailed = true;
+  failedLifeGen = (pageLife?.lifeGen ?? 0) + 1;
+  pageLife = null;
+  pageLocks = null;
   for (const l of lifetimes.values()) {
-    if (l.hold) {
-      // The manager's word on this hold is no longer trusted; its key stays.
-      l.hold = null;
-    }
+    // The manager's word on this hold is no longer trusted; its key stays.
+    l.hold = null;
+    // A proof under the ended doubt or of a protected key proves nothing
+    // now, and a doubt id names no doubt.
+    l.proof = null;
+    l.doubtId = null;
     rekey(l);
     writeTrigger(l);
   }
+  for (const listener of lifetimeListeners) listener("lock-failed", "");
 }
 
 /// The lifetimes of the layout's file tabs, started and ended as tabs open
@@ -817,7 +870,11 @@ export function tabOfLifetime(lifetime: string): FileTab | null {
 export function copyStatus(lifetime: string): CopyStatus {
   void statusTicks.get(lifetime);
   const l = lifetimes.get(lifetime);
-  if (!l) return NO_STATUS;
+  if (!l) {
+    // A read before the lifetime starts runs again once it does.
+    void lifetimeEpoch;
+    return NO_STATUS;
+  }
   const tab = tabOf(l);
   if (!tab) return NO_STATUS;
   const needed = needsCopy(tab);
@@ -840,9 +897,19 @@ export function copyStatusForTab(tabId: string): CopyStatus {
   return tab ? copyStatus(tab.tabLifetimeId) : NO_STATUS;
 }
 
+/// Starts the lifetime of each open file tab the tracking effect has not
+/// reached yet (a tab opened in this turn), so a store now does not skip it.
+function startUntracked(): void {
+  if (!installed) return;
+  for (const t of untrack(() => host?.openFileTabs() ?? [])) {
+    if (!lifetimes.has(t.tabLifetimeId)) startLifetime(t);
+  }
+}
+
 /// Store the copy of `lifetime` now if it needs one and the stored one does
 /// not match, verifying the stored bytes; synchronous, no network.
 export function storeCopyNow(lifetime: string): CopyStatus {
+  if (!lifetimes.has(lifetime)) startUntracked();
   const l = lifetimes.get(lifetime);
   if (!l) return NO_STATUS;
   if (uncaptured.has(l.id)) holdLifetime(l);
@@ -870,6 +937,7 @@ export interface StoreAllResult {
 /// and reports what is not kept.
 export function storeAllCopiesNow(): StoreAllResult {
   const failures: StoreAllResult["failures"] = [];
+  startUntracked();
   for (const l of [...lifetimes.values()]) {
     if (uncaptured.has(l.id)) holdLifetime(l);
     const tab = tabOf(l);
@@ -945,9 +1013,11 @@ function onStorage(event: Event): void {
 // App-load sweep.
 
 /// At app load: the ledger, and the 7-day TTL by class. A protected key is
-/// removed only under an `ifAvailable` hold of its id and only while a
-/// re-read finds the same old value; an unprotected key by its exact key;
-/// legacy, foreign and unreadable values never.
+/// removed only under an `ifAvailable` hold of its id, only while a re-read
+/// finds the same old value, and only when no arm came between the ask and
+/// the grant (a grant during a doubt, or across one, removes nothing); an
+/// unprotected key by its exact key; legacy, foreign and unreadable values
+/// never.
 function sweepAtLoad(now: number): void {
   rescanLedger();
   for (const key of storedKeys()) {
@@ -967,10 +1037,11 @@ function sweepAtLoad(now: number): void {
     if (!locks) continue;
     const raw = read.raw;
     const owner = {};
+    const gen = lifeGen();
     void locks.take(copyLockName(parts.id), owner, { ifAvailable: true }).then((hold) => {
       if (!hold) return;
       try {
-        removeHeldKey(key, raw);
+        if (!doubtArmed() && !noLock && lifeGen() === gen) removeHeldKey(key, raw);
       } finally {
         hold.release();
       }
@@ -992,10 +1063,16 @@ export function installRecoveryCopies(page: Window = window): () => void {
   if (installed) return () => {};
   installed = true;
   if (lockManager && !noLock) {
-    pageLocks = new PageLocks(lockManager, onLockFailure);
+    pageLocks = new PageLocks(lockManager, onLockFailure, onRevoked);
+    // A failed manager's page life is let go but may still answer a check it
+    // started, or a revocation of its own lock: nothing it says then counts.
     pageLife = new PageLife(lockManager, pageLocks, SESSION_ID, {
-      lost: onLost,
-      doubtEnded: onDoubtEnded,
+      lost: (names) => {
+        if (!noLock) onLost(names);
+      },
+      doubtEnded: () => {
+        if (!noLock) onDoubtEnded();
+      },
       failed: onLockFailure,
     });
     pageLife.start();
