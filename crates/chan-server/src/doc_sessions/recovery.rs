@@ -1917,9 +1917,15 @@ fn draft_primary(kind: RecoveryKind, name: &str) -> String {
 /// `Done` before the journal's. A lifecycle that cannot be begun
 /// (`BusyDraft`: a pin held past the wait), a second keep that is not
 /// `Proven`, and a removal that is not `Done` keep the pair and are the
-/// error; after a removal that is not `Done` the next load in this process
-/// proves the draft again. The hold ends when this returns, an unwind
-/// included, and never retires the draft. While it lasts, a page's save or
+/// error. What follows is the caller's. The marked path's load and the load
+/// of a pair whose text is not admitted refuse, and the next load in this
+/// process proves the same draft again and removes the pair. The load over a
+/// gone file, a document's open or a drawing's, holds the text in a session
+/// in conflict with the missing file instead, and no further load of the
+/// path comes while that session lives: the text is then in the draft, told
+/// of, and in that session, until the session is closed and a later load
+/// proves the same draft again and removes the pair. The hold ends when this
+/// returns, an unwind included, and never retires the draft. While it lasts, a page's save or
 /// read of that one draft is refused, for as long as the removal takes: a
 /// removal that never returns (a store on a dead mount) holds the draft for
 /// the life of the process, since a held lifecycle has no timeout.

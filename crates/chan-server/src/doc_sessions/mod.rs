@@ -5635,8 +5635,9 @@ fn replayed_over(mut record: RecoveryRecord, head: Option<journal::Replayed>) ->
 ///    proven on stable storage, with no second read of it
 ///    ([`remove_settled_pair`]); where it is not, the pair stays.
 ///
-/// The drafts it keeps and the files it sets aside are told of in
-/// `notices` before it returns. Blocking.
+/// Each draft it keeps is told of in `notices` as soon as it is proven,
+/// whatever its pair's removal then answers, and the files it sets aside
+/// before it returns. Blocking.
 fn load_pair(
     workspace: &Arc<Workspace>,
     path: &str,
@@ -5718,10 +5719,9 @@ fn load_pair(
                 return Loaded::Left;
             }
             Loader::Open(GoneFiles::Draft) => {
-                match recovery::keep_as_draft(workspace, &record, &record.authority.content, |_| {})
-                {
-                    Ok(draft) => {
-                        tell(notices, vec![KeptNotice::of(draft)]);
+                let told = |draft| tell(notices, vec![KeptNotice::of(draft)]);
+                match recovery::keep_as_draft(workspace, &record, &record.authority.content, told) {
+                    Ok(_) => {
                         return Loaded::NoPair {
                             slot: RecordSlot::absent(),
                         };
@@ -5879,8 +5879,9 @@ fn sweep_pair(workspace: &Workspace, path: &str) -> Outcome<()> {
 
 /// The load of a pair whose replayed text or baseline a session cannot be
 /// admitted holding: no session is built from it, and its text is kept as
-/// a draft, which removes the pair once the draft is proven and, held
-/// against writes, proven again ([`recovery::keep_as_draft`]). An open that
+/// a draft, told of as soon as it is proven, which removes the pair once
+/// the draft, held against writes, is proven again
+/// ([`recovery::keep_as_draft`]). An open that
 /// keeps no draft ([`GoneFiles::Leave`]) leaves the pair, and so does a
 /// draft not proven, which refuses the load: a session an attach built from
 /// the file could write over the pair.
@@ -5903,13 +5904,11 @@ fn keep_unadmitted(
         path,
         "a recovered document's text is past what its record can hold; kept as a draft"
     );
-    match recovery::keep_as_draft(workspace, &record, &record.authority.content, |_| {}) {
-        Ok(draft) => {
-            tell(notices, vec![KeptNotice::of(draft)]);
-            Loaded::NoPair {
-                slot: RecordSlot::absent(),
-            }
-        }
+    let told = |draft| tell(notices, vec![KeptNotice::of(draft)]);
+    match recovery::keep_as_draft(workspace, &record, &record.authority.content, told) {
+        Ok(_) => Loaded::NoPair {
+            slot: RecordSlot::absent(),
+        },
         Err(error) => {
             tracing::warn!(
                 path,
@@ -5927,13 +5926,13 @@ fn keep_unadmitted(
 /// pair. The pair is read and set right for its class as every load does
 /// ([`recovery::load`]); then a pair that holds unwritten text is replayed
 /// and its text kept as a draft ([`recovery::keep_as_draft`]: the draft
-/// proven, then, held against writes and proven again, the record's removal
-/// `Done`, then the journal's) and the draft told of, and a record that
-/// holds nothing unwritten (clean, removed, the empty record, an older
-/// release's marker) is swept with no draft. Only then is the mark cleared,
-/// and a session is built from the file as where no pair holds text. A load
-/// that cannot go on, and a draft not kept, refuse the load and leave the
-/// mark for the next.
+/// proven and told of, whatever follows, then, held against writes and
+/// proven again, the record's removal `Done`, then the journal's), and a
+/// record that holds nothing unwritten (clean, removed, the empty record,
+/// an older release's marker) is swept with no draft. Only then is the mark
+/// cleared, and a session is built from the file as where no pair holds
+/// text. A load that cannot go on, and a draft not kept, refuse the load and
+/// leave the mark for the next.
 ///
 /// An open that keeps no draft ([`GoneFiles::Leave`]: an Everything reset's,
 /// which wipes the drafts) does not load the path: its pair and its mark
@@ -5975,11 +5974,9 @@ fn load_marked(
             ) =>
         {
             let record = replayed_over(record, loaded.head);
-            match recovery::keep_as_draft(workspace, &record, &record.authority.content, |_| {}) {
-                Ok(draft) => {
-                    tell(notices, vec![KeptNotice::of(draft)]);
-                    RecordSlot::absent()
-                }
+            let told = |draft| tell(notices, vec![KeptNotice::of(draft)]);
+            match recovery::keep_as_draft(workspace, &record, &record.authority.content, told) {
+                Ok(_) => RecordSlot::absent(),
                 Err(error) => {
                     tracing::warn!(
                         path,
@@ -16756,6 +16753,154 @@ mod tests {
                 later.is_ok(),
                 "a write after the job ended is taken: {later:?}"
             );
+        }
+
+        /// A draft a load proves is told of before its pair's removal is
+        /// tried, whatever that removal answers: with the record's removal
+        /// `Unknown` (its unlink took, its directory's sync failed) or
+        /// `NotDone`, the attach is refused and the registry already names
+        /// the draft, in the load of a marked path and in that of a pair whose
+        /// text is not admitted. The next attach finds no record, or proves
+        /// the same draft again and removes the pair, builds its session from
+        /// the file, and ends with that one notice of the draft.
+        #[tokio::test]
+        async fn a_proven_draft_is_told_of_whatever_its_pairs_removal_answers() {
+            let big = "\"".repeat(13 * 1024 * 1024);
+            let removals = [
+                ("unknown", Stage::UnlinkDirSync, "v1/documents"),
+                ("not done", Stage::Unlink, "v1/documents/a.md.json"),
+            ];
+            for (marked, (removal, stage, named)) in [true, false]
+                .into_iter()
+                .flat_map(|marked| removals.map(|removal| (marked, removal)))
+            {
+                let label = format!(
+                    "{}, {removal}",
+                    if marked { "marked" } else { "not admitted" }
+                );
+                let (fx, file) = if marked {
+                    let fx = fixture(&[("a.md", "hello")]);
+                    leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
+                    drop(recovery::ArmedMark::arm(&fx.workspace, "a.md"));
+                    assert!(
+                        recovery::marked(&fx.workspace, "a.md"),
+                        "fixture: the path is marked"
+                    );
+                    (fx, "hello")
+                } else {
+                    let fx = fixture(&[("a.md", "disk")]);
+                    let record =
+                        record_of("a.md", &big, "disk", 14 * 1024 * 1024, RecoveryState::Dirty);
+                    put_pair(&fx, &record, None);
+                    (fx, "disk")
+                };
+                let registry = Arc::new(DocRegistry::new());
+                let (failing, fired) = fail_stage(&fx, stage, named);
+                let refused = attached_text(&registry, &fx.workspace, "a.md").await;
+                drop(failing);
+                assert_eq!(fired.load(Ordering::SeqCst), 1, "{label}: the hook fired");
+                assert!(
+                    refused.is_err(),
+                    "{label}: the attach is refused: {:?}",
+                    refused.map(|text| text.len())
+                );
+                let told = registry.recovery_notices();
+                assert!(
+                    matches!(
+                        told.as_slice(),
+                        [RecoveryNotice::Draft { path, draft, .. }]
+                            if path == "a.md" && draft == "recovered-a.md"
+                    ),
+                    "{label}: the draft is told of: {told:?}"
+                );
+                let served = attached_text(&registry, &fx.workspace, "a.md").await;
+                assert_eq!(
+                    served.as_deref(),
+                    Ok(file),
+                    "{label}: the next attach builds from the file"
+                );
+                assert_eq!(
+                    registry.recovery_notices(),
+                    told,
+                    "{label}: the one notice of the draft"
+                );
+            }
+        }
+
+        /// An open over a document whose file is gone, its draft proven and
+        /// its record's removal failing, `Unknown` (the unlink took, the
+        /// directory's sync failed) or `NotDone`: the draft is told of, and
+        /// the load holds the text in a session in conflict with the removal
+        /// and tells of that conflict. Once that session is closed for good
+        /// and the path loaded again in the same process, the same draft is
+        /// proven with no second copy, the pair goes, and the draft is told
+        /// of once.
+        #[tokio::test]
+        async fn a_gone_files_draft_whose_removal_fails_is_told_of_beside_its_conflict() {
+            for (label, stage, named) in [
+                ("unknown", Stage::UnlinkDirSync, "v1/documents"),
+                ("not done", Stage::Unlink, "v1/documents/a.md.json"),
+            ] {
+                let fx = fixture(&[("a.md", "hello")]);
+                leave_dirty_record(&fx, "a.md", json!([5, [0, "Y"]])).await;
+                std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+                let restarted = Arc::new(DocRegistry::new());
+                let (failing, fired) = fail_stage(&fx, stage, named);
+                load_on_blocking(&restarted, &fx.workspace).await;
+                drop(failing);
+                assert_eq!(fired.load(Ordering::SeqCst), 1, "{label}: the hook fired");
+                let draft = RecoveryNotice::Draft {
+                    path: "a.md".to_string(),
+                    draft: "recovered-a.md".to_string(),
+                    draft_id: fx.workspace.draft_id("recovered-a.md").unwrap(),
+                };
+                let conflict = RecoveryNotice::Conflict {
+                    path: "a.md".to_string(),
+                };
+                assert_eq!(
+                    restarted.recovery_notices(),
+                    vec![draft.clone(), conflict],
+                    "{label}: the draft and the conflict are told of"
+                );
+                let held = restarted.get("a.md").map(|session| {
+                    let st = session.lock_state();
+                    (
+                        st.text.clone(),
+                        matches!(st.session_state, SessionState::Conflicted(_)),
+                    )
+                });
+                assert_eq!(
+                    held,
+                    Some(("helloY".to_string(), true)),
+                    "{label}: (text, in conflict) of the session the load built"
+                );
+
+                restarted.record_all(&fx.workspace).await;
+                let closed = restarted
+                    .close_all_at_shutdown(Some(&fx.workspace), &fx.self_writes, StopKind::Close)
+                    .await;
+                assert_eq!(
+                    closed.lost,
+                    Vec::<String>::new(),
+                    "{label}: nothing is lost"
+                );
+                load_on_blocking(&restarted, &fx.workspace).await;
+                assert_eq!(
+                    (
+                        restarted.recovery_notices(),
+                        draft_names(&fx),
+                        pair_at(&fx, "a.md"),
+                        restarted.get("a.md").is_some()
+                    ),
+                    (
+                        vec![draft],
+                        vec!["recovered-a.md".to_string()],
+                        (false, false),
+                        false
+                    ),
+                    "{label}: (notices, drafts, pair, a session) after the second load"
+                );
+            }
         }
 
         /// A file that goes between the load's classification of its path and
