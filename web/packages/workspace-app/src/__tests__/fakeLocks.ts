@@ -1,8 +1,10 @@
 // A deterministic stand-in for the Web Locks API shared by several simulated
 // windows of one origin. Each window gets its own client view; `kill` ends a
 // window the way a closed or crashed page ends: every lock it holds is
-// released and its pending requests are dropped without settling. Only the
-// exclusive mode is modelled; the recovery liveness code uses no other.
+// released and its pending requests are dropped without settling. `evict`
+// takes a living window's locks back the way WebKit does for a page entering
+// the back/forward cache. Only the exclusive mode is modelled; the recovery
+// liveness code uses no other.
 //
 // Grants run their callback in a microtask, as the browser runs it in a later
 // task, so a test observes a grant only after awaiting. Nothing here reads a
@@ -23,6 +25,10 @@ interface Pending {
 interface Held {
   client: string;
   name: string;
+  /// The granted request. A grant is one request's, so settling a callback
+  /// of a grant the browser already let go never releases a later grant of
+  /// the same name to the same window.
+  pending: Pending;
 }
 
 export type FakeLockClient = Pick<LockManager, "request" | "query">;
@@ -70,6 +76,19 @@ export class FakeLockManager {
   releaseAll(id: string): void {
     for (const [name, held] of [...this.#held]) {
       if (held.client === id) this.#release(name);
+    }
+  }
+
+  /// Takes back every lock the living window `id` holds, as WebKit does for a
+  /// page entering the back/forward cache: each lock is released and its
+  /// granted request rejects with an `AbortError`, while the callback's own
+  /// promise is left to the page. Its queued requests stay queued and it can
+  /// still request.
+  evict(id: string): void {
+    for (const [name, held] of [...this.#held]) {
+      if (held.client !== id) continue;
+      this.#release(name);
+      held.pending.reject(new DOMException("Promise was rejected because the browsing context is going away", "AbortError"));
     }
   }
 
@@ -137,12 +156,12 @@ export class FakeLockManager {
     const queue = this.#queues.get(name);
     const next = queue?.shift();
     if (!next) return;
-    this.#held.set(name, { client: next.client, name });
+    this.#held.set(name, { client: next.client, name, pending: next });
     queueMicrotask(() => this.#run(next, { name, mode: "exclusive" } as Lock));
   }
 
   #run(pending: Pending, lock: Lock | null): void {
-    if (lock && this.#held.get(pending.name)?.client !== pending.client) return;
+    if (lock && this.#held.get(pending.name)?.pending !== pending) return;
     if (pending.onAbort) pending.signal?.removeEventListener("abort", pending.onAbort);
     if (lock && pending.signal?.aborted) {
       this.#releaseFrom(pending);
@@ -169,7 +188,7 @@ export class FakeLockManager {
   }
 
   #releaseFrom(pending: Pending): void {
-    if (this.#held.get(pending.name)?.client === pending.client) this.#release(pending.name);
+    if (this.#held.get(pending.name)?.pending === pending) this.#release(pending.name);
   }
 
   #release(name: string): void {
