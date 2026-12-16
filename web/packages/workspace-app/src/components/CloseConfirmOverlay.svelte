@@ -12,7 +12,7 @@
     resolveCloseConfirm,
   } from "../state/closeConfirm.svelte";
   import { appInputBlocked, discardWindowSession, setTransientStatus, ui } from "../state/store.svelte";
-  import { flushEditsToRecovery, tmuxPaneTabs } from "../state/tabs.svelte";
+  import { flushEditsBeforeLeave, tmuxPaneTabs } from "../state/tabs.svelte";
   import { api } from "../api/client";
   import { errorText } from "../api/errors";
   import { connectionHealth } from "../state/connectionHealth.svelte";
@@ -72,7 +72,7 @@
   // a refusal keeps the prompt up with its reason; a prompt cancelled while
   // the desktop answered closes nothing.
   async function close(): Promise<void> {
-    flushEditsToRecovery();
+    flushEditsBeforeLeave();
     if (await answerCloseConfirm(true)) return;
     const prompt = closeConfirmState.resolve;
     const wanted = (): boolean => closeConfirmState.resolve === prompt;

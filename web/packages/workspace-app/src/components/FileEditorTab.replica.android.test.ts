@@ -20,8 +20,8 @@ vi.hoisted(() => {
 });
 
 /// One fake lock manager for the windows of this origin; the page under test
-/// is "this-window". Installed before editorBuffer loads, which takes its
-/// page's lock manager at load.
+/// is "this-window". Installed before the recovery modules load, which take
+/// their page's lock manager at load.
 await vi.hoisted(async () => {
   const { FakeLockManager } = await import("../__tests__/fakeLocks");
   Object.defineProperty(globalThis.navigator, "locks", { value: new FakeLockManager().client("this-window"), configurable: true });

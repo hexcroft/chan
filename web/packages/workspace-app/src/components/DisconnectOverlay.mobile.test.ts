@@ -141,7 +141,7 @@ describe("DisconnectOverlay on mobile", () => {
     expect(button(target, "Reload")).toBeDefined();
   });
 
-  test("Reload flushes unsaved editor edits before recovery and again at the reload boundary", async () => {
+  test("Reload holds and then sends unsaved editor edits before recovery, and again at the reload boundary", async () => {
     mobileWindow("lib-dev-1");
     const order: string[] = [];
     const unregister = registerPendingEditFlush("tab-1", {
@@ -161,7 +161,7 @@ describe("DisconnectOverlay on mobile", () => {
       button(target, "Reload")!.click();
       await settle();
 
-      expect(order).toEqual(["hold", "mobile_recover_connection", "hold", "reload_window"]);
+      expect(order).toEqual(["hold", "send", "mobile_recover_connection", "hold", "send", "reload_window"]);
     } finally {
       unregister();
     }

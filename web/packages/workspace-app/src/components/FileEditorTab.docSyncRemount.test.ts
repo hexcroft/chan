@@ -25,7 +25,9 @@ import {
   saveTabEdits, setMode, type FileTab, type LeafNode,
 } from "../state/tabs.svelte";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
-import { bufferKey, flushPendingBufferWrites, readEditorBuffer } from "../state/editorBuffer";
+import { storeAllCopiesNow } from "../state/recoveryCopies.svelte";
+import { workspace } from "../state/workspace.svelte";
+import { installRecovery, plantCopy, recoveryKeys, storedCopyText } from "../__tests__/recoveryStorage";
 
 class TestResizeObserver {
   observe() {}
@@ -115,6 +117,7 @@ const docSockets: FakeDocSocket[] = [];
 let serverDirty = false;
 const mounted: Array<Record<string, unknown>> = [];
 let timers: TimerTrack;
+let stopRecovery: () => void = () => {};
 
 function snap(doc: string, version = 0) {
   return {
@@ -234,12 +237,14 @@ beforeEach(async () => {
   });
   setSocketFactory((url) => new FakeDocSocket(url) as unknown as WebSocket);
   await refreshWorkspace();
+  stopRecovery = installRecovery();
 });
 
 afterEach(async () => {
   for (const app of mounted.splice(0)) unmount(app);
   document.body.innerHTML = "";
   await settle(2);
+  stopRecovery();
   if (confirmState.open) resolveConfirm(false);
   dismissConflict();
   clearRecentlyClosedTabsForTest();
@@ -311,12 +316,12 @@ describe("FileEditorTab with a read-only tab that holds text past its base", () 
 });
 
 describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
-  test("same-page recovery: a clean same-path tab preserves the ordinary recovery entry", async () => {
+  test("same-page recovery: a clean same-path tab leaves the edited tab's recovery copy", async () => {
     const { tab, target } = await mountAttachedTab();
     typeAtEnd(editorView(target), "A"); await settle();
     typeAtEnd(editorView(target), "B"); await settle();
-    flushPendingBufferWrites();
-    expect(readEditorBuffer(PATH)?.content).toBe("helloAB");
+    storeAllCopiesNow();
+    expect(storedCopyText(PATH)).toBe("helloAB");
     localStorage.setItem("chan.docsync", "0");
     const sibling = makeTab();
     sibling.id = "clean-sibling";
@@ -325,10 +330,10 @@ describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
     await settle();
     expect(editorView(target).state.doc.toString()).toBe("helloAB");
     expect(tab.content).toBe("helloAB");
-    expect(readEditorBuffer(PATH)?.content).toBe("helloAB");
+    expect(storedCopyText(PATH)).toBe("helloAB");
   });
 
-  test.each(["divergent", "missing-lineage", "rebase-error"])("same-page recovery: %s hold survives a clean sibling and offers its buffer on a later page", async kind => {
+  test.each(["divergent", "missing-lineage", "rebase-error"])("same-page recovery: %s hold survives a clean sibling and offers its copy on a later page", async kind => {
     const { tab, target, s0 } = await mountAttachedTab();
     const early = kind === "rebase-error" ? triggerHardResync(s0) : null;
     typeAtEnd(editorView(target), "A");
@@ -355,27 +360,30 @@ describe("FileEditorTab remount during a fresh-dial snapshot hold", () => {
       : "Save confirmation is missing. Your text is still in this tab; automatic saving is paused.");
     expect(target.textContent).not.toContain("Your text differs from the server text.");
     expect(replacement.frames("push")).toHaveLength(0);
-    flushPendingBufferWrites();
-    const stored = readEditorBuffer(PATH);
-    expect(stored?.content).toBe("helloAB");
+    storeAllCopiesNow();
+    const stored = storedCopyText(PATH);
+    expect(stored).toBe("helloAB");
     localStorage.setItem("chan.docsync", "0");
     const sibling = makeTab();
     sibling.id = "clean-sibling";
     const siblingTarget = document.body.appendChild(document.createElement("div"));
     mounted.push(mount(FileEditorTab, { target: siblingTarget, props: { tab: sibling, active: true, focused: false } }));
     await settle();
-    expect(readEditorBuffer(PATH)?.content, "a clean sibling cannot clear held work").toBe("helloAB");
+    expect(storedCopyText(PATH), "a clean sibling cannot clear held work").toBe("helloAB");
 
-    // The persisted bytes are unchanged; only the page identity differs on
-    // the next load, as in the ordinary editor recovery tests.
+    // The stored text is unchanged; only the load that left it differs on
+    // the next page: its copy is stored under an id this page never held.
     for (const app of mounted.splice(0)) unmount(app);
+    stopRecovery();
+    for (const key of recoveryKeys()) localStorage.removeItem(key);
+    plantCopy(PATH, stored!, { root: workspace.info!.root });
     resetDocSyncForTests();
-    localStorage.setItem(bufferKey(PATH), JSON.stringify({ ...stored, sessionId: "previous-page" }));
     localStorage.setItem("chan.docsync", "0");
     const fresh = makeTab();
     fresh.saved = "PhelloA";
     fresh.content = "PhelloA";
     layout.nodes = { [PANE_A]: { kind: "leaf", id: PANE_A, tabs: [fresh], activeTabId: fresh.id } };
+    stopRecovery = installRecovery();
     const current = (layout.nodes[PANE_A] as LeafNode).tabs[0] as FileTab;
     const next = document.body.appendChild(document.createElement("div"));
     mounted.push(mount(FileEditorTab, { target: next, props: { tab: current, active: true, focused: false } }));
@@ -593,9 +601,9 @@ describe("a mounted tab that stops being eligible for its session", () => {
     await saving;
     await settle();
     const seen = () => {
-      flushPendingBufferWrites();
+      storeAllCopiesNow();
       return { unsaved: isDirty(tab), toolbar: target.querySelector(".editor-toolbar .error")?.textContent?.trim() ?? null,
-        recovery: readEditorBuffer("notes/data.json")?.content ?? null };
+        recovery: storedCopyText("notes/data.json") };
     };
     const held = { unsaved: true, toolbar: "Not saved to disk: the server could not write it (disk full)", recovery: '{"a":1} ' };
     expect(seen()).toEqual(held);
@@ -771,11 +779,11 @@ describe("a tab that carries the unsaved mark of a session that ended, taken by 
   /// What the person has of the tab: the editor's text, whether the tab
   /// reads unsaved and by what, a choice and its wording, the recovery copy.
   function seen(tab: FileTab, target: HTMLElement) {
-    flushPendingBufferWrites();
+    storeAllCopiesNow();
     return {
       editor: editorView(target).state.doc.toString(), unsaved: isDirty(tab), mark: tab.unresolvedLiveSave === true,
       choice: tab.doc?.firstAttachChoice === true, reason: tab.doc?.choiceReason ?? null,
-      recovery: readEditorBuffer(tab.path)?.content ?? null,
+      recovery: storedCopyText(tab.path),
     };
   }
 
@@ -860,9 +868,9 @@ describe("a tab that carries the unsaved mark of a session that ended, taken by 
     // The person has not chosen when the session goes.
     setMode(tab, "pretty");
     await settle();
-    flushPendingBufferWrites();
+    storeAllCopiesNow();
     expect({ session: docSessionFor(tab.id) !== undefined, unsaved: isDirty(tab), mark: tab.unresolvedLiveSave,
-      line: tab.saveError ?? null, content: tab.content, recovery: readEditorBuffer(tab.path)?.content ?? null,
+      line: tab.saveError ?? null, content: tab.content, recovery: storedCopyText(tab.path),
       writes: write.mock.calls.length }).toEqual({
       session: false, unsaved: true, mark: true, line: DOC_SAVE_SENTENCES.stoppedUnwritten, content: '{"a":1} ',
       recovery: '{"a":1} ', writes: 0,
@@ -891,9 +899,9 @@ describe("a tab that carries the unsaved mark of a session that ended, taken by 
     });
     s1.frame({ type: "error", reason: "attach-failed", message: "not found" });
     await settle();
-    flushPendingBufferWrites();
+    storeAllCopiesNow();
     expect({ owns: docSessionFor(tab.id)?.ownsSaves() ?? false, unsaved: isDirty(tab), mark: tab.unresolvedLiveSave,
-      line: tab.saveError ?? null, recovery: readEditorBuffer(tab.path)?.content ?? null }).toEqual({
+      line: tab.saveError ?? null, recovery: storedCopyText(tab.path) }).toEqual({
       owns: false, unsaved: true, mark: true, line: DOC_SAVE_SENTENCES.stoppedUnwritten, recovery: '{"a":1} ',
     });
     await closeTab(PANE_A, tab.id);
@@ -1155,8 +1163,8 @@ describe("a push on the wire when its session is released", () => {
     const released = { session: docSessionFor(tab.id) !== undefined, socket: s0.readyState, ...marks(tab) };
     await ackLastPush(s0, 0);
     await saveTab(tab);
-    flushPendingBufferWrites();
-    expect({ released, saved: marks(tab), recovery: readEditorBuffer(tab.path)?.content ?? null,
+    storeAllCopiesNow();
+    expect({ released, saved: marks(tab), recovery: storedCopyText(tab.path),
       writes: write.mock.calls.length }).toEqual({
       released: { session: false, socket: 3, push: true, mark: true, line: DOC_SAVE_SENTENCES.stopped, unsaved: true },
       saved: { push: true, mark: true, line: DOC_SAVE_SENTENCES.stopped, unsaved: true },

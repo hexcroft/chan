@@ -12,7 +12,7 @@ import {
   isWindowDiscardedByLibrary,
   persistLayoutToHash,
 } from "./store.svelte";
-import { flushEditsToRecovery } from "./tabs.svelte";
+import { flushEditsBeforeLeave } from "./tabs.svelte";
 
 function discardedByLibrary(): boolean {
   return typeof isWindowDiscardedByLibrary === "function" && isWindowDiscardedByLibrary();
@@ -22,14 +22,14 @@ setWindowDiscardedReader(discardedByLibrary);
 
 registerPreRecoveryFlushHook(() => {
   if (discardedByLibrary()) return;
-  flushEditsToRecovery();
+  flushEditsBeforeLeave();
 });
 
 // Registered separately in departure order so a throw in one step cannot skip
 // the remaining steps or block reloadWindow().
 registerBeforeReloadHook(() => {
   if (discardedByLibrary()) return;
-  flushEditsToRecovery();
+  flushEditsBeforeLeave();
 });
 
 registerBeforeReloadHook(() => {

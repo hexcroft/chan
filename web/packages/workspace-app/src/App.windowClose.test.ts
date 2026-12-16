@@ -13,7 +13,7 @@
 // nothing. Every way the
 // page asks the desktop to hide or close its window, and an unload, first
 // writes what its tabs hold and have not saved, a drawing's stroke still
-// waiting for its serialize included, to the recovery buffer the next open
+// waiting for its serialize included, to the recovery copy the next open
 // of the file reads. A hide or close the desktop makes with no page code,
 // and a webview destroyed with no unload event, write nothing.
 
@@ -62,7 +62,7 @@ import { drawableBoard, drawableBoards } from "./__tests__/excalidraw";
 import { seatedGhostty } from "./__tests__/ghosttyTab";
 import { fileTab, readTab, resetLayout, terminalTab } from "./__tests__/tabs";
 import { allCommands } from "./state/commands";
-import { bufferKey, divergentBufferOrNull } from "./state/editorBuffer";
+import { storedCopies } from "./__tests__/recoveryStorage";
 import { assignOverride, hydrateOverrides } from "./state/keymapOverrides.svelte";
 import { closeTab, consumeLastMovedOutSession, hasAnyTab, isTerminalMoving, layout, markTerminalMovingOut, removeExplicitlyClosedTerminalTab, setTabContent, splitActive, type FileTab } from "./state/tabs.svelte";
 import { resolveCloseConfirm } from "./state/closeConfirm.svelte";
@@ -278,15 +278,13 @@ describe("what a window that goes leaves for the next open", () => {
     expect(readTab("board")?.content).toBe(EMPTY);
   }
 
-  /// What the next page load's open of `path` offers from the recovery
-  /// buffer, over the file as it is on disk. A load's id is fixed when the
-  /// load starts, so the entry this one wrote is relabelled as an earlier
-  /// load's, which is how the next load reads it.
+  /// What the next page load's open of `path` finds in the recovery copies
+  /// this load left, over the file as it is on disk: the text of the copy,
+  /// read as that load reads it, when it differs from the disk's.
   function nextOpenOffers(path: string, disk: string): string {
-    const raw = localStorage.getItem(bufferKey(path));
-    if (raw === null) return "nothing stored";
-    localStorage.setItem(bufferKey(path), JSON.stringify({ ...JSON.parse(raw), sessionId: "an-earlier-load" }));
-    return divergentBufferOrNull(path, path, disk)?.content ?? "nothing offered";
+    const copies = storedCopies(path);
+    if (copies.length === 0) return "nothing stored";
+    return copies[0]!.text === disk ? "nothing offered" : copies[0]!.text;
   }
 
   const WAYS: [string, () => Promise<void>][] = [

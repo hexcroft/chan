@@ -1,21 +1,21 @@
-/// Whether the page load that wrote an editor recovery entry is still open,
-/// read across windows of one origin through the Web Locks API.
+/// Web Locks for the editor's recovery copies, read across windows of one
+/// origin.
 ///
-/// Each page load holds one exclusive lock named after its SESSION_ID for as
-/// long as the page lives: the request's callback returns a promise that
-/// never settles, so only the browser releases the lock, when the page goes
-/// (closed, reloaded, crashed or discarded). Another window learns that the
-/// writer is gone by reading the manager's snapshot (no held lock of that
-/// name), or by a queued request that the browser grants when the holder
-/// goes. No clock, heartbeat or timestamp is part of the signal.
+/// An earlier release's page load held one exclusive lock named after its
+/// SESSION_ID (`chan:editor-load:<sid>`) for its life; `probeWriter` and
+/// `writerGone` read whether such a writer of a format-1 entry is still
+/// open. This release's pages share their locks through `PageLocks` (one
+/// browser request per name, owners waiting in the page) and check them at
+/// each wake through `PageLife`. No clock, heartbeat or timestamp is part of
+/// any signal here.
 ///
 /// The lock manager is a parameter so tests can drive several simulated
 /// windows over one fake; production passes `navigator.locks`, which exists
 /// only in a secure context (https, or http on a loopback host) of a browser
 /// that ships the API. Where it is missing, liveness is unknown.
 
-/// The part of the Web Locks API this module uses: `request` to hold a load's
-/// lock and to wait on a writer's, `query` to read whether a writer holds its.
+/// The part of the Web Locks API this module uses: `request` to hold and to
+/// wait on a name, `query` to read who holds which.
 export type LockManagerLike = Pick<LockManager, "request" | "query">;
 
 /// The page's own lock manager, or null where the page has none.
@@ -28,71 +28,9 @@ export function browserLockManager(): LockManagerLike | null {
   }
 }
 
-/// The lock a page load holds for its life.
+/// The lock an earlier release's page load held for its life.
 export function loadLockName(sessionId: string): string {
   return `chan:editor-load:${sessionId}`;
-}
-
-export interface LoadLock {
-  /// The lock was granted and has not been seen lost since.
-  readonly held: boolean;
-}
-
-/// Request this load's lock and hold it for the page's life. `onGranted`
-/// runs each time it is granted. A page restored from the back/forward cache
-/// queues a request for it again. A browser that kept the lock leaves that
-/// request waiting behind the page's own hold for the page's life; one that
-/// released it while the page was cached grants it, after any other window
-/// that took the name meanwhile lets go, and `onGranted` runs. An
-/// `ifAvailable` request would not do: another window's queued request on
-/// the name, granted at that instant, would make the page conclude it still
-/// holds a lock it lost. Each
-/// restore withdraws the previous restore's request if it still waits, so at
-/// most one is pending.
-///
-/// A manager that throws, or answers with something that is not a promise,
-/// leaves the lock unheld: the page's entries then carry no stamp and read
-/// as of unknown liveness, and the page still loads.
-export function holdLoadLock(
-  locks: LockManagerLike | null,
-  sessionId: string,
-  onGranted: () => void,
-  page: EventTarget | null,
-): LoadLock {
-  const state = { held: false };
-  if (!locks) return state;
-  const name = loadLockName(sessionId);
-  const keep = (): Promise<never> => {
-    state.held = true;
-    try {
-      onGranted();
-    } catch (error) {
-      console.error("[chan] editor recovery: restamping this page's entries failed", error);
-    }
-    return new Promise<never>(() => {});
-  };
-  const ask = (options: LockOptions, onRefused: () => void): void => {
-    try {
-      const answer: unknown = locks.request(name, options, keep);
-      if (typeof (answer as Promise<unknown> | undefined)?.catch === "function") (answer as Promise<unknown>).catch(onRefused);
-    } catch {
-      onRefused();
-    }
-  };
-  ask({}, () => {
-    state.held = false;
-  });
-  if (page) {
-    let pending: AbortController | null = null;
-    page.addEventListener("pageshow", (event) => {
-      if (!(event as PageTransitionEvent).persisted) return;
-      pending?.abort();
-      const request = new AbortController();
-      pending = request;
-      ask({ signal: request.signal }, () => {});
-    });
-  }
-  return state;
 }
 
 /// Whether the writer load `sessionId` still holds its lock, read from the

@@ -1,98 +1,86 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+// The reader of format-1 recovery entries, the ones earlier releases wrote
+// under `chan:editor-buffer:` and `chan:editor-buffer-draft:`. This page
+// writes none and removes none: an older page open beside it may replace an
+// entry at any moment, and its own prune removes its own. Each entry here is
+// written by hand, as an earlier release's page left it.
 
-// vitest's jsdom env here doesn't ship localStorage (window exists but
-// window.localStorage is undefined). Inline a minimal in-memory Storage
-// polyfill so the tests exercise the real buffer module against the
-// same shape the browser provides.
-beforeAll(() => {
-  if (typeof globalThis.localStorage !== "undefined") return;
-  let map = new Map<string, string>();
-  const storage: Storage = {
-    get length() { return map.size; },
-    clear() { map = new Map(); },
-    getItem(key: string) { return map.get(key) ?? null; },
-    key(i: number) { return Array.from(map.keys())[i] ?? null; },
-    removeItem(key: string) { map.delete(key); },
-    setItem(key: string, value: string) { map.set(key, value); },
-  };
-  Object.defineProperty(globalThis, "localStorage", { value: storage, configurable: true });
-});
-import {
-  bufferKey,
-  cancelPendingBufferWrite,
-  clearEditorBuffer,
-  divergentBufferOrNull,
-  flushPendingBufferWrites,
-  pruneEditorBuffers,
-  queueBufferWrite,
-  readEditorBuffer,
-  SESSION_ID,
-  writeEditorBuffer,
-} from "./editorBuffer";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { bufferKey, consumeLegacyEntry, divergentBufferOrNull, readEditorBuffer } from "./editorBuffer";
+import { LEGACY_CONSUMED_KEY } from "./recoveryCodec";
 import { draftClientPath } from "../api/fileIdentity";
 import { workspace } from "./workspace.svelte";
 import type { WorkspaceInfo } from "../api/types";
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
-// Hand-craft a buffer that looks like it came from a different page
-// load. The recovery banner is only ever offered for foreign-session
-// buffers, so most divergence tests need one of these.
+/// An entry an earlier page load left for `key`, as it wrote them.
 function writeForeignBuffer(
   key: string,
   content: string,
   path: string,
   updatedAt: number = Date.now(),
+  sessionId = "previous-load",
 ): void {
-  localStorage.setItem(
-    bufferKey(key),
-    JSON.stringify({ content, updatedAt, path, sessionId: "previous-load" }),
-  );
+  localStorage.setItem(bufferKey(key), JSON.stringify({ content, updatedAt, path, sessionId }));
+}
+
+/// Every key the store holds, sorted.
+function storedKeys(): string[] {
+  return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)!).sort();
 }
 
 beforeEach(() => {
-  // Fresh localStorage per test so prior entries don't bleed into
-  // eviction counts or reads.
-  if (typeof localStorage !== "undefined") {
-    localStorage.clear();
-  }
+  localStorage.clear();
 });
 
 afterEach(() => {
-  vi.useRealTimers();
+  vi.restoreAllMocks();
+  workspace.info = null;
 });
 
-describe("editorBuffer roundtrip", () => {
-  test("write + read returns the buffer stamped with the session id", () => {
-    writeEditorBuffer("notes/a.md", "hello", "notes/a.md");
-    const buf = readEditorBuffer("notes/a.md");
-    expect(buf).not.toBeNull();
-    expect(buf!.content).toBe("hello");
-    expect(buf!.path).toBe("notes/a.md");
-    expect(buf!.sessionId).toBe(SESSION_ID);
-    expect(typeof buf!.updatedAt).toBe("number");
+describe("reading an entry", () => {
+  test("returns what an earlier release stored, with its liveness stamp", () => {
+    localStorage.setItem(
+      bufferKey("notes/a.md"),
+      JSON.stringify({ content: "hello", updatedAt: 7, path: "notes/a.md", sessionId: "older-load", liveness: "lock" }),
+    );
+
+    expect(readEditorBuffer("notes/a.md")).toEqual({
+      content: "hello",
+      updatedAt: 7,
+      path: "notes/a.md",
+      sessionId: "older-load",
+      liveness: "lock",
+    });
+  });
+
+  test("an entry with no stamp, or a stamp this reader does not know, reads with none", () => {
+    localStorage.setItem(bufferKey("a.md"), JSON.stringify({ content: "x", updatedAt: 1, path: "a.md", sessionId: "s" }));
+    localStorage.setItem(bufferKey("b.md"), JSON.stringify({ content: "x", updatedAt: 1, path: "b.md", sessionId: "s", liveness: "heartbeat" }));
+
+    expect([readEditorBuffer("a.md")?.liveness, readEditorBuffer("b.md")?.liveness]).toEqual([undefined, undefined]);
   });
 
   test("read returns null when no entry", () => {
     expect(readEditorBuffer("notes/missing.md")).toBeNull();
   });
 
-  test("clear removes the entry", () => {
-    writeEditorBuffer("notes/a.md", "hello", "notes/a.md");
-    clearEditorBuffer("notes/a.md");
-    expect(readEditorBuffer("notes/a.md")).toBeNull();
-  });
-
   test("bufferKey uses the expected namespace prefix", () => {
     expect(bufferKey("notes/a.md")).toBe("chan:editor-buffer:notes/a.md");
   });
+
+  test("a read the store refuses reads as no entry and throws nothing", () => {
+    writeForeignBuffer("notes/a.md", "kept", "notes/a.md");
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new DOMException("storage read refused", "SecurityError");
+    });
+
+    expect(readEditorBuffer("notes/a.md")).toBeNull();
+  });
 });
 
-describe("editorBuffer workspace namespacing", () => {
-  afterEach(() => {
-    workspace.info = null;
-  });
-
+describe("workspace namespacing", () => {
   test("namespaces the key by workspace root so a same-relpath file in two workspaces does not collide", () => {
     workspace.info = { root: "/ws-a" } as unknown as WorkspaceInfo;
     const a = bufferKey("README.md");
@@ -109,372 +97,164 @@ describe("editorBuffer workspace namespacing", () => {
   });
 });
 
-describe("editorBuffer malformed-entry recovery", () => {
-  test("read returns null + clears entry when JSON is malformed", () => {
-    localStorage.setItem(bufferKey("bad"), "not-json");
-    expect(readEditorBuffer("bad")).toBeNull();
-    expect(localStorage.getItem(bufferKey("bad"))).toBeNull();
-  });
+// A malformed entry may be an older page's, or one this reader cannot parse:
+// it is not this page's to remove.
+describe("a malformed entry", () => {
+  test.each([
+    ["JSON that does not parse", "not-json"],
+    ["a field of the wrong type", JSON.stringify({ content: "ok", updatedAt: "not-a-number", path: "x.md", sessionId: "s" })],
+    ["no sessionId", JSON.stringify({ content: "ok", updatedAt: 1, path: "x.md" })],
+  ])("with %s reads as no entry and stays stored", (_what, raw) => {
+    localStorage.setItem(bufferKey("bad"), raw);
 
-  test("read returns null + clears entry when a field has the wrong type", () => {
-    localStorage.setItem(
-      bufferKey("bad"),
-      JSON.stringify({ content: "ok", updatedAt: "not-a-number", path: "x.md", sessionId: "s" }),
-    );
-    expect(readEditorBuffer("bad")).toBeNull();
-    expect(localStorage.getItem(bufferKey("bad"))).toBeNull();
-  });
-
-  test("read returns null + clears entry when sessionId is missing", () => {
-    localStorage.setItem(
-      bufferKey("bad"),
-      JSON.stringify({ content: "ok", updatedAt: Date.now(), path: "x.md" }),
-    );
-    expect(readEditorBuffer("bad")).toBeNull();
-    expect(localStorage.getItem(bufferKey("bad"))).toBeNull();
+    expect({ read: readEditorBuffer("bad"), offered: divergentBufferOrNull("bad", "bad", "disk"), kept: localStorage.getItem(bufferKey("bad")) })
+      .toEqual({ read: null, offered: null, kept: raw });
   });
 });
 
-describe("editorBuffer TTL eviction in pruneEditorBuffers", () => {
-  test("entries older than 7 days are evicted", () => {
-    const eightDaysAgo = Date.now() - 8 * MS_PER_DAY;
-    writeForeignBuffer("stale", "old", "x.md", eightDaysAgo);
-    writeEditorBuffer("fresh", "new", "y.md");
-
-    const evicted = pruneEditorBuffers();
-    expect(evicted).toBe(1);
-    expect(readEditorBuffer("stale")).toBeNull();
-    expect(readEditorBuffer("fresh")).not.toBeNull();
-  });
-
-  test("entries within TTL are kept", () => {
-    writeEditorBuffer("recent", "fresh", "x.md");
-    const evicted = pruneEditorBuffers();
-    expect(evicted).toBe(0);
-    expect(readEditorBuffer("recent")).not.toBeNull();
-  });
-
-  test("non-buffer localStorage entries are not touched", () => {
-    localStorage.setItem("unrelated-key", "value");
-    writeEditorBuffer("recent", "fresh", "x.md");
-    pruneEditorBuffers();
-    expect(localStorage.getItem("unrelated-key")).toBe("value");
-  });
-
-  test("an entry the store will not hand over is skipped, and the entries walked on either side of it are still pruned", () => {
-    const eightDaysAgo = Date.now() - 8 * MS_PER_DAY;
-    for (const name of ["first", "second", "third"]) writeForeignBuffer(name, "old", `${name}.md`, eightDaysAgo);
-    // The store refuses the entry it walks second, so a stale entry is walked
-    // on each side of it whatever order the store keeps its keys in, and a
-    // refusal that ended the walk would leave the one after it unpruned.
-    const refused = localStorage.key(1)!;
-    const others = [localStorage.key(0)!, localStorage.key(2)!];
-    // The store's own method when it is a Storage, else the stand-in's.
-    const store = typeof Storage !== "undefined" && localStorage instanceof Storage ? Storage.prototype : localStorage;
-    const getItem = store.getItem;
-    const spy = vi.spyOn(store, "getItem").mockImplementation(function (this: Storage, key: string) {
-      if (key === refused) throw new DOMException("storage read refused", "SecurityError");
-      return getItem.call(this, key);
-    });
-    let evicted = -1;
-    try {
-      expect(() => {
-        evicted = pruneEditorBuffers();
-      }, "a read the store refuses stays inside the prune").not.toThrow();
-    } finally {
-      spy.mockRestore();
-    }
-    expect(evicted, "the stale entries on either side of it are evicted").toBe(2);
-    expect(others.filter((key) => localStorage.getItem(key) !== null), "no stale entry beside it is left").toEqual([]);
-    expect(localStorage.getItem(refused), "the entry it could not read is left alone").not.toBeNull();
-  });
-
-  test("a walk the store cuts short still prunes what it read", () => {
-    writeForeignBuffer("stale", "old", "x.md", Date.now() - 8 * MS_PER_DAY);
-    writeForeignBuffer("later", "new", "y.md");
-    const store = typeof Storage !== "undefined" && localStorage instanceof Storage ? Storage.prototype : localStorage;
-    const key = store.key;
-    const spy = vi.spyOn(store, "key").mockImplementation(function (this: Storage, index: number) {
-      if (index >= 1) throw new DOMException("storage walk refused", "SecurityError");
-      return key.call(this, index);
-    });
-    let evicted = -1;
-    try {
-      expect(() => {
-        evicted = pruneEditorBuffers();
-      }, "a walk the store refuses stays inside the prune").not.toThrow();
-    } finally {
-      spy.mockRestore();
-    }
-    expect(evicted, "the entry read before the walk stopped is pruned").toBe(1);
-    expect(readEditorBuffer("stale")).toBeNull();
-    expect(readEditorBuffer("later"), "the entry after it is left for a later prune").not.toBeNull();
-  });
-
-  test("an error in the walk that is not the store's refusal is thrown", () => {
-    writeForeignBuffer("stale", "old", "x.md", Date.now() - 8 * MS_PER_DAY);
-    writeForeignBuffer("later", "new", "y.md");
-    const store = typeof Storage !== "undefined" && localStorage instanceof Storage ? Storage.prototype : localStorage;
-    const key = store.key;
-    const spy = vi.spyOn(store, "key").mockImplementation(function (this: Storage, index: number) {
-      if (index >= 1) throw new TypeError("a bug in the walk");
-      return key.call(this, index);
-    });
-    try {
-      expect(() => pruneEditorBuffers(), "a bug stays loud").toThrow(TypeError);
-    } finally {
-      spy.mockRestore();
-    }
-  });
-});
-
-describe("divergentBufferOrNull recovery decision", () => {
+describe("the offer decision", () => {
   test("returns null when no buffer exists", () => {
     expect(divergentBufferOrNull("notes/a.md", "notes/a.md", "disk")).toBeNull();
   });
 
-  test("returns null when buffer content matches disk (clean state)", () => {
+  test("returns null when the entry's content matches disk, and leaves the entry", () => {
     writeForeignBuffer("notes/a.md", "same", "notes/a.md");
     expect(divergentBufferOrNull("notes/a.md", "notes/a.md", "same")).toBeNull();
+    expect(readEditorBuffer("notes/a.md")?.content).toBe("same");
   });
 
-  test("returns null for the user's own current-session buffer even when it diverges", () => {
-    // The false-banner bug: a buffer written this session is the live
-    // edit (already in the editor), not a crashed prior session.
-    writeEditorBuffer("notes/a.md", "my unsaved edit", "notes/a.md");
-    expect(divergentBufferOrNull("notes/a.md", "notes/a.md", "disk")).toBeNull();
-  });
-
-  test("returns the buffer when a different session's content diverges", () => {
+  test("returns the entry when an earlier load's content diverges", () => {
     writeForeignBuffer("notes/a.md", "recovered", "notes/a.md");
-    const buf = divergentBufferOrNull("notes/a.md", "notes/a.md", "disk");
-    expect(buf).not.toBeNull();
-    expect(buf!.content).toBe("recovered");
+    expect(divergentBufferOrNull("notes/a.md", "notes/a.md", "disk")?.content).toBe("recovered");
   });
 
-  test("clears + returns null when the buffer's path doesn't match the tab", () => {
+  test("ignores an entry stored for another path and leaves it intact", () => {
     writeForeignBuffer("notes/a.md", "from-other-file", "notes/old.md");
     expect(divergentBufferOrNull("notes/a.md", "notes/new.md", "disk")).toBeNull();
-    expect(readEditorBuffer("notes/a.md")).toBeNull();
+    expect(readEditorBuffer("notes/a.md")?.content).toBe("from-other-file");
+  });
+
+  // The format-1 key joins the root and the path with an unescaped colon, so
+  // root `/w` with path `p:q` and root `/w:p` with path `q` share one key.
+  test("the entry of root /w and path p:q is not offered to root /w:p and path q, and stays", () => {
+    workspace.info = { root: "/w" } as unknown as WorkspaceInfo;
+    writeForeignBuffer("p:q", "text of p:q in /w", "p:q");
+    const key = bufferKey("p:q");
+    workspace.info = { root: "/w:p" } as unknown as WorkspaceInfo;
+
+    expect({ sameKey: bufferKey("q") === key, offered: divergentBufferOrNull("q", "q", "disk") }).toEqual({ sameKey: true, offered: null });
+    expect(localStorage.getItem(key), "the entry is left as it is").not.toBeNull();
   });
 
   test("returns a diverging buffer however long ago it was stamped, and leaves it stored", () => {
-    writeForeignBuffer("notes/a.md", "older work", "notes/a.md", Date.now() - MS_PER_DAY);
+    writeForeignBuffer("notes/a.md", "older work", "notes/a.md", Date.now() - 8 * MS_PER_DAY);
     expect(divergentBufferOrNull("notes/a.md", "notes/a.md", "disk")?.content).toBe("older work");
     expect(readEditorBuffer("notes/a.md")?.content).toBe("older work");
   });
-});
 
-describe("editorBuffer queued-write debounce + flush", () => {
-  test("queueBufferWrite delays the actual localStorage write", () => {
-    vi.useFakeTimers();
-    queueBufferWrite("notes/a.md", "draft", "notes/a.md");
-    expect(readEditorBuffer("notes/a.md")).toBeNull();
-    vi.advanceTimersByTime(500);
-    const buf = readEditorBuffer("notes/a.md");
-    expect(buf).not.toBeNull();
-    expect(buf!.content).toBe("draft");
-  });
-
-  test("queueBufferWrite latest call wins when called repeatedly", () => {
-    vi.useFakeTimers();
-    queueBufferWrite("notes/a.md", "first", "notes/a.md");
-    queueBufferWrite("notes/a.md", "second", "notes/a.md");
-    queueBufferWrite("notes/a.md", "third", "notes/a.md");
-    vi.advanceTimersByTime(500);
-    expect(readEditorBuffer("notes/a.md")!.content).toBe("third");
-  });
-
-  test("cancelPendingBufferWrite cancels the in-flight timer", () => {
-    vi.useFakeTimers();
-    queueBufferWrite("notes/a.md", "draft", "notes/a.md");
-    cancelPendingBufferWrite("notes/a.md");
-    vi.advanceTimersByTime(500);
-    expect(readEditorBuffer("notes/a.md")).toBeNull();
-  });
-
-  test("flushPendingBufferWrites synchronously persists all in-flight writes", () => {
-    vi.useFakeTimers();
-    queueBufferWrite("notes/a.md", "draft-1", "notes/a.md");
-    queueBufferWrite("notes/b.md", "draft-2", "notes/b.md");
-    queueBufferWrite("notes/c.md", "draft-3", "notes/c.md");
-    expect(readEditorBuffer("notes/a.md")).toBeNull();
-    const flushed = flushPendingBufferWrites();
-    expect(flushed).toBe(3);
-    expect(readEditorBuffer("notes/a.md")!.content).toBe("draft-1");
-    expect(readEditorBuffer("notes/b.md")!.content).toBe("draft-2");
-    expect(readEditorBuffer("notes/c.md")!.content).toBe("draft-3");
-  });
-
-  test("flushPendingBufferWrites is idempotent: second call returns 0", () => {
-    vi.useFakeTimers();
-    queueBufferWrite("notes/a.md", "draft", "notes/a.md");
-    expect(flushPendingBufferWrites()).toBe(1);
-    expect(flushPendingBufferWrites()).toBe(0);
-  });
-});
-
-describe("writeEditorBuffer's quota retry", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-    vi.unstubAllGlobals();
-  });
-
-  // The store refuses writes under `key` with a quota error: the first one,
-  // or, given `full`, every one while `full()` holds. Given `walkError`,
-  // every walk past its first key throws that.
-  function refuseWrites(key: string, { full, walkError }: { full?: () => boolean; walkError?: Error } = {}): void {
-    const store = typeof Storage !== "undefined" && localStorage instanceof Storage ? Storage.prototype : localStorage;
-    const setItem = store.setItem;
-    let refused = false;
-    vi.spyOn(store, "setItem").mockImplementation(function (this: Storage, k: string, v: string) {
-      if (k === key && (full ? full() : !refused)) {
-        refused = true;
-        throw new DOMException("quota", "QuotaExceededError");
-      }
-      return setItem.call(this, k, v);
-    });
-    if (!walkError) return;
-    const keyAt = store.key;
-    vi.spyOn(store, "key").mockImplementation(function (this: Storage, index: number) {
-      if (index >= 1) throw walkError;
-      return keyAt.call(this, index);
-    });
-  }
-
-  // Two entries, so the prune's walk reaches the key a broken walk throws at.
-  function twoOthers(): void {
-    writeForeignBuffer("other-1", "o", "o1.md");
-    writeForeignBuffer("other-2", "o", "o2.md");
-  }
-
-  test("a write the store refuses is written after a prune", () => {
-    writeForeignBuffer("stale", "old", "x.md", Date.now() - 8 * MS_PER_DAY);
-    // The store stays full until the prune evicts the stale entry, so a
-    // retry ahead of the prune is refused as well.
-    refuseWrites(bufferKey("a"), { full: () => localStorage.getItem(bufferKey("stale")) !== null });
-    writeEditorBuffer("a", "body", "a.md");
-    expect(localStorage.getItem(bufferKey("stale")), "the prune ran").toBeNull();
-    expect(readEditorBuffer("a")?.content, "the retry wrote the buffer").toBe("body");
-  });
-
-  test("a prune that meets a bug still lets the write through, and reports the bug", () => {
-    twoOthers();
-    refuseWrites(bufferKey("a"), { walkError: new TypeError("a bug in the walk") });
-    const reported: unknown[] = [];
-    vi.stubGlobal("reportError", (error: unknown) => void reported.push(error));
-    expect(() => writeEditorBuffer("a", "body", "a.md"), "the editor's write throws nothing").not.toThrow();
-    expect(readEditorBuffer("a")?.content, "the retry wrote the buffer").toBe("body");
-    expect(reported.map(String), "the bug is reported").toEqual(["TypeError: a bug in the walk"]);
-  });
-
-  test("without reportError the bug is thrown again in a microtask", () => {
-    twoOthers();
-    refuseWrites(bufferKey("a"), { walkError: new TypeError("a bug in the walk") });
-    const queued: Array<() => void> = [];
-    vi.stubGlobal("reportError", undefined);
-    vi.stubGlobal("queueMicrotask", (callback: () => void) => void queued.push(callback));
-    try {
-      expect(() => writeEditorBuffer("a", "body", "a.md"), "the editor's write throws nothing").not.toThrow();
-    } finally {
-      vi.unstubAllGlobals();
-    }
-    expect(readEditorBuffer("a")?.content, "the retry wrote the buffer").toBe("body");
-    expect(queued, "one microtask queued").toHaveLength(1);
-    expect(() => queued[0](), "the microtask throws the bug").toThrow("a bug in the walk");
-  });
-
-  test("the unload flush writes every entry when one write's prune meets a bug", () => {
-    twoOthers();
-    queueBufferWrite("a", "first", "a.md");
-    queueBufferWrite("b", "second", "b.md");
-    refuseWrites(bufferKey("a"), { walkError: new TypeError("a bug in the walk") });
-    const reported: unknown[] = [];
-    vi.stubGlobal("reportError", (error: unknown) => void reported.push(error));
-    let flushed = -1;
-    expect(() => {
-      flushed = flushPendingBufferWrites();
-    }, "the flush throws nothing").not.toThrow();
-    expect(flushed, "both entries flushed").toBe(2);
-    expect(readEditorBuffer("a")?.content, "the refused entry was written on its retry").toBe("first");
-    expect(readEditorBuffer("b")?.content, "the entry after it was written").toBe("second");
-    expect(reported.map(String), "the bug is reported").toEqual(["TypeError: a bug in the walk"]);
-  });
-});
-
-describe("editorBuffer path-keyed buffers survive a reload", () => {
-  test("a buffer written under a path key is readable by the same path after reload", () => {
-    // Path keys are stable across reloads (tab ids are not), so the
-    // remounted tab passes the same key and the lookup matches.
-    writeEditorBuffer("notes/a.md", "draft", "notes/a.md");
-    expect(readEditorBuffer("notes/a.md")?.content).toBe("draft");
-  });
-});
-
-// Walk the create -> type -> autosave -> save -> remount -> reload
-// lifecycle through the same calls FileEditorTab makes, asserting the
-// banner verdict at each step. It holds the banner to one rule: the
-// user's own edits never raise it, a crashed prior session does.
-describe("editorBuffer draft lifecycle", () => {
-  test("own-session edits never raise the banner; a prior session does", () => {
-    vi.useFakeTimers();
+  test("a draft's entry is offered against the seed, and not once the saved text holds it", () => {
     const path = ".Drafts/untitled-1.md";
     const seed = "# Draft\n";
-
-    // Freshly seeded draft: editor matches disk, nothing persisted.
     expect(divergentBufferOrNull(path, path, seed)).toBeNull();
 
-    // User types; autosave fires after the debounce.
-    queueBufferWrite(path, "# Draft\nhello", path);
-    vi.advanceTimersByTime(500);
-
-    // Remount in the SAME session (tab swap / component remount): the
-    // edit is live, not a recovery candidate.
-    expect(divergentBufferOrNull(path, path, seed)).toBeNull();
-
-    // Save: disk now matches the editor, so even a divergence check
-    // against the new disk content yields nothing.
-    expect(divergentBufferOrNull(path, path, "# Draft\nhello")).toBeNull();
-
-    // A crash + force-reload strands a buffer from a previous load that
-    // postdates the seed-era save: that is a genuine recovery.
     writeForeignBuffer(path, "# Draft\nrecovered work", path);
-    const buf = divergentBufferOrNull(path, path, seed);
-    expect(buf).not.toBeNull();
-    expect(buf!.content).toBe("# Draft\nrecovered work");
+    expect(divergentBufferOrNull(path, path, seed)?.content).toBe("# Draft\nrecovered work");
+    expect(divergentBufferOrNull(path, path, "# Draft\nrecovered work")).toBeNull();
   });
 });
 
-describe("a draft's recovery buffer", () => {
+describe("a draft's entry", () => {
   const MARK = String.fromCharCode(0);
   const draft = draftClientPath({ path: "untitled/draft.md", draft_id: "v1:abc" });
   const draftKey = "chan:editor-buffer-draft:/ws:v1%3Aabc:untitled/draft.md";
 
-  test("is kept under a key of its own that holds no mark", () => {
+  test("is read from a key of its own that holds no mark, apart from a user file at the draft's path", () => {
     workspace.info = { root: "/ws" } as unknown as WorkspaceInfo;
-    writeEditorBuffer(draft, "draft text", draft);
-    writeEditorBuffer("untitled/draft.md", "user text", "untitled/draft.md");
+    writeForeignBuffer(draft, "draft text", draft);
+    writeForeignBuffer("untitled/draft.md", "user text", "untitled/draft.md");
 
-    const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)!);
-    expect(keys.some((key) => key.includes(MARK)), "a key holding the mark").toBe(false);
-    expect(keys.sort(), "the two keys").toEqual([
-      draftKey,
-      "chan:editor-buffer:/ws:untitled/draft.md",
-    ]);
+    expect(storedKeys().some((key) => key.includes(MARK)), "a key holding the mark").toBe(false);
+    expect(storedKeys(), "the two keys").toEqual([draftKey, "chan:editor-buffer:/ws:untitled/draft.md"].sort());
     expect(readEditorBuffer(draft)?.content, "the draft's buffer").toBe("draft text");
-    expect(readEditorBuffer("untitled/draft.md")?.content, "the user file's buffer").toBe(
-      "user text",
-    );
-    workspace.info = null;
+    expect(readEditorBuffer("untitled/draft.md")?.content, "the user file's buffer").toBe("user text");
+  });
+});
+
+// A Discard, or a Restore whose copy was proved, consumes the exact version
+// offered: the page remembers it and records it in a list other pages read.
+// The entry itself stays.
+describe("a consumed entry", () => {
+  const PATH = "notes/a.md";
+
+  function consumedList(): unknown {
+    return JSON.parse(localStorage.getItem(LEGACY_CONSUMED_KEY) ?? "null");
+  }
+
+  test("is not offered again, stays stored, and is recorded by its exact version", () => {
+    writeForeignBuffer(PATH, "left behind", PATH, 41, "older-load");
+    const offered = divergentBufferOrNull(PATH, PATH, "disk")!;
+    consumeLegacyEntry(PATH, offered);
+
+    expect({ again: divergentBufferOrNull(PATH, PATH, "disk"), kept: readEditorBuffer(PATH)?.content, list: consumedList() }).toEqual({
+      again: null,
+      kept: "left behind",
+      list: [{ key: bufferKey(PATH), sessionId: "older-load", updatedAt: 41 }],
+    });
   });
 
-  test("ages out with the sweep that evicts a workspace file's", () => {
-    localStorage.setItem(
-      draftKey,
-      JSON.stringify({ content: "old", path: "x", updatedAt: Date.now() - 8 * MS_PER_DAY }),
-    );
+  test("leaves a later version of the key offered: the same writer's newer write, or another writer's", () => {
+    writeForeignBuffer(PATH, "first", PATH, 1, "older-load");
+    consumeLegacyEntry(PATH, divergentBufferOrNull(PATH, PATH, "disk")!);
+    writeForeignBuffer(PATH, "newer of the same writer", PATH, 2, "older-load");
+    const sameWriter = divergentBufferOrNull(PATH, PATH, "disk")?.content;
+    writeForeignBuffer(PATH, "another writer's", PATH, 1, "another-load");
 
-    expect(pruneEditorBuffers(), "evicted").toBe(1);
-    expect(localStorage.length, "keys left").toBe(0);
+    expect({ sameWriter, another: divergentBufferOrNull(PATH, PATH, "disk")?.content }).toEqual({
+      sameWriter: "newer of the same writer",
+      another: "another writer's",
+    });
+  });
+
+  test("by another page, read from the shared list, is not offered here", () => {
+    writeForeignBuffer(PATH, "answered elsewhere", PATH, 5, "older-load");
+    localStorage.setItem(LEGACY_CONSUMED_KEY, JSON.stringify([{ key: bufferKey(PATH), sessionId: "older-load", updatedAt: 5 }]));
+
+    expect(divergentBufferOrNull(PATH, PATH, "disk")).toBeNull();
+  });
+
+  test("a list this reader cannot parse consumes nothing, and a consumption still adds to it", () => {
+    writeForeignBuffer(PATH, "left behind", PATH, 3, "older-load");
+    localStorage.setItem(LEGACY_CONSUMED_KEY, "not-json");
+    const offered = divergentBufferOrNull(PATH, PATH, "disk");
+    consumeLegacyEntry(PATH, offered!);
+
+    expect({ offered: offered?.content, list: consumedList() }).toEqual({
+      offered: "left behind",
+      list: [{ key: bufferKey(PATH), sessionId: "older-load", updatedAt: 3 }],
+    });
+  });
+
+  test("a consumption whose list write throws at quota is not re-offered on this page, and is re-offered after a reload", async () => {
+    writeForeignBuffer(PATH, "left behind", PATH, 9, "older-load");
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key === LEGACY_CONSUMED_KEY) throw new DOMException("full", "QuotaExceededError");
+      return setItem.call(this, key, value);
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    let thrown: unknown = null;
+    try {
+      consumeLegacyEntry(PATH, divergentBufferOrNull(PATH, PATH, "disk")!);
+    } catch (error) {
+      thrown = error;
+    }
+    const onThisPage = divergentBufferOrNull(PATH, PATH, "disk");
+
+    // A reload is a new instance of the module, with no memory of this one.
+    vi.resetModules();
+    const reloaded = await import("./editorBuffer");
+
+    expect({ thrown, onThisPage, list: localStorage.getItem(LEGACY_CONSUMED_KEY) }).toEqual({ thrown: null, onThisPage: null, list: null });
+    expect(reloaded.divergentBufferOrNull(PATH, PATH, "disk")?.content, "offered again after the reload").toBe("left behind");
   });
 });

@@ -13,8 +13,10 @@ import { resetSceneSyncForTests, SCENE_RELEASE_ANSWER_MS, sceneSessionFor } from
 import { applySessionRoster } from "../state/session.svelte";
 import { ApiError } from "../api/errors";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
-import { bufferKey, SESSION_ID } from "../state/editorBuffer";
-import { localEditRevision } from "../state/recoveryCopies.svelte";
+import { bufferKey, readEditorBuffer } from "../state/editorBuffer";
+import { isOwnCopyId, localEditRevision } from "../state/recoveryCopies.svelte";
+import { installRecovery, recoveryKeys, storedCopies } from "../__tests__/recoveryStorage";
+import { LEGACY_CONSUMED_KEY } from "../state/recoveryCodec";
 import { fileTab, readTab, resetLayout } from "../__tests__/tabs";
 import { installEditorDom } from "../__tests__/wysiwyg";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
@@ -3697,7 +3699,16 @@ describe("a live drawing", () => {
         appState,
       }));
 
-    afterEach(() => localStorage.removeItem(bufferKey(PATH)));
+    // The app installs the recovery copies, whose store of the tab's text
+    // is what answers a restored entry.
+    let stopRecovery: () => void = () => {};
+    beforeEach(() => {
+      stopRecovery = installRecovery();
+    });
+    afterEach(() => {
+      stopRecovery();
+      for (const key of [bufferKey(PATH), LEGACY_CONSUMED_KEY, ...recoveryKeys()]) localStorage.removeItem(key);
+    });
 
     test("on a live board keeps a peer's background and element and pushes what the entry holds beyond them", async () => {
       // The entry holds the file's element, a stroke that never reached the
@@ -3755,23 +3766,21 @@ describe("a live drawing", () => {
       // Time is fake from the press on and is not advanced: this reads what
       // the store holds before the recovery write's debounce can run.
       await restore();
-      const raw = localStorage.getItem(bufferKey(PATH));
-      const held = raw === null ? null : (JSON.parse(raw) as { content: string; sessionId: string });
+      const held = storedCopies(PATH)[0] ?? null;
       vi.useRealTimers();
 
       expect({
         board: shownIds(board),
         pushed: pushed(socket),
         buffer: tab.content.includes('"mine"'),
-        stored:
-          held === null
-            ? null
-            : { isTheBuffer: held.content === tab.content, load: held.sessionId === SESSION_ID ? "this" : "an earlier" },
+        stored: held === null ? null : { isTheBuffer: held.text === tab.content, load: isOwnCopyId(held.id) ? "this" : "an earlier" },
+        entry: readEditorBuffer(PATH) !== null,
       }).toEqual({
         board: ["mine", "on-disk"],
         pushed: [],
         buffer: true,
         stored: { isTheBuffer: true, load: "this" },
+        entry: true,
       });
     });
 

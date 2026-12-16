@@ -120,6 +120,7 @@ import {
   noteLocalEdit,
   tabsForPath,
 } from "./tabs.svelte";
+import { storeCopyNowForTab } from "./recoveryCopies.svelte";
 import { uiConfirm } from "./confirm.svelte";
 // Imported after `./tabs.svelte` so `tabs.svelte` always finishes initialising
 // before `store.svelte` registers its top-level sinks. Because `store.svelte`
@@ -1607,6 +1608,9 @@ export class DocSession {
       this.tab.diskConflicted = false;
       this.tab.saveError = FIRST_ATTACH_CHOICE_REASON;
       this.mirror();
+      // The choice keeps the tab's text; its copy is stored and proved now,
+      // so what the choice says of a recovery copy reads what storage holds.
+      storeCopyNowForTab(this.tabId);
       if (enteringHold) showFirstAttachConflict(this.tab);
       return "hold";
     }

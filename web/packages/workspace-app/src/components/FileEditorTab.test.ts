@@ -21,8 +21,9 @@ import { demoSocketFactory } from "../demo/socket";
 import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { resetSceneSyncForTests } from "../state/sceneSync.svelte";
 import { trackTimers, type TimerTrack } from "../demo/timers";
-import { bufferKey, flushPendingBufferWrites, readEditorBuffer, SESSION_ID } from "../state/editorBuffer";
-import * as editorBuffer from "../state/editorBuffer";
+import { bufferKey, readEditorBuffer } from "../state/editorBuffer";
+import { COPY_FAILURE_SENTENCES, copyStatus, isOwnCopyId, storeAllCopiesNow } from "../state/recoveryCopies.svelte";
+import { installRecovery, storedCopies, storedCopyText } from "../__tests__/recoveryStorage";
 import { loadLockName } from "../state/editorLiveness";
 import { settleLocks } from "../__tests__/fakeLocks";
 import { assignOverride, clearOverride } from "../state/keymapOverrides.svelte";
@@ -39,7 +40,7 @@ import { settingEntry } from "./settings/settingsIndex";
 import type { MockWorkspaceStore } from "../demo/store";
 import { githubDarkHighlight, githubLightHighlight } from "../editor/highlight";
 import { ownershipWarnings } from "../__tests__/svelteWarnings";
-import { fileTab as harnessFileTab, terminalTab } from "../__tests__/tabs";
+import { fileTab as harnessFileTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import {
   fileOps,
   hybridSurfaceThemes,
@@ -77,8 +78,8 @@ import {
 } from "../state/tabs.svelte";
 
 /// One fake lock manager for the windows of this origin; the page under test
-/// is "this-window". Installed before editorBuffer loads, which takes its
-/// page's lock manager at load.
+/// is "this-window". Installed before the recovery modules load, which take
+/// their page's lock manager at load.
 const lockManager = await vi.hoisted(async () => {
   const { FakeLockManager } = await import("../__tests__/fakeLocks");
   const manager = new FakeLockManager();
@@ -1478,7 +1479,23 @@ describe("Escape over a menu", () => {
   );
 });
 
+/// Installs the recovery copies for each test of the calling describe, as
+/// the app does at its mount, over an empty layout: a tab an earlier test
+/// left in the layout would otherwise start a lifetime and store its text.
+function withRecovery(): void {
+  let stop: () => void = () => {};
+  beforeEach(() => {
+    resetLayout([]);
+    stop = installRecovery();
+  });
+  afterEach(() => {
+    stop();
+  });
+}
+
 describe("recovering unsaved work from an earlier page load", () => {
+  withRecovery();
+
   /// A buffer another page load left behind for the tab's path: that load
   /// held its lock when it wrote, and nothing holds the lock now.
   function strandBuffer(path: string, content: string): void {
@@ -1544,19 +1561,24 @@ describe("recovering unsaved work from an earlier page load", () => {
     expect(banner(target)).toBeNull();
   });
 
-  test("Discard drops the stored buffer for the path at once", async () => {
+  // An earlier release's entry may be replaced by a page of that release at
+  // any moment, so Discard marks the version it offered as answered and
+  // leaves the entry where it is.
+  test("Discard answers the entry at once: the banner goes, the entry stays, and a remount offers it no more", async () => {
     strandBuffer("notes/plan.md", "stale work");
     const tab = seat(fileTab());
     const { target } = await render(tab);
-    // A dirty editor: the persistence effect only queues a debounced write,
-    // so what storage holds right after Discard is Discard's own doing.
-    tab.content = "# Plan\n\nDirty.\n";
-    await settle(2);
 
     [...banner(target)!.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Discard recovery copy")!.click();
     await tick();
-    expect(banner(target)).toBeNull();
-    expect(localStorage.getItem(bufferKey("notes/plan.md"))).toBeNull();
+    const atDiscard = { banner: banner(target) !== null, entry: readEditorBuffer("notes/plan.md")?.content ?? null };
+    unmount(mounted.pop()!);
+    const again = await render(tab);
+
+    expect({ atDiscard, remount: banner(again.target) !== null }).toEqual({
+      atDiscard: { banner: false, entry: "stale work" },
+      remount: false,
+    });
   });
 
   test("an offered buffer survives the clean editor, so a remount offers it again", async () => {
@@ -1575,6 +1597,10 @@ describe("recovering unsaved work from an earlier page load", () => {
     const tab = seat(fileTab({ loading: true, saved: undefined, content: "" }));
     const { target } = await render(tab);
     expect(banner(target)).toBeNull();
+    // Past the copy's debounce: the placeholder text of a tab whose file has
+    // not arrived is no text of the person's.
+    await new Promise((r) => setTimeout(r, 650));
+    expect(storedCopies("notes/plan.md"), "no copy of the placeholder").toEqual([]);
 
     tab.saved = DOC;
     tab.content = DOC;
@@ -1583,30 +1609,49 @@ describe("recovering unsaved work from an earlier page load", () => {
     expect(banner(target), "offered once the disk content is in").not.toBeNull();
   });
 
-  test("an edit is kept under the tab's path, and a close cancels the pending write", async () => {
+  test("a tab whose first load failed before its text arrived stores no copy of its placeholder", async () => {
+    const tab = seat(fileTab({ loading: false, saved: undefined, content: "", error: "read failed" }));
+    await render(tab);
+    await new Promise((r) => setTimeout(r, 650));
+
+    expect({ copies: storedCopies("notes/plan.md"), needed: copyStatus(tab.tabLifetimeId).needed }).toEqual({ copies: [], needed: false });
+  });
+
+  // The copy belongs to the tab, not to its mounted body: a tab switch that
+  // unmounts the body leaves the tab's text to be stored, and only the tab's
+  // close ends its writes, leaving the last stored copy.
+  test("an edit is kept under the tab's path; an unmounted body's tab still stores its next edit, and a close cancels the pending write", async () => {
     const tab = seat(fileTab());
     await render(tab);
 
     tab.content = "# Plan\n\nUnsaved edit.\n";
     await settle(2);
     await new Promise((r) => setTimeout(r, 650));
-    const kept = readEditorBuffer("notes/plan.md");
-    expect(kept?.content).toBe("# Plan\n\nUnsaved edit.\n");
-    expect(kept?.path).toBe("notes/plan.md");
-    expect(kept?.sessionId).toBe(SESSION_ID);
+    const kept = storedCopies("notes/plan.md");
+    const first = { texts: kept.map((c) => c.text), thisPage: kept.every((c) => isOwnCopyId(c.id)), stored: copyStatus(tab.tabLifetimeId).stored };
 
+    unmount(mounted.pop()!);
     tab.content = "# Plan\n\nA later edit.\n";
     await settle(2);
-    unmount(mounted.pop()!);
-    // Write whatever is still queued now, however long its debounce: the
-    // close must have left nothing for this tab.
-    flushPendingBufferWrites();
-    expect(readEditorBuffer("notes/plan.md")?.content, "the write queued before the close was cancelled").toBe(
-      "# Plan\n\nUnsaved edit.\n",
-    );
+    await new Promise((r) => setTimeout(r, 650));
+    const unmounted = storedCopies("notes/plan.md").map((c) => c.text);
+
+    tab.content = "# Plan\n\nTyped just before the close.\n";
+    await settle(2);
+    (layout.nodes[PANE] as LeafNode).tabs = [];
+    await settle(2);
+    // Store whatever is still to be stored now, however long its debounce:
+    // the close must have left nothing to store for this tab.
+    storeAllCopiesNow();
+
+    expect({ first, unmounted, closed: storedCopies("notes/plan.md").map((c) => c.text) }).toEqual({
+      first: { texts: ["# Plan\n\nUnsaved edit.\n"], thisPage: true, stored: true },
+      unmounted: ["# Plan\n\nA later edit.\n"],
+      closed: ["# Plan\n\nA later edit.\n"],
+    });
   });
 
-  test("a write queued just before a load began is not cancelled when the tab unmounts while the load reads", async () => {
+  test("an edit made just before a load began is still stored when the tab unmounts while the load reads", async () => {
     const tab = seat(fileTab());
     await render(tab);
     tab.content = "# Plan\n\nUnsaved edit.\n";
@@ -1616,8 +1661,8 @@ describe("recovering unsaved work from an earlier page load", () => {
     tab.loading = true;
     await settle(2);
     unmount(mounted.pop()!);
-    flushPendingBufferWrites();
-    expect(readEditorBuffer("notes/plan.md")?.content).toBe("# Plan\n\nUnsaved edit.\n");
+    await new Promise((r) => setTimeout(r, 650));
+    expect(storedCopyText("notes/plan.md")).toBe("# Plan\n\nUnsaved edit.\n");
   });
 
   // When the earlier page load stamped its buffer, and the mtime of a file
@@ -1683,16 +1728,18 @@ describe("recovering unsaved work from an earlier page load", () => {
   test.each([
     ["a text file", () => fileTab()],
     ["a drawing", () => drawing(BOARD_BUFFER)],
-  ])("a buffer whose content %s holds is not offered and is dropped", async (_kind, open) => {
+  ])("a buffer whose content %s holds is not offered and is left stored", async (_kind, open) => {
     const held = open();
     const tab = seat(strandBufferBeforeTheWrite(held, held.content));
     const { target } = await render(tab);
 
-    expect(offered(target, tab)).toEqual({ banner: false, stored: null });
+    expect(offered(target, tab)).toEqual({ banner: false, stored: held.content });
   });
 });
 
 describe("a recovery copy another window wrote", () => {
+  withRecovery();
+
   const UNKNOWN_TEXT = "this page cannot tell whether the window that wrote it is still open";
   const UNKNOWN_DRAWING = "the window that left them may still be open";
   const EARLIER_LOAD = "A recovery copy from an earlier page load";
@@ -1783,7 +1830,7 @@ describe("a recovery copy another window wrote", () => {
         flushSync(() => { tab.path = "notes/another.md"; });
       }
       await settle(2);
-      flushPendingBufferWrites();
+      storeAllCopiesNow();
 
       expect({ banner: banner(target) !== null, entry: readEditorBuffer("notes/plan.md")?.content }).toEqual({
         banner: false,
@@ -1808,15 +1855,20 @@ describe("a recovery copy another window wrote", () => {
     expect(tab.content).toBe("# Plan\n\nUnsaved in the other window.\n");
   });
 
-  test("once the saved text holds the live window's entry, the clean tab clears it", async () => {
-    await liveWriter("# Plan\n\nSaved by the other window.\n");
+  // The entry is that window's: a page of its release may write it again at
+  // any moment, so a clean tab here never removes it.
+  test("once the saved text holds the live window's entry, it is offered neither now nor once that window goes, and stays stored", async () => {
+    const writer = await liveWriter("# Plan\n\nSaved by the other window.\n");
     const tab = seat(fileTab());
-    await render(tab);
-    const before = readEditorBuffer("notes/plan.md")?.content;
+    const { target } = await render(tab);
     flushSync(() => { tab.content = tab.saved = "# Plan\n\nSaved by the other window.\n"; });
     await settle(2);
+    await writer.kill();
 
-    expect({ before, after: readEditorBuffer("notes/plan.md") }).toEqual({ before: "# Plan\n\nSaved by the other window.\n", after: null });
+    expect({ banner: banner(target) !== null, after: readEditorBuffer("notes/plan.md")?.content }).toEqual({
+      banner: false,
+      after: "# Plan\n\nSaved by the other window.\n",
+    });
   });
 
   test("an entry whose writer's liveness cannot be read is offered in words that say so, not as an earlier page load, and Restore takes it", async () => {
@@ -1837,7 +1889,7 @@ describe("a recovery copy another window wrote", () => {
     expect(tab.content).toBe("# Plan\n\nWritten by a window this page cannot see.\n");
   });
 
-  test("Discard of an entry of unknown liveness removes it, and the clean tab never clears it on its own", async () => {
+  test("Discard of an entry of unknown liveness answers it and leaves it stored, and the clean tab never clears it on its own", async () => {
     unstampedEntry("# Plan\n\nWritten by a window this page cannot see.\n");
     const tab = seat(fileTab());
     const { target } = await render(tab);
@@ -1846,11 +1898,14 @@ describe("a recovery copy another window wrote", () => {
     const keptThroughPeerUpdate = readEditorBuffer("notes/plan.md")?.content;
     button(target, "Discard recovery copy")?.click();
     await settle(2);
+    const afterDiscard = { banner: banner(target) !== null, entry: readEditorBuffer("notes/plan.md")?.content };
+    unmount(mounted.pop()!);
+    const again = await render(tab);
 
-    expect({ keptThroughPeerUpdate, banner: banner(target) !== null, after: readEditorBuffer("notes/plan.md") }).toEqual({
+    expect({ keptThroughPeerUpdate, afterDiscard, remount: banner(again.target) !== null }).toEqual({
       keptThroughPeerUpdate: "# Plan\n\nWritten by a window this page cannot see.\n",
-      banner: false,
-      after: null,
+      afterDiscard: { banner: false, entry: "# Plan\n\nWritten by a window this page cannot see.\n" },
+      remount: false,
     });
   });
 
@@ -1920,7 +1975,10 @@ describe("a recovery copy another window wrote", () => {
     expect({ banner: banner(target) !== null, content: tab.content }).toEqual({ banner: false, content: DOC });
   });
 
-  test("Discard while storage holds another entry than the one offered leaves that entry, drops the banner and decides again", async () => {
+  // Discard answers the version it offered. The entry that replaced it is
+  // another, decided when its write's storage event reaches the tab, which
+  // here comes after the press.
+  test("Discard while storage holds another entry than the one offered leaves that entry, drops the banner, and the other entry is decided on its own", async () => {
     localStorage.setItem(
       bufferKey("notes/plan.md"),
       JSON.stringify({ content: "# Plan\n\nLeft by a closed window.\n", updatedAt: Date.now(), path: "notes/plan.md", sessionId: "closed-load", liveness: "lock" }),
@@ -1933,6 +1991,8 @@ describe("a recovery copy another window wrote", () => {
     button(target, "Discard recovery copy")?.click();
     await settle(2);
     const afterDiscard = { banner: banner(target) !== null, entry: readEditorBuffer("notes/plan.md")?.content };
+    announce();
+    await settle(2);
     await writer.kill();
     button(target, "Restore copy (may overwrite others' edits)")?.click();
     await settle(2);
@@ -1941,7 +2001,7 @@ describe("a recovery copy another window wrote", () => {
       offered: true,
       afterDiscard: { banner: false, entry: "# Plan\n\nUnsaved in an open window.\n" },
     });
-    expect(tab.content, "the new decision offered the open window's text once it went").toBe("# Plan\n\nUnsaved in an open window.\n");
+    expect(tab.content, "the open window's text was offered once it went").toBe("# Plan\n\nUnsaved in an open window.\n");
   });
 });
 
@@ -3311,7 +3371,13 @@ describe("a drawing whose save is refused", () => {
   });
 });
 
-describe("same-page recovery owners", () => {
+// Every open tab keeps a recovery copy of its own while it may hold text no
+// other place keeps, whatever other tabs of the same file hold, and removes
+// only its own once it no longer needs one. A copy belongs to the tab in the
+// layout, not to its mounted body: unmounting a body changes nothing.
+describe("recovery copies of two tabs of one file", () => {
+  withRecovery();
+
   async function siblings(mountClean = true) {
     localStorage.setItem("chan.docsync", "0");
     const first = fileTab({ id: "recovery-owner" });
@@ -3335,90 +3401,84 @@ describe("same-page recovery owners", () => {
     flushSync(() => { tab.content = content; });
   }
 
-  test("a clean mount preserves a dirty sibling's queued recovery write", async () => {
+  /// The texts the copies stored for `path` hold, once every copy a tab
+  /// needs is stored, sorted.
+  function copies(path: string): string[] {
+    storeAllCopiesNow();
+    return storedCopies(path).map((c) => c.text).sort();
+  }
+
+  test("a clean tab of the file mounting leaves the dirty tab's copy to be stored", async () => {
     const { dirty, clean } = await siblings(false);
     edit(dirty, "unsaved owner");
     await render(clean);
-    flushPendingBufferWrites();
-    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+    expect(copies(dirty.path)).toEqual(["unsaved owner"]);
   });
 
-  test("a clean peer update preserves a dirty sibling's stored recovery entry", async () => {
+  test("a clean tab's peer update leaves the dirty tab's stored copy", async () => {
     const { dirty, clean } = await siblings();
     edit(dirty, "unsaved owner");
-    flushPendingBufferWrites();
-    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+    expect(copies(dirty.path)).toEqual(["unsaved owner"]);
     flushSync(() => { clean.content = clean.saved = "peer saved text"; });
-    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+    expect(storedCopies(dirty.path).map((c) => c.text)).toEqual(["unsaved owner"]);
   });
 
-  test("a sibling save leaves the other dirty tab's entry and cancels only its own queued write", async () => {
+  test("a tab's save removes its own copy and leaves the other dirty tab's", async () => {
     const { dirty, clean } = await siblings();
     edit(dirty, "unsaved owner");
-    flushPendingBufferWrites();
     edit(clean, "sibling saved text");
+    const both = copies(dirty.path);
     await saveTab(clean);
     await settle(2);
     expect(clean.saved).toBe("sibling saved text");
     expect(dirty.content).toBe("unsaved owner");
-    flushPendingBufferWrites();
-    expect(readEditorBuffer(dirty.path)?.content).toBe("unsaved owner");
+    expect({ both, after: copies(dirty.path) }).toEqual({ both: ["sibling saved text", "unsaved owner"], after: ["unsaved owner"] });
   });
 
-  test("closing a clean sibling does not cancel the dirty tab's pending write", async () => {
+  test("unmounting a clean tab's body leaves the dirty tab's pending copy to be stored", async () => {
     const { dirty, sibling } = await siblings();
     edit(dirty, "survives sibling close");
     await remove(sibling!.component);
-    flushPendingBufferWrites();
-    expect(readEditorBuffer(dirty.path)?.content).toBe("survives sibling close");
+    expect(copies(dirty.path)).toEqual(["survives sibling close"]);
   });
 
-  test("swapping a clean sibling to another path does not cancel the old path's writer", async () => {
+  test("moving a clean tab to another path leaves the dirty tab's copy, and the moved tab keeps none", async () => {
     const { dirty, clean } = await siblings();
     edit(dirty, "survives sibling swap");
     flushSync(() => { clean.path = "notes/another.md"; });
-    flushPendingBufferWrites();
-    expect(readEditorBuffer(dirty.path)?.content).toBe("survives sibling swap");
-    expect(readEditorBuffer(clean.path)).toBeNull();
+    expect({ old: copies(dirty.path), moved: copies(clean.path) }).toEqual({ old: ["survives sibling swap"], moved: [] });
   });
 
-  test("a queued write outlives another dirty owner closing and clears when its last owner saves", async () => {
+  test("an unmounted dirty tab keeps its copy beside the other's, and each tab's save removes only its own", async () => {
     const { dirty, clean, owner } = await siblings();
     edit(dirty, "first owner's text");
-    flushPendingBufferWrites();
     edit(clean, "last writer's text");
     await remove(owner.component);
-    flushPendingBufferWrites();
-    expect(readEditorBuffer(clean.path)?.content).toBe("last writer's text");
+    const unmounted = copies(clean.path);
     flushSync(() => { clean.saved = clean.content; });
-    expect(readEditorBuffer(clean.path)).toBeNull();
-  });
-
-  test("one owner becoming clean cannot clear the other and the last clean transition clears", async () => {
-    const { dirty, clean } = await siblings();
-    edit(clean, "other unsaved text");
-    edit(dirty, "latest unsaved text");
-    flushPendingBufferWrites();
-    flushSync(() => { clean.saved = clean.content; });
-    expect(readEditorBuffer(dirty.path)?.content).toBe("latest unsaved text");
+    const oneSaved = copies(clean.path);
     flushSync(() => { dirty.saved = dirty.content; });
-    expect(readEditorBuffer(dirty.path)).toBeNull();
+    expect({ unmounted, oneSaved, bothSaved: copies(clean.path) }).toEqual({
+      unmounted: ["first owner's text", "last writer's text"],
+      oneSaved: ["first owner's text"],
+      bothSaved: [],
+    });
   });
 
-  test.each(["choice", "unresolved-save"] as const)("a %s hold registers even when the editor equals its saved text", async (hold) => {
+  test.each(["choice", "unresolved-save"] as const)("a %s hold keeps a copy even when the editor equals its saved text", async (hold) => {
     const { dirty, clean } = await siblings();
     flushSync(() => {
       if (hold === "choice") dirty.doc = { state: "attached", peers: 0, firstAttachChoice: true };
       else dirty.unresolvedLiveSave = true;
     });
-    flushPendingBufferWrites();
-    expect(readEditorBuffer(dirty.path)?.content, "the held tab has a recovery entry").toBe(DOC);
+    expect(copies(dirty.path), "the held tab has a recovery copy").toEqual([DOC]);
     flushSync(() => { clean.content = clean.saved = "peer saved text"; });
-    expect(readEditorBuffer(dirty.path)?.content, "the clean sibling cannot clear the hold").toBe(DOC);
+    expect(copies(dirty.path), "the clean sibling cannot clear the hold").toEqual([DOC]);
     flushSync(() => { dirty.doc = undefined; dirty.unresolvedLiveSave = false; });
-    expect(readEditorBuffer(dirty.path), "the last hold ended clean").toBeNull();
+    expect(copies(dirty.path), "the hold ended clean").toEqual([]);
   });
-  test.each(["clean", "close", "path change"])("the newest remaining owner supplies its latest text after a %s", async leaving => {
+
+  test.each(["saves", "unmounts", "moves to another path"])("of three unsaved tabs of a file, one that %s leaves the others' latest texts stored", async (leaving) => {
     const { dirty, clean, sibling } = await siblings();
     const leaf = layout.nodes[PANE] as LeafNode;
     leaf.tabs.push(fileTab({ id: "third-owner" }));
@@ -3428,26 +3488,28 @@ describe("same-page recovery owners", () => {
     edit(clean, "second text");
     edit(dirty, "updated first text");
     edit(third, "last writer text");
-    flushPendingBufferWrites();
-    expect(readEditorBuffer(dirty.path)?.content).toBe("last writer text");
-    if (leaving === "clean") flushSync(() => { third.saved = third.content; });
-    else if (leaving === "close") await remove(lastOwner.component);
+    const all = copies(dirty.path);
+    if (leaving === "saves") flushSync(() => { third.saved = third.content; });
+    else if (leaving === "unmounts") await remove(lastOwner.component);
     else flushSync(() => { third.path = "notes/moved.md"; });
-    flushPendingBufferWrites();
-    expect(readEditorBuffer(dirty.path)?.content).toBe("updated first text");
-    // Leaving an older owner must still preserve the newest remaining text.
+    const left = copies(dirty.path);
     await remove(sibling!.component);
-    flushPendingBufferWrites();
-    expect(readEditorBuffer(dirty.path)?.content).toBe("updated first text");
+    expect({ all, left, after: copies(dirty.path), moved: copies("notes/moved.md") }).toEqual({
+      all: ["last writer text", "second text", "updated first text"],
+      left: leaving === "unmounts" ? ["last writer text", "second text", "updated first text"] : ["second text", "updated first text"],
+      after: leaving === "unmounts" ? ["last writer text", "second text", "updated first text"] : ["second text", "updated first text"],
+      moved: leaving === "moves to another path" ? ["last writer text"] : [],
+    });
   });
 
   const NO_COPY = "No recovery copy is available.";
-  const entry = (path: string) => readEditorBuffer(path)?.content ?? null;
+  /// The copies stored for `path` as the debounce left them, sorted.
+  const entry = (path: string) => storedCopies(path).map((c) => c.text).sort();
   const hold = (tab: FileTab) => {
     tab.doc = { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "unconfirmed" };
   };
 
-  test("a held tab, then the other tab of the file is unsaved long enough to write the entry and becomes clean: the held text becomes the stored copy", async () => {
+  test("a held tab, then the other tab of the file is unsaved long enough to store its copy and becomes clean: the held text stays stored", async () => {
     const { dirty: a, clean: b, owner } = await siblings();
     vi.useFakeTimers();
     try {
@@ -3463,19 +3525,21 @@ describe("same-page recovery owners", () => {
       await tick();
       await vi.advanceTimersByTimeAsync(3000);
       const end = { entry: entry(a.path), warned: owner.target.textContent!.includes(NO_COPY), held: a.doc?.firstAttachChoice === true, text: a.content };
-      const covered = end.entry === "held text" || end.warned;
-      expect({ atHold, bothUnsaved, end, covered }).toEqual({ atHold: { entry: "held text", warned: false }, bothUnsaved: "typed in the other pane",
-        end: { entry: "held text", warned: false, held: true, text: "held text" }, covered: true });
+      expect({ atHold, bothUnsaved, end }).toEqual({ atHold: { entry: ["held text"], warned: false },
+        bothUnsaved: ["held text", "typed in the other pane"],
+        end: { entry: ["held text"], warned: false, held: true, text: "held text" } });
     } finally { vi.useRealTimers(); }
   });
 
-  test("two unsaved tabs of a file, the one that typed last closes inside the debounce: the other tab's text is still to be stored", async () => {
+  test("two unsaved tabs of a file, the one that typed last unmounts inside the debounce: both texts are still to be stored", async () => {
     const { dirty: a, clean: b, sibling } = await siblings();
     flushSync(() => { a.content = "first unsaved text"; });
     flushSync(() => { b.content = "second unsaved text"; });
     await remove(sibling!.component);
-    const flushed = flushPendingBufferWrites();
-    expect({ flushed, entry: entry(a.path), unsaved: a.content !== a.saved }).toEqual({ flushed: 1, entry: "first unsaved text", unsaved: true });
+    const stored = storeAllCopiesNow();
+    expect({ stored: stored.allCopiesStored, entry: entry(a.path), unsaved: a.content !== a.saved }).toEqual({
+      stored: true, entry: ["first unsaved text", "second unsaved text"], unsaved: true,
+    });
   });
 
   test("two unsaved tabs of a file, the one that typed last is saved inside the debounce: the other tab's text is still to be stored", async () => {
@@ -3483,25 +3547,25 @@ describe("same-page recovery owners", () => {
     flushSync(() => { a.content = "first unsaved text"; });
     flushSync(() => { b.content = "second text"; });
     flushSync(() => { b.saved = b.content; });
-    const flushed = flushPendingBufferWrites();
-    expect({ flushed, entry: entry(a.path), unsaved: a.content !== a.saved }).toEqual({ flushed: 1, entry: "first unsaved text", unsaved: true });
+    const stored = storeAllCopiesNow();
+    expect({ stored: stored.allCopiesStored, entry: entry(a.path), unsaved: a.content !== a.saved }).toEqual({
+      stored: true, entry: ["first unsaved text"], unsaved: true,
+    });
   });
 
-  test("an unsaved tab whose path changes: the owner leaves the old path and joins the new one", async () => {
+  test("an unsaved tab whose path changes: its copy moves from the old path to the new one", async () => {
     const { dirty: a, clean: b } = await siblings();
     flushSync(() => { a.content = "unsaved before the rename"; });
-    flushPendingBufferWrites();
-    const before = entry("notes/plan.md");
+    const before = copies("notes/plan.md");
     flushSync(() => { a.path = "notes/renamed.md"; });
-    flushPendingBufferWrites();
-    const renamed = { old: entry("notes/plan.md"), now: entry("notes/renamed.md") };
+    const renamed = { old: copies("notes/plan.md"), now: copies("notes/renamed.md") };
     flushSync(() => { b.content = b.saved = "the clean tab of the old path moves"; });
-    const cleanMoved = { old: entry("notes/plan.md"), now: entry("notes/renamed.md") };
+    const cleanMoved = { old: copies("notes/plan.md"), now: copies("notes/renamed.md") };
     flushSync(() => { a.saved = a.content; });
-    const saved = { old: entry("notes/plan.md"), now: entry("notes/renamed.md") };
-    expect({ before, renamed, cleanMoved, saved }).toEqual({ before: "unsaved before the rename",
-      renamed: { old: "unsaved before the rename", now: "unsaved before the rename" },
-      cleanMoved: { old: null, now: "unsaved before the rename" }, saved: { old: null, now: null } });
+    const saved = { old: copies("notes/plan.md"), now: copies("notes/renamed.md") };
+    expect({ before, renamed, cleanMoved, saved }).toEqual({ before: ["unsaved before the rename"],
+      renamed: { old: [], now: ["unsaved before the rename"] },
+      cleanMoved: { old: [], now: ["unsaved before the rename"] }, saved: { old: [], now: [] } });
   });
 
   test("a held tab and an unsaved tab of the file; the held one takes the server text: the stored copy is the unsaved tab's", async () => {
@@ -3515,7 +3579,9 @@ describe("same-page recovery owners", () => {
       const both = entry(a.path);
       flushSync(() => { a.content = "server"; a.saved = "server"; a.doc = { state: "attached", peers: 0, firstAttachChoice: false }; });
       await tick(); await vi.advanceTimersByTimeAsync(3000);
-      expect({ both, end: entry(a.path), stillUnsaved: b.content !== b.saved }).toEqual({ both: "held text", end: "unsaved in the other pane", stillUnsaved: true });
+      expect({ both, end: entry(a.path), stillUnsaved: b.content !== b.saved }).toEqual({
+        both: ["held text", "unsaved in the other pane"], end: ["unsaved in the other pane"], stillUnsaved: true,
+      });
     } finally { vi.useRealTimers(); }
   });
 
@@ -3523,6 +3589,7 @@ describe("same-page recovery owners", () => {
 
 
 describe("document save notices", () => {
+  withRecovery();
   beforeEach(() => { resetDocSyncForTests(); localStorage.setItem("chan.docsync", "0"); });
 
   test.each([false, true])("a held tab checks its exact recovery text, storage failure=%s", async fail => {
@@ -3540,8 +3607,9 @@ describe("document save notices", () => {
       expect(target.textContent).not.toContain("Save confirmation is missing.");
       expect(target.textContent).toContain("No recovery copy is available.");
       await vi.advanceTimersByTimeAsync(600);
-      expect(readEditorBuffer(tab.path)?.content ?? null).toBe(fail ? null : "local");
+      expect(storedCopyText(tab.path)).toBe(fail ? null : "local");
       expect(target.textContent?.includes("No recovery copy is available.")).toBe(fail);
+      expect(target.querySelector(".copy-warning")?.textContent ?? null, "a copy not kept says why").toBe(fail ? COPY_FAILURE_SENTENCES.quota : null);
       flushSync(() => { tab.doc!.firstAttachChoice = false; });
       expect(target.textContent).not.toContain("No recovery copy is available.");
       expect(target.textContent).not.toContain("Your text differs from the server text.");
@@ -3550,7 +3618,7 @@ describe("document save notices", () => {
     }
   });
 
-  test("a slow persistence effect clears both copy warnings after its write", async () => {
+  test("a slow store clears both copy warnings after its write", async () => {
     const modal = document.createElement("div");
     document.body.append(modal);
     mounted.push(mount(ConflictModal, { target: modal }));
@@ -3558,11 +3626,11 @@ describe("document save notices", () => {
     const { target } = await render(tab);
     vi.useFakeTimers();
     try {
-      const queueWrite = editorBuffer.queueBufferWrite;
-      vi.spyOn(editorBuffer, "queueBufferWrite").mockImplementation((...args) => {
-        // Model a busy render between the notice effect and persistence.
-        vi.advanceTimersByTime(20);
-        queueWrite(...args);
+      const setItem = Storage.prototype.setItem;
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+        // Model a busy page between the notice and the copy's store.
+        if (key.startsWith("chan:recovery:")) vi.advanceTimersByTime(20);
+        return setItem.call(this, key, value);
       });
       flushSync(() => {
         tab.content = "local";
@@ -3572,7 +3640,7 @@ describe("document save notices", () => {
       await tick();
       for (const surface of [target, modal]) expect(surface.textContent).toContain("No recovery copy is available.");
       await vi.advanceTimersByTimeAsync(600);
-      expect(readEditorBuffer(tab.path)?.content).toBe("local");
+      expect(storedCopyText(tab.path)).toBe("local");
       expect([target, modal].map(surface => surface.textContent?.includes("No recovery copy is available."))).toEqual([false, false]);
     } finally {
       dismissConflict();

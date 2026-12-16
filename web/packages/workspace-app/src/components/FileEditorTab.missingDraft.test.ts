@@ -22,7 +22,10 @@ import type { MockWorkspaceStore } from "../demo/store";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { resetDraftsForTests } from "../state/drafts.svelte";
-import { bufferKey, flushPendingBufferWrites, readEditorBuffer, SESSION_ID } from "../state/editorBuffer";
+import { bufferKey, readEditorBuffer } from "../state/editorBuffer";
+import { copyStatus, isOwnCopyId, storeAllCopiesNow } from "../state/recoveryCopies.svelte";
+import { workspace } from "../state/workspace.svelte";
+import { installRecovery, plantCopy, storedCopies, storedCopyText } from "../__tests__/recoveryStorage";
 import { dismissStatus, refreshWorkspace, ui } from "../state/store.svelte";
 import {
   closeTab,
@@ -68,6 +71,7 @@ const DRAFT_SEED = "# Draft\n";
 const mounted: Array<Record<string, unknown>> = [];
 let timers: TimerTrack;
 let disk: MockWorkspaceStore;
+let stopRecovery: () => void = () => {};
 
 beforeEach(async () => {
   timers = trackTimers();
@@ -78,6 +82,7 @@ beforeEach(async () => {
   await refreshWorkspace();
   resetDraftsForTests();
   localStorage.clear();
+  stopRecovery = installRecovery();
 });
 
 afterEach(async () => {
@@ -86,7 +91,7 @@ afterEach(async () => {
   document.body.innerHTML = "";
   dismissStatus();
   await settle();
-  flushPendingBufferWrites();
+  stopRecovery();
   localStorage.clear();
   resetDraftsForTests();
   await closeTabsAndForgetKeptDrafts();
@@ -153,10 +158,11 @@ function shown(target: HTMLElement): { text: string; readOnly: boolean } | null 
   return box ? { text: box.value, readOnly: box.readOnly } : null;
 }
 
-/// What recovery storage holds for `path` once every queued write has landed.
+/// What recovery storage holds for `path` once every copy a tab needs is
+/// stored.
 function stored(path: string): string | null {
-  flushPendingBufferWrites();
-  return readEditorBuffer(path)?.content ?? null;
+  storeAllCopiesNow();
+  return storedCopyText(path);
 }
 
 describe("Keep editing, at the close of a tab whose draft is gone", () => {
@@ -183,16 +189,15 @@ describe("Keep editing, at the close of a tab whose draft is gone", () => {
 
 describe("the recovery record of a tab whose draft is gone", () => {
   test("is kept while the tab holds saved text that is not a new draft's seed", async () => {
-    await host(goneTab(TEXT));
+    const { tabs } = await host(goneTab(TEXT));
 
     // Past the write's debounce, with nothing flushed: the write lands on
     // its own, and nothing clears it after.
     await new Promise((r) => setTimeout(r, 650));
     await settle(2);
-    const kept = readEditorBuffer(GONE);
-    expect({ content: kept?.content ?? null, path: kept?.path ?? null, load: kept?.sessionId ?? null }).toEqual({
-      content: TEXT, path: GONE, load: SESSION_ID,
-    });
+    const kept = storedCopies(GONE);
+    expect({ texts: kept.map((c) => c.text), thisPage: kept.every((c) => isOwnCopyId(c.id)),
+      stored: copyStatus(tabs[0]!.tabLifetimeId).stored }).toEqual({ texts: [TEXT], thisPage: true, stored: true });
   });
 
   test("is written when the draft goes under a tab that reads saved", async () => {
@@ -211,30 +216,46 @@ describe("the recovery record of a tab whose draft is gone", () => {
     expect(stored(GONE)).toBe(content);
   });
 
-  test("is offered to the tab a reload restores on the gone draft, and Restore shows the text to save", async () => {
-    // What an earlier page load leaves a reload: its layout, with the tab on
-    // the gone draft, and the record it kept for that tab.
-    seat(goneTab(TEXT));
-    const left = JSON.parse(JSON.stringify(serializeLayout())) as NonNullable<ReturnType<typeof serializeLayout>>;
-    localStorage.setItem(bufferKey(GONE), JSON.stringify({ content: TEXT, updatedAt: Date.now(), path: GONE,
-      sessionId: "an-earlier-load" }));
+  // An earlier release kept a format-1 entry, which stays where it is and
+  // is marked answered; this release's copy goes once the tab's own copy
+  // holds the text.
+  test.each(["an earlier release's entry", "a copy of this release"] as const)(
+    "%s is offered to the tab a reload restores on the gone draft, and Restore shows the text to save",
+    async (left) => {
+      // What an earlier page load leaves a reload: its layout, with the tab on
+      // the gone draft, and the record it kept for that tab.
+      seat(goneTab(TEXT));
+      const layoutLeft = JSON.parse(JSON.stringify(serializeLayout())) as NonNullable<ReturnType<typeof serializeLayout>>;
+      let planted: string | null = null;
+      if (left === "an earlier release's entry") {
+        localStorage.setItem(bufferKey(GONE), JSON.stringify({ content: TEXT, updatedAt: Date.now(), path: GONE,
+          sessionId: "an-earlier-load" }));
+      } else {
+        // A page with no lock manager never removes a protected key, so the
+        // copy left here is one it may remove by its exact key.
+        planted = plantCopy(GONE, TEXT, { root: workspace.info!.root, lock: false });
+      }
+      const leftBehind = () => (planted === null ? (readEditorBuffer(GONE)?.content ?? null) : localStorage.getItem(planted) === null ? null : TEXT);
 
-    // The reload reads the draft, which is gone, so its tab holds no text.
-    await restoreLayout(left);
-    const { target, tabs } = await hostLayout();
-    const restored = { path: tabs[0]!.path, content: tabs[0]!.content, missing: tabs[0]!.fileMissing !== null };
-    const offered = target.querySelector(".recovery-banner") !== null;
-    const keptByTheEmptyTab = stored(GONE);
+      // The reload reads the draft, which is gone, so its tab holds no text.
+      await restoreLayout(layoutLeft);
+      const { target, tabs } = await hostLayout();
+      const restored = { path: tabs[0]!.path, content: tabs[0]!.content, missing: tabs[0]!.fileMissing !== null };
+      const offered = target.querySelector(".recovery-banner") !== null;
+      const keptByTheEmptyTab = leftBehind();
 
-    target.querySelector<HTMLButtonElement>(".recovery-banner .recovery-banner-restore")?.click();
-    await settle(2);
+      target.querySelector<HTMLButtonElement>(".recovery-banner .recovery-banner-restore")?.click();
+      await settle(2);
 
-    expect({ restored, offered, keptByTheEmptyTab, content: tabs[0]!.content, shown: shown(target),
-      actions: labels(target) }).toEqual({
-      restored: { path: GONE, content: "", missing: true }, offered: true, keptByTheEmptyTab: TEXT, content: TEXT,
-      shown: { text: TEXT, readOnly: true }, actions: ["Save as new draft", "Close"],
-    });
-  });
+      expect({ restored, offered, keptByTheEmptyTab, content: tabs[0]!.content, shown: shown(target),
+        actions: labels(target), banner: target.querySelector(".recovery-banner") !== null,
+        ownCopy: copyStatus(tabs[0]!.tabLifetimeId).stored, leftAfter: leftBehind() }).toEqual({
+        restored: { path: GONE, content: "", missing: true }, offered: true, keptByTheEmptyTab: TEXT, content: TEXT,
+        shown: { text: TEXT, readOnly: true }, actions: ["Save as new draft", "Close"], banner: false, ownCopy: true,
+        leftAfter: planted === null ? TEXT : null,
+      });
+    },
+  );
 
   // A guard: a tab with nothing of its own to lose keeps no record.
   test.each([["a new draft's seed", DRAFT_SEED], ["no text", ""]])("is not kept for a tab that holds %s", async (_what, content) => {

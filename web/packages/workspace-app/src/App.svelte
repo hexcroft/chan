@@ -126,7 +126,7 @@
     defaultBrowserInspectorOpen,
     enterPaneMode,
     flipHybrid,
-    flushEditsToRecovery,
+    flushEditsBeforeLeave,
     focusColorForWindow,
     hasAnyTab,
     isDirty,
@@ -179,7 +179,8 @@
   } from "./state/tmuxWindowSize.svelte";
   import { tmuxPaneModeRequests, type TmuxCall } from "./state/tmuxResize";
   import { applyEditorTheme, DEFAULT_EDITOR_THEME } from "./state/editorTheme";
-  import { pruneEditorBuffers } from "./state/editorBuffer";
+  import { installRecoveryCopies } from "./state/recoveryCopies.svelte";
+  import { installRecoveryOffers } from "./state/recoveryOffers.svelte";
   import { sweepTerminalSnapshots } from "./terminal/snapshotCache";
   import {
     canHideNativeWindow,
@@ -1851,7 +1852,7 @@
       // Native admission includes empty and covered windows. Older hosts
       // retain their immediate empty/disconnected close.
       case "app.window.confirmClose":
-        flushEditsToRecovery();
+        flushEditsBeforeLeave();
         void (async () => {
           if (!(await supportsNativeWindowClose()) &&
               (!hasAnyTab() || (ui.disconnectBlocking && !connectionHealth.watcherOpen))) {
@@ -1923,26 +1924,29 @@
   onDestroy(() => window.removeEventListener("chan:command", onChanCommand));
 
   // Tidy localStorage at app load. The terminal snapshots older builds kept
-  // there go whole, and go first: nothing else removes them, and the prune
-  // after them does not catch an error from a removal. Then stale or over-cap
-  // editor-buffer entries are pruned; editorBuffer self-prunes on
-  // quota-exceeded too, but an up-front sweep keeps storage tidy for
-  // long-lived sessions.
+  // there go whole, and go first: nothing else removes them, and the
+  // recovery copies' sweep after them does not catch an error from a
+  // removal. That sweep (the copies' 7-day TTL and their ledger) starts with
+  // the module's install.
   onMount(() => {
     sweepTerminalSnapshots();
-    pruneEditorBuffers();
+    // The recovery copies' module owns the page's hide, freeze and unload
+    // handling: their flush, their locks' wake check and the app-load sweep.
+    const stopCopies = installRecoveryCopies();
+    const stopOffers = installRecoveryOffers();
+    return () => {
+      stopOffers();
+      stopCopies();
+    };
   });
 
-  // Synchronously put every tab's unsaved input in its recovery buffer before
-  // the page tears down. window.location.reload() does NOT trigger Svelte
-  // component cleanup, so a drawing's stroke still waiting for its serialize
-  // and the last ~500ms of edits would be lost without this. `beforeunload` +
-  // `pagehide` both fire reliably; pagehide is the mobile-safe variant,
-  // beforeunload covers desktop reloads.
-  // Handlers are deliberately synchronous - async work in beforeunload is
-  // unreliable, and a synchronous localStorage write is fine.
+  // Synchronously write the final layout before the page tears down.
+  // `beforeunload` + `pagehide` both fire reliably; pagehide is the
+  // mobile-safe variant, beforeunload covers desktop reloads. The recovery
+  // copies' own handler (installRecoveryCopies) stores every tab's text on
+  // the same events. Handlers are deliberately synchronous: async work in
+  // beforeunload is unreliable.
   function onUnloadFlushBuffers(): void {
-    flushEditsToRecovery();
     // Reserve history capacity for the final layout, including each tab's
     // caret. Focus has its own event-boundary persistence path.
     persistLayoutToHash({ exiting: true });

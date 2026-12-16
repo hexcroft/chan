@@ -1,7 +1,6 @@
 <script lang="ts">
   // A tab choice, a retained disk conflict and a classic refusal replace
   // different text. Keep their explanations tied to those existing actions.
-  import { tick } from "svelte";
   import {
     conflictDialog,
     dismissConflict,
@@ -13,8 +12,8 @@
     DOC_OVERWRITE_READ_ONLY,
     DOC_RECOVERY_UNAVAILABLE,
     tabSendsNothing,
-    hasCurrentRecoveryCopy,
   } from "../state/tabs.svelte";
+  import { copyStatus } from "../state/recoveryCopies.svelte";
   import ModalShell from "./ModalShell.svelte";
 
   const held = $derived(conflictDialog.kind === "first_attach");
@@ -24,22 +23,11 @@
   /// Overwrite server text sends the tab's text, which a read-only tab does
   /// not: the choice is not offered there.
   const overwriteReadOnly = $derived(held && tab != null && tabSendsNothing(tab));
-  let recoveryUnavailable = $state(false);
-  $effect(() => {
-    const path = tab?.path;
-    const content = tab?.content;
-    const showing = conflictDialog.open && held;
-    const check = () => showing && (path === undefined || content === undefined || !hasCurrentRecoveryCopy(path, content));
-    recoveryUnavailable = check();
-    if (!showing) return;
-    // Let the held editor queue its write before starting the readback delay.
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    void tick().then(() => {
-      if (active) timer = setTimeout(() => { recoveryUnavailable = check(); }, 510);
-    });
-    return () => { active = false; clearTimeout(timer); };
-  });
+  /// The choice keeps the tab's text, and says so when no stored copy proves
+  /// what the tab shows now (the copy is stored as the choice is raised).
+  const recoveryUnavailable = $derived(
+    conflictDialog.open && held && (tab == null || !copyStatus(tab.tabLifetimeId).proved),
+  );
 
   function onReload(): void { void reloadConflictedTab(); }
   function onOverwrite(): void { void overwriteConflictedTab(); }

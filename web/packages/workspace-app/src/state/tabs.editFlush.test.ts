@@ -3,10 +3,12 @@
 // A mounted editor registers two ways to take the input it has not read
 // into its tab: `send`, which also sends what a live session or a board
 // would send for it, and `hold`, which sends nothing and says whether input
-// stayed unread. A close, a move, a remote layout and a read of the buffers
-// run `send` and never `hold`; the flush before the window goes runs `hold`
-// and never `send`. A hold that throws reads as input left unread.
+// stayed unread. A close, a move and a remote layout run `send` and never
+// `hold`; the flush before the page may go runs `hold` and never `send`, and
+// stores every recovery copy; a deliberate leave runs that flush and then
+// each tab's `send`. A hold that throws reads as input left unread.
 
+import { flushSync } from "svelte";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("./caretIndex");
@@ -18,6 +20,7 @@ import {
   closeTab,
   closeTabsInPane,
   editFlushTabIds,
+  flushEditsBeforeLeave,
   flushEditsToRecovery,
   flushTabEdits,
   holdTabEdits,
@@ -25,7 +28,9 @@ import {
   registerPendingEditFlush,
   sendTabEdits,
 } from "./tabs.svelte";
-import * as editorBuffer from "./editorBuffer";
+import { installRecovery, recoveryKeys, storedCopyText } from "../__tests__/recoveryStorage";
+import { workspace } from "./workspace.svelte";
+import type { WorkspaceInfo } from "../api/types";
 
 const forgets: Array<() => void> = [];
 
@@ -143,10 +148,23 @@ describe("the callers that send never hold", () => {
   });
 });
 
+/// A tab whose text is not its saved text, so it needs a recovery copy, in
+/// a workspace window whose root has arrived, with the recovery copies
+/// installed as the app installs them.
+function unsavedTab(): void {
+  workspace.info = { root: "/ws" } as unknown as WorkspaceInfo;
+  forgets.push(installRecovery(), () => {
+    workspace.info = null;
+    for (const key of recoveryKeys()) localStorage.removeItem(key);
+  });
+  resetLayout([fileTab({ id: "unsaved", content: "typed, not saved" })]);
+  flushSync();
+}
+
 describe("flushEditsToRecovery", () => {
-  test("holds every tab's input, sends none, and still writes the recovery buffers when a hold throws", () => {
+  test("holds every tab's input, sends none, and still stores the recovery copies when a hold throws", () => {
+    unsavedTab();
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
-    const writes = vi.spyOn(editorBuffer, "flushPendingBufferWrites");
     const before = register("before", false);
     forgets.push(registerPendingEditFlush("broken", { send: vi.fn(), hold: () => { throw new Error("hold failed"); } }));
     const after = register("after", true);
@@ -156,7 +174,39 @@ describe("flushEditsToRecovery", () => {
       holds: [before.hold.mock.calls.length, after.hold.mock.calls.length],
       sends: before.send.mock.calls.length + after.send.mock.calls.length,
       logged: logged.mock.calls.length,
-      written: writes.mock.calls.length,
-    }).toEqual({ holds: [1, 1], sends: 0, logged: 1, written: 1 });
+      stored: storedCopyText("notes/a.md"),
+    }).toEqual({ holds: [1, 1], sends: 0, logged: 1, stored: "typed, not saved" });
+  });
+});
+
+describe("flushEditsBeforeLeave", () => {
+  test("holds every tab, stores the recovery copies, then sends each tab's edits, a send that throws caught", () => {
+    unsavedTab();
+    const order: string[] = [];
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key.startsWith("chan:recovery:")) order.push("store");
+      return setItem.call(this, key, value);
+    });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    for (const id of ["a", "b"]) {
+      forgets.push(registerPendingEditFlush(id, {
+        send: () => {
+          order.push(`send ${id}`);
+          if (id === "a") throw new Error("send failed");
+        },
+        hold: () => {
+          order.push(`hold ${id}`);
+          return false;
+        },
+      }));
+    }
+    expect(() => flushEditsBeforeLeave()).not.toThrow();
+
+    expect({ order, logged: logged.mock.calls.length, stored: storedCopyText("notes/a.md") }).toEqual({
+      order: ["hold a", "hold b", "store", "send a", "send b"],
+      logged: 1,
+      stored: "typed, not saved",
+    });
   });
 });

@@ -22,7 +22,8 @@ import { ApiError } from "../api/errors";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
-import { flushPendingBufferWrites, readEditorBuffer, SESSION_ID } from "../state/editorBuffer";
+import { installRecovery, storedCopies, storedCopyText } from "../__tests__/recoveryStorage";
+import { copyStatus, isOwnCopyId, storeAllCopiesNow } from "../state/recoveryCopies.svelte";
 import { dismissStatus, refreshWorkspace } from "../state/store.svelte";
 import {
   cancelMissingFileCheck,
@@ -69,6 +70,7 @@ const TEXT = "# Gone\n\nthe only copy of these words\n";
 const ASKED = "gone.md may hold the only copy of its text: its file was moved or deleted. Its text will be lost.";
 const mounted: Array<Record<string, unknown>> = [];
 let timers: TimerTrack;
+let stopRecovery: () => void = () => {};
 
 beforeEach(async () => {
   timers = trackTimers();
@@ -78,6 +80,7 @@ beforeEach(async () => {
   });
   await refreshWorkspace();
   localStorage.clear();
+  stopRecovery = installRecovery();
 });
 
 afterEach(async () => {
@@ -86,7 +89,7 @@ afterEach(async () => {
   document.body.innerHTML = "";
   dismissStatus();
   await settle();
-  flushPendingBufferWrites();
+  stopRecovery();
   localStorage.clear();
   uninstallDemoWorkspace();
   timers.release();
@@ -147,10 +150,11 @@ function sentences(target: HTMLElement): string[] {
   );
 }
 
-/// What recovery storage holds for `path` once every queued write has landed.
+/// What recovery storage holds for `path` once every copy a tab needs is
+/// stored.
 function stored(path: string): string | null {
-  flushPendingBufferWrites();
-  return readEditorBuffer(path)?.content ?? null;
+  storeAllCopiesNow();
+  return storedCopyText(path);
 }
 
 /// Start the close of the pane's first tab and wait until it asks or the tab
@@ -241,16 +245,15 @@ describe("the close of a tab whose file went", () => {
 
 describe("the recovery record of a tab whose file went", () => {
   test("is kept while the tab holds saved text", async () => {
-    await host(goneTab(TEXT));
+    const { tabs } = await host(goneTab(TEXT));
 
     // Past the write's debounce, with nothing flushed: the write lands on its
     // own, and nothing clears it after.
     await new Promise((r) => setTimeout(r, 650));
     await settle(2);
-    const kept = readEditorBuffer(GONE);
-    expect({ content: kept?.content ?? null, path: kept?.path ?? null, load: kept?.sessionId ?? null }).toEqual({
-      content: TEXT, path: GONE, load: SESSION_ID,
-    });
+    const kept = storedCopies(GONE);
+    expect({ texts: kept.map((c) => c.text), thisPage: kept.every((c) => isOwnCopyId(c.id)),
+      stored: copyStatus(tabs[0]!.tabLifetimeId).stored }).toEqual({ texts: [TEXT], thisPage: true, stored: true });
   });
 
   test("is written when the file goes under a tab that reads saved", async () => {

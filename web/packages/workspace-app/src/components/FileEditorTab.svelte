@@ -3,22 +3,21 @@
   // toolbar; the tab menu holds file actions and view controls.
 
   import { onDestroy, tick, untrack } from "svelte";
-  import { conflictDialog, DOC_CHOICE_COPY, DOC_SAVE_SENTENCES, formatSaveErrorLine, DOC_RECOVERY_UNAVAILABLE, hasCurrentRecoveryCopy, UNRESOLVED_LIVE_PUSH_REASON } from "../state/tabs.svelte";
+  import { conflictDialog, DOC_CHOICE_COPY, DOC_SAVE_SENTENCES, formatSaveErrorLine, DOC_RECOVERY_UNAVAILABLE, UNRESOLVED_LIVE_PUSH_REASON } from "../state/tabs.svelte";
   import { EditorView, ViewPlugin } from "@codemirror/view";
   import type { Extension } from "@codemirror/state";
   import Wysiwyg from "../editor/Wysiwyg.svelte";
   import Source from "../editor/Source.svelte";
+  import { consumeLegacyEntry, watchRecoveryOffer, type RecoveryOffer } from "../state/editorBuffer";
+  import { COPY_FAILURE_SENTENCES, copyStatus, needsCopy, storeCopyNow } from "../state/recoveryCopies.svelte";
   import {
-    cancelPendingBufferWrite,
-    clearCleanEditorBuffer,
-    discardRecoveryOffer,
-    hasDirtyBufferOwner,
-    queueBufferWrite,
-    setBufferOwnerContent,
-    watchRecoveryOffer,
-    writeEditorBuffer,
-    type RecoveryOffer,
-  } from "../state/editorBuffer";
+    copyOffers,
+    discardCopyOffer,
+    offerBlocked,
+    restoreCopyOffer,
+    type CopyOffer,
+    type RestoreAnswer,
+  } from "../state/recoveryOffers.svelte";
   import JsonPretty from "../editor/JsonPretty.svelte";
   import CsvTable from "../editor/CsvTable.svelte";
   import { openExternalUrl } from "../editor/external_links";
@@ -556,161 +555,122 @@
     sourceRef?.remeasure();
   });
 
-  // Hang-recovery via localStorage (editorBuffer.ts). A force-reload
-  // skips Svelte component cleanups, so the debounce + flush machinery
-  // lives in that module where App.svelte's `beforeunload` / `pagehide`
-  // listeners can drain it. Here we render the decision of whether a
-  // stored buffer is recoverable work (made at each disk load, and again
-  // when the stored entry changes, its writer goes or a Discard finds a
-  // different entry), and keep the persisted buffer
-  // in step with the editor's clean/dirty state. The buffer is keyed on
-  // `tab.path` because tab ids regenerate on every page load; the path
-  // is what survives the reload the recovery exists for.
-  let recoveryOffer: RecoveryOffer | null = $state(null);
-  /// Bumped to decide again from storage as it then is.
-  let recoveryRecheck = $state(0);
-  /// Why the last Restore took nothing of the offered entry, shown in the
-  /// banner in place of its offer while the entry stays.
-  let restoreTookNothing: string | null = $state(null);
-  const bufferOwner = Symbol("editor buffer owner");
-  let recoveryUnavailable = $state(false);
+  // Recovery copies are written, proved and removed for the tab's lifetime
+  // by recoveryCopies.svelte.ts, whether this body is mounted or not. Here
+  // the tab shows what they say: a warning while its copy is not kept, what
+  // the first-attach choice says of a copy, and the copies other page loads
+  // left for its path, this release's first (recoveryOffers.svelte.ts), then
+  // an earlier release's entry (editorBuffer.ts).
+  const copy = $derived(copyStatus(tab.tabLifetimeId));
+  const copyWarning = $derived(copy.needed && copy.failure !== null ? COPY_FAILURE_SENTENCES[copy.failure] : null);
+  const recoveryUnavailable = $derived(tab.doc?.firstAttachChoice === true && !copy.proved);
 
+  /// An earlier release's entry for this path, decided by its rules.
+  let legacyOffer: RecoveryOffer | null = $state(null);
   $effect(() => {
-    const held = tab.doc?.firstAttachChoice === true;
-    const path = tab.path;
-    const content = tab.content;
-    recoveryUnavailable = held && !hasCurrentRecoveryCopy(path, content);
-    if (!held) return;
-    // Let this render queue its write before starting the readback delay.
-    let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    void tick().then(() => {
-      if (active) timer = setTimeout(() => { recoveryUnavailable = !hasCurrentRecoveryCopy(path, content); }, 510);
-    });
-    return () => { active = false; clearTimeout(timer); };
-  });
-
-  $effect(() => {
-    // Recovery decision. Deliberately depends on the on-disk content
-    // (`tab.saved`), NOT `tab.content`: it re-runs on load / save /
-    // reload but never on keystrokes, so it cannot mistake the user's
-    // own in-progress edits for a prior session. watchRecoveryOffer
-    // hands over an entry of another page load that diverges from disk
-    // once that load is known gone, or one whose writer it cannot see;
-    // while the writer lives it hands over nothing and decides again when
-    // the writer goes. A save that puts the entry's content on disk
-    // resolves to null, which dismisses the banner. The cleanup
-    // withdraws a decision a new path, saved text or teardown supersedes.
-    void recoveryRecheck;
+    // Decided at each disk load and when the stored entry changes or its
+    // writer goes; never at a keystroke, so the person's own edits are
+    // never read as another load's.
     const saved = tab.saved;
     if (saved === undefined || tab.loading) return;
     return watchRecoveryOffer(tab.path, tab.path, saved, (offer) => {
-      recoveryOffer = offer;
-      // A reason given for an entry stays while that entry is offered: a
-      // peer's edit moves the saved text and runs this again with it.
-      if (offer === null) restoreTookNothing = null;
+      legacyOffer = offer;
     });
   });
 
+  type ShownOffer = { kind: "copy"; offer: CopyOffer } | { kind: "legacy"; offer: RecoveryOffer };
+  /// What the banner offers now.
+  const shownOffer: ShownOffer | null = $derived.by(() => {
+    const first = copyOffers(tab.tabLifetimeId)[0];
+    if (first) return { kind: "copy", offer: first };
+    return legacyOffer ? { kind: "legacy", offer: legacyOffer } : null;
+  });
+  const shownKey = $derived(
+    shownOffer === null
+      ? null
+      : shownOffer.kind === "copy"
+        ? shownOffer.offer.key
+        : `${shownOffer.offer.buffer.sessionId}:${shownOffer.offer.buffer.updatedAt}`,
+  );
+  /// Why the last Restore took nothing, or waits, shown in the banner in
+  /// place of its offer while that offer stays.
+  let restoreNote: string | null = $state(null);
   $effect(() => {
-    // Cancel this mount's pending debounced write when the tab unmounts
-    // gracefully (Cmd+W close / tab swap). Force-reload doesn't reach
-    // this path; App.svelte's unload listeners flush instead. While the tab
-    // loads, the effect below writes nothing, so a write queued before the
-    // load began holds the last of the text the tab keeps until the load's
-    // install: it is left to land.
-    const path = tab.path;
-    return () => {
-      setBufferOwnerContent(path, bufferOwner, null);
-      if (!tab.loading) cancelPendingBufferWrite(path, bufferOwner);
-    };
+    void shownKey;
+    restoreNote = null;
   });
 
-  $effect(() => {
-    // Keep the persisted buffer in step with the editor. Wait for the
-    // disk content to load (`saved` defined) so the placeholder empty
-    // content can't queue a write that races the fetch. While the
-    // editor is dirty or held, persist a debounced copy; once every
-    // mounted sibling is clean, drop this load's own entry, or any entry
-    // the saved text already holds, so a stale entry can't outlive the
-    // edit. Another load's entry that differs from the saved text stays:
-    // it is that window's live work or a recovery copy still on offer.
-    // Text that may be its only copy is persisted as a dirty editor's is,
-    // read saved or not (`holdsOnlyCopyText`): a gone draft's, a missing
-    // file's, and a file's a check has not answered for, from the moment the
-    // check is asked, since a page reload while it waits would otherwise
-    // lose it where the file went.
-    const content = tab.content;
-    const saved = tab.saved;
-    if (saved === undefined || tab.loading) return;
-    const dirty = holdsOnlyCopyText(tab) || tab.doc?.firstAttachChoice === true;
-    setBufferOwnerContent(tab.path, bufferOwner, dirty ? content : null);
-    if (!dirty) {
-      cancelPendingBufferWrite(tab.path, bufferOwner);
-      if (!hasDirtyBufferOwner(tab.path)) {
-        cancelPendingBufferWrite(tab.path);
-        clearCleanEditorBuffer(tab.path, saved);
-      }
-      return;
-    }
-    queueBufferWrite(tab.path, content, tab.path, bufferOwner);
-  });
+  const RESTORE_NOTES: Partial<Record<RestoreAnswer, string>> = {
+    busy: "Restore waits while the editor is taking input; try again in a moment.",
+    held: "Another window still holds some of these edits; Restore is available once it lets them go.",
+    changed: "The tab changed while Restore was getting ready; press Restore again to replace its text.",
+    doubt: "This page is checking that it still holds its recovery copies; try again in a moment.",
+  };
 
-  function restoreFromBuffer(): void {
-    if (!recoveryOffer) return;
-    const offered = recoveryOffer.buffer;
-    // A live session's board takes the entry as a local change over the
-    // authority's scene and writes the result into the buffer itself, before
-    // it answers. That result is the board's serialization and never the
-    // entry's bytes, so no save can retire the stored entry by holding its
-    // content, and it is retired here: the recovery effect would offer it
-    // again as soon as the tab's saved text moves. The buffer is stored in
-    // its place at once, under this page load, and not after the recovery
-    // write's debounce. A session between sockets or degraded takes no push,
-    // so the restored elements are in this page alone, and a page killed
-    // inside that wait would leave neither them nor the entry. An entry such
-    // a board took nothing of stays stored and offered, with the reason in
-    // the banner: nothing was applied that could stand in for it. Any other
-    // tab takes the entry as its buffer. A drawing's session is then told:
-    // the entry replaced the board, as a reload does, so a grid or
-    // background picked on that board before Restore is no claim over the
-    // scene the authority sends after it.
-    const taken = canvasRef?.restoreOverScene(offered.content) ?? "not-live";
+  /// Puts an offer's text in the tab, as the person's edit. A live drawing
+  /// takes it as a local change over the authority's scene (its own write
+  /// puts the result in the tab's text) and says when it took nothing,
+  /// which keeps the offer; any other tab takes the text whole. A hub turns
+  /// that down while a view composes over the text it would replace. A
+  /// drawing's session is then told the text replaced the board, as a reload
+  /// does, so an appState pick made before Restore claims nothing over the
+  /// scene the authority sends after it.
+  function applyOfferText(text: string): boolean {
+    const taken = canvasRef?.restoreOverScene(text) ?? "not-live";
     if (taken === "unreadable" || taken === "nothing-newer") {
-      restoreTookNothing =
+      restoreNote =
         taken === "unreadable"
           ? "The unsaved changes cannot be read as a drawing, so nothing was restored."
           : "Nothing was restored: the unsaved changes hold no element newer than this board's, and Restore on a live drawing leaves its grid, background and deleted elements as they are.";
-      return;
+      return false;
     }
-    if (taken === "applied") {
-      writeEditorBuffer(tab.path, tab.content, tab.path);
-    } else {
-      // The person's choice of the entry's text, an edit of theirs. A hub
-      // turns it down while a view composes over the text it would replace:
-      // nothing changed, and the offer stays up to be taken again.
-      if (setTabContentByPerson(tab, offered.content) === "refused") return;
-      sceneSession?.endAppStateClaim();
+    if (taken === "applied") return true;
+    if (setTabContentByPerson(tab, text) === "refused") {
+      restoreNote = RESTORE_NOTES.busy!;
+      return false;
     }
-    recoveryOffer = null;
-    restoreTookNothing = null;
-    // Restored content that diverges from disk is persisted again under the
-    // current session by the persistence effect on the next tick.
+    sceneSession?.endAppStateClaim();
+    return true;
   }
 
-  /// Discard removes only the entry that was offered. When storage holds
-  /// another one by now, the banner goes and the tab decides again.
-  function discardBuffer(): void {
-    if (!recoveryOffer) return;
-    const dropped = discardRecoveryOffer(tab.path, recoveryOffer.buffer);
-    recoveryOffer = null;
-    restoreTookNothing = null;
-    if (!dropped) recoveryRecheck += 1;
+  async function restoreOffer(): Promise<void> {
+    const shown = shownOffer;
+    if (!shown) return;
+    restoreNote = null;
+    if (shown.kind === "copy") {
+      const answer = await restoreCopyOffer(tab.tabLifetimeId, shown.offer, () => applyOfferText(shown.offer.text));
+      restoreNote ??= RESTORE_NOTES[answer] ?? null;
+      return;
+    }
+    // A whole-text replacement is never split over a composing view.
+    if (hub?.busy()) {
+      restoreNote = RESTORE_NOTES.busy!;
+      return;
+    }
+    if (!applyOfferText(shown.offer.buffer.content)) return;
+    // The entry is answered once the tab's own copy holds the text.
+    const stored = storeCopyNow(tab.tabLifetimeId);
+    if (!needsCopy(tab) || stored.stored) consumeLegacyEntry(tab.path, shown.offer.buffer);
+    legacyOffer = null;
+  }
+
+  /// Discard removes the offered copy (an earlier release's entry is kept
+  /// and marked answered).
+  function discardOffer(): void {
+    const shown = shownOffer;
+    if (!shown) return;
+    restoreNote = null;
+    if (shown.kind === "legacy") {
+      consumeLegacyEntry(tab.path, shown.offer.buffer);
+      legacyOffer = null;
+      return;
+    }
+    if (discardCopyOffer(shown.offer) === "doubt") restoreNote = RESTORE_NOTES.doubt!;
   }
 
   /// The banner's offer, by whether the writer is known gone.
-  function recoveryOfferText(offer: RecoveryOffer, drawing: boolean): string {
-    if (offer.writer === "unknown") {
+  function recoveryOfferText(writer: "gone" | "unknown", drawing: boolean): string {
+    if (writer === "unknown") {
       return drawing
         ? "Unsaved changes for this drawing were found, and the window that left them may still be open."
         : "A recovery copy of unsaved changes exists for this file, and this page cannot tell whether the window that wrote it is still open. Restoring replaces this editor's text and may overwrite other people's edits when it syncs.";
@@ -1534,7 +1494,6 @@
 
   async function doSaveAsNewDraft(): Promise<void> {
     if (savingAsNewDraft) return;
-    const from = tab.path;
     savingAsNewDraft = true;
     let saved: boolean;
     try {
@@ -1543,12 +1502,8 @@
       savingAsNewDraft = false;
     }
     if (!saved) return;
-    // The tab is on the new draft, which holds its text, so the copy kept
-    // for the gone draft goes as a saved tab's does. It is stored under the
-    // gone draft's path, which this tab's effects have let go of by the next
-    // tick; another tab still on that draft keeps it.
-    await tick();
-    if (tab.path !== from) clearCleanEditorBuffer(from, tab.saved);
+    // The tab is on the new draft, which holds its text: its recovery copy
+    // follows the path, and goes once the tab reads saved.
   }
 
   function doFindMissing(): void {
@@ -1609,34 +1564,40 @@
   aria-hidden={!active}
   data-theme={surfaceThemeOverride("editor")}
 >
-  {#if recoveryOffer}
-    <!-- Hang-recovery banner. Surfaces when another page load left
-         unsaved content for this file that diverges from disk, and that
-         load is gone or this page cannot tell whether it is. The user
-         picks Restore (replace the editor content with the buffer, or on
-         a live drawing lay the buffer over the board) or Discard (keep the
-         disk content). Either choice dismisses it, but for a Restore that
-         took nothing of the buffer on a live drawing: the banner then says
-         why, and stays. -->
+  {#if shownOffer}
+    <!-- Recovery banner. Surfaces when another page load left unsaved
+         content for this file that diverges from disk, and that load is gone
+         or this page cannot tell whether it is. The user picks Restore
+         (replace the editor content with the copy, or on a live drawing lay
+         it over the board) or Discard (keep the disk content). Either choice
+         dismisses it, but for a Restore that took nothing, or waits: the
+         banner then says why, and stays. -->
     <div class="recovery-banner" role="alert">
       <span class="recovery-banner-text">
-        {restoreTookNothing ?? recoveryOfferText(recoveryOffer, isExcalidraw(tab.path))}
+        {restoreNote ??
+          recoveryOfferText(shownOffer.offer.writer, isExcalidraw(tab.path))}
       </span>
       <button
         type="button"
         class="recovery-banner-btn recovery-banner-restore"
-        onclick={restoreFromBuffer}
+        disabled={shownOffer.kind === "copy" && offerBlocked(shownOffer.offer)}
+        onclick={() => void restoreOffer()}
       >
         {isExcalidraw(tab.path) ? "Restore" : "Restore copy (may overwrite others' edits)"}
       </button>
       <button
         type="button"
         class="recovery-banner-btn"
-        onclick={discardBuffer}
+        onclick={discardOffer}
       >
         {isExcalidraw(tab.path) ? "Discard" : "Discard recovery copy"}
       </button>
     </div>
+  {/if}
+  {#if copyWarning}
+    <!-- Whatever else the tab shows (missing, loading, an error, a save
+         line), a copy that is not kept says so. -->
+    <div class="copy-warning" role="status">{copyWarning}</div>
   {/if}
   {#if tab.externalChange && !isDocAttached(tab) && !tab.diskConflicted}
     <!-- An external (non-self) write to this file landed on disk
@@ -2530,6 +2491,13 @@
   .recovery-banner-text {
     flex: 1;
     min-width: 0;
+  }
+  .copy-warning {
+    padding: 0.5rem 1rem;
+    background: color-mix(in srgb, var(--warn-text) 12%, var(--bg));
+    border-bottom: 1px solid var(--border);
+    color: var(--warn-text);
+    font-size: 0.875rem;
   }
   .recovery-banner-btn {
     padding: 0.25rem 0.75rem;

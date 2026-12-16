@@ -17,8 +17,8 @@ import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
 
 /// One fake lock manager for the windows of this origin; the page under test
-/// is "this-window". Installed before editorBuffer loads, which takes its
-/// page's lock manager at load.
+/// is "this-window". Installed before the recovery modules load, which take
+/// their page's lock manager at load.
 await vi.hoisted(async () => {
   const { FakeLockManager } = await import("../__tests__/fakeLocks");
   Object.defineProperty(globalThis.navigator, "locks", { value: new FakeLockManager().client("this-window"), configurable: true });
@@ -394,8 +394,8 @@ function countMounts(target: HTMLElement): () => number {
   };
 }
 
-/// A recovery copy another page load left for `path`: it held its lock
-/// when it wrote, and nothing holds that lock now.
+/// An earlier release's recovery entry another page load left for `path`:
+/// it held its load lock when it wrote, and nothing holds that lock now.
 function strandBuffer(path: string, content: string): void {
   localStorage.setItem(
     bufferKey(path),

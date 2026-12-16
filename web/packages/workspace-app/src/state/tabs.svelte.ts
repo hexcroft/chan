@@ -4,7 +4,7 @@
 // of tabs and an active tab id. Splits can be horizontal or vertical and
 // nested arbitrarily.
 
-import { flushSync, untrack } from "svelte";
+import { untrack } from "svelte";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { privacy } from "@chan/web-shared/privacy";
 import { programSummary, programVisual, type ProgramStatus } from "./programStatus";
@@ -72,7 +72,6 @@ import {
 import { isDraftPath } from "./workspace.svelte";
 import { decidingStale, DraftGoneError, draftGone, noteDraftBorn, onDraftsListed, refreshDrafts } from "./drafts.svelte";
 import { reportUncertainOutcome } from "./mutationReport";
-import { flushPendingBufferWrites, readEditorBuffer } from "./editorBuffer";
 import {
   configureTabDocs,
   hubFor,
@@ -89,7 +88,12 @@ import {
   rekeyCaret,
 } from "./caretIndex";
 import { newUuid } from "./ids";
-import { bumpLocalEdit } from "./recoveryCopies.svelte";
+import {
+  bumpLocalEdit,
+  flushEditsBeforeLeave as leaveWithEditsKept,
+  flushEditsToRecovery as storeEditsForRecovery,
+  registerRecoveryHost,
+} from "./recoveryCopies.svelte";
 // `uiPathPrompt` lives in store.svelte, which has a TOP-LEVEL side
 // effect (`registerDraftPromotionSink(...)`) that calls back into THIS
 // module. A static `import { uiPathPrompt } from "./store.svelte"`
@@ -357,15 +361,6 @@ export function tabSendsNothing(t: FileTab): boolean {
 export const DOC_RECOVERY_UNAVAILABLE = "No recovery copy is available. Copy this tab's text somewhere safe before reloading the page or choosing Use server text.";
 export const DOC_DISK_CONFLICT_BODY = "Use disk text replaces the shared live document, including other people's live edits, with the file on disk. Overwrite disk writes the server's live document over the external disk changes. Text in this tab that has not reached the server is not included in that write.";
 
-/// Presentation only: a stale or unreadable entry cannot back a copy claim.
-export function hasCurrentRecoveryCopy(path: string, content: string): boolean {
-  try {
-    const entry = readEditorBuffer(path);
-    return entry?.path === path && entry.content === content;
-  } catch {
-    return false;
-  }
-}
 
 /// Live doc-session presence mirrored onto a FileTab (`FileTab.doc`).
 export type DocTabState = {
@@ -3356,25 +3351,24 @@ export function flushTabEdits(tabs: readonly Tab[]): void {
   for (const tab of tabs) if (tab.kind === "file") sendTabEdits(tab.id);
 }
 
-/// Put every tab's unsaved input in its recovery buffer now, for a window
-/// that goes without closing its tabs: a hide or a close of the window runs
+/// Put every tab's unsaved input in its recovery copy now, for a window
+/// that may go without closing its tabs: a hide or a close of the window runs
 /// none of a tab's closes, and an unload runs no component teardown and may
 /// not come at all when a desktop webview is destroyed. Each mounted editor
-/// holds its buffered input (`holdTabEdits`: committed, nothing sent), the
-/// effects that queue a recovery write for a buffer run, and the queued
-/// writes are written. It never throws, since its callers are an unload
-/// handler and a window's hide or close, all of which must finish: a failure
-/// is logged and what did commit is still written. Not called from an effect
-/// or a derived: it runs svelte's flush, which an effect already runs inside,
-/// and each commit writes a tab's buffer.
+/// holds its buffered input (`holdTabEdits`: read, nothing sent), svelte's
+/// pending updates run, and every copy a tab needs is stored and proved
+/// (`recoveryCopies.svelte.ts`). It never throws: its callers are an unload
+/// handler and a window's hide or close, all of which must finish. Not
+/// called from an effect or a derived: it runs svelte's flush.
 export function flushEditsToRecovery(): void {
-  for (const tabId of editFlushTabIds()) holdTabEdits(tabId);
-  try {
-    flushSync();
-  } catch (err) {
-    console.error("[chan] running effects before the window goes failed", err);
-  }
-  flushPendingBufferWrites();
+  storeEditsForRecovery();
+}
+
+/// `flushEditsToRecovery`, then each tab's last push before a deliberate
+/// leave (a window's close or hide, a reload): the copies are kept before
+/// anything is sent, so a send that throws loses nothing.
+export function flushEditsBeforeLeave(): void {
+  leaveWithEditsKept();
 }
 
 export function registerTerminalCloseSink(tabId: string, sink: TerminalCloseSink): () => void {
@@ -12088,3 +12082,30 @@ function followRenameWhileLoading(t: FileTab, before: string, cut = false): void
   if (picked !== undefined) notify(ended);
   void loadTabContent(t.id, t.path);
 }
+
+/// Every file tab the layout holds, on either side of each pane; read
+/// reactively.
+export function openFileTabs(): FileTab[] {
+  const out: FileTab[] = [];
+  for (const node of Object.values(layout.nodes)) {
+    if (node.kind !== "leaf") continue;
+    for (const t of [...node.tabs, ...(node.bTabs ?? [])]) if (t.kind === "file") out.push(t);
+  }
+  return out;
+}
+
+registerRecoveryHost({
+  openFileTabs,
+  tabById: liveFileTabById,
+  // A tab whose text has not arrived (its first load runs or failed) holds
+  // only a placeholder, never text of its own.
+  protects: (t) =>
+    (t.saved !== undefined && holdsOnlyCopyText(t)) ||
+    t.doc?.firstAttachChoice === true ||
+    isLocalUnflushed(t.id) ||
+    saveInFlightOrFailed(t),
+  flushTabIds: editFlushTabIds,
+  holdEdits: holdTabEdits,
+  sendEdits: sendTabEdits,
+  busy: (tabId) => hubFor(tabId)?.busy() === true,
+});

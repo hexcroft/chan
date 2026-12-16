@@ -4,10 +4,14 @@
 // recovery copies, layout hash, and session state (flushSessionSaveOnExit)
 // in order at the reload boundary without blocking reload on failure, without
 // writing into a discarded window, and only after mobile recovery succeeds.
+// The editor flush is a deliberate leave's: each editor's hold, the recovery
+// copies stored, then each editor's send.
 
 import { afterEach, beforeEach, describe, expect, test, vi, type Mock } from "vitest";
 import { json, recordRequests, stopRecordingRequests } from "../__tests__/fetch";
+import { installRecovery, recoveryKeys } from "../__tests__/recoveryStorage";
 import { fileTab, resetLayout } from "../__tests__/tabs";
+import type { WorkspaceInfo } from "../api/types";
 import { sessionWindowId } from "../api/client";
 import { reloadWindow } from "../api/desktop";
 import { resetHostVocabularyForTests } from "../api/nativeVocabulary";
@@ -26,6 +30,7 @@ import {
 } from "./store.svelte";
 import { __resetWindowLifecycle } from "./windowLifecycle.svelte";
 import { registerPendingEditFlush } from "./tabs.svelte";
+import { workspace } from "./workspace.svelte";
 
 /// An editor's flush whose send and hold each record their calls; the hold
 /// reads all of the input.
@@ -92,6 +97,15 @@ afterEach(() => {
 describe("windowReload departure hooks", () => {
   test("flushes editor edits, layout hash, and keepalive session PUT in order before reload_window", async () => {
     const order: string[] = [];
+    // The tab holds text it has not saved, so its recovery copy is stored.
+    workspace.info = { root: "/ws" } as unknown as WorkspaceInfo;
+    resetLayout([fileTab({ id: "t1", path: "notes/a.md", content: "hello, edited", saved: "hello" })]);
+    const stopRecovery = installRecovery();
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+      if (key.startsWith("chan:recovery:")) order.push("recovery-store");
+      return setItem.call(this, key, value);
+    });
     const unregisterEdit = registerPendingEditFlush("t1", {
       send: () => order.push("editor-send"),
       hold: () => {
@@ -123,7 +137,7 @@ describe("windowReload departure hooks", () => {
       scheduleSessionSave();
       await reloadWindow();
 
-      expect(order).toEqual(["editor-hold", "hash-persist", "session-put", "reload_window"]);
+      expect(order).toEqual(["editor-hold", "recovery-store", "editor-send", "hash-persist", "session-put", "reload_window"]);
       const putCall = fetchSpy.mock.calls.find(
         ([input, init]) => String(input).includes("/api/session") && init?.method === "PUT",
       );
@@ -135,6 +149,9 @@ describe("windowReload departure hooks", () => {
       unregisterEdit();
       replaceSpy.mockRestore();
       vi.unstubAllGlobals();
+      stopRecovery();
+      for (const key of recoveryKeys()) localStorage.removeItem(key);
+      workspace.info = null;
     }
   });
 
@@ -227,7 +244,7 @@ describe("windowReload departure hooks", () => {
 
       // Rejected recovery: pre-recovery editor flush runs, session PUT does NOT run.
       await expect(reloadWindow()).rejects.toThrow("tunnel offline");
-      expect(order).toEqual(["native_vocabulary", "editor-hold", "mobile_recover_connection"]);
+      expect(order).toEqual(["native_vocabulary", "editor-hold", "editor-send", "mobile_recover_connection"]);
       expect(sessionStorage.getItem(`chan.layout.ownReload:${sessionWindowId()}`)).toBeNull();
 
       // Resolved recovery ("recovered"): session PUT runs after recovery and before reload_window.
@@ -236,8 +253,10 @@ describe("windowReload departure hooks", () => {
       await reloadWindow();
       expect(order).toEqual([
         "editor-hold",
+        "editor-send",
         "mobile_recover_connection",
         "editor-hold",
+        "editor-send",
         "session-put",
         "reload_window",
       ]);
@@ -249,8 +268,10 @@ describe("windowReload departure hooks", () => {
       await reloadWindow();
       expect(order).toEqual([
         "editor-hold",
+        "editor-send",
         "mobile_recover_connection",
         "editor-hold",
+        "editor-send",
         "session-put",
         "reload_window",
       ]);
