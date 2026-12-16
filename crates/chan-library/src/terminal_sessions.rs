@@ -2912,6 +2912,27 @@ impl Registry {
         }
     }
 
+    /// Resolve a terminal session id (either a tmux pane session or a live
+    /// tmux control session) to its owning control session id.
+    pub fn tmux_connection_for_session(&self, id: &str) -> Option<String> {
+        let sessions = self.sessions.lock().expect("terminal registry poisoned");
+        let controls = self
+            .tmux_controls
+            .lock()
+            .expect("terminal registry poisoned");
+        if let Some(pane) = sessions.get(id).and_then(|session| session.tmux_pane) {
+            if let Some(ctrl) = controls.get(&pane.connection).and_then(Weak::upgrade) {
+                return Some(ctrl.id.clone());
+            }
+        }
+        for ctrl in controls.values().filter_map(Weak::upgrade) {
+            if ctrl.id == id {
+                return Some(id.to_owned());
+            }
+        }
+        None
+    }
+
     /// The tmux control-mode policy in force.
     pub fn tmux_config(&self) -> TerminalTmuxConfig {
         self.tmux
@@ -3812,6 +3833,21 @@ impl Registry {
         let (sink, _commands) = std::sync::mpsc::channel();
         self.add_tmux_pane(spec, sink)
             .map(|session| session.attach(None))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_tmux_control_for_test(&self, connection: u64, session_id: &str) {
+        let session = self
+            .sessions
+            .lock()
+            .expect("terminal registry poisoned")
+            .get(session_id)
+            .cloned()
+            .expect("control session exists");
+        self.tmux_controls
+            .lock()
+            .expect("terminal registry poisoned")
+            .insert(TmuxConnectionId(connection), Arc::downgrade(&session));
     }
 
     /// Relaunch session `id` in place under the same id, applying `overrides`

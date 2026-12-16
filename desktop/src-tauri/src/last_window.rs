@@ -328,17 +328,14 @@ pub(crate) fn read_close<R: Runtime>(
     })
 }
 
-/// Ask the rule about `gesture` on the native window `label`, reading the
-/// running desktop: `Err` carries the sentence the gesture is refused with.
-/// A window that is not shown takes no shown window away, and a control
-/// terminal's hide keeps its native window, so neither is refused.
-pub(crate) fn check<R: Runtime>(
-    app: &AppHandle<R>,
+/// Ask the rule about `gesture` on `label` given an already-collected list of
+/// shown window labels.
+pub(crate) fn check_with_shown(
+    shown: &[String],
     state: &AppState,
     label: &str,
     gesture: Gesture,
 ) -> Result<(), String> {
-    let shown = shown_windows(app, state);
     if !shown.iter().any(|shown| shown == label) {
         return Ok(());
     }
@@ -361,6 +358,20 @@ pub(crate) fn check<R: Runtime>(
         Some(sentence) => Err(sentence),
         None => Ok(()),
     }
+}
+
+/// Ask the rule about `gesture` on the native window `label`, reading the
+/// running desktop: `Err` carries the sentence the gesture is refused with.
+/// A window that is not shown takes no shown window away, and a control
+/// terminal's hide keeps its native window, so neither is refused.
+pub(crate) fn check<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    label: &str,
+    gesture: Gesture,
+) -> Result<(), String> {
+    let shown = shown_windows(app, state);
+    check_with_shown(&shown, state, label, gesture)
 }
 
 /// The live sessions that end with the native window `label`: a local
@@ -389,19 +400,17 @@ fn own_sessions(
     0
 }
 
-/// Atomically check [`refusal`] and reserve `label` under `gate` on the
-/// running desktop, returning the pre-reservation reading and an RAII
-/// [`CloseReservation`] guard.
-pub(crate) fn reserve_window<R: Runtime>(
-    app: &AppHandle<R>,
+/// Atomically check [`refusal`] and reserve `label` under `gate` using a
+/// caller-supplied snapshot of shown windows.
+pub(crate) fn reserve_with_shown(
+    shown: &[String],
+    buried: &HashSet<String>,
     state: &AppState,
     gate: &Arc<Mutex<LastWindowState>>,
     label: &str,
     gesture: Gesture,
 ) -> Result<(Option<Reading>, CloseReservation), String> {
     let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
-    let buried = put_away(state);
-    let shown = shown_windows_excluding(app, &buried);
     let (live, own) = state
         .embedded()
         .map(|embedded| {
@@ -413,12 +422,27 @@ pub(crate) fn reserve_window<R: Runtime>(
         })
         .unwrap_or((0, 0));
     let (reading, token) =
-        guard.check_and_reserve_close(&shown, &buried, label, gesture, live, own)?;
+        guard.check_and_reserve_close(shown, buried, label, gesture, live, own)?;
     drop(guard);
     Ok((
         reading,
         CloseReservation::new(Arc::clone(gate), label, token),
     ))
+}
+
+/// Atomically check [`refusal`] and reserve `label` under `gate` on the
+/// running desktop, returning the pre-reservation reading and an RAII
+/// [`CloseReservation`] guard.
+pub(crate) fn reserve_window<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    gate: &Arc<Mutex<LastWindowState>>,
+    label: &str,
+    gesture: Gesture,
+) -> Result<(Option<Reading>, CloseReservation), String> {
+    let buried = put_away(state);
+    let shown = shown_windows_excluding(app, &buried);
+    reserve_with_shown(&shown, &buried, state, gate, label, gesture)
 }
 
 /// [`check`] for a Tauri command, which reaches the state through the app.

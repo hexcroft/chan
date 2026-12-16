@@ -16,6 +16,7 @@
 //! port and avoids the devserver needing to know how it is reached.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -198,7 +199,8 @@ impl std::fmt::Debug for GatewaySession {
 /// rotation) re-stamps it: the rotation is a fresh registration.
 #[derive(Default)]
 pub struct DevserverConns {
-    inner: Mutex<HashMap<String, (DevserverConn, Instant)>>,
+    next_gen: AtomicU64,
+    inner: Mutex<HashMap<String, (DevserverConn, Instant, u64)>>,
 }
 
 impl DevserverConns {
@@ -207,18 +209,39 @@ impl DevserverConns {
             .lock()
             .unwrap()
             .get(id)
-            .map(|(conn, _)| conn.clone())
+            .map(|(conn, _, _)| conn.clone())
     }
 
-    pub fn set(&self, id: String, conn: DevserverConn) {
+    /// Look up the live connection together with its monotonic registration
+    /// generation so close and tmux-detach callers can verify the connection
+    /// was not replaced across an async prompt or preflight.
+    pub fn get_with_gen(&self, id: &str) -> Option<(DevserverConn, u64)> {
         self.inner
             .lock()
             .unwrap()
-            .insert(id, (conn, Instant::now()));
+            .get(id)
+            .map(|(conn, _, generation)| (conn.clone(), *generation))
+    }
+
+    /// Snapshot all devserver ids currently holding a live connection.
+    pub fn ids(&self) -> Vec<String> {
+        self.inner.lock().unwrap().keys().cloned().collect()
+    }
+
+    pub fn set(&self, id: String, conn: DevserverConn) {
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        self.inner
+            .lock()
+            .unwrap()
+            .insert(id, (conn, Instant::now(), generation));
     }
 
     pub fn remove(&self, id: &str) -> Option<DevserverConn> {
-        self.inner.lock().unwrap().remove(id).map(|(conn, _)| conn)
+        self.inner
+            .lock()
+            .unwrap()
+            .remove(id)
+            .map(|(conn, _, _)| conn)
     }
 
     pub fn is_connected(&self, id: &str) -> bool {
@@ -232,7 +255,7 @@ impl DevserverConns {
             .lock()
             .unwrap()
             .get(id)
-            .map(|(_, registered)| registered.elapsed())
+            .map(|(_, registered, _)| registered.elapsed())
     }
 
     /// Stamp `version` on the live connection `id` only while its base origin
@@ -245,7 +268,7 @@ impl DevserverConns {
         version: String,
     ) -> bool {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((conn, _)) = inner.get_mut(id) else {
+        let Some((conn, _, _)) = inner.get_mut(id) else {
             return false;
         };
         if conn_base_origin(conn) != expected_origin {
@@ -2575,6 +2598,61 @@ pub async fn prepare_window_move_close(
         .await);
     }
     Ok(())
+}
+
+/// One terminal session row returned by `GET {prefix}/api/terminals/roster`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct RemoteTerminalRosterEntry {
+    pub id: String,
+    #[serde(default)]
+    pub tmux_name: Option<String>,
+    #[serde(default)]
+    pub window_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteTerminalRosterResponse {
+    #[serde(default)]
+    sessions: Vec<RemoteTerminalRosterEntry>,
+}
+
+/// Fetch the live terminal roster of `record`'s tenant so a remote page's
+/// `request_tmux_detach({ terminalSessionId })` can resolve a tmux pane session
+/// id to its owning window and tmux connection. Raw tenants use their own
+/// bearer; a gateway keeps its established cookie authority.
+pub(crate) async fn fetch_terminal_roster(
+    conn: &DevserverConn,
+    record: &chan_server::WindowRecord,
+) -> Result<Vec<RemoteTerminalRosterEntry>, String> {
+    let mut tenant = conn.clone();
+    if tenant.gateway.is_none() {
+        tenant.token.clone_from(&record.token);
+    }
+    let path = format!("{}/api/terminals/roster", record.prefix);
+    let response = devserver_request(
+        &tenant,
+        reqwest::Method::GET,
+        &path,
+        None::<&()>,
+        "fetching remote terminal roster",
+    )
+    .await?;
+    if !response.status().is_success() {
+        return Err(devserver_status_error(
+            conn,
+            response,
+            PerArmLabel {
+                gateway: "gateway terminal roster",
+                raw: "terminal roster",
+            },
+        )
+        .await);
+    }
+    response
+        .json::<RemoteTerminalRosterResponse>()
+        .await
+        .map(|body| body.sessions)
+        .map_err(|error| format!("decoding remote terminal roster: {error}"))
 }
 
 /// Older hosts do not know this optional native exit protocol. Only an

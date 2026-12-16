@@ -458,6 +458,11 @@ impl GatewayManager {
             .runtimes
             .insert(gateway_id.to_string(), rt);
     }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_runtime(&self, gateway_id: &str) {
+        self.state.lock().unwrap().runtimes.remove(gateway_id);
+    }
 }
 
 /// Split a synthesized row id back into (gateway id, owner, devserver id);
@@ -505,6 +510,16 @@ fn collect_runtime_synth_ids(
     gateway_id: &str,
     ids: &mut std::collections::BTreeSet<String>,
 ) {
+    for key in state.devservers.ids() {
+        if belongs_to_gateway(&key, gateway_id) {
+            ids.insert(key);
+        }
+    }
+    for key in state.devserver_feed.devserver_ids() {
+        if belongs_to_gateway(&key, gateway_id) {
+            ids.insert(key);
+        }
+    }
     for key in state.devserver_connecting.lock().unwrap().iter() {
         if belongs_to_gateway(key, gateway_id) {
             ids.insert(key.clone());

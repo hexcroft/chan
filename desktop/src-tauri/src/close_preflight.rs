@@ -1737,9 +1737,9 @@ fn map_done_channel(
 /// and invokes `on_asking` so the host can hide any covering launcher and raise
 /// the window while awaiting the user's answer.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_window_report<R: tauri::Runtime>(
+pub(crate) async fn run_window_report(
     registry: &ClosePreflightRegistry,
-    window: &tauri::WebviewWindow<R>,
+    label: &str,
     target: &ReportTarget,
     action: ClosePreflightAction,
     mode: ClosePreflightMode,
@@ -1747,10 +1747,11 @@ pub(crate) async fn run_window_report<R: tauri::Runtime>(
     active_transfer: ActiveTransferKind,
     ack_timeout: Duration,
     drain_deadline: Duration,
+    dispatch: impl FnOnce(&ClosePreflightEventDetail) -> Result<(), String>,
     on_asking: impl FnOnce(ClosePreflightReport),
 ) -> WindowReportResult {
     let mut waiter = registry.begin_preflight_waiter(
-        window.label(),
+        label,
         target.native_incarnation,
         target.started_gen,
         target.expected_document_id.clone(),
@@ -1764,7 +1765,7 @@ pub(crate) async fn run_window_report<R: tauri::Runtime>(
         drain_ms,
         active_transfer,
     };
-    if let Err(err) = dispatch_preflight_event(window, &detail) {
+    if let Err(err) = dispatch(&detail) {
         return WindowReportResult::Unverified(UnverifiedReason::EvalError(err));
     }
 
@@ -1809,23 +1810,24 @@ pub(crate) async fn run_window_report<R: tauri::Runtime>(
 }
 
 /// Execute one window's `chan:close-preflight-finalize` -> reply round-trip.
-pub(crate) async fn run_window_finalize<R: tauri::Runtime>(
+pub(crate) async fn run_window_finalize(
     registry: &ClosePreflightRegistry,
-    window: &tauri::WebviewWindow<R>,
+    label: &str,
     native_incarnation: u64,
     started_gen: u64,
     mut detail: ClosePreflightFinalizeDetail,
     timeout: Duration,
+    dispatch: impl FnOnce(&ClosePreflightFinalizeDetail) -> Result<(), String>,
 ) -> Result<ClosePreflightFinalized, FinalizeTransportError> {
     let mut waiter = registry.begin_finalize_waiter(
-        window.label(),
+        label,
         native_incarnation,
         started_gen,
         detail.operation_id.clone(),
         detail.document_id.clone(),
     );
     detail.request_id = waiter.request_id.clone();
-    if let Err(err) = dispatch_finalize_event(window, &detail) {
+    if let Err(err) = dispatch(&detail) {
         return Err(FinalizeTransportError::EvalError(err));
     }
     match tokio::time::timeout(timeout, &mut waiter.rx).await {
@@ -2049,18 +2051,30 @@ pub(crate) fn abort_restore_fanout(
         .collect()
 }
 
+/// Dispatch `resume_and_restore` to every prepared window using `dispatch`.
+pub(crate) fn dispatch_resume_and_restore_with(
+    prepared: &[PreparedTarget],
+    mut dispatch: impl FnMut(&str, &ClosePreflightFinalizeDetail) -> Result<(), String>,
+) {
+    for (label, detail) in abort_restore_fanout(prepared) {
+        if let Err(err) = dispatch(&label, &detail) {
+            tracing::warn!(%label, error = %err, "dispatching resume_and_restore failed");
+        }
+    }
+}
+
 /// Dispatch `resume_and_restore` to every prepared window still open in `app`.
 pub(crate) fn dispatch_resume_and_restore_all<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     prepared: &[PreparedTarget],
 ) {
-    for (label, detail) in abort_restore_fanout(prepared) {
-        if let Some(window) = app.get_webview_window(&label) {
-            if let Err(err) = dispatch_finalize_event(&window, &detail) {
-                tracing::warn!(%label, error = %err, "dispatching resume_and_restore failed");
-            }
+    dispatch_resume_and_restore_with(prepared, |label, detail| {
+        if let Some(window) = app.get_webview_window(label) {
+            dispatch_finalize_event(&window, detail)
+        } else {
+            Ok(())
         }
-    }
+    });
 }
 
 /// Summary inputs for rendering a consolidated multi-window confirmation dialog.

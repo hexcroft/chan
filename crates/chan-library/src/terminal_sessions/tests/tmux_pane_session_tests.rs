@@ -235,3 +235,40 @@ fn the_fdstore_manifest_skips_a_pane_session() {
         .fdstore_manifest_sessions_in_root("ws", &root, false)
         .is_empty());
 }
+
+#[test]
+fn tmux_connection_for_session_resolves_pane_and_control_and_ignores_dropped_control() {
+    let registry = Registry::new(test_config(4096, 4, 10));
+    let (control, _control_rx) = test_agent_session(1024, "tmux-control", None, None, None, &[]);
+    let control_id = control.id.clone();
+    registry
+        .tmux_controls
+        .lock()
+        .unwrap()
+        .insert(TmuxConnectionId(1), Arc::downgrade(&control));
+
+    let (sink, _commands) = std::sync::mpsc::channel();
+    let pane = registry
+        .add_tmux_pane(pane_spec(7, "editor"), sink)
+        .unwrap();
+    let (plain, _plain_rx) = test_agent_session(1024, "plain-session", None, None, None, &[]);
+    register_session(&registry, &plain);
+
+    assert_eq!(
+        registry.tmux_connection_for_session(&pane.id).as_deref(),
+        Some(control_id.as_str())
+    );
+    assert_eq!(
+        registry.tmux_connection_for_session(&control_id).as_deref(),
+        Some(control_id.as_str())
+    );
+    assert_eq!(registry.tmux_connection_for_session(&plain.id), None);
+    assert_eq!(
+        registry.tmux_connection_for_session("unknown-session"),
+        None
+    );
+
+    drop(control);
+    assert_eq!(registry.tmux_connection_for_session(&pane.id), None);
+    assert_eq!(registry.tmux_connection_for_session(&control_id), None);
+}

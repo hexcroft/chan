@@ -1924,6 +1924,34 @@ impl WorkspaceHost {
         control.is_some_and(|control| control.request(request))
     }
 
+    /// Resolve a local terminal session id (tmux pane or control session) across
+    /// all mounted tenant terminal registries, confirming the resolved
+    /// connection is still live in this library's window registry.
+    pub fn tmux_connection_for_session(&self, session_id: &str) -> Option<String> {
+        let registries: Vec<Arc<crate::terminal_sessions::Registry>> = {
+            let tenants = self.workspaces.read().ok()?;
+            tenants
+                .values()
+                .map(|runtime| Arc::clone(&runtime.artifacts.terminal_sessions))
+                .collect()
+        };
+        let mut resolved = None;
+        for registry in &registries {
+            if let Some(connection) = registry.tmux_connection_for_session(session_id) {
+                resolved = Some(connection);
+                break;
+            }
+        }
+        let connection = resolved?;
+        let library_id = self.library_id();
+        let is_live = self
+            .window_registry()?
+            .tmux_connections()
+            .into_iter()
+            .any(|rec| rec.library_id == library_id && rec.connection == connection);
+        is_live.then_some(connection)
+    }
+
     /// Install this library's persisted workspace on/off overlay. Idempotent
     /// set-once; the embedder (devserver / desktop) builds it at its store path
     /// (co-located with the window registry) and calls this once after wrapping
@@ -21888,5 +21916,95 @@ pub(crate) mod tests {
 
         shared_sessions.close_all(CloseReason::Shutdown);
         let _ = host.close_terminal_tenant("/control-2").await;
+    }
+
+    #[tokio::test]
+    async fn tmux_connection_for_session_validates_live_window_registry_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let library = Library::open_at(dir.path().join("config.toml")).expect("library");
+        let host = WorkspaceHost::new(library, fake_builder());
+        let win_reg = Arc::new(WindowRegistry::open(dir.path().join("windows.json")));
+        host.install_window_registry(Arc::clone(&win_reg), "local".into());
+
+        host.open_terminal_session(serve_config("/terminal"), None, None)
+            .await
+            .expect("mount shared terminal tenant");
+        let sessions = terminal_sessions_for(&host, "/terminal");
+        let control = sessions
+            .create(crate::terminal_sessions::CreateOptions {
+                size: portable_pty::PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+                tab_name: Some("ctrl".into()),
+                tab_group: None,
+                window_id: Some("w-ctrl".into()),
+                mcp_env: false,
+                cwd: None,
+                command: None,
+                profile: None,
+                env: Default::default(),
+            })
+            .expect("create control session");
+        let control_id = control.id().to_owned();
+
+        // Register a live tmux control mapping and pane session in the shared
+        // terminal tenant without yet registering the connection in the window
+        // registry: host lookup must stay None until the registry lists it.
+        let pane_handle = sessions
+            .create_tmux_pane_for_test(
+                42,
+                3,
+                portable_pty::PtySize {
+                    rows: 24,
+                    cols: 80,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                },
+            )
+            .expect("create pane");
+        let pane_id = pane_handle.id().to_owned();
+        drop(pane_handle);
+
+        // Attach the live control session under TmuxConnectionId(42).
+        sessions.register_tmux_control_for_test(42, &control_id);
+        assert_eq!(host.tmux_connection_for_session(&pane_id), None);
+        assert_eq!(host.tmux_connection_for_session(&control_id), None);
+
+        // Foreign library id does not validate a local session.
+        let mut foreign = TmuxConnectionRecord::new(
+            &control_id,
+            "lib-other",
+            "w-ctrl",
+            crate::terminal_sessions::TmuxConnectionStatus {
+                origin: crate::terminal_sessions::TmuxOrigin {
+                    program: "tmux".into(),
+                    command: None,
+                    local: true,
+                },
+                version: "3.4".into(),
+                session: None,
+                windows: Vec::new(),
+                window_cap: 8,
+                errors: Vec::new(),
+            },
+        );
+        win_reg.set_tmux_connection(foreign.clone());
+        assert_eq!(host.tmux_connection_for_session(&pane_id), None);
+
+        foreign.library_id = "local".into();
+        win_reg.set_tmux_connection(foreign);
+        assert_eq!(
+            host.tmux_connection_for_session(&pane_id).as_deref(),
+            Some(control_id.as_str())
+        );
+        assert_eq!(
+            host.tmux_connection_for_session(&control_id).as_deref(),
+            Some(control_id.as_str())
+        );
+
+        sessions.close_all(CloseReason::Shutdown);
     }
 }

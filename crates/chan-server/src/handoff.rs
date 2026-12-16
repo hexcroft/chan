@@ -1249,6 +1249,11 @@ impl CallerRetired {
         let (_tx, rx) = tokio::sync::watch::channel(false);
         Self(rx)
     }
+
+    /// Construct a cancellation signal backed by an external watch receiver.
+    pub fn from_receiver(rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self(rx)
+    }
 }
 
 /// [`start_listener`] on an endpoint this process already claimed.

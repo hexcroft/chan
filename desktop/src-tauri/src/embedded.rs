@@ -744,6 +744,20 @@ impl EmbeddedServer {
         self.host.reap_control_window(window_id).await
     }
 
+    /// Atomically reap a control window only when its mapped control tenant
+    /// matches `expected` and its live terminals satisfy `policy`.
+    pub async fn reap_control_window_with_policy(
+        &self,
+        window_id: &str,
+        expected: chan_server::ExpectedControlTenant,
+        policy: chan_server::DiscardPolicy,
+    ) -> Result<chan_server::ReapControlWindowOutcome, String> {
+        self.host
+            .reap_control_window_with_policy(window_id, expected, policy)
+            .await
+            .map_err(|e| format!("reaping control window {window_id}: {e}"))
+    }
+
     /// Set the server-persisted visibility of a window in the LOCAL embedded
     /// registry: a LOCAL window (`local::<window_id>`) or the control
     /// terminal row (whose `window_id` is its `control_terminal_label`). Persists
@@ -1061,6 +1075,12 @@ impl EmbeddedServer {
     /// returning whether a matching connection accepted it.
     pub fn tmux_request(&self, connection: &str, request: chan_server::TmuxRequest) -> bool {
         self.host.tmux_request(connection, request)
+    }
+
+    /// Resolve a local terminal session id (tmux pane or control session) to
+    /// its live tmux connection id in this host's local library.
+    pub fn tmux_connection_for_session(&self, session_id: &str) -> Option<String> {
+        self.host.tmux_connection_for_session(session_id)
     }
 
     /// Whether `window_id` is currently stored in this host's local window

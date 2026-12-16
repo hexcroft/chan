@@ -641,7 +641,7 @@ async fn run_terminal_exec_close_preflight(app: tauri::AppHandle, state: Arc<App
     let app_for_asking = app.clone();
     let report_result = run_window_report(
         &state.close_preflight.registry,
-        &window,
+        window.label(),
         &target,
         ClosePreflightAction::Close,
         ClosePreflightMode::Interactive,
@@ -649,6 +649,7 @@ async fn run_terminal_exec_close_preflight(app: tauri::AppHandle, state: Arc<App
         active_transfer,
         ack_timeout_for_visibility(visible, focused, minimized),
         DRAIN_DEADLINE,
+        |detail| crate::close_preflight::dispatch_preflight_event(&window, detail),
         move |_| raise_terminal_exec(&app_for_asking),
     )
     .await;
@@ -700,11 +701,12 @@ async fn run_terminal_exec_close_preflight(app: tauri::AppHandle, state: Arc<App
             );
             let reply = match run_window_finalize(
                 &state.close_preflight.registry,
-                &window,
+                window.label(),
                 native_incarnation,
                 started_gen,
                 detail,
                 finalize_timeout,
+                |d| dispatch_finalize_event(&window, d),
             )
             .await
             {
@@ -760,11 +762,12 @@ async fn run_terminal_exec_close_preflight(app: tauri::AppHandle, state: Arc<App
             );
             let freeze_reply = match run_window_finalize(
                 &state.close_preflight.registry,
-                &window,
+                window.label(),
                 native_incarnation,
                 started_gen,
                 freeze_detail,
                 finalize_timeout,
+                |d| dispatch_finalize_event(&window, d),
             )
             .await
             {
@@ -815,11 +818,12 @@ async fn run_terminal_exec_close_preflight(app: tauri::AppHandle, state: Arc<App
                     );
                     match run_window_finalize(
                         &state.close_preflight.registry,
-                        &window,
+                        window.label(),
                         native_incarnation,
                         started_gen,
                         renew_detail,
                         finalize_timeout,
+                        |d| dispatch_finalize_event(&window, d),
                     )
                     .await
                     {
@@ -847,11 +851,12 @@ async fn run_terminal_exec_close_preflight(app: tauri::AppHandle, state: Arc<App
                 );
                 let discard_reply = match run_window_finalize(
                     &state.close_preflight.registry,
-                    &window,
+                    window.label(),
                     native_incarnation,
                     started_gen,
                     discard_detail,
                     finalize_timeout,
+                    |d| dispatch_finalize_event(&window, d),
                 )
                 .await
                 {
