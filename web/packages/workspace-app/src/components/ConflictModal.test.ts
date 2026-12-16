@@ -16,6 +16,9 @@ vi.mock("../state/tabs.svelte", async (importOriginal) => {
 
 import { fileTab, resetLayout, readTab } from "../__tests__/tabs";
 import ConflictModal from "./ConflictModal.svelte";
+import { installRecovery } from "../__tests__/recoveryStorage";
+import { copyStatus } from "../state/recoveryCopies.svelte";
+import { workspace } from "../state/workspace.svelte";
 import {
   conflictDialog,
   dismissConflict,
@@ -205,5 +208,28 @@ describe("document conflict wording", () => {
     button(target, "Overwrite disk (revert external edits)").click();
     expect(reloadConflictedTab).toHaveBeenCalledOnce();
     expect(overwriteConflictedTab).toHaveBeenCalledOnce();
+  });
+});
+
+describe("the first-attach hold over a tab whose copy waits for the workspace root", () => {
+  // A workspace window whose root has not arrived keeps the tab's copy
+  // pending and unproved: the hold says no recovery copy is available.
+  test("says no recovery copy is available while the copy is pending", async () => {
+    const stop = installRecovery();
+    const root = workspace.info;
+    workspace.info = null;
+    try {
+      resetLayout([fileTab({ id: "tab-1", content: "local", saved: "base", doc: { state: "attached", peers: 0, firstAttachChoice: true, choiceReason: "first_attach" } })]);
+      const target = mountDialog(ConflictModal);
+      conflictDialog.kind = "first_attach";
+      await open(target);
+      const status = copyStatus(readTab("tab-1")!.tabLifetimeId);
+
+      expect({ needed: status.needed, pending: status.pending, proved: status.proved, sentence: (target.textContent ?? "").includes("No recovery copy is available.") })
+        .toEqual({ needed: true, pending: true, proved: false, sentence: true });
+    } finally {
+      workspace.info = root;
+      stop();
+    }
   });
 });

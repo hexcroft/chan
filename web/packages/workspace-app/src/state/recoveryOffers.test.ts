@@ -832,3 +832,20 @@ describe("Discard", () => {
   });
 });
 
+describe("an unprotected copy's writer", () => {
+  test("writes each copy under a key of its own, so a Discard of an offer read before its next write leaves that write", async () => {
+    const w = await load("w", { locks: null });
+    await seat(w, { content: "first text" });
+    w.copies.storeCopyNow(life(w));
+    const first = recoveryKeys().find((k) => stored(k)?.text === "first text");
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    type(w, "second text");
+    w.copies.storeCopyNow(life(w));
+    b.offers.discardCopyOffer(offer);
+    await settle(b);
+
+    expect({ offered: offer.key === first, kept: recoveryKeys().map((k) => stored(k)?.text) }).toEqual({ offered: true, kept: ["second text"] });
+  });
+});

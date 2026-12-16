@@ -37,6 +37,7 @@ import {
   type Page,
   type PageOptions,
 } from "../__tests__/recoveryHarness";
+import type { FileResponse } from "../api/types";
 import { copyKey, copyPathPrefix, parseCopyKey, RECOVERY_BUDGET_UNITS } from "./recoveryCodec";
 import type { FileTab } from "./tabs.svelte";
 
@@ -1007,5 +1008,38 @@ describe("the TTL at app load", () => {
     await load("a", { locks: null });
 
     expect({ prot: stored(prot)?.text, loose: localStorage.getItem(loose) }).toEqual({ prot: "old", loose: null });
+  });
+
+  test("an old unprotected key goes by its exact key, and its id's protected key stays with its live holder", async () => {
+    holdName(manager, "w", "chan:copy:x");
+    const old = plantText({ path: OTHER, id: "x", keyGen: 1, history: "h", text: "old", writtenAt: OLD() });
+    const live = plantText({ path: OTHER, id: "x", keyGen: null, history: "h", gen: 2, text: "live" });
+    await load();
+
+    expect({ old: localStorage.getItem(old), live: stored(live)?.text }).toEqual({ old: null, live: "live" });
+  });
+});
+
+describe("a hub tab", () => {
+  // A hub tab saves classically and its own save never empties its queue,
+  // so the queue is no term of needsCopy: a saved hub tab keeps no copy.
+  test("saved with edits still queued under its allocator is not needed, and keeps no copy", async () => {
+    localStorage.setItem("chan.replica", "1");
+    const p = await load();
+    seat(p);
+    p.tabDocs.configureTabDocs({
+      liveTab: (tabId) => p.tabs.liveFileTabById(tabId) ?? undefined,
+      setContent: p.tabs.setTabContent,
+      setCaret: p.tabs.setTabCaret,
+    });
+    const end = p.tabDocs.installTabDoc(tab(p), {
+      path: PATH, content: SAVED, mtime: 1, authority_version: 3, authority_epoch: "e1", max_editable_bytes: 1_000_000,
+    } as FileResponse);
+    type(p, "typed through the hub\n");
+    const queued = p.replica.queueOf(p.tabDocs.hubFor("t1")!.replica()).length;
+    tab(p).saved = tab(p).content;
+    p.flush();
+
+    expect({ end, queued: queued > 0, needed: status(p).needed, keys: keysOf() }).toEqual({ end: "created", queued: true, needed: false, keys: [] });
   });
 });
