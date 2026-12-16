@@ -723,19 +723,25 @@ impl<'a> TargetParent<'a> {
     }
 }
 
-/// A draft copied into a private stage beside its promotion target.
+/// A draft copied into a private stage beside its promotion target. It holds
+/// no handle of the stage or of anything below it: where an open directory
+/// cannot be moved or removed, such a handle would refuse the publication of
+/// the staged tree, or leave the stage behind when the guard removes it.
 struct StagedDraft {
     /// Removes the stage directory, and what is still in it, when it drops.
     _stage: fs_ops::AtomicWriteStage,
     /// The staged tree, relative to the target's parent.
     tree: PathBuf,
-    /// The staged tree, opened.
-    tree_dir: Dir,
+    /// The names of the staged tree's top-level entries, sorted, so which
+    /// entry a refusal names does not depend on the order the directory
+    /// lists them in.
+    names: Vec<OsString>,
 }
 
 /// Copy the draft into a private stage made in the target's parent. The
 /// stage is made through the parent's handle and the copy is written only
-/// through the handles of the directories made below it.
+/// through the handles of the directories made below it, which are all
+/// closed before this returns.
 fn stage_draft(scan: &DraftScan, parent: &TargetParent<'_>) -> Result<StagedDraft> {
     let staging = |error| {
         ChanError::io_with_context(
@@ -744,17 +750,24 @@ fn stage_draft(scan: &DraftScan, parent: &TargetParent<'_>) -> Result<StagedDraf
         )
     };
     let stage = fs_ops::AtomicWriteStage::new(parent.dir).map_err(staging)?;
-    let stage_dir = open_real_dir(parent.dir, OsStr::new(stage.name())).map_err(staging)?;
-    let tree_dir = copy_dir_checked(
-        &scan.src,
-        &stage_dir,
-        OsStr::new(STAGED_TREE),
-        &scan.inspection.name,
-        scan.private_marker,
-    )?;
+    let mut names = {
+        let stage_dir = open_real_dir(parent.dir, OsStr::new(stage.name())).map_err(staging)?;
+        let tree_dir = copy_dir_checked(
+            &scan.src,
+            &stage_dir,
+            OsStr::new(STAGED_TREE),
+            &scan.inspection.name,
+            scan.private_marker,
+        )?;
+        tree_dir
+            .entries()?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?
+    };
+    names.sort();
     Ok(StagedDraft {
         tree: Path::new(stage.name()).join(STAGED_TREE),
-        tree_dir,
+        names,
         _stage: stage,
     })
 }
@@ -988,16 +1001,8 @@ fn copy_draft_into_existing_dir(
         .ok_or_else(moved)?;
     preflight_draft_merge(&scan, &target, target_rel)?;
     let stage = stage_draft(&scan, parent)?;
-    let mut names = stage
-        .tree_dir
-        .entries()?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    // A fixed order, so which entry a refusal names does not depend on the
-    // order the directory lists them in.
-    names.sort();
     let mut placed = Vec::new();
-    let published = names.iter().try_for_each(|name| {
+    let published = stage.names.iter().try_for_each(|name| {
         let child_rel = format!("{target_rel}/{}", name.to_string_lossy());
         // An early refusal; the publication is what refuses a late entry.
         if target.symlink_metadata(name).is_ok() {
@@ -2022,6 +2027,207 @@ mod tests {
         assert_eq!(snapshot(&fx.at("saved")), tree(&[("keep.txt", "kept")]));
         fx.assert_draft_kept(&NOTE_WITH_IMAGE, "merge");
         fx.assert_nothing_staged("merge");
+    }
+
+    /// What this process holds open on a promotion's stage, read from
+    /// `/proc/self/fd` by the path each descriptor resolves to: how many
+    /// descriptors are on the stage directory itself, and the path of each
+    /// one on anything below it. The stage is the one `.chan-write-` entry
+    /// in `parent`, the target's parent, so what other tests of this process
+    /// hold in their own directories is not counted.
+    #[cfg(target_os = "linux")]
+    fn open_on_the_stage(parent: &Path) -> std::io::Result<(usize, Vec<PathBuf>)> {
+        let mut stages = Vec::new();
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".chan-write-")
+            {
+                stages.push(entry.path().canonicalize()?);
+            }
+        }
+        let [stage] = stages.as_slice() else {
+            return Err(std::io::Error::other(format!(
+                "want one stage in {}, found {stages:?}",
+                parent.display()
+            )));
+        };
+        let (mut on_stage, mut below) = (0, Vec::new());
+        for fd in fs::read_dir("/proc/self/fd")? {
+            // A descriptor another thread closed since the listing has no
+            // link left to read.
+            let Ok(path) = fs::read_link(fd?.path()) else {
+                continue;
+            };
+            if path == *stage {
+                on_stage += 1;
+            } else if path.starts_with(stage) {
+                below.push(path);
+            }
+        }
+        Ok((on_stage, below))
+    }
+
+    /// Promote the draft of `fx` to `target`, whose parent is `parent`, and
+    /// answer what the process held open on the promotion's stage at each of
+    /// `points`, in the order they were reached.
+    #[cfg(target_os = "linux")]
+    fn open_on_the_stage_at(
+        fx: &Fixture,
+        target: &str,
+        parent: PathBuf,
+        points: &[Point],
+    ) -> Vec<(Point, usize, Vec<PathBuf>)> {
+        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let fired: Vec<_> = points
+            .iter()
+            .map(|&point| {
+                at(point, {
+                    let (seen, parent) = (Rc::clone(&seen), parent.clone());
+                    move || {
+                        seen.borrow_mut().push((point, open_on_the_stage(&parent)));
+                        Ok(())
+                    }
+                })
+            })
+            .collect();
+
+        fx.promote(target).unwrap();
+
+        assert!(
+            fired.iter().all(|fired| fired.get()),
+            "{target}: a point was never reached"
+        );
+        seen.take()
+            .into_iter()
+            .map(|(point, held)| {
+                let (on_stage, below) =
+                    held.unwrap_or_else(|error| panic!("{target}, {point:?}: {error}"));
+                (point, on_stage, below)
+            })
+            .collect()
+    }
+
+    /// A new-directory promotion holds nothing open below its stage while
+    /// the staged tree is moved to the target, nor once it is published, and
+    /// nothing on the stage itself then but the handle its guard removes it
+    /// by: where an open directory cannot be moved or removed, a handle on
+    /// the staged tree would refuse the move or leave the stage behind.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_directory_promotion_holds_nothing_open_below_its_stage_while_it_publishes() {
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+
+        let held = open_on_the_stage_at(
+            &fx,
+            "notes/bundle",
+            fx.at("notes"),
+            &[Point::Publish, Point::Promoted],
+        );
+
+        for (point, on_stage, below) in &held {
+            assert!(
+                below.is_empty(),
+                "{point:?}: held open below the stage: {below:?}"
+            );
+            if *point == Point::Promoted {
+                assert!(*on_stage <= 1, "{point:?}: {on_stage} handles on the stage");
+            }
+        }
+        assert!(!fx.draft.abs.exists(), "the draft is retired");
+        fx.assert_nothing_staged("new directory");
+    }
+
+    /// A merge holds nothing open below its stage once it has published its
+    /// entries, up to the stage's removal, and nothing on the stage itself
+    /// but the handle its guard removes it by.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_merge_holds_nothing_open_below_its_stage_once_it_has_published() {
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        fs::write(fx.at("notes/keep.txt"), "kept").unwrap();
+
+        let held = open_on_the_stage_at(&fx, "notes", fx.workspace.clone(), &[Point::Promoted]);
+
+        for (point, on_stage, below) in &held {
+            assert!(
+                below.is_empty(),
+                "{point:?}: held open below the stage: {below:?}"
+            );
+            assert!(*on_stage <= 1, "{point:?}: {on_stage} handles on the stage");
+        }
+        assert!(!fx.draft.abs.exists(), "the draft is retired");
+        fx.assert_nothing_staged("merge");
+    }
+
+    #[test]
+    fn a_merge_that_succeeds_leaves_no_stage_beside_its_target_and_retires_the_draft() {
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        fs::write(fx.at("notes/keep.txt"), "kept").unwrap();
+
+        let report = fx.promote("notes").unwrap();
+
+        assert_eq!(report.mode, DraftPromoteMode::DirectoryMerged);
+        assert_eq!(
+            snapshot(&fx.at("notes")),
+            tree(&[
+                ("draft.md", "mine"),
+                ("image.png", "png"),
+                ("keep.txt", "kept"),
+                ("media/pasted.png", "pasted"),
+            ])
+        );
+        assert!(!fx.draft.abs.exists(), "the draft is retired");
+        fx.assert_nothing_staged("merge");
+    }
+
+    /// A merge whose last entry in name order, `media`, is taken by another
+    /// writer after two entries were placed.
+    #[test]
+    fn a_merge_refused_midway_leaves_no_stage_beside_its_target_and_keeps_the_draft() {
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        fs::write(fx.at("notes/keep.txt"), "kept").unwrap();
+        let placed = [at(Point::Publish, || Ok(())), at(Point::Publish, || Ok(()))];
+        let taken = at(Point::Publish, {
+            let media = fx.at("notes/media");
+            move || fs::write(media, "theirs")
+        });
+
+        let error = fx.promote("notes").unwrap_err();
+
+        assert!(
+            placed.iter().all(|fired| fired.get()) && taken.get(),
+            "the other writer never acted"
+        );
+        assert_taken(&error, "notes/media", "merge");
+        assert_eq!(
+            snapshot(&fx.at("notes")),
+            tree(&[("keep.txt", "kept"), ("media", "theirs")])
+        );
+        fx.assert_draft_kept(&NOTE_WITH_MEDIA, "merge");
+        fx.assert_nothing_staged("merge");
+    }
+
+    #[test]
+    fn a_new_directory_promotion_that_fails_at_its_publication_leaves_no_stage_and_keeps_the_draft()
+    {
+        let fx = Fixture::new(&NOTE_WITH_MEDIA);
+        let failed = at(Point::Publish, || {
+            Err(std::io::Error::other("injected publication failure"))
+        });
+
+        let error = fx.promote("notes/bundle").unwrap_err();
+
+        assert!(failed.get(), "the publication never failed");
+        assert!(
+            error.to_string().contains("injected publication failure"),
+            "{error}"
+        );
+        assert_eq!(snapshot(&fx.at("notes")), tree(&[]));
+        fx.assert_draft_kept(&NOTE_WITH_MEDIA, "new directory");
+        fx.assert_nothing_staged("new directory");
     }
 
     /// Set `hook` at the promotion's `step` and answer a flag it raises when

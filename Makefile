@@ -103,6 +103,9 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	drafts::tests::a_merge_rollback_keeps_a_placed_file_appended_to_and_withdraws_its_untouched_siblings \
 	drafts::tests::a_merge_rollback_keeps_a_file_that_replaced_a_placed_file \
 	drafts::tests::a_merge_rollback_removes_a_placed_directory_nobody_touched \
+	drafts::tests::a_merge_that_succeeds_leaves_no_stage_beside_its_target_and_retires_the_draft \
+	drafts::tests::a_merge_refused_midway_leaves_no_stage_beside_its_target_and_keeps_the_draft \
+	drafts::tests::a_new_directory_promotion_that_fails_at_its_publication_leaves_no_stage_and_keeps_the_draft \
 	mini_workspace::tests::move_plain_refuses_a_file_created_inside_the_race_window \
 	mini_workspace::tests::move_plain_refuses_an_empty_directory_created_inside_the_race_window \
 	mini_workspace::tests::copy_plain_refuses_a_file_created_inside_the_race_window \
