@@ -70,6 +70,10 @@
 pub mod changes;
 #[cfg(test)]
 pub(crate) mod held_cell;
+// Its callers are the open-time loader, which replays a record's journal, and
+// the push path, which appends to it.
+#[allow(dead_code)]
+mod journal;
 pub(crate) mod recovery;
 
 use crate::collab_sessions::CloseEnd;
