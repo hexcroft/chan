@@ -462,11 +462,15 @@ impl MiniWorkspace {
     /// root, so symlink inertness has to be enforced per component here;
     /// this is deliberately stricter than the workspace promote lane. The
     /// target's parent must exist, and is opened here from the capability
-    /// root's handle, which the promotion works through and opens again
-    /// before the draft is retired, each time after a look that the root's
-    /// path still names that handle; the leaf may be missing, and an
-    /// existing leaf is left to the no-clobber and merge semantics to
-    /// judge.
+    /// root's handle one name at a time, none of them followed if it is a
+    /// link: a capability open follows a link that stays inside the root,
+    /// which under a `/` root can lead to any directory, so an ancestor
+    /// swapped for one after the look above would otherwise be followed.
+    /// The promotion works through that parent and opens it again the same
+    /// way before the draft is retired, each time after a look that the
+    /// root's path still names the root handle; the leaf may be missing,
+    /// and an existing leaf is left to the no-clobber and merge semantics
+    /// to judge.
     ///
     /// The protected paths are untouched by design: the root spelling is
     /// unreachable through the wire dialect, and the start directory as a
@@ -493,11 +497,13 @@ impl MiniWorkspace {
                 Err(_) => break,
             }
         }
+        #[cfg(test)]
+        crate::drafts::steps::reached(crate::drafts::steps::Step::Checked)?;
         let abs = self.fs.canonical_root().join(&rel_path);
         let root_path = self.fs.root().to_path_buf();
         let target = PromotionTarget::resolve(abs, &rel_path, move |parent| {
             RootedFs::ensure_path_names_root(&root_path, &dir)?;
-            dir.open_dir(parent)
+            crate::drafts::open_real_path(&dir, parent)
         })?;
         Ok((rel, target))
     }
@@ -1622,6 +1628,106 @@ mod tests {
             );
             assert_eq!(names_below(&root), Vec::<String>::new(), "{case}: new root");
         }
+    }
+
+    /// When another writer moves an ancestor of a promotion's target.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum LinkedAt {
+        /// After the facade looked at each component, before it opens the
+        /// target's parent.
+        Checked,
+        /// After the facade resolved the target, before anything is staged.
+        Resolved,
+        /// Once the promotion published, before its last check.
+        Promoted,
+    }
+
+    /// `home/user/notes/` is moved to `home/user/elsewhere/notes`, inside
+    /// the root, and a relative symbolic link to it takes its name at
+    /// `when`, while a single-file draft is promoted to
+    /// `home/user/notes/sub/note.md`. The facade opens each ancestor without
+    /// following a link, so the link is refused where the parent is opened:
+    /// at the resolution, which fails, or at the last check, a write
+    /// conflict that takes back what was placed. Either way nothing the
+    /// promotion made is left under the moved directory and the draft is
+    /// kept.
+    #[cfg(unix)]
+    fn ancestor_linked_inside_the_root(when: LinkedAt) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let fx = fixture();
+        stdfs::create_dir_all(fx.root.join("home/user/notes/sub")).unwrap();
+        stdfs::create_dir(fx.root.join("home/user/elsewhere")).unwrap();
+        let store = store_with_a_draft(&fx);
+        let swapped = Rc::new(Cell::new(false));
+        let swap = {
+            let notes = fx.root.join("home/user/notes");
+            let moved = fx.root.join("home/user/elsewhere/notes");
+            let swapped = Rc::clone(&swapped);
+            move || {
+                swapped.set(true);
+                stdfs::rename(&notes, moved)?;
+                std::os::unix::fs::symlink("elsewhere/notes", notes)
+            }
+        };
+        match when {
+            LinkedAt::Checked => {
+                crate::drafts::steps::at(crate::drafts::steps::Step::Checked, swap)
+            }
+            LinkedAt::Resolved => {
+                crate::drafts::steps::at(crate::drafts::steps::Step::Resolved, swap)
+            }
+            LinkedAt::Promoted => {
+                crate::no_replace::hooks::at(crate::no_replace::hooks::Point::Promoted, swap)
+            }
+        }
+
+        let result = fx
+            .mini
+            .resolve_write_target("home/user/notes/sub/note.md")
+            .and_then(|(rel, target)| store.promote_to("untitled", &target, &rel));
+
+        assert!(swapped.get(), "{when:?}: the other writer never acted");
+        match (when, &result) {
+            (LinkedAt::Checked, Err(ChanError::Io(message)))
+                if message.ends_with("home/user/notes/sub is not a directory") => {}
+            (LinkedAt::Resolved | LinkedAt::Promoted, Err(ChanError::WriteConflict { .. })) => {}
+            _ => panic!("{when:?}: {result:?}"),
+        }
+        let draft = store.drafts_dir().join("untitled");
+        assert_eq!(names_below(&draft), ["draft.md"], "{when:?}: draft");
+        assert_eq!(
+            stdfs::read_to_string(draft.join("draft.md")).unwrap(),
+            "mine"
+        );
+        assert_eq!(
+            names_below(&fx.root.join("home/user/elsewhere/notes")),
+            ["sub"],
+            "{when:?}: moved directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_refuses_an_ancestor_that_becomes_a_link_inside_the_root_before_its_parent_is_opened(
+    ) {
+        ancestor_linked_inside_the_root(LinkedAt::Checked);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_keeps_the_draft_when_an_ancestor_becomes_a_link_inside_the_root_before_staging(
+    ) {
+        ancestor_linked_inside_the_root(LinkedAt::Resolved);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn draft_promotion_keeps_the_draft_when_an_ancestor_becomes_a_link_inside_the_root_before_its_last_check(
+    ) {
+        ancestor_linked_inside_the_root(LinkedAt::Promoted);
     }
 
     #[test]

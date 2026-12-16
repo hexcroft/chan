@@ -1051,6 +1051,27 @@ fn open_real_dir(parent: &Dir, leaf: &OsStr) -> std::io::Result<Dir> {
     file_identity::open_dir_at(parent, leaf, node)?.ok_or_else(not_a_directory)
 }
 
+/// Open the directory `rel` below `root` one name at a time, each with
+/// [`open_real_dir`], so a link at any component is refused wherever it
+/// points, and `.` is `root` itself. `rel` is relative and holds only names
+/// and `.`; anything else is `ErrorKind::InvalidInput`.
+pub(crate) fn open_real_path(root: &Dir, rel: &Path) -> std::io::Result<Dir> {
+    let mut dir = root.try_clone()?;
+    for component in rel.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => dir = open_real_dir(&dir, name)?,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("not a path of names: {}", rel.display()),
+                ))
+            }
+        }
+    }
+    Ok(dir)
+}
+
 /// Make the directory `leaf` in `parent` and copy the draft directory `src`
 /// into it, refusing a symlink or a special file in the draft. What is
 /// written goes through `parent` and the handles of the directories made
@@ -1284,6 +1305,9 @@ pub(crate) mod steps {
     /// A point inside a promotion.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Step {
+        /// A standalone facade looked at each existing component of the
+        /// target and has not opened the target's parent yet.
+        Checked,
         /// The promotion holds the target its facade resolved and has
         /// staged nothing.
         Resolved,
@@ -1304,7 +1328,7 @@ pub(crate) mod steps {
         HOOKS.with(|hooks| hooks.borrow_mut().push((step, Box::new(hook))));
     }
 
-    pub(super) fn reached(step: Step) -> io::Result<()> {
+    pub(crate) fn reached(step: Step) -> io::Result<()> {
         let hook = HOOKS.with(|hooks| {
             let mut hooks = hooks.borrow_mut();
             let index = hooks.iter().position(|(at, _)| *at == step)?;
