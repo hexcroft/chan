@@ -110,6 +110,9 @@ pub use metadata_archive::{
     MetadataSchema, ScmIdentity,
 };
 pub use mini_workspace::MiniWorkspace;
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub use no_replace::copy_arm_faults;
 pub use progress::{
     eta_secs_from, progress_fn, NoProgress, ProgressCallback, ProgressEvent, ProgressStage,
 };

@@ -239,6 +239,8 @@ fn publish_file(
         return Err(not_the_stage());
     }
     hook!(Publish)?;
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    let _copy_fault = copy_arm_faults::claim(ends.to_dir);
     match native_arm(ends) {
         Native::Done(result) => result?,
         Native::Unsupported => {
@@ -583,6 +585,10 @@ fn native_arm(ends: &Ends<'_>) -> Native {
     if hooks::forced() != hooks::Arm::Native {
         return Native::Unsupported;
     }
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    if copy_arm_faults::active() {
+        return Native::Unsupported;
+    }
     let native = native(ends);
     #[cfg(test)]
     hooks::note_native(matches!(native, Native::Done(_)));
@@ -709,6 +715,120 @@ pub(crate) fn handle_path(dir: &Dir) -> io::Result<PathBuf> {
 )))]
 fn native(_ends: &Ends<'_>) -> Native {
     Native::Unsupported
+}
+
+/// A test's copy-arm fault, for tests outside this crate, which cannot reach
+/// the per-thread `hooks`: armed for a folder, the next file publication
+/// into that folder takes the copy arm, as on a filesystem with neither the
+/// native call nor hard links, and once the copy's bytes are in and synced,
+/// before the copy is proved, another writer replaces or removes its
+/// destination. A fault is keyed by the folder's device and inode, so it
+/// reaches only publications into that folder, from any thread, and the
+/// guard `arm` returns removes a fault no publication met. Compiled for this
+/// crate's tests and for downstream test builds that enable `test-hooks`.
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub mod copy_arm_faults {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+    use std::io;
+    use std::path::Path;
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use cap_std::fs::Dir;
+
+    /// What the other writer does to the copy's destination.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Interference {
+        /// Puts another file, holding [`REPLACEMENT`], at the name.
+        Replaced,
+        /// Removes the name.
+        Removed,
+    }
+
+    /// The bytes of the file a [`Interference::Replaced`] fault puts at the
+    /// destination.
+    pub const REPLACEMENT: &[u8] = b"another writer's file";
+
+    static FAULTS: LazyLock<Mutex<HashMap<(u64, u64), Interference>>> =
+        LazyLock::new(Default::default);
+
+    thread_local! {
+        /// The fault of the publication running on this thread.
+        static ACTIVE: Cell<Option<Interference>> = const { Cell::new(None) };
+    }
+
+    /// Removes its fault if no publication met it.
+    pub struct FaultGuard((u64, u64));
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            FAULTS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    /// Arm `interference` for the next file publication into `folder`.
+    pub fn arm(folder: &Path, interference: Interference) -> io::Result<FaultGuard> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::metadata(folder)?;
+        let key = (meta.dev(), meta.ino());
+        FAULTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, interference);
+        Ok(FaultGuard(key))
+    }
+
+    /// Clears this thread's active fault when it drops.
+    pub(super) struct Active(());
+
+    impl Drop for Active {
+        fn drop(&mut self) {
+            ACTIVE.with(|active| active.set(None));
+        }
+    }
+
+    /// Take the fault armed for `dir`, the destination folder of the file
+    /// publication about to run on this thread, and make it this thread's
+    /// active one until the answered guard drops.
+    pub(super) fn claim(dir: &Dir) -> Option<Active> {
+        use cap_std::fs::MetadataExt as _;
+        let interference = {
+            let mut faults = FAULTS.lock().unwrap_or_else(PoisonError::into_inner);
+            if faults.is_empty() {
+                return None;
+            }
+            let meta = dir.dir_metadata().ok()?;
+            faults.remove(&(meta.dev(), meta.ino()))?
+        };
+        ACTIVE.with(|active| active.set(Some(interference)));
+        Some(Active(()))
+    }
+
+    /// Whether the publication on this thread has a fault: it then takes
+    /// the copy arm.
+    pub(super) fn active() -> bool {
+        ACTIVE.with(|active| active.get().is_some())
+    }
+
+    /// Act as the other writer on the destination `leaf` in `dir` of the
+    /// copy running on this thread, once, if its publication has a fault.
+    pub(super) fn interfere(dir: &Dir, leaf: &OsStr) -> io::Result<()> {
+        match ACTIVE.with(Cell::take) {
+            Some(Interference::Replaced) => {
+                let mut theirs = leaf.to_os_string();
+                theirs.push(".theirs");
+                dir.write(&theirs, REPLACEMENT)?;
+                dir.rename(&theirs, dir, leaf)
+            }
+            Some(Interference::Removed) => dir.remove_file(leaf),
+            None => Ok(()),
+        }
+    }
 }
 
 /// Test-only controls, all per thread, so parallel tests cannot see each

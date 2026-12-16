@@ -874,6 +874,69 @@ mod unix {
         }
     }
 
+    /// The copy-arm fault other crates' tests arm: the next file publication
+    /// into the armed folder takes the copy arm and loses its destination as
+    /// the fault says, and the one after it does not; a publication into
+    /// another folder is untouched; a guard dropped unmet leaves nothing
+    /// armed.
+    #[test]
+    fn a_copy_arm_fault_reaches_only_the_next_file_publication_into_its_folder() {
+        use crate::no_replace::copy_arm_faults::{arm, Interference, REPLACEMENT};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open(&tmp);
+        let armed = tmp.path().join("armed");
+        for folder in ["armed", "other"] {
+            stdfs::create_dir(tmp.path().join(folder)).unwrap();
+        }
+        // Publish a fresh stage beside `rel` to `rel`, and answer the result
+        // with the arm it took.
+        let publish_staged = |rel: &str| {
+            let stage = Path::new(rel).with_file_name(".stage");
+            stdfs::write(tmp.path().join(&stage), "staged").unwrap();
+            let result = published(&dir, &stage, Path::new(rel));
+            (result, hooks::native_ran(), hooks::file_arm())
+        };
+        let theirs = std::str::from_utf8(REPLACEMENT).unwrap();
+
+        for (interference, left) in [
+            (Interference::Replaced, Some(theirs)),
+            (Interference::Removed, None),
+        ] {
+            let case = format!("{interference:?}");
+            let _fault = arm(&armed, interference).unwrap();
+
+            let (other, native, file_arm) = publish_staged(&format!("other/{case}.txt"));
+            other.unwrap();
+            assert_eq!((native, file_arm), (Some(true), None), "{case}: other");
+
+            let (lost, native, file_arm) = publish_staged(&format!("armed/{case}.txt"));
+            let error = lost.unwrap_err();
+            assert!(was_lost_after_create(&error), "{case}: {error}");
+            assert_eq!((native, file_arm), (None, Some(Arm::Copy)), "{case}");
+            let mut expected = vec![(".stage", "staged")];
+            let name = format!("{case}.txt");
+            if let Some(left) = left {
+                expected.push((name.as_str(), left));
+            }
+            assert_eq!(snapshot(&armed), tree(&expected), "{case}");
+            stdfs::remove_file(armed.join(".stage")).unwrap();
+
+            let (next, native, file_arm) = publish_staged(&format!("armed/{case}-next.txt"));
+            next.unwrap();
+            assert_eq!((native, file_arm), (Some(true), None), "{case}: next");
+            stdfs::remove_dir_all(&armed).unwrap();
+            stdfs::create_dir(&armed).unwrap();
+        }
+
+        drop(arm(&armed, Interference::Removed).unwrap());
+        let (unmet, native, file_arm) = publish_staged("armed/unmet.txt");
+        unmet.unwrap();
+        assert_eq!((native, file_arm), (Some(true), None), "unmet");
+        assert_eq!(snapshot(&armed), tree(&[("unmet.txt", "staged")]));
+        assert_no_reserved(tmp.path());
+    }
+
     /// A file another writer rewrites in place, to the same length, after the
     /// copy is synced: a verified copy reads it back and refuses it; an
     /// untracked single publication checks the name and the length only.

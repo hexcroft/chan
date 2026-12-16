@@ -66,6 +66,10 @@ fn link(from_dir: &Dir, from_leaf: &OsStr, to_dir: &Dir, to_leaf: &OsStr) -> io:
     if super::hooks::forced() == super::hooks::Arm::Copy {
         return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
     }
+    #[cfg(any(test, feature = "test-hooks"))]
+    if super::copy_arm_faults::active() {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+    }
     hook!(Link)?;
     from_dir.hard_link(from_leaf, to_dir, to_leaf)
 }
@@ -231,6 +235,8 @@ fn copy_exclusive(
         target.set_permissions(source_meta.permissions())?;
         target.sync_all()?;
         hook!(CopySynced)?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        super::copy_arm_faults::interfere(ends.to_dir, ends.to_leaf)?;
         Ok(())
     })();
     if let Err(error) = copied {

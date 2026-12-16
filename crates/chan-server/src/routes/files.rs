@@ -22757,4 +22757,121 @@ mod workspace_upload_ordering_tests {
              refused by the ended job, the file after the retry)"
         );
     }
+
+    /// What a guarded export's create that lost its copied destination ends
+    /// with: the create's status and refusal code; the export permit's
+    /// active, committing, committed and failed after it; the retry's
+    /// status; whether the ended job refused the retry and refuses another
+    /// commit; the bytes at the destination after the retry.
+    #[cfg(unix)]
+    type LostCopy = (
+        StatusCode,
+        Option<String>,
+        (bool, bool, bool, bool),
+        StatusCode,
+        bool,
+        Option<Vec<u8>>,
+    );
+
+    /// A guarded export's create on a filesystem without the native call or
+    /// hard links: it creates the destination and copies its body in, and
+    /// another writer acts on the destination, as `interference` says, once
+    /// the bytes are in and before the copy is proved. The retry is the
+    /// commit the job would allow next had nothing been published: a replace
+    /// of the file the other writer left, or a create at the free name.
+    #[cfg(unix)]
+    async fn guarded_export_that_loses_its_copy(
+        interference: chan_workspace::copy_arm_faults::Interference,
+    ) -> LostCopy {
+        use chan_workspace::copy_arm_faults::{self, Interference};
+
+        let fx = Fixture::new();
+        let (id, job) = fx.export("out.pdf");
+        let _fault = copy_arm_faults::arm(fx.root.path(), interference).unwrap();
+        let mut create = Upload::start(
+            &fx.state,
+            Target::Create {
+                dir: "",
+                name: "out.pdf",
+            },
+            headers(Some(&id), None),
+        );
+        create.finish(b"%PDF-first");
+        let (status, body) = create.answer().await;
+        let terminal = permit(&job);
+        let retry_target = if interference == Interference::Replaced {
+            Target::Replace("out.pdf")
+        } else {
+            Target::Create {
+                dir: "",
+                name: "out.pdf",
+            }
+        };
+        let mut retry = Upload::start(&fx.state, retry_target, headers(Some(&id), None));
+        retry.finish(b"%PDF-retry");
+        let (retried, retry_body) = retry.answer().await;
+        assert_clean(&fx, &[""], "out.pdf", None).await;
+        (
+            status,
+            body["code"].as_str().map(str::to_string),
+            terminal,
+            retried,
+            retry_body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("export job retired"))
+                && job.begin_commit("out.pdf").is_err(),
+            std::fs::read(fx.path("out.pdf")).ok(),
+        )
+    }
+
+    /// A guarded export's create whose copied destination another writer
+    /// replaced before the copy was proved exposed bytes at the name: the
+    /// answer is the write conflict, not the taken name, the job ends as
+    /// failed, never as nothing published, a retry under the same id cannot
+    /// replace the other writer's file, and that file is left.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_guarded_export_whose_copied_destination_is_replaced_stays_terminal() {
+        use chan_workspace::copy_arm_faults::{Interference, REPLACEMENT};
+
+        assert_eq!(
+            guarded_export_that_loses_its_copy(Interference::Replaced).await,
+            (
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_string()),
+                (false, false, false, true),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                true,
+                Some(REPLACEMENT.to_vec()),
+            ),
+            "(the create's status and code, the export permit's active, committing, committed \
+             and failed after it, the retry's status, refused by the ended job, the file after \
+             the retry)"
+        );
+    }
+
+    /// A guarded export's create whose copied destination another writer
+    /// removed before the copy was proved: the answer is the write conflict,
+    /// not a missing path, the job ends as failed, a retry under the same id
+    /// cannot create the file again, and the name stays free.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_guarded_export_whose_copied_destination_is_removed_stays_terminal() {
+        use chan_workspace::copy_arm_faults::Interference;
+
+        assert_eq!(
+            guarded_export_that_loses_its_copy(Interference::Removed).await,
+            (
+                StatusCode::CONFLICT,
+                Some("write_conflict".to_string()),
+                (false, false, false, true),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                true,
+                None,
+            ),
+            "(the create's status and code, the export permit's active, committing, committed \
+             and failed after it, the retry's status, refused by the ended job, the file after \
+             the retry)"
+        );
+    }
 }
