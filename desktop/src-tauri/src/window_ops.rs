@@ -262,9 +262,10 @@ async fn new_workspace_window(
     Ok(record.window_id)
 }
 
-/// Observe `reply.closed()` cooperatively via a [`CallerRetired`] signal
-/// without dropping `op`, so in-flight preflight restore cleanup always runs
-/// and post-commit teardown finishes independently of caller EOF.
+/// Observe `reply.closed()` cooperatively via a
+/// [`chan_server::handoff::CallerRetired`] signal without dropping `op`, so
+/// in-flight preflight restore cleanup always runs and post-commit teardown
+/// finishes independently of caller EOF.
 async fn run_with_reply_retirement<T, F, Fut>(reply: oneshot::Sender<T>, op: F)
 where
     F: FnOnce(chan_server::handoff::CallerRetired) -> Fut,
