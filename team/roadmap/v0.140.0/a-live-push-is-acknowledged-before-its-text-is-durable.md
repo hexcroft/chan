@@ -57,7 +57,7 @@ Nothing leaves the server as confirmed until it survives a crash, to the platfor
 **Acceptance.**
 
 1. The ignored crash test runs and passes: a kill after an acknowledgement leaves that edit in the journal, and the next load serves it.
-2. A failed or a slow append applies nothing, answers `push-failed` within 2 s and keeps the socket; no attach, pull or HTTP read serves the refused text, and no restart brings it back.
+2. A failed or a slow append applies nothing, answers `push-failed` within 2 s and keeps the socket; no attach, pull or HTTP read serves the refused text, and after its record is rewritten no restart brings it back (a crash before that rewrite may land the stalled append if its bytes reached disk, and it is then settled by its receipt or judged as an unanswered push; amended by the owner on 2026-12-16).
 3. A kill at each step of a checkpoint loads the same text and reports no outside edit.
 4. A v0.138.0 page's push that cannot be recorded is not applied and its socket closes.
 5. Each rule has a test shown red with the rule removed.
