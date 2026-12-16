@@ -417,10 +417,15 @@
   /// a hub's text, the caret, and whether the editor it replaces held the
   /// focus. Read again later, the focus answer would be gone and the caret
   /// would be wherever typing has since moved it.
+  ///
+  /// The caret is `tab.caret` even where the gate holds a caret command: the
+  /// command set it too, and a mode toggle since then maps `tab.caret` into
+  /// the mode this editor shows, while the command keeps the offsets of the
+  /// mode it was sent in.
   function mountSeed(): { text: string; caret: { from: number; to: number } | null; focus: { readonly handoff: boolean | undefined } } {
     return untrack(() => ({
       text: hub?.text() ?? "",
-      caret: commandHeld && tab.caretCommand ? { ...tab.caretCommand } : (tab.caret ?? null),
+      caret: tab.caret ?? null,
       focus: mountFocus(takeFocusHandoff(tab.id)),
     }));
   }
@@ -484,8 +489,8 @@
   //
   // While the first-load gate holds there is no editor to drive, so the
   // command is left for the editor that mounts once the gate opens, which
-  // starts at it (`mountSeed`). The gate is read untracked: its opening must
-  // not run the command again here.
+  // starts at the caret the command set (`mountSeed`). The gate is read
+  // untracked: its opening must not run the command again here.
   let commandHeld = false;
   $effect(() => {
     const cmd = tab.caretCommand;
@@ -503,11 +508,11 @@
       clearTabCaretCommand(tab);
     });
   });
-  // The mount the gate let through has read the held command by the time
-  // this runs, as it mounted; the command is spent then, so a pane swap,
-  // which moves the tab object as it is, does not replay it at the next
-  // mount. Spent too where the gate opens on no editor (an error, a table),
-  // as a command with no editor to drive is.
+  // The mount the gate let through has started at the caret by the time
+  // this runs; the held command is spent then, so a pane swap, which moves
+  // the tab object as it is, does not replay it at the next mount. Spent
+  // too where the gate opens on no editor (an error, a table), as a command
+  // with no editor to drive is.
   $effect(() => {
     if (gated) return;
     untrack(() => {
@@ -1064,6 +1069,14 @@
   const findAdapter = $derived(
     tab.mode === "wysiwyg" ? wysiwygRef?.findAdapter : sourceRef?.findAdapter,
   );
+  /// Whether the find bar's scan waits: while a hub's view composes, holds
+  /// input CodeMirror has not read, or lags behind the hub's text, the view
+  /// is about to change and a highlight dispatched into it would drop that
+  /// input. The view catches up when the hub releases it, and the scan then
+  /// reads the text it shows, which the tab's text may have reached first.
+  function findMustWait(): boolean {
+    return hub?.busy() === true;
+  }
 
   /// Reveal the open file in a File Browser tab. Expand every
   /// ancestor directory so the row is visible, set the browser
@@ -2235,6 +2248,7 @@
             adapter={findAdapter}
             docText={tab.content}
             tabId={tab.id}
+            busy={findMustWait}
           />
         {/if}
       </div>
@@ -2355,6 +2369,7 @@
             adapter={findAdapter}
             docText={tab.content}
             tabId={tab.id}
+            busy={findMustWait}
           />
         {/if}
       </div>

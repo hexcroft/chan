@@ -27,11 +27,15 @@
     adapter,
     docText,
     tabId,
+    busy,
   }: {
     find: FindState;
     adapter: FindAdapter | undefined;
     docText: string;
     tabId: string;
+    /// Whether the editor holds input it has not read yet or has not caught
+    /// up with `docText`. Absent, it never does.
+    busy?: () => boolean;
   } = $props();
 
   // Input ref for focus-on-mount + focus-back-on-mode-flip.
@@ -79,6 +83,14 @@
 
   function doScan(): void {
     if (!adapter) return;
+    // A busy editor's text is about to change under the scan, and the
+    // highlight dispatch would throw away the input it has not read. The
+    // scan waits a delay at a time, and then reads the text the editor
+    // shows once it has caught up, which `docText` may already have held.
+    if (busy?.()) {
+      scheduleScan();
+      return;
+    }
     const prev = find.matches;
     const prevIdx = find.currentIndex;
     const next = adapter.scan(find.query, { caseSensitive: find.caseSensitive });

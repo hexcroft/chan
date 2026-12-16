@@ -3846,6 +3846,12 @@ const tabLoadControllers = new Map<string, AbortController>();
 /// file; its `error` replaces the editor until a complete load gives it a
 /// buffer to show.
 const tabLoadFailures = new Set<string>();
+/// The open of a new tab whose caret still waits for its read to end, by
+/// tab id (`restoreSavedCaretAfterLoad`). A caret command for the tab in
+/// the meantime, from another open of it or any other caller, takes the
+/// claim away: the newest request decides the caret, whichever finishes
+/// last.
+const openCaretClaims = new Map<string, symbol>();
 /// The file a running re-open by a pick reads, by tab id: what ends that
 /// load names it, where the tab's own path says nothing of it.
 const tabLoadReopens = new Map<string, string>();
@@ -4385,10 +4391,12 @@ export async function openInPane(
   // ref on a focus pulse, and the prior terminal keeps DOM focus).
   // This is the `cs open {path}` path too (handleWindowCommand -> openInPane).
   if (opts.focus !== false) bumpTabFocusPulse();
+  const caretClaim = Symbol(newTab.id);
+  openCaretClaims.set(newTab.id, caretClaim);
   await loadTabContent(newTab.id, path);
   // A deck moved from another window keeps the Outline it had there.
   if (opts.outlineOpen === undefined) maybeAutoOpenSlidesOutline(paneId, newTab.id);
-  restoreSavedCaretAfterLoad(paneId, newTab.id, path, opts);
+  restoreSavedCaretAfterLoad(paneId, newTab.id, path, opts, caretClaim);
 }
 
 /// A freshly opened slides file auto-opens the Outline once. Slide-ness is
@@ -4425,6 +4433,9 @@ function maybeAutoOpenSlidesOutline(paneId: string, tabId: string): void {
 ///     so it never overrides a caret the user moved while the file streamed in.
 ///   - an open-at-selection (initialSelection) set its caret at open time and
 ///     is skipped here.
+/// None of these lands once a caret command was sent to the tab while the
+/// file read (`openCaretClaims`), as another open of the tab at a selection
+/// sends one: that request is newer than this open's.
 /// Running AFTER the load lands on the FULL doc (the large-file park), never
 /// clamped to a partial stream.
 function restoreSavedCaretAfterLoad(
@@ -4432,7 +4443,10 @@ function restoreSavedCaretAfterLoad(
   tabId: string,
   path: string,
   opts: OpenFileOptions,
+  claim: symbol,
 ): void {
+  if (openCaretClaims.get(tabId) !== claim) return;
+  openCaretClaims.delete(tabId);
   if (opts.initialSelection) return;
   const node = layout.nodes[paneId];
   if (!node || node.kind !== "leaf") return;
@@ -6990,8 +7004,10 @@ export function setTabCaret(tab: FileTab, from: number, to: number): void {
 /// prop. Setting a fresh object here re-fires the FileEditorTab effect that
 /// calls the editor's `resetCaret`, even when the position repeats. Sets
 /// `caret` too so the position survives a later remount; the command itself is
-/// transient and never serialized.
+/// transient and never serialized. It is the tab's newest caret request, so an
+/// open still reading the tab's file leaves the caret to it.
 export function issueCaretCommand(tab: FileTab, from: number, to: number): void {
+  openCaretClaims.delete(tab.id);
   tab.caret = { from, to };
   tab.caretCommand = { from, to };
 }

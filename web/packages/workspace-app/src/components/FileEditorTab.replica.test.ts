@@ -11,6 +11,7 @@
 // the Svelte development build throws, turns it red.
 
 import { undo } from "@codemirror/commands";
+import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
@@ -125,6 +126,7 @@ import {
   reorderTab,
   saveGoneDraftAsNewDraft,
   saveTab,
+  setFindQuery,
   setMode,
   setTabCaret,
   setTabContent,
@@ -619,6 +621,119 @@ describe("a caret asked for before the first load ends", () => {
       zero: [],
       swapped: { fresh: true, head: 5, caret: { from: 5, to: 5 } },
     });
+  });
+
+  // An image line, whose rendered caret 0 the mode toggle maps to source
+  // offset 5, so a caret left in the rendered offsets shows.
+  const IMAGE = "![x](a)";
+
+  test("a caret command sent while the file reads and then a mode toggle: the editor opens at the caret the toggle mapped, and the command is spent", async () => {
+    disk.write(PATH, IMAGE);
+    const target = await mountLayout();
+    const hold = holdFileStreams();
+    resetLayout([fileTab({ id: "reading", path: PATH, fileKind: "document", mode: "wysiwyg", content: IMAGE, saved: IMAGE, loading: true })]);
+    await settle();
+    const reading = refreshTabFromDisk("reading");
+    await settle();
+    issueCaretCommand(live("reading"), 0, 0);
+    await settle();
+    toggleActiveFileTabMode();
+    await settle();
+    const gated = { mode: live("reading").mode, caret: live("reading").caret, editors: views(target).length };
+    hold.release();
+    await reading;
+    await settle();
+
+    expect({ gated, head: hubView("reading").state.selection.main.head, caret: live("reading").caret, command: live("reading").caretCommand ?? null }).toEqual({
+      gated: { mode: "source", caret: { from: 5, to: 5 }, editors: 0 },
+      head: 5, caret: { from: 5, to: 5 }, command: null,
+    });
+  });
+
+  test("a closed tab reopened while its reload reads, sent a caret command and then a mode toggle: the editor opens at the caret the toggle mapped", async () => {
+    disk.write(PATH, IMAGE);
+    const target = await mountLayout();
+    const id = await open(PATH, { mode: "wysiwyg" });
+    const hold = holdFileStreams();
+    const reading = refreshTabFromDisk(id);
+    await settle();
+    await closeTab(PANE, id);
+    await settle();
+    expect(reopenClosedTab()).toBe(true);
+    await settle();
+    const reopened = { content: live(id).content, loading: live(id).loading };
+    issueCaretCommand(live(id), 0, 0);
+    await settle();
+    toggleActiveFileTabMode();
+    await settle();
+    const gated = { mode: live(id).mode, caret: live(id).caret, editors: views(target).length };
+    hold.release();
+    await reading;
+    await settle();
+    await frames();
+
+    expect({ reopened, gated, head: hubView(id).state.selection.main.head, caret: live(id).caret, command: live(id).caretCommand ?? null }).toEqual({
+      reopened: { content: IMAGE, loading: true },
+      gated: { mode: "source", caret: { from: 5, to: 5 }, editors: 0 },
+      head: 5, caret: { from: 5, to: 5 }, command: null,
+    });
+  });
+
+  test("an open at a selection made while an earlier top-open reads wins: the editor opens at the selection, and the earlier open's end does not move it to the top", async () => {
+    const hold = holdFileStreams();
+    await mountLayout();
+    const opening = openInActivePane(PATH, { landAtTop: true });
+    await settle();
+    const id = tabAt(PATH).id;
+    await openInActivePane(PATH, { initialSelection: { from: 17, to: 17 } });
+    await settle();
+    const held = live(id).caretCommand ?? null;
+    hold.release();
+    await opening;
+    await settle();
+    await frames();
+
+    expect({ held, head: hubView(id).state.selection.main.head, caret: live(id).caret, command: live(id).caretCommand ?? null, zero: zeroCarets(id) }).toEqual({
+      held: { from: 17, to: 17 }, head: 17, caret: { from: 17, to: 17 }, command: null, zero: [],
+    });
+  });
+});
+
+describe("Find over a hub view", () => {
+  test("a prefix a sibling view adds while this view composes: no highlight is dispatched into the composing view, and once the view shows the prefix Find counts and paints it", async () => {
+    await mountLayout();
+    const id = await open(PATH, { mode: "source" });
+    await frames();
+    const hub = hubOf(id);
+    const view = hubView(id);
+    openFind(id);
+    await settle();
+    setFindQuery(live(id).find!, "Z");
+    let composing = true;
+    Object.defineProperty(view, "composing", { configurable: true, get: () => composing });
+    // A view binds its own `dispatch` as it is made, so the spy goes on it.
+    const dispatch = vi.spyOn(view, "dispatch");
+    const sibling = new EditorView({ state: EditorState.create({ doc: hub.text(), extensions: [hub.extension()] }) });
+    try {
+      sibling.dispatch({ changes: { from: 0, insert: "Z" } });
+      // Past the bar's scan delay, twice.
+      await new Promise((r) => setTimeout(r, 350));
+      const held = { lags: hub.lagOf(view) !== null, doc: view.state.doc.toString(), content: live(id).content, dispatched: dispatch.mock.calls.length, matches: live(id).find!.matches.length };
+      composing = false;
+      await frames();
+      const shown = view.state.doc.toString();
+      await new Promise((r) => setTimeout(r, 350));
+
+      expect({ held, shown, matches: live(id).find!.matches, painted: view.contentDOM.querySelectorAll(".find-match").length }).toEqual({
+        held: { lags: true, doc: TEXT, content: `Z${TEXT}`, dispatched: 0, matches: 0 },
+        shown: `Z${TEXT}`,
+        matches: [{ from: 0, to: 1 }],
+        painted: 1,
+      });
+    } finally {
+      sibling.destroy();
+      delete (view as { composing?: boolean }).composing;
+    }
   });
 });
 
