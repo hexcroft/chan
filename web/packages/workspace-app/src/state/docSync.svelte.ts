@@ -49,6 +49,7 @@ import { installResumeWakeListeners } from "../wakeGap";
 /// import edge points one way (docSync -> tabs) and the classic save path
 /// works even if this module never loads.
 
+import { SvelteSet } from "svelte/reactivity";
 import {
   ChangeSet,
   Compartment,
@@ -535,6 +536,14 @@ const registry = new Map<string, DocSession>();
 let registryRevision = $state(0);
 let registryMoves = 0;
 
+/// Tabs whose session ended with a push of this window's landed and not
+/// written, as far as it had heard (`ownPushUnflushed`): the server may
+/// still hold that text alone, so the tab is protected as its session
+/// protected it (`localUnflushed`), and nothing marks it unsaved. A
+/// session's flush or snapshot that says the text is written ends it, as do
+/// a classic save that lands, a Reload, a load and the tab's close.
+const unflushedAfterRelease = new SvelteSet<string>();
+
 /// The paths a resolution's request to the resolve route (a Reload's or an
 /// Overwrite's) is out for, each with the number of such requests. The server
 /// discards what its session at the path holds unwritten at a Reload, and
@@ -910,6 +919,14 @@ export class DocSession {
   localUnflushed(): boolean {
     if (this.firstAttachChoice || this.pushInFlight || this.pushOutcomeUnresolved || this.ownPushUnflushed) return true;
     return this.view !== null && this.collabInstalled && sendableUpdates(this.view.state).length > 0;
+  }
+
+  /// The server said it holds nothing unwritten: no push of this window's
+  /// is left out of the file, this session's or one an earlier session of
+  /// the tab left (`unflushedAfterRelease`).
+  private endOwnPushUnflushed(): void {
+    this.ownPushUnflushed = false;
+    unflushedAfterRelease.delete(this.tabId);
   }
 
   /// A first snapshot can arrive between editor mounts. Until collab is
@@ -2939,7 +2956,7 @@ export class DocSession {
     }
     this.staleLatch = null;
     this.serverDirty = f.dirty;
-    if (!f.dirty) this.ownPushUnflushed = false;
+    if (!f.dirty) this.endOwnPushUnflushed();
     else if (pushWasInDoubt && !this.pushInFlight) this.ownPushUnflushed = true;
     if (!f.dirty) this.endFlushError();
     this.cursors.clear();
@@ -3094,6 +3111,9 @@ export class DocSession {
     this.answerTimedOut = false;
     this.savedTextInDoubt = false;
     this.serverDirty = false;
+    // The reload discarded what the server held unwritten, a push of this
+    // window's that landed with it.
+    this.ownPushUnflushed = false;
     this.shadowConflicted = false;
     this.conflictDisk = undefined;
     this.shadowText = Text.empty;
@@ -3502,7 +3522,7 @@ export class DocSession {
     }
     this.endFlushError();
     this.serverDirty = f.dirty;
-    if (!f.dirty) this.ownPushUnflushed = false;
+    if (!f.dirty) this.endOwnPushUnflushed();
     if (f.mtime_ns !== undefined) {
       this.shadowMtimeNs = f.mtime_ns;
       // The time of the server's write is the file's time for the server's
@@ -3687,6 +3707,14 @@ export class DocSession {
     this.slot = null;
     this.collabInstalled = false;
     this.cursors.clear();
+    // A push of this window's that landed and that the server has not said it
+    // wrote is not known to be in the file after this end either. The tab
+    // keeps the protection, with no unsaved mark: the server writes it. A
+    // rename leaves it at a path the tab is no longer on, and the end marks
+    // the tab unsaved for that (`settleMarkAtEnd`).
+    if (this.ownPushUnflushed && !this.leavingPath && liveFileTabById(this.tabId) !== null) {
+      unflushedAfterRelease.add(this.tabId);
+    }
     registry.delete(this.tabId);
     registryRevision = ++registryMoves;
     this.settleSaveLineAtEnd();
@@ -3770,6 +3798,7 @@ export function docSyncRosterChanged(): void {
 export function resetDocSyncForTests(): void {
   for (const s of [...registry.values()]) s.release({ immediate: true });
   registry.clear();
+  unflushedAfterRelease.clear();
   registryRevision = ++registryMoves;
   resolutionsOut.clear();
   writtenBeforeLoss.clear();
@@ -3861,16 +3890,23 @@ registerLiveSessionKind({
   },
   localUnflushed(tabId: string) {
     void registryRevision;
-    return registry.get(tabId)?.localUnflushed() ?? false;
+    return unflushedAfterRelease.has(tabId) || (registry.get(tabId)?.localUnflushed() ?? false);
   },
   // No classic write of the tab's text lands while a document session
-  // lives, so there is none for it to recover from.
-  fallbackSaved() {},
+  // lives, so there is none for it to recover from. One that lands after
+  // its end writes the tab's text, a push an ended session left unwritten
+  // included, and so does a resolution's answer, which ends here too.
+  fallbackSaved(tabId: string) {
+    unflushedAfterRelease.delete(tabId);
+  },
   // A document session holds nothing of the buffer outside the editor,
   // whose text the resolution's answer replaces; what it holds of the
   // document that went is reset.
   tookDisk(tabId: string) {
     registry.get(tabId)?.resetForDiskText();
+  },
+  bufferEnded(tabId: string) {
+    unflushedAfterRelease.delete(tabId);
   },
   // A session that holds the tab's saves is its one writer, and the base a
   // tab names is written only by its gate.

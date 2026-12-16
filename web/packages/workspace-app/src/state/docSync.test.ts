@@ -58,6 +58,7 @@ import {
   rekeyTabsForRename,
   reloadConflictedTab,
   reopenClosedTab,
+  reloadTabFromDisk,
   reorderTab,
   saveTab,
   scheduleAutosave,
@@ -67,6 +68,7 @@ import {
   type PendingEditFlush,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
+import { needsCopy } from "./recoveryCopies.svelte";
 import { draftPath } from "../__tests__/drafts";
 import { fileTab as harnessFileTab, readTab, resetLayout } from "../__tests__/tabs";
 
@@ -3999,5 +4001,149 @@ describe("what this window holds of a document that no file is known to hold", (
     cleanup();
 
     expect({ first: runs[0], seen }).toEqual({ first: false, seen: [true, true, false] });
+  });
+});
+
+// A document's session ended after a push of its own landed and before the
+// server said it wrote it, as at a switch to a table or a tree view: the
+// server may hold that text alone, so the tab keeps the protection its
+// session gave it, with nothing on its save line and no unsaved mark, until
+// the text is written or the tab's text goes another way.
+describe("a document released with a push of its own landed and not yet written", () => {
+  /// An attached document, held by the layout, whose typed text the server
+  /// echoed.
+  async function echoed() {
+    const tab = fileTab();
+    resetLayout([tab]);
+    const live = readTab(tab.id)!;
+    const { sock, view, cleanup } = await attached(live, "hello");
+    type(view, "!");
+    await flushMicro();
+    await ackLastPush(sock, 0);
+    return { tab: live, cleanup };
+  }
+
+  /// The same, released at once with its editor.
+  async function releasedAfterEcho(): Promise<FileTab> {
+    const { tab, cleanup } = await echoed();
+    releaseDocSession(tab.id, { immediate: true });
+    cleanup();
+    return tab;
+  }
+
+  /// What protects the tab's recovery copy, and what its save line and its
+  /// unsaved mark say.
+  const kept = (tab: FileTab) => ({
+    local: isLocalUnflushed(tab.id),
+    needed: needsCopy(tab),
+    line: tab.saveError ?? null,
+    marked: tab.unresolvedLiveSave === true,
+    saved: tab.content === tab.saved,
+  });
+  const KEPT = { local: true, needed: true, line: null, marked: false, saved: true };
+
+  /// A classic save of new text in `tab` that lands.
+  async function classicSave(tab: FileTab): Promise<void> {
+    vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
+    tab.content = "hello!?";
+    await saveTab(tab);
+  }
+
+  test.each([
+    ["a classic save of its text lands", classicSave],
+    [
+      "a load puts the file's text in it",
+      async (tab: FileTab) => {
+        vi.spyOn(api, "readStream").mockResolvedValue({ path: tab.path, content: "hello!", mtime: 1,
+          mtime_ns: "2000000000", writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+        await reloadTabFromDisk(tab.id);
+      },
+    ],
+    ["it closes", (tab: FileTab) => closeTab("pane-test", tab.id)],
+    ["its pane closes", async () => void (await closePane("pane-test"))],
+  ])("the tab stays protected with nothing on its save line until %s", async (_end, end) => {
+    const tab = await releasedAfterEcho();
+    const released = kept(tab);
+    await end(tab);
+    await flushMicro();
+
+    expect({ released, ended: isLocalUnflushed(tab.id) }).toEqual({ released: KEPT, ended: false });
+  });
+
+  test("an effect reading the answer runs again as the session is released and as a classic save lands", async () => {
+    const { tab, cleanup } = await echoed();
+    const runs: boolean[] = [];
+    const stop = effect_root(() => {
+      user_effect(() => {
+        runs.push(isLocalUnflushed(tab.id));
+      });
+    });
+    flushSync();
+    releaseDocSession(tab.id, { immediate: true });
+    cleanup();
+    flushSync();
+    const released = runs.at(-1);
+    await classicSave(tab);
+    await flushMicro();
+    flushSync();
+    stop();
+
+    expect({ first: runs[0], released, saved: runs.at(-1) }).toEqual({ first: true, released: true, saved: false });
+  });
+
+  test.each([
+    ["a clean snapshot", snap("hello!", 1, { dirty: false })],
+    ["a clean flush", { type: "flush", dirty: false, mtime_ns: "3000000000" }],
+  ])("the tab stays protected through the next session's dirty snapshot and dirty flush until %s", async (_clean, frame) => {
+    const tab = await releasedAfterEcho();
+    const session = acquireDocSession(tab)!;
+    const mounted = mountEditor(tab, session);
+    const sock = lastSocket();
+    sock.open();
+    sock.frame(snap("hello!", 1, { dirty: true }));
+    sock.frame({ type: "flush", dirty: true, mtime_ns: "2000000000" });
+    await flushMicro();
+    const dirty = kept(tab);
+    sock.frame(frame);
+    await flushMicro();
+    const clean = isLocalUnflushed(tab.id);
+    mounted.cleanup();
+
+    expect({ dirty, clean, pushes: sock.frames("push").length }).toEqual({ dirty: KEPT, clean: false, pushes: 0 });
+  });
+
+  // A rename leaves the text at the path the tab left, and the session's end
+  // marks the tab unsaved for that, with its save line.
+  test("a rename's release marks the tab unsaved and keeps nothing else for it", async () => {
+    const { tab, cleanup } = await echoed();
+    releaseDocSession(tab.id, { immediate: true, leavingPath: true });
+    cleanup();
+
+    expect(kept(tab)).toEqual({ local: false, needed: true, line: DOC_SAVE_SENTENCES.stoppedUnwritten, marked: true, saved: true });
+  });
+
+  test("a release that lingers past its pane's close keeps nothing for the closed tab", async () => {
+    vi.useFakeTimers();
+    const { tab, cleanup } = await echoed();
+    releaseDocSession(tab.id);
+    await closePane("pane-test");
+    vi.advanceTimersByTime(DOC_RELEASE_LINGER_MS);
+    cleanup();
+
+    expect({ session: docSessionFor(tab.id) ?? null, local: isLocalUnflushed(tab.id) }).toEqual({ session: null, local: false });
+  });
+
+  test("a live session's landed push stops counting once the tab takes the disk's text", async () => {
+    const tab = fileTab();
+    const { session, sock, view, cleanup } = await attached(tab, "hello");
+    type(view, "!");
+    await flushMicro();
+    await ackLastPush(sock, 0);
+    const echoedNow = isLocalUnflushed(tab.id);
+    session.resetForDiskText();
+    const reset = isLocalUnflushed(tab.id);
+    cleanup();
+
+    expect({ echoed: echoedNow, reset }).toEqual({ echoed: true, reset: false });
   });
 });

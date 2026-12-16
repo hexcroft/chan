@@ -4195,6 +4195,7 @@ async function loadTabContent(
     t.refusedUnwritten = false;
     t.unresolvedLivePush = false;
     t.lastLivePushText = undefined;
+    noteBufferEnded(t.id);
     // A push left in doubt at another path carried an edit of the buffer this
     // install replaces.
     t.pushesLeftBehind = undefined;
@@ -4776,6 +4777,7 @@ function dropTabsById(ids: ReadonlySet<string>, detachSessions = false): void {
       );
     }
     if (found.tab.kind === "file") draftLetsGoOfClosedFileTab(id);
+    if (found.tab.kind === "file") noteBufferEnded(id);
   }
   reapTabDocs(liveFileTabIds());
 }
@@ -4915,6 +4917,7 @@ async function closeTabOnce(
     );
   }
   if (now.tab.kind === "file") draftLetsGoOfClosedFileTab(tabId);
+  if (now.tab.kind === "file") noteBufferEnded(tabId);
   reapTabDocs(liveFileTabIds());
   // Do NOT auto-collapse an empty Hybrid pane. Closing the last tab
   // should leave the pane in place rendering the empty landing so the
@@ -8169,16 +8172,20 @@ export type LiveSessionKind = {
   /// Does `tabId`'s session hold a change of this window's that no file is
   /// known to hold: a local edit it has not confirmed, a push in flight or
   /// in doubt, a change not yet offered, or a push of its own that changed
-  /// the document and has not been flushed? Another writer's unflushed
-  /// change alone answers false. The answer is reactive: an effect or a
-  /// derived that reads it runs again when it changes.
+  /// the document and has not been flushed? Such a push of a session that
+  /// has ended answers true too, until a flush or snapshot says it is
+  /// written, a classic save lands (`fallbackSaved`), or the tab's buffer
+  /// ends (`bufferEnded`). Another writer's unflushed change alone answers
+  /// false. The answer is reactive: an effect or a derived that reads it
+  /// runs again when it changes.
   localUnflushed?: (tabId: string) => boolean;
   /// A classic PUT for `tabId` just landed on disk. A drawing's session
   /// degraded with its channel still up uses this to resync and take
   /// ownership of saves back, so there is one writer again instead of a
-  /// session that stays degraded-classic for the rest of its life. A
-  /// document session has nothing to do here: no classic write of its
-  /// tab's text lands while it lives.
+  /// session that stays degraded-classic for the rest of its life. No
+  /// classic write of a document's text lands while its session lives. Of
+  /// either kind, what a released session of the tab kept for a push of its
+  /// own that the server had not written ends: the file holds the tab's text.
   fallbackSaved: (tabId: string) => void;
   /// `tabId` took the disk's content through a conflict's resolution, which
   /// runs no load: its buffer is the answer's, and the user discarded with
@@ -8209,6 +8216,11 @@ export type LiveSessionKind = {
   /// Optional first-document-attach choice handler. Only the owning
   /// session kind answers; classic and scene conflicts use their paths.
   firstAttachChoice?: (tabId: string, action: "reload" | "overwrite") => boolean;
+  /// `tabId`'s buffer ended: a load put the file's text in it, or the tab
+  /// closed. What a released session of the tab kept for a push of its own
+  /// that the server had not written protects that buffer, and ends with it
+  /// (`localUnflushed`).
+  bufferEnded?: (tabId: string) => void;
 };
 
 const docSaveDelegates: DocSaveDelegate[] = [];
@@ -8226,6 +8238,13 @@ const diskConflictQueries: ((tabId: string) => ConflictDisk | undefined)[] = [];
 const readConflictDiskHooks: ((path: string, disk: ConflictDisk) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const docFirstAttachChoices: ((tabId: string, action: "reload" | "overwrite") => boolean)[] = [];
+const bufferEndedHooks: ((tabId: string) => void)[] = [];
+
+/// Tell the live-session kinds that `tabId`'s buffer ended
+/// (`LiveSessionKind.bufferEnded`).
+function noteBufferEnded(tabId: string): void {
+  for (const hook of bufferEndedHooks) hook(tabId);
+}
 
 /// Register a live-session kind, once per sync module at ITS module load.
 /// A kind answers for the tab ids it holds and defers on the rest, so the
@@ -8246,6 +8265,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.readConflictDisk) readConflictDiskHooks.push(kind.readConflictDisk);
   docResolutionHooks.push(kind.tookResolution);
   if (kind.firstAttachChoice) docFirstAttachChoices.push(kind.firstAttachChoice);
+  if (kind.bufferEnded) bufferEndedHooks.push(kind.bufferEnded);
 }
 
 /// Receives a file's modified time (a nanosecond token) and, when known, its
@@ -12098,10 +12118,12 @@ registerRecoveryHost({
   openFileTabs,
   tabById: liveFileTabById,
   // A tab whose text has not arrived (its first load runs or failed) holds
-  // only a placeholder, never text of its own.
+  // only a placeholder, never text of its own. A push of the tab's still held
+  // unconfirmed may carry text the file does not hold, session or none.
   protects: (t) =>
     (t.saved !== undefined && holdsOnlyCopyText(t)) ||
     t.doc?.firstAttachChoice === true ||
+    t.unresolvedLivePush === true ||
     isLocalUnflushed(t.id) ||
     saveInFlightOrFailed(t),
   flushTabIds: editFlushTabIds,

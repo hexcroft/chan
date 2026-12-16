@@ -65,6 +65,7 @@ import {
   type LeafNode,
 } from "./tabs.svelte";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
+import { needsCopy } from "./recoveryCopies.svelte";
 import { setNotifyHandler } from "./notify.svelte";
 import { fileTab, readTab, resetLayout as harnessResetLayout } from "../__tests__/tabs";
 
@@ -5431,5 +5432,206 @@ describe("what this window holds of a drawing that no file is known to hold", ()
     stop();
 
     expect({ first: runs[0], seen }).toEqual({ first: false, seen: [false, true, true, false] });
+  });
+});
+
+// A drawing's session ended after a push of its own changed the scene and
+// before the authority said it wrote it: the authority may hold that change
+// alone, so the tab keeps the protection its session gave it, with nothing
+// on its save line and no unsaved mark, until the change is written or the
+// tab's text goes another way.
+describe("a drawing released with a push of its own acked and not yet written", () => {
+  /// An attached board whose stroke is on the wire.
+  function pushedStroke() {
+    const [tab] = installTabs([sceneTab()]);
+    const live = attached(tab!, [elem("e1")]);
+    live.binding.pending.push(elem("stroke"));
+    live.binding.flushPendingLocal();
+    return { tab: tab!, ...live };
+  }
+
+  /// An attached board whose stroke the authority acked as changing the
+  /// scene, with no flush since.
+  function ackedStroke() {
+    const pushed = pushedStroke();
+    pushed.sock.frame({ type: "push-ok", version: 1, changed: true });
+    return pushed;
+  }
+
+  /// What protects the tab's recovery copy, and what its save line and its
+  /// unsaved mark say.
+  const kept = (tab: FileTab) => ({
+    local: isLocalUnflushed(tab.id),
+    needed: needsCopy(tab),
+    line: tab.saveError ?? null,
+    marked: tab.unresolvedLiveSave === true,
+  });
+  const KEPT = { local: true, needed: true, line: null, marked: false };
+
+  test("a board that leaves for Source keeps the tab protected while its socket waits for the flush, which ends it", () => {
+    const { tab, sock } = ackedStroke();
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    const waiting = { ...kept(tab), held: tab.unresolvedLivePush === true };
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+
+    expect({ waiting, written: kept(tab) }).toEqual({
+      waiting: { ...KEPT, held: true },
+      written: { local: false, needed: false, line: null, marked: false },
+    });
+  });
+
+  test("an effect reading the answer runs again as the board leaves for Source and as the flush ends the wait", () => {
+    const { tab, sock } = ackedStroke();
+    const runs: boolean[] = [];
+    const stop = effect_root(() => {
+      user_effect(() => {
+        runs.push(isLocalUnflushed(tab.id));
+      });
+    });
+    flushSync();
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    flushSync();
+    const waiting = runs.at(-1);
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+    flushSync();
+    stop();
+
+    expect({ first: runs[0], waiting, written: runs.at(-1) }).toEqual({ first: true, waiting: true, written: false });
+  });
+
+  test("an effect reading the answer runs again as the session is released with no wait and as a classic save lands", async () => {
+    const { tab } = ackedStroke();
+    const runs: boolean[] = [];
+    const stop = effect_root(() => {
+      user_effect(() => {
+        runs.push(isLocalUnflushed(tab.id));
+      });
+    });
+    flushSync();
+    releaseSceneSession(tab.id, { immediate: true });
+    flushSync();
+    const released = runs.at(-1);
+    vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
+    tab.content = tab.content + "\n";
+    await saveTab(tab);
+    await flushMicro();
+    flushSync();
+    stop();
+
+    expect({ first: runs[0], released, saved: runs.at(-1) }).toEqual({ first: true, released: true, saved: false });
+  });
+
+  // The load gives the tab the file's text in place of the one the push was
+  // made over: what the wait's end would have kept is of no text the tab has.
+  test("a load inside the wait leaves nothing kept once the wait ends with no flush", async () => {
+    vi.useFakeTimers();
+    const { tab } = ackedStroke();
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    vi.spyOn(api, "readStream").mockResolvedValue({ path: tab.path, content: SCENE_BUFFER, mtime: 1,
+      mtime_ns: "2000000000", authority_version: 1, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    await reloadTabFromDisk(tab.id);
+    vi.advanceTimersByTime(SCENE_RELEASE_ANSWER_MS);
+
+    expect({ local: isLocalUnflushed(tab.id), held: tab.unresolvedLivePush === true }).toEqual({ local: false, held: false });
+  });
+
+  test.each([
+    ["acked before it, the bound passes with no flush", true, (_sock: FakeSocket) => vi.advanceTimersByTime(SCENE_RELEASE_ANSWER_MS)],
+    ["acked before it, a flush says the write failed", true, (sock: FakeSocket) => sock.frame({ type: "flush", dirty: true, error: "disk full" })],
+    [
+      "on the wire at it, the push is acked and the bound passes with no flush",
+      false,
+      (sock: FakeSocket) => {
+        sock.frame({ type: "push-ok", version: 1, changed: true });
+        vi.advanceTimersByTime(SCENE_RELEASE_ANSWER_MS);
+      },
+    ],
+  ])("a board that leaves for Source with its push %s: the tab stays protected after the wait", (_end, acked, end) => {
+    vi.useFakeTimers();
+    const { tab, sock } = acked ? ackedStroke() : pushedStroke();
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    end(sock);
+
+    expect({ ...kept(tab), held: tab.unresolvedLivePush === true, closed: sock.closedByClient }).toEqual({
+      ...KEPT,
+      held: false,
+      closed: true,
+    });
+  });
+
+  test.each([
+    [
+      "a classic save of its text lands",
+      async (tab: FileTab) => {
+        vi.spyOn(api, "write").mockResolvedValue({ mtime: 2, mtime_ns: "2000000000" });
+        tab.content = tab.content + "\n";
+        await saveTab(tab);
+      },
+    ],
+    [
+      "a load puts the file's text in it",
+      async (tab: FileTab) => {
+        vi.spyOn(api, "readStream").mockResolvedValue({ path: tab.path, content: SCENE_BUFFER, mtime: 1,
+          mtime_ns: "2000000000", authority_version: 1, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+        await reloadTabFromDisk(tab.id);
+      },
+    ],
+    ["it closes", (tab: FileTab) => closeTab("pane-scene-test", tab.id)],
+    ["its pane closes", async () => void (await closePane("pane-scene-test"))],
+  ])("released with no wait, the tab stays protected with nothing on its save line until %s", async (_end, end) => {
+    const { tab } = ackedStroke();
+    releaseSceneSession(tab.id, { immediate: true });
+    const released = kept(tab);
+    await end(tab);
+    await flushMicro();
+
+    expect({ released, ended: isLocalUnflushed(tab.id) }).toEqual({ released: KEPT, ended: false });
+  });
+
+  test.each([
+    ["a clean snapshot", snap([elem("e1"), elem("stroke")], { dirty: false })],
+    ["a clean flush", { type: "flush", dirty: false, mtime_ns: "3000000000" }],
+  ])("released with no wait, the tab stays protected through the next session's dirty snapshot and dirty flush until %s", (_clean, frame) => {
+    const { tab } = ackedStroke();
+    releaseSceneSession(tab.id, { immediate: true });
+    const next = acquireSceneSession(tab)!;
+    const sock = lastSocket();
+    const binding = new FakeBinding();
+    binding.session = next;
+    next.bindCanvas(binding);
+    sock.open();
+    sock.frame(snap([elem("e1"), elem("stroke")], { dirty: true }));
+    sock.frame({ type: "flush", dirty: true, mtime_ns: "2000000000" });
+    const dirty = kept(tab);
+    sock.frame(frame);
+
+    expect({ dirty, clean: isLocalUnflushed(tab.id) }).toEqual({ dirty: KEPT, clean: false });
+  });
+
+  // A rename leaves the change at the path the tab left, and the session's
+  // end marks the tab unsaved for that, with its save line.
+  test("a rename's release marks the tab unsaved and keeps nothing else for it", () => {
+    const { tab } = ackedStroke();
+    releaseSceneSession(tab.id, { immediate: true, leavingPath: true });
+
+    expect(kept(tab)).toEqual({ local: false, needed: true, line: DOC_SAVE_SENTENCES.stoppedUnwritten, marked: true });
+  });
+
+  test("a release that lingers past its pane's close keeps nothing for the closed tab", async () => {
+    vi.useFakeTimers();
+    const { tab } = ackedStroke();
+    releaseSceneSession(tab.id);
+    await closePane("pane-scene-test");
+    vi.advanceTimersByTime(1000);
+
+    expect({ session: sceneSessionFor(tab.id) ?? null, local: isLocalUnflushed(tab.id) }).toEqual({ session: null, local: false });
+  });
+
+  test("a live session's acked push stops counting once the tab takes the disk's scene", () => {
+    const { tab, session } = ackedStroke();
+    const acked = isLocalUnflushed(tab.id);
+    session.tookDisk();
+
+    expect({ acked, tookDisk: isLocalUnflushed(tab.id) }).toEqual({ acked: true, tookDisk: false });
   });
 });
