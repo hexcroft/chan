@@ -366,12 +366,13 @@ fn read_back(
 /// this call wrote and nothing else. First through the held handle: the file
 /// is `written.len` bytes long and reads back as `written`'s digest, its
 /// identity unchanged while it is read. Then the name, looked at last and
-/// without following a link: it still holds the created file, as a regular
-/// file. Every other case is another writer's entry or holds another
+/// without following a link: it still holds the created file with the
+/// identity the read saw (`FileId`: length and times included), so a write
+/// into the file that lands after the read and before this look leaves it
+/// too. Every other case is another writer's entry or holds another
 /// writer's bytes, and the destination is left with a warning that names the
 /// case; so it is when the proof cannot read the file. What stays open is
-/// the time from the end of the read to the unlink: the look at the name
-/// and the unlink itself, two adjacent calls.
+/// the time from the look at the name to the unlink, two adjacent calls.
 fn remove_partial(
     ends: &Ends<'_>,
     target: &mut cap_std::fs::File,
@@ -381,8 +382,8 @@ fn remove_partial(
     let left = |case: &str| {
         tracing::warn!(name = ?ends.to_leaf, case, "a failed copy's destination is not removed");
     };
-    match read_back(target, written.len, Some(written.digest())) {
-        Ok(Readback::Same(_)) => {}
+    let before = match read_back(target, written.len, Some(written.digest())) {
+        Ok(Readback::Same(before)) => before,
         Ok(Readback::NotAFile) => return left("the created entry is not a regular file"),
         Ok(Readback::Length) => return left("it is not as long as what the copy wrote"),
         Ok(Readback::Bytes) => return left("it holds bytes the copy did not write"),
@@ -390,12 +391,15 @@ fn remove_partial(
             tracing::warn!(name = ?ends.to_leaf, %error, "a failed copy's destination is not removed: it could not be read back");
             return;
         }
-    }
+    };
     match ends.to_dir.symlink_metadata(ends.to_leaf) {
-        Ok(meta) if meta.file_type().is_file() && NodeId::from_metadata(&meta) == created => {
+        Ok(meta) if FileId::from_metadata(&meta) == Some(before) => {
             if let Err(cleanup) = ends.to_dir.remove_file(ends.to_leaf) {
                 tracing::warn!(name = ?ends.to_leaf, %cleanup, "partial copy left at its destination");
             }
+        }
+        Ok(meta) if NodeId::from_metadata(&meta) == created => {
+            left("it holds bytes the copy did not write");
         }
         Ok(_) => left("its name holds another writer's entry"),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -410,10 +414,13 @@ fn remove_partial(
 /// Prove that the destination of a finished copy is this publication's, and
 /// answer its identity: the file is `copied` bytes long, reads back as
 /// `digest` when one is given, without changing while it is read, and the
-/// name still holds it. The name is looked at last, so the window in which
-/// another writer can take it before the stage is removed is the shortest.
-/// A destination written by another writer, replaced or removed is
-/// [`lost_after_create`]; another error of the proof is answered as it is.
+/// name still holds it with that identity (`FileId`: length and times
+/// included), so a write into the file that lands after the read and before
+/// the look at the name is caught too. The name is looked at last, so the
+/// window in which another writer can take it before the stage is removed is
+/// the shortest. A destination written by another writer, replaced or
+/// removed is [`lost_after_create`]; another error of the proof is answered
+/// as it is.
 fn prove_copy(
     ends: &Ends<'_>,
     target: &mut cap_std::fs::File,
@@ -434,8 +441,9 @@ fn prove_copy(
         }
     };
     match ends.to_dir.symlink_metadata(ends.to_leaf) {
-        Ok(meta) if meta.file_type().is_file() && NodeId::from_metadata(&meta) == created => {
-            Ok(before)
+        Ok(meta) if FileId::from_metadata(&meta) == Some(before) => Ok(before),
+        Ok(meta) if NodeId::from_metadata(&meta) == created => {
+            Err(lost_after_create(ends.to_leaf, Loss::Written))
         }
         Ok(_) => Err(lost_after_create(ends.to_leaf, Loss::Replaced)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
