@@ -14427,13 +14427,11 @@ mod create_new_facade_tests {
     }
 }
 
-/// The conditional text write that reports whether it published, read at
-/// the durability seam.
-#[cfg(all(test, unix))]
-mod reported_write_tests {
+/// The conditional text write's reported create, and the fixtures the
+/// write and look suites share, which need nothing of Unix.
+#[cfg(test)]
+mod reported_create_tests {
     use super::*;
-    use crate::fs_ops::durability_hooks::{self, Node, ObserverGuard, Op};
-    use std::sync::Mutex;
 
     pub(super) fn workspace() -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>) {
         let cfg = tempfile::TempDir::new().unwrap();
@@ -14443,6 +14441,91 @@ mod reported_write_tests {
         let workspace = library.open_workspace(root.path()).unwrap();
         (cfg, root, workspace)
     }
+
+    pub(super) fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A create-only write whose name another program takes after the
+    /// write's look and before its publication call is refused by that call
+    /// as a write conflict with nothing exposed, on the no-replace rename
+    /// and, where there is one, on the hard link, and the other program's
+    /// file is kept.
+    #[test]
+    fn a_reported_create_refused_as_taken_published_nothing() {
+        use crate::no_replace::hooks::{self, Arm, Point};
+        let arms: &[Arm] = if cfg!(unix) {
+            &[Arm::Native, Arm::Link]
+        } else {
+            &[Arm::Native]
+        };
+        for &arm in arms {
+            let (_cfg, root, workspace) = workspace();
+            let file = root.path().join("a.md");
+            let took = Arc::new(AtomicBool::new(false));
+            let _hook = cas_write_hooks::before_publish(&workspace.root().join("a.md"), {
+                let (file, took) = (file.clone(), Arc::clone(&took));
+                move || {
+                    std::fs::write(&file, "theirs").unwrap();
+                    took.store(true, Ordering::SeqCst);
+                }
+            });
+            let _forced = hooks::force(arm);
+            let linked = Arc::new(AtomicBool::new(false));
+            if arm == Arm::Link {
+                let linked = Arc::clone(&linked);
+                hooks::at(Point::Link, move || {
+                    linked.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+            }
+            let failed = workspace
+                .write_text_if_unchanged_reported("a.md", None, None, "mine")
+                .unwrap_err();
+            assert!(
+                took.load(Ordering::SeqCst),
+                "{arm:?}: the other file was not put"
+            );
+            assert_eq!(
+                linked.load(Ordering::SeqCst),
+                arm == Arm::Link,
+                "{arm:?}: the link arm ran or did not"
+            );
+            assert!(
+                matches!(failed.error, ChanError::WriteConflict { .. }),
+                "{arm:?}: {:?}",
+                failed.error
+            );
+            assert_eq!(
+                (
+                    failed.published,
+                    std::fs::read_to_string(&file).unwrap(),
+                    entries(root.path()),
+                ),
+                (
+                    Published::No,
+                    "theirs".to_string(),
+                    vec!["a.md".to_string()]
+                ),
+                "{arm:?}"
+            );
+        }
+    }
+}
+
+/// The conditional text write that reports whether it published, read at
+/// the durability seam.
+#[cfg(all(test, unix))]
+mod reported_write_tests {
+    use super::reported_create_tests::{entries, workspace};
+    use super::*;
+    use crate::fs_ops::durability_hooks::{self, Node, ObserverGuard, Op};
+    use std::sync::Mutex;
 
     pub(super) fn node(path: &Path) -> Node {
         durability_hooks::node(path).unwrap()
@@ -14507,15 +14590,6 @@ mod reported_write_tests {
 
     pub(super) fn watch(fail: impl Fn(&Op) -> std::io::Result<()> + Send + Sync + 'static) -> Seen {
         watch_thread(std::thread::current().id(), fail)
-    }
-
-    fn entries(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
     }
 
     /// A write that fails at its temporary, by an injected failure of the
@@ -14616,66 +14690,6 @@ mod reported_write_tests {
             failed.error
         );
         assert_eq!(failed.published, Published::Unknown);
-    }
-
-    /// A create-only write whose name another program takes after the
-    /// write's look and before its publication call is refused by that call
-    /// with nothing exposed, on the no-replace rename and on the hard link,
-    /// and the other program's file is kept.
-    #[test]
-    fn a_reported_create_refused_as_taken_published_nothing() {
-        use crate::no_replace::hooks::{self, Arm, Point};
-        for arm in [Arm::Native, Arm::Link] {
-            let (_cfg, root, workspace) = workspace();
-            let file = root.path().join("a.md");
-            let took = Arc::new(AtomicBool::new(false));
-            let _hook = cas_write_hooks::before_publish(&workspace.root().join("a.md"), {
-                let (file, took) = (file.clone(), Arc::clone(&took));
-                move || {
-                    std::fs::write(&file, "theirs").unwrap();
-                    took.store(true, Ordering::SeqCst);
-                }
-            });
-            let _forced = hooks::force(arm);
-            let linked = Arc::new(AtomicBool::new(false));
-            if arm == Arm::Link {
-                let linked = Arc::clone(&linked);
-                hooks::at(Point::Link, move || {
-                    linked.store(true, Ordering::SeqCst);
-                    Ok(())
-                });
-            }
-            let failed = workspace
-                .write_text_if_unchanged_reported("a.md", None, None, "mine")
-                .unwrap_err();
-            assert!(
-                took.load(Ordering::SeqCst),
-                "{arm:?}: the other file was not put"
-            );
-            assert_eq!(
-                linked.load(Ordering::SeqCst),
-                arm == Arm::Link,
-                "{arm:?}: the link arm ran or did not"
-            );
-            assert!(
-                matches!(failed.error, ChanError::WriteConflict { .. }),
-                "{arm:?}: {:?}",
-                failed.error
-            );
-            assert_eq!(
-                (
-                    failed.published,
-                    std::fs::read_to_string(&file).unwrap(),
-                    entries(root.path()),
-                ),
-                (
-                    Published::No,
-                    "theirs".to_string(),
-                    vec!["a.md".to_string()]
-                ),
-                "{arm:?}"
-            );
-        }
     }
 
     /// The compare-and-swap's refusals, a stale time and bytes that
@@ -14994,20 +15008,29 @@ mod reported_write_tests {
     }
 }
 
-/// The look and its sync of what it read, read at the durability seam.
-#[cfg(all(test, unix))]
+/// The look and its sync of what it read. The look's reads run on every
+/// platform; what needs Unix (file modes, links, FIFOs, an errno, and the
+/// sync, read at the durability seam) runs there alone.
+#[cfg(test)]
 mod look_tests {
-    use super::reported_write_tests::{node, watch, workspace};
+    use super::reported_create_tests::workspace;
+    #[cfg(unix)]
+    use super::reported_write_tests::{node, watch};
     use super::*;
+    #[cfg(unix)]
     use crate::fs_ops::durability_hooks::Op;
     use crate::look_hooks;
     use crate::LookedFile;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(unix)]
     use std::path::PathBuf;
 
     /// Puts a directory's mode back when it drops.
+    #[cfg(unix)]
     struct ModeGuard(PathBuf, u32);
 
+    #[cfg(unix)]
     impl Drop for ModeGuard {
         fn drop(&mut self) {
             let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
@@ -15021,6 +15044,7 @@ mod look_tests {
         }
     }
 
+    #[cfg(unix)]
     fn mkfifo(path: &Path) -> std::io::Result<()> {
         use std::os::unix::ffi::OsStrExt as _;
         let path =
@@ -15048,6 +15072,7 @@ mod look_tests {
 
     /// A stat that answers a permission error, and a folder on the way
     /// that cannot be opened, cannot be read: neither is absent nor no look.
+    #[cfg(unix)]
     #[test]
     fn a_look_that_meets_a_permission_error_cannot_read() {
         let (_cfg, root, workspace) = workspace();
@@ -15069,6 +15094,7 @@ mod look_tests {
 
     /// A symlink, to a file or dangling, a directory and a FIFO at the name
     /// cannot be read, and the look at the FIFO returns at once.
+    #[cfg(unix)]
     #[test]
     fn a_look_at_a_link_a_folder_or_a_fifo_cannot_read() {
         let (_cfg, root, workspace) = workspace();
@@ -15155,6 +15181,7 @@ mod look_tests {
 
     /// A stat of the look's handle that fails with a transport errno is no
     /// look.
+    #[cfg(unix)]
     #[test]
     fn a_look_whose_stat_meets_a_transport_failure_is_no_look() {
         let (_cfg, root, workspace) = workspace();
@@ -15223,6 +15250,7 @@ mod look_tests {
 
     /// Syncing what was read syncs the file through its handle, then its
     /// folder, then each folder up to the root.
+    #[cfg(unix)]
     #[test]
     fn syncing_what_was_read_syncs_the_file_then_each_folder_up_to_the_root() {
         let (_cfg, root, workspace) = workspace();
@@ -15247,6 +15275,7 @@ mod look_tests {
 
     /// Another file renamed over the name after the look: the sync fails,
     /// and the file it synced is the one that was read.
+    #[cfg(unix)]
     #[test]
     fn syncing_what_was_read_fails_once_another_file_has_its_name() {
         let (_cfg, root, workspace) = workspace();
@@ -15269,6 +15298,7 @@ mod look_tests {
     }
 
     /// The file written in place after the look: the sync fails.
+    #[cfg(unix)]
     #[test]
     fn syncing_what_was_read_fails_once_the_file_was_written() {
         use std::io::Write as _;
@@ -15289,6 +15319,7 @@ mod look_tests {
         );
     }
 
+    #[cfg(unix)]
     fn assert_no_longer_named(synced: &Result<()>, case: &str) {
         assert!(
             matches!(synced, Err(error) if error.to_string().contains("no longer names the file")),
@@ -15299,6 +15330,7 @@ mod look_tests {
     /// The look's folder moved to another name under the root after the
     /// look, and a new folder holding a new file made at its path: the sync
     /// fails, since the path no longer names the file that was read.
+    #[cfg(unix)]
     #[test]
     fn syncing_what_was_read_fails_once_its_folder_is_replaced_at_its_path() {
         let (_cfg, root, workspace) = workspace();
@@ -15319,6 +15351,7 @@ mod look_tests {
     /// look, by a new folder holding a new folder and file, or by a new
     /// folder into which the folder that was read is moved whole: the sync
     /// fails either way.
+    #[cfg(unix)]
     #[test]
     fn syncing_what_was_read_fails_once_a_folder_above_is_replaced_at_its_path() {
         for moved_back in [false, true] {
@@ -15345,6 +15378,7 @@ mod look_tests {
 
     /// The workspace's root moved away after the look and a new directory
     /// holding a new file made at its path: the sync fails.
+    #[cfg(unix)]
     #[test]
     fn syncing_what_was_read_fails_once_the_root_is_replaced_at_its_path() {
         let (_cfg, root, workspace) = workspace();
@@ -15364,6 +15398,7 @@ mod look_tests {
     /// A file looked at through a symlinked folder under the root: its path
     /// cannot be walked without following a link, so its sync fails and
     /// proves nothing.
+    #[cfg(unix)]
     #[test]
     fn syncing_what_was_read_through_a_linked_folder_fails() {
         let (_cfg, root, workspace) = workspace();
@@ -15383,6 +15418,7 @@ mod look_tests {
 
     /// A folder of the climb whose sync fails: the sync of what was read
     /// fails.
+    #[cfg(unix)]
     #[test]
     fn syncing_what_was_read_fails_when_a_folder_above_fails_to_sync() {
         let (_cfg, root, workspace) = workspace();
