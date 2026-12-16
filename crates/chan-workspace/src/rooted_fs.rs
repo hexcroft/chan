@@ -872,10 +872,11 @@ impl RootedFs {
         error
     }
 
-    /// What a write of `rel` runs first at its publish point, and an
-    /// exclusive directory create just before its `mkdir`: the test hook set
-    /// for the target's path in `judged_publish_hooks`, and nothing outside
-    /// tests.
+    /// What a write of `rel` runs first at its publish point, an exclusive
+    /// directory create just before its `mkdir`, and an empty text create
+    /// just before it looks at its root and claims its name: the test hook
+    /// set for the target's path in `judged_publish_hooks`, and nothing
+    /// outside tests.
     fn publish_step<'a>(&'a self, rel: &'a str) -> impl Fn() + 'a {
         move || {
             #[cfg(any(test, feature = "test-hooks"))]
@@ -2774,8 +2775,9 @@ pub mod list_entry_faults {
 /// write's body is synced, just before its last looks at the root and at the
 /// folder its path names, which come just before a judged replace looks at
 /// its target for the last time and before a create or a replace renames
-/// its temporary onto the name; and just before an exclusive directory
-/// create makes its leaf.
+/// its temporary onto the name; just before an exclusive directory create
+/// makes its leaf; and just before an empty text create looks at its root
+/// and claims its name.
 /// A test puts an entry at the path there, changes the file, or moves its
 /// folder, to play a program that acts after every earlier look.
 /// Distinct from [`crate::workspace::cas_write_hooks`], which runs inside a
