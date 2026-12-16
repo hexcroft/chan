@@ -606,6 +606,8 @@ export type FileResponse = {
   /// has user-write bits set on disk, false otherwise. Workspaces the
   /// per-tab read-only lock that overrides the user's lamp toggle.
   writable: boolean;
+  /// The server's cap on editable text in UTF-8 bytes; a test mock may omit it.
+  max_editable_bytes?: number;
 };
 
 export type FileWriteResponse = {

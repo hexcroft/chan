@@ -1,0 +1,546 @@
+/// The views that mirror a replica. A hub holds one tab's replica, whose text
+/// T is the tab's text, and every editor view open on that tab. A view's own
+/// edit goes to the replica and to every other view; a change from anywhere
+/// else (an engine step, a person write, a file install) goes to every view.
+/// Each view keeps its own state, selection and undo history.
+///
+/// A view that is composing, or whose CodeMirror still holds input it has not
+/// read, takes no dispatch: a transaction then would throw the preedit or the
+/// unread input away. The hub holds the change instead, as that view's lag P
+/// (`P.apply(view doc)` is T), rebases the view's own edits over it as collab
+/// rebases a queue, and releases it in one transaction once the view has read
+/// everything.
+///
+/// The hub also keeps each view's live preedit, the characters of T its
+/// composition wrote, so a change that replaces a stretch of text holding it
+/// keeps the preedit in place where it can (`textChange`), and a view that
+/// leaves first makes CodeMirror read what its DOM still holds, so a commit
+/// written there reaches T before the view goes.
+
+import {
+  Annotation,
+  ChangeSet,
+  Compartment,
+  EditorState,
+  Prec,
+  Transaction,
+  type AnnotationType,
+  type Extension,
+  type TransactionSpec,
+} from "@codemirror/state";
+import { EditorView, ViewPlugin, type PluginValue, type ViewUpdate } from "@codemirror/view";
+import { history, historyField } from "@codemirror/commands";
+import { cmDrainInput, cmInputPending, fallbackCounting, newInputWatch, noteComposing, noteFrame, type InputWatch } from "./cmInput";
+import { deletesOnly, narrowPerHunk, textChange, type PreeditSpan, type Span } from "./lines";
+import { applyLocalTransaction, replicaText, type Replica, type Step } from "./replica";
+
+/// Marks a transaction the hub dispatched into a view. Its change is already
+/// in T, so the view's update passes it by; without the mark it would read as
+/// the view's own edit and go round again.
+export const mirrored: AnnotationType<boolean> = Annotation.define<boolean>();
+
+export type WriteResult = "applied" | "refused";
+
+export interface MirrorSinks {
+  /// T changed, for any reason.
+  text(text: string): void;
+  /// The caret owner's main selection, `from` and `to`, in T's coordinates.
+  caret(from: number, to: number): void;
+}
+
+export interface MirrorOptions {
+  /// False delivers every change at once, composing or not. Only a harness
+  /// that shows what the hold prevents turns it off.
+  hold?: boolean;
+}
+
+export interface Mirror {
+  /// Unique per hub, stable for its life.
+  readonly key: string;
+  /// The validated byte cap of the load that made or last reseeded it.
+  readonly budget: number;
+  readonly retired: boolean;
+  /// T.
+  text(): string;
+  replica(): Replica;
+  /// The same value for the hub's life; each view builds its own plugin
+  /// from it.
+  extension(): Extension;
+  /// Whether any view composes, holds unread input or lags.
+  busy(): boolean;
+  /// Takes an engine step: its replica, and its view change narrowed hunk
+  /// by hunk around every live preedit.
+  applyStep(step: Step<string>): void;
+  /// A whole-text write by the person (a restore, a strip, a table cell),
+  /// normalized to LF by the caller. While a view is busy it is applied
+  /// only when its change, narrowed around every live preedit, inserts
+  /// nothing.
+  personWrite(next: string): WriteResult;
+  /// A change by the person built over T (`change.length` is T's length;
+  /// a `RangeError` otherwise), with the same history and refusals as
+  /// `personWrite`, except that while a view is busy it is applied only when
+  /// it inserts nothing and deletes no character of a live preedit.
+  personChange(change: ChangeSet): WriteResult;
+  /// Makes every view read, now, the DOM input and delayed keys CodeMirror
+  /// still holds (`cmDrainInput`), so what they read reaches T and the other
+  /// views as any edit does. Safe at any time: a view that cannot take a
+  /// transaction is left as it is.
+  drainInput(): void;
+  /// A file install: a new replica and an emptied history in every view.
+  install(replica: Replica, budget: number): WriteResult;
+  retire(): void;
+  /// For tests: the registered views, in registration order.
+  views(): readonly EditorView[];
+  /// For tests: a view's lag, or null when it shows T.
+  lagOf(view: EditorView): ChangeSet | null;
+}
+
+export function createMirror(replica: Replica, budget: number, sinks: MirrorSinks, options: MirrorOptions = {}): Mirror {
+  return new Hub(replica, budget, sinks, options.hold !== false);
+}
+
+/// The history a fresh view starts with, which an install puts back.
+const emptyHistory = EditorState.create({ extensions: history() }).field(historyField);
+
+let hubCount = 0;
+
+/// One registered view.
+interface Member {
+  readonly view: EditorView;
+  /// The change from the view's document to T, or null while the view
+  /// shows T.
+  lag: ChangeSet | null;
+  readonly watch: InputWatch;
+  /// The armed release: a frame, then a zero timeout.
+  tick: { frame: number | null; timer: number | null } | null;
+  /// The frame that counts the timed window after a composition end, armed
+  /// while `fallbackCounting` holds.
+  frames: number | null;
+  /// The view's live preedit in T: the characters its composition wrote,
+  /// as spans in order with other text between any two, mapped through
+  /// every change of T until the view is next seen idle (empty then). Text
+  /// another writer inserts inside a span splits it, so a later change to
+  /// that text does not reach the composition's characters.
+  preedit: Span[];
+  /// The composition end the watch had seen when input made while composing
+  /// last grew the preedit; input made while composing after a later end
+  /// starts a new preedit.
+  preeditEnd: number | null;
+  /// Set while the release applies the lag, so the view's own update does
+  /// not map the caret through the lag it is applying.
+  releasing: boolean;
+}
+
+/// Every change the hub dispatches into a view: already in T, so not the
+/// view's own edit, and not the view's to undo.
+function hubSpec(changes: ChangeSet, extra: Partial<TransactionSpec> = {}): TransactionSpec {
+  return { changes, annotations: [mirrored.of(true), Transaction.addToHistory.of(false)], ...extra };
+}
+
+class Hub implements Mirror {
+  readonly key = `hub-${++hubCount}`;
+  #budget: number;
+  #retired = false;
+  #replica: Replica;
+  readonly #sinks: MirrorSinks;
+  readonly #hold: boolean;
+  /// In registration order, so the last is the latest registered.
+  readonly #members = new Map<EditorView, Member>();
+  /// The view whose selection is the tab's caret: the latest to register or
+  /// gain focus.
+  #owner: Member | null = null;
+  readonly #history = new Compartment();
+  readonly #extension: Extension;
+
+  constructor(replica: Replica, budget: number, sinks: MirrorSinks, hold: boolean) {
+    this.#replica = replica;
+    this.#budget = budget;
+    this.#sinks = sinks;
+    this.#hold = hold;
+    // The plugin goes first, so that when a view is destroyed it leaves, and
+    // drains, before any other plugin is gone that the drain's update reaches.
+    this.#extension = [this.#history.of([]), Prec.highest(ViewPlugin.define((view) => new MirrorPlugin(this, this.join(view))))];
+  }
+
+  get budget(): number {
+    return this.#budget;
+  }
+
+  get retired(): boolean {
+    return this.#retired;
+  }
+
+  text(): string {
+    return replicaText(this.#replica);
+  }
+
+  replica(): Replica {
+    return this.#replica;
+  }
+
+  extension(): Extension {
+    return this.#extension;
+  }
+
+  busy(): boolean {
+    if (this.#retired) return false;
+    for (const m of this.#members.values()) if (this.#busyView(m)) return true;
+    return false;
+  }
+
+  views(): readonly EditorView[] {
+    return [...this.#members.keys()];
+  }
+
+  lagOf(view: EditorView): ChangeSet | null {
+    return this.#members.get(view)?.lag ?? null;
+  }
+
+  applyStep(step: Step<string>): void {
+    if (this.#retired) return;
+    // A whole-text diff would fold two hunks and a preedit kept between
+    // them into one replacement, and a hunk replaced whole would delete and
+    // re-insert a preedit inside it.
+    const change = step.viewChange === null ? null : narrowPerHunk(step.viewChange, this.#replica.state.doc, this.#preedits());
+    this.#replica = step.replica;
+    if (change === null) return;
+    this.#mapPreedits(change);
+    for (const m of this.#members.values()) this.#deliver(m, change);
+    this.#sinks.text(this.text());
+  }
+
+  personWrite(next: string): WriteResult {
+    if (this.#retired) return "refused";
+    const busy = this.busy();
+    const change = textChange(this.text(), next, busy ? this.#preedits() : []);
+    if (change.empty) return "applied";
+    if (!busy) return this.#personEdit(change);
+    // Applied over a preedit, an insert would replay a stale text over the
+    // commit; a deletion is rebased at the commit like any held change.
+    if (!deletesOnly(change)) return "refused";
+    this.#applyPersonChange(change);
+    return "applied";
+  }
+
+  personChange(change: ChangeSet): WriteResult {
+    if (change.length !== this.#replica.state.doc.length) {
+      throw new RangeError(`personChange: a change over ${change.length} characters for a text of ${this.#replica.state.doc.length}`);
+    }
+    if (this.#retired) return "refused";
+    if (change.empty) return "applied";
+    if (!this.busy()) return this.#personEdit(change);
+    // The caller's change says nothing of a preedit, so it may not delete
+    // one: only the composition's own end replaces it.
+    if (!deletesOnly(change) || touches(change, this.#preedits())) return "refused";
+    this.#applyPersonChange(change);
+    return "applied";
+  }
+
+  drainInput(): void {
+    for (const m of [...this.#members.values()]) cmDrainInput(m.view);
+  }
+
+  install(replica: Replica, budget: number): WriteResult {
+    if (this.#retired || this.busy()) return "refused";
+    const change = textChange(this.text(), replicaText(replica));
+    this.#replica = replica;
+    this.#budget = budget;
+    for (const m of this.#members.values()) {
+      m.view.dispatch(hubSpec(change, { effects: this.#history.reconfigure(freshHistory(m.view)) }));
+    }
+    this.#sinks.text(this.text());
+    return "applied";
+  }
+
+  retire(): void {
+    this.#retired = true;
+    for (const m of this.#members.values()) this.#drop(m);
+  }
+
+  /// Registers a view as its plugin is built; the newest view owns the
+  /// caret. A view seeded from a text other than T lags behind it from the
+  /// start and catches up at its release, so its edits still land in T's
+  /// coordinates.
+  join(view: EditorView): Member {
+    const m: Member = { view, lag: null, watch: newInputWatch(), tick: null, frames: null, preedit: [], preeditEnd: null, releasing: false };
+    this.#members.set(view, m);
+    this.#owner = m;
+    const seeded = view.state.doc.toString();
+    if (!this.#retired && seeded !== this.text()) {
+      m.lag = textChange(seeded, this.text());
+      this.#arm(m);
+    }
+    return m;
+  }
+
+  /// Ownership passes to the latest registered view left, with no write:
+  /// its caret is published at its next change. The view first reads what
+  /// its DOM still holds, a commit CodeMirror would read at its next frame
+  /// among it, so that input reaches T before the view goes; a view left
+  /// inside an update reads nothing, as CodeMirror's update has already
+  /// dealt with its DOM.
+  leave(m: Member): void {
+    if (this.#members.get(m.view) === m) cmDrainInput(m.view);
+    this.#drop(m);
+    this.#members.delete(m.view);
+    if (this.#owner === m) this.#owner = [...this.#members.values()].pop() ?? null;
+  }
+
+  viewUpdated(m: Member, u: ViewUpdate): void {
+    if (this.#retired || this.#members.get(m.view) !== m) return;
+    this.#noteComposing(m, Date.now());
+    if (u.focusChanged && m.view.hasFocus) this.#owner = m;
+    let local = false;
+    // One at a time: each transaction's changes start from the document
+    // the one before it left.
+    for (const tr of u.transactions) {
+      if (!tr.docChanged || tr.annotation(mirrored) === true) continue;
+      let change = tr.changes;
+      if (m.lag !== null) {
+        // The edit was made over the view's document; T is that document
+        // with the lag applied, which stays ahead of the edit.
+        const lag = m.lag;
+        change = tr.changes.map(lag);
+        m.lag = lag.map(tr.changes, true);
+      }
+      this.#replica = applyLocalTransaction(this.#replica, change).replica;
+      this.#mapPreedits(change);
+      if (m.view.composing || tr.isUserEvent("input.type.compose")) notePreedit(m, change);
+      for (const other of this.#members.values()) if (other !== m) this.#deliver(other, change);
+      local = true;
+    }
+    if (local) this.#sinks.text(this.text());
+    if ((u.docChanged || u.selectionSet) && this.#owner === m && !m.releasing) this.#publishCaret(m);
+  }
+
+  /// A person's change while no view is busy.
+  #personEdit(change: ChangeSet): WriteResult {
+    // An ordinary edit of the owner view, in its history like typing; its
+    // update carries the change to the replica and the other views.
+    if (this.#owner !== null) this.#owner.view.dispatch({ changes: change });
+    else this.#applyPersonChange(change);
+    return "applied";
+  }
+
+  #applyPersonChange(change: ChangeSet): void {
+    this.#replica = applyLocalTransaction(this.#replica, change).replica;
+    this.#mapPreedits(change);
+    for (const m of this.#members.values()) this.#deliver(m, change);
+    this.#sinks.text(this.text());
+  }
+
+  /// Every busy view's preedit, in T, each span marked with its view. Each
+  /// view that holds one is read again here, so one that has gone idle
+  /// since (its preedit dropped) is not counted even when `busy()` stopped
+  /// at an earlier view.
+  #preedits(): PreeditSpan[] {
+    const out: PreeditSpan[] = [];
+    for (const m of this.#members.values()) {
+      if (m.preedit.length > 0) this.#busyView(m);
+      for (const s of m.preedit) out.push({ from: s.from, to: s.to, composition: m });
+    }
+    return out;
+  }
+
+  /// Moves every live preedit through a change of T (`mapSpans`).
+  #mapPreedits(change: ChangeSet): void {
+    for (const m of this.#members.values()) if (m.preedit.length > 0) m.preedit = mapSpans(m.preedit, change);
+  }
+
+  /// Sends `change`, in T's coordinates, to one view: at once, or held in
+  /// its lag while it is busy.
+  #deliver(m: Member, change: ChangeSet): void {
+    if (change.empty) return;
+    if (!this.#hold || !this.#busyView(m)) {
+      m.view.dispatch(hubSpec(change));
+      return;
+    }
+    m.lag = m.lag === null ? change : m.lag.compose(change);
+    this.#arm(m);
+    // The caret moves in T with no update of the view to say so.
+    if (this.#owner === m) this.#publishCaret(m);
+  }
+
+  /// Whether the view composes, holds unread input or lags. A view found
+  /// idle has read its composition's end, so its preedit is no longer live.
+  #busyView(m: Member): boolean {
+    this.#noteComposing(m, Date.now());
+    const busy = m.lag !== null || m.view.composing || cmInputPending(m.view, m.watch, Date.now());
+    if (!busy) m.preedit = [];
+    return busy;
+  }
+
+  #noteComposing(m: Member, now: number): void {
+    noteComposing(m.view, m.watch, now);
+    this.#countFrames(m);
+  }
+
+  /// Counts the timed window's frames on the view's own frames, apart from
+  /// any release, so the window closes on an idle hub as on a lagging one.
+  #countFrames(m: Member): void {
+    if (m.frames !== null || !fallbackCounting(m.view, m.watch)) return;
+    m.frames = windowOf(m.view).requestAnimationFrame(() => {
+      m.frames = null;
+      noteFrame(m.watch);
+      if (this.#members.get(m.view) === m) this.#countFrames(m);
+    });
+  }
+
+  #publishCaret(m: Member): void {
+    const sel = m.view.state.selection.main;
+    const inT = m.lag === null ? sel : sel.map(m.lag);
+    this.#sinks.caret(inT.from, inT.to);
+  }
+
+  /// One frame and then a zero timeout: the timeout runs after every frame
+  /// callback, CodeMirror's own frame flush among them, and after the
+  /// microtask in which it reads a composition's end. The release waits
+  /// for the tick; nothing else releases, since a DOM event can arrive
+  /// before CodeMirror has read the input it ends.
+  #arm(m: Member): void {
+    if (m.tick !== null) return;
+    const win = windowOf(m.view);
+    const tick: NonNullable<Member["tick"]> = { frame: null, timer: null };
+    m.tick = tick;
+    tick.frame = win.requestAnimationFrame(() => {
+      tick.frame = null;
+      tick.timer = win.setTimeout(() => {
+        m.tick = null;
+        this.#release(m);
+      }, 0);
+    });
+  }
+
+  #release(m: Member): void {
+    if (this.#retired || this.#members.get(m.view) !== m || m.lag === null) {
+      m.lag = null;
+      return;
+    }
+    const now = Date.now();
+    this.#noteComposing(m, now);
+    const pending = m.view.composing || cmInputPending(m.view, m.watch, now);
+    if (pending) {
+      this.#arm(m);
+      return;
+    }
+    m.releasing = true;
+    try {
+      m.view.dispatch(hubSpec(m.lag));
+    } catch (err) {
+      // The lag stays, so the view still maps to T, and the next frame
+      // tries again.
+      console.error("[chan] mirror: a held change did not apply; retrying", err);
+      this.#arm(m);
+      return;
+    } finally {
+      m.releasing = false;
+    }
+    m.lag = null;
+    if (this.#owner === m) this.#publishCaret(m);
+  }
+
+  #drop(m: Member): void {
+    const win = windowOf(m.view);
+    if (m.tick !== null) {
+      if (m.tick.frame !== null) win.cancelAnimationFrame(m.tick.frame);
+      if (m.tick.timer !== null) win.clearTimeout(m.tick.timer);
+      m.tick = null;
+    }
+    if (m.frames !== null) {
+      win.cancelAnimationFrame(m.frames);
+      m.frames = null;
+    }
+    m.lag = null;
+    m.preedit = [];
+  }
+}
+
+/// Grows a view's preedit by what its own composing transaction inserted,
+/// `change` being that transaction in T, after the preedit was mapped
+/// through it. Input after the end, as a commit CodeMirror reads late,
+/// grows the preedit it ends. Only spans that overlap or touch join: text
+/// between two of them is another writer's.
+function notePreedit(m: Member, change: ChangeSet): void {
+  if (m.view.composing) {
+    if (m.watch.endedAt !== m.preeditEnd) m.preedit = [];
+    m.preeditEnd = m.watch.endedAt;
+  }
+  const spans = [...m.preedit];
+  change.iterChangedRanges((_fromA, _toA, fromB, toB) => {
+    if (toB > fromB) spans.push({ from: fromB, to: toB });
+  });
+  spans.sort((x, y) => x.from - y.from);
+  m.preedit = joinTouching(spans);
+}
+
+/// `spans` (in order, apart from each other) through a change of the text
+/// they lie in: each span less the characters the change deletes, cut at
+/// every hunk inside it, so that what the change inserts there, or at
+/// either edge, falls outside every span. Pieces a deletion brings
+/// together join.
+function mapSpans(spans: readonly Span[], change: ChangeSet): Span[] {
+  const pieces: Span[] = [];
+  for (const s of spans) {
+    let cur = s.from;
+    change.iterChangedRanges((fromA, toA) => {
+      if (fromA >= s.to || toA < cur) return;
+      if (fromA > cur) pieces.push({ from: cur, to: fromA });
+      cur = Math.max(cur, toA);
+    });
+    if (cur < s.to) pieces.push({ from: cur, to: s.to });
+  }
+  // No hunk lies inside a piece, so its characters stay together, after
+  // whatever the change inserts at its start.
+  return joinTouching(pieces.map((p) => {
+    const from = change.mapPos(p.from, 1);
+    return { from, to: from + p.to - p.from };
+  }));
+}
+
+/// `spans`, in order, with those that overlap or touch joined.
+function joinTouching(spans: readonly Span[]): Span[] {
+  const out: Span[] = [];
+  for (const s of spans) {
+    const last = out[out.length - 1];
+    if (last !== undefined && s.from <= last.to) last.to = Math.max(last.to, s.to);
+    else out.push({ from: s.from, to: s.to });
+  }
+  return out;
+}
+
+/// Whether `change` deletes any character of `spans`.
+function touches(change: ChangeSet, spans: readonly Span[]): boolean {
+  let hit = false;
+  change.iterChanges((fromA, toA) => {
+    if (toA > fromA && spans.some((s) => fromA < s.to && toA > s.from)) hit = true;
+  });
+  return hit;
+}
+
+/// The window the view lives in, whose frames its CodeMirror runs on.
+function windowOf(view: EditorView): Window {
+  return view.dom.ownerDocument.defaultView ?? window;
+}
+
+/// A new history init each time: a state reconfigured with the init it
+/// already holds keeps the field as it is, so one shared init would empty
+/// the history only at the first install.
+function freshHistory(view: EditorView): Extension {
+  return view.state.field(historyField, false) === undefined ? [] : historyField.init(() => emptyHistory);
+}
+
+/// The hub's side of one view.
+class MirrorPlugin implements PluginValue {
+  constructor(
+    private readonly hub: Hub,
+    private readonly member: Member,
+  ) {}
+
+  update(u: ViewUpdate): void {
+    this.hub.viewUpdated(this.member, u);
+  }
+
+  destroy(): void {
+    this.hub.leave(this.member);
+  }
+}

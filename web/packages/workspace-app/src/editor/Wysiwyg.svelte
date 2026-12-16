@@ -3,8 +3,8 @@
   // editor-cm6/design.md spec #1; rendered appearance is a pure
   // decoration layer built from @lezer/markdown's syntax tree.
 
-  import { onDestroy, onMount } from "svelte";
-  import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
+  import { onDestroy, onMount, untrack } from "svelte";
+  import { Compartment, EditorState, Prec, type Extension, type StateEffect } from "@codemirror/state";
   import { EditorView, drawSelection, keymap, placeholder } from "@codemirror/view";
   import { history, historyKeymap } from "@codemirror/commands";
   import { editorDefaultKeymap } from "./editorKeymap";
@@ -86,6 +86,7 @@
     toggleCodeBlocks,
     trailingWhitespaceHighlight,
   } from "./tools";
+  import { cmDrainInput } from "../state/replica/cmInput";
 
   let {
     value = $bindable(""),
@@ -98,6 +99,7 @@
     shown = true,
     placeholderText,
     extraExtensions = [],
+    valueSync = true,
     surface = "editor",
     onSubmit,
     onSelectionChange,
@@ -133,6 +135,11 @@
     /// Host-provided CM6 extensions for editor variants that need one-off
     /// keymaps or event handlers while still using the full WYSIWYG stack.
     extraExtensions?: Extension[];
+    /// When false, the editor neither writes `value` on a document change
+    /// nor replaces its document from `value`: an extension in
+    /// `extraExtensions` keeps the document. `value` and `initialCaret` then
+    /// seed the state once, at mount, with nothing dispatched. Default true.
+    valueSync?: boolean;
     /// Hybrid-theme surface this editor's syntax highlight + image/diagram
     /// dark-mode follow. File tabs are the "editor" surface; the Rich Prompt
     /// composer floats over a terminal and passes "terminal" so it matches the
@@ -431,6 +438,23 @@
     if (!view) return false;
     return removeTrailingWhitespace(view);
   }
+  /// Has the view read, now, the DOM input CodeMirror still holds: on
+  /// Android a composition's commit waits for the next frame. The host calls
+  /// it before a move of the tab, whose copy must hold that input. It reads
+  /// untracked, so an effect that drains does not come to follow the text
+  /// and caret the read writes.
+  export function drainInput(): void {
+    const v = view;
+    if (v) untrack(() => cmDrainInput(v));
+  }
+  /// Every view update throws away the DOM input CodeMirror has not read
+  /// yet, so a reconfigure, which nothing typed asked for, has the view read
+  /// it first.
+  function reconfigure(effects: StateEffect<unknown> | readonly StateEffect<unknown>[]): void {
+    if (!view) return;
+    drainInput();
+    view.dispatch({ effects });
+  }
   export function toggleCodeBlocksInEditor(): boolean {
     if (!view) return false;
     return toggleCodeBlocks(view);
@@ -568,6 +592,7 @@
     if (!host) return;
     const state = EditorState.create({
       doc: value,
+      selection: valueSync ? undefined : seedSelection(value),
       extensions: [
         history(),
         keymap.of([...editorDefaultKeymap, ...historyKeymap]),
@@ -645,7 +670,7 @@
         writeSideCompartment.of(writeSideExtensions(readonly)),
         editableCompartment.of(EditorView.editable.of(!readonly)),
         EditorView.updateListener.of((u) => {
-          sync.onDocChanged(u, (s) => (value = s));
+          if (valueSync) sync.onDocChanged(u, (s) => (value = s));
           if (u.docChanged || u.selectionSet) {
             onSelectionChange?.();
           }
@@ -778,9 +803,14 @@
         ),
       ],
     });
-    view = new EditorView({ state, parent: host });
+    view = new EditorView({
+      state,
+      parent: host,
+      // A seeded state already holds its caret, so the view opens on it.
+      scrollTo: valueSync ? undefined : EditorView.scrollIntoView(state.selection.main.head, { y: "center" }),
+    });
     overlayLifetime = new EditorOverlayLifetime(view.dom, () => shown);
-    view.dispatch({ selection: { anchor: 0 } });
+    if (valueSync) view.dispatch({ selection: { anchor: 0 } });
     if (autoFocus) view.focus();
     // Force a viewport re-measure after mount. The editor frequently
     // mounts while the pane is still animating in (Hybrid Nav exit,
@@ -788,7 +818,7 @@
     // runs against a zero-size or hidden host. Without this, image
     // decorations skip rendering until the user pokes the cursor.
     view.requestMeasure();
-    maybeRestoreCaret();
+    if (valueSync) maybeRestoreCaret();
     // Unconditional deferred focus so brand-new docs (no persisted
     // caret) also re-claim focus once content has streamed in. The
     // mount-time view.focus() above runs while the doc is still
@@ -800,6 +830,14 @@
       focusNextFrame();
     }
   });
+
+  /// The first selection of a state seeded from `text`: `initialCaret`
+  /// clamped to the document, where a CRLF is one line break.
+  function seedSelection(text: string): { anchor: number; head: number } {
+    const lim = text.replace(/\r\n?/g, "\n").length;
+    const at = initialCaret ?? { from: 0, to: 0 };
+    return { anchor: Math.min(Math.max(0, at.from), lim), head: Math.min(Math.max(0, at.to), lim) };
+  }
 
   /// Apply `initialCaret` once we have a doc to land it in. Idempotent;
   /// the `caretRestored` flag prevents a later content swap (autosave
@@ -817,9 +855,13 @@
     const target = caretPending ?? { from: 0, to: 0 };
     const from = Math.min(Math.max(0, target.from), lim);
     const to = Math.min(Math.max(0, target.to), lim);
+    // A mount's first caret goes to the middle of the view, as a seeded
+    // mount's does. The least scroll that shows it would put a caret below
+    // the first screen on the bottom edge, where a line above that grows
+    // once the text has drawn pushes it out of view.
     view.dispatch({
       selection: { anchor: from, head: to },
-      effects: EditorView.scrollIntoView(from, { y: "nearest" }),
+      effects: EditorView.scrollIntoView(from, { y: "center" }),
     });
     caretRestored = true;
     caretPending = null;
@@ -838,6 +880,9 @@
   onDestroy(() => {
     for (const handle of focusFrames) cancelAnimationFrame(handle);
     focusFrames.clear();
+    // What the view has not read yet reaches the tab before the view goes,
+    // and before a bubble's dismissal updates it.
+    drainInput();
     if (activeBubble) activeBubble.dismiss();
     overlayLifetime?.destroy();
     view?.destroy();
@@ -852,6 +897,7 @@
   });
 
   $effect(() => {
+    if (!valueSync) return;
     const before = view?.state.doc.toString();
     sync.applyExternal(view, value, { focus: autoFocus });
     // Only (re)place the caret when an EXTERNAL value change actually
@@ -866,34 +912,31 @@
 
   $effect(() => {
     if (!view) return;
+    drainInput();
     theme.reconfigure(view, effectiveHybridSurfaceTheme(surface));
   });
 
   $effect(() => {
     if (!view) return;
-    view.dispatch({
-      effects: trailingWhitespace.reconfigure(
+    reconfigure(
+      trailingWhitespace.reconfigure(
         highlightTrailingWhitespace ? trailingWhitespaceHighlight() : [],
       ),
-    });
+    );
   });
 
   // Reconfigure editability when the readonly prop flips. Runs in its
-  // own effect so theme reconfigs don't bundle with it.
+  // own effect so theme reconfigs don't bundle with it. A tab that starts
+  // loading turns read-only here, possibly in the frame between an IME's
+  // commit and CodeMirror's read of it.
   $effect(() => {
     if (!view) return;
-    view.dispatch({
-      effects: editableCompartment.reconfigure(
-        EditorView.editable.of(!readonly),
-      ),
-    });
+    reconfigure(editableCompartment.reconfigure(EditorView.editable.of(!readonly)));
   });
 
   $effect(() => {
     if (!view) return;
-    view.dispatch({
-      effects: extraExtensionsCompartment.reconfigure(extraExtensions),
-    });
+    reconfigure(extraExtensionsCompartment.reconfigure(extraExtensions));
   });
 
   /// Build the write-side extension bundle. Inline edit bubbles
@@ -949,11 +992,11 @@
     if (!view) return;
     // Also dismiss any open bubble at the moment of the flip; a
     // stale handle held across a reconfigure can't be dismissed
-    // through the keymap anymore.
+    // through the keymap anymore. The dismissal updates the view, so
+    // the view reads its pending input first.
+    drainInput();
     closeActiveBubble();
-    view.dispatch({
-      effects: writeSideCompartment.reconfigure(writeSideExtensions(readonly)),
-    });
+    reconfigure(writeSideCompartment.reconfigure(writeSideExtensions(readonly)));
   });
 
   /// Scroll to a zero-based source line selected in the outline.

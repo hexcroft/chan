@@ -31,7 +31,7 @@ import {
   renderedCaretForSourceCaret,
   sourceCaretForRenderedCaret,
 } from "../editor/caret_mapping";
-import { stripTrailingWhitespaceText } from "../editor/tools";
+import { stripTrailingWhitespaceText, trailingWhitespaceChange } from "../editor/tools";
 import { parseSlidesSpec } from "../editor/slides";
 import { forgetLinkKinds } from "../editor/widgets/wikilink";
 import { dirsAbove } from "../graph/indexingSpine";
@@ -73,6 +73,15 @@ import { isDraftPath } from "./workspace.svelte";
 import { decidingStale, DraftGoneError, draftGone, noteDraftBorn, onDraftsListed, refreshDrafts } from "./drafts.svelte";
 import { reportUncertainOutcome } from "./mutationReport";
 import { flushPendingBufferWrites, readEditorBuffer } from "./editorBuffer";
+import {
+  configureTabDocs,
+  hubFor,
+  installTabDoc,
+  reapTabDocs,
+  reinstallTabDoc,
+  replicaBudget,
+  retireTabDoc,
+} from "./tabDocs.svelte";
 import {
   clearCaretsUnder,
   readCaret,
@@ -3837,6 +3846,12 @@ const tabLoadControllers = new Map<string, AbortController>();
 /// file; its `error` replaces the editor until a complete load gives it a
 /// buffer to show.
 const tabLoadFailures = new Set<string>();
+/// The open of a new tab whose caret still waits for its read to end, by
+/// tab id (`landAtTopAfterLoad`). A caret command for the tab in
+/// the meantime, from another open of it or any other caller, takes the
+/// claim away: the newest request decides the caret, whichever finishes
+/// last.
+const openCaretClaims = new Map<string, symbol>();
 /// The file a running re-open by a pick reads, by tab id: what ends that
 /// load names it, where the tab's own path says nothing of it.
 const tabLoadReopens = new Map<string, string>();
@@ -4009,6 +4024,9 @@ async function loadTabContent(
   // The text the load was asked over: the tab's when the load began, or the
   // earlier text its caller names.
   let began: string | undefined;
+  // Whether a view of the tab's hub was still composing, or held input it
+  // could not read, as the load began.
+  let typing = false;
   // What the status line calls this load.
   const verb = reopen ? "Re-open" : "Reload";
   // Set once this load has ended, whichever way. A transport that ignores
@@ -4042,8 +4060,22 @@ async function loadTabContent(
       if (!isExcalidraw(start.path)) releaseDocSessionForTab(tabId, true);
       kept = holdsBuffer(start);
       began = askedOver ?? start.content;
-      start.loading = true;
-      start.loadProgress = { loadedBytes: 0, totalBytes: null };
+      // The read-only state the load starts updates the hub's views, which
+      // throws away the input CodeMirror has not read yet (on Android a
+      // composition's commit waits for the next frame), so the views read it
+      // first. What they read came after the load was asked for, over the
+      // text before it, so the install keeps it as text typed during the
+      // read. Input still in progress after that (a view composing, or one
+      // that could not read) leaves the tab writable under it: the load
+      // reads, and ends as a busy hub ends an install, "edited" with
+      // nothing installed.
+      const hub = hubFor(tabId);
+      hub?.drainInput();
+      typing = hub?.busy() === true;
+      if (!typing) {
+        start.loading = true;
+        start.loadProgress = { loadedBytes: 0, totalBytes: null };
+      }
       start.error = null;
     }
     progressed();
@@ -4059,7 +4091,7 @@ async function loadTabContent(
           return;
         }
         progressed();
-        t.loadProgress = {
+        if (!typing) t.loadProgress = {
           loadedBytes: 0,
           totalBytes: meta.size ?? null,
         };
@@ -4071,34 +4103,46 @@ async function loadTabContent(
           return;
         }
         progressed();
-        t.loadProgress = progress;
+        if (!typing) t.loadProgress = progress;
       },
     }))]);
     const t = live();
     if (!t) return "ended";
-    if (began !== undefined && t.content !== began && t.content !== t.saved) {
-      // Text past the tab's base reached it while the read ran. It descends
-      // from that base, not from the read, so nothing is installed: the tab
-      // keeps its text and base, the banner says the file changed where the
-      // read found other text, and the next save meets that file as a write
-      // or a conflict. A re-open read another file than the tab's, which
-      // says nothing of the tab's own. A save asked for during the read
-      // ("file is still loading") left nothing to say once it ends.
+    // Text past the tab's base reached it while the read ran. It descends
+    // from that base, not from the read, so nothing is installed: the tab
+    // keeps its text and base, the banner says the file changed where the
+    // read found other text, and the next save meets that file as a write or
+    // a conflict. A re-open read another file than the tab's, which says
+    // nothing of the tab's own. A save asked for during the read ("file is
+    // still loading") left nothing to say once it ends.
+    const editedWhileReading = (): "edited" => {
       if (!reopen && r.content !== t.saved) t.externalChange = true;
       t.error = null;
       notify(`${verb} of ${path} was not applied: the tab was edited while it read. The tab keeps its text.`);
       return "edited";
-    }
+    };
+    if (began !== undefined && t.content !== began && t.content !== t.saved) return editedWhileReading();
     if (!reopen && !replacesOnlyCopy && t.fileMissing !== null && holdsOnlyCopyText(t) && r.content !== t.content) {
       fileBackUnderText(t, path);
       return "kept";
     }
+    // A load that began over input in progress was never the tab's to take,
+    // however that input has ended since.
+    if (typing) return editedWhileReading();
     if (reopen) {
+      // A re-open moves the tab only together with an install.
+      if (hubFor(t.id)?.busy()) return editedWhileReading();
       t.path = path;
       t.fileKind = reopen.fileKind;
       t.mode = reopen.mode;
     }
-    t.content = r.content;
+    // Decided on the path and mode the tab now has. A hub whose view still
+    // composes, or holds input CodeMirror has not read, takes no install: the
+    // text in progress is the person's, as text typed during the read is.
+    const doc = installTabDoc(t, r);
+    if (doc === "busy") return editedWhileReading();
+    // A hub created or reseeded here wrote the text through its sink.
+    if (doc !== "created" && doc !== "reseeded") t.content = r.content;
     t.saved = r.content;
     t.openedEmpty = r.content === "";
     t.savedMtime = r.mtime ?? null;
@@ -4356,10 +4400,16 @@ export async function openInPane(
     codeBlocksCollapsed: false,
   };
   // A brand-new tab mounts its editor fresh, so `initialCaret` (seeded from
-  // `caret`) lands the position with no imperative command needed. landAtTop
-  // forces top, overriding any restored position.
+  // `caret`) lands the position with no imperative command needed, and the
+  // editor opens with it in the middle of the view. landAtTop forces top,
+  // overriding any restored position; an implicit open (a link, Search, a
+  // reopen of a closed file) lands the file's remembered caret.
   if (opts.landAtTop) newTab.caret = { from: 0, to: 0 };
   else if (opts.initialSelection) newTab.caret = { ...opts.initialSelection };
+  else {
+    const saved = readCaret(path);
+    if (saved) newTab.caret = saved;
+  }
   tabs.push(newTab);
   placeCreatedTab(p, side, newTab.id, opts.focus);
   // Pull keyboard focus to the just-opened editor: making it the active tab
@@ -4367,10 +4417,12 @@ export async function openInPane(
   // ref on a focus pulse, and the prior terminal keeps DOM focus).
   // This is the `cs open {path}` path too (handleWindowCommand -> openInPane).
   if (opts.focus !== false) bumpTabFocusPulse();
+  const caretClaim = Symbol(newTab.id);
+  openCaretClaims.set(newTab.id, caretClaim);
   await loadTabContent(newTab.id, path);
   // A deck moved from another window keeps the Outline it had there.
   if (opts.outlineOpen === undefined) maybeAutoOpenSlidesOutline(paneId, newTab.id);
-  restoreSavedCaretAfterLoad(paneId, newTab.id, path, opts);
+  landAtTopAfterLoad(paneId, newTab.id, opts, caretClaim);
 }
 
 /// A freshly opened slides file auto-opens the Outline once. Slide-ness is
@@ -4396,41 +4448,33 @@ function maybeAutoOpenSlidesOutline(paneId: string, tabId: string): void {
   setTabOutlineOpen(t, true);
 }
 
-/// Once a fresh open finishes streaming, settle the caret and pull focus into
-/// the editor:
-///   - an explicit top-open (landAtTop, e.g. `cs open <file>`) issues a caret
-///     command at the document start so the editor re-claims focus once the
-///     content lands. An empty new file otherwise never grabs focus: the
-///     editor's own caret-restore bails on a zero-length doc.
-///   - an implicit open (a link / mention / reopen of a closed file) lands the
-///     per-file SAVED caret, and only while the caret is still parked at top,
-///     so it never overrides a caret the user moved while the file streamed in.
-///   - an open-at-selection (initialSelection) set its caret at open time and
-///     is skipped here.
-/// Running AFTER the load lands on the FULL doc (the large-file park), never
-/// clamped to a partial stream.
-function restoreSavedCaretAfterLoad(
+/// Once a fresh explicit top-open (landAtTop, e.g. `cs open <file>`) finishes
+/// streaming, issue a caret command at the document start so the editor
+/// re-claims focus once the content lands. An empty new file otherwise never
+/// grabs focus: the editor's own caret-restore bails on a zero-length doc.
+/// Nothing lands once a caret command was sent to the tab while the file read
+/// (`openCaretClaims`), as another open of the tab at a selection sends one:
+/// that request is newer than this open's.
+///
+/// Any other open set its caret at open time (an open-at-selection's, or the
+/// file's remembered caret), so the editor mounts on it and opens with it in
+/// the middle of the view. A command here would move a mounted editor's
+/// caret and scroll it only as far as the edge of the view.
+function landAtTopAfterLoad(
   paneId: string,
   tabId: string,
-  path: string,
   opts: OpenFileOptions,
+  claim: symbol,
 ): void {
-  if (opts.initialSelection) return;
+  if (openCaretClaims.get(tabId) !== claim) return;
+  openCaretClaims.delete(tabId);
+  if (!opts.landAtTop) return;
   const node = layout.nodes[paneId];
   if (!node || node.kind !== "leaf") return;
   const found = findTabInPane(node, tabId);
   const t = found?.tab.kind === "file" ? found.tab : undefined;
   if (!t || t.error || t.fileMissing) return;
-  // Explicit top-open: re-claim focus at the doc start regardless of any
-  // saved caret (so this never consults readCaret).
-  if (opts.landAtTop) {
-    issueCaretCommand(t, 0, 0);
-    return;
-  }
-  const saved = readCaret(path);
-  if (!saved) return;
-  if (t.caret && (t.caret.from !== 0 || t.caret.to !== 0)) return;
-  issueCaretCommand(t, saved.from, saved.to);
+  issueCaretCommand(t, 0, 0);
 }
 
 export function openInActivePane(
@@ -4694,6 +4738,18 @@ function dropTabsById(ids: ReadonlySet<string>, detachSessions = false): void {
     }
     if (found.tab.kind === "file") draftLetsGoOfClosedFileTab(id);
   }
+  reapTabDocs(liveFileTabIds());
+}
+
+/// The ids of the file tabs the layout holds: a tab's hub lives exactly as
+/// long as its id is one of them.
+function liveFileTabIds(): Set<string> {
+  const ids = new Set<string>();
+  for (const node of Object.values(layout.nodes)) {
+    if (node.kind !== "leaf") continue;
+    for (const t of allPaneTabs(node)) if (t.kind === "file") ids.add(t.id);
+  }
+  return ids;
 }
 
 export function closeTab(
@@ -4820,6 +4876,7 @@ async function closeTabOnce(
     );
   }
   if (now.tab.kind === "file") draftLetsGoOfClosedFileTab(tabId);
+  reapTabDocs(liveFileTabIds());
   // Do NOT auto-collapse an empty Hybrid pane. Closing the last tab
   // should leave the pane in place rendering the empty landing so the
   // Hybrid structure survives a transient empty state. Use the explicit
@@ -5391,6 +5448,8 @@ export async function saveGoneDraftAsNewDraft(tabId: string): Promise<boolean> {
       endLoadKeepingText(live, `Reload of ${tabLabel(live)} ended: its text was saved as the new draft ${made.name}.`);
     }
     const pathKind = classifyPath(made.path);
+    // A draft's text is never a hub's.
+    retireTabDoc(live.id);
     live.path = made.path;
     live.fileKind = pathKind === "document" || pathKind === "text" ? pathKind : "document";
     if (!isModeValidForPath(live.mode, live.path, live.fileKind)) {
@@ -6899,7 +6958,11 @@ export function flipHybrid(paneId: string): void {
 }
 
 export function setMode(tab: Tab, mode: Mode): void {
-  if (tab.kind === "file") tab.mode = mode;
+  if (tab.kind !== "file") return;
+  // A hub's tab is a text tab until a load says otherwise: a board would
+  // hold the scene apart from the hub's text.
+  if (mode === "canvas" && hubFor(tab.id) !== undefined) return;
+  tab.mode = mode;
 }
 
 /// Flip the active pane's file tab between source and its rendered surface
@@ -6922,8 +6985,10 @@ export function toggleActiveFileTabMode(): void {
   const next = tab.mode === "source" ? rendered : "source";
   // Caret remapping only applies to the markdown<->wysiwyg pair; pretty
   // (JSON) and table (CSV) reflow the text wholesale, so there is no
-  // offset correspondence to preserve.
-  if (tab.caret && rendered === "wysiwyg") {
+  // offset correspondence to preserve. A Wysiwyg tab renamed to a path whose
+  // rendered surface is another still leaves Wysiwyg here, so its rendered
+  // caret is mapped too.
+  if (tab.caret && (rendered === "wysiwyg" || tab.mode === "wysiwyg")) {
     const mapped =
       next === "wysiwyg"
         ? renderedCaretForSourceCaret(tab.content, tab.caret)
@@ -6940,9 +7005,9 @@ export function toggleActiveFileTabMode(): void {
 export function setTabCaret(tab: FileTab, from: number, to: number): void {
   tab.caret = { from, to };
   // Persist the caret per file (debounced) so a later reopen lands here.
-  // Skip while the file is still streaming: the editor parks at {0,0} during
-  // load, and recording that would clobber the saved offset before the
-  // post-load restore reads it back.
+  // Skip while the file is still streaming: an editor mounted before its
+  // text parks at {0,0}, and recording that would replace the file's
+  // remembered caret with its start.
   if (!tab.loading) recordCaret(tab.path, from, to);
 }
 /// Imperatively command a mounted editor to (re)place its caret. A
@@ -6951,8 +7016,10 @@ export function setTabCaret(tab: FileTab, from: number, to: number): void {
 /// prop. Setting a fresh object here re-fires the FileEditorTab effect that
 /// calls the editor's `resetCaret`, even when the position repeats. Sets
 /// `caret` too so the position survives a later remount; the command itself is
-/// transient and never serialized.
+/// transient and never serialized. It is the tab's newest caret request, so an
+/// open still reading the tab's file leaves the caret to it.
 export function issueCaretCommand(tab: FileTab, from: number, to: number): void {
+  openCaretClaims.delete(tab.id);
   tab.caret = { from, to };
   tab.caretCommand = { from, to };
 }
@@ -7013,14 +7080,43 @@ export function setTabContent(tab: FileTab, content: string): void {
 }
 /// The person's own edit of the tab's whole text made outside its editor: a
 /// command over the text ("Remove trailing whitespace"), a recovery copy's
-/// Restore. It reaches the editor as text applied from outside, which the
-/// count of the person's edits leaves out (`noteLocalEdit`), so it is
-/// counted here, and a Reload answered after it replaces none of it.
-export function setTabContentByPerson(tab: FileTab, content: string): void {
-  if (content === tab.content) return;
+/// Restore, a table cell. It reaches the editor as text applied from outside,
+/// which the count of the person's edits leaves out (`noteLocalEdit`), so it
+/// is counted here, and a Reload answered after it replaces none of it.
+///
+/// A tab a hub holds takes it through the hub instead, with its line ends
+/// made "\n" as an editor makes them; such a tab has no live session, whose
+/// judgment is all the count is for. "refused" means the hub turned it down,
+/// since it inserts text while a view composes: nothing changed, and the
+/// caller keeps what it would have replaced.
+export function setTabContentByPerson(tab: FileTab, content: string): "applied" | "refused" {
+  const hub = hubFor(tab.id);
+  if (hub !== undefined) return hub.personWrite(content.replace(/\r\n?/g, "\n"));
+  if (content === tab.content) return "applied";
   noteLocalEdit(tab.id);
   setTabContent(tab, content);
+  return "applied";
 }
+
+/// The person's strip of the tab's trailing whitespace (Remove trailing
+/// whitespace). A tab a hub holds takes it as the person's change of exactly
+/// the runs the strip deletes, built over the hub's text, so a live preedit
+/// beside them stays: a whole-text write would be a diff the hub can refuse
+/// whole while a view composes. "refused" means the strip would delete a
+/// character of a live preedit, and nothing changed. A legacy tab takes the
+/// stripped text as the person's whole-text write.
+export function stripTabTrailingWhitespace(tab: FileTab): "applied" | "refused" {
+  const hub = hubFor(tab.id);
+  if (hub !== undefined) return hub.personChange(trailingWhitespaceChange(hub.text()));
+  return setTabContentByPerson(tab, stripTrailingWhitespaceText(tab.content));
+}
+
+// The hub registry writes a tab through these, and finds it by id first.
+configureTabDocs({
+  liveTab: (id) => liveFileTabById(id) ?? undefined,
+  setContent: setTabContent,
+  setCaret: setTabCaret,
+});
 
 /// The draft file a terminal's Rich Prompt composer edits, recorded when the
 /// composer creates it.
@@ -7358,17 +7454,31 @@ function adoptConflictResolution(tab: FileTab, response: FileResponse, took: Res
   // A write sent over the buffer that goes is not this buffer's
   // (`holdsWhatWasSentOver`).
   const installs = took === "disk" || (!sessionTook && (live.content === live.saved || live.content === response.content));
-  if (installs) tabBufferReplacements.set(live.id, (tabBufferReplacements.get(live.id) ?? 0) + 1);
+  // A hub whose view still composes, or holds input CodeMirror has not read,
+  // takes no answer: the tab keeps its text, base and tokens, as a tab edited
+  // while a Reload read does, and the banner says the file holds other text.
+  // The conflict has ended all the same, so its fields above stand.
+  const hub = hubFor(live.id);
+  const busy = !sessionTook && installs && hub?.busy() === true;
+  if (installs && !busy) tabBufferReplacements.set(live.id, (tabBufferReplacements.get(live.id) ?? 0) + 1);
   if (sessionTook) {
     if (took === "disk") live.openedEmpty = response.content === "";
+  } else if (busy) {
+    if (response.content !== live.saved) live.externalChange = true;
+    notify(`${took === "disk" ? "Reload" : "Overwrite"} of ${live.path} was not applied: the tab was being edited. The tab keeps its text.`);
   } else if (installs) {
-    live.content = response.content;
+    if (hub === undefined) live.content = response.content;
     live.saved = response.content;
     live.openedEmpty = response.content === "";
     live.savedMtime = response.mtime ?? null;
     live.savedMtimeNs = response.mtime_ns ?? null;
     live.authorityVersion = response.authority_version ?? null;
     live.authorityEpoch = response.authority_epoch ?? null;
+    // The hub takes the text over the tokens just written, or lets the tab
+    // go where the text may not have one.
+    if (hub !== undefined && reinstallTabDoc(live, response.content, replicaBudget(response.max_editable_bytes) ?? hub.budget) === "retired") {
+      live.content = response.content;
+    }
     live.refusedUnwritten = false;
     live.unresolvedLivePush = false;
     endUnsavedMark(live, "chosen");
@@ -8323,9 +8433,13 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
   const path = live.path;
   const sourceContent = live.content;
   const stripOnSave = editorToolsPrefs.stripTrailingWhitespaceOnSave;
-  const content = stripOnSave
-    ? stripTrailingWhitespaceText(sourceContent)
-    : sourceContent;
+  // The write sends the stripped text. A hub's tab keeps the strip staged
+  // until the write lands (`stripOver`): a write that fails changes nothing
+  // in the hub or the tab. A legacy tab takes the stripped text once the
+  // write lands.
+  const stripHub = stripOnSave ? hubFor(live.id) : undefined;
+  const stripOver = stripHub?.text();
+  const content = stripOnSave ? stripTrailingWhitespaceText(stripOver ?? sourceContent) : sourceContent;
   const expectedMtimeNs = live.savedMtimeNs ?? null;
   const expectedMtime = live.savedMtime;
   const authorityVersion = live.authorityVersion ?? null;
@@ -8447,10 +8561,23 @@ async function performSaveOnce(t: FileTab): Promise<SaveHold> {
       );
       return null;
     }
-    if (stripOnSave && content !== sourceContent && done.content === sourceContent) {
+    // A tab that took a hub while the write was out is written only through
+    // it, so it keeps its text and reads unsaved.
+    if (stripOnSave && stripHub === undefined && content !== sourceContent && done.content === sourceContent && hubFor(done.id) === undefined) {
       done.content = content;
     }
     done.saved = content;
+    // The staged strip, the person's change of exactly the runs it deletes,
+    // lands while the hub still holds the text it was built over: through the
+    // view that owns the caret, in its history, or, while a view is busy,
+    // held for that view like any change from elsewhere, out of its history.
+    // A hub whose text moved on, or that refuses the strip (it would delete a
+    // character of a live preedit, or the hub has retired), keeps its text,
+    // which then differs from the stripped text the file holds: the tab reads
+    // dirty, and its next save strips again.
+    if (stripHub !== undefined && stripOver !== undefined && stripHub.text() === stripOver) {
+      stripHub.personChange(trailingWhitespaceChange(stripOver));
+    }
     done.savedMtime = r.mtime ?? null;
     done.savedMtimeNs = r.mtime_ns ?? null;
     done.authorityVersion = r.authority_version ?? null;
@@ -8720,6 +8847,9 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       if (sib.loading) continue;
       // Honor an unsaved buffer in the sibling; don't clobber.
       if (holdsUnsavedText(sib)) continue;
+      // Nor text a hub's view is still composing or has not read yet.
+      const hub = hubFor(sib.id);
+      if (hub?.busy()) continue;
       // A sibling whose file was gone holds text that may be its only copy.
       // Where this save wrote other text, the file is back under that text:
       // the sibling keeps it, no longer missing the file and marked unsaved
@@ -8740,8 +8870,9 @@ function mirrorToSiblings(path: string, content: string, originId: string): void
       // where it would be an edit of that tab's to send. A drawing keeps
       // the rule above alone.
       if (!isExcalidraw(sib.path) && isDocSavePaused(sib)) continue;
-      sib.content = content;
       sib.saved = content;
+      // A save's answer names no cap, so the hub's own stands.
+      if (hub === undefined || reinstallTabDoc(sib, content, hub.budget) === "retired") sib.content = content;
       sib.error = null;
       sib.fileMissing = null;
     }
@@ -10311,6 +10442,7 @@ export async function restoreLayout(
 
   layout.rootId = build(s);
   layout.activePaneId = activePaneId ?? firstLeafId(layout.rootId);
+  reapTabDocs(liveFileTabIds());
 
   // Load all tab contents in parallel; failures land in tab.error.
   await Promise.all(
@@ -10389,6 +10521,9 @@ export function reconcileLayout(remote: SerNode): ReconcileResult {
       }
     }
   }
+  // Only once the tree is whole: during the walk a parked tab, or one matched
+  // into another pane, is out of the layout for a moment and keeps its hub.
+  reapTabDocs(liveFileTabIds());
   // Load content for created file tabs; failures land in tab.error.
   for (const t of ctx.toLoad) {
     void loadTabContent(t.tabId, t.path);

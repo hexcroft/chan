@@ -26,6 +26,10 @@ export function parentOf(path: string): string {
   return i < 0 ? "" : path.slice(0, i);
 }
 
+/// The server's text write limit, which every read names as the cap on
+/// editable text: the demo stands in for the server, so it names the same.
+export const DEMO_MAX_EDITABLE_BYTES = 2 * 1024 * 1024;
+
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
@@ -120,6 +124,7 @@ export class MockWorkspaceStore {
       authority_version: null,
       disk_conflicted: false,
       writable: true,
+      max_editable_bytes: DEMO_MAX_EDITABLE_BYTES,
     };
   }
 

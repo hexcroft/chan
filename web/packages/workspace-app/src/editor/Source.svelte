@@ -8,8 +8,8 @@
   //   - theme: app theme flips (light <-> dark).
   //   - language: syntax-highlight toggle + per-tab path change.
 
-  import { onDestroy, onMount } from "svelte";
-  import { Compartment, EditorState, type Extension, Prec } from "@codemirror/state";
+  import { onDestroy, onMount, untrack } from "svelte";
+  import { Compartment, EditorState, type Extension, Prec, type StateEffect } from "@codemirror/state";
   import { EditorView, keymap, lineNumbers, placeholder } from "@codemirror/view";
   import {
     history,
@@ -36,6 +36,7 @@
   import { rightClickNoSelect } from "./right_click_no_select";
   import * as clip from "./clipboard";
   import { externalUrlAtCoords as resolveExternalUrlAtCoords } from "./external_links";
+  import { cmDrainInput } from "../state/replica/cmInput";
 
   // Editor density follows the user's line_spacing pref. Same hook
   // the Wysiwyg side uses, exposed here as a `data-density` attribute
@@ -58,6 +59,7 @@
     mayTakeFocus = () => autoFocus,
     placeholderText,
     extraExtensions = [],
+    valueSync = true,
     onCaretChange,
     onSubmit,
     surface = "editor",
@@ -91,6 +93,11 @@
     /// Mirrors the same prop on `Wysiwyg.svelte` so hosts can wire both
     /// editors identically.
     extraExtensions?: Extension[];
+    /// When false, the editor neither writes `value` on a document change
+    /// nor replaces its document from `value`: an extension in
+    /// `extraExtensions` keeps the document. `value` and `initialCaret` then
+    /// seed the state once, at mount, with nothing dispatched. Default true.
+    valueSync?: boolean;
     onCaretChange?: (from: number, to: number) => void;
     /// Chat-style send chord. When wired, plain Enter calls this
     /// (Shift+Enter still inserts a newline via CM6 default). The
@@ -239,6 +246,25 @@
     }
   }
 
+  /// Has the view read, now, the DOM input CodeMirror still holds: on
+  /// Android a composition's commit waits for the next frame. The host calls
+  /// it before a move of the tab, whose copy must hold that input. It reads
+  /// untracked, so an effect that drains does not come to follow the text
+  /// and caret the read writes.
+  export function drainInput(): void {
+    const v = view;
+    if (v) untrack(() => cmDrainInput(v));
+  }
+
+  /// Every view update throws away the DOM input CodeMirror has not read
+  /// yet, so a reconfigure, which nothing typed asked for, has the view read
+  /// it first.
+  function reconfigure(effects: StateEffect<unknown> | readonly StateEffect<unknown>[]): void {
+    if (!view) return;
+    drainInput();
+    view.dispatch({ effects });
+  }
+
   export function removeTrailingWhitespaceInEditor(): boolean {
     if (!view) return false;
     return removeTrailingWhitespace(view);
@@ -279,6 +305,7 @@
     lastLanguageKey = initialKey;
     const state = EditorState.create({
       doc: value,
+      selection: valueSync ? undefined : seedSelection(value),
       extensions: [
         lineNumbers(),
         history(),
@@ -320,7 +347,7 @@
         findField,
         rightClickNoSelect(),
         EditorView.updateListener.of((u) => {
-          sync.onDocChanged(u, (s) => (value = s));
+          if (valueSync) sync.onDocChanged(u, (s) => (value = s));
           if (u.selectionSet && onCaretChange) {
             const sel = u.state.selection.main;
             onCaretChange(sel.from, sel.to);
@@ -328,14 +355,19 @@
         }),
       ],
     });
-    view = new EditorView({ state, parent: host });
+    view = new EditorView({
+      state,
+      parent: host,
+      // A seeded state already holds its caret, so the view opens on it.
+      scrollTo: valueSync ? undefined : EditorView.scrollIntoView(state.selection.main.head, { y: "center" }),
+    });
     // Drop cursor at start of doc and focus so the editor is ready to
     // type immediately after opening / switching tabs. The restore
     // pass (below) will move it again once the persisted caret is
     // available and the doc is non-empty.
-    view.dispatch({ selection: { anchor: 0 } });
+    if (valueSync) view.dispatch({ selection: { anchor: 0 } });
     if (autoFocus) view.focus();
-    maybeRestoreCaret();
+    if (valueSync) maybeRestoreCaret();
     // Unconditional deferred focus so brand-new docs (no persisted
     // caret) also re-claim focus once content has streamed in. The
     // mount-time view.focus() above runs while the doc is still
@@ -390,7 +422,7 @@
     if (!view || request !== languageRequest) return;
     if (target.key === lastLanguageKey) return;
     lastLanguageKey = target.key;
-    view.dispatch({ effects: language.reconfigure(target.extension) });
+    reconfigure(language.reconfigure(target.extension));
   }
 
   async function resolveLanguage(): Promise<{ extension: Extension; key: string }> {
@@ -411,6 +443,14 @@
     }
   }
 
+  /// The first selection of a state seeded from `text`: `initialCaret`
+  /// clamped to the document, where a CRLF is one line break.
+  function seedSelection(text: string): { anchor: number; head: number } {
+    const lim = text.replace(/\r\n?/g, "\n").length;
+    const at = initialCaret ?? { from: 0, to: 0 };
+    return { anchor: Math.min(Math.max(0, at.from), lim), head: Math.min(Math.max(0, at.to), lim) };
+  }
+
   /// Apply `initialCaret` once we have a doc to land it in. Idempotent;
   /// subsequent calls no-op via the `caretRestored` flag.
   function maybeRestoreCaret(): void {
@@ -425,9 +465,11 @@
     const target = caretPending ?? { from: 0, to: 0 };
     const from = Math.min(Math.max(0, target.from), lim);
     const to = Math.min(Math.max(0, target.to), lim);
+    // A mount's first caret goes to the middle of the view, as a seeded
+    // mount's does (Wysiwyg.svelte).
     view.dispatch({
       selection: { anchor: from, head: to },
-      effects: EditorView.scrollIntoView(from, { y: "nearest" }),
+      effects: EditorView.scrollIntoView(from, { y: "center" }),
     });
     caretRestored = true;
     caretPending = null;
@@ -446,10 +488,13 @@
   onDestroy(() => {
     for (const handle of focusFrames) cancelAnimationFrame(handle);
     focusFrames.clear();
+    // What the view has not read yet reaches the tab before the view goes.
+    drainInput();
     view?.destroy();
   });
 
   $effect(() => {
+    if (!valueSync) return;
     const before = view?.state.doc.toString();
     sync.applyExternal(view, value, { focus: autoFocus });
     // Only (re)place the caret when an EXTERNAL value change actually
@@ -467,6 +512,7 @@
   // theme flips.
   $effect(() => {
     if (!view) return;
+    drainInput();
     theme.reconfigure(view, effectiveHybridSurfaceTheme(surface));
   });
 
@@ -483,28 +529,26 @@
 
   $effect(() => {
     if (!view) return;
-    view.dispatch({
-      effects: trailingWhitespace.reconfigure(
+    reconfigure(
+      trailingWhitespace.reconfigure(
         highlightTrailingWhitespace ? trailingWhitespaceHighlight() : [],
       ),
-    });
+    );
+  });
+
+  // A tab that starts loading turns read-only here, possibly in the frame
+  // between an IME's commit and CodeMirror's read of it.
+  $effect(() => {
+    if (!view) return;
+    reconfigure([
+      editableCompartment.reconfigure(EditorView.editable.of(!readonly)),
+      readOnlyCompartment.reconfigure(EditorState.readOnly.of(readonly)),
+    ]);
   });
 
   $effect(() => {
     if (!view) return;
-    view.dispatch({
-      effects: [
-        editableCompartment.reconfigure(EditorView.editable.of(!readonly)),
-        readOnlyCompartment.reconfigure(EditorState.readOnly.of(readonly)),
-      ],
-    });
-  });
-
-  $effect(() => {
-    if (!view) return;
-    view.dispatch({
-      effects: extraExtensionsCompartment.reconfigure(extraExtensions),
-    });
+    reconfigure(extraExtensionsCompartment.reconfigure(extraExtensions));
   });
 </script>
 

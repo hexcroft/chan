@@ -267,6 +267,14 @@ describe("createDemoFetch router", () => {
     expect({ size: events[0].size, bytes: events[1].bytes, content: events[1].content }).toEqual({ size: bytes, bytes, content });
   });
 
+  test("a streamed and a plain read both name the server's editable text cap", async () => {
+    const f = demoFetch(store());
+    const body = await (await f("/api/fs/README.md?stream=1")).text();
+    const meta = JSON.parse(body.trim().split("\n")[0]);
+    const plain = (await (await f("/api/fs/README.md")).json()) as FileResponse;
+    expect({ stream: meta.max_editable_bytes, plain: plain.max_editable_bytes }).toEqual({ stream: 2097152, plain: 2097152 });
+  });
+
   test("GET /api/session is 204 until PUT, then returns the payload", async () => {
     const f = demoFetch(store());
     expect((await f("/api/session?w=default")).status).toBe(204);

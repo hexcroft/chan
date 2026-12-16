@@ -21,7 +21,7 @@ import type { DemoGraph } from "./graph";
 import { exportMetadata, importMetadata } from "./metadata";
 import type { MockReports } from "./report";
 import { linkTargets, mentionLabels, searchContent, searchFiles } from "./search";
-import { kindForPath, parentOf, type MockWorkspaceStore } from "./store";
+import { DEMO_MAX_EDITABLE_BYTES, kindForPath, parentOf, type MockWorkspaceStore } from "./store";
 import { applyUpload } from "./upload";
 
 const JSON_HEADERS = { "content-type": "application/json" } as const;
@@ -592,6 +592,7 @@ function streamFile(store: MockWorkspaceStore, rel: string): Response {
       disk_conflicted: false,
       writable: true,
       size: bytes,
+      max_editable_bytes: DEMO_MAX_EDITABLE_BYTES,
     },
     { type: "chunk", content: file.content, bytes },
     { type: "done" },

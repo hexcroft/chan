@@ -9,9 +9,9 @@
   // imperative surfaces (FindAdapter in editor/find.ts). The bar
   // owns: debounce, currentIndex clamping across rescans, kbd
   // handling, and the highlight + scroll dispatch after every
-  // mutation.
+  // mutation, which waits while the editor is busy (`busy`).
 
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import { MAX_FIND_MATCHES, type FindAdapter, type FindRange } from "../editor/find";
   import {
     closeFind,
@@ -27,11 +27,22 @@
     adapter,
     docText,
     tabId,
+    busy,
+    mayTakeFocus,
   }: {
     find: FindState;
     adapter: FindAdapter | undefined;
     docText: string;
     tabId: string;
+    /// Whether the editor holds input it has not read yet or has not caught
+    /// up with `docText`; while it does, the bar dispatches nothing into it
+    /// and takes no focus from it. Absent, it never does.
+    busy?: () => boolean;
+    /// Whether the input may take the keyboard now, asked at the moment it
+    /// would: the host's answer for its tab and the keyboard's owner. Read
+    /// as reactive state, so a change to no also ends a focus that waits.
+    /// Absent, it may.
+    mayTakeFocus?: () => boolean;
   } = $props();
 
   // Input ref for focus-on-mount + focus-back-on-mode-flip.
@@ -41,6 +52,36 @@
   // would re-trigger a scan; latest one wins.
   let scanTimer: ReturnType<typeof setTimeout> | undefined;
   const SCAN_DEBOUNCE_MS = 150;
+
+  /// What the bar owes the editor from a time it was busy, when any dispatch
+  /// into it (a highlight, a clear, a scroll, a caret) would have thrown away
+  /// input it had not read: the steps Next (+1) and Prev (-1) asked for
+  /// meanwhile under the query and case flag now set, in order. The scan
+  /// that runs once the editor has caught up paints the matches of the text
+  /// it then shows and takes these steps over them. Null while nothing
+  /// waits.
+  let owed: { steps: Array<1 | -1> } | null = null;
+
+  /// Whether an action that dispatches into the editor waits: the editor is
+  /// busy, or an earlier action waits, which it must not overtake.
+  function waiting(): boolean {
+    return owed !== null || busy?.() === true;
+  }
+
+  /// Leaves an action, and the step it takes if any, to the scan that runs
+  /// once the editor has caught up.
+  function owe(step?: 1 | -1): void {
+    owed ??= { steps: [] };
+    if (step !== undefined) owed.steps.push(step);
+    scheduleScan();
+  }
+
+  /// The index a step of Next (+1) or Prev (-1) moves to from `idx` among
+  /// `n` matches.
+  function stepIndex(idx: number, dir: 1 | -1, n: number): number {
+    if (dir === 1) return (Math.max(0, idx) + 1) % n;
+    return ((idx < 0 ? 0 : idx) - 1 + n) % n;
+  }
 
   function clamp(idx: number, len: number): number {
     if (len === 0) return -1;
@@ -79,12 +120,32 @@
 
   function doScan(): void {
     if (!adapter) return;
-    const prev = find.matches;
+    // A busy editor's text is about to change under the scan, and the
+    // highlight dispatch would throw away the input it has not read. The
+    // scan waits a delay at a time, and then reads the text the editor
+    // shows once it has caught up, which `docText` may already have held.
+    if (busy?.()) {
+      owe();
+      return;
+    }
+    const debt = owed;
+    owed = null;
+    // After a wait the bar's matches are offsets in the text as it was. The
+    // ranges the view paints have followed every change since, so they find
+    // the current match again in the text the editor shows.
+    const prev = debt === null ? find.matches : adapter.painted();
     const prevIdx = find.currentIndex;
     const next = adapter.scan(find.query, { caseSensitive: find.caseSensitive });
-    setFindResults(find, next, reanchorIndex(prevIdx, prev, next), next.length >= MAX_FIND_MATCHES);
+    let idx = reanchorIndex(prevIdx, prev, next);
+    if (debt !== null && next.length > 0) {
+      for (const dir of debt.steps) idx = stepIndex(idx, dir, next.length);
+    }
+    setFindResults(find, next, idx, next.length >= MAX_FIND_MATCHES);
     adapter.highlightAll(next, find.currentIndex);
     if (find.currentIndex >= 0) adapter.scrollIntoView(find.currentIndex);
+    if (debt === null) return;
+    lastPaintedIndex = find.currentIndex;
+    if (debt.steps.length > 0 && find.currentIndex >= 0) adapter.placeCursor(find.currentIndex);
   }
 
   function scheduleScan(): void {
@@ -94,6 +155,9 @@
       doScan();
     }, SCAN_DEBOUNCE_MS);
   }
+
+  /// The query and case flag the scan effect last ran with.
+  let searched: { query: string; caseSensitive: boolean } | undefined;
 
   // Re-scan whenever the query, the case-sensitivity flag, the
   // adapter (mode toggle), the doc text (edits / external reloads),
@@ -107,14 +171,25 @@
     docText;
     adapter;
     tabId;
+    // A step owed is one over the matches of the query and case flag it was
+    // asked under. Taken over the matches of others, it would move the
+    // current match and the caret where no step was asked, so a change to
+    // either drops it, whether or not the editor is still busy: the scan
+    // owed may not have run yet once it is idle.
+    const changed = searched !== undefined && (searched.query !== find.query || searched.caseSensitive !== find.caseSensitive);
+    if (changed && owed !== null) owed.steps.length = 0;
+    searched = { query: find.query, caseSensitive: find.caseSensitive };
     if (!find.open) return;
     if (!adapter) return;
     if (find.query === "") {
-      // Empty query clears the highlight layer without touching
-      // currentIndex (next typed char resumes near where it was).
-      if (find.matches.length > 0) {
-        setFindResults(find, [], -1, false);
-        adapter.clearHighlights();
+      // An empty query paints nothing. The view may still paint highlights
+      // the bar holds no matches for: a bar closed while the editor was busy
+      // leaves their clear to the one opened before the editor is idle.
+      const painted = adapter.painted().length > 0;
+      if (find.matches.length > 0 || painted) {
+        if (find.matches.length > 0) setFindResults(find, [], -1, false);
+        if (untrack(waiting)) owe();
+        else adapter.clearHighlights();
       }
       return;
     }
@@ -124,11 +199,17 @@
   // When currentIndex changes via prev/next, repaint + scroll.
   // Wrapped in untrack-ish via a previous-value memo so this
   // doesn't fight the scan effect (which also calls highlightAll).
+  // While the editor is busy the scan that runs once it has caught up paints
+  // the index, and records it here.
   let lastPaintedIndex = -1;
   $effect(() => {
     if (!adapter) return;
     if (!find.open) return;
     if (find.currentIndex === lastPaintedIndex) return;
+    if (untrack(waiting)) {
+      owe();
+      return;
+    }
     lastPaintedIndex = find.currentIndex;
     if (find.matches.length === 0) return;
     if (find.currentIndex < 0) return;
@@ -139,36 +220,154 @@
   // Auto-focus the input on mount + whenever it comes back into
   // the DOM after a mode switch. `focusNonce` also bumps when the
   // bar is already open and the host sends app.find.open again.
+  // Each run asks for the focus for this mount and this nonce; the run's
+  // cleanup ends what it asked for, at the next run, at a close and at
+  // teardown.
   $effect(() => {
-    if (!inputEl) return;
-    // Touch find.open / tabId so the focus runs on every fresh
-    // mount.
-    find.open;
+    const input = inputEl;
+    if (!input || !find.open) return;
+    // Touch tabId so the focus runs on every fresh mount.
     tabId;
-    find.focusNonce;
-    void tick().then(() => {
-      inputEl?.focus();
-      if (find.query) inputEl?.select();
-    });
+    const nonce = find.focusNonce;
+    // Asked while the host already says no, the request is not made: no
+    // change follows for the effect below to hear, and an answer that turns
+    // back before the first look must not find a request waiting.
+    if (untrack(() => mayTakeFocus?.() === false)) return;
+    const ask = { input, nonce, dropped: false };
+    currentAsk = ask;
+    void tick().then(() => focusOnceIdle(ask));
+    return dropFocusRequest;
   });
+
+  // The host's answer ends a request the moment it turns to no (the tab left
+  // the focused pane's front, an owner above the panes took the keyboard),
+  // so an answer that turns back before the request's first look, or before
+  // the editor is idle, does not revive it.
+  $effect(() => {
+    if (mayTakeFocus?.() === false) dropFocusRequest();
+  });
+
+  /// A request for the focus: the mount and the focus nonce it was made for,
+  /// and whether it has ended.
+  type FocusAsk = { input: HTMLInputElement; nonce: number; dropped: boolean };
+
+  // A waiting request holds a retry and a watch of the keyboard, and ending
+  // it drops both. Before it waits it holds only its first look, queued on
+  // a tick, where nothing shows that it ended: the host's answer can turn to
+  // no and back within that tick, and the look would find a request that
+  // looks current. So ending a request also marks it dropped, and a dropped
+  // request stays ended.
+  let currentAsk: FocusAsk | undefined;
+  let focusTimer: ReturnType<typeof setTimeout> | undefined;
+  let unwatchKeyboard: (() => void) | undefined;
+
+  function dropFocusRequest(): void {
+    if (currentAsk) currentAsk.dropped = true;
+    currentAsk = undefined;
+    if (focusTimer) clearTimeout(focusTimer);
+    focusTimer = undefined;
+    unwatchKeyboard?.();
+    unwatchKeyboard = undefined;
+  }
+
+  function stillAsked(ask: FocusAsk): boolean {
+    return !ask.dropped && ask.input === inputEl && ask.input.isConnected && ask.nonce === find.focusNonce;
+  }
+
+  /// Whether the keyboard has left `from`, where it was when a request
+  /// began to wait; never, for a request that has not waited.
+  function keyboardLeft(from: Element | null | undefined): boolean {
+    return from !== undefined && document.activeElement !== from;
+  }
+
+  // Focus taken from a busy editor makes CodeMirror redraw it for the blur
+  // before it has read its input, which throws that input away, so the
+  // input takes focus once the editor is idle. That wait outlasts the
+  // person's next move: a focus taken after the keyboard has moved on would
+  // take it from wherever it went, another pane's editor holding an unread
+  // commit of its own among them. So the request ends once the keyboard
+  // leaves where it was when the wait began, and the host's answer is read
+  // again at every look: it can turn to no after the request is made and
+  // before the effect above has run.
+  function focusOnceIdle(ask: FocusAsk, from?: Element | null): void {
+    focusTimer = undefined;
+    if (!stillAsked(ask)) return;
+    // A focused node removed from the page fires no focusout, so the
+    // keyboard's place is read again here as well as watched.
+    if (keyboardLeft(from) || mayTakeFocus?.() === false) {
+      dropFocusRequest();
+      return;
+    }
+    if (busy?.() === true) {
+      const at = from === undefined ? document.activeElement : from;
+      if (from === undefined) watchKeyboard(ask, at);
+      focusTimer = setTimeout(() => focusOnceIdle(ask, at), SCAN_DEBOUNCE_MS);
+      return;
+    }
+    dropFocusRequest();
+    ask.input.focus();
+    if (find.query) ask.input.select();
+  }
+
+  /// Ends the waiting request once the keyboard has left `from`, even if it
+  /// comes back before the editor is idle. The place is read after the
+  /// event, so a window that loses and regains focus, leaving the keyboard
+  /// where it was, ends nothing. A check ends only the request it watches
+  /// for: a later request, made before the check runs, was asked with the
+  /// keyboard where it is now.
+  function watchKeyboard(ask: FocusAsk, from: Element | null): void {
+    const check = (): void => {
+      queueMicrotask(() => {
+        if (currentAsk === ask && keyboardLeft(from)) dropFocusRequest();
+      });
+    };
+    document.addEventListener("focusin", check, true);
+    document.addEventListener("focusout", check, true);
+    unwatchKeyboard = () => {
+      document.removeEventListener("focusin", check, true);
+      document.removeEventListener("focusout", check, true);
+    };
+  }
 
   onDestroy(() => {
     if (scanTimer) clearTimeout(scanTimer);
-    adapter?.clearHighlights();
+    clearOnceIdle(adapter, find, busy);
   });
 
-  function goNext(): void {
+  /// Clears the highlights once the editor can take the dispatch. The bar is
+  /// gone by then, so the wait runs on timers of its own, and it ends with
+  /// nothing cleared once Find is open on the tab again: that bar paints.
+  function clearOnceIdle(on: FindAdapter | undefined, state: FindState, isBusy: (() => boolean) | undefined): void {
+    if (!on) return;
+    const attempt = (): void => {
+      if (isBusy?.() !== true) {
+        on.clearHighlights();
+        return;
+      }
+      setTimeout(() => {
+        if (!state.open) attempt();
+      }, SCAN_DEBOUNCE_MS);
+    };
+    attempt();
+  }
+
+  /// Next (+1) or Prev (-1): the index moves and the caret goes to the
+  /// match, or, while an action waits, the step waits with it.
+  function step(dir: 1 | -1): void {
     const n = find.matches.length;
     if (n === 0) return;
-    setFindCurrentIndex(find, (Math.max(0, find.currentIndex) + 1) % n);
+    if (waiting()) {
+      owe(dir);
+      return;
+    }
+    setFindCurrentIndex(find, stepIndex(find.currentIndex, dir, n));
     adapter?.placeCursor(find.currentIndex);
   }
+  function goNext(): void {
+    step(1);
+  }
   function goPrev(): void {
-    const n = find.matches.length;
-    if (n === 0) return;
-    const cur = find.currentIndex < 0 ? 0 : find.currentIndex;
-    setFindCurrentIndex(find, (cur - 1 + n) % n);
-    adapter?.placeCursor(find.currentIndex);
+    step(-1);
   }
   function close(): void {
     closeFind(tabId);

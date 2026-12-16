@@ -216,6 +216,11 @@ export function makeFindAdapter(getView: () => EditorView | undefined): FindAdap
         selection: { anchor: r.from, head: r.from },
       });
     },
+    painted(): FindRange[] {
+      const view = getView();
+      if (!view) return [];
+      return view.state.field(findField, false)?.ranges ?? [];
+    },
   };
 }
 
