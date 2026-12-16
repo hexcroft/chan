@@ -438,6 +438,15 @@
     return (JSON.parse(json) as { appState: WireAppState }).appState;
   }
 
+  /// Bring the serializer's appState up to the board while a change waits
+  /// for the serialize timer: a pick made inside that wait (the grid, the
+  /// background) is on the board and in no serialization yet, and the
+  /// session asks of it, or flushes it, before the timer runs.
+  function catchUpAppState(): void {
+    if (serializeTimer === null || !api || !ex) return;
+    cleanedAppState = boardAppState(api, ex);
+  }
+
   /// The keys of the board's appState whose values differ from the
   /// baseline's, compared as JSON with sorted keys, and undefined with none.
   function changedAppState(): WireAppState | undefined {
@@ -535,9 +544,11 @@
     // as they see an element.
     hasPendingLocal() {
       if (!api) return false;
+      catchUpAppState();
       return pendingDeltas().length > 0 || changedAppState() !== undefined || hasUnknownFiles();
     },
     flushPendingLocal() {
+      catchUpAppState();
       pushDeltas();
     },
     forgetBroadcast(elements, files) {

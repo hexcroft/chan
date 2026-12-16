@@ -1014,6 +1014,31 @@ describe("a live board's own appState change", () => {
       vi.useRealTimers();
     }
   });
+
+  // The session asks for a flush of its own, as when a resolution's request
+  // settles or a snapshot lands, with no question of what is pending first.
+  test("a flush the session asks for inside the serialize wait offers a pick made in it, once", async () => {
+    vi.useFakeTimers();
+    try {
+      const { api, session, binding } = await mountBound([]);
+      binding.applySnapshot([], { gridModeEnabled: false, gridSize: 20, gridStep: 5, viewBackgroundColor: "#ffffff" }, {});
+      libraryChange();
+      vi.advanceTimersByTime(300);
+
+      api.setAppState({ viewBackgroundColor: "#123456" });
+      libraryChange();
+      binding.flushPendingLocal();
+      const flushed = pushedAppStates(session);
+      vi.advanceTimersByTime(300);
+
+      expect({ flushed, later: pushedAppStates(session) }).toEqual({
+        flushed: [{ viewBackgroundColor: "#123456" }],
+        later: [{ viewBackgroundColor: "#123456" }],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("the canvas's mirror and the session's saved mark", () => {
@@ -1732,5 +1757,31 @@ describe("a hold of a live board's pending change", () => {
       counted: 0,
       pushes: 0,
     });
+  });
+
+  // A pick changes the appState alone, which the serializer takes at the
+  // timer's flush: until that runs only the board holds it.
+  test("a background picked inside the serialize wait reads as this window's unflushed change before the timer runs", async () => {
+    const { tab, sock, api } = await liveBoard();
+    api.setAppState({ viewBackgroundColor: "#123456" });
+    libraryChange();
+    const waiting = { local: isLocalUnflushed(tab.id), pushes: sock.pushes().length };
+    vi.advanceTimersByTime(300);
+
+    expect({ waiting, sent: sock.pushes().map((push) => push.appState?.viewBackgroundColor) }).toEqual({
+      waiting: { local: true, pushes: 0 },
+      sent: ["#123456"],
+    });
+  });
+
+  test("a save's flush inside the serialize wait sends a background picked in it, and the timer sends it no second time", async () => {
+    const { session, sock, api } = await liveBoard();
+    api.setAppState({ viewBackgroundColor: "#123456" });
+    libraryChange();
+    void session.flush();
+    const flushed = sock.pushes().map((push) => push.appState?.viewBackgroundColor);
+    vi.advanceTimersByTime(300);
+
+    expect({ flushed, later: sock.pushes().length }).toEqual({ flushed: ["#123456"], later: 1 });
   });
 });
