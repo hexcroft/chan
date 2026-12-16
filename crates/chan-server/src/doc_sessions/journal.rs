@@ -278,9 +278,11 @@ pub(crate) struct Replayed {
 ///
 /// Whether the journal is the record's is decided first, from the framing and
 /// the first frame alone: it is the record's only where its first frame verifies, is
-/// a `journal` frame and names the id the record names. Any other journal is
-/// [`Judgement::Void`], or [`Judgement::DamagedStray`] where its framing is
-/// damaged, and none of its later payloads is read.
+/// a `journal` frame and names the id the record names, read from its kind and
+/// its id alone. Any other journal is [`Judgement::Void`], or
+/// [`Judgement::DamagedStray`] where its framing is damaged, and none of its
+/// later payloads is read. The record's journal whose first frame's `base` is
+/// missing or invalid is [`Judgement::ContentDamage`].
 ///
 /// The record's journal has its frames that verify, up to the first that
 /// does not, replayed over the record's text: the `journal` frame's `base`
@@ -300,6 +302,10 @@ pub(crate) fn judge(bytes: &[u8], record: Option<&RecordView<'_>>) -> Judgement 
             End::Whole | End::Torn => Judgement::Void,
         };
     };
+    let base = match base {
+        Ok(base) => base,
+        Err(reason) => return Judgement::ContentDamage(reason),
+    };
     match replay(&walk.payloads[1..], record, base) {
         Ok(head) => Judgement::Replayed(Replayed {
             conflict_version: record.conflicted.then_some(head.version),
@@ -314,15 +320,39 @@ pub(crate) fn judge(bytes: &[u8], record: Option<&RecordView<'_>>) -> Judgement 
     }
 }
 
-/// The `base` the first of `payloads` names where it is a `journal` frame
-/// naming the id `record` names; none where the journal is not the
-/// record's.
-fn owner(payloads: &[&[u8]], record: &RecordView<'_>) -> Option<u64> {
+/// The fields of a journal's first frame that say whose it is: its kind and
+/// the id it names. Any other field is no part of that.
+#[derive(Deserialize)]
+struct Owner<'a> {
+    #[serde(borrow)]
+    k: Cow<'a, str>,
+    #[serde(borrow)]
+    id: Cow<'a, str>,
+}
+
+/// The `base` a `journal` frame names.
+#[derive(Deserialize)]
+struct Base {
+    base: u64,
+}
+
+/// Whether the first of `payloads` makes the journal `record`'s, read from
+/// its kind and the id it names alone: a `journal` frame naming the id
+/// `record` names. None where the journal is not the record's; for the
+/// record's, the `base` its first frame names, or, where that is missing
+/// or invalid, why its header is invalid.
+fn owner(payloads: &[&[u8]], record: &RecordView<'_>) -> Option<Result<u64, String>> {
     let id = record.journal?;
-    match serde_json::from_slice::<Payload<'_>>(payloads.first()?) {
-        Ok(Payload::Journal { id: named, base }) if named == id => Some(base),
-        _ => None,
+    let first = payloads.first()?;
+    let owner: Owner<'_> = serde_json::from_slice(first).ok()?;
+    if owner.k != "journal" || owner.id != id {
+        return None;
     }
+    Some(
+        serde_json::from_slice::<Base>(first)
+            .map(|header| header.base)
+            .map_err(|error| format!("the journal's header is invalid: {error}")),
+    )
 }
 
 /// The head a replay leaves.
@@ -728,6 +758,32 @@ mod tests {
         assert_eq!(judge(&bytes, Some(&view)), Judgement::DamagedStray);
         assert_eq!(judge(&bytes, None), Judgement::DamagedStray);
         assert_eq!(judge(b"NOPE", Some(&view)), Judgement::DamagedStray);
+    }
+
+    /// Whose a journal is reads its first frame's kind and id alone: a
+    /// `journal` frame naming the record's id whose `base` is invalid or
+    /// missing is content damage, its reason saying the header is invalid.
+    /// One naming another id, and any journal alone, stay void whatever
+    /// their other fields.
+    #[test]
+    fn a_header_of_the_records_id_whose_other_fields_are_invalid_is_content_damage() {
+        let view = record(Some(ID), 2, "");
+        let headed = |header: &str| {
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend(journal_frames::frame(header.as_bytes()).expect("frame"));
+            bytes.extend(batch_frame(2, &[edit("a", "", "x")], "x").expect("batch"));
+            bytes
+        };
+        for header in [
+            format!(r#"{{"k":"journal","id":"{ID}","base":"bad"}}"#),
+            format!(r#"{{"k":"journal","id":"{ID}"}}"#),
+        ] {
+            let reason = damage(judge(&headed(&header), Some(&view)));
+            assert!(reason.contains("header is invalid"), "{header}: {reason}");
+            assert_eq!(judge(&headed(&header), None), Judgement::Void, "{header}");
+        }
+        let other = headed(&format!(r#"{{"k":"journal","id":"{OTHER}","base":"bad"}}"#));
+        assert_eq!(judge(&other, Some(&view)), Judgement::Void);
     }
 
     #[test]

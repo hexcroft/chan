@@ -3064,6 +3064,90 @@ mod tests {
             }
         }
 
+        /// A journal whose first frame is `header`, then one batch over the
+        /// record [`named`] at version 2.
+        fn headed(header: &str) -> Vec<u8> {
+            let mut bytes = chan_workspace::journal_frames::MAGIC.to_vec();
+            bytes.extend(chan_workspace::journal_frames::frame(header.as_bytes()).unwrap());
+            let update = UpdateJson {
+                client_id: "a".into(),
+                changes: replace_diff("", "x"),
+            };
+            bytes.extend(journal::batch_frame(2, &[update], "x").unwrap());
+            bytes
+        }
+
+        /// A journal whose first frame verifies, is a `journal` frame and
+        /// names the record's id, but whose `base` is invalid, missing or
+        /// not the record's version, is the record's, with content damage:
+        /// it is preserved, a copy of exactly its bytes told of with a reason
+        /// that says what is wrong with its header, then removed, and the
+        /// record loads alone.
+        #[test]
+        fn a_header_of_the_records_id_with_an_invalid_base_is_preserved_and_the_record_loads_alone()
+        {
+            for (header, says) in [
+                (
+                    format!(r#"{{"k":"journal","id":"{ID}","base":"bad"}}"#),
+                    "header is invalid",
+                ),
+                (
+                    format!(r#"{{"k":"journal","id":"{ID}"}}"#),
+                    "header is invalid",
+                ),
+                (
+                    format!(r#"{{"k":"journal","id":"{ID}","base":7}}"#),
+                    "based on version 7",
+                ),
+            ] {
+                let bytes = headed(&header);
+                let (_config, _root, workspace) = fixture();
+                put(&workspace, Some(&named(Some(ID))), Some(&bytes));
+                let record = live(&workspace, "json");
+                let load = loaded(&workspace);
+                assert_eq!(
+                    set_aside_files(sessions(&workspace).root()),
+                    vec![("a.md.journal".to_string(), bytes)],
+                    "{header}: the journal is preserved"
+                );
+                let reasons: Vec<&str> = load
+                    .aside
+                    .iter()
+                    .map(|aside| aside.reason.as_str())
+                    .collect();
+                assert!(
+                    reasons.len() == 1 && reasons[0].contains(says),
+                    "{header}: {reasons:?}"
+                );
+                assert!(
+                    load.record.is_some() && load.head.is_none(),
+                    "{header}: the record loads alone"
+                );
+                assert_eq!(live(&workspace, "json"), record, "{header}");
+                assert_eq!(live(&workspace, "journal"), None, "{header}");
+            }
+        }
+
+        /// A first frame that names another id, beside a record, and one
+        /// that names the record's id in a journal alone, each with an
+        /// invalid `base`, are void: removed, with nothing copied.
+        #[test]
+        fn a_header_of_another_id_or_alone_with_an_invalid_base_is_void() {
+            for (record, id) in [(Some(named(Some(ID))), OTHER), (None, ID)] {
+                let bytes = headed(&format!(r#"{{"k":"journal","id":"{id}","base":"bad"}}"#));
+                let (_config, _root, workspace) = fixture();
+                put(&workspace, record.as_ref(), Some(&bytes));
+                let load = loaded(&workspace);
+                assert_eq!(load.record.is_some(), record.is_some(), "{id}");
+                assert!(load.head.is_none() && load.aside.is_empty(), "{id}");
+                assert_eq!(live(&workspace, "journal"), None, "{id}");
+                assert!(
+                    set_aside_files(sessions(&workspace).root()).is_empty(),
+                    "{id}"
+                );
+            }
+        }
+
         /// The listing names a path that has a journal and no record, so
         /// the open visits it: after the listing and a visit, a void journal
         /// alone is gone.
