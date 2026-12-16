@@ -757,18 +757,41 @@ impl RootedFs {
     where
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
+        self.write_atomic_stream_reported(rel, kind, publication, feed)
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`write_atomic_stream_as`](Self::write_atomic_stream_as), answering
+    /// beside a failure whether the name may hold anything of the write:
+    /// the gates, the preflight and everything up to the publication call
+    /// are [`fs_ops::Published::No`]; the call answers for itself; the
+    /// root's check and the final stat after it are
+    /// [`fs_ops::Published::Unknown`].
+    fn write_atomic_stream_reported<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        publication: fs_ops::Publication,
+        feed: F,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        use fs_ops::WriteFailure;
         if kind == AtomicWriteKind::Text && !self.editable_text_gate(rel) {
-            return Err(ChanError::NotEditableText(rel.to_string()));
+            return Err(WriteFailure::none(ChanError::NotEditableText(
+                rel.to_string(),
+            )));
         }
-        let writable = self.ensure_writable(rel)?;
+        let writable = self.ensure_writable(rel).map_err(WriteFailure::none)?;
         let destination = if writable.stat.is_some() {
             fs_ops::AtomicWriteDestination::Replace
         } else {
             fs_ops::AtomicWriteDestination::Create
         };
         let policy = self.write_policy(rel, kind, writable.stat.as_ref().map(|stat| stat.size));
-        let (dir, rel_path) = self.resolve_io(rel)?;
-        fs_ops::stream_and_publish_in(
+        let (dir, rel_path) = self.resolve_io(rel).map_err(WriteFailure::none)?;
+        fs_ops::stream_and_publish_as(
             &dir,
             &rel_path,
             destination,
@@ -779,12 +802,16 @@ impl RootedFs {
             &self.root_look(),
             feed,
         )
-        .map_err(|error| self.write_failed(rel, &policy, error))?;
+        .map_err(|failure| WriteFailure {
+            error: self.write_failed(rel, &policy, failure.error),
+            published: failure.published,
+        })?;
         // The write may have begun while the root still existed and completed
         // through the retained capability after its pathname was removed.
         // Do not report that unreachable commit as success.
-        self.ensure_root_available()?;
-        self.stat(rel)
+        self.ensure_root_available()
+            .map_err(WriteFailure::unknown)?;
+        self.stat(rel).map_err(WriteFailure::unknown)
     }
 
     /// Create the file `rel` from caller-fed chunks, only where nothing has
@@ -1292,10 +1319,33 @@ impl RootedFs {
         expected_disk: Option<&str>,
         content: &str,
     ) -> Result<()> {
+        self.write_text_if_unchanged_reported(rel, expected_mtime_ns, expected_disk, content)
+            .map(|_| ())
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`write_text_if_unchanged`](Self::write_text_if_unchanged), answering
+    /// the file's stat taken after the write, and beside a failure whether
+    /// the name may hold anything of the write. The gates, the
+    /// compare-and-swap's refusal and every step up to the publication call
+    /// published nothing ([`fs_ops::Published::No`]), and so did a
+    /// create-only publication whose name was taken; any other failure of
+    /// that call, and every failure after it, may follow a published name
+    /// ([`fs_ops::Published::Unknown`]).
+    pub(crate) fn write_text_if_unchanged_reported(
+        &self,
+        rel: &str,
+        expected_mtime_ns: Option<i64>,
+        expected_disk: Option<&str>,
+        content: &str,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
+        use fs_ops::WriteFailure;
         if !self.editable_text_gate(rel) {
-            return Err(ChanError::NotEditableText(rel.to_string()));
+            return Err(WriteFailure::none(ChanError::NotEditableText(
+                rel.to_string(),
+            )));
         }
-        let writable = self.ensure_writable(rel)?;
+        let writable = self.ensure_writable(rel).map_err(WriteFailure::none)?;
         let (current, exists) = match writable.stat.as_ref() {
             Some(stat) => (stat.mtime_ns, true),
             None => (None, false),
@@ -1306,20 +1356,19 @@ impl RootedFs {
             _ => true,
         };
         if conflict {
-            return Err(ChanError::WriteConflict {
+            return Err(WriteFailure::none(ChanError::WriteConflict {
                 current_mtime_ns: current,
-            });
+            }));
         }
         let publication = match expected_mtime_ns {
             None => fs_ops::Publication::CreateOnly,
             Some(_) => fs_ops::Publication::Replace,
         };
-        self.write_atomic_stream_as(rel, AtomicWriteKind::Text, publication, |sink| {
+        self.write_atomic_stream_reported(rel, AtomicWriteKind::Text, publication, |sink| {
             #[cfg(any(test, feature = "test-hooks"))]
             crate::workspace::cas_write_hooks::run(&self.root_path.join(rel));
             sink.write_chunk(content.as_bytes())
         })
-        .map(|_| ())
     }
 
     /// Whether the file still carries the bytes a CAS caller last

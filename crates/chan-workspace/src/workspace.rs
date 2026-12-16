@@ -33,7 +33,7 @@ use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
 use crate::{Report, ReportScope};
 
-pub use crate::fs_ops::{AtomicWriteKind, AtomicWriteSink};
+pub use crate::fs_ops::{AtomicWriteKind, AtomicWriteSink, Published, WriteFailure};
 
 #[path = "workspace_listed_files.rs"]
 mod listed_files;
@@ -2656,6 +2656,36 @@ impl Workspace {
     ) -> Result<()> {
         self.fs
             .write_text_if_unchanged(rel, expected_mtime_ns, expected_disk, content)
+    }
+
+    /// [`write_text_if_unchanged`](Self::write_text_if_unchanged) for a
+    /// caller that must know, when the write fails, whether the file may
+    /// hold its text. Success answers the file's stat, taken after the
+    /// write. A failure carries its error and a [`Published`] status:
+    ///
+    /// - [`Published::No`]: nothing of this write can be at the name. The
+    ///   gates and the preflight, the compare-and-swap's refusal
+    ///   (`WriteConflict`), the temporary's creation, body and sync, and the
+    ///   looks at the root and the folder just before the publication
+    ///   (their `WriteConflict`) all fail before the publication call; and
+    ///   a create (no `expected_mtime_ns`) whose name another entry took by
+    ///   that call is refused by it with nothing exposed (`WriteConflict`).
+    /// - [`Published::Unknown`]: the name may hold this write's text. Every
+    ///   other failure of the publication call, a replacing rename's
+    ///   included, and every failure after it: a sync, the root's check,
+    ///   the final stat.
+    ///
+    /// A `WriteConflict` alone therefore says nothing about publication;
+    /// the status does.
+    pub fn write_text_if_unchanged_reported(
+        &self,
+        rel: &str,
+        expected_mtime_ns: Option<i64>,
+        expected_disk: Option<&str>,
+        content: &str,
+    ) -> std::result::Result<FileStat, WriteFailure> {
+        self.fs
+            .write_text_if_unchanged_reported(rel, expected_mtime_ns, expected_disk, content)
     }
 
     /// Atomically write raw bytes. Text-class targets still require
@@ -14229,6 +14259,271 @@ mod create_new_facade_tests {
         assert_eq!(
             std::fs::read_to_string(root.path().join("streamed.md")).unwrap(),
             "third"
+        );
+    }
+}
+
+/// The conditional text write that reports whether it published, read at
+/// the durability seam.
+#[cfg(all(test, unix))]
+mod reported_write_tests {
+    use super::*;
+    use crate::fs_ops::durability_hooks::{self, Node, ObserverGuard, Op};
+    use std::sync::Mutex;
+
+    fn workspace() -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>) {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let library = crate::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        (cfg, root, workspace)
+    }
+
+    fn node(path: &Path) -> Node {
+        durability_hooks::node(path).unwrap()
+    }
+
+    /// The operations the seam met on one thread while it lives, in order.
+    struct Seen {
+        ops: Arc<Mutex<Vec<Op>>>,
+        _guard: ObserverGuard,
+    }
+
+    impl Seen {
+        fn ops(&self) -> Vec<Op> {
+            self.ops.lock().unwrap().clone()
+        }
+    }
+
+    /// Record what the seam meets on the thread `on`, and answer each of
+    /// those operations as `fail` says.
+    fn watch_thread(
+        on: std::thread::ThreadId,
+        fail: impl Fn(&Op) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Seen {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let guard = durability_hooks::observe({
+            let ops = Arc::clone(&ops);
+            move |op| {
+                if std::thread::current().id() != on {
+                    return Ok(());
+                }
+                ops.lock().unwrap().push(op.clone());
+                fail(op)
+            }
+        });
+        Seen { ops, _guard: guard }
+    }
+
+    fn watch(fail: impl Fn(&Op) -> std::io::Result<()> + Send + Sync + 'static) -> Seen {
+        watch_thread(std::thread::current().id(), fail)
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A write that fails at its temporary, by an injected failure of the
+    /// temporary's sync or by a body over the text budget, published
+    /// nothing: the file is as it was and no publication call was made.
+    #[test]
+    fn a_reported_write_failing_at_its_temporary_published_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        workspace.write_text("a.md", "before").unwrap();
+        let token = workspace.stat("a.md").unwrap().mtime_ns;
+        let seen = watch(|op| match op {
+            Op::SyncFile(_) => Err(std::io::Error::other("injected temporary sync failure")),
+            _ => Ok(()),
+        });
+        let failed = workspace
+            .write_text_if_unchanged_reported("a.md", token, None, "after")
+            .unwrap_err();
+        let ops = seen.ops();
+        drop(seen);
+        assert_eq!(failed.published, Published::No, "{:?}", failed.error);
+        assert!(
+            matches!(ops.first(), Some(Op::SyncFile(_))),
+            "the injected failure did not fire: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(op, Op::Publish { .. })),
+            "{ops:?}"
+        );
+
+        let too_long = "x".repeat(TEXT_WRITE_LIMIT as usize + 1);
+        let failed = workspace
+            .write_text_if_unchanged_reported("new.md", None, None, &too_long)
+            .unwrap_err();
+        assert_eq!(failed.published, Published::No, "{:?}", failed.error);
+        assert_eq!(
+            (
+                std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+                entries(root.path()),
+            ),
+            ("before".to_string(), vec!["a.md".to_string()])
+        );
+    }
+
+    /// A directory sync that fails after the rename is a write whose file
+    /// may hold its text, and does.
+    #[test]
+    fn a_reported_write_failing_at_the_sync_after_its_rename_may_have_published() {
+        let (_cfg, root, workspace) = workspace();
+        workspace.write_text("a.md", "before").unwrap();
+        let token = workspace.stat("a.md").unwrap().mtime_ns;
+        let _fault = crate::fs_ops::published_dir_sync_faults::fail_next(root.path()).unwrap();
+        let failed = workspace
+            .write_text_if_unchanged_reported("a.md", token, None, "after")
+            .unwrap_err();
+        assert!(
+            failed
+                .error
+                .to_string()
+                .contains("injected directory sync failure"),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                std::fs::read_to_string(root.path().join("a.md")).unwrap()
+            ),
+            (Published::Unknown, "after".to_string())
+        );
+    }
+
+    /// A final stat that fails, after the file took its name, may follow a
+    /// published write: here another program removes the file once the
+    /// write's directory is synced, and the stat finds no file.
+    #[test]
+    fn a_reported_write_failing_at_its_final_stat_may_have_published() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        let folder = node(root.path());
+        let removed = Arc::new(AtomicBool::new(false));
+        let seen = watch({
+            let removed = Arc::clone(&removed);
+            move |op| {
+                if *op == Op::SyncDir(folder) && !removed.swap(true, Ordering::SeqCst) {
+                    std::fs::remove_file(&file)?;
+                }
+                Ok(())
+            }
+        });
+        let failed = workspace
+            .write_text_if_unchanged_reported("a.md", None, None, "mine")
+            .unwrap_err();
+        drop(seen);
+        assert!(removed.load(Ordering::SeqCst), "the removal did not run");
+        assert!(
+            matches!(failed.error, ChanError::NotFound(_)),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(failed.published, Published::Unknown);
+    }
+
+    /// A create-only write whose name another program takes after the
+    /// write's look and before its publication call is refused by that call
+    /// with nothing exposed, on the no-replace rename and on the hard link,
+    /// and the other program's file is kept.
+    #[test]
+    fn a_reported_create_refused_as_taken_published_nothing() {
+        use crate::no_replace::hooks::{self, Arm, Point};
+        for arm in [Arm::Native, Arm::Link] {
+            let (_cfg, root, workspace) = workspace();
+            let file = root.path().join("a.md");
+            let took = Arc::new(AtomicBool::new(false));
+            let _hook = cas_write_hooks::before_publish(&workspace.root().join("a.md"), {
+                let (file, took) = (file.clone(), Arc::clone(&took));
+                move || {
+                    std::fs::write(&file, "theirs").unwrap();
+                    took.store(true, Ordering::SeqCst);
+                }
+            });
+            let _forced = hooks::force(arm);
+            let linked = Arc::new(AtomicBool::new(false));
+            if arm == Arm::Link {
+                let linked = Arc::clone(&linked);
+                hooks::at(Point::Link, move || {
+                    linked.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+            }
+            let failed = workspace
+                .write_text_if_unchanged_reported("a.md", None, None, "mine")
+                .unwrap_err();
+            assert!(
+                took.load(Ordering::SeqCst),
+                "{arm:?}: the other file was not put"
+            );
+            assert_eq!(
+                linked.load(Ordering::SeqCst),
+                arm == Arm::Link,
+                "{arm:?}: the link arm ran or did not"
+            );
+            assert!(
+                matches!(failed.error, ChanError::WriteConflict { .. }),
+                "{arm:?}: {:?}",
+                failed.error
+            );
+            assert_eq!(
+                (
+                    failed.published,
+                    std::fs::read_to_string(&file).unwrap(),
+                    entries(root.path()),
+                ),
+                (
+                    Published::No,
+                    "theirs".to_string(),
+                    vec!["a.md".to_string()]
+                ),
+                "{arm:?}"
+            );
+        }
+    }
+
+    /// The compare-and-swap's refusals, a stale time and bytes that
+    /// changed under a kept time, are write conflicts that published
+    /// nothing; a write it lets through answers the file's stat.
+    #[test]
+    fn a_reported_compare_and_swap_refusal_published_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        workspace.write_text("a.md", "baseline").unwrap();
+        let stale = workspace
+            .write_text_if_unchanged_reported("a.md", Some(0), None, "mine")
+            .unwrap_err();
+        let token = workspace.stat("a.md").unwrap().mtime_ns;
+        let changed = workspace
+            .write_text_if_unchanged_reported("a.md", token, Some("not what is there"), "mine")
+            .unwrap_err();
+        for failed in [&stale, &changed] {
+            assert!(
+                matches!(failed.error, ChanError::WriteConflict { .. }),
+                "{:?}",
+                failed.error
+            );
+            assert_eq!(failed.published, Published::No);
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+            "baseline"
+        );
+        let stat = workspace
+            .write_text_if_unchanged_reported("a.md", token, Some("baseline"), "mine")
+            .unwrap();
+        assert_eq!(
+            (
+                stat,
+                std::fs::read_to_string(root.path().join("a.md")).unwrap()
+            ),
+            (workspace.stat("a.md").unwrap(), "mine".to_string())
         );
     }
 }

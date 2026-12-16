@@ -1611,6 +1611,47 @@ impl PublishPoint<'static> {
     }
 }
 
+/// Whether a write that failed may have left anything of itself at its
+/// file's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Published {
+    /// Nothing of the write can be at the name: it failed before its
+    /// publication call was made, or that call refused the name as taken
+    /// and exposed nothing.
+    No,
+    /// The name may hold the write's bytes: the publication call failed in
+    /// a way that cannot tell, or it was made and a later step failed (a
+    /// sync, the root's check, the final stat).
+    Unknown,
+}
+
+/// The failure of a write that reports whether it published
+/// ([`crate::Workspace::write_text_if_unchanged_reported`]): its error, and
+/// whether the file's name may hold anything of it.
+#[derive(Debug)]
+pub struct WriteFailure {
+    pub error: ChanError,
+    pub published: Published,
+}
+
+impl WriteFailure {
+    /// A failure that left nothing of the write at the name.
+    pub(crate) fn none(error: ChanError) -> Self {
+        Self {
+            error,
+            published: Published::No,
+        }
+    }
+
+    /// A failure after which the name may hold the write's bytes.
+    pub(crate) fn unknown(error: ChanError) -> Self {
+        Self {
+            error,
+            published: Published::Unknown,
+        }
+    }
+}
+
 /// How a write's temporary takes its target's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Publication {
@@ -1652,13 +1693,18 @@ impl Publication {
     /// at the name: it is [`ChanError::WriteConflict`] for either create,
     /// naming the time of the regular file at the name now, and never a
     /// taken name or a missing path.
+    ///
+    /// Beside its error it answers whether the name may hold anything of
+    /// this write: [`Published::No`] only for a create the name refused as
+    /// taken, which exposed nothing; [`Published::Unknown`] for every other
+    /// failure of the call, a replacing rename's included.
     fn publish<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         self,
         tmp: AtomicWriteTemp<P>,
         parent: &cap_std::fs::Dir,
         leaf: &std::ffi::OsStr,
         rel: &Path,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), WriteFailure> {
         let published = match self {
             Self::Replace => tmp.replace(leaf),
             Self::CreateOnly | Self::CreateNew => tmp.publish_new(leaf),
@@ -1666,18 +1712,20 @@ impl Publication {
         match published {
             Ok(()) => Ok(()),
             Err(error) if crate::no_replace::was_lost_after_create(&error) => {
-                Err(ChanError::WriteConflict {
+                Err(WriteFailure::unknown(ChanError::WriteConflict {
                     current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
-                })
+                }))
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match self {
-                Self::CreateOnly => Err(ChanError::WriteConflict {
+                Self::CreateOnly => Err(WriteFailure::none(ChanError::WriteConflict {
                     current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
-                }),
-                Self::CreateNew => Err(ChanError::PathAlreadyExists(rel_path_text(rel))),
-                Self::Replace => Err(map_cap_err(error, rel)),
+                })),
+                Self::CreateNew => Err(WriteFailure::none(ChanError::PathAlreadyExists(
+                    rel_path_text(rel),
+                ))),
+                Self::Replace => Err(WriteFailure::unknown(map_cap_err(error, rel))),
             },
-            Err(error) => Err(map_cap_err(error, rel)),
+            Err(error) => Err(WriteFailure::unknown(map_cap_err(error, rel))),
         }
     }
 }
@@ -1698,29 +1746,32 @@ fn current_file_mtime_ns(dir: &cap_std::fs::Dir, name: &Path) -> Option<i64> {
 /// it replaces. Anything else at the name (another file, the same file
 /// written, a removed name, a symlink, a directory) keeps the name and the
 /// write is [`ChanError::WriteConflict`] naming the time of the regular file
-/// at the name, if one is; the temporary is removed.
+/// at the name, if one is; the temporary is removed. Those refusals publish
+/// nothing ([`Published::No`]); a failed rename may have
+/// ([`Published::Unknown`]).
 fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     tmp: AtomicWriteTemp<P>,
     judgment: FileJudgment,
     parent: &cap_std::fs::Dir,
     leaf: &std::ffi::OsStr,
     rel: &Path,
-) -> Result<()> {
+) -> std::result::Result<(), WriteFailure> {
     let current = match crate::file_identity::file_at(parent, leaf) {
         Ok(current) => current,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(map_cap_err(error, rel)),
+        Err(error) => return Err(WriteFailure::none(map_cap_err(error, rel))),
     };
     if !current.is_some_and(|current| judgment.still_holds(&current)) {
         drop(tmp);
-        return Err(ChanError::WriteConflict {
+        return Err(WriteFailure::none(ChanError::WriteConflict {
             current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
-        });
+        }));
     }
     drop(judgment);
     #[cfg(all(test, target_os = "linux"))]
     judged_rename_window::open();
-    tmp.replace(leaf).map_err(|error| map_cap_err(error, rel))
+    tmp.replace(leaf)
+        .map_err(|error| WriteFailure::unknown(map_cap_err(error, rel)))
 }
 
 /// Test-only step in a judged publication just before its rename, so a test
@@ -1800,6 +1851,125 @@ pub mod published_dir_sync_faults {
     }
 }
 
+/// A test's view of the syncs and publication calls a streamed write makes,
+/// in the order it makes them, and its faults in them. An observer registered by [`observe`] is called on
+/// the thread that makes the operation, synchronously and just before it,
+/// for each directory sync, each file sync and each publication call (the
+/// call that gives the temporary the file's name), with the device and
+/// inode of the directory or file; an `Err` it answers is that operation's
+/// failure, and the operation is not made. Observers see the operations of
+/// every test in the process, so a test keeps the ones on the nodes of its
+/// own tree ([`node`]). Compiled for this crate's tests and for downstream
+/// test builds that enable `test-hooks`.
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub mod durability_hooks {
+    use std::ffi::OsString;
+    use std::io;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+    /// A directory or a file, by device and inode.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Node {
+        pub dev: u64,
+        pub ino: u64,
+    }
+
+    /// One operation, met just before it is made.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Op {
+        /// A sync of this directory.
+        SyncDir(Node),
+        /// A sync of this file, through a handle already open.
+        SyncFile(Node),
+        /// The publication call that gives a temporary the name `leaf` in
+        /// the directory `dir`.
+        Publish { dir: Node, leaf: OsString },
+    }
+
+    type Observer = Arc<dyn Fn(&Op) -> io::Result<()> + Send + Sync>;
+
+    static OBSERVERS: LazyLock<Mutex<Vec<(u64, Observer)>>> = LazyLock::new(Default::default);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// Unregisters its observer when it drops.
+    pub struct ObserverGuard(u64);
+
+    impl Drop for ObserverGuard {
+        fn drop(&mut self) {
+            OBSERVERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(id, _)| *id != self.0);
+        }
+    }
+
+    /// Call `observer` for every operation from now until the guard drops.
+    #[must_use = "the observer is unregistered when the guard drops"]
+    pub fn observe(
+        observer: impl Fn(&Op) -> io::Result<()> + Send + Sync + 'static,
+    ) -> ObserverGuard {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        OBSERVERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id, Arc::new(observer)));
+        ObserverGuard(id)
+    }
+
+    /// The device and inode of what `path` names, without following a final
+    /// symlink.
+    pub fn node(path: &Path) -> io::Result<Node> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(Node {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+
+    pub(crate) fn node_of(meta: &cap_std::fs::Metadata) -> Node {
+        use cap_std::fs::MetadataExt as _;
+        Node {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    /// Meet `op`: every observer registered now, in the order they were
+    /// registered, until one answers an error. The registry's lock is not
+    /// held while an observer runs.
+    pub(crate) fn meet(op: Op) -> io::Result<()> {
+        let observers: Vec<Observer> = OBSERVERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(_, observer)| Arc::clone(observer))
+            .collect();
+        observers.iter().try_for_each(|observer| observer(&op))
+    }
+
+    /// Meet the sync of the directory `dir`.
+    pub(crate) fn sync_dir(dir: &cap_std::fs::Dir) -> io::Result<()> {
+        meet(Op::SyncDir(node_of(&dir.dir_metadata()?)))
+    }
+
+    /// Meet the sync of the open file `file`.
+    pub(crate) fn sync_file(file: &cap_std::fs::File) -> io::Result<()> {
+        meet(Op::SyncFile(node_of(&file.metadata()?)))
+    }
+
+    /// Meet the publication call that names `leaf` in `dir`.
+    pub(crate) fn publish(dir: &cap_std::fs::Dir, leaf: &std::ffi::OsStr) -> io::Result<()> {
+        meet(Op::Publish {
+            dir: node_of(&dir.dir_metadata()?),
+            leaf: leaf.to_os_string(),
+        })
+    }
+}
+
 /// How a staged write ends.
 enum Ending {
     Publish(Publication),
@@ -1829,7 +1999,7 @@ impl Ending {
         parent: &cap_std::fs::Dir,
         leaf: &std::ffi::OsStr,
         rel: &Path,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), WriteFailure> {
         match self {
             Self::Publish(publication) => publication.publish(tmp, parent, leaf, rel),
             Self::Judged(judgment) => publish_judged(tmp, judgment, parent, leaf, rel),
@@ -1851,6 +2021,11 @@ impl Ending {
 /// is removed through the handle it was made under, and nothing else in
 /// either folder is touched. What stays open is the step between the
 /// looks and the rename.
+///
+/// A failure answers whether the name may hold anything of the write: a
+/// look's failure published nothing, the publication call answers for
+/// itself ([`Publication::publish`]), and every failure after that call
+/// may follow a published name ([`Published::Unknown`]).
 fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     tmp: AtomicWriteTemp<P>,
     dir: &cap_std::fs::Dir,
@@ -1859,22 +2034,36 @@ fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     leaf: &std::ffi::OsStr,
     ending: Ending,
     point: &PublishPoint<'_>,
-) -> Result<bool> {
+) -> std::result::Result<bool, WriteFailure> {
     (point.step)();
-    if !(point.root_named)(dir)? || named_folder(dir, rel, tmp.parent())?.is_none() {
+    let named = (point.root_named)(dir)
+        .and_then(|root| Ok(root && named_folder(dir, rel, tmp.parent())?.is_some()))
+        .map_err(WriteFailure::none)?;
+    if !named {
         drop(tmp);
         return Ok(false);
     }
-    ending.publish(tmp, parent, leaf, rel)?;
     #[cfg(all(unix, any(test, feature = "test-hooks")))]
-    if published_dir_sync_faults::take(parent) {
+    durability_hooks::publish(parent, leaf)
+        .map_err(|error| WriteFailure::unknown(map_cap_err(error, rel)))?;
+    ending.publish(tmp, parent, leaf, rel)?;
+    sync_published_folder(parent).map_err(WriteFailure::unknown)?;
+    Ok(true)
+}
+
+/// Sync `folder`, which a publication just gave a file's name in.
+fn sync_published_folder(folder: &cap_std::fs::Dir) -> Result<()> {
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    if published_dir_sync_faults::take(folder) {
         return Err(ChanError::io_with_context(
             std::io::Error::other("injected directory sync failure"),
             "fsync dir",
         ));
     }
-    sync_dir_handle(parent)?;
-    Ok(true)
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    durability_hooks::sync_dir(folder)
+        .map_err(|error| ChanError::io_with_context(error, "fsync dir"))?;
+    sync_dir_handle(folder)
 }
 
 /// The folder `rel`'s path names under `dir` now, when it is `made_in`, the
@@ -1988,10 +2177,44 @@ pub(crate) fn stream_and_publish_in<F>(
 where
     F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
 {
+    stream_and_publish_as(
+        dir,
+        rel,
+        destination,
+        kind,
+        limit,
+        validate_utf8,
+        publication,
+        point,
+        feed,
+    )
+    .map_err(|failure| failure.error)
+}
+
+/// [`stream_and_publish_in`], answering beside a failure whether the name
+/// may hold anything of the write: every failure before the publication
+/// call (the folders, the temporary's creation, its body and its sync, the
+/// publish point and its looks) is [`Published::No`], and the publication
+/// call and what follows it answer as [`publish_in_named_folder`] says.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_and_publish_as<F>(
+    dir: &cap_std::fs::Dir,
+    rel: &Path,
+    destination: AtomicWriteDestination,
+    kind: AtomicWriteKind,
+    limit: u64,
+    validate_utf8: bool,
+    publication: Publication,
+    point: &PublishPoint<'_>,
+    feed: F,
+) -> std::result::Result<(), WriteFailure>
+where
+    F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+{
     if let Some(parent) = rel.parent() {
         if !parent.as_os_str().is_empty() {
             dir.create_dir_all(parent)
-                .map_err(|e| map_cap_err(e, rel))?;
+                .map_err(|e| WriteFailure::none(map_cap_err(e, rel)))?;
         }
     }
     // Holding the parent keeps publication on the temporary's filesystem.
@@ -1999,37 +2222,45 @@ where
     let parent_dir;
     let target_dir: &cap_std::fs::Dir = match parent {
         Some(p) => {
-            parent_dir = dir.open_dir(p).map_err(|e| map_cap_err(e, rel))?;
+            parent_dir = dir
+                .open_dir(p)
+                .map_err(|e| WriteFailure::none(map_cap_err(e, rel)))?;
             &parent_dir
         }
         None => dir,
     };
-    let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?;
+    let leaf = rel
+        .file_name()
+        .ok_or_else(|| WriteFailure::none(ChanError::PathEmpty))?;
     let preserved = if publication.replaces() {
         capture_metadata_in(target_dir, Path::new(leaf), None)
     } else {
         None
     };
-    let tmp = AtomicWriteTemp::new(target_dir, destination).map_err(|e| map_cap_err(e, rel))?;
+    let tmp = AtomicWriteTemp::new(target_dir, destination)
+        .map_err(|e| WriteFailure::none(map_cap_err(e, rel)))?;
     let mut sink = AtomicStreamSink::new(tmp, kind, limit, validate_utf8);
-    feed(&mut sink)?;
-    sink.finish()?;
+    feed(&mut sink).map_err(WriteFailure::none)?;
+    sink.finish().map_err(WriteFailure::none)?;
     let tmp = sink
         .tmp
         .as_ref()
         .expect("atomic stream temp is present until commit");
     apply_metadata_in(tmp.as_file(), rel, preserved);
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    durability_hooks::sync_file(tmp.as_file())
+        .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
     tmp.as_file()
         .sync_all()
-        .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
+        .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
     let tmp = sink.take_temp();
     let ending = Ending::Publish(publication);
     if publish_in_named_folder(tmp, dir, target_dir, rel, leaf, ending, point)? {
         return Ok(());
     }
-    Err(ChanError::WriteConflict {
+    Err(WriteFailure::none(ChanError::WriteConflict {
         current_mtime_ns: current_file_mtime_ns(dir, rel),
-    })
+    }))
 }
 
 /// A streamed write held in its temporary beside its target, not yet
@@ -2150,6 +2381,7 @@ impl StagedStream {
             .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
         let parent = tmp.parent().try_clone().map_err(|e| map_cap_err(e, &rel))?;
         publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, point)
+            .map_err(|failure| failure.error)
     }
 }
 

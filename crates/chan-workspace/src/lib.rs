@@ -133,10 +133,10 @@ pub use watch::{WatchCallback, WatchEvent, WatchHandle, WatchHealth, WatchHealth
 pub use workspace::ReconcileReport;
 pub use workspace::{
     semantic_write_budget, AtomicWriteKind, AtomicWriteSink, BoundedFileReader, CopyOutcome,
-    DirEntry, EmptyRemoval, FileStat, ForgetSubtreeOutcome, ListedFiles, RecoveryAction,
+    DirEntry, EmptyRemoval, FileStat, ForgetSubtreeOutcome, ListedFiles, Published, RecoveryAction,
     RecoveryDriver, RecoveryOutcome, RecoveryPass, RecoveryStatus, RenameOutcome, ResolvedLink,
     SearchOpts, TextReadEvent, TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath,
-    WorkspaceReadiness, WritableFile, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE,
+    WorkspaceReadiness, WritableFile, WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE,
     TEXT_WRITE_LIMIT,
 };
 pub use workspace_search::{
