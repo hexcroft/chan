@@ -10,6 +10,17 @@ function applied(from: string, to: string): string {
   return lineChange(from, to).apply(doc(from)).toString();
 }
 
+/// The spans of a text, all of one composition.
+function tagged(composition: string, ...spans: Array<[number, number]>): { from: number; to: number; composition: string }[] {
+  return spans.map(([from, to]) => ({ from, to, composition }));
+}
+
+/// The text after `change` and then a cancel of `spans` of `from`, as
+/// `change` maps them.
+function cancelled(from: string, change: ChangeSet, spans: readonly { from: number; to: number }[]): string {
+  return ChangeSet.of(spans.map((s) => ({ from: s.from, to: s.to })), from.length).map(change).apply(change.apply(doc(from))).toString();
+}
+
 // A reset asks rather than merges when fewer than half of the synced
 // text's lines survive into the server's text.
 function asks(s: string, n: string): boolean {
@@ -465,6 +476,57 @@ describe("textChange around live preedits", () => {
     expect(change.apply(doc("anXb")).toString()).toBe("Qan");
   });
 
+  describe("a split composition placed whole", () => {
+    test.each([
+      ["in another order", "anXiYhb", tagged("c", [1, 2], [3, 4], [5, 6]), "ZnhiYb", [[6, "ZnhiY"], 1]],
+      ["only by sharing one occurrence", "anXiYib", tagged("c", [1, 2], [3, 4], [5, 6]), "ZniYb", [[6, "ZniY"], 1]],
+      ["in order in more than one way", "anXnb", tagged("c", [1, 2], [3, 4]), "ZannnbY", [[5, "ZannnbY"]]],
+    ])("pieces that stand %s are replaced with the hunk around them, and a cancel leaves exactly the new text", (_how, from, spans, to, json) => {
+      const change = textChange(from, to, spans);
+      expect(change.toJSON()).toEqual(json);
+      expect(change.apply(doc(from)).toString()).toBe(to);
+      expect(cancelled(from, change, spans)).toBe(to);
+    });
+
+    test("repeated pieces that stand in order in exactly one way are each kept in place", () => {
+      const spans = tagged("c", [1, 2], [3, 4]);
+      const change = textChange("anXnb", "ZannbY", spans);
+      expect(change.toJSON()).toEqual([[0, "Z"], 2, [1], 2, [0, "Y"]]);
+      expect(cancelled("anXnb", change, spans)).toBe("ZabY");
+    });
+
+    test("a composition kept inside one that cannot be placed leaves that one replaced on both sides of it", () => {
+      // `ka` of one composition between `n` and `ih` of another; `ZnQkaRb`
+      // holds `ka` once and no `ih`.
+      const outer = tagged("c1", [1, 2], [4, 6]);
+      const inner = tagged("c2", [2, 4]);
+      const change = textChange("ankaihb", "ZnQkaRb", [...outer, ...inner]);
+      expect(change.toJSON()).toEqual([[2, "ZnQ"], 2, [2, "R"], 1]);
+      expect(cancelled("ankaihb", change, outer)).toBe("ZnQkaRb");
+      expect(cancelled("ankaihb", change, inner)).toBe("ZnQRb");
+    });
+
+    test("a composition placed in more than one way is placed again once a composition kept inside it leaves one", () => {
+      // `ZanQkaRnihb` holds `n` before `ih` twice, but only one `n` before
+      // `ka`, which is kept first.
+      const outer = tagged("c1", [1, 2], [4, 6]);
+      const inner = tagged("c2", [2, 4]);
+      const change = textChange("ankaihb", "ZanQkaRnihb", [...outer, ...inner]);
+      expect(change.toJSON()).toEqual([[0, "Z"], 2, [0, "Q"], 2, [0, "Rn"], 3]);
+      expect(cancelled("ankaihb", change, outer)).toBe("ZaQkaRnb");
+      expect(cancelled("ankaihb", change, inner)).toBe("ZanQRnihb");
+    });
+
+    test("a piece the change leaves untouched counts where the change puts it, though its text recurs elsewhere", () => {
+      // `ih` stands where the change leaves it on the first line, and the
+      // second line gains another `ih`.
+      const spans = tagged("c", [1, 2], [3, 5]);
+      const change = textChange("anXihb\nq", "nZXihb\nih", spans);
+      expect(change.toJSON()).toEqual([[1], 1, [0, "Z"], 5, [1, "ih"]]);
+      expect(cancelled("anXihb\nq", change, spans)).toBe("ZXb\nih");
+    });
+  });
+
   test("a preedit over several lines of a hunk keeps the lines around it narrowed", () => {
     const from = "top \nanihb\nend ";
     const to = "top\nZanihbX\nend";
@@ -552,6 +614,48 @@ describe("narrowPerHunk around live preedits", () => {
     const narrowed = narrowPerHunk(change, old, [{ from: 1, to: 4 }]);
     expect(narrowed.toJSON()).toEqual([[0, "Z"], 3, [0, "X"], 2]);
     expect(narrowed.apply(old).toString()).toBe("ZaniXhb");
+  });
+
+  describe("a split composition, `n` at [1, 2) and `ih` at [3, 5) in `anXihb`, and a change of two hunks", () => {
+    // `an` to `nP` and `ih` deleted: each hunk sees one piece.
+    const TWO = (): ChangeSet => ChangeSet.of([{ from: 0, to: 2, insert: "nP" }, { from: 3, to: 5 }], 6);
+
+    test("a composition both hunks touch is placed in neither: the piece a hunk replaces is replaced whole, and a cancel leaves exactly the new text", () => {
+      const spans = tagged("c", [1, 2], [3, 5]);
+      const narrowed = narrowPerHunk(TWO(), doc("anXihb"), spans);
+      expect(narrowed.toJSON()).toEqual([[2, "nP"], 1, [2], 1]);
+      expect(narrowed.apply(doc("anXihb")).toString()).toBe("nPXb");
+      expect(cancelled("anXihb", narrowed, spans)).toBe("nPXb");
+    });
+
+    // A guard: spans that name no composition are each placed by the hunk
+    // that holds them.
+    test("naming no composition, the piece the first hunk holds once is kept there", () => {
+      const spans = [{ from: 1, to: 2 }, { from: 3, to: 5 }];
+      const narrowed = narrowPerHunk(TWO(), doc("anXihb"), spans);
+      expect(narrowed.toJSON()).toEqual([[1], 1, [0, "P"], 1, [2], 1]);
+      expect(cancelled("anXihb", narrowed, spans)).toBe("PXb");
+    });
+
+    test("a span joined from overlapping spans of two compositions, one of them touched by both hunks, is not placed", () => {
+      // `an` of one composition holds `n` of the split one.
+      const spans = [...tagged("c2", [0, 2]), ...tagged("c1", [1, 2], [3, 5])];
+      const change = ChangeSet.of([{ from: 0, to: 2, insert: "xanQ" }, { from: 3, to: 5 }], 6);
+      const narrowed = narrowPerHunk(change, doc("anXihb"), spans);
+      expect(narrowed.toJSON()).toEqual([[2, "xanQ"], 1, [2], 1]);
+      expect(narrowed.apply(doc("anXihb")).toString()).toBe("xanQXb");
+    });
+  });
+
+  test("a composition one hunk touches is placed while another hunk touches a different composition", () => {
+    // `ni` at [1, 3) and `ka` at [6, 8) in `anib xkay`, each in a hunk of
+    // its own.
+    const spans = [...tagged("c1", [1, 3]), ...tagged("c2", [6, 8])];
+    const change = ChangeSet.of([{ from: 0, to: 3, insert: "niZ" }, { from: 5, to: 8, insert: "kaW" }], 9);
+    const narrowed = narrowPerHunk(change, doc("anib xkay"), spans);
+    expect(narrowed.toJSON()).toEqual([[1], 2, [0, "Z"], 2, [1], 2, [0, "W"], 1]);
+    expect(narrowed.apply(doc("anib xkay")).toString()).toBe("niZb kaWy");
+    expect(cancelled("anib xkay", narrowed, spans)).toBe("Zb Wy");
   });
 });
 

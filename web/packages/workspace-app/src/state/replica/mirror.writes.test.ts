@@ -351,9 +351,10 @@ describe("file installs", () => {
 
 type Composing = { hub: Mirror; composing: EditorView; ime: { composing: boolean } };
 
-/// A hub on `ab` attached to its server, a view composing `nih` at 1, and
-/// that preedit pushed: T is `anihb`.
-function pushed(): { v: Composing; updates: UpdateJson[] } {
+/// A hub on `ab` attached to its server, a view composing `preedit` at 1,
+/// and that preedit pushed: T is the preedit between `a` and `b`, `anihb`
+/// by default.
+function pushed(preedit = "nih"): { v: Composing; updates: UpdateJson[] } {
   const { hub } = newHub("ab");
   hub.applyStep(beginAttach(hub.replica()));
   hub.applyStep(noteHello(hub.replica(), ["lineage"]));
@@ -361,11 +362,25 @@ function pushed(): { v: Composing; updates: UpdateJson[] } {
   const composing = open(hub);
   const ime = seam(composing);
   ime.composing = true;
-  edit(composing, { from: 1, insert: "nih" }, "input.type.compose");
+  edit(composing, { from: 1, insert: preedit }, "input.type.compose");
   const sent = buildPushBatch(hub.replica());
   expect(sent.batch?.updates).toHaveLength(1);
   hub.applyStep(sent);
   return { v: { hub, composing, ime }, updates: sent.batch!.updates };
+}
+
+/// Another view on `hub` composing `text` at `at`, that preedit pushed and
+/// echoed.
+function composedElsewhere(hub: Mirror, at: number, text: string): Composing {
+  const composing = open(hub);
+  const ime = seam(composing);
+  ime.composing = true;
+  edit(composing, { from: at, insert: text }, "input.type.compose");
+  const sent = buildPushBatch(hub.replica());
+  expect(sent.batch?.updates).toHaveLength(1);
+  hub.applyStep(sent);
+  echo(hub, sent.batch!.updates);
+  return { hub, composing, ime };
 }
 
 /// The server's echo of pushed `updates`: the queue empties.
@@ -720,20 +735,150 @@ describe("a split composition's piece found by chance elsewhere in a changed lin
         const { v, updates } = pushed();
         echo(v.hub, updates);
         peerUpdate(v.hub, ChangeSet.of({ from: 2, insert: "X" }, 5));
-        const other = open(v.hub);
-        const otherIme = seam(other);
-        otherIme.composing = true;
-        edit(other, { from: 0, insert: "ka" }, "input.type.compose");
-        const sent = buildPushBatch(v.hub.replica());
-        expect(sent.batch?.updates).toHaveLength(1);
-        v.hub.applyStep(sent);
-        echo(v.hub, sent.batch!.updates);
+        const other = composedElsewhere(v.hub, 0, "ka");
         expect(v.hub.text()).toBe("kaanXihb");
         change(v.hub, "QkaXihb_n");
         expect(v.hub.text()).toBe("QkaXihb_n");
 
-        await end({ hub: v.hub, composing: other, ime: otherIme }, 0, 2, secondCommit);
+        await end(other, 0, 2, secondCommit);
         await end(v, 1, 4, firstCommit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+});
+
+describe("a split composition is kept only where its pieces stand in order, each in text of its own", () => {
+  // The peer's `X` and `Y` split `nih` into `n`, `i` and `h`, and `nii`
+  // into `n`, `i` and `i`. `ZnhiYb` holds `h` before `i`, and `ZniYb` one
+  // `i` for two pieces: neither line has a place for the composition, so
+  // the line replaces its text, a cancel leaves exactly the line, and a
+  // commit lands beside it.
+  const UNPLACED: Array<[string, string, string]> = [
+    ["nih", "ZnhiYb", `ZnhiY${J}b`],
+    ["nii", "ZniYb", `ZniY${J}b`],
+  ];
+  for (const [then, change] of PEER_LINES) {
+    for (const [preedit, line, committed] of UNPLACED) {
+      for (const [ending, commit, expected] of [["commit", J, committed], ["cancel", "", line]] as const) {
+        test(`${preedit} split by X and Y, then ${line} by ${then}, is none of the composition's: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+          const { v, updates } = pushed(preedit);
+          echo(v.hub, updates);
+          peerUpdate(v.hub, ChangeSet.of({ from: 2, insert: "X" }, 5));
+          peerUpdate(v.hub, ChangeSet.of({ from: 4, insert: "Y" }, 6));
+          expect(v.hub.text()).toBe(`anX${preedit[1]}Y${preedit[2]}b`);
+          change(v.hub, line);
+          expect(v.hub.text()).toBe(line);
+          await end(v, 1, 4, commit);
+          expectInStep(v.hub, expected);
+        });
+      }
+    }
+  }
+
+  // `ka` composed in a second view between `n` and `ih` gives `ankaihb`.
+  // `ZnQkaRb` holds `ka` once and no `ih`: `ka` is kept, and `n` and `ih`
+  // are replaced on both sides of it. `ZanQkaRihb` holds `n`, `ka` and
+  // `ih` in order in one way: all three are kept. `ZanQkaRnihb` holds `n`
+  // before `ih` in two ways, but one `n` before the kept `ka`: all three
+  // are kept.
+  for (const [then, change] of PEER_LINES) {
+    for (const [line, second, secondCommit, between, first, firstCommit, expected] of [
+      ["ZnQkaRb", "cancel", "", "ZnQRb", "cancel", "", "ZnQRb"],
+      ["ZnQkaRb", "commit", "KA", "ZnQKARb", "cancel", "", "ZnQKARb"],
+      ["ZanQkaRihb", "cancel", "", "ZanQRihb", "cancel", "", "ZaQRb"],
+      ["ZanQkaRihb", "cancel", "", "ZanQRihb", "commit", J, `Za${J}QRb`],
+      ["ZanQkaRihb", "commit", "KA", "ZanQKARihb", "cancel", "", "ZaQKARb"],
+      ["ZanQkaRnihb", "cancel", "", "ZanQRnihb", "cancel", "", "ZaQRnb"],
+      ["ZanQkaRnihb", "cancel", "", "ZanQRnihb", "commit", J, `Za${J}QRnb`],
+    ] as const) {
+      test(`${line} by ${then} after another view composed ka inside nih: the second view's ${second} gives ${JSON.stringify(between)}, then the first's ${first} ${JSON.stringify(expected)}`, async () => {
+        const { v, updates } = pushed();
+        echo(v.hub, updates);
+        const other = composedElsewhere(v.hub, 2, "ka");
+        expect(v.hub.text()).toBe("ankaihb");
+        change(v.hub, line);
+        expect(v.hub.text()).toBe(line);
+        await end(other, 2, 4, secondCommit);
+        expect(v.hub.text()).toBe(between);
+        await end(v, 1, 4, firstCommit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+});
+
+describe("a split composition whose pieces repeat is kept where they stand in order in exactly one way", () => {
+  // The peer's `X` splits `nn` (or two kana) into two equal pieces.
+  // `ZannbY` holds them in order in one way only, so both are kept in
+  // place, whether the line comes as one change or after `X` is taken out
+  // as a change of its own.
+  for (const [then, change] of PEER_LINES) {
+    for (const piece of ["n", "\u3053"]) {
+      for (const [delivery, separate] of [["in one change", false], ["after X is taken out on its own", true]] as const) {
+        for (const [ending, commit, expected] of [["commit", J, `Za${J}bY`], ["cancel", "", "ZabY"]] as const) {
+          test(`${piece}${piece} split by X, then Za${piece}${piece}bY by ${then} ${delivery}: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+            const preedit = piece + piece;
+            const { v, updates } = pushed(preedit);
+            echo(v.hub, updates);
+            peerUpdate(v.hub, ChangeSet.of({ from: 2, insert: "X" }, 4));
+            expect(v.hub.text()).toBe(`a${piece}X${piece}b`);
+            if (separate) {
+              change(v.hub, `a${preedit}b`);
+              expect(v.hub.text()).toBe(`a${preedit}b`);
+            }
+            change(v.hub, `Za${preedit}bY`);
+            expect(v.hub.text()).toBe(`Za${preedit}bY`);
+            await end(v, 1, 3, commit);
+            expectInStep(v.hub, expected);
+          });
+        }
+      }
+    }
+  }
+});
+
+describe("a split composition that two hunks of one change touch is placed in neither", () => {
+  // The peer's `X` splits `nih` into `n` and `ih`. A live update in two
+  // hunks, `an` to `nP` and `ih` deleted, shows each hunk one piece; the
+  // line it leaves, `nPXb`, has no `ih` after `n`, so as a whole-line
+  // update or a gap snapshot it replaces the composition's text, and so
+  // does the live update. A commit lands after the text that replaced the
+  // composition's first piece: the live update leaves `X` out of it.
+  const ARMS: Array<[string, (hub: Mirror) => void, string]> = [
+    ["a peer's live update in two hunks", (hub) => peerUpdate(hub, ChangeSet.of([{ from: 0, to: 2, insert: "nP" }, { from: 3, to: 5 }], 6)), `nP${J}Xb`],
+    ["a peer's whole-line update", (hub) => peerUpdate(hub, lineChange(hub.text(), "nPXb")), `nPX${J}b`],
+    ["a gap snapshot", (hub) => gapSnapshot(hub, "nPXb"), `nPX${J}b`],
+  ];
+  for (const [arm, deliver, committed] of ARMS) {
+    for (const [ending, commit, expected] of [["commit", J, committed], ["cancel", "", "nPXb"]] as const) {
+      test(`nPXb by ${arm} is none of the composition's: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+        const { v, updates } = pushed();
+        echo(v.hub, updates);
+        peerUpdate(v.hub, ChangeSet.of({ from: 2, insert: "X" }, 5));
+        deliver(v.hub);
+        expect(v.hub.text()).toBe("nPXb");
+        await end(v, 1, 4, commit);
+        expectInStep(v.hub, expected);
+      });
+    }
+  }
+
+  // A guard: a live update whose second hunk, `Y` after `b`, is away from
+  // the composition keeps it as the one-hunk update of the same line does.
+  const AWAY: Array<[string, (hub: Mirror) => void]> = [
+    ["a peer's live update in two hunks, one away from it,", (hub) => peerUpdate(hub, ChangeSet.of([{ from: 0, to: 3, insert: "Zan" }, { from: 6, insert: "Y" }], 6))],
+    ["a peer's whole-line update", (hub) => peerUpdate(hub, lineChange(hub.text(), "ZanihbY"))],
+  ];
+  for (const [arm, deliver] of AWAY) {
+    for (const [ending, commit, expected] of [["commit", J, `Za${J}bY`], ["cancel", "", "ZabY"]] as const) {
+      test(`ZanihbY by ${arm} keeps the composition in place: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+        const { v, updates } = pushed();
+        echo(v.hub, updates);
+        peerUpdate(v.hub, ChangeSet.of({ from: 2, insert: "X" }, 5));
+        deliver(v.hub);
+        expect(v.hub.text()).toBe("ZanihbY");
+        await end(v, 1, 4, commit);
         expectInStep(v.hub, expected);
       });
     }

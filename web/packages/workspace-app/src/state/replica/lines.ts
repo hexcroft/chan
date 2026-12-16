@@ -148,22 +148,25 @@ export interface PreeditSpan extends Span {
 /// `preedits` are the spans of `from` that hold a live composition; spans
 /// side by side are separate compositions and are mapped each on its own.
 /// Where the change above would delete some of a preedit's characters and
-/// insert text, the preedit is mapped on its own:
-/// - its text found exactly once in `to` is that occurrence, kept as it
-///   stands, and the texts on either side of it are changed on their own,
-///   so the composition's end replaces it in place; where another writer's
-///   text has split the composition, every other span of it must also be
-///   found in `to` on its side of that occurrence, since a short span is
-///   found by chance in text the composition did not write;
-/// - its text absent from `to`, or found there more than once, tells no
-///   occurrence apart, so the change replaces the whole preedit with the
+/// insert text, its composition is placed on its own. A composition is one
+/// span, or the spans another writer's text has split it into, which share
+/// a `composition`:
+/// - its spans found in `to` in exactly one way, in order and each in text
+///   of its own, are kept there as they stand, and the texts between are
+///   changed on their own, so the composition's end replaces them in
+///   place; a span the change above leaves untouched counts where that
+///   change puts it;
+/// - found in no such way, or in more than one, it tells no occurrence
+///   apart, so the change replaces each of its spans it meets with the
 ///   text that takes its place: the end then lands beside that text, no
 ///   copy of the preedit is added, and a cancelled composition leaves
 ///   exactly `to`.
+/// Compositions are placed one at a time in the order the change meets
+/// them, each searched for only between the spans kept already, since a
+/// short span is found by chance in text the composition did not write.
 /// A preedit the change above leaves whole, an insertion inside it
 /// included, or only deletes from, is mapped as that change maps it. Only
-/// text that holds a preedit is searched, so the cost stays that of the
-/// change above times the number of preedits.
+/// text that holds a preedit is searched.
 ///
 /// Throws a `TypeError` when either text holds a carriage return: callers
 /// normalize line breaks first, and an editor reads a `\r` as a line break
@@ -182,6 +185,11 @@ export function textChange(from: string, to: string, preedits: readonly PreeditS
 /// them into one replacement. A hunk that holds no preedit costs what it
 /// did without them.
 ///
+/// A composition that two hunks touch is placed in neither: each hunk sees
+/// only its own part of it, and a piece kept in one could be another
+/// writer's text while the rest of it is gone in the other. Each of its
+/// spans a hunk replaces is then replaced whole.
+///
 /// Throws a `TypeError`, as `textChange` does, when the old text a hunk
 /// covers or the text it inserts holds a carriage return. `ChangeSet.of`
 /// splits a string at a `\r`, but a `Text` built from lines keeps a `\r`
@@ -189,34 +197,62 @@ export function textChange(from: string, to: string, preedits: readonly PreeditS
 /// change rebuilt here from strings would turn it into a line break.
 export function narrowPerHunk(change: ChangeSet, oldDoc: Text, preedits: readonly PreeditSpan[] = []): ChangeSet {
   const specs: Spec[] = [];
+  const apart = acrossHunks(change, preedits);
   change.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
     const a = oldDoc.sliceString(fromA, toA);
     const b = inserted.toString();
     if (a.includes("\r") || b.includes("\r")) throw new TypeError("textChange: text holds a carriage return");
-    pushKeeping(specs, fromA, a, b, liveSpans(preedits, fromA, toA));
+    pushKeeping(specs, fromA, a, b, liveSpans(preedits, fromA, toA, apart));
   });
   return ChangeSet.of(specs, oldDoc.length);
 }
+
+/// The compositions of `preedits` that more than one hunk of `change`
+/// deletes from or inserts inside.
+function acrossHunks(change: ChangeSet, preedits: readonly PreeditSpan[]): Set<unknown> {
+  const hunkOf = new Map<unknown, number>();
+  const out = new Set<unknown>();
+  let hunk = 0;
+  change.iterChanges((fromA, toA) => {
+    hunk += 1;
+    for (const s of preedits) {
+      if (s.composition === undefined || fromA >= s.to || toA <= s.from) continue;
+      const seen = hunkOf.get(s.composition);
+      if (seen !== undefined && seen !== hunk) out.add(s.composition);
+      hunkOf.set(s.composition, hunk);
+    }
+  });
+  return out;
+}
+
+/// A preedit span as one hunk sees it; `placed: false` marks a span whose
+/// composition the hunk may not place.
+type LiveSpan = PreeditSpan & { placed?: false };
 
 /// The spans that hold characters of `[from, to)`, cut to it and shifted to
 /// start at `from`, in order, with overlapping spans joined. Spans that only
 /// touch stay apart: two compositions side by side are found in the new
 /// text each by its own text. A span joined from two compositions belongs
-/// to neither.
-function liveSpans(spans: readonly PreeditSpan[], from: number, to: number): PreeditSpan[] {
-  const cut: PreeditSpan[] = [];
+/// to neither, and is not placed when either may not be. The spans of the
+/// compositions in `apart` are marked not to be placed.
+function liveSpans(spans: readonly PreeditSpan[], from: number, to: number, apart: ReadonlySet<unknown> = new Set()): LiveSpan[] {
+  const cut: LiveSpan[] = [];
   for (const s of spans) {
     const lo = Math.max(s.from, from);
     const hi = Math.min(s.to, to);
-    if (hi > lo) cut.push({ from: lo - from, to: hi - from, composition: s.composition });
+    if (hi <= lo) continue;
+    const span: LiveSpan = { from: lo - from, to: hi - from, composition: s.composition };
+    if (apart.has(s.composition)) span.placed = false;
+    cut.push(span);
   }
   cut.sort((x, y) => x.from - y.from);
-  const out: PreeditSpan[] = [];
+  const out: LiveSpan[] = [];
   for (const s of cut) {
     const last = out[out.length - 1];
     if (last !== undefined && s.from < last.to) {
       last.to = Math.max(last.to, s.to);
       if (last.composition !== s.composition) last.composition = undefined;
+      if (s.placed === false) last.placed = false;
     } else out.push({ ...s });
   }
   return out;
@@ -245,48 +281,143 @@ function pushLines(specs: Spec[], at: number, a: string, b: string): void {
 
 /// `pushLines`, with `preedits` (spans of `a`, in order, none overlapping
 /// another) mapped as `textChange` describes.
-function pushKeeping(specs: Spec[], at: number, a: string, b: string, preedits: readonly PreeditSpan[]): void {
+function pushKeeping(specs: Spec[], at: number, a: string, b: string, preedits: readonly LiveSpan[]): void {
   if (preedits.length === 0) {
     pushLines(specs, at, a, b);
     return;
   }
   const base: Spec[] = [];
   pushLines(base, 0, a, b);
-  // A hunk that only inserts inside a preedit deletes none of it: mapped
-  // as it stands, the insertion stays and the composition's end replaces
-  // the preedit's characters alone.
-  const hit = preedits.filter((p) => base.some((s) => s.insert !== "" && s.from < s.to && s.from < p.to && s.to > p.from));
-  if (hit.length === 0) {
-    for (const s of base) specs.push({ from: at + s.from, to: at + s.to, insert: s.insert });
+  const hit = preedits.filter((p) => replaces(base, p));
+  const kept = hit.length === 0 ? [] : keptSpans(base, a, b, preedits, hit);
+  if (kept.length === 0) {
+    pushAbsorbing(specs, at, base, a, b, hit);
     return;
   }
-  for (const p of hit) {
-    const text = a.slice(p.from, p.to);
-    const k = onlyIndexOf(b, text);
-    if (k === null || splitsPair(a, p.from) || splitsPair(a, p.to) || splitsPair(b, k) || splitsPair(b, k + text.length)) continue;
-    if (!kinFound(preedits, p, a, b.slice(0, k), b.slice(k + text.length))) continue;
-    pushKeeping(specs, at, a.slice(0, p.from), b.slice(0, k), preedits.filter((q) => q.to <= p.from));
-    const after = preedits.filter((q) => q.from >= p.to).map((q) => ({ ...q, from: q.from - p.to, to: q.to - p.to }));
-    pushKeeping(specs, at + p.to, a.slice(p.to), b.slice(k + text.length), after);
-    return;
+  let fromA = 0;
+  let fromB = 0;
+  for (const k of kept) {
+    pushBetween(specs, at, a.slice(fromA, k.span.from), b.slice(fromB, k.at), fromA, preedits);
+    fromA = k.span.to;
+    fromB = k.at + k.span.to - k.span.from;
   }
-  for (const s of absorbed(base, a, b, hit)) specs.push({ from: at + s.from, to: at + s.to, insert: s.insert });
+  pushBetween(specs, at, a.slice(fromA), b.slice(fromB), fromA, preedits);
 }
 
-/// Whether every other span of `p`'s composition among `preedits` (spans
-/// of `a`) is found in the text of `b` on its side of where `p` is kept:
-/// `before` for a span before `p`, `after` for one after it.
-function kinFound(preedits: readonly PreeditSpan[], p: PreeditSpan, a: string, before: string, after: string): boolean {
-  if (p.composition === undefined) return true;
-  return preedits.every((q) => q === p || q.composition !== p.composition || (q.to <= p.from ? before : after).includes(a.slice(q.from, q.to)));
+/// Whether a hunk of `base` deletes some of `p`'s characters and inserts
+/// text. A hunk that only inserts inside a preedit deletes none of it:
+/// mapped as it stands, the insertion stays and the composition's end
+/// replaces the preedit's characters alone.
+function replaces(base: readonly Spec[], p: Span): boolean {
+  return base.some((s) => s.insert !== "" && s.from < s.to && s.from < p.to && s.to > p.from);
 }
 
-/// Where `text` occurs in `s` when it occurs there exactly once, counting
-/// overlapping occurrences; null otherwise.
-function onlyIndexOf(s: string, text: string): number | null {
-  const first = s.indexOf(text);
-  if (first < 0 || s.indexOf(text, first + 1) >= 0) return null;
+/// `base` (the change of `a` into `b`) with each of `hit` replaced whole
+/// (`absorbed`), added to `specs` at `at`.
+function pushAbsorbing(specs: Spec[], at: number, base: readonly Spec[], a: string, b: string, hit: readonly Span[]): void {
+  for (const s of hit.length === 0 ? base : absorbed(base, a, b, hit)) specs.push({ from: at + s.from, to: at + s.to, insert: s.insert });
+}
+
+/// The change of `a` into `b`, the text between two kept spans, found at
+/// `fromA`: changed on its own, with each preedit in it that this change
+/// replaces replaced whole. A composition was placed, or not, over the
+/// whole text, so nothing here is searched again.
+function pushBetween(specs: Spec[], at: number, a: string, b: string, fromA: number, preedits: readonly Span[]): void {
+  const base: Spec[] = [];
+  pushLines(base, 0, a, b);
+  const inside = preedits.filter((p) => p.from >= fromA && p.to <= fromA + a.length).map((p) => ({ from: p.from - fromA, to: p.to - fromA }));
+  pushAbsorbing(specs, at + fromA, base, a, b, inside.filter((p) => replaces(base, p)));
+}
+
+/// A preedit span kept as it stands, `at` where its text starts in `b`.
+interface Kept {
+  span: Span;
+  at: number;
+}
+
+/// The spans of the compositions `hit` meets that are kept where their
+/// text stands in `b`, in order. A composition is all the spans that share
+/// its `composition`, or one span that names none, and it is kept whole or
+/// not at all; one marked not to be placed is not. Compositions are
+/// placed in the order `hit` meets them, each between the spans kept
+/// already, and those left are tried again after a pass that kept one: a
+/// composition found twice in `b` may be found once between the spans kept
+/// since.
+function keptSpans(base: readonly Spec[], a: string, b: string, preedits: readonly LiveSpan[], hit: readonly LiveSpan[]): Kept[] {
+  const groups: PreeditSpan[][] = [];
+  for (const h of hit) {
+    if (h.placed === false || groups.some((g) => g.includes(h))) continue;
+    groups.push(h.composition === undefined ? [h] : preedits.filter((q) => q.composition === h.composition));
+  }
+  let kept: Kept[] = [];
+  let open = groups;
+  for (;;) {
+    const left: PreeditSpan[][] = [];
+    for (const g of open) {
+      const at = placement(base, a, b, g, kept);
+      if (at === null) left.push(g);
+      else kept = [...kept, ...g.map((span, i) => ({ span, at: at[i]! }))].sort((x, y) => x.span.from - y.span.from);
+    }
+    if (left.length === open.length) return kept;
+    open = left;
+  }
+}
+
+/// Where in `b` each of `spans` (one composition's, in order) starts, when
+/// exactly one placement puts each span's text there in order, each in
+/// text of its own, between the spans `kept` holds on either side of it;
+/// null otherwise. A span no hunk of `base` touches is where `base` puts
+/// it. The earliest placement and the latest bound every other, so the
+/// placement is the only one when they are the same.
+function placement(base: readonly Spec[], a: string, b: string, spans: readonly Span[], kept: readonly Kept[]): number[] | null {
+  const texts = spans.map((s) => a.slice(s.from, s.to));
+  const fixed = spans.map((s) => standsAt(base, s));
+  const lo: number[] = [];
+  const hi: number[] = [];
+  for (const s of spans) {
+    let l = 0;
+    let h = b.length;
+    for (const k of kept) {
+      if (k.span.to <= s.from) l = Math.max(l, k.at + k.span.to - k.span.from);
+      else if (k.span.from >= s.to) h = Math.min(h, k.at);
+    }
+    lo.push(l);
+    hi.push(h);
+  }
+  const first: number[] = [];
+  let pos = 0;
+  for (let i = 0; i < spans.length; i += 1) {
+    const least = Math.max(lo[i]!, pos);
+    const k = fixed[i] ?? b.indexOf(texts[i]!, least);
+    if (k < least || k + texts[i]!.length > hi[i]!) return null;
+    first.push(k);
+    pos = k + texts[i]!.length;
+  }
+  let end = b.length;
+  for (let i = spans.length - 1; i >= 0; i -= 1) {
+    const most = Math.min(hi[i]!, end) - texts[i]!.length;
+    const k = fixed[i] ?? (most < lo[i]! ? -1 : b.lastIndexOf(texts[i]!, most));
+    if (k !== first[i]) return null;
+    end = k;
+  }
+  for (let i = 0; i < spans.length; i += 1) {
+    const s = spans[i]!;
+    const k = first[i]!;
+    if (splitsPair(a, s.from) || splitsPair(a, s.to) || splitsPair(b, k) || splitsPair(b, k + texts[i]!.length)) return null;
+  }
   return first;
+}
+
+/// Where `s` starts in `b` when no hunk of `base` (in order) touches its
+/// characters or inserts inside it; null otherwise.
+function standsAt(base: readonly Spec[], s: Span): number | null {
+  let shift = 0;
+  for (const h of base) {
+    if (h.to <= s.from) shift += h.insert.length - (h.to - h.from);
+    else if (h.from >= s.to) break;
+    else return null;
+  }
+  return s.from + shift;
 }
 
 /// `base` (the change of `a` into `b`, in order) widened so that each of
