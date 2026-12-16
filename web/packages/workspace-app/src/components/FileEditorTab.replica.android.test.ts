@@ -316,6 +316,7 @@ const steps: Array<[Step, "source" | "wysiwyg"]> = [
   ["a switch to the other mode", "wysiwyg"],
   ["a move to another pane", "source"],
   ["a Reload whose read is out", "source"],
+  ["a Reload whose read is out", "wysiwyg"],
 ];
 
 describe("a commit the IME wrote before CodeMirror's frame", () => {

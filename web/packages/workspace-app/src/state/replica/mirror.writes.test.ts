@@ -228,6 +228,24 @@ describe("an engine step with two hunks around a preedit", () => {
       expectInStep(v.hub, expected);
     });
   }
+
+  // One hunk inserts the preedit's text before it, so the whole new text
+  // holds that text twice and tells no occurrence apart; hunk by hunk, the
+  // preedit lies in neither hunk and is never touched.
+  for (const [ending, commit, expected] of [
+    ["commit", J, `nihx ${J}z`],
+    ["cancel", "", "nihx z"],
+  ] as const) {
+    test(`that also inserts the preedit's text elsewhere keeps the preedit in place: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+      const v = composeInto("x y", 2);
+      expect(v.hub.text()).toBe("x nihy");
+      v.hub.applyStep(stepTo("nihx nihz", ChangeSet.of([{ from: 0, insert: "nih" }, { from: 5, to: 6, insert: "z" }], 6)));
+      expect(v.hub.text()).toBe("nihx nihz");
+
+      await end(v, 2, 5, commit);
+      expectInStep(v.hub, expected);
+    });
+  }
 });
 
 describe("person writes", () => {
@@ -417,6 +435,25 @@ describe("a whole-line update whose text tells no preedit occurrence apart", () 
         expect(v.hub.text().split("nih").length).toBe(line.split("nih").length);
       });
     }
+  }
+});
+
+describe("an engine step that moves a preedit, then one that replaces its line whole", () => {
+  // The second step finds the preedit where the first moved it, not where
+  // it was when the composition wrote it.
+  for (const [ending, commit, expected] of [
+    ["commit", J, `QQQQZa${J}bX`],
+    ["cancel", "", "QQQQZabX"],
+  ] as const) {
+    test(`keeps the preedit in place: ${ending} gives ${JSON.stringify(expected)}`, async () => {
+      const v = composeInto("ab", 1);
+      v.hub.applyStep(stepTo("QQQQanihb", ChangeSet.of([{ from: 0, insert: "QQQQ" }], 5)));
+      v.hub.applyStep(stepTo("QQQQZanihbX", ChangeSet.of([{ from: 0, to: 9, insert: "QQQQZanihbX" }], 9)));
+      expect(v.hub.text()).toBe("QQQQZanihbX");
+
+      await end(v, 1, 4, commit);
+      expectInStep(v.hub, expected);
+    });
   }
 });
 

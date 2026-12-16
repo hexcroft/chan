@@ -279,6 +279,17 @@ describe("narrowPerHunk", () => {
     expect(narrowed.apply(old).toString()).toBe("top\nZanihb \nend");
   });
 
+  test("a hunk over an old line that holds a carriage return throws, as textChange does for a text with one", () => {
+    const old = Text.of(["a\rb", "c"]);
+    expect(() => narrowPerHunk(ChangeSet.of([{ from: 0, to: 3, insert: "x" }], old.length), old)).toThrow(TypeError);
+  });
+
+  test("a carriage return a hunk inserts reaches it as a line break", () => {
+    const old = doc("ab");
+    const narrowed = narrowPerHunk(ChangeSet.of([{ from: 1, insert: "\r" }], old.length), old);
+    expect(narrowed.apply(old).toString()).toBe("a\nb");
+  });
+
   test("hunks that only delete stay deletion-only", () => {
     const old = doc("a  \nb \nc");
     const change = ChangeSet.of([{ from: 1, to: 3 }, { from: 5, to: 6 }], old.length);

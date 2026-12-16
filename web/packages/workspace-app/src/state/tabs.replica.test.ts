@@ -414,6 +414,63 @@ describe("a re-open of a missing hub tab as another file", () => {
       queue: queue(hub) }).toEqual({ ...before, missing: true, doc: hub, text: "mine", queue: [] });
     expect(notes).toContain("Re-open of notes/b.md was not applied: the tab was edited while it read. The tab keeps its text.");
   });
+
+  // The re-open begins over an idle hub, so it reads; a view that starts
+  // composing before the answer is still never moved under.
+  test("with a view that starts composing once the read is out ends as edited: the tab keeps its path, kind, mode, text and hub", async () => {
+    const pane = resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "mine");
+    readTab(TAB)!.fileMissing = { path: PATH, fragment: null };
+    const { ime } = openView(hub);
+    const before = { path: readTab(TAB)!.path, kind: readTab(TAB)!.fileKind, mode: readTab(TAB)!.mode, content: readTab(TAB)!.content };
+    const read = vi.spyOn(api, "readStream").mockImplementation(async () => {
+      ime.composing = true;
+      return answer("notes/b.md", "theirs");
+    });
+    read.mockClear();
+
+    beginMissingFileReopen(TAB, "open", true);
+    await openInPane(pane.id, "notes/b.md");
+    endMissingFileReopen(TAB);
+
+    const t = readTab(TAB)!;
+    expect({ reads: read.mock.calls.map((call) => call[0]), tabs: pane.tabs.map((tab) => tab.id) }).toEqual({ reads: ["notes/b.md"], tabs: [TAB] });
+    expect({ path: t.path, kind: t.fileKind, mode: t.mode, content: t.content, missing: t.fileMissing !== null, doc: tabDocFor(TAB), text: hub.text(),
+      queue: queue(hub) }).toEqual({ ...before, missing: true, doc: hub, text: "mine", queue: [] });
+    expect(notes).toContain("Re-open of notes/b.md was not applied: the tab was edited while it read. The tab keeps its text.");
+  });
+});
+
+describe("a Reload over a hub whose view starts composing once the read is out", () => {
+  // The Reload begins over an idle hub, so it reads with the tab read-only;
+  // a composition that starts before the answer still keeps the hub as one
+  // live when the Reload began does. Each text here may not have a hub, so
+  // taking it would retire the hub under the composition.
+  const unheld: Array<[string, string, Partial<FileResponse>, () => void]> = [
+    ["over the hub's budget", "disk text", { max_editable_bytes: 4 }, () => {}],
+    ["with a carriage return", "disk\r\ntext", {}, () => {}],
+    ["read with the flag turned off", "disk text", {}, () => localStorage.removeItem("chan.replica")],
+  ];
+
+  test.each(unheld)("of text %s ends as edited and leaves the hub, its text, its queue and the tab's text", async (_what, text, extra, during) => {
+    resetLayout([blank(TAB)]);
+    const hub = await install(TAB, "one");
+    expect(setTabContentByPerson(readTab(TAB)!, "one two")).toBe("applied");
+    readTab(TAB)!.saved = readTab(TAB)!.content;
+    const { ime } = openView(hub);
+    const kept = { text: hub.text(), queue: queue(hub) };
+    expect(kept.queue).toHaveLength(1);
+    vi.spyOn(api, "readStream").mockImplementation(async () => {
+      ime.composing = true;
+      during();
+      return answer(PATH, text, extra);
+    });
+
+    expect(await refreshTabFromDisk(TAB)).toBe("edited");
+
+    expect({ doc: tabDocFor(TAB), retired: hub.retired, text: hub.text(), queue: queue(hub), content: readTab(TAB)!.content })
+      .toEqual({ doc: hub, retired: false, ...kept, content: "one two" });
+  });
 });
 
 describe("a save mirrored to another tab of the same path", () => {

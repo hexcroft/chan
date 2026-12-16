@@ -170,12 +170,17 @@ export function textChange(from: string, to: string, preedits: readonly Span[] =
 /// diff of the whole text would fold the two hunks and the preedit between
 /// them into one replacement. A hunk that holds no preedit costs what it
 /// did without them.
+///
+/// Throws a `TypeError`, as `textChange` does, when the old text a hunk
+/// covers holds a carriage return. Only `oldDoc` can: a hunk's inserted
+/// text is a `Text`, which reads a `\r` as a line break, while a `Text`
+/// built from lines keeps a `\r` inside one.
 export function narrowPerHunk(change: ChangeSet, oldDoc: Text, preedits: readonly Span[] = []): ChangeSet {
   const specs: Spec[] = [];
   change.iterChanges((fromA, toA, _fromB, _toB, inserted) => {
     const a = oldDoc.sliceString(fromA, toA);
     const b = inserted.toString();
-    if (a.includes("\r") || b.includes("\r")) throw new TypeError("textChange: text holds a carriage return");
+    if (a.includes("\r")) throw new TypeError("textChange: text holds a carriage return");
     pushKeeping(specs, fromA, a, b, liveSpans(preedits, fromA, toA));
   });
   return ChangeSet.of(specs, oldDoc.length);
