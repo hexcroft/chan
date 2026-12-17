@@ -170,10 +170,31 @@ pub(crate) fn can_fit_phase_in_cli_deadline(
     cli_deadline.is_none_or(|limit| limit.saturating_duration_since(now) >= needed)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_BACKSTOP_COMMIT_WINDOW_MS: u64;
+}
+
+/// Override [`BACKSTOP_COMMIT_WINDOW_MS`] for the scoped async test future
+/// without affecting any other test running concurrently in the same process.
+#[cfg(test)]
+pub(crate) async fn with_test_backstop_commit_window<F: std::future::Future>(
+    ms: u64,
+    fut: F,
+) -> F::Output {
+    TEST_BACKSTOP_COMMIT_WINDOW_MS.scope(ms, fut).await
+}
+
 /// Compute the backstop commit deadline from the earliest send time of any
 /// prepare request carrying `deadHostBackstopMs`.
 pub(crate) fn backstop_commit_deadline_from(earliest_disarm_sent: Instant) -> Instant {
-    earliest_disarm_sent + Duration::from_millis(BACKSTOP_COMMIT_WINDOW_MS)
+    #[cfg(test)]
+    let window_ms = TEST_BACKSTOP_COMMIT_WINDOW_MS
+        .try_with(|ms| *ms)
+        .unwrap_or(BACKSTOP_COMMIT_WINDOW_MS);
+    #[cfg(not(test))]
+    let window_ms = BACKSTOP_COMMIT_WINDOW_MS;
+    earliest_disarm_sent + Duration::from_millis(window_ms)
 }
 
 /// Record the earliest send timestamp of any finalize request carrying
@@ -4501,6 +4522,8 @@ pub(crate) struct ClosePreflightState {
     pub(crate) shutdown_admission_sealed: AtomicBool,
     pub(crate) upgrade_state: Mutex<UpgradeState>,
     unprevented_closes: Mutex<HashSet<String>>,
+    #[cfg(test)]
+    workspace_snapshot_observations: Mutex<Vec<(ShutdownPhase, bool)>>,
 }
 
 impl ClosePreflightState {
@@ -4546,6 +4569,27 @@ impl ClosePreflightState {
     /// Release a reserved incarnation when `WebviewWindowBuilder::build()` fails.
     pub(crate) fn release_window(&self, label: &str, incarnation: u64) -> bool {
         self.registry.release_incarnation(label, incarnation)
+    }
+
+    /// Record the shutdown phase and admission-seal state observed at the start
+    /// of a workspace snapshot during tests.
+    #[cfg(test)]
+    pub(crate) fn record_workspace_snapshot_observation(&self) {
+        let phase = lock_or_recover(&self.shutdown).phase().clone();
+        let sealed = self.is_shutdown_admission_sealed();
+        lock_or_recover(&self.workspace_snapshot_observations).push((phase, sealed));
+    }
+
+    /// No-op outside test builds.
+    #[cfg(not(test))]
+    #[inline]
+    pub(crate) fn record_workspace_snapshot_observation(&self) {}
+
+    /// Return the `(phase, admission_sealed)` observations recorded whenever
+    /// workspace snapshotting ran.
+    #[cfg(test)]
+    pub(crate) fn workspace_snapshot_observations(&self) -> Vec<(ShutdownPhase, bool)> {
+        lock_or_recover(&self.workspace_snapshot_observations).clone()
     }
 
     /// Propagate `PageLoadEvent::Started` to both the document registry and

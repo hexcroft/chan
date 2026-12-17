@@ -1612,6 +1612,9 @@ fn persist_workspaces(state: &AppState) {
 /// [`persist_workspaces`] without the shutdown check, for the snapshot a
 /// normal shutdown writes before it drains the tenants.
 fn snapshot_workspaces(state: &AppState) {
+    state
+        .close_preflight
+        .record_workspace_snapshot_observation();
     let Some(embedded) = state.embedded() else {
         return;
     };
@@ -27104,6 +27107,13 @@ mod tests {
 
             let discard_started = Arc::new(tokio::sync::Notify::new());
             let discard_notify = Arc::clone(&discard_started);
+            let caller_dropped = Arc::new(tokio::sync::Notify::new());
+            let caller_dropped_handler = Arc::clone(&caller_dropped);
+            let late_reply_accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let late_reply_flag = Arc::clone(&late_reply_accepted);
+            let responder_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+                Arc::new(Mutex::new(None));
+            let responder_slot = Arc::clone(&responder_handle);
             driver.set_finalize_handler(move |drv, lbl, detail| {
                 let reg = &drv.state().close_preflight.registry;
                 match detail.action {
@@ -27121,8 +27131,37 @@ mod tests {
                         },
                     ),
                     close_preflight::FinalizeAction::CommitDiscard => {
-                        // Stall CommitDiscard until the caller disconnects.
+                        // Signal arrival, wait until the caller drops `rx`, then
+                        // deliver a prompt DiscardedOk well below the finalize
+                        // timeout. Cooperative EOF retirement must abort before
+                        // that reply can commit the hide.
                         discard_notify.notify_one();
+                        let state_reply = Arc::clone(drv.state());
+                        let lbl_owned = lbl.to_string();
+                        let detail_owned = detail.clone();
+                        let dropped_wait = Arc::clone(&caller_dropped_handler);
+                        let accepted_flag = Arc::clone(&late_reply_flag);
+                        let task = tokio::spawn(async move {
+                            dropped_wait.notified().await;
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            let res = state_reply.close_preflight.registry.handle_finalized(
+                                &lbl_owned,
+                                close_preflight::ClosePreflightFinalized {
+                                    operation_id: detail_owned.operation_id,
+                                    request_id: detail_owned.request_id,
+                                    document_id: detail_owned.document_id,
+                                    status: close_preflight::FinalizeStatus::DiscardedOk,
+                                    short_lease_disarmed: true,
+                                    verified_targets: detail_owned.targets.unwrap_or_default(),
+                                    updated_report: None,
+                                    reasons: Vec::new(),
+                                },
+                            );
+                            if res.is_ok() {
+                                accepted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        });
+                        *responder_slot.lock().unwrap() = Some(task);
                         Ok(())
                     }
                     _ => Ok(()),
@@ -27136,12 +27175,29 @@ mod tests {
                 window_ops::hide_window_async(driver_task, state_task, label.to_string(), tx).await;
             });
             discard_started.notified().await;
+            let eof_started = std::time::Instant::now();
             drop(rx);
+            tokio::task::yield_now().await;
+            caller_dropped.notify_one();
             handle.await.expect("hide task finished cleanly");
+            let eof_elapsed = eof_started.elapsed();
+            let responder_task = responder_handle.lock().unwrap().take();
+            if let Some(task) = responder_task {
+                let _ = task.await;
+            }
+            assert!(
+                eof_elapsed < close_preflight::FINALIZE_TIMEOUT_VISIBLE,
+                "caller EOF during CommitDiscard must abort before discard timeout (elapsed={eof_elapsed:?})"
+            );
+            assert!(
+                !late_reply_accepted.load(std::sync::atomic::Ordering::SeqCst),
+                "late DiscardedOk after caller EOF must not be accepted by the retired waiter"
+            );
             assert_eq!(driver.restored_labels(), vec![label.to_string()]);
             assert!(!state.close_preflight.claims.has_non_quit_claim());
             assert!(driver.has_window(label));
             assert!(driver.buried_labels().is_empty());
+            assert!(driver.destroyed_windows().is_empty());
         }
 
         #[tokio::test]
@@ -27218,6 +27274,13 @@ mod tests {
                 });
                 let discard_started = Arc::new(tokio::sync::Notify::new());
                 let discard_notify = Arc::clone(&discard_started);
+                let caller_dropped = Arc::new(tokio::sync::Notify::new());
+                let caller_dropped_handler = Arc::clone(&caller_dropped);
+                let late_reply_accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let late_reply_flag = Arc::clone(&late_reply_accepted);
+                let responder_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+                    Arc::new(Mutex::new(None));
+                let responder_slot = Arc::clone(&responder_handle);
                 driver.set_finalize_handler(move |drv, lbl, detail| {
                     let reg = &drv.state().close_preflight.registry;
                     match detail.action {
@@ -27236,6 +27299,32 @@ mod tests {
                         ),
                         close_preflight::FinalizeAction::CommitDiscard => {
                             discard_notify.notify_one();
+                            let state_reply = Arc::clone(drv.state());
+                            let lbl_owned = lbl.to_string();
+                            let detail_owned = detail.clone();
+                            let dropped_wait = Arc::clone(&caller_dropped_handler);
+                            let accepted_flag = Arc::clone(&late_reply_flag);
+                            let task = tokio::spawn(async move {
+                                dropped_wait.notified().await;
+                                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                                let res = state_reply.close_preflight.registry.handle_finalized(
+                                    &lbl_owned,
+                                    close_preflight::ClosePreflightFinalized {
+                                        operation_id: detail_owned.operation_id,
+                                        request_id: detail_owned.request_id,
+                                        document_id: detail_owned.document_id,
+                                        status: close_preflight::FinalizeStatus::DiscardedOk,
+                                        short_lease_disarmed: true,
+                                        verified_targets: detail_owned.targets.unwrap_or_default(),
+                                        updated_report: None,
+                                        reasons: Vec::new(),
+                                    },
+                                );
+                                if res.is_ok() {
+                                    accepted_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
+                            });
+                            *responder_slot.lock().unwrap() = Some(task);
                             Ok(())
                         }
                         _ => Ok(()),
@@ -27257,12 +27346,37 @@ mod tests {
                     .await;
                 });
                 discard_started.notified().await;
+                let eof_started = std::time::Instant::now();
                 drop(rx);
+                tokio::task::yield_now().await;
+                caller_dropped.notify_one();
                 handle.await.expect("close task finished cleanly");
+                let eof_elapsed = eof_started.elapsed();
+                let responder_task = responder_handle.lock().unwrap().take();
+                if let Some(task) = responder_task {
+                    let _ = task.await;
+                }
+                assert!(
+                    eof_elapsed < close_preflight::FINALIZE_TIMEOUT_VISIBLE,
+                    "caller EOF during close CommitDiscard must abort before discard timeout (elapsed={eof_elapsed:?})"
+                );
+                assert!(
+                    !late_reply_accepted.load(std::sync::atomic::Ordering::SeqCst),
+                    "late DiscardedOk after close caller EOF must not be accepted"
+                );
                 assert_eq!(driver.restored_labels(), vec![local_label.clone()]);
                 assert!(!state.close_preflight.claims.has_non_quit_claim());
                 assert!(driver.has_window(&local_label));
                 assert!(driver.destroyed_windows().is_empty());
+                assert!(
+                    state
+                        .embedded()
+                        .expect("embedded")
+                        .local_window_records()
+                        .iter()
+                        .any(|r| r.window_id == row.window_id),
+                    "caller EOF during close CommitDiscard must not delete the local window row"
+                );
             }
 
             // Subcase 2: caller EOF AFTER commit in `run_sealed_connection_teardown` still
@@ -32165,6 +32279,631 @@ mod tests {
             );
 
             embedded.shutdown_all().await.expect("shutdown embedded");
+        }
+
+        #[tokio::test]
+        async fn hide_commit_gate_rejects_expired_backstop_deadline_on_commit_turn_and_restores_page(
+        ) {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let label = "local::w-hide-deadline";
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.install_clean_page_responders();
+            driver.add_registered_window(label, "Hide Deadline", "doc-hd");
+            driver.add_registered_window("local::other", "Other", "doc-other");
+
+            // Turn 1: hide entry probe. Turn 2: preflight probe.
+            // Turn 3: hide commit UI turn -- delay past the scoped 120ms backstop window.
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let fired_hook = Arc::clone(&fired);
+            driver.set_on_main_hook(move |_, turn| {
+                if turn == 3 && !fired_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(180));
+                }
+            });
+
+            let res = close_preflight::with_test_backstop_commit_window(120, async {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                window_ops::hide_window_async(driver.clone(), Arc::clone(&state), label.into(), tx)
+                    .await;
+                rx.await.expect("hide reply")
+            })
+            .await;
+
+            assert!(
+                fired.load(std::sync::atomic::Ordering::SeqCst),
+                "commit-turn delay hook must have fired"
+            );
+            assert_eq!(
+                res,
+                Err("hide commit deadline expired during preflight".to_string()),
+                "expired backstop deadline on hide commit turn must be refused by commit gate"
+            );
+            assert_eq!(driver.restored_labels(), vec![label.to_string()]);
+            assert!(driver.buried_labels().is_empty());
+            assert!(driver.hidden_in_place().is_empty());
+            assert!(driver.destroyed_windows().is_empty());
+            assert!(driver.graceful_closes().is_empty());
+            assert!(driver.has_window(label));
+        }
+
+        #[tokio::test]
+        async fn close_commit_gate_rejects_expired_backstop_deadline_on_local_and_remote_commit_turns(
+        ) {
+            if !embedded::in_own_chan_home(
+                "tests::close_preflight_integration::close_commit_gate_rejects_expired_backstop_deadline_on_local_and_remote_commit_turns",
+            ) {
+                return;
+            }
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = state_with_embedded(dir.path()).await;
+            let embedded = state.embedded().expect("embedded");
+            embedded.install_local_window_registry_for_tests();
+
+            // 1. Local window close commit gate.
+            {
+                let row = embedded
+                    .host_for_tests()
+                    .window_registry()
+                    .unwrap()
+                    .create(chan_server::WindowKind::Terminal, None);
+                let label = format!("local::{}", row.window_id);
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window(&label, "Local Deadline", "doc-loc-dl");
+                driver.add_registered_window("local::other", "Other", "doc-other");
+
+                // Turn 1: preflight probe. Turn 2: local close commit UI turn.
+                let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let fired_hook = Arc::clone(&fired);
+                driver.set_on_main_hook(move |_, turn| {
+                    if turn == 2 && !fired_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(180));
+                    }
+                });
+
+                let res = close_preflight::with_test_backstop_commit_window(120, async {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    window_ops::close_window_with_expected_tenant(
+                        driver.clone(),
+                        Arc::clone(&state),
+                        row.window_id.clone(),
+                        chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+                        chan_server::ExpectedControlTenant::Any,
+                        tx,
+                    )
+                    .await;
+                    rx.await.expect("local close reply")
+                })
+                .await;
+
+                assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(
+                    res,
+                    Err("close commit deadline expired during preflight".to_string()),
+                    "local close must reject expired backstop deadline at commit gate"
+                );
+                assert_eq!(driver.restored_labels(), vec![label.clone()]);
+                assert!(driver.destroyed_windows().is_empty());
+                assert!(driver.graceful_closes().is_empty());
+                assert!(driver.has_window(&label));
+                assert!(
+                    embedded
+                        .local_window_records()
+                        .iter()
+                        .any(|r| r.window_id == row.window_id),
+                    "expired local close must keep local window row"
+                );
+            }
+
+            // 2. Remote devserver window close commit gate.
+            {
+                let ds_id = "ds-rem-dl";
+                let remote_label = "lib-rem-dl::w-rem-dl";
+                state
+                    .devservers
+                    .set(ds_id.into(), mock_devserver_conn(9971, "box-rem-dl"));
+                state.devserver_feed.register_windows(
+                    ds_id.into(),
+                    Arc::new(Mutex::new(
+                        window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                            sample_remote_record("lib-rem-dl", "w-rem-dl", None),
+                        ]),
+                    )),
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window(remote_label, "Remote Deadline", "doc-rem-dl");
+                driver.add_registered_window("local::other", "Other", "doc-other");
+                driver.set_remote_discard_hook(|_, _, _, _| Ok(chan_server::CloseOutcome::Removed));
+
+                // Turn 1: preflight probe. Turn 2: remote close commit UI turn.
+                let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let fired_hook = Arc::clone(&fired);
+                driver.set_on_main_hook(move |_, turn| {
+                    if turn == 2 && !fired_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(180));
+                    }
+                });
+
+                let res = close_preflight::with_test_backstop_commit_window(120, async {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    window_ops::close_window_with_expected_tenant(
+                        driver.clone(),
+                        Arc::clone(&state),
+                        remote_label.to_string(),
+                        chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+                        chan_server::ExpectedControlTenant::Any,
+                        tx,
+                    )
+                    .await;
+                    rx.await.expect("remote close reply")
+                })
+                .await;
+
+                assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(
+                    res,
+                    Err("close commit deadline expired during preflight".to_string()),
+                    "remote close must reject expired backstop deadline at commit gate"
+                );
+                assert_eq!(driver.restored_labels(), vec![remote_label.to_string()]);
+                assert!(driver.remote_discards().is_empty());
+                assert!(driver.destroyed_windows().is_empty());
+                assert!(driver.graceful_closes().is_empty());
+                assert!(driver.has_window(remote_label));
+            }
+
+            // 3. Disconnected control-terminal close commit gate.
+            {
+                let ds_id = "ds-ctrl-dl";
+                let ct_label = serve::control_terminal_label(ds_id);
+                let (_, ctrl_prefix) = embedded
+                    .open_terminal_with_command("true".into())
+                    .await
+                    .expect("mount control tenant");
+                embedded
+                    .mint_control_window(
+                        ct_label.clone(),
+                        "lib-ctrl-dl".into(),
+                        ctrl_prefix.clone(),
+                    )
+                    .expect("mint control window");
+                state.control_terminal_runs.lock().unwrap().insert(
+                    ds_id.into(),
+                    ControlTerminalRun {
+                        generation: 1,
+                        prefix: ctrl_prefix.clone(),
+                        script_based: true,
+                        incarnation: None,
+                    },
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window(&ct_label, "Control Deadline", "doc-ctrl-dl");
+                driver.add_registered_window("local::other", "Other", "doc-other");
+
+                // Turn 1: preflight probe. Turn 2: disconnected control close commit UI turn.
+                let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let fired_hook = Arc::clone(&fired);
+                driver.set_on_main_hook(move |_, turn| {
+                    if turn == 2 && !fired_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(180));
+                    }
+                });
+
+                let res = close_preflight::with_test_backstop_commit_window(120, async {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    window_ops::close_window_with_expected_tenant(
+                        driver.clone(),
+                        Arc::clone(&state),
+                        ct_label.clone(),
+                        chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+                        chan_server::ExpectedControlTenant::Exact(ctrl_prefix.clone()),
+                        tx,
+                    )
+                    .await;
+                    rx.await.expect("disconnected control close reply")
+                })
+                .await;
+
+                assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+                assert_eq!(
+                    res,
+                    Err("close commit deadline expired during preflight".to_string()),
+                    "disconnected control close must reject expired backstop deadline at commit gate"
+                );
+                assert_eq!(driver.restored_labels(), vec![ct_label.clone()]);
+                assert!(driver.destroyed_windows().is_empty());
+                assert!(driver.graceful_closes().is_empty());
+                assert!(driver.has_window(&ct_label));
+                assert!(
+                    state
+                        .control_terminal_runs
+                        .lock()
+                        .unwrap()
+                        .contains_key(ds_id),
+                    "expired control close must keep control_terminal_runs entry"
+                );
+                assert_eq!(
+                    embedded.control_tenant_prefix(&ct_label),
+                    Some(ctrl_prefix.clone()),
+                    "expired control close must keep control tenant mapping"
+                );
+                assert!(
+                    matches!(
+                        embedded.resolve_window_target(&ct_label),
+                        Ok(Some(resolved)) if resolved.label == ct_label
+                    ),
+                    "expired control close must keep control window row"
+                );
+            }
+
+            embedded.shutdown_all().await.expect("shutdown embedded");
+        }
+
+        #[test]
+        fn normal_shutdown_enters_draining_and_seals_admission_before_workspace_snapshot() {
+            for defer_if_non_quit_blocked in [false, true] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                assert!(state
+                    .close_preflight
+                    .workspace_snapshot_observations()
+                    .is_empty());
+
+                let keep = prepare_normal_shutdown_draining(
+                    &state,
+                    &ShutdownAction::Exit(0),
+                    defer_if_non_quit_blocked,
+                )
+                .expect("normal shutdown draining starts from Running");
+                assert!(!keep);
+
+                let observations = state.close_preflight.workspace_snapshot_observations();
+                assert_eq!(
+                    observations.len(),
+                    1,
+                    "prepare_normal_shutdown_draining must invoke snapshot_workspaces once (defer={defer_if_non_quit_blocked})"
+                );
+                assert!(
+                    matches!(
+                        observations[0].0,
+                        close_preflight::ShutdownPhase::Draining {
+                            action: close_preflight::ShutdownTargetAction::Exit(0),
+                            ..
+                        }
+                    ),
+                    "snapshot_workspaces must observe ShutdownPhase::Draining, got {:?} (defer={defer_if_non_quit_blocked})",
+                    observations[0].0
+                );
+                assert!(
+                    observations[0].1,
+                    "shutdown admission must already be sealed when snapshot_workspaces runs (defer={defer_if_non_quit_blocked})"
+                );
+
+                // A duplicate shutdown request while already Draining is refused without snapshotting again.
+                assert!(prepare_normal_shutdown_draining(
+                    &state,
+                    &ShutdownAction::Exit(0),
+                    defer_if_non_quit_blocked,
+                )
+                .is_err());
+                assert_eq!(
+                    state
+                        .close_preflight
+                        .workspace_snapshot_observations()
+                        .len(),
+                    1
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn control_terminal_hide_stays_in_place_without_preflight_and_remains_in_quit_inventory(
+        ) {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let ct_label = serve::control_terminal_label("ds-ct-hide");
+            let other_label = "local::other-ct";
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.install_clean_page_responders();
+            driver.add_registered_window(&ct_label, "Control Terminal", "doc-ct-hide");
+            driver.add_registered_window(other_label, "Other Workspace", "doc-other-ct");
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            window_ops::hide_window_async(driver.clone(), Arc::clone(&state), ct_label.clone(), tx)
+                .await;
+            let hide_res = rx.await.expect("hide reply");
+            assert_eq!(
+                hide_res,
+                Ok(()),
+                "hiding control terminal with sibling open must succeed in place"
+            );
+
+            // Control-terminal hide stays live in place: zero preflight or finalize events,
+            // hidden via hide_control_terminal_in_place, never buried or destroyed.
+            assert!(
+                driver.dispatched_preflight().is_empty(),
+                "control-terminal hide must not dispatch edit preflight"
+            );
+            assert!(
+                driver.dispatched_finalize().is_empty(),
+                "control-terminal hide must not dispatch FreezeAndVerify or CommitDiscard"
+            );
+            assert_eq!(driver.hidden_control_terminals(), vec![ct_label.clone()]);
+            assert!(driver.buried_labels().is_empty());
+            assert!(driver.destroyed_windows().is_empty());
+            assert!(driver.graceful_closes().is_empty());
+            assert!(
+                driver.has_window(&ct_label),
+                "hidden control terminal must remain mounted as a native window"
+            );
+            assert_eq!(
+                driver.is_window_visible(&ct_label),
+                Some(false),
+                "hidden control terminal must be marked not visible"
+            );
+
+            // Quit inventory collection on the resulting state must still include the hidden
+            // control terminal and dispatch Quit preflight to it.
+            driver.push_confirm_choice(true);
+            let op_id = uuid::Uuid::new_v4();
+            state
+                .close_preflight
+                .shutdown
+                .lock()
+                .unwrap()
+                .try_begin_quit_preflight(
+                    &state.close_preflight.claims,
+                    op_id,
+                    close_preflight::ShutdownTargetAction::Exit(0),
+                )
+                .expect("begin quit");
+            let mac_claim = close_preflight::MacTerminateClaim::with_reply_hook(
+                Arc::clone(&state.close_preflight.shutdown),
+                op_id,
+                |_| {},
+            );
+            run_app_shutdown_preflight(
+                driver.clone(),
+                Arc::clone(&state),
+                op_id,
+                close_preflight::ShutdownTargetAction::Exit(0),
+                mac_claim,
+                None,
+                None,
+            )
+            .await;
+
+            assert!(
+                driver.dispatched_preflight().iter().any(|(lbl, detail)| {
+                    lbl == &ct_label && detail.action == close_preflight::ClosePreflightAction::Quit
+                }),
+                "hidden control terminal must remain in Quit eligible inventory: {:?}",
+                driver.dispatched_preflight()
+            );
+            assert_eq!(
+                driver.terminal_shutdown_actions(),
+                vec![close_preflight::ShutdownTargetAction::Exit(0)]
+            );
+        }
+
+        #[tokio::test]
+        async fn disconnect_and_remove_stop_watcher_with_stop_only_while_teardown_closes_under_barrier(
+        ) {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            // Subcases 1 & 2: Devserver Disconnect (remove_row = false) and Remove (remove_row = true).
+            for remove_row in [false, true] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let ds_id = "ds-stop-only";
+                let label = "lib-stop-only::w-stop";
+                state
+                    .devservers
+                    .set(ds_id.into(), mock_devserver_conn(9972, "box-stop-only"));
+                state.devserver_feed.register_windows(
+                    ds_id.into(),
+                    Arc::new(Mutex::new(
+                        window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                            sample_remote_record("lib-stop-only", "w-stop", None),
+                        ]),
+                    )),
+                );
+                state.devserver_watcher_views.lock().unwrap().insert(
+                    ds_id.into(),
+                    Arc::new(window_watcher::WatcherViewState::default()),
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window(label, "Stop Only Win", "doc-stop");
+                driver.add_registered_window("local::other", "Other", "doc-other");
+                // Make the remote window dirty + KeepOnDeviceAndClose so keep_promised = true
+                // and teardown closes the approved incarnation gracefully under DestroyBarrier.
+                driver.set_preflight_handler(|drv, lbl, detail| {
+                    let doc_id = detail
+                        .document_id
+                        .clone()
+                        .unwrap_or_else(|| "doc-stop".into());
+                    let reg = &drv.state().close_preflight.registry;
+                    reg.handle_ack(lbl, &detail.request_id, &doc_id)?;
+                    reg.handle_report(lbl, dirty_report(&detail.request_id, &doc_id, lbl, None))
+                });
+                driver.push_multi_prompt_choice(
+                    native_dialog::UnconfirmedCloseChoice::KeepOnDeviceAndClose,
+                );
+
+                let (cancel_tx, mut cancel_rx) =
+                    tokio::sync::watch::channel(DevserverWatcherStop::Running);
+                state
+                    .devserver_watchers
+                    .lock()
+                    .unwrap()
+                    .insert(ds_id.into(), cancel_tx);
+                let observed = Arc::new(Mutex::new(None));
+                let observed_task = Arc::clone(&observed);
+                let driver_obs = driver.clone();
+                let watcher_task = tauri::async_runtime::spawn(async move {
+                    if cancel_rx.changed().await.is_ok() {
+                        let stop = *cancel_rx.borrow();
+                        let closed_before_stop = !driver_obs.has_window(label);
+                        *observed_task.lock().unwrap() =
+                            Some((stop, stop.watch_loop_stop(), closed_before_stop));
+                    }
+                });
+                state
+                    .devserver_watcher_tasks
+                    .lock()
+                    .unwrap()
+                    .insert(ds_id.into(), watcher_task);
+
+                let res = run_sealed_connection_teardown(
+                    &driver,
+                    &state,
+                    SealedTeardownOptions::interactive_devserver(ds_id.into(), remove_row),
+                )
+                .await;
+                assert!(
+                    res.is_ok(),
+                    "devserver teardown (remove_row={remove_row}) must succeed: {res:?}"
+                );
+                let obs = observed
+                    .lock()
+                    .unwrap()
+                    .expect("devserver watcher must observe stop signal");
+                assert_eq!(
+                    obs.0,
+                    DevserverWatcherStop::StopOnly,
+                    "devserver Disconnect/Remove must stop watcher with StopOnly (remove_row={remove_row})"
+                );
+                assert_eq!(
+                    obs.1,
+                    Some(window_watcher::WatchLoopStop::StopOnly),
+                    "StopOnly must map to WatchLoopStop::StopOnly (remove_row={remove_row})"
+                );
+                assert!(
+                    obs.2,
+                    "graceful teardown owner must close approved incarnation under DestroyBarrier before stopping watcher (remove_row={remove_row})"
+                );
+                assert_eq!(driver.graceful_closes(), vec![label.to_string()]);
+                assert!(driver.destroyed_windows().is_empty());
+                assert!(!driver.has_window(label));
+                assert!(driver.has_window("local::other"));
+            }
+
+            // Subcases 3 & 4: Gateway Disconnect (remove_row = false) and Remove (remove_row = true).
+            for remove_row in [false, true] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let gw_id = "gw-stop-only";
+                let synth_id = gateway::synthesized_row_id(gw_id, "alice", "dev-stop");
+                let label = "lib-gw-stop::w-gw";
+                state.gateway_manager.seed_test_runtime(
+                    gw_id,
+                    mock_gateway_discovery(),
+                    vec![mock_roster_row("alice", "dev-stop")],
+                );
+                state
+                    .devservers
+                    .set(synth_id.clone(), mock_devserver_conn(9973, "dev-stop"));
+                state.devserver_feed.register_windows(
+                    synth_id.clone(),
+                    Arc::new(Mutex::new(
+                        window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                            sample_remote_record("lib-gw-stop", "w-gw", None),
+                        ]),
+                    )),
+                );
+                state.devserver_watcher_views.lock().unwrap().insert(
+                    synth_id.clone(),
+                    Arc::new(window_watcher::WatcherViewState::default()),
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window(label, "Gateway Stop Only", "doc-gw-stop");
+                driver.add_registered_window("local::other", "Other", "doc-other");
+                driver.set_preflight_handler(|drv, lbl, detail| {
+                    let doc_id = detail
+                        .document_id
+                        .clone()
+                        .unwrap_or_else(|| "doc-gw-stop".into());
+                    let reg = &drv.state().close_preflight.registry;
+                    reg.handle_ack(lbl, &detail.request_id, &doc_id)?;
+                    reg.handle_report(lbl, dirty_report(&detail.request_id, &doc_id, lbl, None))
+                });
+                driver.push_multi_prompt_choice(
+                    native_dialog::UnconfirmedCloseChoice::KeepOnDeviceAndClose,
+                );
+
+                let (cancel_tx, mut cancel_rx) =
+                    tokio::sync::watch::channel(DevserverWatcherStop::Running);
+                state
+                    .devserver_watchers
+                    .lock()
+                    .unwrap()
+                    .insert(synth_id.clone(), cancel_tx);
+                let observed = Arc::new(Mutex::new(None));
+                let observed_task = Arc::clone(&observed);
+                let driver_obs = driver.clone();
+                let watcher_task = tauri::async_runtime::spawn(async move {
+                    if cancel_rx.changed().await.is_ok() {
+                        let stop = *cancel_rx.borrow();
+                        let closed_before_stop = !driver_obs.has_window(label);
+                        *observed_task.lock().unwrap() =
+                            Some((stop, stop.watch_loop_stop(), closed_before_stop));
+                    }
+                });
+                state
+                    .devserver_watcher_tasks
+                    .lock()
+                    .unwrap()
+                    .insert(synth_id.clone(), watcher_task);
+
+                let res = run_sealed_connection_teardown(
+                    &driver,
+                    &state,
+                    SealedTeardownOptions::interactive_gateway(gw_id.into(), remove_row),
+                )
+                .await;
+                assert!(
+                    res.is_ok(),
+                    "gateway teardown (remove_row={remove_row}) must succeed: {res:?}"
+                );
+                let obs = observed
+                    .lock()
+                    .unwrap()
+                    .expect("gateway member watcher must observe stop signal");
+                assert_eq!(
+                    obs.0,
+                    DevserverWatcherStop::StopOnly,
+                    "gateway Disconnect/Remove must stop member watcher with StopOnly (remove_row={remove_row})"
+                );
+                assert_eq!(
+                    obs.1,
+                    Some(window_watcher::WatchLoopStop::StopOnly),
+                    "gateway StopOnly must map to WatchLoopStop::StopOnly (remove_row={remove_row})"
+                );
+                assert!(
+                    obs.2,
+                    "graceful teardown owner must close gateway member window under DestroyBarrier before stopping watcher (remove_row={remove_row})"
+                );
+                assert_eq!(driver.graceful_closes(), vec![label.to_string()]);
+                assert!(driver.destroyed_windows().is_empty());
+                assert!(!driver.has_window(label));
+                assert!(driver.has_window("local::other"));
+            }
         }
     }
 }

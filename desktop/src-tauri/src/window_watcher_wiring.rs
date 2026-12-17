@@ -100,7 +100,7 @@ impl DevserverWatcherStop {
         self != Self::Running
     }
 
-    fn watch_loop_stop(self) -> Option<WatchLoopStop> {
+    pub(crate) fn watch_loop_stop(self) -> Option<WatchLoopStop> {
         match self {
             Self::Running => None,
             Self::RetireKeepWindows => Some(WatchLoopStop::KeepWindows),

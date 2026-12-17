@@ -730,14 +730,18 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                                     backstop_deadline,
                                     std::time::Instant::now(),
                                 );
-                                if gate.is_err() {
+                                if let Err(refusal) = gate {
                                     crate::dispatch_resume_and_restore_host(
                                         &app_commit,
                                         std::slice::from_ref(p),
                                     );
-                                    return HideCommitStep::Aborted(Err(
-                                        "window changed during hide preflight".to_string(),
-                                    ));
+                                    let message = match refusal {
+                                        crate::close_preflight::CommitGateRefusal::CommitDeadlineExpired => {
+                                            "hide commit deadline expired during preflight"
+                                        }
+                                        _ => "commit gate refused hide preflight",
+                                    };
+                                    return HideCommitStep::Aborted(Err(message.to_string()));
                                 }
                             }
                             let mut reservation = match pre_reserved {
@@ -1282,22 +1286,24 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                             };
                         }
                         if let Some(p) = prepared_for_gate.as_ref() {
-                            if crate::close_preflight::verify_commit_gate(
+                            if let Err(refusal) = crate::close_preflight::verify_commit_gate(
                                 std::slice::from_ref(p),
                                 retired_now,
                                 None,
                                 backstop_deadline,
                                 std::time::Instant::now(),
-                            )
-                            .is_err()
-                            {
+                            ) {
                                 crate::dispatch_resume_and_restore_host(
                                     &app_gate,
                                     std::slice::from_ref(p),
                                 );
-                                return ControlMainGate::Aborted(
-                                    "window changed during close preflight".to_string(),
-                                );
+                                let message = match refusal {
+                                    crate::close_preflight::CommitGateRefusal::CommitDeadlineExpired => {
+                                        "close commit deadline expired during preflight"
+                                    }
+                                    _ => "commit gate refused close preflight",
+                                };
+                                return ControlMainGate::Aborted(message.to_string());
                             }
                         }
                         let still_disconnected = !state_gate.devservers.is_connected(&ds_gate)
@@ -1700,22 +1706,24 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                         };
                     }
                     if let Some(p) = prepared_for_gate.as_ref() {
-                        if crate::close_preflight::verify_commit_gate(
+                        if let Err(refusal) = crate::close_preflight::verify_commit_gate(
                             std::slice::from_ref(p),
                             retired_now,
                             None,
                             backstop_deadline,
                             std::time::Instant::now(),
-                        )
-                        .is_err()
-                        {
+                        ) {
                             crate::dispatch_resume_and_restore_host(
                                 &app_gate,
                                 std::slice::from_ref(p),
                             );
-                            return CloseMainGate::Aborted(
-                                "window changed during close preflight".to_string(),
-                            );
+                            let message = match refusal {
+                                crate::close_preflight::CommitGateRefusal::CommitDeadlineExpired => {
+                                    "close commit deadline expired during preflight"
+                                }
+                                _ => "commit gate refused close preflight",
+                            };
+                            return CloseMainGate::Aborted(message.to_string());
                         }
                     }
                     if mode == ClosePreflightMode::Interactive

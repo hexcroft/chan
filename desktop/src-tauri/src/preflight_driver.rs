@@ -1403,6 +1403,10 @@ pub(crate) mod test_driver {
             self.inner.hidden_in_place.lock().unwrap().clone()
         }
 
+        pub(crate) fn hidden_control_terminals(&self) -> Vec<String> {
+            self.inner.hidden_control_terminals.lock().unwrap().clone()
+        }
+
         pub(crate) fn warnings(&self) -> Vec<(String, String)> {
             self.inner.warnings.lock().unwrap().clone()
         }

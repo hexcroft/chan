@@ -1224,6 +1224,41 @@ fn paint_title_bar_backdrop(window: &tauri::WebviewWindow, opaque: bool) {
     }
 }
 
+/// Enforce main-thread window-creation admission before minting a workspace
+/// webview. When shutdown admission is sealed, shutdown is draining or exiting,
+/// the target devserver or gateway entity is sealed, or `connect_fence` is
+/// stale, notifies `completion` with
+/// [`crate::window_watcher_wiring::BuildOutcome::Sealed`] and returns `None` so
+/// no native window is built.
+pub(crate) fn admit_workspace_window_build(
+    state: &AppState,
+    build_devserver_id: Option<&str>,
+    build_gateway_id: Option<&str>,
+    connect_fence: Option<crate::close_preflight::ConnectFence>,
+    completion: WindowBuildCompletion,
+) -> Option<WindowBuildCompletion> {
+    let stale_fence = connect_fence.is_some_and(|fence| {
+        !build_devserver_id.is_some_and(|ds_id| {
+            state
+                .close_preflight
+                .connection_admission
+                .is_devserver_fence_current(ds_id, build_gateway_id, fence)
+        })
+    });
+    let sealed = state.is_shutdown_admission_sealed()
+        || state.close_preflight.is_draining_or_exiting()
+        || state
+            .close_preflight
+            .connection_admission
+            .is_entity_sealed(build_devserver_id, build_gateway_id)
+        || stale_fence;
+    if sealed {
+        completion(crate::window_watcher_wiring::BuildOutcome::Sealed);
+        return None;
+    }
+    Some(completion)
+}
+
 /// The scheduling result does not describe native window creation. Completion
 /// runs after the main-thread builder has either installed the window or failed.
 fn build_workspace_window_with_completion(
@@ -1342,25 +1377,15 @@ fn build_workspace_window_with_completion(
         .map(|(gw, _, _)| gw);
     let res = app.run_on_main_thread(move || {
         let state = app_owned.state::<Arc<AppState>>();
-        let stale_fence = connect_fence.is_some_and(|fence| {
-            !build_devserver_id.as_deref().is_some_and(|ds_id| {
-                state
-                    .close_preflight
-                    .connection_admission
-                    .is_devserver_fence_current(ds_id, build_gateway_id.as_deref(), fence)
-            })
-        });
-        let sealed = state.is_shutdown_admission_sealed()
-            || state.close_preflight.is_draining_or_exiting()
-            || state
-                .close_preflight
-                .connection_admission
-                .is_entity_sealed(build_devserver_id.as_deref(), build_gateway_id.as_deref())
-            || stale_fence;
-        if sealed {
-            completion(crate::window_watcher_wiring::BuildOutcome::Sealed);
+        let Some(completion) = admit_workspace_window_build(
+            state.inner(),
+            build_devserver_id.as_deref(),
+            build_gateway_id.as_deref(),
+            connect_fence,
+            completion,
+        ) else {
             return;
-        }
+        };
         // Defensive: window labels are unique-per-instance now, so
         // a collision shouldn't happen. If it ever does (e.g. some
         // future code reusing a stable label), destroy the stale
@@ -6526,6 +6551,116 @@ mod tests {
             violations.is_empty(),
             "origin-aware ACL parity violations:\n{}",
             violations.join("\n"),
+        );
+    }
+
+    #[test]
+    fn workspace_window_build_admission_seals_on_shutdown_drain_entity_and_stale_fence() {
+        use std::sync::{Arc, Mutex};
+
+        let run_gate = |state: &AppState,
+                        ds_id: Option<&str>,
+                        gw_id: Option<&str>,
+                        fence: Option<crate::close_preflight::ConnectFence>|
+         -> (bool, Vec<crate::window_watcher_wiring::BuildOutcome>) {
+            let outcomes = Arc::new(Mutex::new(Vec::new()));
+            let out_cb = Arc::clone(&outcomes);
+            let admitted = admit_workspace_window_build(
+                state,
+                ds_id,
+                gw_id,
+                fence,
+                Box::new(move |outcome| out_cb.lock().unwrap().push(outcome)),
+            )
+            .is_some();
+            let recorded = outcomes.lock().unwrap().clone();
+            (admitted, recorded)
+        };
+
+        // Baseline: unsealed running state admits window creation without invoking completion.
+        let state = empty_state();
+        let (admitted, recorded) = run_gate(&state, None, None, None);
+        assert!(admitted, "unsealed state must admit workspace window build");
+        assert!(recorded.is_empty());
+
+        // Shutdown admission seal alone (while ShutdownPhase stays Running) must refuse build
+        // and emit BuildOutcome::Sealed.
+        let state_sealed = empty_state();
+        assert!(!state_sealed.close_preflight.is_draining_or_exiting());
+        state_sealed.close_preflight.seal_shutdown_admission();
+        let (admitted, recorded) = run_gate(&state_sealed, None, None, None);
+        assert!(
+            !admitted,
+            "shutdown admission seal must refuse workspace window creation while still Running"
+        );
+        assert_eq!(
+            recorded,
+            vec![crate::window_watcher_wiring::BuildOutcome::Sealed]
+        );
+
+        // Draining phase alone (even without the admission seal flag) must refuse build.
+        let state_draining = empty_state();
+        state_draining
+            .close_preflight
+            .shutdown
+            .lock()
+            .unwrap()
+            .try_begin_direct_draining(
+                &state_draining.close_preflight.claims,
+                crate::close_preflight::ShutdownTargetAction::Exit(0),
+                false,
+            )
+            .expect("enter draining");
+        assert!(!state_draining.is_shutdown_admission_sealed());
+        let (admitted, recorded) = run_gate(&state_draining, None, None, None);
+        assert!(
+            !admitted,
+            "draining shutdown phase must refuse workspace window creation"
+        );
+        assert_eq!(
+            recorded,
+            vec![crate::window_watcher_wiring::BuildOutcome::Sealed]
+        );
+
+        // Entity seal refuses builds for the sealed devserver/gateway while admitting others.
+        let state_entity = empty_state();
+        let _seal = state_entity
+            .close_preflight
+            .connection_admission
+            .seal_entities(vec!["ds-sealed".to_string()], Vec::new());
+        let (admitted_sealed, recorded_sealed) =
+            run_gate(&state_entity, Some("ds-sealed"), None, None);
+        assert!(!admitted_sealed);
+        assert_eq!(
+            recorded_sealed,
+            vec![crate::window_watcher_wiring::BuildOutcome::Sealed]
+        );
+        let (admitted_other, recorded_other) =
+            run_gate(&state_entity, Some("ds-other"), None, None);
+        assert!(admitted_other);
+        assert!(recorded_other.is_empty());
+
+        // Stale connect fence refuses build while the current fence admits it.
+        let state_fence = empty_state();
+        let current_fence = state_fence
+            .close_preflight
+            .connection_admission
+            .begin_devserver_connect("ds-fenced", None)
+            .expect("admit connect fence");
+        let (admitted_cur, recorded_cur) =
+            run_gate(&state_fence, Some("ds-fenced"), None, Some(current_fence));
+        assert!(admitted_cur);
+        assert!(recorded_cur.is_empty());
+        state_fence
+            .close_preflight
+            .connection_admission
+            .invalidate_devserver("ds-fenced");
+        let (admitted_stale, recorded_stale) =
+            run_gate(&state_fence, Some("ds-fenced"), None, Some(current_fence));
+        assert!(!admitted_stale);
+        assert_eq!(
+            recorded_stale,
+            vec![crate::window_watcher_wiring::BuildOutcome::Sealed]
         );
     }
 }
