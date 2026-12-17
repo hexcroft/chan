@@ -22190,6 +22190,75 @@ mod text_safety_tests {
              text, the file)"
         );
     }
+
+    /// While a flush publishes a capture shorter than its file, its intent
+    /// `Done`, the limit a classic write is held to is the capture's: a body
+    /// past it and within the file's budget is refused 413 as it is read,
+    /// naming that limit, and nothing is applied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_whole_text_write_past_a_publications_limit_is_refused_as_its_body_is_read() {
+        const BIG: usize = 2 * 1024 * 1024 + 64 * 1024;
+        const SMALL: usize = 2 * 1024 * 1024 + 16 * 1024;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        state
+            .doc_sessions
+            .test_set_push_deadline(std::time::Duration::from_secs(60));
+        std::fs::write(root.path().join("big.md"), "a".repeat(BIG)).unwrap();
+        let (page, _frames, snapshot) = attach_page(&state, "big.md", "w1").await;
+        let cut = page
+            .push(
+                Ok(&workspace),
+                0,
+                None,
+                vec![update("c1", json!([SMALL, [BIG - SMALL]]))],
+            )
+            .await;
+        assert!(cut.is_ok(), "fixture: the cut: {cut:?}");
+        let session = Arc::clone(page.session());
+        let (held, gate) = HeldWrite::new();
+        session.test_hold_in_next_write(gate);
+        let flush = {
+            let (session, workspace, state) = (
+                Arc::clone(&session),
+                Arc::clone(&workspace),
+                Arc::clone(&state),
+            );
+            tokio::spawn(
+                async move { flush_session(&session, &workspace, &state.self_writes).await },
+            )
+        };
+        assert!(held.entered(), "fixture: the publication is held");
+        let token = session.token().expect("a token");
+        let epoch = snapshot["epoch"].as_str().unwrap_or_default().to_string();
+        let (status, body) = http(
+            &state,
+            "PUT",
+            &format!(
+                "/api/fs/big.md?authority_version=1&authority_epoch={epoch}&expected_mtime_ns={token}"
+            ),
+            &"c".repeat(BIG),
+        )
+        .await;
+        let text = session.http_read_view().content.len();
+        assert!(held.release_and_end(), "the publication ends");
+        let flushed = tokio::time::timeout(std::time::Duration::from_secs(10), flush)
+            .await
+            .expect("the flush ends")
+            .unwrap();
+        let error = body["error"].as_str().unwrap_or_default().to_string();
+        assert_eq!(
+            (
+                status,
+                error.contains(&format!("exceeds {SMALL} byte cap")),
+                text,
+                flushed
+            ),
+            (StatusCode::PAYLOAD_TOO_LARGE, true, SMALL, true),
+            "(the answer, refused as read under the capture's limit: {error}, the session's \
+             text's length, the flush wrote the file)"
+        );
+    }
 }
 
 /// The workspace upload, ordered with its path's other writers: a create

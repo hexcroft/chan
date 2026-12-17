@@ -488,7 +488,7 @@ impl OnRecord {
             },
             baseline_hash: st.baseline.content_hash,
             baseline_version: st.baseline.authority_version,
-            budget: st.write_budget,
+            budget: st.write_budget.budget(),
         }
     }
 }
@@ -1226,7 +1226,7 @@ fn record_holding(
         RecoveryAuthority {
             content: text,
             version,
-            write_budget: st.write_budget,
+            write_budget: st.write_budget.budget(),
             flushed_mtime_ns: st.flushed_mtime_ns,
         },
         RecoveryBaseline {
@@ -2149,11 +2149,12 @@ fn plan_disk_fold(
 
 struct DocState {
     /// Authority text. Invariants: valid UTF-8 (a `String`) and no
-    /// larger than `write_budget`.
+    /// larger than `write_budget`'s budget.
     text: String,
-    /// Semantic cap derived from the last durable file size. Legacy
-    /// oversized text may shrink but cannot grow.
-    write_budget: u64,
+    /// Semantic cap derived from the last durable file size, which a record
+    /// carries, and the caps a flush's publication sets over it in memory
+    /// ([`WriteBudget`]). Legacy oversized text may shrink but cannot grow.
+    write_budget: WriteBudget,
     /// Cached UTF-16 length of `text`, kept incrementally.
     len16: u64,
     /// Count of accepted updates since session creation.
@@ -2244,11 +2245,100 @@ impl DocState {
 
     /// The largest text the session admits from a push or a whole-text
     /// write, and the limit a classic write is told ([`DocSession::http_write_view`]):
-    /// the session's write budget.
+    /// the smallest of the session's write budget and the caps that stand
+    /// over it ([`WriteBudget::limit`]).
     fn write_limit(&self) -> u64 {
-        self.write_budget
+        self.write_budget.limit()
     }
 }
+
+/// A session's write budget and the two caps a flush sets over it, in
+/// memory alone, whose fields nothing outside this module writes: every
+/// write of the budget clears the sticky cap.
+mod write_budget {
+    /// A session's write budget, which its record carries, and the caps that
+    /// stand over it while a publication of fewer bytes than the file holds
+    /// is in flight or may have reached the file. The workspace's limit for
+    /// a text write is that of the file on disk when the write is made, so
+    /// such a publication lowers the limit of every later write; a cap keeps
+    /// the session from admitting a text that write would refuse. A cap
+    /// never reaches a record: the pair stays current while one stands, and
+    /// a batch admitted under a cap replays under the record's larger budget.
+    pub(super) struct WriteBudget {
+        budget: u64,
+        /// The limit of the publication of an open intent's bytes: from the
+        /// intent's `Done` until the writer's answer.
+        open_cap: Option<u64>,
+        /// The smallest limit of the publications that may have reached the
+        /// file, until the budget is next written.
+        sticky_cap: Option<u64>,
+    }
+
+    impl WriteBudget {
+        /// `budget`, with no cap.
+        pub(super) fn new(budget: u64) -> Self {
+            Self {
+                budget,
+                open_cap: None,
+                sticky_cap: None,
+            }
+        }
+
+        /// The budget, which a record of the session carries.
+        pub(super) fn budget(&self) -> u64 {
+            self.budget
+        }
+
+        /// The smallest of the budget and the caps that stand: the largest
+        /// text the session admits.
+        pub(super) fn limit(&self) -> u64 {
+            [self.open_cap, self.sticky_cap]
+                .into_iter()
+                .flatten()
+                .fold(self.budget, u64::min)
+        }
+
+        /// A change of the session's state writes the budget from the file it
+        /// took or left: the sticky cap goes. The open cap belongs to the
+        /// flush in flight and stays.
+        pub(super) fn set(&mut self, budget: u64) {
+            self.budget = budget;
+            self.sticky_cap = None;
+        }
+
+        /// A flush's publication landed: the budget is the open cap where
+        /// one was taken, else `budget`, read from the stat after the write,
+        /// and both caps go. Where a cap was taken the stat is not read:
+        /// another program may have written the path since the publication.
+        pub(super) fn published(&mut self, budget: u64) {
+            self.budget = self.open_cap.take().unwrap_or(budget);
+            self.sticky_cap = None;
+        }
+
+        /// Take `cap` as the open cap: an intent whose publication shrinks the
+        /// file is `Done`.
+        pub(super) fn open_cap(&mut self, cap: u64) {
+            self.open_cap = Some(cap);
+        }
+
+        /// The open cap goes: the writer answered that nothing was published,
+        /// or its intent was withdrawn. The sticky cap stays.
+        pub(super) fn drop_open_cap(&mut self) {
+            self.open_cap = None;
+        }
+
+        /// The open intent's publication may have reached the file: its cap
+        /// is latched as the sticky cap, the smaller of the two where one
+        /// stands already.
+        pub(super) fn stick_open_cap(&mut self) {
+            if let Some(cap) = self.open_cap.take() {
+                self.sticky_cap = Some(self.sticky_cap.map_or(cap, |sticky| sticky.min(cap)));
+            }
+        }
+    }
+}
+
+use write_budget::WriteBudget;
 
 /// A registered attachment. Dropping it detaches: the outbox and
 /// cursor are removed (peers see `cursor-gone`), and the last drop
@@ -2801,7 +2891,7 @@ impl DocSession {
             epoch: mint_epoch(),
             state: Mutex::new(DocState {
                 text,
-                write_budget: semantic_write_budget(Some(stat.size)),
+                write_budget: WriteBudget::new(semantic_write_budget(Some(stat.size))),
                 len16,
                 version: 0,
                 log: VecDeque::new(),
@@ -3137,7 +3227,7 @@ impl DocSession {
             state: Mutex::new(DocState {
                 len16: changes::utf16_len(&authority),
                 text: authority,
-                write_budget,
+                write_budget: WriteBudget::new(write_budget),
                 version,
                 log: VecDeque::new(),
                 log_base: version,
@@ -3209,7 +3299,7 @@ impl DocSession {
             RecoveryAuthority {
                 content: st.text.clone(),
                 version: st.version,
-                write_budget: st.write_budget,
+                write_budget: st.write_budget.budget(),
                 flushed_mtime_ns: st.flushed_mtime_ns,
             },
             RecoveryBaseline {
@@ -3530,7 +3620,8 @@ impl DocSession {
     }
 
     /// Withdraw `withdrawn`, an open intent whose writer answered that
-    /// nothing of it was published, under `held`: the slot forgets it, then a
+    /// nothing of it was published, under `held`: the slot forgets it and the
+    /// open cap goes, leaving the sticky cap as it stands, then a
     /// `cancel` frame is appended to the slot's own journal where the slot is
     /// settled, its pair current with the intent on record and the frame
     /// fits; else the record step of what is owed ([`Recording::Owed`]), an
@@ -3546,6 +3637,7 @@ impl DocSession {
         withdrawn: &journal::Intent,
     ) -> Option<SlotHeld> {
         held.slot.intent = None;
+        self.lock_state().write_budget.drop_open_cap();
         if self.closed.load(Ordering::SeqCst) {
             return Some(held);
         }
@@ -4130,10 +4222,10 @@ impl DocSession {
     #[cfg(test)]
     pub fn apply_replace(&self, client_id: &str, new_text: &str) -> Result<(), ApplyError> {
         let mut st = self.lock_state();
-        if new_text.len() as u64 > st.write_budget {
+        if new_text.len() as u64 > st.write_limit() {
             return Err(ApplyError::DocTooLarge {
                 bytes: new_text.len() as u64,
-                limit: st.write_budget,
+                limit: st.write_limit(),
             });
         }
         if new_text != st.text {
@@ -4681,7 +4773,7 @@ impl DocSession {
                     authority_version: st.version,
                     verbatim: disk_verbatim,
                 };
-                st.write_budget = semantic_write_budget(Some(stat.size));
+                st.write_budget.set(semantic_write_budget(Some(stat.size)));
                 let merged = if st.text == st.baseline.content {
                     SessionState::Clean
                 } else {
@@ -5048,7 +5140,7 @@ impl DocSession {
             authority_version: st.version,
             verbatim: disk_verbatim,
         };
-        st.write_budget = semantic_write_budget(Some(stat.size));
+        st.write_budget.set(semantic_write_budget(Some(stat.size)));
         st.set_session_state(SessionState::Clean);
         st.clear_flush_failures();
     }
@@ -5127,7 +5219,7 @@ impl DocSession {
     fn removed_locked(st: &mut DocState) {
         st.flushed_mtime_ns = None;
         st.flushed_size = None;
-        st.write_budget = TEXT_WRITE_LIMIT;
+        st.write_budget.set(TEXT_WRITE_LIMIT);
         st.set_session_state(SessionState::Removed);
         st.flush_now = false;
         // Nothing to write is left, so no write is failing.
@@ -5385,7 +5477,7 @@ impl DocSession {
             let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
             st.flushed_mtime_ns = None;
             st.flushed_size = None;
-            st.write_budget = TEXT_WRITE_LIMIT;
+            st.write_budget.set(TEXT_WRITE_LIMIT);
             st.set_session_state(SessionState::Removed);
             st.flush_now = false;
             st.clear_flush_failures();
@@ -5428,7 +5520,8 @@ impl DocSession {
             authority_version: st.version,
             verbatim: disk_verbatim,
         };
-        st.write_budget = semantic_write_budget(Some(disk_stat.size));
+        st.write_budget
+            .set(semantic_write_budget(Some(disk_stat.size)));
         st.set_session_state(SessionState::Clean);
         st.flush_now = false;
         st.clear_flush_failures();
@@ -5592,7 +5685,10 @@ impl DocSession {
     /// it leaves the session clean: its file is already published, so
     /// nothing waits on the settlement that follows it under the same hold.
     /// A push whose step is in flight holds the slot, so the baseline and
-    /// the budget do not move before that push has settled.
+    /// the budget do not move before that push has settled. The budget is
+    /// the open cap where the flush took one, never read from `stat`, which
+    /// is a stat of the path that another program may have written since the
+    /// publication; else the budget of `stat`'s size. The caps go.
     fn finish_flush(&self, slot: &mut RecordSlot, epoch: u64, stat: &FileStat, content: &str) {
         let mut st = self.lock_state();
         if let Some(held) = slot.intent.as_mut() {
@@ -5611,7 +5707,8 @@ impl DocSession {
             // We wrote exactly these bytes.
             verbatim: true,
         };
-        st.write_budget = semantic_write_budget(Some(stat.size));
+        st.write_budget
+            .published(semantic_write_budget(Some(stat.size)));
         if st.version == epoch {
             st.clear_after_flush();
         }
@@ -8017,9 +8114,14 @@ async fn flush_and_record(
 /// 2. Preflight and capture ([`DocSession::begin_flush`], `ensure_writable`):
 ///    the version and its text. A flush that fails its preflight writes no
 ///    intent.
-/// 3. to 7. A task of its own ([`flush_task`]): the intent, durable before
-///    the file, then the file's write and the writer's answer, each noted
-///    and acted on under the slot.
+/// 3. to 7. A task of its own ([`flush_task`]): the limit of a publication
+///    that shrinks the file, then the intent, durable before the file, then
+///    the file's write and the writer's answer, each noted and acted on
+///    under the slot. A flush whose head outran that limit ends before its
+///    intent with nothing written and nothing told: its self-write
+///    reservation is cancelled, the session stays unwritten and due, and the
+///    next pass captures again. It answers false, as any flush that left the
+///    file without the text.
 ///
 /// The task owns the io lock's guard, which it hands back through its join
 /// when it ends: a move or a close that goes on under the lock after the
@@ -8086,9 +8188,13 @@ async fn flush_session_locked(
             io,
         ));
         let flushed = match task.await {
-            Ok((flushed, back)) => {
+            Ok((FlushEnd::Write(flushed), back)) => {
                 io = back;
                 flushed
+            }
+            Ok((FlushEnd::Outrun, back)) => {
+                self_writes.cancel(self_write);
+                return (false, back);
             }
             Err(join) => {
                 // The task panicked, or a stopping runtime cancelled it: its
@@ -8142,6 +8248,16 @@ async fn flush_session_locked(
     (false, io)
 }
 
+/// How a flush's task ([`flush_task`]) ended.
+enum FlushEnd {
+    /// As [`FlushWrite`] says: the writer answered, or the flush failed before
+    /// it was called, the failure told.
+    Write(FlushWrite),
+    /// The head outran the limit of the capture's publication before the
+    /// intent was written: no intent, nothing written, nothing told.
+    Outrun,
+}
+
 /// Whether the first step of a flush ([`settle_first`]) left an intent
 /// outstanding in the session's slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8161,6 +8277,12 @@ enum Settle {
 ///
 /// 3. Off every lock, on the pool: the length and the SHA-256 of the exact
 ///    bytes the writer is handed.
+/// 4. Under the slot and the state lock: the limit of the publication, L,
+///    the workspace's budget for a file of the capture's length. Where L is
+///    less than the session's budget the publication lowers the limit of
+///    every later write: a head longer than L ends the flush here
+///    ([`FlushEnd::Outrun`]), and else the open cap of L is taken once the
+///    intent is `Done`, in the same hold of the slot.
 /// 5. Under the slot: the intent, durable in the store before the file
 ///    ([`DocSession::write_intent`]). Not `Done`: the flush fails and
 ///    nothing is published. `Done`: the slot notes it open and lets go, so
@@ -8172,17 +8294,17 @@ enum Settle {
 ///    success runs [`DocSession::finish_flush`] and then the settlement, a
 ///    record step of the state that leaves; `No` withdraws an open intent
 ///    ([`DocSession::withdraw_intent`]), and one that may have published
-///    stays, unless its creation could not be made whole on any attempt;
-///    `Unknown` keeps the intent, now maybe published, without
-///    `finish_flush`. The slot goes before a conflict's reconcile, which the
-///    caller runs.
+///    stays, unless its creation could not be made whole on any attempt, and
+///    the open cap goes; `Unknown` keeps the intent, now maybe published,
+///    without `finish_flush`, and latches the open cap as the sticky cap. The
+///    slot goes before a conflict's reconcile, which the caller runs.
 async fn flush_task(
     session: Arc<DocSession>,
     workspace: Arc<Workspace>,
     job: FlushJob,
     attempt: u32,
     io: IoGuard,
-) -> (FlushWrite, IoGuard) {
+) -> (FlushEnd, IoGuard) {
     let FlushJob {
         text,
         expected_mtime_ns,
@@ -8199,16 +8321,39 @@ async fn flush_task(
         Ok(intent) => intent,
         Err(join) => {
             session.note_flush_failure(join.to_string());
-            return (FlushWrite::Failed { committed: false }, io);
+            return (FlushEnd::Write(FlushWrite::Failed { committed: false }), io);
         }
     };
-    // No limit of a shrinking publication is taken here: the intent is
-    // written whatever the capture's length, and the budget moves at
-    // `finish_flush` alone.
     let held = SlotHeld::new(
         Arc::clone(&session.record_slot).lock_owned().await,
         Arc::clone(&session),
     );
+    // The head cannot move from here to the intent's end: a push and a
+    // whole-text write commit under the slot, held throughout, and every
+    // other change of the text holds the io lock, which this task owns.
+    let cap = {
+        let mut st = session.lock_state();
+        let limit = semantic_write_budget(Some(text.len() as u64));
+        if limit >= st.write_budget.budget() {
+            None
+        } else if st.text.len() as u64 > limit {
+            // A publication of the capture would leave the file a limit the
+            // head is past, which no later write could publish. The pass
+            // that comes next captures the head.
+            st.flush_now = true;
+            drop(st);
+            drop(held);
+            tracing::debug!(
+                path = session.path,
+                limit,
+                "a flush's head outran the limit its publication leaves; the next pass captures \
+                 again"
+            );
+            return (FlushEnd::Outrun, io);
+        } else {
+            Some(limit)
+        }
+    };
     let failed = match session.write_intent(held, &workspace, &intent).await {
         (Some(mut held), Ok(())) => {
             held.slot.intent = Some(Box::new(SlotIntent {
@@ -8218,6 +8363,9 @@ async fn flush_task(
                 over: Over::Baseline(baseline),
                 note: IntentNote::Open,
             }));
+            if let Some(cap) = cap {
+                session.lock_state().write_budget.open_cap(cap);
+            }
             None
         }
         (_, Err(error)) => Some(error),
@@ -8225,7 +8373,7 @@ async fn flush_task(
     };
     if let Some(error) = failed {
         session.note_flush_failure(error);
-        return (FlushWrite::Failed { committed: false }, io);
+        return (FlushEnd::Write(FlushWrite::Failed { committed: false }), io);
     }
     let ws = Arc::clone(&workspace);
     let path = session.path.clone();
@@ -8276,7 +8424,7 @@ async fn flush_task(
             // so with no flush running.
             session.note_flush_failure(join.to_string());
             return (
-                FlushWrite::Failed { committed: true },
+                FlushEnd::Write(FlushWrite::Failed { committed: true }),
                 session.lock_io().await,
             );
         }
@@ -8311,7 +8459,7 @@ async fn flush_task(
                     "a published flush's settlement is not done; the next pass tries again"
                 );
             }
-            (FlushWrite::Written, io)
+            (FlushEnd::Write(FlushWrite::Written), io)
         }
         Err(WriteFailure {
             error,
@@ -8320,9 +8468,12 @@ async fn flush_task(
             if let Some(held) = held.slot.intent.as_mut().filter(|_| ours) {
                 held.note = IntentNote::MaybePublished;
             }
+            // The file may hold the capture's bytes, whose limit every later
+            // write meets.
+            session.lock_state().write_budget.stick_open_cap();
             drop(held);
             session.note_flush_failure(error.to_string());
-            (FlushWrite::Failed { committed: true }, io)
+            (FlushEnd::Write(FlushWrite::Failed { committed: true }), io)
         }
         Err(WriteFailure {
             error,
@@ -8340,15 +8491,17 @@ async fn flush_task(
             if withdraw {
                 session.withdraw_intent(held, &workspace, &intent).await;
             } else {
+                session.lock_state().write_budget.drop_open_cap();
                 drop(held);
             }
             match error {
-                ChanError::WriteConflict { current_mtime_ns } if attempt == 0 => {
-                    (FlushWrite::Conflict { current_mtime_ns }, io)
-                }
+                ChanError::WriteConflict { current_mtime_ns } if attempt == 0 => (
+                    FlushEnd::Write(FlushWrite::Conflict { current_mtime_ns }),
+                    io,
+                ),
                 error => {
                     session.note_flush_failure(error.to_string());
-                    (FlushWrite::Failed { committed: false }, io)
+                    (FlushEnd::Write(FlushWrite::Failed { committed: false }), io)
                 }
             }
         }
@@ -8360,9 +8513,10 @@ async fn flush_task(
 /// anything else. A published intent's settlement, not `Done` before, runs
 /// again. An open intent found here has no flush running, since a flush
 /// holds the io lock from its capture to its end: its flush was stopped with
-/// the runtime or lost its job, so it is noted maybe published, and nothing
-/// had to run where that flush stopped. A maybe-published intent is settled
-/// by [`settle_maybe_published`].
+/// the runtime or lost its job, so it is noted maybe published, its open cap
+/// latched as the sticky cap, and nothing had to run where that flush
+/// stopped. A maybe-published intent is settled by
+/// [`settle_maybe_published`].
 async fn settle_first(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
@@ -8393,6 +8547,7 @@ async fn settle_first(
             if let Some(found) = held.slot.intent.as_mut() {
                 found.note = IntentNote::MaybePublished;
             }
+            session.lock_state().write_budget.stick_open_cap();
             drop(held);
             settle_maybe_published(session, workspace, self_writes, io).await
         }
@@ -9036,7 +9191,8 @@ fn converged_locked(
         authority_version: st.version,
         verbatim: disk_verbatim,
     };
-    st.write_budget = semantic_write_budget(Some(disk_stat.size));
+    st.write_budget
+        .set(semantic_write_budget(Some(disk_stat.size)));
     st.set_session_state(SessionState::Clean);
     st.clear_flush_failures();
     let frame = ended_conflict_frame(disk_stat.mtime_ns);
@@ -15653,7 +15809,7 @@ mod tests {
             let mut st = session.lock_state();
             st.text = text.clone();
             st.baseline.content = text.clone();
-            st.write_budget = write_budget;
+            st.write_budget.set(write_budget);
         }
         let plain = {
             let st = session.lock_state();
@@ -15663,7 +15819,7 @@ mod tests {
                 RecoveryAuthority {
                     content: st.text.clone(),
                     version: st.version,
-                    write_budget: st.write_budget,
+                    write_budget: st.write_budget.budget(),
                     flushed_mtime_ns: st.flushed_mtime_ns,
                 },
                 RecoveryBaseline {
@@ -18559,7 +18715,7 @@ mod tests {
             let (budget, clean, version) = {
                 let st = handle.session().lock_state();
                 (
-                    st.write_budget,
+                    st.write_budget.budget(),
                     matches!(st.session_state, SessionState::Clean),
                     st.version,
                 )
@@ -19034,7 +19190,7 @@ mod tests {
             let (budget, clean) = {
                 let st = handle.session().lock_state();
                 (
-                    st.write_budget,
+                    st.write_budget.budget(),
                     matches!(st.session_state, SessionState::Clean),
                 )
             };
@@ -19125,7 +19281,7 @@ mod tests {
             let (budget, clean) = {
                 let st = handle.session().lock_state();
                 (
-                    st.write_budget,
+                    st.write_budget.budget(),
                     matches!(st.session_state, SessionState::Clean),
                 )
             };
@@ -20074,7 +20230,8 @@ mod tests {
                 // A baseline far past what a budget of the text's own size
                 // lets a record carry.
                 let mut st = session.lock_state();
-                st.write_budget = st.text.len() as u64;
+                let budget = st.text.len() as u64;
+                st.write_budget.set(budget);
                 st.baseline.content = "\"".repeat(70_000);
                 st.baseline.content_hash = content_hash(&st.baseline.content);
             }
@@ -21241,7 +21398,7 @@ mod tests {
             ended(folding).await;
             let within = {
                 let st = session.lock_state();
-                st.text.len() as u64 <= st.write_budget
+                st.text.len() as u64 <= st.write_budget.budget()
             };
             (while_held, pushed, state_of(&session), within)
         }
@@ -21306,7 +21463,7 @@ mod tests {
             let resolution = ended(reloading).await;
             let within = {
                 let st = session.lock_state();
-                st.text.len() as u64 <= st.write_budget
+                st.text.len() as u64 <= st.write_budget.budget()
             };
             assert_eq!(
                 (
@@ -21447,7 +21604,7 @@ mod tests {
             ended(site).await;
             let within = {
                 let st = session.lock_state();
-                st.text.len() as u64 <= st.write_budget
+                st.text.len() as u64 <= st.write_budget.budget()
             };
             (
                 while_held,
@@ -23005,7 +23162,7 @@ mod tests {
         /// The name of `path`'s record or journal in a store, for a store
         /// seam that names it for the rest of the test process.
         #[cfg(unix)]
-        fn store_name(path: &str, suffix: &str) -> &'static str {
+        pub(super) fn store_name(path: &str, suffix: &str) -> &'static str {
             Box::leak(format!("v1/documents/{path}.{suffix}").into_boxed_str())
         }
 
@@ -23056,7 +23213,7 @@ mod tests {
         /// `session`'s flush under its io lock, with no record step after
         /// it: what the store holds once the flush ends is the flush's own.
         #[cfg(unix)]
-        async fn flush_alone(session: &Arc<DocSession>, fx: &Fixture) -> bool {
+        pub(super) async fn flush_alone(session: &Arc<DocSession>, fx: &Fixture) -> bool {
             let io = session.lock_io().await;
             flush_session_locked(session, &fx.workspace, &fx.self_writes, io)
                 .await
@@ -23065,7 +23222,7 @@ mod tests {
 
         /// The note of the intent `session`'s slot holds.
         #[cfg(unix)]
-        fn note(session: &DocSession) -> Option<IntentNote> {
+        pub(super) fn note(session: &DocSession) -> Option<IntentNote> {
             session
                 .record_slot
                 .try_lock()
@@ -23077,7 +23234,7 @@ mod tests {
         /// at a load: the journal's last `intent` or `cancel` frame, else the
         /// record's. Read on a copy, since a load sets the store right.
         #[cfg(unix)]
-        fn intent_in_store(fx: &Fixture, path: &str) -> Option<journal::Intent> {
+        pub(super) fn intent_in_store(fx: &Fixture, path: &str) -> Option<journal::Intent> {
             let copy = crashed_copy(fx);
             let loaded = recovery::load(&copy.workspace, RecoveryKind::Document, path)
                 .expect("the pair loads");
@@ -23090,7 +23247,7 @@ mod tests {
         /// The kinds of the frames of `path`'s journal in `fx`'s store, in
         /// order; none where no journal is there.
         #[cfg(unix)]
-        fn journal_kinds(fx: &Fixture, path: &str) -> Vec<String> {
+        pub(super) fn journal_kinds(fx: &Fixture, path: &str) -> Vec<String> {
             let Ok(bytes) = std::fs::read(journal_file(fx, path)) else {
                 return Vec::new();
             };
@@ -23157,7 +23314,7 @@ mod tests {
         }
 
         /// `what`, which the test fails rather than waits on past its bound.
-        async fn bounded<T>(what: impl std::future::Future<Output = T>) -> T {
+        pub(super) async fn bounded<T>(what: impl std::future::Future<Output = T>) -> T {
             tokio::time::timeout(GATE_BOUND, what)
                 .await
                 .expect("it ends within the test's bound")
@@ -23169,7 +23326,7 @@ mod tests {
         /// Where a writer seam acts on a write of its file.
         #[cfg(unix)]
         #[derive(Clone, Copy, PartialEq, Eq)]
-        enum At {
+        pub(super) enum At {
             /// The publication call, which fails `Unknown`.
             Publish,
             /// The sync of the write's temporary, which fails `No`.
@@ -23182,9 +23339,9 @@ mod tests {
         /// is there and waits for its answer (`true` fails the operation),
         /// or fails it at once.
         #[cfg(unix)]
-        struct WriterSeam {
+        pub(super) struct WriterSeam {
             publishes: Arc<AtomicUsize>,
-            entered: std::sync::mpsc::Receiver<()>,
+            pub(super) entered: std::sync::mpsc::Receiver<()>,
             answer: std::sync::mpsc::Sender<bool>,
             _observing: ObserverGuard,
         }
@@ -23193,7 +23350,7 @@ mod tests {
         impl WriterSeam {
             /// A seam on `name` in `fx`'s root at `at`: held where `hold`
             /// says so, else failed at once.
-            fn new(fx: &Fixture, name: &'static str, at: At, hold: bool) -> Self {
+            pub(super) fn new(fx: &Fixture, name: &'static str, at: At, hold: bool) -> Self {
                 let root = fx.root.path().to_path_buf();
                 let folder = durability_hooks::node(&root).unwrap();
                 let publishes = Arc::new(AtomicUsize::new(0));
@@ -23247,7 +23404,7 @@ mod tests {
             }
 
             /// Let the held operation go on (`fail` false) or fail it.
-            fn release(&self, fail: bool) {
+            pub(super) fn release(&self, fail: bool) {
                 let _ = self.answer.send(fail);
             }
         }
@@ -23787,7 +23944,7 @@ mod tests {
                 })
             };
             assert!(hold.entered(), "fixture: the push's step is held");
-            let budget = session.lock_state().write_budget;
+            let budget = session.lock_state().write_budget.budget();
             assert!(
                 held.release_and_end(),
                 "the flush has the writer's answer and takes the slot next"
@@ -23797,7 +23954,7 @@ mod tests {
                 (
                     st.baseline.content.clone(),
                     st.baseline.authority_version,
-                    st.write_budget == budget,
+                    st.write_budget.budget() == budget,
                     fx.workspace.read_text(name).unwrap(),
                 )
             };
@@ -24257,6 +24414,737 @@ mod tests {
                 "(flushed, publications, the write, creations failed, the record's (version, \
                  intent), the intent in the store, the note, the text)"
             );
+        }
+    }
+
+    /// The limit of a publication that shrinks the file: a flush whose head
+    /// outran it ends before its intent; the open cap stands from the
+    /// intent's `Done` to the writer's answer, the sticky cap once the
+    /// publication may have reached the file, until a change of the session's
+    /// state writes the budget; and the budget a publication leaves.
+    mod flush_caps {
+        use super::flush_intent::bounded;
+        #[cfg(unix)]
+        use super::flush_intent::{
+            flush_alone, intent_in_store, journal_kinds, note, store_name, At, WriterSeam,
+        };
+        #[cfg(unix)]
+        use super::pair_load::fail_stage;
+        use super::*;
+        #[cfg(unix)]
+        use chan_workspace::fs_ops::durability_hooks::{self, Op};
+        #[cfg(unix)]
+        use chan_workspace::sidecar_store::stages::Stage;
+
+        /// The length of the large cases' file: a little over the 2 MiB a new
+        /// file may hold, so its budget is its own length.
+        #[cfg(unix)]
+        const BIG: usize = TEXT_WRITE_LIMIT as usize + 64 * 1024;
+
+        /// The length of the large cases' capture: shorter than the file and
+        /// over 2 MiB, so its publication lowers the limit to its own length.
+        #[cfg(unix)]
+        const SMALL: usize = TEXT_WRITE_LIMIT as usize + 16 * 1024;
+
+        /// A large case: the session of a file of [`BIG`] bytes after a push
+        /// that cut its text to [`SMALL`], with its fixture, its page and the
+        /// page's frames.
+        #[cfg(unix)]
+        struct Shrunk {
+            fx: Arc<Fixture>,
+            handle: DocAttachHandle,
+            frames: mpsc::UnboundedReceiver<String>,
+            session: Arc<DocSession>,
+        }
+
+        /// The session of `name`, whose file holds [`BIG`] bytes and is its
+        /// budget, after a push that cuts its text to [`SMALL`]: dirty at
+        /// version 1, recorded by the push's record step. Its pushes have a
+        /// deadline ample for a debug build's work over these texts.
+        #[cfg(unix)]
+        async fn shrunk(name: &str) -> Shrunk {
+            let fx = Arc::new(fixture(&[]));
+            fx.registry.test_set_push_deadline(Duration::from_secs(60));
+            std::fs::write(fx.root.path().join(name), "a".repeat(BIG)).unwrap();
+            let (handle, mut frames) = bounded(attach(&fx, name, "w1", None)).await;
+            let cut = bounded(handle.push(
+                Ok(&fx.workspace),
+                0,
+                None,
+                vec![update("c1", json!([SMALL, [BIG - SMALL]]))],
+            ))
+            .await;
+            assert!(cut.is_ok(), "fixture: the cut: {cut:?}");
+            drain(&mut frames);
+            let session = Arc::clone(handle.session());
+            let text = session.lock_state().text.len();
+            assert_eq!(
+                (limits(&session), text),
+                ((BIG as u64, BIG as u64), SMALL),
+                "fixture: ((limit, budget), the text's length)"
+            );
+            Shrunk {
+                fx,
+                handle,
+                frames,
+                session,
+            }
+        }
+
+        /// `session`'s write limit and its budget.
+        #[cfg(unix)]
+        fn limits(session: &DocSession) -> (u64, u64) {
+            let st = session.lock_state();
+            (st.write_limit(), st.write_budget.budget())
+        }
+
+        /// What a push answered, in words: `acknowledged`, the length and the
+        /// limit a `doc-too-large` refusal names, or the refusal.
+        #[cfg(unix)]
+        fn answered(pushed: Result<u64, PushError>) -> String {
+            match pushed {
+                Ok(_) => "acknowledged".to_string(),
+                Err(PushError::Apply(ApplyError::DocTooLarge { bytes, limit })) => {
+                    too_large(bytes, limit)
+                }
+                Err(refused) => format!("{refused:?}"),
+            }
+        }
+
+        /// The words of a `doc-too-large` refusal of `bytes` under `limit`.
+        #[cfg(unix)]
+        fn too_large(bytes: u64, limit: u64) -> String {
+            format!("doc-too-large: {bytes} over {limit}")
+        }
+
+        /// What `handle`'s push at `base` that grows a text of [`SMALL`]
+        /// bytes back to [`BIG`] answers.
+        #[cfg(unix)]
+        async fn grow(handle: &DocAttachHandle, fx: &Fixture, base: u64) -> String {
+            answered(
+                bounded(handle.push(
+                    Ok(&fx.workspace),
+                    base,
+                    None,
+                    vec![update("c1", json!([SMALL, [0, "b".repeat(BIG - SMALL)]]))],
+                ))
+                .await,
+            )
+        }
+
+        /// What `handle`'s push at `base` that rewrites the last byte of a
+        /// text of [`SMALL`] bytes as `z` answers.
+        #[cfg(unix)]
+        async fn rewrite_last(handle: &DocAttachHandle, fx: &Fixture, base: u64) -> String {
+            answered(
+                bounded(handle.push(
+                    Ok(&fx.workspace),
+                    base,
+                    None,
+                    vec![update("c1", json!([SMALL - 1, [1, "z"]]))],
+                ))
+                .await,
+            )
+        }
+
+        /// The length of `name`'s file in `fx`, and whether it holds `text`.
+        #[cfg(unix)]
+        fn file_holds(fx: &Fixture, name: &str, text: &str) -> (usize, bool) {
+            let file = std::fs::read(fx.root.path().join(name)).unwrap();
+            (file.len(), file == text.as_bytes())
+        }
+
+        /// `session`'s flush under its io lock with `fx`'s self-writes and no
+        /// record step after it, on a task of the test's runtime.
+        #[cfg(unix)]
+        fn flushing_in(
+            session: &Arc<DocSession>,
+            fx: &Arc<Fixture>,
+        ) -> tokio::task::JoinHandle<bool> {
+            let (session, fx) = (Arc::clone(session), Arc::clone(fx));
+            tokio::spawn(async move { flush_alone(&session, &fx).await })
+        }
+
+        /// A flush whose head outran the limit of its capture's publication
+        /// before the step that decides it, back to the file's length, ends
+        /// there: no intent, nothing published, no failure told, its
+        /// self-write reservation cancelled; the next pass writes the head.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_flush_whose_head_outran_its_publications_limit_ends_before_its_intent() {
+            let name = "outrun.md";
+            let Shrunk {
+                fx,
+                handle,
+                mut frames,
+                session,
+            } = shrunk(name).await;
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            session.test_hold_next_write(RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            let flush = flushing_in(&session, &fx);
+            bounded(entered)
+                .await
+                .expect("fixture: the flush took its capture and holds");
+            let grown = grow(&handle, &fx, 1).await;
+            let _ = release.send(());
+            let flushed = bounded(flush).await.unwrap();
+            let head = session.lock_state().text.clone();
+            let told = drain(&mut frames)
+                .iter()
+                .any(|frame| frame["type"] == "flush" && frame["error"].is_string());
+            let ended = (
+                flushed,
+                file_holds(&fx, name, &"a".repeat(BIG)),
+                intent_in_store(&fx, name),
+                journal_kinds(&fx, name),
+                told,
+                fx.self_writes.should_suppress(name),
+            );
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            let dirty = session.lock_state().session_state.is_dirty();
+            let next = (file_holds(&fx, name, &head), dirty, limits(&session));
+            let big = BIG as u64;
+            assert_eq!(
+                (grown.as_str(), ended, next),
+                (
+                    "acknowledged",
+                    (
+                        false,
+                        (BIG, true),
+                        None,
+                        vec!["journal".to_string(), "batch".to_string()],
+                        false,
+                        false
+                    ),
+                    ((BIG, true), false, (big, big))
+                ),
+                "(the push back to the file's length, (flushed, the file (length, as it was), \
+                 the intent in the store, the journal's frames, a failure told, the reservation \
+                 held), after the next pass (the file (length, the head), dirty, (limit, \
+                 budget)))"
+            );
+        }
+
+        /// From the `Done` of an intent whose publication shrinks the file
+        /// until the writer answers, the session admits nothing past the
+        /// capture's limit: a push back to the file's length and a whole-text
+        /// write of that length are refused `doc-too-large` naming that limit,
+        /// and the limit a classic write is told is it. A push within it is a
+        /// batch of the intent's journal, the pair current, and a rebase
+        /// records the session's budget, not the cap. Once the publication
+        /// lands the budget is the capture's limit, and the next flush writes
+        /// the head.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_publication_that_shrinks_the_file_caps_every_write_from_its_intent_on() {
+            let name = "capped.md";
+            let Shrunk {
+                fx,
+                handle,
+                frames: _frames,
+                session,
+            } = shrunk(name).await;
+            let (held, gate) = HeldWrite::new();
+            session.test_hold_in_next_write(gate);
+            let flush = flushing_in(&session, &fx);
+            assert!(held.entered(), "fixture: the publication is held");
+            let grown = grow(&handle, &fx, 1).await;
+            let whole = match bounded(session.apply_http_replace(
+                &fx.workspace,
+                "$http",
+                &"b".repeat(BIG),
+                current_preconditions(&session),
+                &Freezes::default(),
+                Instant::now() + Duration::from_secs(60),
+            ))
+            .await
+            {
+                Err(HttpWriteError::Apply(ApplyError::DocTooLarge { bytes, limit })) => {
+                    too_large(bytes, limit)
+                }
+                Err(refused) => format!("{refused:?}"),
+                Ok(_) => "applied".to_string(),
+            };
+            let told = session.http_write_view().write_budget;
+            let within = rewrite_last(&handle, &fx, 1).await;
+            let kinds = journal_kinds(&fx, name);
+            bounded(session.persist_record(&fx.workspace))
+                .await
+                .unwrap();
+            let recorded = match recovery::read(&fx.workspace, RecoveryKind::Document, name) {
+                Ok(recovery::Stored::Record(record)) => Some((
+                    record.authority.version,
+                    record.authority.write_budget,
+                    record.intent.is_some(),
+                )),
+                _ => None,
+            };
+            let during = (
+                grown,
+                whole,
+                told,
+                within,
+                kinds,
+                recorded,
+                limits(&session),
+            );
+            assert!(held.release_and_end(), "the publication ends");
+            assert!(bounded(flush).await.unwrap(), "the flush wrote the file");
+            let landed = (
+                file_holds(&fx, name, &"a".repeat(SMALL)),
+                limits(&session),
+                grow(&handle, &fx, 2).await,
+            );
+            backdate_dirty(&session);
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            let head = session.lock_state().text.clone();
+            let dirty = session.lock_state().session_state.is_dirty();
+            let next = (file_holds(&fx, name, &head), head.ends_with('z'), dirty);
+            let (big, small) = (BIG as u64, SMALL as u64);
+            assert_eq!(
+                (during, landed, next),
+                (
+                    (
+                        too_large(big, small),
+                        too_large(big, small),
+                        small,
+                        "acknowledged".to_string(),
+                        vec![
+                            "journal".to_string(),
+                            "intent".to_string(),
+                            "batch".to_string()
+                        ],
+                        Some((2, big, true)),
+                        (small, big)
+                    ),
+                    ((SMALL, true), (small, small), too_large(big, small)),
+                    ((SMALL, true), true, false)
+                ),
+                "(while the publication is held (a push back to the file's length, a whole-text \
+                 write of it, the limit a classic write is told, a push within the limit, the \
+                 journal's frames, the rebase's (version, budget, intent), (limit, budget)), \
+                 once it landed (the file (length, the capture), (limit, budget), a push back to \
+                 the file's length), after the next flush (the file (length, the head), the \
+                 head's last edit, dirty))"
+            );
+        }
+
+        /// A publication the writer answers `No` takes its open cap with its
+        /// intent: once the intent is withdrawn the limit is the budget, and a
+        /// push back to the file's length is acknowledged.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_publication_answered_no_takes_its_cap_with_its_intent() {
+            let name = "no.md";
+            let Shrunk {
+                fx,
+                handle,
+                frames: _frames,
+                session,
+            } = shrunk(name).await;
+            let _seam = WriterSeam::new(&fx, name, At::TempSync, false);
+            let flushed = bounded(flush_alone(&session, &fx)).await;
+            let after = (
+                flushed,
+                note(&session),
+                intent_in_store(&fx, name),
+                limits(&session),
+            );
+            let grown = grow(&handle, &fx, 1).await;
+            let big = BIG as u64;
+            assert_eq!(
+                (after, grown.as_str()),
+                ((false, None, None, (big, big)), "acknowledged"),
+                "((flushed, the note, the intent in the store, (limit, budget)), a push back to \
+                 the file's length)"
+            );
+        }
+
+        /// A publication the writer answers `Unknown` may have reached the
+        /// file: its open cap is latched as the sticky cap, the budget on
+        /// record unmoved, and a push back to the file's length is refused
+        /// under it, also after the next pass, which settles nothing.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_publication_answered_unknown_leaves_its_cap_standing() {
+            let name = "unknown.md";
+            let Shrunk {
+                fx,
+                handle,
+                frames: _frames,
+                session,
+            } = shrunk(name).await;
+            let _seam = WriterSeam::new(&fx, name, At::Publish, false);
+            let flushed = bounded(flush_alone(&session, &fx)).await;
+            let answered = (
+                flushed,
+                note(&session),
+                limits(&session),
+                grow(&handle, &fx, 1).await,
+            );
+            backdate_dirty(&session);
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            let passed = (
+                note(&session),
+                limits(&session),
+                grow(&handle, &fx, 1).await,
+            );
+            let (big, small) = (BIG as u64, SMALL as u64);
+            assert_eq!(
+                (answered, passed),
+                (
+                    (
+                        false,
+                        Some(IntentNote::MaybePublished),
+                        (small, big),
+                        too_large(big, small)
+                    ),
+                    (
+                        Some(IntentNote::MaybePublished),
+                        (small, big),
+                        too_large(big, small)
+                    )
+                ),
+                "(once answered (flushed, the note, (limit, budget), a push back to the file's \
+                 length), after the next pass (the note, (limit, budget), the same push))"
+            );
+        }
+
+        /// The budget a publication that took a cap leaves is the cap, not
+        /// read from the stat after the write: another program's larger write
+        /// right after the rename leaves it the capture's limit.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_publications_budget_is_its_cap_whatever_the_path_holds_after_it() {
+            let name = "overwritten.md";
+            let Shrunk {
+                fx,
+                handle: _handle,
+                frames: _frames,
+                session,
+            } = shrunk(name).await;
+            let larger = BIG + 4096;
+            let folder = durability_hooks::node(fx.root.path()).unwrap();
+            let target = fx.root.path().join(name);
+            let published = Arc::new(AtomicBool::new(false));
+            let wrote = Arc::new(AtomicBool::new(false));
+            let (seen, writing) = (Arc::clone(&published), Arc::clone(&wrote));
+            let _outside = durability_hooks::observe(move |op| {
+                match op {
+                    Op::Publish { dir, leaf } if *dir == folder && leaf == name => {
+                        seen.store(true, Ordering::SeqCst);
+                    }
+                    Op::SyncDir(dir)
+                        if *dir == folder
+                            && seen.load(Ordering::SeqCst)
+                            && !writing.swap(true, Ordering::SeqCst) =>
+                    {
+                        std::fs::write(&target, "c".repeat(larger))?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            });
+            let flushed = bounded(flush_alone(&session, &fx)).await;
+            let size = fx.workspace.stat(name).unwrap().size;
+            let small = SMALL as u64;
+            assert_eq!(
+                (
+                    flushed,
+                    wrote.load(Ordering::SeqCst),
+                    size,
+                    limits(&session)
+                ),
+                (true, true, larger as u64, (small, small)),
+                "(flushed, the other program wrote after the rename, the file's size, (limit, \
+                 budget))"
+            );
+        }
+
+        /// An intent that is not `Done` takes no cap: its flush fails with
+        /// nothing published, and a push back to the file's length is
+        /// acknowledged.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_intent_not_done_takes_no_cap() {
+            let name = "not-done.md";
+            let Shrunk {
+                fx,
+                handle,
+                frames: _frames,
+                session,
+            } = shrunk(name).await;
+            assert_eq!(
+                rewrite_last(&handle, &fx, 1).await,
+                "acknowledged",
+                "fixture: the journal's first batch"
+            );
+            let (failing, failed) =
+                fail_stage(&fx, Stage::AppendWrite, store_name(name, "journal"));
+            let flushed = bounded(flush_alone(&session, &fx)).await;
+            drop(failing);
+            let after = (
+                flushed,
+                failed.load(Ordering::SeqCst),
+                note(&session),
+                file_holds(&fx, name, &"a".repeat(BIG)),
+                limits(&session),
+            );
+            let grown = grow(&handle, &fx, 2).await;
+            let big = BIG as u64;
+            assert_eq!(
+                (after, grown.as_str()),
+                ((false, 1, None, (BIG, true), (big, big)), "acknowledged"),
+                "((flushed, the intent's appends failed, the note, the file (length, as it \
+                 was), (limit, budget)), a push back to the file's length)"
+            );
+        }
+
+        /// A flush stopped with its runtime after its intent, its open cap
+        /// taken, leaves the intent open; the next pass notes it maybe
+        /// published and latches the cap as the sticky cap, which stands
+        /// until a change of the session's state writes the budget: a reload
+        /// over the file clears it.
+        #[cfg(unix)]
+        #[test]
+        fn a_flush_found_lost_latches_its_cap_until_the_budget_is_written() {
+            let name = "lost.md";
+            let main = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let stopping = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let Shrunk {
+                fx,
+                handle: _handle,
+                frames: _frames,
+                session,
+            } = main.block_on(shrunk(name));
+            let seam = WriterSeam::new(&fx, name, At::Publish, true);
+            {
+                let (session, workspace) = (Arc::clone(&session), Arc::clone(&fx.workspace));
+                stopping.spawn(async move {
+                    flush_session(&session, &workspace, &SelfWrites::new()).await
+                });
+            }
+            assert!(
+                seam.entered.recv_timeout(GATE_BOUND).is_ok(),
+                "fixture: the write reached its seam"
+            );
+            let open = limits(&session);
+            stopping.shutdown_background();
+            seam.release(true);
+            main.block_on(async {
+                assert!(
+                    io_free(&session.io_lock).await,
+                    "fixture: the io lock is free"
+                );
+                assert_eq!(note(&session), Some(IntentNote::Open), "fixture: left open");
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                let passed = (note(&session), limits(&session));
+                let reloaded = bounded(session.reload_from_disk(
+                    &fx.workspace,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED,
+                ))
+                .await;
+                let (big, small) = (BIG as u64, SMALL as u64);
+                assert_eq!(
+                    (open, passed, reloaded, limits(&session)),
+                    (
+                        (small, big),
+                        (Some(IntentNote::MaybePublished), (small, big)),
+                        Resolution::Resolved,
+                        (big, big)
+                    ),
+                    "((limit, budget) during the write, after the next pass (the note, (limit, \
+                     budget)), the reload, (limit, budget) after it)"
+                );
+            });
+        }
+
+        /// A sticky cap latched again is the smaller of itself and the new
+        /// value, and the budget a record carries does not move under it.
+        #[test]
+        fn a_sticky_cap_latched_again_keeps_the_smaller_value() {
+            let mut budget = WriteBudget::new(4000);
+            budget.open_cap(3000);
+            budget.stick_open_cap();
+            budget.open_cap(3500);
+            budget.stick_open_cap();
+            let larger = (budget.limit(), budget.budget());
+            budget.open_cap(2500);
+            budget.stick_open_cap();
+            assert_eq!(
+                (larger, (budget.limit(), budget.budget())),
+                ((3000, 4000), (2500, 4000)),
+                "((limit, budget) after a larger value, after a smaller one)"
+            );
+        }
+
+        /// The open cap goes, at a `No` or a withdrawal, leaving the sticky
+        /// cap as it stands; a write of the budget clears the sticky cap and
+        /// leaves an open cap in flight.
+        #[test]
+        fn the_open_cap_goes_alone_and_a_budget_write_clears_the_sticky_cap() {
+            let mut budget = WriteBudget::new(4000);
+            budget.open_cap(3000);
+            budget.stick_open_cap();
+            budget.open_cap(2500);
+            let both = budget.limit();
+            budget.drop_open_cap();
+            let sticky = budget.limit();
+            budget.open_cap(3500);
+            budget.set(5000);
+            let open = budget.limit();
+            budget.drop_open_cap();
+            assert_eq!(
+                (both, sticky, open, budget.limit(), budget.budget()),
+                (2500, 3000, 3500, 5000, 5000),
+                "(the limit under both caps, once the open cap went, once the budget was \
+                 written under an open cap, once that went, the budget)"
+            );
+        }
+
+        /// The cap latched over a session by [`latch_sticky`].
+        const STICKY: u64 = 64;
+
+        /// Latch a sticky cap of [`STICKY`] bytes over `session`, as an intent
+        /// that may have published its capture leaves one, and answer the
+        /// limit under it.
+        fn latch_sticky(session: &DocSession) -> u64 {
+            let mut st = session.lock_state();
+            st.write_budget.open_cap(STICKY);
+            st.write_budget.stick_open_cap();
+            st.write_limit()
+        }
+
+        /// Reconcile `session` with its file as a watcher event does, then
+        /// once more after what it read has held past the corroboration
+        /// window.
+        async fn reconciled_held(session: &Arc<DocSession>, fx: &Fixture) {
+            bounded(reconcile_session(session, &fx.workspace)).await;
+            {
+                let past = Instant::now()
+                    .checked_sub(CORROBORATE_AFTER + Duration::from_millis(50))
+                    .unwrap();
+                let mut st = session.lock_state();
+                if let Some(seen) = st.session_state.content_observation_mut() {
+                    *seen = past;
+                }
+                if let Some(seen) = st.session_state.removal_observation_mut() {
+                    *seen = past;
+                }
+                if let Some(seen) = st.session_state.conflict_observation_mut() {
+                    *seen = past;
+                }
+            }
+            bounded(reconcile_session(session, &fx.workspace)).await;
+        }
+
+        /// The name of the lifecycle `st` is in.
+        fn lifecycle(st: &DocState) -> &'static str {
+            match &st.session_state {
+                SessionState::Clean => "clean",
+                SessionState::Dirty { .. } => "dirty",
+                SessionState::Observing {
+                    dirty_since: Some(_),
+                    ..
+                } => "dirty, observing",
+                SessionState::Observing { .. } => "clean, observing",
+                SessionState::Conflicted(_) => "conflicted",
+                SessionState::Removed => "removed",
+            }
+        }
+
+        /// Every change of a session's state that writes its budget clears a
+        /// sticky cap: a fold, a merge, a reload over a file and over a gone
+        /// one, a conflict's collapse, a removal and a publication each leave
+        /// the limit the budget they set.
+        #[tokio::test]
+        async fn every_writer_of_the_budget_clears_the_sticky_cap() {
+            let (base, local, disk) = (
+                "alpha\nbeta\ngamma\n",
+                "alpha local\nbeta\ngamma\n",
+                "alpha\nbeta\ngamma disk\n",
+            );
+            for (writer, expected) in [
+                ("fold", "clean"),
+                ("merge", "dirty"),
+                ("reload", "clean"),
+                ("reload over a gone file", "removed"),
+                ("collapse", "clean"),
+                ("removal", "removed"),
+                ("publication", "clean"),
+            ] {
+                let fx = fixture(&[("a.md", base)]);
+                let (handle, _frames) = bounded(attach(&fx, "a.md", "w1", None)).await;
+                let session = Arc::clone(handle.session());
+                if !matches!(writer, "fold" | "removal") {
+                    session.apply_replace("c1", local).unwrap();
+                }
+                if writer == "collapse" {
+                    fx.external_write("a.md", disk);
+                    let stat = fx.workspace.stat("a.md").unwrap();
+                    session.test_force_conflict(disk.to_string(), &stat);
+                }
+                let latched = latch_sticky(&session);
+                match writer {
+                    "fold" | "merge" => {
+                        fx.external_write("a.md", disk);
+                        reconciled_held(&session, &fx).await;
+                    }
+                    "reload" | "reload over a gone file" => {
+                        if writer == "reload" {
+                            fx.external_write("a.md", disk);
+                        } else {
+                            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+                        }
+                        let reloaded = bounded(session.reload_from_disk(
+                            &fx.workspace,
+                            &Freezes::default(),
+                            &ChosenOver::UNNAMED,
+                        ))
+                        .await;
+                        assert_eq!(reloaded, Resolution::Resolved, "{writer}: the reload");
+                    }
+                    "collapse" => {
+                        fx.external_write("a.md", local);
+                        reconciled_held(&session, &fx).await;
+                    }
+                    "removal" => {
+                        std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+                        reconciled_held(&session, &fx).await;
+                    }
+                    _ => {
+                        assert!(
+                            bounded(flush_session(&session, &fx.workspace, &fx.self_writes)).await,
+                            "{writer}: the flush wrote the file"
+                        );
+                    }
+                }
+                let st = session.lock_state();
+                assert_eq!(
+                    (
+                        latched,
+                        lifecycle(&st),
+                        st.write_limit(),
+                        st.write_budget.budget()
+                    ),
+                    (STICKY, expected, TEXT_WRITE_LIMIT, TEXT_WRITE_LIMIT),
+                    "{writer}: (the limit under the sticky cap, the lifecycle, the limit, the \
+                     budget)"
+                );
+            }
         }
     }
 
@@ -25205,7 +26093,7 @@ mod tests {
                 "fixture: a delta"
             );
             let budget = TEXT_WRITE_LIMIT + 1;
-            ha.session().lock_state().write_budget = budget;
+            ha.session().lock_state().write_budget.set(budget);
             let (observing, noted) = reaches(&fx);
             let pushed = push_end(&ha, &fx, 2, "Z").await;
             drop(observing);
