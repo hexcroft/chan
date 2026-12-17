@@ -79,6 +79,20 @@ pub(crate) trait PreflightPageHost: Send + Sync + Clone + 'static {
     /// that cannot await a round-trip.
     fn schedule_on_main(&self, f: impl FnOnce() + Send + 'static);
 
+    /// Report whether a native window with `label` currently exists in the
+    /// window manager. Safe to call from any thread without crossing the
+    /// platform event loop.
+    fn window_exists(&self, label: &str) -> bool;
+
+    /// Read the current page, title, and visibility flags of `label`.
+    ///
+    /// Main-thread-only contract: callers must invoke `probe_window` strictly
+    /// on the main UI thread (for example inside [`Self::on_main`],
+    /// [`Self::schedule_on_main`], or a Tauri main-thread window callback).
+    /// Calling `probe_window` off the main thread posts `window.url()` onto
+    /// wry's event loop, where a nil `WKWebView.URL` can panic on macOS outside
+    /// `catch_unwind` and stalls async workers. Use [`Self::window_exists`] for
+    /// pure existence checks.
     fn probe_window(&self, label: &str) -> Option<WindowProbe>;
 
     fn list_window_labels(&self) -> Vec<String>;
@@ -225,6 +239,10 @@ impl PreflightPageHost for tauri::AppHandle {
 
     fn schedule_on_main(&self, f: impl FnOnce() + Send + 'static) {
         let _ = self.run_on_main_thread(f);
+    }
+
+    fn window_exists(&self, label: &str) -> bool {
+        self.get_webview_window(label).is_some()
     }
 
     fn probe_window(&self, label: &str) -> Option<WindowProbe> {
@@ -657,6 +675,10 @@ impl<R: tauri::Runtime> PreflightPageHost for TauriReloadHost<R> {
         let _ = self.app.run_on_main_thread(f);
     }
 
+    fn window_exists(&self, label: &str) -> bool {
+        self.app.get_webview_window(label).is_some()
+    }
+
     fn probe_window(&self, label: &str) -> Option<WindowProbe> {
         let window = self.app.get_webview_window(label)?;
         let page = serve::read_page(&self.app, label);
@@ -793,10 +815,37 @@ impl<R: tauri::Runtime> PreflightPageHost for TauriReloadHost<R> {
 
 #[cfg(test)]
 pub(crate) mod test_driver {
+    use std::cell::Cell;
     use std::collections::{HashMap, VecDeque};
     use std::future::Future;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    thread_local! {
+        static SCRIPTED_MAIN_THREAD_DEPTH: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct ScriptedMainThreadScope;
+
+    impl Drop for ScriptedMainThreadScope {
+        fn drop(&mut self) {
+            SCRIPTED_MAIN_THREAD_DEPTH.with(|depth| {
+                depth.set(depth.get().saturating_sub(1));
+            });
+        }
+    }
+
+    fn run_on_scripted_main<T>(f: impl FnOnce() -> T) -> T {
+        SCRIPTED_MAIN_THREAD_DEPTH.with(|depth| {
+            depth.set(depth.get().saturating_add(1));
+        });
+        let _scope = ScriptedMainThreadScope;
+        f()
+    }
+
+    fn is_on_scripted_main() -> bool {
+        SCRIPTED_MAIN_THREAD_DEPTH.with(|depth| depth.get() > 0)
+    }
 
     use super::{DesktopActionHost, HostNotice, PreflightPageHost, RemoteCloseTarget, WindowProbe};
     use crate::close_preflight::{
@@ -886,6 +935,9 @@ pub(crate) mod test_driver {
         tmux_detach_hook: Mutex<Option<TmuxDetachHook>>,
         remote_discard_hook: Mutex<Option<RemoteDiscardHook>>,
         on_main_calls: AtomicUsize,
+        on_main_probe_calls: AtomicUsize,
+        off_main_probe_calls: AtomicUsize,
+        panic_on_off_main_probe: AtomicBool,
         dispatched_preflight: Mutex<Vec<(String, ClosePreflightEventDetail)>>,
         dispatched_finalize: Mutex<Vec<(String, ClosePreflightFinalizeDetail)>>,
         graceful_closes: Mutex<Vec<String>>,
@@ -943,6 +995,9 @@ pub(crate) mod test_driver {
                     tmux_detach_hook: Mutex::new(None),
                     remote_discard_hook: Mutex::new(None),
                     on_main_calls: AtomicUsize::new(0),
+                    on_main_probe_calls: AtomicUsize::new(0),
+                    off_main_probe_calls: AtomicUsize::new(0),
+                    panic_on_off_main_probe: AtomicBool::new(true),
                     dispatched_preflight: Mutex::new(Vec::new()),
                     dispatched_finalize: Mutex::new(Vec::new()),
                     graceful_closes: Mutex::new(Vec::new()),
@@ -1310,6 +1365,20 @@ pub(crate) mod test_driver {
             self.inner.terminal_shutdown_actions.lock().unwrap().clone()
         }
 
+        pub(crate) fn on_main_probe_calls(&self) -> usize {
+            self.inner.on_main_probe_calls.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn off_main_probe_calls(&self) -> usize {
+            self.inner.off_main_probe_calls.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn set_panic_on_off_main_probe(&self, should_panic: bool) {
+            self.inner
+                .panic_on_off_main_probe
+                .store(should_panic, Ordering::SeqCst);
+        }
+
         fn remove_window_and_notify_destroyed(&self, label: &str) {
             self.inner.windows.lock().unwrap().remove(label);
             self.inner
@@ -1379,15 +1448,31 @@ pub(crate) mod test_driver {
                     return Err(format!("simulated on_main failure at turn {turn}"));
                 }
                 tokio::task::yield_now().await;
-                Ok(f())
+                Ok(run_on_scripted_main(f))
             }
         }
 
         fn schedule_on_main(&self, f: impl FnOnce() + Send + 'static) {
-            f();
+            run_on_scripted_main(f);
+        }
+
+        fn window_exists(&self, label: &str) -> bool {
+            self.has_window(label)
         }
 
         fn probe_window(&self, label: &str) -> Option<WindowProbe> {
+            if is_on_scripted_main() {
+                self.inner
+                    .on_main_probe_calls
+                    .fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.inner
+                    .off_main_probe_calls
+                    .fetch_add(1, Ordering::SeqCst);
+                if self.inner.panic_on_off_main_probe.load(Ordering::SeqCst) {
+                    panic!("PreflightPageHost::probe_window({label:?}) called off the main thread");
+                }
+            }
             self.inner
                 .windows
                 .lock()
@@ -1644,8 +1729,12 @@ pub(crate) mod test_driver {
 
         fn bury_window_now(&self, state: &Arc<AppState>, label: &str) {
             let title = self
-                .probe_window(label)
-                .map(|w| w.title)
+                .inner
+                .windows
+                .lock()
+                .unwrap()
+                .get(label)
+                .map(|w| w.title.clone())
                 .unwrap_or_else(|| label.to_string());
             state.bury_window(label, &title);
             self.inner
@@ -1665,8 +1754,12 @@ pub(crate) mod test_driver {
 
         fn hide_window_in_place(&self, state: &AppState, label: &str) {
             let title = self
-                .probe_window(label)
-                .map(|w| w.title)
+                .inner
+                .windows
+                .lock()
+                .unwrap()
+                .get(label)
+                .map(|w| w.title.clone())
                 .unwrap_or_else(|| label.to_string());
             if let Some(win) = self.inner.windows.lock().unwrap().get_mut(label) {
                 win.visible = false;
@@ -1689,8 +1782,12 @@ pub(crate) mod test_driver {
             }
             self.last_window_check(state, label, last_window::Gesture::Hide)?;
             let title = self
-                .probe_window(label)
-                .map(|w| w.title)
+                .inner
+                .windows
+                .lock()
+                .unwrap()
+                .get(label)
+                .map(|w| w.title.clone())
                 .unwrap_or_else(|| label.to_string());
             if let Some(win) = self.inner.windows.lock().unwrap().get_mut(label) {
                 win.visible = false;

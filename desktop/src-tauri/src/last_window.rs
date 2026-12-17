@@ -593,6 +593,7 @@ pub(crate) mod tests {
                     generation: 1,
                     prefix: prefix.clone(),
                     script_based: true,
+                    incarnation: None,
                 },
             );
             url

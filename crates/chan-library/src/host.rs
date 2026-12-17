@@ -4261,20 +4261,34 @@ impl WorkspaceHost {
         self.control_tenants.read().ok()?.get(window_id).cloned()
     }
 
-    /// Atomically validate `expected` and `policy`, mark any matched control
+    /// Synchronously validate `expected` and `policy`, mark any matched control
     /// tenant closed against late windowless spawns, drop the control-tenant
-    /// mapping and registry row, detach the control tenant from `workspaces`,
-    /// and shut down that tenant after releasing all host locks.
+    /// mapping and registry row, and detach the control tenant from
+    /// `workspaces` without awaiting runtime shutdown.
+    ///
+    /// Returns the reap outcome alongside an optional async shutdown future
+    /// that closes the detached tenant's terminal sessions and awaits
+    /// `runtime.shutdown()`. Splitting synchronous detachment from slow
+    /// runtime shutdown lets desktop UI callers finalize window teardown on
+    /// the main thread without blocking it on runtime drain, while retaining a
+    /// cleanup owner responsible for completing shutdown.
     ///
     /// Acquires locks strictly in canonical order: `workspaces` ->
     /// `control_tenants` -> `window_lifecycle` (ascending pointer order) ->
     /// `WindowRegistry`.
-    pub async fn reap_control_window_with_policy(
+    #[allow(clippy::type_complexity)]
+    pub fn detach_control_window_with_policy(
         &self,
         window_id: &str,
         expected: ExpectedControlTenant,
         policy: DiscardPolicy,
-    ) -> Result<ReapControlWindowOutcome, Error> {
+    ) -> Result<
+        (
+            ReapControlWindowOutcome,
+            Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>>,
+        ),
+        Error,
+    > {
         let registry = self.window_registry();
         let (outcome, detached_runtime) = {
             let mut workspaces = self
@@ -4290,16 +4304,19 @@ impl WorkspaceHost {
             match &expected {
                 ExpectedControlTenant::Exact(expected_prefix) => {
                     if current_prefix.as_deref() != Some(expected_prefix.as_str()) {
-                        return Ok(if current_prefix.is_some() {
-                            ReapControlWindowOutcome::Replaced
-                        } else {
-                            ReapControlWindowOutcome::NotFound
-                        });
+                        return Ok((
+                            if current_prefix.is_some() {
+                                ReapControlWindowOutcome::Replaced
+                            } else {
+                                ReapControlWindowOutcome::NotFound
+                            },
+                            None,
+                        ));
                     }
                 }
                 ExpectedControlTenant::Absent => {
                     if current_prefix.is_some() {
-                        return Ok(ReapControlWindowOutcome::Replaced);
+                        return Ok((ReapControlWindowOutcome::Replaced, None));
                     }
                 }
                 ExpectedControlTenant::Any => {}
@@ -4318,7 +4335,7 @@ impl WorkspaceHost {
             let row_exists = registry
                 .is_some_and(|reg| reg.snapshot().iter().any(|row| row.window_id == window_id));
             if current_prefix.is_none() && !row_exists {
-                return Ok(ReapControlWindowOutcome::NotFound);
+                return Ok((ReapControlWindowOutcome::NotFound, None));
             }
 
             if policy == DiscardPolicy::RequireNoLiveTerminals {
@@ -4333,7 +4350,7 @@ impl WorkspaceHost {
                     })
                     .sum();
                 if live > 0 {
-                    return Ok(ReapControlWindowOutcome::HasLiveTerminals(live));
+                    return Ok((ReapControlWindowOutcome::HasLiveTerminals(live), None));
                 }
             }
 
@@ -4354,28 +4371,56 @@ impl WorkspaceHost {
             (ReapControlWindowOutcome::Reaped { row_removed }, runtime)
         };
 
-        if let Some(runtime) = detached_runtime {
-            if matches!(
-                outcome,
-                ReapControlWindowOutcome::Reaped { row_removed: true }
-            ) {
-                if let Some(frame) = window_command_frame(window_id, "window_discarded", None) {
-                    let _ = runtime.artifacts.events_tx.send(frame);
-                }
-            }
-            runtime
-                .artifacts
-                .terminal_sessions
-                .close_all(CloseReason::Shutdown);
-            runtime.shutdown().await;
-        }
-        if matches!(
+        let row_removed = matches!(
             outcome,
             ReapControlWindowOutcome::Reaped { row_removed: true }
-        ) {
+        );
+        if row_removed {
             self.emit_window_teardown(window_id, "window_discarded");
         }
         self.notify_window_change();
+
+        let window_id_owned = window_id.to_string();
+        let shutdown = detached_runtime.map(|runtime| {
+            let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> =
+                Box::pin(async move {
+                    if row_removed {
+                        if let Some(frame) =
+                            window_command_frame(&window_id_owned, "window_discarded", None)
+                        {
+                            let _ = runtime.artifacts.events_tx.send(frame);
+                        }
+                    }
+                    runtime
+                        .artifacts
+                        .terminal_sessions
+                        .close_all(CloseReason::Shutdown);
+                    runtime.shutdown().await;
+                });
+            fut
+        });
+        Ok((outcome, shutdown))
+    }
+
+    /// Atomically validate `expected` and `policy`, mark any matched control
+    /// tenant closed against late windowless spawns, drop the control-tenant
+    /// mapping and registry row, detach the control tenant from `workspaces`,
+    /// and shut down that tenant after releasing all host locks.
+    ///
+    /// Acquires locks strictly in canonical order: `workspaces` ->
+    /// `control_tenants` -> `window_lifecycle` (ascending pointer order) ->
+    /// `WindowRegistry`.
+    pub async fn reap_control_window_with_policy(
+        &self,
+        window_id: &str,
+        expected: ExpectedControlTenant,
+        policy: DiscardPolicy,
+    ) -> Result<ReapControlWindowOutcome, Error> {
+        let (outcome, shutdown) =
+            self.detach_control_window_with_policy(window_id, expected, policy)?;
+        if let Some(shutdown) = shutdown {
+            shutdown.await;
+        }
         Ok(outcome)
     }
 

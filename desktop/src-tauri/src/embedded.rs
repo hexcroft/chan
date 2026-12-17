@@ -750,6 +750,27 @@ impl EmbeddedServer {
         self.host.control_tenant_prefix(window_id)
     }
 
+    /// Synchronously detach a control window and its mapped tenant iff they
+    /// match `expected` and `policy`, returning an optional async shutdown
+    /// future to complete off the UI thread.
+    #[allow(clippy::type_complexity)]
+    pub fn detach_control_window_with_policy(
+        &self,
+        window_id: &str,
+        expected: chan_server::ExpectedControlTenant,
+        policy: chan_server::DiscardPolicy,
+    ) -> Result<
+        (
+            chan_server::ReapControlWindowOutcome,
+            Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>>,
+        ),
+        String,
+    > {
+        self.host
+            .detach_control_window_with_policy(window_id, expected, policy)
+            .map_err(|e| format!("reaping control window {window_id}: {e}"))
+    }
+
     /// Atomically reap a control window only when its mapped control tenant
     /// matches `expected` and its live terminals satisfy `policy`.
     pub async fn reap_control_window_with_policy(

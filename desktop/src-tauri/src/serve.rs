@@ -1550,20 +1550,44 @@ pub(crate) fn has_live_watcher_view_for_lib(state: &AppState, label: &str) -> bo
 /// hiding. The separate default-terminal window retains its process-owned close
 /// unless its page registered close-preflight support. Confirmed closes and
 /// owner teardown either mark an unprevented close or call `destroy()`.
-fn on_close_requested(
-    app: &AppHandle,
+/// Routing decision for a window `CloseRequested` event.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CloseRequestDisposition {
+    AllowDefault,
+    TerminalExecPreflight,
+    DetachLastTmux {
+        library_id: String,
+        connection: String,
+    },
+    LocalTransferPreflight,
+    RemoteTransferPrompt,
+    SilentHideNoOp,
+    SilentHideBury,
+    NativeCloseWithoutPage(PageReading),
+    ConfirmCloseSpa,
+}
+
+/// Decide how to route one `CloseRequested` event on the main thread.
+///
+/// Consumes any one-shot `silent_hide` flag for `label`. Last-shown tmux
+/// detach runs here only for explicit `silent_hide` gestures; genuine red-dot
+/// clicks fall through to active-transfer checks, the SPA close-confirm
+/// overlay (whose Hide action detaches through `hide_from_close_confirm`), or
+/// `native_close::request_without_page` when no SPA is loaded.
+pub(crate) fn decide_close_request<D: crate::preflight_driver::PreflightPageHost>(
+    host: &D,
+    state: &AppState,
     label: &str,
     session_id: &str,
-    api: &tauri::CloseRequestApi,
-) {
-    let state = app.state::<Arc<AppState>>();
+    read_page_fn: impl FnOnce() -> PageReading,
+) -> CloseRequestDisposition {
     if state.close_preflight.is_draining_or_exiting()
         || state
             .quit_confirmed
             .load(std::sync::atomic::Ordering::SeqCst)
         || state.close_preflight.take_unprevented_close(label)
     {
-        return;
+        return CloseRequestDisposition::AllowDefault;
     }
     // A default-terminal window is its whole process: bypass unless the page
     // registered close-preflight support (for example, an editor opened inside
@@ -1581,92 +1605,51 @@ fn on_close_requested(
                 )
             });
         if !needs_preflight {
-            return;
+            return CloseRequestDisposition::AllowDefault;
         }
-        api.prevent_close();
-        crate::terminal_mode::request_terminal_exec_close(app.clone());
-        return;
+        return CloseRequestDisposition::TerminalExecPreflight;
     }
-    // A launcher Hide action (or `cs window hide`) routes
-    // through this same close path but is an explicit hide
-    // gesture, not a red-dot: consume its one-shot flag here
-    // and, once the transfer guards below clear, bury directly,
-    // skipping the prompt. A genuine red-dot finds no flag and
-    // asks. Read (not act) first so the transfer guards below
-    // still run for a silent hide -- a hide mid-transfer must
-    // not tear the transfer down without the prompt.
+    // A launcher Hide action (or `cs window hide`) routes through this same
+    // close path but is an explicit hide gesture, not a red-dot: consume its
+    // one-shot flag here. Only an explicit silent hide routes a last-shown
+    // tmux window straight to detach; a genuine red-dot falls through to the
+    // SPA close-confirm overlay or native close fallback.
     let silent_hide = state.take_silent_hide(label);
-    // Last-shown tmux window detach is destructive across all panes of that
-    // tmux connection, so it takes precedence over active-transfer and silent
-    // hide routing.
-    if let Some((library_id, connection)) =
-        crate::last_shown_tmux_connection_for_window(app, &state, label)
-    {
-        api.prevent_close();
-        let app_detach = app.clone();
-        let state_detach = Arc::clone(&state);
-        tauri::async_runtime::spawn(async move {
-            if let Err(error) = crate::detach_tmux_connection(
-                &app_detach,
-                &state_detach,
-                &library_id,
-                &connection,
-                None,
-                None,
-            )
-            .await
-            {
-                tracing::warn!(%error, "last-tmux close detach failed");
-            }
-        });
-        return;
+    if silent_hide {
+        if let Some((library_id, connection)) =
+            crate::last_shown_tmux_connection_for_window(host, state, label)
+        {
+            return CloseRequestDisposition::DetachLastTmux {
+                library_id,
+                connection,
+            };
+        }
     }
-    // Active-transfer guard (BEFORE any bury/close path): a
-    // window with an in-flight upload/download must never close
-    // silently and kill the transfer. A LOCAL window reports its
-    // count through the embedded host (keyed on the `?w=` session
-    // id), and its red-dot close DESTROYS it, so it runs the
-    // unified edit + active-transfer preflight instead of a
-    // transfer-only dialog. A connected-DEVSERVER window's transfer
-    // lives in the remote SPA + server, surfaced via the
-    // `active_transfer` feed bit (cached, keyed by composite label);
-    // its red-dot close only HIDES it (the transfer keeps running in
-    // the live webview), so that prompt is "Hide" vs "Keep open":
-    // the desktop never cancels a remote transfer (the user does,
-    // from the SPA).
+    // Active-transfer guard (BEFORE any bury/close path): a window with an
+    // in-flight upload/download must never close silently and kill the
+    // transfer. A LOCAL window reports its count through the embedded host
+    // (keyed on the `?w=` session id), and its red-dot close DESTROYS it, so
+    // it runs the unified edit + active-transfer preflight instead of a
+    // transfer-only dialog. A connected-DEVSERVER window's transfer lives in
+    // the remote SPA + server, surfaced via the `active_transfer` feed bit
+    // (cached, keyed by composite label); its red-dot close only HIDES it
+    // (the transfer keeps running in the live webview), so that prompt is
+    // "Hide" vs "Keep open": the desktop never cancels a remote transfer.
     if state
         .embedded
         .get()
         .map(|e| e.window_has_active_transfer(session_id))
         .unwrap_or(false)
     {
-        api.prevent_close();
-        let app_task = app.clone();
-        let state_task = Arc::clone(&state);
-        let label_task = label.to_string();
-        tauri::async_runtime::spawn(async move {
-            let _ = crate::run_local_transfer_close_preflight(&app_task, &state_task, &label_task)
-                .await;
-        });
-        return;
+        return CloseRequestDisposition::LocalTransferPreflight;
     }
-    let has_live_watcher = has_live_watcher_view_for_lib(&state, label);
+    let has_live_watcher = has_live_watcher_view_for_lib(state, label);
     let has_remote_transfer = has_live_watcher && state.devserver_window_has_active_transfer(label);
     if has_remote_transfer {
-        api.prevent_close();
-        prompt_devserver_transfer_close(app, &state, label);
-        return;
+        return CloseRequestDisposition::RemoteTransferPrompt;
     }
     // The explicit hide gesture buries directly, no prompt.
-    // HOLD the close first: a connected control terminal buries via
-    // `window.hide()` and needs the webview alive to reopen. An un-prevented close
-    // proceeds to destroy it the moment this handler returns,
-    // and the launcher eye's `/open` then 409s on a window
-    // that no longer exists. The watcher families bury through
-    // their view's reconcile, which closes the native window
-    // itself, so holding the OS close is correct for them too.
     if silent_hide {
-        api.prevent_close();
         if crate::close_preflight::classify_hide_consequence(
             label,
             has_live_watcher,
@@ -1674,12 +1657,11 @@ fn on_close_requested(
             false,
         ) == crate::close_preflight::HideConsequence::NoOpKeptOpen
         {
-            return;
+            return CloseRequestDisposition::SilentHideNoOp;
         }
-        bury_window_now(app, &state, label);
-        return;
+        return CloseRequestDisposition::SilentHideBury;
     }
-    let page = read_page(app, label);
+    let page = read_page_fn();
     let has_spa = page != PageReading::Connecting
         && if let Some(id) = label.strip_prefix("control-terminal-") {
             state.devservers.is_connected(id)
@@ -1688,24 +1670,88 @@ fn on_close_requested(
             label.starts_with("local::") || label.starts_with("lib-")
         };
     if !has_spa {
-        api.prevent_close();
-        crate::native_close::request_without_page(app, label, page);
-        return;
+        return CloseRequestDisposition::NativeCloseWithoutPage(page);
     }
-    // A live workspace SPA: hold the OS close and hand the
-    // decision to it. `w.eval` dispatches the host-agnostic
-    // `chan:command` bridge (origin-agnostic, no ACL -- the same
-    // channel the menu chords use); the SPA shows the Hide /
-    // Close / Cancel overlay and calls back. Nothing is buried
-    // until it does.
-    api.prevent_close();
-    let Some(window) = app.get_webview_window(label) else {
-        return;
-    };
-    if let Err(e) = crate::raise::raise_window(&window) {
-        tracing::warn!(label = %label, error = %e, "raising close-confirm window failed");
+    CloseRequestDisposition::ConfirmCloseSpa
+}
+
+fn on_close_requested(
+    app: &AppHandle,
+    label: &str,
+    session_id: &str,
+    api: &tauri::CloseRequestApi,
+) {
+    let state = app.state::<Arc<AppState>>();
+    match decide_close_request(app, &state, label, session_id, || read_page(app, label)) {
+        CloseRequestDisposition::AllowDefault => {}
+        CloseRequestDisposition::TerminalExecPreflight => {
+            api.prevent_close();
+            crate::terminal_mode::request_terminal_exec_close(app.clone());
+        }
+        CloseRequestDisposition::DetachLastTmux {
+            library_id,
+            connection,
+        } => {
+            api.prevent_close();
+            let app_detach = app.clone();
+            let state_detach = Arc::clone(&state);
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = crate::detach_tmux_connection(
+                    &app_detach,
+                    &state_detach,
+                    &library_id,
+                    &connection,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    tracing::warn!(%error, "last-tmux close detach failed");
+                }
+            });
+        }
+        CloseRequestDisposition::LocalTransferPreflight => {
+            api.prevent_close();
+            let app_task = app.clone();
+            let state_task = Arc::clone(&state);
+            let label_task = label.to_string();
+            tauri::async_runtime::spawn(async move {
+                let _ =
+                    crate::run_local_transfer_close_preflight(&app_task, &state_task, &label_task)
+                        .await;
+            });
+        }
+        CloseRequestDisposition::RemoteTransferPrompt => {
+            api.prevent_close();
+            prompt_devserver_transfer_close(app, &state, label);
+        }
+        CloseRequestDisposition::SilentHideNoOp => {
+            api.prevent_close();
+        }
+        CloseRequestDisposition::SilentHideBury => {
+            // HOLD the close first: a connected control terminal buries via
+            // `window.hide()` and needs the webview alive to reopen.
+            api.prevent_close();
+            bury_window_now(app, &state, label);
+        }
+        CloseRequestDisposition::NativeCloseWithoutPage(page) => {
+            api.prevent_close();
+            crate::native_close::request_without_page(app, label, page);
+        }
+        CloseRequestDisposition::ConfirmCloseSpa => {
+            // A live workspace SPA: hold the OS close and hand the decision to
+            // it via `chan:command`; the SPA shows Hide / Close / Cancel and
+            // calls back. Nothing is buried until it does.
+            api.prevent_close();
+            let Some(window) = app.get_webview_window(label) else {
+                return;
+            };
+            if let Err(e) = crate::raise::raise_window(&window) {
+                tracing::warn!(label = %label, error = %e, "raising close-confirm window failed");
+            }
+            let _ = window.eval(CONFIRM_CLOSE_DISPATCH_JS);
+        }
     }
-    let _ = window.eval(CONFIRM_CLOSE_DISPATCH_JS);
 }
 
 /// Cleanup for every destroy path: the separate default-terminal window,
@@ -4912,11 +4958,11 @@ mod tests {
         // the label is checked before any hide or prompt logic runs.
         const SERVE_RS: &str = include_str!("serve.rs");
         let (_, rest) = SERVE_RS
-            .split_once("\nfn on_close_requested(")
-            .expect("on_close_requested exists");
+            .split_once("\npub(crate) fn decide_close_request<")
+            .expect("decide_close_request exists");
         let (arm, _) = rest
             .split_once("\n}\n")
-            .expect("on_close_requested ends at a column-0 brace");
+            .expect("decide_close_request ends at a column-0 brace");
         let real_close = arm
             .find("crate::terminal_mode::WINDOW_LABEL")
             .expect("the terminal-mode label is checked");
@@ -5068,17 +5114,14 @@ mod tests {
             CONFIRM_CLOSE_DISPATCH_JS.contains("name: 'app.window.confirmClose'"),
             "the close-confirm eval must dispatch app.window.confirmClose",
         );
-        // Isolate on_close_requested, the body of the CloseRequested arm. The
-        // slice runs from its signature line to its closing brace at column 0,
-        // so it covers that one function and the scoped absence check never
-        // self-matches this test module. Both bounds must be found: a missing
-        // end would otherwise stretch the slice to the end of the file.
+        // Isolate decide_close_request + on_close_requested, the CloseRequested
+        // routing and execution pair.
         let (_, rest) = SERVE_RS
-            .split_once("\nfn on_close_requested(")
-            .expect("on_close_requested exists");
+            .split_once("\npub(crate) fn decide_close_request<")
+            .expect("decide_close_request exists");
         let (arm, _) = rest
-            .split_once("\n}\n")
-            .expect("on_close_requested ends at a column-0 brace");
+            .split_once("\n/// Cleanup for every destroy path:")
+            .expect("on_close_requested ends before on_destroyed");
         // The arm must not bury and then show a hidden-window notice: the
         // close-confirm prompt asks before anything is hidden.
         assert!(
@@ -5094,8 +5137,21 @@ mod tests {
         // control terminal buries via window.hide(), and an
         // un-prevented close destroys the webview right after the handler
         // returns, leaving the launcher eye pointing at a missing window.
+        let bury_arm = arm
+            .split("CloseRequestDisposition::SilentHideBury => {")
+            .nth(1)
+            .expect("SilentHideBury arm exists")
+            .split("CloseRequestDisposition::NativeCloseWithoutPage")
+            .next()
+            .expect("SilentHideBury arm ends");
+        let prevent_pos = bury_arm
+            .find("api.prevent_close();")
+            .expect("SilentHideBury holds the OS close");
+        let bury_pos = bury_arm
+            .find("bury_window_now(")
+            .expect("SilentHideBury buries the window");
         assert!(
-            arm.contains("if silent_hide {\n        api.prevent_close();"),
+            prevent_pos < bury_pos,
             "the silent-hide branch must prevent_close before bury_window_now",
         );
         // A live SPA is HELD (prevent_close) and ASKED via the confirm eval;
@@ -5120,7 +5176,7 @@ mod tests {
         }
         // No-SPA pages hold the close and delegate the captured reading to
         // the native question, which owns their final close disposition.
-        assert!(arm.contains("if !has_spa {\n        api.prevent_close();"));
+        assert!(arm.contains("CloseRequestDisposition::NativeCloseWithoutPage(page) => {\n            api.prevent_close();"));
         assert!(arm.contains("crate::native_close::request_without_page(app, label, page)"));
         assert!(arm.contains("strip_prefix(\"control-terminal-\")"));
         assert!(arm.contains("read_page(app, label)"));
@@ -5203,23 +5259,29 @@ mod tests {
 
     #[test]
     fn transfer_close_dispatches_native_destruction_after_hide_admission() {
+        let decide = source_section(
+            include_str!("serve.rs"),
+            "\npub(crate) fn decide_close_request<",
+            "\n}\n",
+        );
         let on_close = source_section(
             include_str!("serve.rs"),
             "\nfn on_close_requested(",
             "\n}\n",
         );
-        let last_tmux_pos = on_close
-            .find("last_shown_tmux_connection_for_window(")
-            .expect("on_close_requested checks last-shown tmux before transfer guards");
-        let local_transfer_pos = on_close
+        let silent_tmux_pos = decide
+            .find("if silent_hide {\n        if let Some((library_id, connection)) =\n            crate::last_shown_tmux_connection_for_window(")
+            .expect("decide_close_request gates last-shown tmux detach strictly on silent_hide");
+        let local_transfer_pos = decide
             .find("window_has_active_transfer(session_id)")
-            .expect("on_close_requested checks local active transfers");
-        let remote_transfer_pos = on_close
-            .find("prompt_devserver_transfer_close(")
-            .expect("on_close_requested routes remote active transfers");
-        assert!(last_tmux_pos < local_transfer_pos);
+            .expect("decide_close_request checks local active transfers");
+        let remote_transfer_pos = decide
+            .find("devserver_window_has_active_transfer(label)")
+            .expect("decide_close_request checks remote active transfers");
+        assert!(silent_tmux_pos < local_transfer_pos);
         assert!(local_transfer_pos < remote_transfer_pos);
         assert!(on_close.contains("run_local_transfer_close_preflight("));
+        assert!(on_close.contains("prompt_devserver_transfer_close("));
         assert!(!on_close.contains("prompt_transfer_close("));
 
         let flow = source_section(
@@ -5250,6 +5312,149 @@ mod tests {
             positions.windows(2).all(|pair| pair[0] < pair[1]),
             "local transfer close preflight order drifted: {order:?} -> {positions:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn red_dot_on_clean_single_tmux_window_dispatches_confirm_close_and_falls_back_when_unavailable(
+    ) {
+        use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+        // Case 1: Clean single shown remote tmux window on a live SPA.
+        // Genuine red-dot (silent_hide == false) must route to ConfirmCloseSpa
+        // (evaluating CONFIRM_CLOSE_DISPATCH_JS) without sending Detach, while
+        // explicit silent_hide == true routes to DetachLastTmux.
+        {
+            let state = empty_state();
+            let record = chan_server::WindowRecord {
+                window_id: "w-tmux-1".into(),
+                library_id: "lib-tmux".into(),
+                kind: chan_server::WindowKind::Terminal,
+                title: "tmux".into(),
+                ordinal: 1,
+                label: String::new(),
+                workspace_path: None,
+                prefix: "/terminal".into(),
+                token: "tok".into(),
+                persisted: false,
+                connected: true,
+                holders: None,
+                active_transfer: false,
+                control: false,
+                tmux: Some(chan_server::TmuxWindowMark {
+                    connection: "tmux-conn-1".into(),
+                    control: false,
+                    user_label: false,
+                }),
+                hidden: false,
+                origin: chan_server::WindowOrigin::Native,
+                start_terminal: false,
+                native_terminal: None,
+            };
+            let label = crate::window_watcher::native_label(&record);
+            state.devserver_feed.register_windows(
+                "ds-tmux".into(),
+                Arc::new(std::sync::Mutex::new(
+                    crate::window_watcher_wiring::DevserverWindowSnapshot::from(vec![record]),
+                )),
+            );
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.add_registered_window(&label, "tmux", "doc-tmux-1");
+
+            let red_dot =
+                decide_close_request(&driver, &state, &label, "w-tmux-1", || PageReading::Other);
+            assert_eq!(
+                red_dot,
+                CloseRequestDisposition::ConfirmCloseSpa,
+                "genuine red-dot on a single shown tmux window must dispatch CONFIRM_CLOSE_DISPATCH_JS"
+            );
+            assert!(
+                driver.tmux_detaches().is_empty(),
+                "genuine red-dot on a single shown tmux window must not trigger Detach"
+            );
+
+            // When the devserver is unavailable and the window is still on
+            // connecting.html (while the feed cache still holds the tmux record),
+            // genuine red-dot must fall back to native_close::request_without_page
+            // rather than attempting a doomed Detach RPC.
+            let unavailable = decide_close_request(&driver, &state, &label, "w-tmux-1", || {
+                PageReading::Connecting
+            });
+            assert_eq!(
+                unavailable,
+                CloseRequestDisposition::NativeCloseWithoutPage(PageReading::Connecting),
+                "genuine red-dot on an unavailable/connecting tmux window must fall back to native_close::request_without_page"
+            );
+            assert!(driver.tmux_detaches().is_empty());
+
+            // Explicit silent hide gesture still routes to DetachLastTmux.
+            state.mark_silent_hide(&label);
+            let explicit_hide =
+                decide_close_request(&driver, &state, &label, "w-tmux-1", || PageReading::Other);
+            assert_eq!(
+                explicit_hide,
+                CloseRequestDisposition::DetachLastTmux {
+                    library_id: "lib-tmux".into(),
+                    connection: "tmux-conn-1".into(),
+                },
+                "explicit silent_hide on the last shown tmux window must route to Detach"
+            );
+        }
+
+        // Case 2: Sibling tmux window is also shown -> explicit silent_hide buries
+        // rather than detaching the whole tmux connection.
+        {
+            let state = empty_state();
+            let make_rec = |wid: &str| chan_server::WindowRecord {
+                window_id: wid.into(),
+                library_id: "lib-tmux2".into(),
+                kind: chan_server::WindowKind::Terminal,
+                title: "tmux".into(),
+                ordinal: 1,
+                label: String::new(),
+                workspace_path: None,
+                prefix: "/terminal".into(),
+                token: "tok".into(),
+                persisted: false,
+                connected: true,
+                holders: None,
+                active_transfer: false,
+                control: false,
+                tmux: Some(chan_server::TmuxWindowMark {
+                    connection: "tmux-conn-2".into(),
+                    control: false,
+                    user_label: false,
+                }),
+                hidden: false,
+                origin: chan_server::WindowOrigin::Native,
+                start_terminal: false,
+                native_terminal: None,
+            };
+            let rec1 = make_rec("w-tmux-a");
+            let rec2 = make_rec("w-tmux-b");
+            let label1 = crate::window_watcher::native_label(&rec1);
+            let label2 = crate::window_watcher::native_label(&rec2);
+            state.devserver_feed.register_windows(
+                "ds-tmux2".into(),
+                Arc::new(std::sync::Mutex::new(
+                    crate::window_watcher_wiring::DevserverWindowSnapshot::from(vec![rec1, rec2]),
+                )),
+            );
+            state.devserver_watcher_views.lock().unwrap().insert(
+                "ds-tmux2".into(),
+                Arc::new(crate::window_watcher::WatcherViewState::default()),
+            );
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.add_registered_window(&label1, "tmux 1", "doc-a");
+            driver.add_registered_window(&label2, "tmux 2", "doc-b");
+            state.mark_silent_hide(&label1);
+            let hide_with_sibling =
+                decide_close_request(&driver, &state, &label1, "w-tmux-a", || PageReading::Other);
+            assert_eq!(
+                hide_with_sibling,
+                CloseRequestDisposition::SilentHideBury,
+                "explicit silent_hide with another shown tmux sibling must bury, not detach"
+            );
+        }
     }
 
     #[test]
@@ -5515,12 +5720,12 @@ mod tests {
         // Disconnect.
         const SERVE_RS: &str = include_str!("serve.rs");
         let (_, rest) = SERVE_RS
-            .split_once("\nfn on_close_requested(")
-            .expect("on_close_requested exists");
+            .split_once("\npub(crate) fn decide_close_request<")
+            .expect("decide_close_request exists");
         let (close_arm, _) = rest
-            .split_once("\n}\n")
-            .expect("on_close_requested ends at a column-0 brace");
-        assert!(close_arm.contains("let page = read_page(app, label);"));
+            .split_once("\n/// Cleanup for every destroy path:")
+            .expect("on_close_requested ends before on_destroyed");
+        assert!(close_arm.contains("read_page(app, label)"));
         assert!(close_arm.contains("page != PageReading::Connecting"));
         assert!(close_arm.contains("crate::native_close::request_without_page(app, label, page)"));
         // KEY_BRIDGE_JS claims the close chord (window capture +

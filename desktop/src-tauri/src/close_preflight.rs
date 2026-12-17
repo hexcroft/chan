@@ -2526,6 +2526,20 @@ pub(crate) struct ConnectFence {
     pub token: u64,
 }
 
+/// Classification of a devserver connect attempt's fence under `ConnectionAdmission`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectFenceStatus {
+    /// Unsealed, entity epochs match, and the active connecting token matches.
+    Current,
+    /// Entity epochs and active connecting token still match, but an entity
+    /// seal is temporarily held (for example, an in-flight disconnect that has
+    /// not committed yet).
+    TemporarilySealed,
+    /// An entity epoch advanced or the active connecting token no longer
+    /// matches (invalidated by disconnect or replaced by a newer connect).
+    Stale,
+}
+
 #[derive(Default)]
 struct ConnectionAdmissionInner {
     sealed_devservers: HashMap<String, usize>,
@@ -2556,27 +2570,36 @@ impl ConnectionAdmissionInner {
         self.gateway_epochs.get(gateway_id).copied().unwrap_or(0)
     }
 
+    fn fence_status(
+        &self,
+        devserver_id: &str,
+        gateway_id: Option<&str>,
+        fence: ConnectFence,
+    ) -> ConnectFenceStatus {
+        if self.devserver_epoch(devserver_id) != fence.epoch {
+            return ConnectFenceStatus::Stale;
+        }
+        if self.connecting_tokens.get(devserver_id).copied() != Some(fence.token) {
+            return ConnectFenceStatus::Stale;
+        }
+        if let Some(gw_id) = gateway_id {
+            if fence.gateway_epoch != Some(self.gateway_epoch(gw_id)) {
+                return ConnectFenceStatus::Stale;
+            }
+        }
+        if self.is_sealed(Some(devserver_id), gateway_id) {
+            return ConnectFenceStatus::TemporarilySealed;
+        }
+        ConnectFenceStatus::Current
+    }
+
     fn fence_matches(
         &self,
         devserver_id: &str,
         gateway_id: Option<&str>,
         fence: ConnectFence,
     ) -> bool {
-        if self.is_sealed(Some(devserver_id), gateway_id) {
-            return false;
-        }
-        if self.devserver_epoch(devserver_id) != fence.epoch {
-            return false;
-        }
-        if self.connecting_tokens.get(devserver_id).copied() != Some(fence.token) {
-            return false;
-        }
-        if let Some(gw_id) = gateway_id {
-            if fence.gateway_epoch != Some(self.gateway_epoch(gw_id)) {
-                return false;
-            }
-        }
-        true
+        self.fence_status(devserver_id, gateway_id, fence) == ConnectFenceStatus::Current
     }
 }
 
@@ -2799,6 +2822,46 @@ impl ConnectionAdmission {
             return None;
         }
         Some(f())
+    }
+
+    /// Inspect `fence`'s exact status (`Current`, `TemporarilySealed`, or
+    /// `Stale`) and run `f` inside the same `connection_admission` critical
+    /// section.
+    pub(crate) fn with_devserver_fence_status_locked<R>(
+        &self,
+        devserver_id: &str,
+        gateway_id: Option<&str>,
+        fence: ConnectFence,
+        f: impl FnOnce(ConnectFenceStatus) -> R,
+    ) -> R {
+        let inner = lock_or_recover(&self.inner);
+        let status = inner.fence_status(devserver_id, gateway_id, fence);
+        f(status)
+    }
+
+    /// Atomically verify `fence` is still unsealed and current, bump
+    /// `devserver_id`'s epoch, clear its active connecting token, and execute
+    /// `f` inside the same critical section. Returns `None` without mutating
+    /// anything if `fence` is sealed or stale.
+    pub(crate) fn invalidate_devserver_if_fence_current<R>(
+        &self,
+        devserver_id: &str,
+        gateway_id: Option<&str>,
+        fence: ConnectFence,
+        f: impl FnOnce(u64) -> R,
+    ) -> Option<R> {
+        let mut inner = lock_or_recover(&self.inner);
+        if !inner.fence_matches(devserver_id, gateway_id, fence) {
+            return None;
+        }
+        let entry = inner
+            .devserver_epochs
+            .entry(devserver_id.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        let next = *entry;
+        inner.connecting_tokens.remove(devserver_id);
+        Some(f(next))
     }
 
     /// Check whether a gateway epoch is still unsealed and current.

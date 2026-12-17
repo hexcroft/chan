@@ -229,11 +229,18 @@ impl DevserverConns {
     }
 
     pub fn set(&self, id: String, conn: DevserverConn) {
+        let _ = self.set_returning_gen(id, conn);
+    }
+
+    /// Register `conn` under `id` and return its newly assigned monotonic
+    /// generation.
+    pub fn set_returning_gen(&self, id: String, conn: DevserverConn) -> u64 {
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.inner
             .lock()
             .unwrap()
             .insert(id, (conn, Instant::now(), generation));
+        generation
     }
 
     pub fn remove(&self, id: &str) -> Option<DevserverConn> {

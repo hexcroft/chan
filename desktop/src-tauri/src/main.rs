@@ -439,6 +439,7 @@ pub struct ControlTerminalRun {
     pub generation: u64,
     pub prefix: String,
     pub script_based: bool,
+    pub incarnation: Option<u64>,
 }
 
 /// One buried (hidden, not closed) window: see `AppState::buried_windows`.
@@ -1263,74 +1264,105 @@ const DEVSERVER_CONTROL_RESTORED_EVENT: &str = "devserver-control-restored";
 /// leaves the cache cold for the watch to fill and logs `failure` at debug, so
 /// connect never fails on it. The local library needs no analog, since its
 /// `pane_color("local")` reads the persisted desktop config directly.
-/// Publish `conn` into `state.devservers` only while `fence` remains current
-/// and unsealed under `connection_admission`.
-fn publish_devserver_conn_if_current(
-    state: &AppState,
-    id: &str,
-    gateway_id: Option<&str>,
-    fence: close_preflight::ConnectFence,
-    conn: &devserver::DevserverConn,
-) -> Result<(), ConnectDevserverError> {
-    state
-        .close_preflight
-        .connection_admission
-        .with_devserver_fence_locked(id, gateway_id, fence, || {
-            state.devservers.set(id.to_string(), conn.clone());
-        })
-        .ok_or_else(|| format!("devserver {id} disconnected while connecting").into())
+/// Control-window feed update applied inside the atomic connect publication
+/// transaction once the devserver reports its real `library_id`.
+#[derive(Debug, Clone)]
+struct ControlWindowMintSeed {
+    generation: u64,
+    prefix: String,
+    library_id: String,
 }
 
-async fn seed_devserver_color(
-    state: &AppState,
-    id: &str,
-    gateway_id: Option<&str>,
-    fence: close_preflight::ConnectFence,
-    conn: &devserver::DevserverConn,
-    failure: &str,
-) {
-    match devserver::fetch_local_color(conn).await {
-        Ok(color) => {
-            let _ = state
-                .close_preflight
-                .connection_admission
-                .with_devserver_fence_locked(id, gateway_id, fence, || {
-                    state.devserver_feed.set_color(id.to_string(), color);
-                });
-        }
-        Err(e) => {
-            tracing::debug!(devserver = %id, error = %e, "{failure}");
-        }
-    }
+/// Metadata prepared asynchronously before commit so connection publication,
+/// control-row update, feed seeding, and watcher activation execute as one
+/// atomic transaction under `connection_admission`.
+#[derive(Debug, Default, Clone)]
+struct ConnectFeedSeed {
+    library_id: Option<String>,
+    os: Option<(String, Option<String>)>,
+    color: Option<Option<String>>,
+    control_mint: Option<ControlWindowMintSeed>,
 }
 
-/// Run a devserver watcher publication action atomically under
-/// `connection_admission` only while `fence` is still current for `id` (and
-/// its parent gateway, if synthesized). Returns `Err` without running
-/// `publish` if a concurrent disconnect or forget invalidated `fence`.
-fn publish_fenced_devserver_watcher(
+/// Atomically publish a devserver connection, its feed metadata, any control
+/// row `library_id` update, and its watcher activation inside one
+/// `connection_admission` critical section iff `fence` is still unsealed and
+/// current. On fence loss, temporary seal, or control-run mismatch/mint error,
+/// publishes nothing so `state.devservers` is never left connected without a
+/// watcher.
+fn publish_fenced_devserver_connection_and_watcher(
     state: &AppState,
     id: &str,
     fence: close_preflight::ConnectFence,
-    publish: impl FnOnce(),
-) -> Result<(), String> {
+    conn: &devserver::DevserverConn,
+    seed: ConnectFeedSeed,
+    activate_watcher: impl FnOnce(),
+) -> Result<u64, String> {
     let gateway_id = gateway::parse_synthesized_id(id).map(|(gw, _, _)| gw);
-    let wired = state
+    let outcome = state
         .close_preflight
         .connection_admission
-        .with_devserver_fence_locked(id, gateway_id.as_deref(), fence, publish);
-    if wired.is_none() {
-        return Err(format!("devserver {id} disconnected while connecting"));
+        .with_devserver_fence_locked(
+            id,
+            gateway_id.as_deref(),
+            fence,
+            || -> Result<u64, String> {
+                if let Some(ctrl) = seed.control_mint.as_ref() {
+                    let run_live = state
+                        .control_terminal_runs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(id)
+                        .is_some_and(|run| {
+                            run.generation == ctrl.generation && run.prefix == ctrl.prefix
+                        });
+                    if !run_live {
+                        return Err(format!(
+                            "control terminal for {id} ended before connect finished"
+                        ));
+                    }
+                    if let Some(embedded) = state.embedded() {
+                        embedded.mint_control_window(
+                            serve::control_terminal_label(id),
+                            ctrl.library_id.clone(),
+                            ctrl.prefix.clone(),
+                        )?;
+                    }
+                }
+                if let Some(library_id) = seed.library_id {
+                    state
+                        .devserver_feed
+                        .seed_library_id(id.to_string(), library_id);
+                }
+                if let Some((os, pretty)) = seed.os {
+                    state.devserver_feed.seed_os(id.to_string(), os, pretty);
+                }
+                if let Some(color) = seed.color {
+                    state.devserver_feed.set_color(id.to_string(), color);
+                }
+                let conn_gen = state
+                    .devservers
+                    .set_returning_gen(id.to_string(), conn.clone());
+                activate_watcher();
+                Ok(conn_gen)
+            },
+        );
+    match outcome {
+        Some(Ok(conn_gen)) => Ok(conn_gen),
+        Some(Err(err)) => Err(err),
+        None => Err(format!("devserver {id} disconnected while connecting")),
     }
-    Ok(())
 }
 
-/// Wire a devserver's prepared window watcher into the launcher atomically
-/// under `connection_admission`: verify `fence`, activate the watcher tasks,
-/// clear any down flag, register the live window snapshot, seed `rows` when
-/// provided, then start the workspace poll and colour watch and store the view,
-/// stop handle, and loop task handle. Returns `Err` without spawning any task
-/// if a concurrent disconnect or forget invalidated `fence`.
+/// Wire a devserver's connection and prepared window watcher into the desktop
+/// atomically in one transaction under `connection_admission`: verify `fence`,
+/// publish `conn`, seed feed metadata, activate the watcher tasks, clear any
+/// down flag, register the live window snapshot, seed `rows` when provided,
+/// then start the workspace poll and colour watch and store the view, stop
+/// handle, and loop task handle. Returns `Err` without publishing `conn` or
+/// spawning any task if a concurrent disconnect, forget, or temporary seal
+/// rejected `fence`.
+#[allow(clippy::too_many_arguments)]
 fn wire_devserver_watcher(
     app: &tauri::AppHandle,
     state: &Arc<AppState>,
@@ -1339,54 +1371,60 @@ fn wire_devserver_watcher(
     conn: devserver::DevserverConn,
     prepared: window_watcher_wiring::PreparedDevserverWatcher,
     rows: Option<Vec<devserver::DevserverWorkspaceRow>>,
-) -> Result<(), String> {
-    publish_fenced_devserver_watcher(state, id, fence, || {
-        let activated = window_watcher_wiring::activate_devserver_window_watcher(prepared);
-        let cancel = activated.cancel_tx;
-        let snapshot = activated.snapshot;
-        let view = activated.view;
-        let loop_task = activated.loop_task;
-        state.devserver_feed.set_down(id, false);
-        state
-            .devserver_feed
-            .register_windows(id.to_string(), snapshot);
-        if let Some(rows) = rows {
-            let library_id = state.devserver_feed.library_id_of(id);
-            let mapped = rows
-                .into_iter()
-                .map(|r| to_launcher_workspace(id, library_id.clone(), r))
-                .collect();
-            state.devserver_feed.set_workspaces(id.to_string(), mapped);
-        }
-        spawn_devserver_workspace_poll(
-            app.clone(),
-            Arc::clone(state),
-            id.to_string(),
-            conn.clone(),
-            cancel.subscribe(),
-        );
-        window_watcher_wiring::spawn_devserver_color_watch(
-            Arc::clone(state),
-            id.to_string(),
-            conn,
-            cancel.subscribe(),
-        );
-        state
-            .devserver_watcher_views
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), view);
-        state
-            .devserver_watchers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), cancel);
-        state
-            .devserver_watcher_tasks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), loop_task);
-    })
+    seed: ConnectFeedSeed,
+) -> Result<u64, String> {
+    let conn_gen =
+        publish_fenced_devserver_connection_and_watcher(state, id, fence, &conn, seed, || {
+            let activated = window_watcher_wiring::activate_devserver_window_watcher(prepared);
+            let cancel = activated.cancel_tx;
+            let snapshot = activated.snapshot;
+            let view = activated.view;
+            let loop_task = activated.loop_task;
+            state.devserver_feed.set_down(id, false);
+            state
+                .devserver_feed
+                .register_windows(id.to_string(), snapshot);
+            if let Some(rows) = rows {
+                let library_id = state.devserver_feed.library_id_of(id);
+                let mapped = rows
+                    .into_iter()
+                    .map(|r| to_launcher_workspace(id, library_id.clone(), r))
+                    .collect();
+                state.devserver_feed.set_workspaces(id.to_string(), mapped);
+            }
+            spawn_devserver_workspace_poll(
+                app.clone(),
+                Arc::clone(state),
+                id.to_string(),
+                conn.clone(),
+                cancel.subscribe(),
+            );
+            window_watcher_wiring::spawn_devserver_color_watch(
+                Arc::clone(state),
+                id.to_string(),
+                conn.clone(),
+                cancel.subscribe(),
+            );
+            state
+                .devserver_watcher_views
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_string(), view);
+            state
+                .devserver_watchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_string(), cancel);
+            state
+                .devserver_watcher_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.to_string(), loop_task);
+        })?;
+    if let Some(embedded) = state.embedded() {
+        embedded.signal_library_change();
+    }
+    Ok(conn_gen)
 }
 
 /// Poll a connected devserver's served-workspace list into the feed cache so the
@@ -1645,6 +1683,87 @@ async fn reap_devserver_control_terminal(app: &tauri::AppHandle, state: &AppStat
     if let Some(embedded) = state.embedded() {
         embedded.reap_control_window(&label).await;
     }
+}
+
+/// Atomically take ONLY the retiring control-terminal resources for `id` while
+/// `fence` is still admitted under `connection_admission`, then close ONLY the
+/// captured retiring window incarnation and reap ONLY the captured tenant
+/// prefix (or `Absent`). Returns `Ok(removed_buried)` when admitted, or `Err`
+/// without touching any resource if `fence` moved or is sealed.
+async fn reap_devserver_control_terminal_fenced<D: preflight_driver::PreflightPageHost>(
+    host: &D,
+    state: &AppState,
+    id: &str,
+    gateway_id: Option<&str>,
+    fence: close_preflight::ConnectFence,
+) -> Result<bool, String> {
+    let label = serve::control_terminal_label(id);
+    let taken = state
+        .close_preflight
+        .connection_admission
+        .with_devserver_fence_locked(id, gateway_id, fence, || {
+            let retiring_run = state
+                .control_terminal_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            let retiring_incarnation = retiring_run
+                .as_ref()
+                .and_then(|run| run.incarnation)
+                .or_else(|| {
+                    state
+                        .close_preflight
+                        .registry
+                        .snapshot_window(&label)
+                        .map(|snap| snap.native_incarnation)
+                });
+            let expected_tenant = match retiring_run.as_ref() {
+                Some(run) => chan_server::ExpectedControlTenant::Exact(run.prefix.clone()),
+                None => chan_server::ExpectedControlTenant::Absent,
+            };
+            let removed_buried = state.remove_buried(&label);
+            (retiring_incarnation, expected_tenant, removed_buried)
+        });
+    let Some((retiring_incarnation, expected_tenant, removed_buried)) = taken else {
+        return Err(format!("devserver {id} disconnected while connecting"));
+    };
+
+    if let Some(inc) = retiring_incarnation {
+        destroy_window_if_incarnation_host(host, state, &label, inc).await;
+    }
+    if let Some(embedded) = state.embedded() {
+        let _ = embedded
+            .reap_control_window_with_policy(
+                &label,
+                expected_tenant,
+                chan_server::DiscardPolicy::AllowLiveTerminals,
+            )
+            .await;
+    }
+    Ok(removed_buried)
+}
+
+/// Destroy `label` on the main thread strictly when its currently reserved
+/// incarnation still equals `expected_incarnation`.
+async fn destroy_window_if_incarnation_host<D: preflight_driver::PreflightPageHost>(
+    host: &D,
+    state: &AppState,
+    label: &str,
+    expected_incarnation: u64,
+) {
+    let host_close = host.clone();
+    let registry = state.close_preflight.registry.clone();
+    let label_close = label.to_string();
+    let _ = host
+        .on_main(move || {
+            let matches = registry
+                .snapshot_window(&label_close)
+                .is_some_and(|snap| snap.native_incarnation == expected_incarnation);
+            if matches && host_close.window_exists(&label_close) {
+                let _ = host_close.destroy_window(&label_close);
+            }
+        })
+        .await;
 }
 
 /// Cancel the retarget tickets of a devserver's windows, so an attempt in
@@ -2457,13 +2576,13 @@ async fn connect_devserver_impl(
         return Ok(());
     };
     refresh_launcher(&app, &state);
-    let mut spawned_control_gen: Option<u64> = None;
+    let mut spawned_control: Option<SpawnedControlIdentity> = None;
     let result = match connect_devserver_impl_inner(
         app.clone(),
         Arc::clone(&state),
         id.clone(),
         fence,
-        &mut spawned_control_gen,
+        &mut spawned_control,
     )
     .await
     {
@@ -2477,43 +2596,21 @@ async fn connect_devserver_impl(
             }
             let control_terminated = e.control_terminated();
             let message = e.message();
-            // Guard error cleanup by full fence (epoch + active token) and our
-            // own control generation so a stale attempt never clobbers a newer
-            // connect's live connection or control terminal.
-            if state
-                .close_preflight
-                .connection_admission
-                .is_devserver_fence_current(&id, gateway_id.as_deref(), fence)
-            {
-                let control_window_live = app
-                    .get_webview_window(&serve::control_terminal_label(&id))
-                    .is_some();
-                let (own_run_live, newer_run_exists) = {
-                    let runs = state
-                        .control_terminal_runs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    match runs.get(&id) {
-                        Some(run) if spawned_control_gen == Some(run.generation) => (true, false),
-                        Some(_) => (false, true),
-                        None => (false, false),
-                    }
-                };
-                if !newer_run_exists {
-                    if control_terminated && !control_window_live {
-                        teardown_devserver_connection(&app, &state, &id).await;
-                    } else if own_run_live {
-                        mark_devserver_control_exited(&app, &state, &id);
-                    } else {
-                        let _ = state
-                            .close_preflight
-                            .connection_admission
-                            .with_devserver_fence_locked(&id, gateway_id.as_deref(), fence, || {
-                                state.devservers.remove(&id);
-                            });
-                        remove_devserver_windows(&app, &state, &id);
-                    }
-                }
+            let outcome = cleanup_failed_devserver_connect(
+                &app,
+                &state,
+                &id,
+                gateway_id.as_deref(),
+                fence,
+                spawned_control.as_ref(),
+                control_terminated,
+            )
+            .await;
+            if outcome.removed_buried {
+                rebuild_window_menu(&app);
+            }
+            if outcome.emit_control_attention {
+                let _ = launcher_panel::emit_event(&app, DEVSERVER_CONTROL_ATTENTION_EVENT, &id);
             }
             Err(message)
         }
@@ -2524,6 +2621,289 @@ async fn connect_devserver_impl(
         .clear_connecting_atomic(&id, fence.token, &state.devserver_connecting);
     refresh_launcher(&app, &state);
     result
+}
+
+/// Exact control-terminal incarnation and tenant spawned by one connect
+/// attempt, so failure or temporary-seal rollback touches only that generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SpawnedControlIdentity {
+    generation: u64,
+    prefix: String,
+    incarnation: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FailedConnectCleanupOutcome {
+    removed_buried: bool,
+    emit_control_attention: bool,
+}
+
+/// Clean up ONLY this connect generation's resources after a failed or
+/// rejected connect attempt.
+///
+/// Honors `connection_admission` atomically so a stale attempt never strips a
+/// newer generation's connection, watcher, feed, or control run; on a
+/// temporary seal rolls back only this generation's early control resources
+/// without setting `control_terminal_dead`; and on a current unsealed failure
+/// removes connection/watcher/feed state strictly inside the fenced critical
+/// section.
+async fn cleanup_failed_devserver_connect<D: preflight_driver::PreflightPageHost>(
+    host: &D,
+    state: &AppState,
+    id: &str,
+    gateway_id: Option<&str>,
+    fence: close_preflight::ConnectFence,
+    spawned_control: Option<&SpawnedControlIdentity>,
+    control_terminated: bool,
+) -> FailedConnectCleanupOutcome {
+    use close_preflight::ConnectFenceStatus;
+
+    let label = serve::control_terminal_label(id);
+    let control_window_live = spawned_control.is_some_and(|own| {
+        host.window_exists(&label)
+            && state
+                .close_preflight
+                .registry
+                .snapshot_window(&label)
+                .is_some_and(|snap| snap.native_incarnation == own.incarnation)
+    });
+
+    enum CleanupPlan {
+        Nothing,
+        RollbackOwnControlOnly {
+            own: SpawnedControlIdentity,
+            removed_buried: bool,
+        },
+        TeardownFenced {
+            own: Option<SpawnedControlIdentity>,
+            watcher_task: Option<tauri::async_runtime::JoinHandle<()>>,
+            removed_buried: bool,
+        },
+        MarkControlExited,
+    }
+
+    // Decide and execute all shared-map mutations atomically under
+    // `connection_admission`.
+    let plan = state
+        .close_preflight
+        .connection_admission
+        .with_devserver_fence_status_locked(id, gateway_id, fence, |status| match status {
+            ConnectFenceStatus::Stale => {
+                // Fence moved or another connect replaced us: never touch
+                // `devservers`, watchers, `devserver_feed`, or
+                // `control_terminal_dead`. Reap only our own stranded control
+                // run if it still matches our exact `(generation, prefix)`.
+                let Some(own) = spawned_control else {
+                    return CleanupPlan::Nothing;
+                };
+                let mut runs = state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let removed_own = runs.get(id).is_some_and(|run| {
+                    run.generation == own.generation && run.prefix == own.prefix
+                });
+                if removed_own {
+                    runs.remove(id);
+                }
+                let removed_buried = if removed_own {
+                    state.remove_buried(&label)
+                } else {
+                    false
+                };
+                CleanupPlan::RollbackOwnControlOnly {
+                    own: own.clone(),
+                    removed_buried,
+                }
+            }
+            ConnectFenceStatus::TemporarilySealed => {
+                // A temporary seal rejected watcher/connection publication
+                // before commit: roll back ONLY this generation's early
+                // control resources and unconnected feed seed without marking
+                // `control_terminal_dead` or stripping any live watcher.
+                let Some(own) = spawned_control else {
+                    return CleanupPlan::Nothing;
+                };
+                let mut runs = state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let removed_own = runs.get(id).is_some_and(|run| {
+                    run.generation == own.generation && run.prefix == own.prefix
+                });
+                if removed_own {
+                    runs.remove(id);
+                }
+                drop(runs);
+                let removed_buried = if removed_own {
+                    state.remove_buried(&label)
+                } else {
+                    false
+                };
+                if removed_own && !state.devservers.is_connected(id) {
+                    state.devserver_feed.forget(id);
+                }
+                CleanupPlan::RollbackOwnControlOnly {
+                    own: own.clone(),
+                    removed_buried,
+                }
+            }
+            ConnectFenceStatus::Current => {
+                let mut runs = state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let (own_run_live, newer_run_exists) = match (runs.get(id), spawned_control) {
+                    (Some(run), Some(own))
+                        if run.generation == own.generation && run.prefix == own.prefix =>
+                    {
+                        (true, false)
+                    }
+                    (Some(_), _) => (false, true),
+                    (None, _) => (false, false),
+                };
+                if newer_run_exists {
+                    return CleanupPlan::Nothing;
+                }
+                if control_terminated && !control_window_live {
+                    if own_run_live {
+                        runs.remove(id);
+                    }
+                    drop(runs);
+                    state.devservers.remove(id);
+                    state
+                        .control_terminal_dead
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(id);
+                    let watcher_task =
+                        stop_devserver_watcher(state, id, DevserverWatcherStop::CloseWindows);
+                    state.devserver_feed.forget(id);
+                    let removed_buried = state.remove_buried(&label);
+                    CleanupPlan::TeardownFenced {
+                        own: spawned_control.cloned(),
+                        watcher_task,
+                        removed_buried,
+                    }
+                } else if own_run_live {
+                    // Hand off to atomic fence-checked invalidation below so
+                    // epoch bump, `devserver_connecting` clear, and
+                    // `control_terminal_dead` mark happen in one critical
+                    // section.
+                    CleanupPlan::MarkControlExited
+                } else {
+                    drop(runs);
+                    state.devservers.remove(id);
+                    let watcher_task =
+                        stop_devserver_watcher(state, id, DevserverWatcherStop::CloseWindows);
+                    state.devserver_feed.forget(id);
+                    CleanupPlan::TeardownFenced {
+                        own: spawned_control.cloned(),
+                        watcher_task,
+                        removed_buried: false,
+                    }
+                }
+            }
+        });
+
+    match plan {
+        CleanupPlan::Nothing => FailedConnectCleanupOutcome::default(),
+        CleanupPlan::RollbackOwnControlOnly {
+            own,
+            removed_buried,
+        } => {
+            destroy_window_if_incarnation_host(host, state, &label, own.incarnation).await;
+            if let Some(embedded) = state.embedded() {
+                let _ = embedded
+                    .reap_control_window_with_policy(
+                        &label,
+                        chan_server::ExpectedControlTenant::Exact(own.prefix),
+                        chan_server::DiscardPolicy::AllowLiveTerminals,
+                    )
+                    .await;
+            }
+            FailedConnectCleanupOutcome {
+                removed_buried,
+                emit_control_attention: false,
+            }
+        }
+        CleanupPlan::TeardownFenced {
+            own,
+            watcher_task,
+            removed_buried,
+        } => {
+            cancel_devserver_retargets(state, id);
+            clear_devserver_active_transfers(state, id);
+            if let Some(own) = own {
+                destroy_window_if_incarnation_host(host, state, &label, own.incarnation).await;
+                if let Some(embedded) = state.embedded() {
+                    let _ = embedded
+                        .reap_control_window_with_policy(
+                            &label,
+                            chan_server::ExpectedControlTenant::Exact(own.prefix),
+                            chan_server::DiscardPolicy::AllowLiveTerminals,
+                        )
+                        .await;
+                }
+            }
+            if let Some(task) = watcher_task {
+                let _ = task.await;
+            }
+            FailedConnectCleanupOutcome {
+                removed_buried,
+                emit_control_attention: false,
+            }
+        }
+        CleanupPlan::MarkControlExited => {
+            // Cancel retarget tickets outside `connection_admission`, then
+            // atomically invalidate ONLY if `fence` is still current and our
+            // own control run still matches.
+            cancel_devserver_retargets(state, id);
+            let marked = state
+                .close_preflight
+                .connection_admission
+                .invalidate_devserver_if_fence_current(id, gateway_id, fence, |_| {
+                    let own_still_live = {
+                        let runs = state
+                            .control_terminal_runs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match (runs.get(id), spawned_control) {
+                            (Some(run), Some(own)) => {
+                                run.generation == own.generation && run.prefix == own.prefix
+                            }
+                            _ => false,
+                        }
+                    };
+                    if !own_still_live {
+                        return false;
+                    }
+                    state.devservers.remove(id);
+                    state
+                        .devserver_connecting
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(id);
+                    state
+                        .control_terminal_dead
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id.to_string());
+                    let _ =
+                        stop_devserver_watcher(state, id, DevserverWatcherStop::RetireKeepWindows);
+                    state.devserver_feed.set_down(id, true);
+                    true
+                })
+                .unwrap_or(false);
+            if marked {
+                clear_devserver_active_transfers(state, id);
+            }
+            FailedConnectCleanupOutcome {
+                removed_buried: false,
+                emit_control_attention: marked,
+            }
+        }
+    }
 }
 
 /// Split the gateway proxy origin into the host and port the tunnel dials.
@@ -2801,37 +3181,32 @@ async fn connect_rostered_devserver(
         .await
         .map_err(|e| format!("authenticating gateway devserver proxy: {e}"))?;
     recheck()?;
-    publish_devserver_conn_if_current(&state, &id, Some(&gateway_id), fence, &conn)?;
 
-    seed_devserver_color(
-        &state,
-        &id,
-        Some(&gateway_id),
-        fence,
-        &conn,
-        "eager gateway pane-colour seed failed; the colour watch will fill it",
-    )
-    .await;
+    let color = match devserver::fetch_local_color(&conn).await {
+        Ok(color) => Some(color),
+        Err(e) => {
+            tracing::debug!(
+                devserver = %id,
+                error = %e,
+                "eager gateway pane-colour seed failed; the colour watch will fill it",
+            );
+            None
+        }
+    };
 
     // Seed the devserver's self-reported OS so the launcher's machine icon
     // renders instead of the neutral globe.
-    match devserver::fetch_gateway_host_os(&conn).await {
-        Ok(os) => {
-            let _ = state
-                .close_preflight
-                .connection_admission
-                .with_devserver_fence_locked(&id, Some(&gateway_id), fence, || {
-                    state.devserver_feed.seed_os(id.clone(), os, None);
-                });
-        }
+    let host_os = match devserver::fetch_gateway_host_os(&conn).await {
+        Ok(os) => Some((os, None)),
         Err(e) => {
             tracing::debug!(
                 devserver = %id,
                 error = %e,
                 "gateway OS seed failed; the machine icon stays neutral",
             );
+            None
         }
-    }
+    };
 
     recheck()?;
 
@@ -2847,7 +3222,22 @@ async fn connect_rostered_devserver(
         .map(|row| row.prefix.clone())
         .unwrap_or_default();
     let conn_for_version = conn.clone();
-    let wired = wire_devserver_watcher(&app, &state, &id, fence, conn, prepared, Some(rows));
+    let feed_seed = ConnectFeedSeed {
+        library_id: None,
+        os: host_os,
+        color,
+        control_mint: None,
+    };
+    let wired = wire_devserver_watcher(
+        &app,
+        &state,
+        &id,
+        fence,
+        conn,
+        prepared,
+        Some(rows),
+        feed_seed,
+    );
     wired?;
     // Populate remote version hint best-effort so close-preflight boot waits
     // can tune their budget without delaying connect.
@@ -2876,7 +3266,7 @@ async fn connect_devserver_impl_inner(
     state: Arc<AppState>,
     id: String,
     fence: close_preflight::ConnectFence,
-    spawned_control_gen: &mut Option<u64>,
+    spawned_control: &mut Option<SpawnedControlIdentity>,
 ) -> Result<(), ConnectDevserverError> {
     // Rostered gateway devservers route through the gateway manager's
     // state, never the persisted vec: the synthesized id carries the
@@ -2919,20 +3309,8 @@ async fn connect_devserver_impl_inner(
     let control = if script.trim().is_empty() {
         None
     } else {
-        if !state
-            .close_preflight
-            .connection_admission
-            .is_devserver_fence_current(&id, None, fence)
-        {
-            return Err(format!("devserver {id} disconnected while connecting").into());
-        }
-        reap_devserver_control_terminal(&app, &state, &id).await;
-        if !state
-            .close_preflight
-            .connection_admission
-            .is_devserver_fence_current(&id, None, fence)
-        {
-            return Err(format!("devserver {id} disconnected while connecting").into());
+        if reap_devserver_control_terminal_fenced(&app, &state, &id, None, fence).await? {
+            rebuild_window_menu(&app);
         }
         let ct = serve::spawn_control_terminal_window(
             app.clone(),
@@ -2968,6 +3346,7 @@ async fn connect_devserver_impl_inner(
                             generation,
                             prefix: ct.prefix.clone(),
                             script_based: true,
+                            incarnation: Some(ct.incarnation),
                         },
                     );
                 state.devserver_feed.seed_library_id(id.clone(), id.clone());
@@ -3000,7 +3379,11 @@ async fn connect_devserver_impl_inner(
                 return Err(err.into());
             }
             Some(Ok(())) => {
-                *spawned_control_gen = Some(generation);
+                *spawned_control = Some(SpawnedControlIdentity {
+                    generation,
+                    prefix: ct.prefix.clone(),
+                    incarnation: ct.incarnation,
+                });
                 if let Some(embedded) = state.embedded() {
                     embedded.signal_library_change();
                 }
@@ -3088,64 +3471,29 @@ async fn connect_devserver_impl_inner(
     devserver::fetch_workspaces(&conn)
         .await
         .map_err(|e| format!("authenticating devserver management API: {e}"))?;
-    publish_devserver_conn_if_current(&state, &id, None, fence, &conn)?;
     let control_library_id = if info.library_id.is_empty() {
         id.clone()
     } else {
         info.library_id.clone()
     };
-    let seeded = state
-        .close_preflight
-        .connection_admission
-        .with_devserver_fence_locked(&id, None, fence, || {
-            state
-                .devserver_feed
-                .seed_library_id(id.clone(), control_library_id.clone());
-            if !info.os.is_empty() {
-                state
-                    .devserver_feed
-                    .seed_os(id.clone(), info.os.clone(), info.pretty_name.clone());
-            }
-        });
-    if seeded.is_none() {
-        return Err(format!("devserver {id} disconnected while connecting").into());
-    }
-    if let Some((ct, generation)) = &control {
-        ensure_control_run_live(&state, &id, *generation, &ct.prefix)?;
-        if let Some(embedded) = state.embedded() {
-            let minted = state
-                .close_preflight
-                .connection_admission
-                .with_devserver_fence_locked(&id, None, fence, || {
-                    embedded.mint_control_window(
-                        serve::control_terminal_label(&id),
-                        control_library_id.clone(),
-                        ct.prefix.clone(),
-                    )
-                });
-            match minted {
-                Some(Ok(_)) => embedded.signal_library_change(),
-                Some(Err(err)) => return Err(err.into()),
-                None => {
-                    return Err(format!("devserver {id} disconnected while connecting").into());
-                }
-            }
+    let color = match devserver::fetch_local_color(&conn).await {
+        Ok(color) => Some(color),
+        Err(e) => {
+            tracing::debug!(
+                devserver = %id,
+                error = %e,
+                "eager pane-colour seed failed; the colour watch will fill it",
+            );
+            None
         }
-    }
-    seed_devserver_color(
-        &state,
-        &id,
-        None,
-        fence,
-        &conn,
-        "eager pane-colour seed failed; the colour watch will fill it",
-    )
-    .await;
+    };
     if let Some((ct, generation)) = &control {
         ensure_control_run_live(&state, &id, *generation, &ct.prefix)?;
     }
     // The window watcher is the SOLE driver of this devserver's native windows:
-    // prepare it over the library feed and activate atomically under `fence`.
+    // prepare it over the library feed asynchronously, then publish the
+    // connection, feed metadata, control row library_id, and watcher in one
+    // atomic transaction under `fence`.
     let prepared = window_watcher_wiring::prepare_devserver_window_watcher(
         id.clone(),
         app.clone(),
@@ -3155,7 +3503,25 @@ async fn connect_devserver_impl_inner(
     if let Some((ct, generation)) = &control {
         ensure_control_run_live(&state, &id, *generation, &ct.prefix)?;
     }
-    let wired = wire_devserver_watcher(&app, &state, &id, fence, conn, prepared, None);
+    let host_os = if info.os.is_empty() {
+        None
+    } else {
+        Some((info.os.clone(), info.pretty_name.clone()))
+    };
+    let control_mint = control
+        .as_ref()
+        .map(|(ct, generation)| ControlWindowMintSeed {
+            generation: *generation,
+            prefix: ct.prefix.clone(),
+            library_id: control_library_id.clone(),
+        });
+    let feed_seed = ConnectFeedSeed {
+        library_id: Some(control_library_id),
+        os: host_os,
+        color,
+        control_mint,
+    };
+    let wired = wire_devserver_watcher(&app, &state, &id, fence, conn, prepared, None, feed_seed);
     wired?;
     // The desktop does not mint a boot terminal on connect: the headless
     // devserver runs the library's own first-open rule when it opens (one
@@ -5407,9 +5773,13 @@ pub(crate) async fn run_reload_preflight<D: preflight_driver::PreflightPageHost>
             Ok(LeaveOutcome::Navigated)
         }
         ReloadPreflightPolicy::FailClosedConflict => {
+            let host_probe = host.clone();
+            let label_probe = label.to_string();
             let title = host
-                .probe_window(label)
-                .map(|p| p.title)
+                .on_main(move || host_probe.probe_window(&label_probe).map(|p| p.title))
+                .await
+                .ok()
+                .flatten()
                 .unwrap_or_else(|| label.to_string());
             let choice = host
                 .prompt_single_window_unverified(
@@ -5464,7 +5834,11 @@ pub(crate) async fn run_reload_preflight<D: preflight_driver::PreflightPageHost>
                 }
                 _ => None,
             };
-            let probe = host.probe_window(label);
+            let host_probe = host.clone();
+            let label_probe = label.to_string();
+            let probe = host
+                .on_main(move || host_probe.probe_window(&label_probe))
+                .await?;
             let title = probe
                 .as_ref()
                 .map(|p| p.title.clone())
@@ -9308,7 +9682,7 @@ pub(crate) async fn close_remaining_webviews_and_verify_flush<
                 .destroy_barriers
                 .register(labels.clone());
             for label in &labels {
-                if host_close.probe_window(label).is_some() {
+                if host_close.window_exists(label) {
                     state_close.close_preflight.mark_unprevented_close(label);
                     if host_close.close_window_graceful(label).is_err() {
                         state_close.close_preflight.take_unprevented_close(label);
@@ -9899,9 +10273,7 @@ pub(crate) fn last_shown_tmux_connection_for_window<D: preflight_driver::Preflig
             return false;
         }
         let rec_label = window_watcher::native_label(rec);
-        rec_label != label
-            && !buried.contains(&rec_label)
-            && host.probe_window(&rec_label).is_some()
+        rec_label != label && !buried.contains(&rec_label) && host.window_exists(&rec_label)
     });
     if other_shown {
         None
@@ -10061,7 +10433,7 @@ pub(crate) fn verify_native_target_on_main<D: preflight_driver::PreflightPageHos
 
     match expected_target {
         ExpectedNativeTarget::Absent => {
-            if host.probe_window(label).is_some()
+            if host.window_exists(label)
                 || state
                     .close_preflight
                     .registry
@@ -10088,7 +10460,7 @@ pub(crate) fn verify_native_target_on_main<D: preflight_driver::PreflightPageHos
             {
                 return Err(TargetChange::IdentityChanged);
             }
-            if host.probe_window(label).is_none() {
+            if !host.window_exists(label) {
                 return Err(TargetChange::IdentityChanged);
             }
             let snap = state.close_preflight.registry.snapshot_window(label);
@@ -10179,7 +10551,7 @@ pub(crate) fn emit_commit_point_on_main<D: preflight_driver::PreflightPageHost>(
     prepared: &[close_preflight::PreparedTarget],
 ) {
     for target in prepared {
-        if host.probe_window(&target.label).is_some() {
+        if host.window_exists(&target.label) {
             let detail = close_preflight::ClosePreflightFinalizeDetail::commit_point(
                 target.operation_id.clone(),
                 uuid::Uuid::new_v4().to_string(),
@@ -10197,7 +10569,7 @@ pub(crate) fn dispatch_resume_and_restore_host<D: preflight_driver::PreflightPag
     prepared: &[close_preflight::PreparedTarget],
 ) {
     close_preflight::dispatch_resume_and_restore_with(prepared, |label, detail| {
-        if host.probe_window(label).is_some() {
+        if host.window_exists(label) {
             host.dispatch_finalize_event(label, detail)
         } else {
             Ok(())
@@ -10206,6 +10578,8 @@ pub(crate) fn dispatch_resume_and_restore_host<D: preflight_driver::PreflightPag
 }
 
 /// Dispatch `resume_and_restore` to all prepared windows on the main thread.
+/// Falls back to best-effort `schedule_on_main` if the round-trip `on_main`
+/// submission fails so frozen pages are never left stranded.
 pub(crate) async fn dispatch_resume_and_restore_on_main<D: preflight_driver::PreflightPageHost>(
     host: &D,
     prepared: &[close_preflight::PreparedTarget],
@@ -10215,11 +10589,20 @@ pub(crate) async fn dispatch_resume_and_restore_on_main<D: preflight_driver::Pre
     }
     let host_clone = host.clone();
     let owned = prepared.to_vec();
-    let _ = host
+    let host_fallback = host.clone();
+    let owned_fallback = prepared.to_vec();
+    if host
         .on_main(move || {
             dispatch_resume_and_restore_host(&host_clone, &owned);
         })
-        .await;
+        .await
+        .is_err()
+    {
+        let host_sched = host_fallback.clone();
+        host_fallback.schedule_on_main(move || {
+            dispatch_resume_and_restore_host(&host_sched, &owned_fallback);
+        });
+    }
 }
 
 /// Select the best live parent window label among `candidates` on the UI
@@ -10281,7 +10664,7 @@ pub(crate) async fn await_destroy_barrier_with_fallback<D: preflight_driver::Pre
         let _ = host
             .on_main(move || {
                 for label in &to_destroy {
-                    if host_destroy.probe_window(label).is_some() {
+                    if host_destroy.window_exists(label) {
                         let _ = host_destroy.destroy_window(label);
                     }
                 }
@@ -11195,7 +11578,7 @@ pub(crate) async fn run_local_transfer_close_preflight<D: preflight_driver::Desk
                     .destroy_barriers
                     .register(vec![label_commit.clone()]);
                 host_commit.bury_window_now(&state_commit, &label_commit);
-                if host_commit.probe_window(&label_commit).is_some() {
+                if host_commit.window_exists(&label_commit) {
                     state_commit
                         .close_preflight
                         .mark_unprevented_close(&label_commit);
@@ -11215,7 +11598,7 @@ pub(crate) async fn run_local_transfer_close_preflight<D: preflight_driver::Desk
                 }
             } else {
                 host_commit.bury_window_now(&state_commit, &label_commit);
-                if host_commit.probe_window(&label_commit).is_some() {
+                if host_commit.window_exists(&label_commit) {
                     let _ = host_commit.destroy_window(&label_commit);
                 }
                 reservation.commit_awaiting_destroy();
@@ -11336,21 +11719,35 @@ pub(crate) fn remove_control_run_if_matches(
     }
 }
 
-/// Atomically reap a control terminal's tenant and registry row under `guard`,
-/// failing closed on `Replaced`, `HasLiveTerminals`, or host errors.
-pub(crate) async fn reap_control_window_guarded(
+/// Async shutdown handle returned when a control terminal's tenant is detached
+/// synchronously from `WorkspaceHost` so runtime drain runs off the UI thread.
+pub(crate) type ControlRuntimeShutdown =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>;
+
+/// Synchronously validate `guard`, drop the control-tenant mapping and
+/// registry row, and detach any matched runtime without blocking on runtime
+/// shutdown. Fails closed on `Replaced`, `HasLiveTerminals`, or host errors.
+pub(crate) fn detach_control_window_guarded(
     state: &AppState,
     guard: &ControlTerminalReapGuard,
-) -> Result<chan_server::ReapControlWindowOutcome, String> {
+) -> Result<
+    (
+        chan_server::ReapControlWindowOutcome,
+        Option<ControlRuntimeShutdown>,
+    ),
+    String,
+> {
     let embedded = state
         .embedded()
         .ok_or_else(|| "embedded local server is unavailable".to_string())?;
-    match embedded
-        .reap_control_window_with_policy(&guard.label, guard.expected_tenant.clone(), guard.policy)
-        .await?
-    {
+    let (outcome, shutdown) = embedded.detach_control_window_with_policy(
+        &guard.label,
+        guard.expected_tenant.clone(),
+        guard.policy,
+    )?;
+    match outcome {
         outcome @ (chan_server::ReapControlWindowOutcome::Reaped { .. }
-        | chan_server::ReapControlWindowOutcome::NotFound) => Ok(outcome),
+        | chan_server::ReapControlWindowOutcome::NotFound) => Ok((outcome, shutdown)),
         chan_server::ReapControlWindowOutcome::Replaced => {
             Err("control terminal changed during close".to_string())
         }
@@ -12248,12 +12645,17 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
                 }
                 ZeroBarrierResult::Proceed => {}
             }
-            if let Some(guard) = options.control_reap.as_ref() {
-                if let Err(err) = reap_control_window_guarded(state, guard).await {
-                    drop(seal_guard);
-                    return Err(err);
+            let detached_control_shutdown = if let Some(guard) = options.control_reap.as_ref() {
+                match detach_control_window_guarded(state, guard) {
+                    Ok((_, shutdown)) => shutdown,
+                    Err(err) => {
+                        drop(seal_guard);
+                        return Err(err);
+                    }
                 }
-            }
+            } else {
+                None
+            };
             seal_guard.suppress_unseal_callback();
             let removed = execute_post_commit_connection_teardown(
                 host,
@@ -12261,6 +12663,8 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
                 &options.scope,
                 &devserver_ids,
                 options.control_reap.as_ref(),
+                None,
+                detached_control_shutdown,
             )
             .await?;
             drop(seal_guard);
@@ -12506,7 +12910,9 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
                 barrier: close_preflight::DestroyBarrierRegistration,
                 closed_labels: Vec<String>,
             },
-            ReadyForControlReap,
+            ReadyForControlReap {
+                approved_targets: Vec<ClaimedWindowIdentity>,
+            },
             Reinventory,
             Abort(String),
         }
@@ -12514,8 +12920,10 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
         // Commit UI turn: verify short-lease disarm + deadline + claims +
         // gateway membership + control run identity + no newly appeared window.
         // Without a control-reap guard, immediately emit `commit_point` and
-        // dispatch unprevented graceful closes; with one, defer window closing
-        // until the atomic control-window reap succeeds.
+        // dispatch unprevented graceful closes; with one, bind the exact
+        // approved `(label, native_incarnation, started_gen)` inventory and
+        // defer window closing until synchronous control-window detachment
+        // succeeds.
         let host_commit = host.clone();
         let state_commit = Arc::clone(state);
         let scope_commit = options.scope.clone();
@@ -12572,7 +12980,14 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
                     return CommitTurnResult::Reinventory;
                 }
                 if control_reap_commit.is_some() {
-                    return CommitTurnResult::ReadyForControlReap;
+                    let live_set: std::collections::HashSet<&str> =
+                        current_live.iter().map(String::as_str).collect();
+                    let approved_targets: Vec<ClaimedWindowIdentity> = expected_commit
+                        .iter()
+                        .filter(|(label, _, _)| live_set.contains(label.as_str()))
+                        .cloned()
+                        .collect();
+                    return CommitTurnResult::ReadyForControlReap { approved_targets };
                 }
                 if keep_promised {
                     state_commit.close_preflight.webview2.note_keep_promised();
@@ -12583,7 +12998,7 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
                     .destroy_barriers
                     .register(current_live.clone());
                 for label in &current_live {
-                    if host_commit.probe_window(label).is_some() {
+                    if host_commit.window_exists(label) {
                         state_commit.close_preflight.mark_unprevented_close(label);
                         if host_commit.close_window_graceful(label).is_err() {
                             state_commit.close_preflight.take_unprevented_close(label);
@@ -12608,73 +13023,147 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
             }
         };
 
-        let (barrier, closed_labels) = match commit_step {
-            CommitTurnResult::Committed {
-                barrier,
-                closed_labels,
-            } => {
-                restore_guard.disarm();
-                (barrier, closed_labels)
-            }
-            CommitTurnResult::ReadyForControlReap => {
-                let guard = options
-                    .control_reap
-                    .as_ref()
-                    .expect("ReadyForControlReap requires control_reap guard");
-                if let Err(err) = reap_control_window_guarded(state, guard).await {
-                    restore_guard.restore_now().await;
+        let (barrier, closed_labels, verified_control_target, detached_control_shutdown) =
+            match commit_step {
+                CommitTurnResult::Committed {
+                    barrier,
+                    closed_labels,
+                } => {
+                    restore_guard.disarm();
+                    (barrier, closed_labels, None, None)
+                }
+                CommitTurnResult::ReadyForControlReap { approved_targets } => {
+                    let guard = options
+                        .control_reap
+                        .as_ref()
+                        .expect("ReadyForControlReap requires control_reap guard");
+                    let (_, mut runtime_shutdown) =
+                        match detach_control_window_guarded(state, guard) {
+                            Ok(detached) => detached,
+                            Err(err) => {
+                                restore_guard.restore_now().await;
+                                drop(seal_guard);
+                                drop(claim_guard);
+                                return Err(err);
+                            }
+                        };
+                    // Keep `restore_guard` and `seal_guard` armed until the
+                    // final UI turn succeeds. Re-verify every bound target's
+                    // claim and `(native_incarnation, started_gen)` on main so
+                    // a same-label replacement installed after detachment stays
+                    // untouched, and finish remaining teardown through the
+                    // cleanup owner if UI submission fails.
+                    let host_close = host.clone();
+                    let state_close = Arc::clone(state);
+                    let prepared_close = prepared_final.clone();
+                    let control_label = guard.label.clone();
+                    let close_res = host
+                        .on_main(move || {
+                            let mut verified_labels = Vec::with_capacity(approved_targets.len());
+                            let mut verified_set = std::collections::HashSet::new();
+                            let mut verified_control = None;
+                            for entry @ (label, exp_inc, exp_gen) in &approved_targets {
+                                let still_valid = verify_native_target_on_main(
+                                    &host_close,
+                                    &state_close,
+                                    label,
+                                    Some(op_id),
+                                    close_preflight::ExpectedNativeTarget::Present {
+                                        native_incarnation: *exp_inc,
+                                        started_gen: *exp_gen,
+                                    },
+                                    std::slice::from_ref(entry),
+                                )
+                                .is_ok();
+                                if still_valid {
+                                    verified_labels.push(label.clone());
+                                    verified_set.insert(label.clone());
+                                    if *label == control_label {
+                                        verified_control = Some(VerifiedControlTarget {
+                                            label: label.clone(),
+                                            op_id,
+                                            native_incarnation: *exp_inc,
+                                            started_gen: *exp_gen,
+                                        });
+                                    }
+                                }
+                            }
+                            let verified_prepared: Vec<_> = prepared_close
+                                .into_iter()
+                                .filter(|target| verified_set.contains(&target.label))
+                                .collect();
+                            if keep_promised && !verified_labels.is_empty() {
+                                state_close.close_preflight.webview2.note_keep_promised();
+                            }
+                            emit_commit_point_on_main(&host_close, &verified_prepared);
+                            let barrier = state_close
+                                .close_preflight
+                                .destroy_barriers
+                                .register(verified_labels.clone());
+                            for label in &verified_labels {
+                                if host_close.window_exists(label) {
+                                    state_close.close_preflight.mark_unprevented_close(label);
+                                    if host_close.close_window_graceful(label).is_err() {
+                                        state_close.close_preflight.take_unprevented_close(label);
+                                    }
+                                } else {
+                                    barrier.barrier().mark_destroyed(label);
+                                }
+                            }
+                            (barrier, verified_labels, verified_control)
+                        })
+                        .await;
+                    match close_res {
+                        Ok((barrier, verified_labels, verified_control)) => {
+                            restore_guard.disarm();
+                            (
+                                barrier,
+                                verified_labels,
+                                verified_control,
+                                runtime_shutdown.take(),
+                            )
+                        }
+                        Err(submit_err) => {
+                            restore_guard.restore_now().await;
+                            let cleanup_scope = match &options.scope {
+                                TeardownScope::Devserver { id, .. } => TeardownScope::Devserver {
+                                    id: id.clone(),
+                                    remove_row: false,
+                                },
+                                TeardownScope::Gateway { id, .. } => TeardownScope::Gateway {
+                                    id: id.clone(),
+                                    remove_row: false,
+                                },
+                            };
+                            let _ = execute_post_commit_connection_teardown(
+                                host,
+                                state,
+                                &cleanup_scope,
+                                &devserver_ids,
+                                options.control_reap.as_ref(),
+                                None,
+                                runtime_shutdown.take(),
+                            )
+                            .await;
+                            drop(seal_guard);
+                            drop(claim_guard);
+                            return Err(submit_err);
+                        }
+                    }
+                }
+                CommitTurnResult::Reinventory => {
+                    restore_guard.disarm();
+                    drop(seal_guard);
+                    drop(claim_guard);
+                    continue;
+                }
+                CommitTurnResult::Abort(err) => {
+                    restore_guard.disarm();
                     drop(seal_guard);
                     drop(claim_guard);
                     return Err(err);
                 }
-                restore_guard.disarm();
-                let host_close = host.clone();
-                let state_close = Arc::clone(state);
-                let ds_close = devserver_ids.clone();
-                let prepared_close = prepared_final.clone();
-                let close_res = host
-                    .on_main(move || {
-                        let current_live = collect_live_labels_for_devservers(
-                            &host_close,
-                            &state_close,
-                            &ds_close,
-                        );
-                        if keep_promised {
-                            state_close.close_preflight.webview2.note_keep_promised();
-                        }
-                        emit_commit_point_on_main(&host_close, &prepared_close);
-                        let barrier = state_close
-                            .close_preflight
-                            .destroy_barriers
-                            .register(current_live.clone());
-                        for label in &current_live {
-                            if host_close.probe_window(label).is_some() {
-                                state_close.close_preflight.mark_unprevented_close(label);
-                                if host_close.close_window_graceful(label).is_err() {
-                                    state_close.close_preflight.take_unprevented_close(label);
-                                }
-                            } else {
-                                barrier.barrier().mark_destroyed(label);
-                            }
-                        }
-                        (barrier, current_live)
-                    })
-                    .await?;
-                close_res
-            }
-            CommitTurnResult::Reinventory => {
-                restore_guard.disarm();
-                drop(seal_guard);
-                drop(claim_guard);
-                continue;
-            }
-            CommitTurnResult::Abort(err) => {
-                restore_guard.disarm();
-                drop(seal_guard);
-                drop(claim_guard);
-                return Err(err);
-            }
-        };
+            };
 
         seal_guard.suppress_unseal_callback();
         let _ = await_destroy_barrier_with_fallback(host, &barrier, &closed_labels).await;
@@ -12684,6 +13173,8 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
             &options.scope,
             &devserver_ids,
             options.control_reap.as_ref(),
+            verified_control_target,
+            detached_control_shutdown,
         )
         .await?;
         drop(seal_guard);
@@ -12694,13 +13185,27 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
     Err("disconnect preflight exceeded rerun limit".to_string())
 }
 
+/// Exact verified control-window identity bound across post-reap teardown so
+/// post-commit cleanup never destroys a same-label replacement window.
+struct VerifiedControlTarget {
+    label: String,
+    op_id: uuid::Uuid,
+    native_incarnation: u64,
+    started_gen: u64,
+}
+
 async fn execute_post_commit_connection_teardown<D: preflight_driver::DesktopActionHost>(
     host: &D,
     state: &Arc<AppState>,
     scope: &TeardownScope,
     devserver_ids: &[String],
     control_reap: Option<&ControlTerminalReapGuard>,
+    verified_control: Option<VerifiedControlTarget>,
+    detached_control_shutdown: Option<ControlRuntimeShutdown>,
 ) -> Result<bool, String> {
+    if let Some(shutdown) = detached_control_shutdown {
+        shutdown.await;
+    }
     match scope {
         TeardownScope::Devserver { id, remove_row } => {
             cancel_devserver_retargets(state, id);
@@ -12725,15 +13230,34 @@ async fn execute_post_commit_connection_teardown<D: preflight_driver::DesktopAct
                 let _ = task.await;
             }
             if let Some(guard) = control_reap {
-                let host_close = host.clone();
-                let label = guard.label.clone();
-                let _ = host
-                    .on_main(move || {
-                        if host_close.probe_window(&label).is_some() {
-                            let _ = host_close.destroy_window(&label);
-                        }
-                    })
-                    .await;
+                if let Some(expected) = verified_control {
+                    let host_close = host.clone();
+                    let state_close = Arc::clone(state);
+                    let _ = host
+                        .on_main(move || {
+                            let expected_slice = [(
+                                expected.label.clone(),
+                                expected.native_incarnation,
+                                expected.started_gen,
+                            )];
+                            let still_matches = verify_native_target_on_main(
+                                &host_close,
+                                &state_close,
+                                &expected.label,
+                                Some(expected.op_id),
+                                close_preflight::ExpectedNativeTarget::Present {
+                                    native_incarnation: expected.native_incarnation,
+                                    started_gen: expected.started_gen,
+                                },
+                                &expected_slice,
+                            )
+                            .is_ok();
+                            if still_matches && host_close.window_exists(&expected.label) {
+                                let _ = host_close.destroy_window(&expected.label);
+                            }
+                        })
+                        .await;
+                }
                 state.remove_buried(&guard.label);
                 remove_control_run_if_matches(state, id, guard);
             } else {
@@ -12998,7 +13522,7 @@ where
                         .is_some_and(|m| !m.control && m.connection == connection)
             })
             .map(window_watcher::native_label)
-            .filter(|label| host.probe_window(label).is_some())
+            .filter(|label| host.window_exists(label))
             .collect();
         labels.sort();
         labels.dedup();
@@ -13190,7 +13714,7 @@ where
                                 .is_some_and(|m| !m.control && m.connection == conn_owned)
                     })
                     .map(window_watcher::native_label)
-                    .filter(|lbl| host_gate.probe_window(lbl).is_some())
+                    .filter(|lbl| host_gate.window_exists(lbl))
                     .any(|lbl| !claimed_set.contains(&lbl));
                 if new_window {
                     dispatch_resume_and_restore_host(&host_gate, &prepared_gate);
@@ -13630,11 +14154,11 @@ pub(crate) async fn run_app_shutdown_preflight<D: preflight_driver::DesktopActio
         // the prompt: skip dispatching freeze to already-destroyed windows that
         // were neither navigated nor replaced.
         collected.retain(|item| {
-            !(state
+            !state
                 .close_preflight
                 .claims
                 .is_destroyed_for_op(op_id, &item.label)
-                && host.probe_window(&item.label).is_none())
+                || host.window_exists(&item.label)
         });
 
         let mut restore_guard = PreparedRestoreGuard::new(host.clone());
@@ -13818,7 +14342,7 @@ pub(crate) async fn run_app_shutdown_preflight<D: preflight_driver::DesktopActio
                             .destroy_barriers
                             .register(all_labels.clone());
                         for label in &all_labels {
-                            if host_commit.probe_window(label).is_some() {
+                            if host_commit.window_exists(label) {
                                 let _ = host_commit.close_window_graceful(label);
                             } else {
                                 barrier.barrier().mark_destroyed(label);
@@ -18177,20 +18701,24 @@ mod tests {
     async fn the_close_button_closes_a_connecting_window_on_the_page_it_read() {
         close_on_a_connecting_reading_after_the_navigation().await;
         const SERVE_RS: &str = include_str!("serve.rs");
-        let handler = source_region(SERVE_RS, "\nfn on_close_requested(", "\nfn on_destroyed(");
+        let handler = source_region(
+            SERVE_RS,
+            "\npub(crate) fn decide_close_request<",
+            "\nfn on_destroyed(",
+        );
         let connecting = handler
-            .split("if !has_spa {")
+            .split("CloseRequestDisposition::NativeCloseWithoutPage(page) => {")
             .nth(1)
             .expect("the close handler has an arm for a connecting devserver window")
-            .split("return;")
+            .split("CloseRequestDisposition::ConfirmCloseSpa")
             .next()
-            .expect("the connecting arm returns");
+            .expect("the connecting arm ends");
         assert!(
             connecting.contains("crate::native_close::request_without_page(app, label, page)"),
             "the close button of a connecting window does not hand its reading to the close"
         );
         assert!(
-            handler.contains("let page = read_page(app, label);"),
+            handler.contains("read_page(app, label)"),
             "the close button hands on a reading that is not its read of the page"
         );
     }
@@ -22786,6 +23314,39 @@ mod tests {
             );
         }
 
+        fn publish_devserver_conn_if_current(
+            state: &AppState,
+            id: &str,
+            gateway_id: Option<&str>,
+            fence: close_preflight::ConnectFence,
+            conn: &devserver::DevserverConn,
+        ) -> Result<(), ConnectDevserverError> {
+            state
+                .close_preflight
+                .connection_admission
+                .with_devserver_fence_locked(id, gateway_id, fence, || {
+                    state.devservers.set(id.to_string(), conn.clone());
+                })
+                .ok_or_else(|| format!("devserver {id} disconnected while connecting").into())
+        }
+
+        fn publish_fenced_devserver_watcher(
+            state: &AppState,
+            id: &str,
+            fence: close_preflight::ConnectFence,
+            publish: impl FnOnce(),
+        ) -> Result<(), String> {
+            let gateway_id = gateway::parse_synthesized_id(id).map(|(gw, _, _)| gw);
+            let wired = state
+                .close_preflight
+                .connection_admission
+                .with_devserver_fence_locked(id, gateway_id.as_deref(), fence, publish);
+            if wired.is_none() {
+                return Err(format!("devserver {id} disconnected while connecting"));
+            }
+            Ok(())
+        }
+
         #[test]
         fn paused_connect_and_post_seed_watcher_are_fenced_across_zero_target_forget() {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -24576,6 +25137,7 @@ mod tests {
                     generation: 1,
                     prefix: prefix_old.clone(),
                     script_based: true,
+                    incarnation: None,
                 },
             );
 
@@ -24603,6 +25165,7 @@ mod tests {
                         generation: 2,
                         prefix: prefix_new_hook.clone(),
                         script_based: true,
+                        incarnation: None,
                     },
                 );
                 let doc_id = detail
@@ -24714,6 +25277,7 @@ mod tests {
                     generation: 1,
                     prefix: prefix_old.clone(),
                     script_based: true,
+                    incarnation: None,
                 },
             );
             state
@@ -24772,6 +25336,7 @@ mod tests {
                         generation: 2,
                         prefix: prefix_new_hook.clone(),
                         script_based: true,
+                        incarnation: None,
                     },
                 );
                 let doc_id = detail
@@ -24895,6 +25460,7 @@ mod tests {
                     generation: 2,
                     prefix: prefix_2.clone(),
                     script_based: true,
+                    incarnation: None,
                 },
             );
 
@@ -25000,6 +25566,7 @@ mod tests {
                     generation: 3,
                     prefix: prefix_3.clone(),
                     script_based: true,
+                    incarnation: None,
                 },
             );
             driver.add_registered_window(&ct_label, "Control Swap v3", "doc-ctrl-swap-v3");
@@ -25983,6 +26550,7 @@ mod tests {
                         generation: 1,
                         prefix: ctrl_prefix.clone(),
                         script_based: true,
+                        incarnation: None,
                     },
                 );
 
@@ -26186,6 +26754,7 @@ mod tests {
                     generation: 2,
                     prefix: "/control-2".into(),
                     script_based: true,
+                    incarnation: None,
                 },
             );
 
@@ -26225,6 +26794,856 @@ mod tests {
                     .map(|r| r.generation),
                 Some(2)
             );
+        }
+
+        #[tokio::test]
+        async fn probe_window_runs_strictly_on_main_across_close_reload_and_detach() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+            use crate::preflight_driver::PreflightPageHost;
+
+            if !embedded::in_own_chan_home(
+                "tests::close_preflight_integration::probe_window_runs_strictly_on_main_across_close_reload_and_detach",
+            ) {
+                return;
+            }
+
+            // Verify scripted-host enforcement itself catches off-main probe_window calls.
+            {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.add_registered_window("local::guard", "Guard", "doc-guard");
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = driver.probe_window("local::guard");
+                }));
+                assert!(
+                    caught.is_err(),
+                    "ScriptedDesktopDriver must panic when probe_window runs off the main thread"
+                );
+                assert_eq!(driver.off_main_probe_calls(), 1);
+                driver.set_panic_on_off_main_probe(false);
+                assert!(driver.probe_window("local::guard").is_some());
+                assert_eq!(driver.off_main_probe_calls(), 2);
+                assert!(driver.window_exists("local::guard"));
+                assert_eq!(
+                    driver.off_main_probe_calls(),
+                    2,
+                    "window_exists must never trigger probe_window"
+                );
+            }
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = state_with_embedded(dir.path()).await;
+            let embedded = state.embedded().expect("embedded");
+            embedded.install_local_window_registry_for_tests();
+            let row = embedded
+                .host_for_tests()
+                .window_registry()
+                .unwrap()
+                .create(chan_server::WindowKind::Terminal, None);
+            let close_label = format!("local::{}", row.window_id);
+
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.install_clean_page_responders();
+            driver.add_registered_window(&close_label, "Close Target", "doc-close");
+            driver.add_registered_window("local::other", "Other", "doc-other");
+
+            // 1. Close path (clean local window + absent force-drain target + control lookup).
+            let (tx_close, rx_close) = tokio::sync::oneshot::channel();
+            window_ops::close_window(
+                driver.clone(),
+                Arc::clone(&state),
+                row.window_id.clone(),
+                chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+                tx_close,
+            )
+            .await;
+            assert_eq!(
+                rx_close.await.expect("close reply"),
+                Ok(chan_server::CloseOutcome::Removed)
+            );
+
+            let (tx_force_absent, rx_force_absent) = tokio::sync::oneshot::channel();
+            window_ops::close_window(
+                driver.clone(),
+                Arc::clone(&state),
+                "w-does-not-exist".into(),
+                chan_server::CloseOpPolicy::ForceDrainOnly,
+                tx_force_absent,
+            )
+            .await;
+            assert_eq!(
+                rx_force_absent.await.expect("absent force close reply"),
+                Ok(chan_server::CloseOutcome::NotFound)
+            );
+
+            let (tx_ctrl_absent, rx_ctrl_absent) = tokio::sync::oneshot::channel();
+            window_ops::close_window(
+                driver.clone(),
+                Arc::clone(&state),
+                serve::control_terminal_label("ds-absent"),
+                chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+                tx_ctrl_absent,
+            )
+            .await;
+            assert_eq!(
+                rx_ctrl_absent.await.expect("absent control close reply"),
+                Ok(chan_server::CloseOutcome::NotFound)
+            );
+
+            // 2. Reload paths: registered preflight AND conflicting-support fallback.
+            driver.add_registered_window("local::reload-ok", "Reload OK", "doc-reload");
+            let reload_res = run_reload_preflight(&driver, &state, "local::reload-ok", None)
+                .await
+                .expect("registered reload");
+            assert_eq!(reload_res, close_preflight::LeaveOutcome::Navigated);
+
+            driver.add_registered_window("local::reload-conflict", "Reload Conflict", "doc-c1");
+            // Second registration with a different document_id induces ConflictUnverified.
+            assert!(state
+                .close_preflight
+                .registry
+                .register_page("local::reload-conflict", "doc-c2".into(), 1)
+                .is_err());
+            driver.push_single_prompt_choice(native_dialog::UnconfirmedCloseChoice::KeepEditing);
+            let conflict_res =
+                run_reload_preflight(&driver, &state, "local::reload-conflict", None)
+                    .await
+                    .expect("conflict reload");
+            assert_eq!(
+                conflict_res,
+                close_preflight::LeaveOutcome::StayedOnPage {
+                    reason: "user_cancelled".into(),
+                }
+            );
+
+            // 3. Tmux detach path on a live remote tmux window.
+            let tmux_rec = sample_remote_record(
+                "lib-probe-tmux",
+                "w-tmux-1",
+                Some(chan_server::TmuxWindowMark {
+                    connection: "tmux-probe-conn".into(),
+                    control: false,
+                    user_label: false,
+                }),
+            );
+            let tmux_label = window_watcher::native_label(&tmux_rec);
+            state.devserver_feed.register_windows(
+                "ds-probe-tmux".into(),
+                Arc::new(Mutex::new(
+                    window_watcher_wiring::DevserverWindowSnapshot::from(vec![tmux_rec]),
+                )),
+            );
+            driver.add_registered_window(&tmux_label, "Tmux Pane", "doc-tmux-probe");
+            let detach_res = detach_tmux_connection_with_rpc(
+                &driver,
+                &state,
+                "lib-probe-tmux",
+                "tmux-probe-conn",
+                None,
+                || async { Ok(()) },
+            )
+            .await
+            .expect("tmux detach preflight");
+            assert_eq!(detach_res, close_preflight::TmuxDetachOutcome::Detached);
+
+            assert_eq!(
+                driver.off_main_probe_calls(),
+                0,
+                "probe_window must never be called off the main thread across close, reload, or detach"
+            );
+            assert!(
+                driver.on_main_probe_calls() > 0,
+                "expected main-thread probe_window calls during close, reload, and detach"
+            );
+
+            embedded.shutdown_all().await.expect("shutdown embedded");
+        }
+
+        #[tokio::test]
+        async fn connected_control_close_spares_same_label_replacement_and_cleans_up_on_ui_submission_failure(
+        ) {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            if !embedded::in_own_chan_home(
+                "tests::close_preflight_integration::connected_control_close_spares_same_label_replacement_and_cleans_up_on_ui_submission_failure",
+            ) {
+                return;
+            }
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = state_with_embedded(dir.path()).await;
+            let embedded = state.embedded().expect("embedded");
+            embedded.install_local_window_registry_for_tests();
+
+            // Subcase 1: Same-label replacement installed before Turn 4 stays open
+            // and is never closed, destroyed, or sent CommitPoint.
+            {
+                let (_, ctrl_prefix) = embedded
+                    .open_terminal_with_command("true".into())
+                    .await
+                    .expect("mount control tenant 1");
+                let ds_id = "ds-ctrl-rep4";
+                let ct_label = serve::control_terminal_label(ds_id);
+                embedded
+                    .mint_control_window(ct_label.clone(), "lib-rep4".into(), ctrl_prefix.clone())
+                    .expect("mint control window 1");
+                state
+                    .devservers
+                    .set(ds_id.into(), mock_devserver_conn(9981, "box-rep4"));
+                state.control_terminal_runs.lock().unwrap().insert(
+                    ds_id.into(),
+                    ControlTerminalRun {
+                        generation: 1,
+                        prefix: ctrl_prefix.clone(),
+                        script_based: true,
+                        incarnation: None,
+                    },
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                let inc1 = driver.add_registered_window(&ct_label, "Old Control", "doc-old-ct");
+                driver.add_registered_window("local::other", "Other", "doc-other");
+
+                let inc2_slot = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let inc2_hook = Arc::clone(&inc2_slot);
+                let ct_label_hook = ct_label.clone();
+                driver.set_on_main_hook(move |drv, turn| {
+                    if turn == 4 {
+                        let inc2 = drv.replace_window(
+                            &ct_label_hook,
+                            "Fresh Control",
+                            Some("doc-fresh-ct"),
+                        );
+                        inc2_hook.store(inc2, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                window_ops::close_window(
+                    driver.clone(),
+                    Arc::clone(&state),
+                    ct_label.clone(),
+                    chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+                    tx,
+                )
+                .await;
+                assert_eq!(
+                    rx.await.expect("close reply"),
+                    Ok(chan_server::CloseOutcome::Removed)
+                );
+                let inc2 = inc2_slot.load(std::sync::atomic::Ordering::SeqCst);
+                assert_ne!(inc2, 0);
+                assert_ne!(inc1, inc2);
+                assert!(
+                    driver.has_window(&ct_label),
+                    "same-label replacement installed before Turn 4 must stay open"
+                );
+                assert!(
+                    driver.graceful_closes().is_empty(),
+                    "replacement window must not receive graceful close"
+                );
+                assert!(
+                    driver.destroyed_windows().is_empty(),
+                    "replacement window must not be destroyed"
+                );
+                assert!(
+                    !driver.dispatched_finalize().iter().any(|(_, d)| {
+                        d.action == close_preflight::FinalizeAction::CommitPoint
+                            && d.document_id == "doc-fresh-ct"
+                    }),
+                    "CommitPoint must never target the replacement document"
+                );
+                assert!(!state.devservers.is_connected(ds_id));
+                assert!(state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .get(ds_id)
+                    .is_none());
+                assert!(embedded.control_tenant_prefix(&ct_label).is_none());
+                assert!(!state.close_preflight.claims.has_non_quit_claim());
+                assert!(!state
+                    .close_preflight
+                    .connection_admission
+                    .is_entity_sealed(Some(ds_id), None));
+            }
+
+            // Subcase 2: Turn 4 UI submission failure (`fail_on_main_at(4)`) restores
+            // frozen pages and completes remaining teardown with zero leaked resources.
+            {
+                let (_, ctrl_prefix) = embedded
+                    .open_terminal_with_command("true".into())
+                    .await
+                    .expect("mount control tenant 2");
+                let ds_id = "ds-ctrl-fail4";
+                let ct_label = serve::control_terminal_label(ds_id);
+                embedded
+                    .mint_control_window(ct_label.clone(), "lib-fail4".into(), ctrl_prefix.clone())
+                    .expect("mint control window 2");
+                state
+                    .devservers
+                    .set(ds_id.into(), mock_devserver_conn(9982, "box-fail4"));
+                let watcher_view = Arc::new(window_watcher::WatcherViewState::default());
+                state
+                    .devserver_watcher_views
+                    .lock()
+                    .unwrap()
+                    .insert(ds_id.into(), Arc::clone(&watcher_view));
+                state.control_terminal_runs.lock().unwrap().insert(
+                    ds_id.into(),
+                    ControlTerminalRun {
+                        generation: 2,
+                        prefix: ctrl_prefix.clone(),
+                        script_based: true,
+                        incarnation: None,
+                    },
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window(&ct_label, "Failing Turn 4", "doc-fail4");
+                driver.add_registered_window("local::other", "Other", "doc-other");
+                driver.fail_on_main_at(4);
+
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                window_ops::close_window(
+                    driver.clone(),
+                    Arc::clone(&state),
+                    ct_label.clone(),
+                    chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+                    tx,
+                )
+                .await;
+                let res = rx.await.expect("fail_on_main_at(4) reply");
+                assert!(
+                    matches!(&res, Err(msg) if msg.contains("turn 4")),
+                    "UI submission failure at Turn 4 must propagate error: {res:?}"
+                );
+                assert_eq!(
+                    driver.restored_labels(),
+                    vec![ct_label.clone()],
+                    "frozen control page must be restored on Turn 4 submission failure"
+                );
+                assert!(
+                    !state.devservers.is_connected(ds_id),
+                    "cleanup owner must disconnect devserver on Turn 4 submission failure"
+                );
+                assert!(
+                    state
+                        .control_terminal_runs
+                        .lock()
+                        .unwrap()
+                        .get(ds_id)
+                        .is_none(),
+                    "cleanup owner must clear control_terminal_runs on Turn 4 failure"
+                );
+                assert!(
+                    state
+                        .devserver_watcher_views
+                        .lock()
+                        .unwrap()
+                        .get(ds_id)
+                        .is_none(),
+                    "cleanup owner must stop devserver watcher on Turn 4 failure"
+                );
+                assert!(
+                    embedded.control_tenant_prefix(&ct_label).is_none(),
+                    "detached control tenant must be shut down on Turn 4 failure"
+                );
+                assert!(
+                    !state.close_preflight.claims.has_non_quit_claim(),
+                    "window claims must not leak on Turn 4 failure"
+                );
+                assert!(
+                    !state
+                        .close_preflight
+                        .connection_admission
+                        .is_entity_sealed(Some(ds_id), None),
+                    "entity seal must not leak on Turn 4 failure"
+                );
+            }
+
+            embedded.shutdown_all().await.expect("shutdown embedded");
+        }
+
+        #[tokio::test]
+        async fn disconnected_control_close_ui_submission_failure_restores_page_and_wakes_watcher()
+        {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            if !embedded::in_own_chan_home(
+                "tests::close_preflight_integration::disconnected_control_close_ui_submission_failure_restores_page_and_wakes_watcher",
+            ) {
+                return;
+            }
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = state_with_embedded(dir.path()).await;
+            let embedded = state.embedded().expect("embedded");
+            embedded.install_local_window_registry_for_tests();
+
+            let (_, ctrl_prefix) = embedded
+                .open_terminal_with_command("true".into())
+                .await
+                .expect("mount disconnected control tenant");
+            let ds_id = "ds-disc-fail3";
+            let ct_label = serve::control_terminal_label(ds_id);
+            embedded
+                .mint_control_window(ct_label.clone(), "lib-disc3".into(), ctrl_prefix.clone())
+                .expect("mint disconnected control window");
+            let watcher_view = Arc::new(window_watcher::WatcherViewState::default());
+            state
+                .devserver_watcher_views
+                .lock()
+                .unwrap()
+                .insert(ds_id.into(), Arc::clone(&watcher_view));
+            state.control_terminal_runs.lock().unwrap().insert(
+                ds_id.into(),
+                ControlTerminalRun {
+                    generation: 1,
+                    prefix: ctrl_prefix.clone(),
+                    script_based: true,
+                    incarnation: None,
+                },
+            );
+
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.install_clean_page_responders();
+            driver.add_registered_window(&ct_label, "Disconnected Control", "doc-disc3");
+            driver.add_registered_window("local::other", "Other", "doc-other");
+            // Turn 1: probe; Turn 2: main gate; Turn 3: final close UI turn.
+            driver.fail_on_main_at(3);
+
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            window_ops::close_window(
+                driver.clone(),
+                Arc::clone(&state),
+                ct_label.clone(),
+                chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+                tx,
+            )
+            .await;
+            let res = rx.await.expect("disconnected close reply");
+            assert!(
+                matches!(&res, Err(msg) if msg.contains("turn 3")),
+                "disconnected control close must return UI submission error: {res:?}"
+            );
+            assert_eq!(
+                driver.restored_labels(),
+                vec![ct_label.clone()],
+                "disconnected control close UI failure must restore frozen page"
+            );
+            assert!(
+                watcher_view.has_reconcile_request(),
+                "disconnected control close UI failure must wake watcher view on unseal"
+            );
+            assert!(
+                state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .get(ds_id)
+                    .is_none(),
+                "cleanup owner must clear control_terminal_runs on disconnected UI failure"
+            );
+            assert!(
+                embedded.control_tenant_prefix(&ct_label).is_none(),
+                "detached control tenant must be shut down on disconnected UI failure"
+            );
+            assert!(!state.close_preflight.claims.has_non_quit_claim());
+            assert!(!state
+                .close_preflight
+                .connection_admission
+                .is_entity_sealed(Some(ds_id), None));
+
+            embedded.shutdown_all().await.expect("shutdown embedded");
+        }
+
+        #[tokio::test]
+        async fn stale_connect_reap_and_error_cleanup_preserve_newer_connection_windows_and_watcher(
+        ) {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            if !embedded::in_own_chan_home(
+                "tests::close_preflight_integration::stale_connect_reap_and_error_cleanup_preserve_newer_connection_windows_and_watcher",
+            ) {
+                return;
+            }
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = state_with_embedded(dir.path()).await;
+            let embedded = state.embedded().expect("embedded");
+            embedded.install_local_window_registry_for_tests();
+
+            let id = "ds-race-ab";
+            let ct_label = serve::control_terminal_label(id);
+            let (_, prefix_a) = embedded
+                .open_terminal_with_command("true".into())
+                .await
+                .expect("mount control A");
+            let (_, prefix_b) = embedded
+                .open_terminal_with_command("true".into())
+                .await
+                .expect("mount control B");
+
+            // Connect A starts and spawns generation 1.
+            let fence_a = state
+                .close_preflight
+                .connection_admission
+                .begin_devserver_connect_atomic(id, None, &state.devserver_connecting)
+                .expect("connect A admitted")
+                .expect("fence A");
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            let inc_a = driver.add_registered_window(&ct_label, "Control A", "doc-a");
+            embedded
+                .mint_control_window(ct_label.clone(), id.into(), prefix_a.clone())
+                .expect("mint control A");
+            state.control_terminal_runs.lock().unwrap().insert(
+                id.into(),
+                ControlTerminalRun {
+                    generation: 1,
+                    prefix: prefix_a.clone(),
+                    script_based: true,
+                    incarnation: Some(inc_a),
+                },
+            );
+            let own_a = SpawnedControlIdentity {
+                generation: 1,
+                prefix: prefix_a.clone(),
+                incarnation: inc_a,
+            };
+
+            // Disconnect retires Connect A; Connect B starts, spawns generation 2,
+            // and publishes connection + watcher + feed atomically.
+            state
+                .close_preflight
+                .connection_admission
+                .invalidate_devserver_with(id, |_| {
+                    state.devservers.remove(id);
+                    state.devserver_connecting.lock().unwrap().remove(id);
+                });
+            let fence_b = state
+                .close_preflight
+                .connection_admission
+                .begin_devserver_connect_atomic(id, None, &state.devserver_connecting)
+                .expect("connect B admitted")
+                .expect("fence B");
+            let inc_b = driver.replace_window(&ct_label, "Control B", Some("doc-b"));
+            embedded
+                .mint_control_window(ct_label.clone(), "lib-b".into(), prefix_b.clone())
+                .expect("mint control B");
+            state.control_terminal_runs.lock().unwrap().insert(
+                id.into(),
+                ControlTerminalRun {
+                    generation: 2,
+                    prefix: prefix_b.clone(),
+                    script_based: true,
+                    incarnation: Some(inc_b),
+                },
+            );
+            let conn_b = mock_devserver_conn(9983, "box-b");
+            let view_b = Arc::new(window_watcher::WatcherViewState::default());
+            let (cancel_tx_b, _cancel_rx_b) =
+                tokio::sync::watch::channel(DevserverWatcherStop::Running);
+            let view_b_pub = Arc::clone(&view_b);
+            let state_pub = Arc::clone(&state);
+            let snapshot_b = Arc::new(Mutex::new(
+                window_watcher_wiring::DevserverWindowSnapshot::from(vec![sample_remote_record(
+                    "lib-b", "w-b1", None,
+                )]),
+            ));
+            publish_fenced_devserver_connection_and_watcher(
+                &state,
+                id,
+                fence_b,
+                &conn_b,
+                ConnectFeedSeed {
+                    library_id: Some("lib-b".into()),
+                    os: Some(("linux".into(), None)),
+                    color: Some(Some("#112233".into())),
+                    control_mint: Some(ControlWindowMintSeed {
+                        generation: 2,
+                        prefix: prefix_b.clone(),
+                        library_id: "lib-b".into(),
+                    }),
+                },
+                move || {
+                    state_pub
+                        .devserver_feed
+                        .register_windows(id.into(), snapshot_b);
+                    state_pub
+                        .devserver_watcher_views
+                        .lock()
+                        .unwrap()
+                        .insert(id.into(), view_b_pub);
+                    state_pub
+                        .devserver_watchers
+                        .lock()
+                        .unwrap()
+                        .insert(id.into(), cancel_tx_b);
+                },
+            )
+            .expect("Connect B atomic publication succeeds");
+
+            // Stale Connect A attempts fenced reap -> refused without touching B.
+            assert!(
+                reap_devserver_control_terminal_fenced(&driver, &state, id, None, fence_a)
+                    .await
+                    .is_err(),
+                "stale Connect A fenced reap must fail closed"
+            );
+            // Stale Connect A runs failed-connect cleanup (both with own control and
+            // with no control, exercising the failed fenced-removal path) -> must NOT
+            // strip B's connection, watcher, feed, control run, or window.
+            let _ = cleanup_failed_devserver_connect(
+                &driver,
+                &state,
+                id,
+                None,
+                fence_a,
+                Some(&own_a),
+                false,
+            )
+            .await;
+            let _ =
+                cleanup_failed_devserver_connect(&driver, &state, id, None, fence_a, None, false)
+                    .await;
+
+            assert!(
+                state.devservers.is_connected(id),
+                "stale Connect A must not remove Connect B's connection"
+            );
+            assert!(
+                state
+                    .devserver_watcher_views
+                    .lock()
+                    .unwrap()
+                    .contains_key(id),
+                "stale Connect A must not strip Connect B's watcher view"
+            );
+            assert!(
+                state.devserver_watchers.lock().unwrap().contains_key(id),
+                "stale Connect A must not stop Connect B's watcher"
+            );
+            assert_eq!(
+                state.devserver_feed.library_id_of(id).as_deref(),
+                Some("lib-b"),
+                "stale Connect A must not forget Connect B's feed"
+            );
+            assert!(
+                !state.devserver_feed.records_for_library("lib-b").is_empty(),
+                "stale Connect A must not drop Connect B's registered window feed"
+            );
+            assert!(
+                driver.has_window(&ct_label),
+                "stale Connect A must not destroy Connect B's control window"
+            );
+            assert_eq!(
+                state
+                    .close_preflight
+                    .registry
+                    .snapshot_window(&ct_label)
+                    .map(|s| s.native_incarnation),
+                Some(inc_b)
+            );
+            assert_eq!(
+                state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .map(|r| (r.generation, r.prefix.clone(), r.incarnation)),
+                Some((2, prefix_b.clone(), Some(inc_b)))
+            );
+            assert_eq!(
+                embedded.control_tenant_prefix(&ct_label).as_deref(),
+                Some(prefix_b.as_str())
+            );
+            assert!(
+                !state.control_terminal_dead.lock().unwrap().contains(id),
+                "stale Connect A must not mark Connect B's control terminal dead"
+            );
+
+            embedded.shutdown_all().await.expect("shutdown embedded");
+        }
+
+        #[tokio::test]
+        async fn temporary_seal_rejects_connect_publication_and_rolls_back_only_that_generation() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            if !embedded::in_own_chan_home(
+                "tests::close_preflight_integration::temporary_seal_rejects_connect_publication_and_rolls_back_only_that_generation",
+            ) {
+                return;
+            }
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = state_with_embedded(dir.path()).await;
+            let embedded = state.embedded().expect("embedded");
+            embedded.install_local_window_registry_for_tests();
+
+            let id = "ds-temp-seal";
+            let ct_label = serve::control_terminal_label(id);
+            let (_, prefix_a) = embedded
+                .open_terminal_with_command("true".into())
+                .await
+                .expect("mount control A");
+            let fence_a = state
+                .close_preflight
+                .connection_admission
+                .begin_devserver_connect_atomic(id, None, &state.devserver_connecting)
+                .expect("connect A admitted")
+                .expect("fence A");
+
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            let inc_a = driver.add_registered_window(&ct_label, "Control A", "doc-seal-a");
+            embedded
+                .mint_control_window(ct_label.clone(), id.into(), prefix_a.clone())
+                .expect("mint early control A");
+            state.control_terminal_runs.lock().unwrap().insert(
+                id.into(),
+                ControlTerminalRun {
+                    generation: 1,
+                    prefix: prefix_a.clone(),
+                    script_based: true,
+                    incarnation: Some(inc_a),
+                },
+            );
+            state.devserver_feed.seed_library_id(id.into(), id.into());
+            let own_a = SpawnedControlIdentity {
+                generation: 1,
+                prefix: prefix_a.clone(),
+                incarnation: inc_a,
+            };
+
+            // Acquire a temporary entity seal (an in-flight disconnect that will
+            // later abort without committing).
+            let temp_seal = state
+                .close_preflight
+                .connection_admission
+                .seal_entities(vec![id.into()], Vec::new());
+
+            let conn_a = mock_devserver_conn(9984, "box-seal-a");
+            let mut watcher_activated = false;
+            let pub_res = publish_fenced_devserver_connection_and_watcher(
+                &state,
+                id,
+                fence_a,
+                &conn_a,
+                ConnectFeedSeed {
+                    library_id: Some("lib-seal-a".into()),
+                    os: Some(("linux".into(), None)),
+                    color: Some(Some("#445566".into())),
+                    control_mint: Some(ControlWindowMintSeed {
+                        generation: 1,
+                        prefix: prefix_a.clone(),
+                        library_id: "lib-seal-a".into(),
+                    }),
+                },
+                || {
+                    watcher_activated = true;
+                },
+            );
+            assert!(
+                pub_res.is_err(),
+                "temporary seal must reject atomic connection + watcher publication"
+            );
+            assert!(
+                !watcher_activated,
+                "watcher must never activate when publication is rejected by a seal"
+            );
+            assert!(
+                !state.devservers.is_connected(id),
+                "connection must not be left published without a watcher on seal rejection"
+            );
+
+            // Roll back Connect A while the temporary seal is still active, then clear connecting.
+            let _ = cleanup_failed_devserver_connect(
+                &driver,
+                &state,
+                id,
+                None,
+                fence_a,
+                Some(&own_a),
+                false,
+            )
+            .await;
+            assert!(state
+                .close_preflight
+                .connection_admission
+                .clear_connecting_atomic(id, fence_a.token, &state.devserver_connecting));
+
+            assert!(
+                !driver.has_window(&ct_label),
+                "temporary-seal rollback must close Connect A's control window"
+            );
+            assert!(
+                state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .is_none(),
+                "temporary-seal rollback must remove Connect A's control run"
+            );
+            assert!(
+                embedded.control_tenant_prefix(&ct_label).is_none(),
+                "temporary-seal rollback must reap Connect A's control tenant"
+            );
+            assert!(
+                !state.control_terminal_dead.lock().unwrap().contains(id),
+                "temporary-seal rollback must not wedge reconnect with control_terminal_dead"
+            );
+            assert_ne!(
+                state.devserver_feed.library_id_of(id).as_deref(),
+                Some("lib-seal-a"),
+                "rejected publication must not seed the new library_id"
+            );
+            assert_eq!(
+                state.devserver_feed.os_of(id),
+                None,
+                "rejected publication must not seed OS metadata"
+            );
+            assert!(!state.devservers.is_connected(id));
+            assert!(!state.devserver_connecting.lock().unwrap().contains(id));
+
+            // Temporary seal drops (disconnect aborted): a subsequent Connect B
+            // succeeds cleanly with both connection and watcher published together.
+            drop(temp_seal);
+            let fence_b = state
+                .close_preflight
+                .connection_admission
+                .begin_devserver_connect_atomic(id, None, &state.devserver_connecting)
+                .expect("connect B admitted after temporary seal dropped")
+                .expect("fence B");
+            let conn_b = mock_devserver_conn(9985, "box-seal-b");
+            let mut watcher_b_activated = false;
+            publish_fenced_devserver_connection_and_watcher(
+                &state,
+                id,
+                fence_b,
+                &conn_b,
+                ConnectFeedSeed {
+                    library_id: Some("lib-seal-b".into()),
+                    os: None,
+                    color: None,
+                    control_mint: None,
+                },
+                || {
+                    watcher_b_activated = true;
+                },
+            )
+            .expect("Connect B publishes cleanly after temporary seal drops");
+            assert!(watcher_b_activated);
+            assert!(state.devservers.is_connected(id));
+            assert_eq!(
+                state.devserver_feed.library_id_of(id).as_deref(),
+                Some("lib-seal-b")
+            );
+
+            embedded.shutdown_all().await.expect("shutdown embedded");
         }
 
         fn dirty_tab_token(id: &str) -> close_preflight::ClosePreflightTabToken {

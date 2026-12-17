@@ -710,7 +710,7 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                                     .destroy_barriers
                                     .register(vec![label_commit.clone()]);
                                 app_commit.bury_window_now(&state_commit, &label_commit);
-                                if app_commit.probe_window(&label_commit).is_some() {
+                                if app_commit.window_exists(&label_commit) {
                                     state_commit
                                         .close_preflight
                                         .mark_unprevented_close(&label_commit);
@@ -971,7 +971,7 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
             Some(target) => target,
             None => {
                 if let Some(ds_id) = id.strip_prefix("control-terminal-") {
-                    let exists = app.probe_window(&id).is_some();
+                    let exists = app.window_exists(&id);
                     if exists {
                         chan_server::ResolvedWindowTarget {
                             owner: WindowOwner::ControlTerminal(ds_id.to_string()),
@@ -983,9 +983,7 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                     }
                 } else if policy == CloseOpPolicy::ForceDrainOnly {
                     let label = app.resolve_window_label(&id);
-                    if serve::is_workspace_webview_label(&label)
-                        && app.probe_window(&label).is_some()
-                    {
+                    if serve::is_workspace_webview_label(&label) && app.window_exists(&label) {
                         let (owner, bare_id) = if let Some(bare) = label.strip_prefix("local::") {
                             (WindowOwner::Local, bare.to_string())
                         } else if let Some((lib, bare)) = label.split_once("::") {
@@ -1079,7 +1077,7 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                 let mut claim_guard = None;
                 let mut preflight_outcome = None;
                 let mut restore_guard = crate::PreparedRestoreGuard::new(app.clone());
-                if app.probe_window(&target.label).is_some() {
+                if app.window_exists(&target.label) {
                     let (claim, _claimed_target) = match crate::try_claim_single_window(
                         &state,
                         &target.label,
@@ -1349,22 +1347,28 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                 return Some(Err("close preflight could not settle".to_string()));
             };
 
-            if let Err(err) = crate::reap_control_window_guarded(&state, &reap_guard).await {
-                restore_guard.restore_now().await;
-                drop(reservation);
-                drop(seal_guard);
-                drop(claim_guard);
-                return Some(Err(err));
-            }
+            let (_, mut runtime_shutdown) =
+                match crate::detach_control_window_guarded(&state, &reap_guard) {
+                    Ok(detached) => detached,
+                    Err(err) => {
+                        restore_guard.restore_now().await;
+                        drop(reservation);
+                        drop(seal_guard);
+                        drop(claim_guard);
+                        return Some(Err(err));
+                    }
+                };
 
-            restore_guard.disarm();
-            seal_guard.suppress_unseal_callback();
+            // Keep `restore_guard` and `seal_guard` armed until the final UI
+            // close turn succeeds so a failed UI submission restores frozen
+            // pages, completes detached runtime shutdown, cleans up control
+            // state, and wakes watchers on unseal.
             let app_close = app.clone();
             let state_close = Arc::clone(&state);
             let label_close = target.label.clone();
             let prepared_close = preflight_outcome.as_ref().and_then(|o| o.prepared.clone());
             let op_id_close = claim_guard.as_ref().map(|c| c.op_id());
-            let closed_native = app
+            let close_submit = app
                 .on_main(move || {
                     if expected_target == ExpectedNativeTarget::Absent {
                         return Ok(false);
@@ -1400,35 +1404,60 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                         app_close.destroy_window(&label_close).map(|()| true)
                     }
                 })
-                .await
-                .and_then(|inner| inner);
+                .await;
 
-            if matches!(closed_native, Ok(true)) {
-                if let Some(res) = reservation.as_mut() {
-                    res.commit_awaiting_destroy();
-                }
-                if let Some(barrier) = barrier.as_ref() {
-                    if keep_promised {
-                        crate::await_destroy_barrier_with_fallback(
-                            &app,
-                            barrier,
-                            std::slice::from_ref(&target.label),
-                        )
-                        .await;
+            match close_submit {
+                Ok(Ok(did_close)) => {
+                    restore_guard.disarm();
+                    if did_close {
+                        seal_guard.suppress_unseal_callback();
+                        if let Some(res) = reservation.as_mut() {
+                            res.commit_awaiting_destroy();
+                        }
+                        if let Some(barrier) = barrier.as_ref() {
+                            if keep_promised {
+                                crate::await_destroy_barrier_with_fallback(
+                                    &app,
+                                    barrier,
+                                    std::slice::from_ref(&target.label),
+                                )
+                                .await;
+                            }
+                        }
                     }
+                    if let Some(shutdown) = runtime_shutdown.take() {
+                        shutdown.await;
+                    }
+                    crate::close_devserver_control_terminal_guarded(
+                        &app,
+                        &state,
+                        &devserver_id,
+                        &reap_guard,
+                    )
+                    .await;
+                    drop(reservation);
+                    drop(seal_guard);
+                    drop(claim_guard);
+                    return Some(Ok(CloseOutcome::Removed));
+                }
+                Ok(Err(err)) | Err(err) => {
+                    restore_guard.restore_now().await;
+                    if let Some(shutdown) = runtime_shutdown.take() {
+                        shutdown.await;
+                    }
+                    crate::close_devserver_control_terminal_guarded(
+                        &app,
+                        &state,
+                        &devserver_id,
+                        &reap_guard,
+                    )
+                    .await;
+                    drop(reservation);
+                    drop(seal_guard);
+                    drop(claim_guard);
+                    return Some(Err(err));
                 }
             }
-            crate::close_devserver_control_terminal_guarded(
-                &app,
-                &state,
-                &devserver_id,
-                &reap_guard,
-            )
-            .await;
-            drop(reservation);
-            drop(seal_guard);
-            drop(claim_guard);
-            return Some(closed_native.map(|_| CloseOutcome::Removed));
         }
 
         let remote_target: Option<RemoteCloseTarget> = match &target.owner {
@@ -1467,7 +1496,7 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
             if retired.is_retired() {
                 return None;
             }
-            let live_exists = app.probe_window(&label).is_some();
+            let live_exists = app.window_exists(&label);
             let initial_transfer = if live_exists {
                 crate::active_transfer_kind_for_window(&state, &label)
             } else {
