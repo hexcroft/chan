@@ -2620,6 +2620,13 @@ impl Workspace {
     ///   the raw bytes (no UTF-8 check), their SHA-256, that stat, and the
     ///   handle kept for [`crate::LookedFile::sync_as_read`].
     ///
+    /// The two stats see a write only through what it moves. A write in
+    /// place that keeps the file's length and lands within the same tick of
+    /// the file system's clock as the file's last change moves neither the
+    /// modification time nor the change time, so a look that such a write
+    /// falls inside answers `Present`, with bytes from before the write,
+    /// after it, or a mix of the two.
+    ///
     /// A look reads at most [`RECOVERY_RECORD_LIMIT`], whatever the transfer
     /// ceiling is: a document session holds only a text whose record fits
     /// that, so a look reads every text a session can hold. A larger file

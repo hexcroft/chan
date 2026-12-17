@@ -1299,7 +1299,10 @@ impl RootedFs {
     /// whose query failing fails the read as a stat of the handle that fails
     /// does; where the platform reports none, the size and the modification
     /// time decide alone, and a rewrite in place that keeps the size and puts
-    /// the modification time back is not seen there. A file
+    /// the modification time back is not seen there. On any platform, a write
+    /// in place that keeps the size and lands within the same tick of the
+    /// file system's clock as the file's last change moves neither time, so a
+    /// read it falls inside ends in `Done`. A file
     /// with no link left at the end (replaced by a rename or removed while
     /// it was read, which moves its change time as its last link goes) reads
     /// whole: the handle read one version of it to the end. What that leaves
@@ -3055,9 +3058,10 @@ impl LookedFile {
     /// replaced while the climb was synced by one that now holds the folder,
     /// whose entries were never synced, fails; then the handle's
     /// identity must still be the one the read took (the inode, the length,
-    /// and the modification and change times, so no write reached the file
-    /// since); then the look's own path is resolved again from the
-    /// workspace's root exactly as the look resolved it, through the same
+    /// and the modification and change times, so no write that moved one of
+    /// them reached the file since); then the look's own path is resolved
+    /// again from the workspace's root exactly as the look resolved it,
+    /// through the same
     /// root handle and following a link inside the root where the look's
     /// open followed one, and the folder it reaches must be the folder the
     /// look read in, the name in it must hold the file that was read, and
@@ -3377,9 +3381,11 @@ fn mtime_ns_cap(meta: &cap_std::fs::Metadata) -> Option<i64> {
 
 /// The change time of an open file, `meta` being its handle's stat: the
 /// inode's `ctime` with its nanoseconds on Unix, the handle's `ChangeTime`
-/// on Windows, whose query failing is the error. The system moves it on
-/// every change to the file's data or attributes, a modification time set
-/// back included; on Unix no call sets it back. Compared only for
+/// on Windows, whose query failing is the error. The system sets it from the
+/// file system's clock on every change to the file's data or attributes, a
+/// modification time set back included, so it does not move over a change
+/// within the same tick of that clock as the change before; on Unix no call
+/// sets it back. Compared only for
 /// equality. `Ok(None)` where the platform reports none. On Windows it is
 /// what the handle answers when this is called, not what `meta` holds, so a
 /// caller that compares two change times around a read takes the first
