@@ -1034,6 +1034,38 @@ describe("a failing lock manager", () => {
     }
     expect(failures).toEqual([]);
   });
+
+  // As a failed check does: no later check would end a doubt left armed.
+  test.each([
+    ["throws", () => {
+      throw new Error("manager broke");
+    }],
+    ["answers without a promise", () => undefined],
+    ["is refused", () => Promise.reject(new Error("manager broke"))],
+  ])("a page request made after an arm that %s disarms the doubt", async (_how, request) => {
+    const quiet = new PageLocks(stub(() => undefined), onFailure);
+    const { life, seen } = pageLife(stub(request), quiet);
+    life.arm();
+    const armed = life.doubtArmed;
+    life.start();
+    await settle();
+
+    expect({ armed, failed: seen.failed.length, disarmed: !life.doubtArmed }).toEqual({ armed: true, failed: 1, disarmed: true });
+  });
+
+  test("a page request refused after an arm made while it waited disarms the doubt", async () => {
+    const quiet = new PageLocks(stub(() => undefined), onFailure);
+    const refuse: Array<(reason: unknown) => void> = [];
+    const { life, seen } = pageLife(stub(() => new Promise((_resolve, reject) => refuse.push(reject))), quiet);
+    life.start();
+    await settle();
+    life.arm();
+    const armed = life.doubtArmed;
+    refuse[0]!(new Error("manager broke"));
+    await settle();
+
+    expect({ armed, failed: seen.failed.length, disarmed: !life.doubtArmed }).toEqual({ armed: true, failed: 1, disarmed: true });
+  });
 });
 
 describe("a browser that takes a granted lock back", () => {

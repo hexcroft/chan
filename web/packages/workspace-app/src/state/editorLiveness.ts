@@ -581,18 +581,23 @@ export class PageLife {
       }
       return kept;
     };
+    // A failure disarms the doubt as a failed check does: the page goes on
+    // without its locks, and no check would end a doubt left armed.
     try {
       answer = this.#locks.request(this.#pageName, {}, onGrant);
     } catch (error) {
+      this.#doubt = null;
       this.#hooks.failed(new LockManagerFailure(error));
       return;
     }
     if (typeof (answer as Promise<unknown> | undefined)?.then !== "function") {
+      this.#doubt = null;
       this.#hooks.failed(new LockManagerFailure(new TypeError("lock manager answered without a promise")));
       return;
     }
     (answer as Promise<unknown>).then(undefined, (error: unknown) => {
       if (!granted || !isAbortError(error)) {
+        this.#doubt = null;
         this.#hooks.failed(new LockManagerFailure(error));
         return;
       }
