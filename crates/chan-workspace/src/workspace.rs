@@ -6673,6 +6673,53 @@ pub(crate) fn rename_case_only(dir: &Path, from: &str, to: &str) {
     std::fs::rename(&hop, dir.join(to)).unwrap();
 }
 
+/// Wait until the file system holding `target` stamps a file written now
+/// later than every time it stamped on `target`, so that a write to `target`
+/// once this returns moves its modification and change times, however
+/// coarse the clock the file system stamps files from. It writes a probe
+/// beside `target` until the probe's modification time is later than both
+/// `target`'s and the probe's own first: that first probe follows every
+/// change to `target`, so a later one shows the clock has moved past them
+/// all, the change time included, which the standard library does not read
+/// on every platform. The probe is removed, and a clock that does not move
+/// within five seconds fails the test.
+#[cfg(test)]
+pub(crate) fn wait_until_writes_are_stamped_after(target: &Path) {
+    use std::time::{Duration, Instant};
+    let leaf = target
+        .file_name()
+        .expect("the target names a file")
+        .to_string_lossy();
+    let probe = target.with_file_name(format!(".{leaf}.clock-probe"));
+    let modified = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or_else(|error| panic!("the modification time of {}: {error}", path.display()))
+    };
+    let stamped = || {
+        std::fs::write(&probe, b"probe").expect("write the clock probe");
+        modified(&probe)
+    };
+    let since = modified(target).max(stamped());
+    let bound = Instant::now() + Duration::from_secs(5);
+    let moved = loop {
+        if stamped() > since {
+            break true;
+        }
+        if Instant::now() >= bound {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    std::fs::remove_file(&probe).expect("remove the clock probe");
+    assert!(
+        moved,
+        "the clock of the file system holding {} did not move past {since:?} within 5 s, so a \
+         write to it would not move its times",
+        target.display()
+    );
+}
+
 #[cfg(test)]
 #[path = "workspace_rebuild_skip_tests.rs"]
 mod rebuild_skip_tests;
@@ -15013,7 +15060,7 @@ mod reported_write_tests {
 /// sync, read at the durability seam) runs there alone.
 #[cfg(test)]
 mod look_tests {
-    use super::reported_create_tests::workspace;
+    use super::reported_create_tests::{entries, workspace};
     #[cfg(unix)]
     use super::reported_write_tests::{node, watch};
     use super::*;
@@ -15122,7 +15169,8 @@ mod look_tests {
     }
 
     /// A write to the file between the look's two stats, after every byte
-    /// was read, is no look.
+    /// was read, is no look. The write waits for the file system's clock to
+    /// pass the file's times, so it moves them however coarse that clock.
     #[test]
     fn a_look_whose_file_is_written_between_its_stats_is_no_look() {
         let (_cfg, root, workspace) = workspace();
@@ -15133,6 +15181,7 @@ mod look_tests {
             let wrote = Arc::clone(&wrote);
             move || {
                 use std::io::Write as _;
+                wait_until_writes_are_stamped_after(&file);
                 let mut same_length = std::fs::OpenOptions::new().write(true).open(&file)?;
                 same_length.write_all(b"BEFORE")?;
                 wrote.store(true, Ordering::SeqCst);
@@ -15147,7 +15196,9 @@ mod look_tests {
     /// A write of the same length between the look's two stats, after every
     /// byte was read, with the file's modification time put back, is no
     /// look: the change time the look compares is the one taken before its
-    /// first byte was read, on every platform.
+    /// first byte was read, on every platform. The write waits for the file
+    /// system's clock to pass the file's times, so it moves the change time
+    /// however coarse that clock.
     #[test]
     fn a_look_whose_file_is_rewritten_with_its_time_put_back_is_no_look() {
         let (_cfg, root, workspace) = workspace();
@@ -15159,6 +15210,7 @@ mod look_tests {
             let (file, wrote) = (file.clone(), Arc::clone(&wrote));
             move || {
                 use std::io::Write as _;
+                wait_until_writes_are_stamped_after(&file);
                 let mut same_length = std::fs::OpenOptions::new().write(true).open(&file)?;
                 same_length.write_all(b"BEFORE")?;
                 same_length.set_modified(modified)?;
@@ -15177,6 +15229,59 @@ mod look_tests {
             "the length and the modification time are put back"
         );
         assert!(matches!(look, Look::NoLook(_)), "{look:?}");
+    }
+
+    /// Once the wait for the file system's clock returns, a file written is
+    /// stamped later than the target, in its modification time and, where
+    /// the standard library reads one, its change time, and no probe is
+    /// left: for a target just written, one whose modification time is set
+    /// back, and one whose modification time is ahead of the clock, as a
+    /// clock that ticks coarser than the test leaves a file it just stamped.
+    #[test]
+    fn a_file_written_once_the_clock_wait_returns_is_stamped_later_than_its_target() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let root = tempfile::tempdir().unwrap();
+        let (target, written) = (root.path().join("a.md"), root.path().join("b.md"));
+        for case in ["just written", "set back", "ahead of the clock"] {
+            std::fs::write(&target, "before").unwrap();
+            let set = match case {
+                "set back" => Some(UNIX_EPOCH + Duration::from_secs(946_684_800)),
+                "ahead of the clock" => Some(SystemTime::now() + Duration::from_millis(200)),
+                _ => None,
+            };
+            if let Some(set) = set {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&target)
+                    .unwrap()
+                    .set_modified(set)
+                    .unwrap();
+            }
+            let before = std::fs::metadata(&target).unwrap();
+
+            wait_until_writes_are_stamped_after(&target);
+            std::fs::write(&written, "after").unwrap();
+
+            let after = std::fs::metadata(&written).unwrap();
+            let (now, then) = (after.modified().unwrap(), before.modified().unwrap());
+            assert!(
+                now > then,
+                "{case}: modified at {now:?}, not after {then:?}"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let changed = |meta: &std::fs::Metadata| (meta.ctime(), meta.ctime_nsec());
+                let (now, then) = (changed(&after), changed(&before));
+                assert!(now > then, "{case}: changed at {now:?}, not after {then:?}");
+            }
+            assert_eq!(
+                entries(root.path()),
+                ["a.md", "b.md"],
+                "{case}: the probe is removed"
+            );
+            std::fs::remove_file(&written).unwrap();
+        }
     }
 
     /// A stat of the look's handle that fails with a transport errno is no

@@ -7165,26 +7165,33 @@ mod change_time_query_tests {
 
     /// Both change time queries of a look succeed and the file is rewritten
     /// between them at its length, its modification time put back: the
-    /// sample changed, and the look is no look.
+    /// sample changed, and the look is no look. The rewrite waits for the
+    /// file system's clock to pass the file's times, so it moves the change
+    /// time however coarse that clock.
     #[test]
     fn a_look_whose_change_time_moved_between_queries_that_succeed_is_no_look() {
         let (_root, fs, path) = rooted();
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         let ran = Arc::new(AtomicUsize::new(0));
+        let rewrote = Arc::new(AtomicUsize::new(0));
         let _first = look_hooks::before_first_change_time(&path, counted(&ran, || Ok(())));
         let _second = look_hooks::before_second_change_time(&path, counted(&ran, || Ok(())));
         let _rewrite = look_hooks::before_second_stat(&path, {
-            let path = path.clone();
+            let (path, rewrote) = (path.clone(), Arc::clone(&rewrote));
             move || {
                 use std::io::Write as _;
+                crate::workspace::wait_until_writes_are_stamped_after(&path);
                 let mut same_length = std::fs::OpenOptions::new().write(true).open(&path)?;
                 same_length.write_all(b"BEFORE")?;
-                same_length.set_modified(modified)
+                same_length.set_modified(modified)?;
+                rewrote.fetch_add(1, Ordering::SeqCst);
+                Ok(())
             }
         });
 
         let look = fs.look("a.md");
 
+        assert_eq!(rewrote.load(Ordering::SeqCst), 1, "the rewrite ran");
         assert_eq!(ran.load(Ordering::SeqCst), 2, "both queries ran");
         let now = std::fs::metadata(&path).unwrap();
         assert_eq!(
@@ -7252,7 +7259,9 @@ mod change_time_query_tests {
     /// Both change time queries of a chunked read succeed and the file is
     /// rewritten between them at its length, its modification time put
     /// back: the sample changed, and the read fails as one the file was
-    /// written during.
+    /// written during. The rewrite waits for the file system's clock to pass
+    /// the file's times, so it moves the change time however coarse that
+    /// clock.
     #[test]
     fn a_chunked_read_whose_change_time_moved_between_queries_that_succeed_fails() {
         let (_root, fs, path) = rooted();
@@ -7263,13 +7272,17 @@ mod change_time_query_tests {
         let _second =
             look_hooks::before_chunked_read_second_change_time(&path, counted(&ran, || Ok(())));
 
+        let mut rewrote = 0;
         let (read, events) = read_chunked(&fs, || {
             use std::io::Write as _;
+            crate::workspace::wait_until_writes_are_stamped_after(&path);
             let mut same_length = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
             same_length.write_all(b"BEFORE").unwrap();
             same_length.set_modified(modified).unwrap();
+            rewrote += 1;
         });
 
+        assert_eq!(rewrote, 1, "the rewrite ran");
         assert_eq!(ran.load(Ordering::SeqCst), 2, "both queries ran");
         let now = std::fs::metadata(&path).unwrap();
         assert_eq!(
