@@ -2416,6 +2416,7 @@ async fn recover_gateway<R: tauri::Runtime>(
 pub struct ResumeTicket {
     fabric: Option<u64>,
     suspend_epoch: u64,
+    captured_reload_id: u64,
 }
 
 /// Whether the current foreground recovery barrier completed. Gateway
@@ -2453,6 +2454,7 @@ pub fn suspend_mobile<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<()
         if let Some(fabric) = state.gateway_manager.fabric.get() {
             fabric.set_proxy_loopback_allowed(false);
         }
+        state.clear_non_parking_reload();
     }
     {
         let mut slots = state.recovery_now.lock().unwrap();
@@ -2481,6 +2483,7 @@ pub fn foreground_resume_ticket<R: tauri::Runtime>(
     let state = app
         .try_state::<Arc<crate::AppState>>()
         .ok_or("mobile state is unavailable")?;
+    let captured_reload_id = state.current_non_parking_reload_id();
     let suspend_epoch = state
         .suspend_epoch
         .load(std::sync::atomic::Ordering::Acquire);
@@ -2492,6 +2495,7 @@ pub fn foreground_resume_ticket<R: tauri::Runtime>(
     Ok(ResumeTicket {
         fabric,
         suspend_epoch,
+        captured_reload_id,
     })
 }
 
@@ -2504,7 +2508,33 @@ pub async fn complete_mobile_foreground_resume<R: tauri::Runtime>(
     let state = app
         .try_state::<Arc<crate::AppState>>()
         .ok_or("mobile state is unavailable")?;
-    state.clear_non_parking_reload();
+    let current = {
+        let _events = state.recovery_event_lock.lock().unwrap();
+        let matches_epoch = state
+            .suspend_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            == ticket.suspend_epoch;
+        let matches_fabric = state
+            .gateway_manager
+            .fabric
+            .get()
+            .zip(ticket.fabric)
+            .is_none_or(|(fabric, expected)| fabric.resume_ticket() == expected);
+        if matches_epoch && matches_fabric {
+            state.clear_non_parking_reload_for_operation(
+                ticket.suspend_epoch,
+                ticket.fabric,
+                Some(ticket.captured_reload_id),
+                None,
+            );
+            true
+        } else {
+            false
+        }
+    };
+    if !current {
+        return Ok(ResumeOutcome::Superseded);
+    }
     Ok(complete_foreground_resume_with_epoch(
         app,
         &state,
@@ -2611,7 +2641,30 @@ pub(crate) async fn mobile_recover_connection_internal<R: tauri::Runtime>(
             // Arm non-parking mode before inspecting active slots so joining an
             // already in-flight recovery or background retry keeps the mounted
             // editor unfrozen and unparked.
-            state.arm_non_parking_reload(entry_nav_ticket);
+            if !state.arm_non_parking_reload(entry_nav_ticket, entry_suspend_epoch, entry_ticket) {
+                if state
+                    .mobile_suspended
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err("mobile recovery is unavailable while the app is suspended".into());
+                }
+                if state
+                    .suspend_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != entry_suspend_epoch
+                    || state
+                        .gateway_manager
+                        .fabric
+                        .get()
+                        .map(|fabric| fabric.resume_ticket())
+                        != entry_ticket
+                {
+                    return Err(
+                        "mobile recovery was superseded by another background transition".into(),
+                    );
+                }
+                return Err("mobile recovery was superseded by page navigation".into());
+            }
         }
         slots.retain(|_, active| {
             if active.superseded.load(std::sync::atomic::Ordering::Acquire) {
@@ -2640,7 +2693,12 @@ pub(crate) async fn mobile_recover_connection_internal<R: tauri::Runtime>(
             active.answer.clone()
         } else {
             if park_on_failure {
-                state.clear_non_parking_reload();
+                state.clear_non_parking_reload_for_operation(
+                    entry_suspend_epoch,
+                    entry_ticket,
+                    None,
+                    Some(entry_nav_ticket),
+                );
             }
             if let RecoveryScope::Gateway {
                 id: gw_id,
@@ -3931,7 +3989,7 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
             );
         }
         state.cancel_listener_recovery();
-        state.clear_non_parking_reload();
+        state.clear_non_parking_reload_for_operation(active_suspend_epoch, epoch, None, None);
     } else {
         let _events = state.recovery_event_lock.lock().unwrap();
         if state
@@ -3956,7 +4014,7 @@ async fn complete_foreground_resume_inner<R: tauri::Runtime>(
             .mobile_suspended
             .store(false, std::sync::atomic::Ordering::Release);
         state.cancel_listener_recovery();
-        state.clear_non_parking_reload();
+        state.clear_non_parking_reload_for_operation(target_suspend_epoch, epoch, None, None);
     }
     emit_recovery_state(
         app,

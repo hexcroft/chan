@@ -516,12 +516,35 @@ pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
         if !still_pending {
             return;
         }
-        if let Some(platform) = state.platform.get() {
-            if let Err(error) = platform.stop_webview_loading("main") {
-                tracing::warn!(%error, "stopping retired pending WebView load failed");
+        match state
+            .platform()
+            .and_then(|platform| platform.stop_webview_loading("main"))
+        {
+            Ok(()) => {
+                crate::fail_pending_navigation(app, state, dispatch_id);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    dispatch_id,
+                    %error,
+                    "stopping retired pending WebView load failed; retaining pending ownership"
+                );
+                let departure_tx = {
+                    let mut nav = state
+                        .navigation_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    nav.pending.as_mut().and_then(|pending| {
+                        (pending.dispatch_id == dispatch_id)
+                            .then(|| pending.departure_tx.take())
+                            .flatten()
+                    })
+                };
+                if let Some(tx) = departure_tx {
+                    let _ = tx.send(false);
+                }
             }
         }
-        crate::fail_pending_navigation(app, state, dispatch_id);
     };
 
     if pending_matches && !committed_matches {
@@ -578,12 +601,21 @@ pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
                     .is_some_and(|pending| pending.dispatch_id == dispatch_id)
             };
             if still_pending {
-                if let Some(platform) = state.platform.get() {
-                    if let Err(error) = platform.stop_webview_loading("main") {
-                        tracing::warn!(%error, "stopping retired pending WebView load failed");
+                match state
+                    .platform()
+                    .and_then(|platform| platform.stop_webview_loading("main"))
+                {
+                    Ok(()) => {
+                        crate::fail_pending_navigation(app, state, dispatch_id);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            dispatch_id,
+                            %error,
+                            "stopping retired pending WebView load failed; retaining pending ownership"
+                        );
                     }
                 }
-                crate::fail_pending_navigation(app, state, dispatch_id);
             }
         }
         let should_go_home = {

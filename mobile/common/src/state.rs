@@ -9,7 +9,7 @@
 //! updater state has no mobile counterpart (single webview, OS-owned
 //! lifecycle) and is not carried here.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -194,17 +194,92 @@ impl Default for CommittedDocumentState {
     }
 }
 
+const MAX_TRACKED_ANDROID_LOAD_FENCES: usize = 64;
+
+/// Active non-parking reload guard bound to the mounted document ticket and
+/// foreground lifecycle generation so a superseded foreground resume cannot
+/// strip reload protection from a newer editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NonParkingReloadState {
+    pub id: u64,
+    pub ticket: NavigationTicket,
+    pub suspend_epoch: u64,
+    pub fabric_ticket: Option<u64>,
+}
+
+/// Active `stop_webview_loading` attempt for an expiring dispatch so callbacks
+/// arriving synchronously during the stop call can be discarded on stop proof
+/// or reconciled when stop fails.
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingStopAttempt {
+    pub dispatch_id: u64,
+    pub associated_seq: Option<u64>,
+    pub observed_terminal_error: bool,
+    pub observed_commit: Option<(u64, url::Url)>,
+}
+
 /// Unified navigation state protected by `AppState::navigation_lock`.
 pub(crate) struct NavigationState {
     pub committed: CommittedDocumentState,
     pub pending: Option<PendingNavigationTicket>,
     pub android_active_load: Option<BufferedBootIpc>,
-    pub last_observed_android_load_seq: Option<u64>,
-    pub expired_android_seq_watermark: Option<u64>,
-    pub non_parking_reload: Option<NavigationTicket>,
+    pub fenced_android_load_seqs: VecDeque<u64>,
+    pub errored_android_load_seqs: VecDeque<u64>,
+    pub fenced_launcher_dispatch_markers: VecDeque<String>,
+    #[cfg(any(target_os = "ios", target_os = "android", test))]
+    pub stopping_dispatch: Option<PendingStopAttempt>,
+    pub non_parking_reload: Option<NonParkingReloadState>,
+    pub next_non_parking_reload_id: u64,
     pub navigation_epoch: u64,
     pub next_dispatch_id: u64,
     pub native_incarnation: u64,
+}
+
+impl NavigationState {
+    pub(crate) fn fence_android_load_seq(&mut self, seq: u64) {
+        if seq == 0 || self.fenced_android_load_seqs.contains(&seq) {
+            return;
+        }
+        if self.fenced_android_load_seqs.len() >= MAX_TRACKED_ANDROID_LOAD_FENCES {
+            self.fenced_android_load_seqs.pop_front();
+        }
+        self.fenced_android_load_seqs.push_back(seq);
+    }
+
+    pub(crate) fn is_android_seq_fenced(&self, seq: u64) -> bool {
+        self.fenced_android_load_seqs.contains(&seq)
+    }
+
+    pub(crate) fn record_errored_android_load_seq(&mut self, seq: u64) {
+        if seq == 0 || self.errored_android_load_seqs.contains(&seq) {
+            return;
+        }
+        if self.errored_android_load_seqs.len() >= MAX_TRACKED_ANDROID_LOAD_FENCES {
+            self.errored_android_load_seqs.pop_front();
+        }
+        self.errored_android_load_seqs.push_back(seq);
+    }
+
+    pub(crate) fn is_android_seq_errored(&self, seq: u64) -> bool {
+        self.errored_android_load_seqs.contains(&seq)
+    }
+
+    pub(crate) fn fence_launcher_dispatch_marker(&mut self, marker: String) {
+        if marker.is_empty() || self.fenced_launcher_dispatch_markers.contains(&marker) {
+            return;
+        }
+        if self.fenced_launcher_dispatch_markers.len() >= MAX_TRACKED_ANDROID_LOAD_FENCES {
+            self.fenced_launcher_dispatch_markers.pop_front();
+        }
+        self.fenced_launcher_dispatch_markers.push_back(marker);
+    }
+
+    pub(crate) fn is_launcher_dispatch_marker_fenced(&self, marker: &str) -> bool {
+        self.fenced_launcher_dispatch_markers
+            .iter()
+            .any(|existing| existing == marker)
+    }
 }
 
 impl Default for NavigationState {
@@ -213,9 +288,13 @@ impl Default for NavigationState {
             committed: CommittedDocumentState::default(),
             pending: None,
             android_active_load: None,
-            last_observed_android_load_seq: None,
-            expired_android_seq_watermark: None,
+            fenced_android_load_seqs: VecDeque::new(),
+            errored_android_load_seqs: VecDeque::new(),
+            fenced_launcher_dispatch_markers: VecDeque::new(),
+            #[cfg(any(target_os = "ios", target_os = "android", test))]
+            stopping_dispatch: None,
             non_parking_reload: None,
+            next_non_parking_reload_id: 0,
             navigation_epoch: 0,
             next_dispatch_id: 0,
             native_incarnation: 1,
@@ -651,31 +730,115 @@ impl AppState {
             && nav.navigation_epoch == ticket.navigation_epoch
     }
 
-    /// Arm non-parking listener recovery for the currently mounted page
-    /// identified by `ticket` so retries and joined recovery runs keep an
-    /// unfrozen editor mounted until a new navigation, foreground operation,
-    /// or successful listener proof supersedes it.
-    pub(crate) fn arm_non_parking_reload(&self, ticket: NavigationTicket) {
+    /// Arm non-parking listener recovery for the currently mounted page and
+    /// foreground lifecycle generation so retries and joined recovery runs keep
+    /// an unfrozen editor mounted until a new navigation, matching foreground
+    /// operation, or successful listener proof supersedes it.
+    pub(crate) fn arm_non_parking_reload(
+        &self,
+        ticket: NavigationTicket,
+        suspend_epoch: u64,
+        fabric_ticket: Option<u64>,
+    ) -> bool {
         let mut nav = lock_or_recover(&self.navigation_lock);
+        if self
+            .mobile_suspended
+            .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .suspend_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                != suspend_epoch
+            || self
+                .gateway_manager
+                .fabric
+                .get()
+                .map(|fabric| fabric.resume_ticket())
+                != fabric_ticket
+        {
+            return false;
+        }
         if nav.committed.committed_gen == ticket.page_generation
             && nav.navigation_epoch == ticket.navigation_epoch
         {
-            nav.non_parking_reload = Some(ticket);
+            nav.next_non_parking_reload_id = nav.next_non_parking_reload_id.saturating_add(1);
+            let id = nav.next_non_parking_reload_id;
+            nav.non_parking_reload = Some(NonParkingReloadState {
+                id,
+                ticket,
+                suspend_epoch,
+                fabric_ticket,
+            });
+            true
+        } else {
+            false
         }
     }
 
-    /// Clear any active reload non-parking mode.
+    /// Snapshot the latest monotonic non-parking reload guard identifier.
+    pub(crate) fn current_non_parking_reload_id(&self) -> u64 {
+        lock_or_recover(&self.navigation_lock).next_non_parking_reload_id
+    }
+
+    /// Clear any active reload non-parking mode unconditionally.
     pub(crate) fn clear_non_parking_reload(&self) {
         lock_or_recover(&self.navigation_lock).non_parking_reload = None;
     }
 
-    /// Whether a reload non-parking ticket still matches the currently
-    /// committed page generation and navigation epoch.
+    /// Atomically clear `non_parking_reload` only when it belongs to an older
+    /// or matching foreground operation, preserving protection armed by a newer
+    /// reload or newer foreground generation.
+    pub(crate) fn clear_non_parking_reload_for_operation(
+        &self,
+        expected_suspend_epoch: u64,
+        expected_fabric_ticket: Option<u64>,
+        max_reload_id: Option<u64>,
+        expected_nav_ticket: Option<NavigationTicket>,
+    ) {
+        let mut nav = lock_or_recover(&self.navigation_lock);
+        let Some(guard) = nav.non_parking_reload else {
+            return;
+        };
+        let current_suspend_epoch = self
+            .suspend_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let current_fabric_ticket = self
+            .gateway_manager
+            .fabric
+            .get()
+            .map(|fabric| fabric.resume_ticket());
+        let guard_is_stale = guard.ticket.page_generation != nav.committed.committed_gen
+            || guard.ticket.navigation_epoch != nav.navigation_epoch
+            || guard.suspend_epoch != current_suspend_epoch
+            || guard.fabric_ticket != current_fabric_ticket;
+        let matches_operation = guard.suspend_epoch == expected_suspend_epoch
+            && guard.fabric_ticket == expected_fabric_ticket
+            && max_reload_id.is_none_or(|max_id| guard.id <= max_id)
+            && expected_nav_ticket.is_none_or(|ticket| guard.ticket == ticket);
+        if guard_is_stale || matches_operation {
+            nav.non_parking_reload = None;
+        }
+    }
+
+    /// Whether a reload non-parking guard still matches the currently
+    /// committed page generation, navigation epoch, and foreground lifecycle.
     pub(crate) fn is_non_parking_reload_active(&self) -> bool {
         let nav = lock_or_recover(&self.navigation_lock);
-        nav.non_parking_reload.is_some_and(|ticket| {
-            ticket.page_generation == nav.committed.committed_gen
-                && ticket.navigation_epoch == nav.navigation_epoch
+        nav.non_parking_reload.is_some_and(|guard| {
+            guard.ticket.page_generation == nav.committed.committed_gen
+                && guard.ticket.navigation_epoch == nav.navigation_epoch
+                && !self
+                    .mobile_suspended
+                    .load(std::sync::atomic::Ordering::Acquire)
+                && self
+                    .suspend_epoch
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == guard.suspend_epoch
+                && self
+                    .gateway_manager
+                    .fabric
+                    .get()
+                    .map(|fabric| fabric.resume_ticket())
+                    == guard.fabric_ticket
         })
     }
 
@@ -757,9 +920,10 @@ impl AppState {
                 .is_some_and(|selected| selected.id == id)
     }
 
-    /// Remove and return the newest WireGuard selection matching `id` across
-    /// pending and committed state so `wireguard::stop_selected` can stop both
-    /// committed and in-flight navigations.
+    /// Remove and return all WireGuard selections matching `id` across pending
+    /// and committed state so `wireguard::stop_selected` can stop both
+    /// in-flight navigations and a surviving committed page if a pending reload
+    /// rolls back before the queued stop runs.
     ///
     /// Also revokes any matching pending navigation and clears matching
     /// committed `last_remote_origin` so a same-origin reload or organic commit
@@ -768,7 +932,7 @@ impl AppState {
     pub(crate) fn take_selected_wireguard_for(
         &self,
         id: &str,
-    ) -> Option<crate::wireguard::Selected> {
+    ) -> Option<crate::wireguard::TakenWireguardSelections> {
         let mut nav = lock_or_recover(&self.navigation_lock);
         let pending_match = nav.pending.as_mut().and_then(|pending| {
             if pending
@@ -793,8 +957,10 @@ impl AppState {
         } else {
             None
         };
-        let taken = pending_match.or(committed_match);
-        if let Some(ref selected) = taken {
+        if pending_match.is_none() && committed_match.is_none() {
+            return None;
+        }
+        for selected in pending_match.iter().chain(committed_match.iter()) {
             let revoked_origin = selected.origin().to_string();
             if let Some(pending) = nav.pending.as_mut() {
                 let targets_revoked = crate::navigation::http_origin(&pending.target_url)
@@ -818,15 +984,10 @@ impl AppState {
                 nav.committed.last_remote_origin = None;
             }
         }
-        taken
-    }
-
-    /// Origin of the currently pending navigation target, if any.
-    pub(crate) fn pending_target_origin(&self) -> Option<String> {
-        let nav = lock_or_recover(&self.navigation_lock);
-        nav.pending
-            .as_ref()
-            .and_then(|pending| crate::navigation::http_origin(&pending.target_url))
+        Some(crate::wireguard::TakenWireguardSelections {
+            pending: pending_match,
+            committed: committed_match,
+        })
     }
 
     /// Snapshot the committed `(exact_origin, devserver_id)` remote origin.

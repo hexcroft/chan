@@ -41,8 +41,10 @@ internal class NavigationGuard(
     @Volatile private var lastInterceptedUrl: String? = null
     @Volatile private var pendingUrlRedirect: String? = null
     // UI-thread-confined load history binding delayed commit/finish/error
-    // callbacks back to the exact load sequence that started their URL.
+    // callbacks back to the exact load sequence that started their URL, plus
+    // retired launcher dispatch markers so identical-marker retries fail closed.
     private val startedLoads = ArrayDeque<StartedLoad>(MAX_STARTED_LOADS)
+    private val retiredDispatchMarkers = ArrayDeque<String>(MAX_RETIRED_MARKERS)
 
     private data class StartedLoad(
         val seq: Long,
@@ -78,7 +80,15 @@ internal class NavigationGuard(
             if (startedLoads.size >= MAX_STARTED_LOADS) {
                 startedLoads.removeFirst()
             }
-            startedLoads.addLast(StartedLoad(seq = seq, key = normalizeUrlForMatch(url)))
+            val marker = dispatchMarker(url)
+            val markerRetired = marker != null && retiredDispatchMarkers.contains(marker)
+            startedLoads.addLast(
+                StartedLoad(
+                    seq = seq,
+                    key = normalizeUrlForMatch(url),
+                    errored = markerRetired,
+                ),
+            )
             onStarted(seq, url)
         }
         delegate.onPageStarted(view, url, favicon)
@@ -119,7 +129,10 @@ internal class NavigationGuard(
 
     internal fun recordMainFrameError(reqUrl: String?, errorCode: Int, forward: () -> Unit = {}) {
         val retrying = errorCode == ERROR_CONNECT && reqUrl != null && reqUrl != lastInterceptedUrl
-        val seq = resolveErrorSeq(reqUrl, markErrored = !retrying)
+        // Always retire the matching attempt immediately before forwarding so a
+        // synthetic finish of an errored attempt (including ERROR_CONNECT
+        // retries) can never forward completion proof.
+        val seq = resolveErrorSeq(reqUrl)
         forward()
         // Arm pendingUrlRedirect after forwarding so a synchronous intercept
         // triggered inside wry's onReceivedError mirrors RustWebViewClient.
@@ -159,38 +172,48 @@ internal class NavigationGuard(
         return if (match.errored) UNMATCHED_SEQ else match.seq
     }
 
-    private fun resolveErrorSeq(url: String?, markErrored: Boolean): Long {
-        if (url == null) return loadSeq
+    // Retire matching unfinished loads immediately on any main-frame error and
+    // reject null or unknown URLs instead of falling back to an unrelated live
+    // load sequence.
+    private fun resolveErrorSeq(url: String?): Long {
+        if (url == null) return UNMATCHED_SEQ
         val key = normalizeUrlForMatch(url)
         var latestUnfinished: StartedLoad? = null
         var unfinishedCount = 0
         for (entry in startedLoads) {
             if (!entry.finished && entry.key == key) {
+                entry.errored = true
                 latestUnfinished = entry
                 unfinishedCount++
             }
         }
-        if (unfinishedCount == 1 && latestUnfinished != null) {
-            if (markErrored) {
-                latestUnfinished.errored = true
-            }
-            return latestUnfinished.seq
-        }
-        if (unfinishedCount > 1) {
-            if (markErrored) {
-                startedLoads.firstOrNull { !it.finished && !it.errored && it.key == key }
-                    ?.let { it.errored = true }
-            }
+        if (unfinishedCount == 0 || latestUnfinished == null) {
             return UNMATCHED_SEQ
         }
-        val latestAny = startedLoads.lastOrNull { it.key == key }
-        if (latestAny != null) {
-            if (markErrored) {
-                latestAny.errored = true
+        dispatchMarker(url)?.let { retireDispatchMarker(it) }
+        return latestUnfinished.seq
+    }
+
+    private fun dispatchMarker(url: String): String? {
+        val withoutFragment = url.substringBefore('#')
+        val queryStart = withoutFragment.indexOf('?')
+        if (queryStart < 0) return null
+        val query = withoutFragment.substring(queryStart + 1)
+        for (part in query.split('&')) {
+            if (part.startsWith("chan_dispatch=")) {
+                val value = part.substring("chan_dispatch=".length)
+                if (value.isNotEmpty()) return value
             }
-            return latestAny.seq
         }
-        return loadSeq
+        return null
+    }
+
+    private fun retireDispatchMarker(marker: String) {
+        if (retiredDispatchMarkers.contains(marker)) return
+        if (retiredDispatchMarkers.size >= MAX_RETIRED_MARKERS) {
+            retiredDispatchMarkers.removeFirst()
+        }
+        retiredDispatchMarkers.addLast(marker)
     }
 
     // Compare URLs ignoring the fragment and the transient `t` bearer parameter
@@ -219,5 +242,6 @@ internal class NavigationGuard(
     companion object {
         internal const val UNMATCHED_SEQ: Long = 0L
         private const val MAX_STARTED_LOADS = 16
+        private const val MAX_RETIRED_MARKERS = 32
     }
 }

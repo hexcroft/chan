@@ -147,7 +147,7 @@ class NavigationGuardTest {
     }
 
     @Test
-    fun errorConnectRetryTracksPendingRedirectWithoutMarkingErrored() {
+    fun errorConnectRetryTracksPendingRedirectAndRetiresErroredAttempt() {
         val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
         // Initial allowed request sets lastInterceptedUrl to launcher.
         driver.load(launcher, main = true)
@@ -159,12 +159,15 @@ class NavigationGuardTest {
         assertTrue(
             driver.calls.contains("cb:error 1 $remote ${WebViewClient.ERROR_CONNECT} true"),
         )
+        assertTrue(driver.guard.hasPendingUrlRedirect())
         // A disallowed main-frame request answered with 204 never reaches wry
         // and must not clear pendingUrlRedirect or update lastInterceptedUrl.
         driver.load(wryPage, main = true)
+        assertTrue(driver.guard.hasPendingUrlRedirect())
         // First request passed to wry after retrying clears pendingUrlRedirect
         // without updating lastInterceptedUrl (still launcher).
         driver.load(launcher, main = false)
+        assertFalse(driver.guard.hasPendingUrlRedirect())
         // A second ERROR_CONNECT before remote is intercepted still reports retrying.
         driver.guard.recordMainFrameError(remote, WebViewClient.ERROR_CONNECT) {
             driver.calls += "wry-error-2"
@@ -177,17 +180,20 @@ class NavigationGuardTest {
         driver.load(launcher, main = false)
         driver.load(launcher, main = true)
         driver.load(remote, main = false)
-        // Retrying error never set lastErroredUrl, so a non-errored commit/finish succeeds.
+        // The errored attempt is retired immediately, so synthetic error-page
+        // commit/finish callbacks for seq 1 are suppressed.
         driver.guard.onPageCommitVisible(driver.page, remote)
         driver.guard.onPageFinished(driver.page, remote)
-        assertTrue(driver.calls.contains("cb:commit 1 $remote"))
-        assertTrue(driver.calls.contains("cb:finished 1 $remote"))
-        // Once lastInterceptedUrl equals remote, ERROR_CONNECT is no longer retrying.
+        assertFalse(driver.calls.any { it.startsWith("cb:commit ") })
+        assertFalse(driver.calls.any { it.startsWith("cb:finished ") })
+        // Once lastInterceptedUrl equals remote, ERROR_CONNECT on a new attempt
+        // is no longer retrying.
+        driver.guard.onPageStarted(driver.page, remote, null)
         driver.guard.recordMainFrameError(remote, WebViewClient.ERROR_CONNECT) {
             driver.calls += "wry-error-3"
         }
         assertTrue(
-            driver.calls.contains("cb:error 1 $remote ${WebViewClient.ERROR_CONNECT} false"),
+            driver.calls.contains("cb:error 2 $remote ${WebViewClient.ERROR_CONNECT} false"),
         )
     }
 
@@ -318,10 +324,140 @@ class NavigationGuardTest {
         // on remote rather than overwriting it with launcher.
         driver.load(launcher, main = true)
         assertFalse(driver.guard.hasPendingUrlRedirect())
+        driver.guard.onPageStarted(driver.page, launcher, null)
         driver.guard.recordMainFrameError(launcher, WebViewClient.ERROR_CONNECT)
         assertTrue(
-            driver.calls.contains("cb:error 1 $launcher ${WebViewClient.ERROR_CONNECT} true"),
+            driver.calls.contains("cb:error 2 $launcher ${WebViewClient.ERROR_CONNECT} true"),
         )
+    }
+
+    @Test
+    fun errorConnectFinishBeforeRetryStartSuppressesSyntheticAndIdenticalMarkerCompletions() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        val marked1 = "$launcher?t=tok&chan_dispatch=10"
+        val marked2 = "$launcher?t=tok&chan_dispatch=11"
+
+        // Order 1: start -> ERROR_CONNECT (retrying) -> synthetic finish -> retry start.
+        driver.guard.onPageStarted(driver.page, marked1, null)
+        driver.guard.recordMainFrameError(marked1, WebViewClient.ERROR_CONNECT) {
+            driver.calls += "wry-retry"
+        }
+        assertTrue(
+            driver.calls.contains("cb:error 1 $marked1 ${WebViewClient.ERROR_CONNECT} true"),
+        )
+        driver.guard.onPageFinished(driver.page, marked1)
+        assertFalse(
+            "synthetic finish of errored attempt must never emit cb:finished",
+            driver.calls.any { it.startsWith("cb:finished ") },
+        )
+
+        // Wry retries the identical marked URL: fail closed until a fresh dispatch.
+        driver.guard.onPageStarted(driver.page, marked1, null)
+        driver.guard.onPageCommitVisible(driver.page, marked1)
+        driver.guard.onPageFinished(driver.page, marked1)
+        assertFalse(
+            "identical-marker retry must not emit cb:commit",
+            driver.calls.any { it.startsWith("cb:commit ") },
+        )
+        assertFalse(
+            "identical-marker retry must not emit cb:finished",
+            driver.calls.any { it.startsWith("cb:finished ") },
+        )
+
+        // A fresh dispatch with a new chan_dispatch id proves completion cleanly.
+        driver.guard.onPageStarted(driver.page, marked2, null)
+        driver.guard.onPageCommitVisible(driver.page, marked2)
+        driver.guard.onPageFinished(driver.page, marked2)
+        assertTrue(driver.calls.contains("cb:commit 3 $marked2"))
+        assertTrue(driver.calls.contains("cb:finished 3 $marked2"))
+    }
+
+    @Test
+    fun errorConnectRetryStartBeforeFinishFailsClosedUntilFreshDispatch() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        val marked1 = "$launcher?t=tok&chan_dispatch=20"
+        val marked2 = "$launcher?t=tok&chan_dispatch=21"
+
+        // Order 2: start -> ERROR_CONNECT (retrying) -> retry start -> finish/commit/finish.
+        driver.guard.onPageStarted(driver.page, marked1, null)
+        driver.guard.recordMainFrameError(marked1, WebViewClient.ERROR_CONNECT) {
+            driver.calls += "wry-retry"
+        }
+        assertTrue(
+            driver.calls.contains("cb:error 1 $marked1 ${WebViewClient.ERROR_CONNECT} true"),
+        )
+        driver.guard.onPageStarted(driver.page, marked1, null)
+        driver.guard.onPageFinished(driver.page, marked1)
+        driver.guard.onPageCommitVisible(driver.page, marked1)
+        driver.guard.onPageFinished(driver.page, marked1)
+        assertFalse(
+            "ambiguous identical-marker retry must not emit cb:commit",
+            driver.calls.any { it.startsWith("cb:commit ") },
+        )
+        assertFalse(
+            "ambiguous identical-marker retry must not emit cb:finished",
+            driver.calls.any { it.startsWith("cb:finished ") },
+        )
+
+        // A terminal error for the retried URL still reports the latest matching seq.
+        driver.guard.recordMainFrameError(marked1, WebViewClient.ERROR_HOST_LOOKUP)
+        assertTrue(
+            driver.calls.contains("cb:error 2 $marked1 ${WebViewClient.ERROR_HOST_LOOKUP} false"),
+        )
+
+        // A fresh dispatch with a new chan_dispatch id proves completion cleanly.
+        driver.guard.onPageStarted(driver.page, marked2, null)
+        driver.guard.onPageCommitVisible(driver.page, marked2)
+        driver.guard.onPageFinished(driver.page, marked2)
+        assertTrue(driver.calls.contains("cb:commit 3 $marked2"))
+        assertTrue(driver.calls.contains("cb:finished 3 $marked2"))
+    }
+
+    @Test
+    fun unrelatedOrNullUrlErrorDoesNotTaintActiveLoadSequence() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        val marked = "$launcher?t=tok&chan_dispatch=30"
+
+        driver.guard.onPageStarted(driver.page, marked, null)
+        driver.guard.recordMainFrameError("https://unrelated.example/fail", WebViewClient.ERROR_TIMEOUT)
+        driver.guard.recordMainFrameError(null, WebViewClient.ERROR_CONNECT)
+        assertFalse(
+            "unknown or null URL error must not emit cb:error for an unrelated load",
+            driver.calls.any { it.startsWith("cb:error ") },
+        )
+
+        driver.guard.onPageCommitVisible(driver.page, marked)
+        driver.guard.onPageFinished(driver.page, marked)
+        assertTrue(driver.calls.contains("cb:commit 1 $marked"))
+        assertTrue(driver.calls.contains("cb:finished 1 $marked"))
+    }
+
+    @Test
+    fun unmarkedErrorConnectRetrySuppressesSyntheticFinishAndAmbiguousRetry() {
+        // Order 1 on unmarked URL: synthetic finish before retry start is suppressed,
+        // and once the errored attempt finished, a subsequent fresh load succeeds.
+        val order1 = Driver(recordCallbacks = true, provideRequestUrl = true)
+        order1.guard.onPageStarted(order1.page, remote, null)
+        order1.guard.recordMainFrameError(remote, WebViewClient.ERROR_CONNECT)
+        order1.guard.onPageFinished(order1.page, remote)
+        assertFalse(order1.calls.any { it.startsWith("cb:finished ") })
+        order1.guard.onPageStarted(order1.page, remote, null)
+        order1.guard.onPageCommitVisible(order1.page, remote)
+        order1.guard.onPageFinished(order1.page, remote)
+        assertTrue(order1.calls.contains("cb:commit 2 $remote"))
+        assertTrue(order1.calls.contains("cb:finished 2 $remote"))
+
+        // Order 2 on unmarked URL: retry start before failed attempt finishes is ambiguous
+        // and suppresses completion callbacks.
+        val order2 = Driver(recordCallbacks = true, provideRequestUrl = true)
+        order2.guard.onPageStarted(order2.page, remote, null)
+        order2.guard.recordMainFrameError(remote, WebViewClient.ERROR_CONNECT)
+        order2.guard.onPageStarted(order2.page, remote, null)
+        order2.guard.onPageFinished(order2.page, remote)
+        order2.guard.onPageCommitVisible(order2.page, remote)
+        order2.guard.onPageFinished(order2.page, remote)
+        assertFalse(order2.calls.any { it.startsWith("cb:commit ") })
+        assertFalse(order2.calls.any { it.startsWith("cb:finished ") })
     }
 
     private fun response() = WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(ByteArray(0)))

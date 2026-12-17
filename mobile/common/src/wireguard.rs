@@ -2552,35 +2552,121 @@ impl Selected {
         &self.origin
     }
 
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(crate) fn mark_committed(&mut self, committed_gen: u64) {
         self.committed_gen = Some(committed_gen);
     }
 
+    #[cfg(test)]
     fn can_stop(&self, state: &crate::AppState) -> bool {
-        let nav_matches = {
-            let nav = state
-                .navigation_lock
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
-            let no_selection = nav.committed.selected_wireguard.is_none()
-                && nav
-                    .pending
-                    .as_ref()
-                    .and_then(|pending| pending.target_selected_wireguard.as_ref())
-                    .is_none();
-            let binding_matches = if let Some(sel_gen) = self.committed_gen {
+        let taken = if self.committed_gen.is_some() {
+            TakenWireguardSelections {
+                pending: None,
+                committed: Some(self.clone()),
+            }
+        } else {
+            TakenWireguardSelections {
+                pending: Some(self.clone()),
+                committed: None,
+            }
+        };
+        taken.can_stop_inner(state, None, false)
+    }
+}
+
+/// Both retired WireGuard bindings (pending and committed) captured atomically
+/// by `take_selected_wireguard_for` so `stop_selected` still recognizes and
+/// evicts a surviving committed page if a same-origin reload rolls back before
+/// the queued UI stop runs, while sparing any genuine successor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TakenWireguardSelections {
+    pub(crate) pending: Option<Selected>,
+    pub(crate) committed: Option<Selected>,
+}
+
+impl TakenWireguardSelections {
+    fn should_stop(&self, state: &crate::AppState, window_url: Option<&url::Url>) -> bool {
+        self.can_stop_inner(state, window_url, true)
+    }
+
+    fn can_stop_inner(
+        &self,
+        state: &crate::AppState,
+        window_url: Option<&url::Url>,
+        require_origin: bool,
+    ) -> bool {
+        let pending_policy_moved = self
+            .pending
+            .as_ref()
+            .is_some_and(|sel| state.native_policy_generation(&sel.id) != sel.generation);
+        let committed_policy_moved = self
+            .committed
+            .as_ref()
+            .is_some_and(|sel| state.native_policy_generation(&sel.id) != sel.generation);
+        if !pending_policy_moved && !committed_policy_moved {
+            return false;
+        }
+        let window_origin = window_url.and_then(crate::navigation::http_origin);
+        let nav = state
+            .navigation_lock
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let no_selection = nav.committed.selected_wireguard.is_none()
+            && nav
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.target_selected_wireguard.as_ref())
+                .is_none();
+        if !no_selection {
+            return false;
+        }
+        // Spare any genuine unrevoked successor navigation in flight.
+        if let Some(pending) = nav.pending.as_ref() {
+            let is_our_pending = self
+                .pending
+                .as_ref()
+                .and_then(|sel| sel.dispatch_id)
+                .is_some_and(|dispatch_id| pending.dispatch_id == dispatch_id);
+            if !is_our_pending && !pending.target_revoked {
+                return false;
+            }
+        }
+        let committed_origin = nav
+            .committed
+            .url
+            .as_ref()
+            .and_then(crate::navigation::http_origin);
+        let pending_origin = nav
+            .pending
+            .as_ref()
+            .and_then(|pending| crate::navigation::http_origin(&pending.target_url));
+
+        let matches_binding = |sel: &Selected| -> bool {
+            if require_origin {
+                let origin_matches = window_origin.as_deref() == Some(sel.origin.as_str())
+                    || committed_origin.as_deref() == Some(sel.origin.as_str())
+                    || pending_origin.as_deref() == Some(sel.origin.as_str());
+                if !origin_matches {
+                    return false;
+                }
+            }
+            if let Some(sel_gen) = sel.committed_gen {
                 nav.committed.committed_gen == sel_gen
-            } else if let Some(sel_dispatch) = self.dispatch_id {
+            } else if let Some(sel_dispatch) = sel.dispatch_id {
                 nav.pending
                     .as_ref()
                     .is_some_and(|pending| pending.dispatch_id == sel_dispatch)
                     || nav.committed.last_committed_dispatch_id == Some(sel_dispatch)
             } else {
                 false
-            };
-            no_selection && binding_matches
+            }
         };
-        nav_matches && state.native_policy_generation(&self.id) != self.generation
+
+        (pending_policy_moved && self.pending.as_ref().is_some_and(matches_binding))
+            || (committed_policy_moved && self.committed.as_ref().is_some_and(matches_binding))
     }
 }
 
@@ -2612,12 +2698,9 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
     let (send, receive) = tokio::sync::oneshot::channel();
     let ui_closure = move || {
         let state = app_for_stop.state::<Arc<crate::AppState>>();
-        let matches_origin = window
-            .url()
-            .is_ok_and(|url| url.origin().ascii_serialization() == selected.origin)
-            || state.pending_target_origin().as_deref() == Some(selected.origin.as_str());
+        let window_url = window.url().ok();
         // A queued return home must not replace a successor's navigation.
-        if selected.can_stop(&state) && matches_origin {
+        if selected.should_stop(&state, window_url.as_ref()) {
             #[cfg(any(test, target_os = "ios", target_os = "android"))]
             if let Err(error) = state
                 .platform()
