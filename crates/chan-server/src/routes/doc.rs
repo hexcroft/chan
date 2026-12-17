@@ -484,9 +484,9 @@ enum Wrote {
 }
 
 /// Write one frame. While an answer is owed the write is bounded by that
-/// answer's instant, and the push's result, when it arrives meanwhile, is
-/// taken in at once: `written` counts the outbox frames already on the
-/// socket, this one not among them.
+/// answer's instant ([`bounded_send`]), and the push's result, when it
+/// arrives meanwhile, is taken in at once: `written` counts the outbox frames
+/// already on the socket, this one not among them.
 async fn write<S>(socket: &mut S, message: Message, owed: &mut Option<Owed>, written: u64) -> Wrote
 where
     S: Sink<Message, Error = axum::Error> + Unpin,
@@ -503,8 +503,12 @@ where
         let running = owed.as_ref().is_some_and(Owed::running);
         tokio::select! {
             biased;
-            sent = &mut send => {
-                return if sent.is_ok() { Wrote::Sent } else { Wrote::Gone };
+            sent = bounded_send(&mut send, by) => {
+                return match sent {
+                    Some(Ok(())) => Wrote::Sent,
+                    Some(Err(_)) => Wrote::Gone,
+                    None => Wrote::Expired,
+                };
             }
             joined = pushed(owed), if running => {
                 *owed = owed.take().and_then(|due| due.settle(joined, written));
@@ -512,6 +516,25 @@ where
             () = tokio::time::sleep_until(by) => return Wrote::Expired,
         }
     }
+}
+
+/// `send`, polled only while `by` has not passed, the instant looked at
+/// before every poll: past it, none, and the send is not polled again, so no
+/// frame is handed to the transport once the bound has passed, not even one
+/// whose transport turned ready at that same poll.
+fn bounded_send<F>(
+    send: &mut F,
+    by: Instant,
+) -> impl std::future::Future<Output = Option<F::Output>> + '_
+where
+    F: std::future::Future + Unpin,
+{
+    std::future::poll_fn(move |cx| {
+        if Instant::now() >= by {
+            return std::task::Poll::Ready(None);
+        }
+        std::pin::Pin::new(&mut *send).poll(cx).map(Some)
+    })
 }
 
 /// The socket of one document attachment, generic over its transport so a
@@ -591,8 +614,7 @@ async fn doc_ws<S>(
             // A refused push's answer, the error frame and the close, is
             // owed by the same bound; past it the socket is dropped.
             let message = refused.to_string();
-            let goodbye = error_close(&mut socket, &message, push_error_reason(refused));
-            let _ = tokio::time::timeout_at(*by, goodbye).await;
+            refuse_by(&mut socket, &message, push_error_reason(refused), *by).await;
             break;
         }
         let due = owed.as_ref().map(|owed| owed.by);
@@ -769,21 +791,47 @@ async fn error_close<S>(socket: &mut S, message: &str, reason: &'static str)
 where
     S: Sink<Message> + Unpin,
 {
+    for frame in goodbye(message, reason) {
+        let _ = socket.send(frame).await;
+    }
+}
+
+/// A refused push's answer, [`error_close`]'s two frames, each handed to the
+/// transport only while `by` has not passed ([`bounded_send`]): once it has,
+/// or a send fails, nothing more is sent.
+async fn refuse_by<S>(socket: &mut S, message: &str, reason: &'static str, by: Instant)
+where
+    S: Sink<Message> + Unpin,
+{
+    for frame in goodbye(message, reason) {
+        let mut send = socket.send(frame);
+        let sent = tokio::select! {
+            biased;
+            sent = bounded_send(&mut send, by) => sent,
+            () = tokio::time::sleep_until(by) => None,
+        };
+        if !matches!(sent, Some(Ok(()))) {
+            return;
+        }
+    }
+}
+
+/// The frames of the contract's loud goodbye: an `error` frame naming the
+/// reason, then a policy-violation close.
+fn goodbye(message: &str, reason: &'static str) -> [Message; 2] {
     let frame = ServerFrame::Error {
         message: message.to_string(),
         reason,
     };
-    let _ = socket
-        .send(Message::text(serde_json::to_string(&frame).unwrap_or_else(
-            |e| format!(r#"{{"type":"error","message":"serialize failed: {e}"}}"#),
-        )))
-        .await;
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
+    [
+        Message::text(serde_json::to_string(&frame).unwrap_or_else(|e| {
+            format!(r#"{{"type":"error","message":"serialize failed: {e}"}}"#)
+        })),
+        Message::Close(Some(CloseFrame {
             code: 1008,
             reason: reason.into(),
-        })))
-        .await;
+        })),
+    ]
 }
 
 #[cfg(test)]
@@ -1509,6 +1557,119 @@ mod tests {
                 ),
                 "(the opening, the socket waited before the push's task, what the transport \
                  saw, the socket ended, the stages reached in the store, the session's text)"
+            );
+        }
+
+        /// A push-ok owed by `by`, 200 ms from now, whose write is pending,
+        /// the transport taking nothing, then left unpolled until `late` past
+        /// the bound, when the transport is given credit: what the write
+        /// answers once polled again, whether its first poll was pending, and
+        /// what the transport took.
+        async fn write_given_credit_past_its_bound(late: Duration) -> (bool, Wrote, Vec<String>) {
+            let (_page, from_page) = mpsc::unbounded_channel();
+            let (told, mut seen) = mpsc::unbounded_channel();
+            let credit = Arc::new(Semaphore::new(0));
+            let mut pipe = Pipe::new(from_page, told, Arc::clone(&credit));
+            let by = Instant::now() + Duration::from_millis(200);
+            let mut owed = Some(Owed {
+                by,
+                answer: Answer::At(1),
+            });
+            let ok = Message::text(r#"{"type":"push-ok","version":1}"#);
+            let mut writing = Box::pin(write(&mut pipe, ok, &mut owed, 0));
+            let pending = futures::poll!(writing.as_mut()).is_pending();
+            tokio::time::sleep_until(by + late).await;
+            credit.add_permits(1);
+            let wrote = tokio::time::timeout(WAIT, writing)
+                .await
+                .expect("the write ends");
+            let took = std::iter::from_fn(|| seen.try_recv().ok())
+                .map(|seen| named(&seen))
+                .collect();
+            (pending, wrote, took)
+        }
+
+        /// A push-ok whose transport takes nothing until 40 ms past its
+        /// bound, the write not polled meanwhile: it is not handed to the
+        /// transport, and the write answers the bound's expiry.
+        #[tokio::test]
+        async fn a_frame_whose_transport_turns_ready_past_its_bound_is_not_sent() {
+            assert_eq!(
+                write_given_credit_past_its_bound(Duration::from_millis(40)).await,
+                (true, Wrote::Expired, vec![]),
+                "(the first poll pending, what the write answers, what the transport took)"
+            );
+        }
+
+        /// A push-ok whose transport turns ready at the very poll its bound
+        /// expires at: the bound wins, and nothing is sent.
+        #[tokio::test]
+        async fn a_frame_whose_transport_turns_ready_as_its_bound_expires_is_not_sent() {
+            assert_eq!(
+                write_given_credit_past_its_bound(Duration::ZERO).await,
+                (true, Wrote::Expired, vec![]),
+                "(the first poll pending, what the write answers, what the transport took)"
+            );
+        }
+
+        /// A refused push's answer whose transport has `credit` frames past
+        /// the snapshot, on a runtime of one thread the test holds past the
+        /// bound once the refusal's write waits, then gives two more frames
+        /// of credit: what the transport took after the push's read, and
+        /// whether the socket ended.
+        async fn refusal_given_credit_past_its_bound(credit: usize) -> (Vec<String>, bool) {
+            const SHORT: Duration = Duration::from_millis(200);
+            let (_cfg, _root, state) = note_state();
+            let (page, from_page) = mpsc::unbounded_channel();
+            let (told, seen) = mpsc::unbounded_channel();
+            let taking = Arc::new(Semaphore::new(1 + credit));
+            let pipe = Pipe::new(from_page, told, Arc::clone(&taking));
+            let query = DocQuery {
+                h: None,
+                path: "a.md".to_string(),
+                w: "win-1".to_string(),
+                version: None,
+                epoch: None,
+                root: None,
+                draft_id: None,
+            };
+            let workspace = state.try_workspace().expect("the state's workspace");
+            let ended = tokio::spawn(doc_ws(pipe, Arc::clone(&state), workspace, query, SHORT));
+            let mut route = Route { page, seen, ended };
+            let opened = route.next().await;
+            route.send(format!(
+                r#"{{"type":"push","version":0,"epoch":"{ANOTHER_EPOCH}","updates":{APPEND_X}}}"#
+            ));
+            let read_at = route.read().await.expect("the route reads the push");
+            // The refused push's answer is written and waits for credit.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // No task of this runtime runs until the bound has passed.
+            std::thread::sleep((read_at + SHORT + Duration::from_millis(100)) - Instant::now());
+            taking.add_permits(2);
+            let ended = tokio::time::timeout(WAIT, &mut route.ended).await.is_ok();
+            assert_eq!(opened, "snapshot", "the opening");
+            (route.rest(), ended)
+        }
+
+        /// A refused push's `error` frame whose transport turns ready only
+        /// past the bound is not sent, nor is its close.
+        #[tokio::test]
+        async fn a_refusals_error_frame_ready_only_past_its_bound_is_not_sent() {
+            assert_eq!(
+                refusal_given_credit_past_its_bound(0).await,
+                (vec![], true),
+                "(what the transport took after the push's read, the socket ended)"
+            );
+        }
+
+        /// A refused push's close whose transport turns ready only past the
+        /// bound, its `error` frame taken before it: the close is not sent.
+        #[tokio::test]
+        async fn a_refusals_close_ready_only_past_its_bound_is_not_sent() {
+            assert_eq!(
+                refusal_given_credit_past_its_bound(1).await,
+                (vec!["error".to_string()], true),
+                "(what the transport took after the push's read, the socket ended)"
             );
         }
 
