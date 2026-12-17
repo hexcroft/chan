@@ -14148,6 +14148,16 @@ mod tests {
         fabric.queue_proxy_probe_for_test(Err(std::io::ErrorKind::WouldBlock));
         fabric.queue_proxy_probe_for_test(Err(std::io::ErrorKind::WouldBlock));
 
+        let park_dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let count = Arc::clone(&park_dispatches);
+            *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+                count.fetch_add(1, Ordering::AcqRel);
+                job();
+                Ok(())
+            }));
+        }
+
         let mut preflight_rx = state.close_preflight.tap_preflight_events();
         let mut finalize_rx = state.close_preflight.tap_finalize_events();
         let (tap_tx, mut tap_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -14198,6 +14208,12 @@ mod tests {
         assert!(!state.is_computers_error_page());
         assert!(finalize_rx.try_recv().is_err());
         assert!(state.is_non_parking_reload_active());
+        assert_eq!(
+            park_dispatches.load(Ordering::Acquire),
+            0,
+            "non-parking reload retry failure must not schedule listener-failure parking"
+        );
+        *state.main_thread_dispatch_hook.lock().unwrap() = None;
 
         // A superseding user navigation clears non-parking reload mode cleanly.
         let _claim = state.claim_async_leave_ticket();
@@ -14243,6 +14259,16 @@ mod tests {
         let gate = Arc::new(tokio::sync::Notify::new());
         *state.recovery_gate.lock().unwrap() = Some(Arc::clone(&gate));
         fabric.queue_proxy_probe_for_test(Err(std::io::ErrorKind::WouldBlock));
+
+        let park_dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let count = Arc::clone(&park_dispatches);
+            *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+                count.fetch_add(1, Ordering::AcqRel);
+                job();
+                Ok(())
+            }));
+        }
 
         let inflight_task = tokio::spawn({
             let app_h = app.handle().clone();
@@ -14311,6 +14337,12 @@ mod tests {
         assert_ne!(main.url().unwrap(), computers_unavailable_url());
         assert_eq!(state.committed_url(), Some(remote_url));
         assert!(!state.is_computers_error_page());
+        assert_eq!(
+            park_dispatches.load(Ordering::Acquire),
+            0,
+            "joined non-parking reload failure must not schedule listener-failure parking"
+        );
+        *state.main_thread_dispatch_hook.lock().unwrap() = None;
         assert_eq!(
             state.recovery_runs.load(Ordering::Acquire),
             1,
@@ -15216,6 +15248,82 @@ mod tests {
         if let Some(job) = queued_stop.lock().unwrap().take() {
             job();
         }
+        assert!(same_page(&main.url().unwrap(), &home));
+    }
+
+    #[tokio::test]
+    async fn committed_only_organic_same_origin_commit_during_direct_retirement_is_rejected_and_sent_home(
+    ) {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let dev_id = "dev-direct-retire";
+        let origin = "https://direct-retire.example";
+        let conn = devserver::direct_conn(origin, "tok").unwrap();
+        let page1: url::Url = format!("{origin}/notes?w=w-1").parse().unwrap();
+        let page2: url::Url = format!("{origin}/notes?w=w-2").parse().unwrap();
+
+        state.devservers.set(dev_id.into(), conn.clone());
+        let main = runtime_capability::tests::window_at(&app, "main", page1.as_str());
+        close_preflight::stage_pending_navigation_core(
+            &state,
+            page1.clone(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin.into(), dev_id.into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let committed = close_preflight::apply_commit_navigation_core(&state, &page1, None);
+        assert!(committed.committed && !committed.off_list);
+        assert!(state.selected_wireguard_snapshot().is_none());
+        assert_eq!(
+            state.last_remote_origin_snapshot(),
+            Some((origin.into(), dev_id.into()))
+        );
+
+        // Hold leave_retired_connection's queued UI turn so an organic
+        // same-origin commit races in before the UI retirement closure runs.
+        type QueuedJob = Box<dyn FnOnce() + Send + 'static>;
+        let queued_retire: Arc<Mutex<Option<QueuedJob>>> = Arc::new(Mutex::new(None));
+        {
+            let slot = Arc::clone(&queued_retire);
+            *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+                *slot.lock().unwrap() = Some(job);
+                Ok(())
+            }));
+        }
+        state.devservers.remove(dev_id);
+        navigation::leave_retired_connection(app.handle(), &state, dev_id, Some(&conn));
+        *state.main_thread_dispatch_hook.lock().unwrap() = None;
+        assert!(
+            state.last_remote_origin_snapshot().is_none(),
+            "direct retirement must clear committed last_remote_origin immediately"
+        );
+
+        // Organic same-origin commit arriving before queued UI turn runs must
+        // be rejected as off_list and send main home.
+        let organic = close_preflight::apply_commit_navigation_core(&state, &page2, None);
+        assert!(
+            organic.committed && organic.off_list,
+            "organic same-origin commit during direct retirement must be off_list"
+        );
+        assert!(commit_navigation(app.handle(), &state, &page2, None));
+        assert!(same_page(&main.url().unwrap(), &home));
+
+        let retire_job = queued_retire
+            .lock()
+            .unwrap()
+            .take()
+            .expect("leave_retired_connection queued UI turn");
+        retire_job();
         assert!(same_page(&main.url().unwrap(), &home));
     }
 

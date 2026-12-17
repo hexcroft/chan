@@ -3427,9 +3427,24 @@ fn park_for_listener_failure<R: tauri::Runtime>(
     if let Some(state_arc) = app.try_state::<Arc<crate::AppState>>() {
         let state_for_ui = Arc::clone(state_arc.inner());
         let window_for_ui = window.clone();
-        if let Err(error) = app.run_on_main_thread(move || {
+        let ui_closure = move || {
             park_on_ui(&window_for_ui, &state_for_ui);
-        }) {
+        };
+        #[cfg(test)]
+        let scheduled = {
+            let hook = state.main_thread_dispatch_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(Box::new(ui_closure))
+            } else {
+                app.run_on_main_thread(ui_closure)
+                    .map_err(|err| err.to_string())
+            }
+        };
+        #[cfg(not(test))]
+        let scheduled = app
+            .run_on_main_thread(ui_closure)
+            .map_err(|err| err.to_string());
+        if let Err(error) = scheduled {
             tracing::warn!(%error, "scheduling listener-failure park on main thread failed");
             park_on_ui(&window, state);
         }
@@ -3538,17 +3553,16 @@ fn retry_listeners<R: tauri::Runtime>(
             if is_stale() {
                 break;
             }
-            let retry_park = !state.is_non_parking_reload_active();
             match restart_listeners_for_epoch_inner(
                 &app,
                 &state,
                 Some(expected_suspend_epoch),
-                retry_park,
+                true,
             )
             .await
             {
                 Ok(()) if !is_stale() => {
-                    let outcome = complete_foreground_resume_for_retry(
+                    let outcome = complete_foreground_resume_with_epoch(
                         &app,
                         &state,
                         ticket,
@@ -3627,34 +3641,6 @@ async fn complete_foreground_resume_with_epoch<R: tauri::Runtime>(
     ticket: Option<u64>,
     expected_suspend_epoch: Option<u64>,
 ) -> ResumeOutcome {
-    complete_foreground_resume_with_epoch_and_park(app, state, ticket, expected_suspend_epoch, true)
-        .await
-}
-
-async fn complete_foreground_resume_for_retry<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    state: &Arc<crate::AppState>,
-    ticket: Option<u64>,
-    expected_suspend_epoch: Option<u64>,
-) -> ResumeOutcome {
-    let park_on_failure = !state.is_non_parking_reload_active();
-    complete_foreground_resume_with_epoch_and_park(
-        app,
-        state,
-        ticket,
-        expected_suspend_epoch,
-        park_on_failure,
-    )
-    .await
-}
-
-async fn complete_foreground_resume_with_epoch_and_park<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    state: &Arc<crate::AppState>,
-    ticket: Option<u64>,
-    expected_suspend_epoch: Option<u64>,
-    park_on_failure: bool,
-) -> ResumeOutcome {
     match complete_foreground_resume_inner(
         app,
         state,
@@ -3663,7 +3649,7 @@ async fn complete_foreground_resume_with_epoch_and_park<R: tauri::Runtime>(
         &RecoveryScope::All,
         false,
         None,
-        park_on_failure,
+        true,
     )
     .await
     {

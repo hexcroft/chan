@@ -1686,9 +1686,9 @@ mod tests {
             "disconnected gate must emit RemoveWindow for stale WindowMinted: {rollback:?}"
         );
 
-        // Even after a replacement connection connects, a completion carrying
-        // the old connection id must still roll back rather than bind into the
-        // new connection.
+        // Even after a replacement connection connects and adds the same
+        // tmux window id, a completion carrying the old connection id must
+        // still roll back rather than bind into the new connection.
         gate.feed(&entry(), now, tmux);
         gate.feed(
             b"%begin 2 2 1\r\n%error 2 2 1\r\n%begin 2 3 1\r\n3.8\r\n%end 2 3 1\r\n",
@@ -1697,6 +1697,16 @@ mod tests {
         );
         let second_conn = gate.active_connection_id().expect("second connection");
         assert_ne!(first_conn, second_conn);
+        let added = gate.feed(b"%window-add @1\r\n", now, tmux);
+        assert!(
+            added.actions.iter().any(|action| matches!(
+                action,
+                Action::Work(TmuxWork::MintWindow { connection, key, .. })
+                    if *connection == second_conn && *key == WindowId(1)
+            )),
+            "second connection must request mint for @1: {:?}",
+            added.actions
+        );
         let stale_reconnect = gate.work_done(
             WorkDone::WindowMinted {
                 connection: first_conn,
@@ -1711,6 +1721,45 @@ mod tests {
                 Action::Work(TmuxWork::RemoveWindow { window_id }) if window_id == "w-stale-2"
             )),
             "new connection must roll back stale generation WindowMinted: {stale_reconnect:?}"
+        );
+        let second_window = gate
+            .connection()
+            .expect("second connection active")
+            .status()
+            .windows
+            .into_iter()
+            .find(|w| w.id == "@1")
+            .expect("second connection must keep @1");
+        assert_eq!(
+            second_window.chan_window, None,
+            "stale WindowMinted must not bind into second connection's @1"
+        );
+        let live_mint = gate.work_done(
+            WorkDone::WindowMinted {
+                connection: second_conn,
+                key: WindowId(1),
+                window_id: Some("w-live".into()),
+            },
+            now,
+        );
+        assert!(
+            !live_mint
+                .iter()
+                .any(|action| matches!(action, Action::Work(TmuxWork::RemoveWindow { .. }))),
+            "current connection WindowMinted must not roll back: {live_mint:?}"
+        );
+        let bound_window = gate
+            .connection()
+            .expect("second connection active")
+            .status()
+            .windows
+            .into_iter()
+            .find(|w| w.id == "@1")
+            .expect("second connection must keep @1");
+        assert_eq!(
+            bound_window.chan_window.as_deref(),
+            Some("w-live"),
+            "current connection WindowMinted must bind @1"
         );
     }
 
