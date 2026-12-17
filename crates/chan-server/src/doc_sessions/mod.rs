@@ -306,6 +306,9 @@ struct PushHooks {
     /// What the folds of pushes walked on the blocking pool, for the push to
     /// hand to its caller's thread ([`changes::add_walk_counts`]).
     walked: Mutex<changes::WalkCounts>,
+    /// Told where the next caller of [`DocSession::hold_slot`] is about to
+    /// wait for the slot.
+    parked: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 #[cfg(test)]
@@ -817,6 +820,15 @@ impl RecordSlot {
         self.in_flight || matches!(self.holds, Holds::Unsettled)
     }
 
+    /// Whether the store holds no record of this slot's session, as far as
+    /// the slot knows once a step left unsettled is taken
+    /// ([`Self::take_unsettled_step`]): a change that leaves the session
+    /// with nothing unwritten then takes no invalidation.
+    fn found_absent(&mut self) -> bool {
+        self.take_unsettled_step();
+        matches!(self.holds, Holds::Absent)
+    }
+
     /// Mark a push's step as issued, and answer the version the slot held
     /// before it. The step carries text that is not committed, so from here
     /// until its commit the store may hold that text and not the head: the
@@ -1067,6 +1079,75 @@ impl Plan {
                     removed,
                 }
             }
+        }
+    }
+}
+
+impl Ran {
+    /// What the operation a change commits on answered: a rebase's
+    /// publication, an invalidation's removal, or the empty record's
+    /// publication, which voids the old pair whatever its removal answers.
+    fn first(&self) -> &Outcome<()> {
+        match self {
+            Self::Rebase { outcome, .. } | Self::Remove(outcome) => outcome,
+            Self::Empty { published, .. } => published,
+        }
+    }
+}
+
+/// Test faults of a record step's blocking job, keyed by the store's root
+/// and the session's path so that tests running at once do not see each
+/// other's.
+#[cfg(test)]
+mod store_job_faults {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use chan_workspace::Workspace;
+
+    static PANIC_NEXT: Mutex<BTreeSet<(PathBuf, String)>> = Mutex::new(BTreeSet::new());
+
+    /// Make the next record step's job of `path` in `workspace` panic once
+    /// its I/O has run, as a job lost to a panic or a stopping runtime.
+    pub(super) fn panic_next(workspace: &Workspace, path: &str) {
+        PANIC_NEXT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((workspace.paths().editor_sessions.clone(), path.to_string()));
+    }
+
+    /// Whether the job of `path` in `workspace` is to panic, taking the fault.
+    pub(super) fn take(workspace: &Workspace, path: &str) -> bool {
+        PANIC_NEXT
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(workspace.paths().editor_sessions.clone(), path.to_string()))
+    }
+}
+
+/// What a record step came to, as a change that rests on it reads it.
+enum StepEnd {
+    /// `Done`. For an invalidation the old pair is void at the record's
+    /// name: its removal is `Done`, or the empty record's publication is,
+    /// and `removed` is what that record's own removal answered, which the
+    /// tick retries while it is owed.
+    Done { removed: Result<(), String> },
+    /// `NotDone`: nothing changed, and the pair still replays to what it
+    /// did.
+    NotDone(String),
+    /// Not known: the store may hold the step or not, or the blocking job
+    /// that owned the guard failed.
+    Unknown(String),
+}
+
+impl StepEnd {
+    /// The step's error, where its record's publication or removal is not
+    /// `Done`.
+    fn result(self) -> Result<(), String> {
+        match self {
+            Self::Done { removed } => removed,
+            Self::NotDone(error) | Self::Unknown(error) => Err(error),
         }
     }
 }
@@ -1931,6 +2012,29 @@ impl FoldKey {
     }
 }
 
+/// What a reload's pass over its session decided.
+enum Reload {
+    /// Commit, with the slot held, the change set that turns the text at
+    /// this version into the disk's (none where it already is that text).
+    Commit(Option<ChangeSetJson>, u64, SlotHeld),
+    /// Take the slot and decide again.
+    Slot,
+    /// Diff the text at this version off every lock, the slot let go.
+    Diff(u64, String),
+}
+
+/// What a disk fold's pass over its session decided.
+enum Fold {
+    /// Adopt the disk text with this change set (none where the text
+    /// already is the disk's), planned at this key, with the slot held.
+    Adopt(Option<ChangeSetJson>, FoldKey, SlotHeld),
+    /// Take the slot and decide again.
+    Slot,
+    /// Plan the fold off every lock from the session at this key, its text
+    /// and its dirty baseline, the slot let go.
+    Plan(FoldKey, String, Option<String>),
+}
+
 /// A disk fold computed off the state lock from the session at `key`.
 struct PreparedFold {
     key: FoldKey,
@@ -2067,6 +2171,11 @@ struct DocState {
     /// lock where a [`SlotHeld`] lets go, and read by the flusher's pass
     /// without the slot, which settles such a session on every tick.
     intent_outstanding: bool,
+    /// A read of the file that a removed session could not take, where an
+    /// observation would end its removal: the flusher's tick reconciles the
+    /// session again all the same (`reconcile_pending`). Cleared when a
+    /// reconcile of the session runs.
+    fold_owed: bool,
 }
 
 impl DocState {
@@ -2539,6 +2648,7 @@ impl DocSession {
                 move_mark: None,
                 overwrite_over: None,
                 intent_outstanding: false,
+                fold_owed: false,
             }),
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
@@ -2872,6 +2982,7 @@ impl DocSession {
                 move_mark: None,
                 overwrite_over: None,
                 intent_outstanding: false,
+                fold_owed: false,
             }),
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
@@ -2972,17 +3083,33 @@ impl DocSession {
         workspace: &Arc<Workspace>,
         recording: Recording,
     ) -> Result<(), String> {
-        let held = SlotHeld::new(
-            Arc::clone(&self.record_slot).lock_owned().await,
-            Arc::clone(self),
-        );
+        let held = self.hold_slot().await;
         self.step_and_clean(held, workspace, recording).await.1
     }
 
+    /// Wait for this session's record slot and hold it.
+    async fn hold_slot(self: &Arc<Self>) -> SlotHeld {
+        #[cfg(test)]
+        if let Some(parked) = self
+            .push_hooks
+            .parked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let _ = parked.send(());
+        }
+        SlotHeld::new(
+            Arc::clone(&self.record_slot).lock_owned().await,
+            Arc::clone(self),
+        )
+    }
+
     /// [`Self::step_held`] under `held`, then the removal of a journal the
-    /// slot owes: the record step as every caller but a push's repair runs
-    /// it once it has the guard. Gives the guard back with the step's result,
-    /// or none where a blocking job that owned it failed.
+    /// slot owes ([`Self::finish_held`]): the record step as every caller but
+    /// a push's repair runs it once it has the guard. Gives the guard back
+    /// with the step's result, or none where a blocking job that owned it
+    /// failed.
     async fn step_and_clean(
         self: &Arc<Self>,
         held: SlotHeld,
@@ -2990,15 +3117,75 @@ impl DocSession {
         recording: Recording,
     ) -> (Option<SlotHeld>, Result<(), String>) {
         let (held, stepped) = self.step_held(held, workspace, recording).await;
-        // `closed` is set under the slot: a closed session's path may be
-        // another session's by now, and its journal is not this one's.
         let held = match held {
-            Some(held) if held.slot.journal_owed() && !self.closed.load(Ordering::SeqCst) => {
-                self.remove_owed_journal(held, workspace).await
-            }
-            held => held,
+            Some(held) => self.finish_held(held, workspace).await,
+            None => None,
         };
         (held, stepped)
+    }
+
+    /// What ends a record step, or a change and the step it rests on, under
+    /// `held`: the removal of a journal the slot owes, unless the session is
+    /// closed. `closed` is set under the slot: a closed session's path may be
+    /// another session's by now, and its journal is not this one's. Gives the
+    /// guard back, or none where the removal's blocking job failed.
+    async fn finish_held(&self, held: SlotHeld, workspace: &Arc<Workspace>) -> Option<SlotHeld> {
+        if held.slot.journal_owed() && !self.closed.load(Ordering::SeqCst) {
+            return self.remove_owed_journal(held, workspace).await;
+        }
+        Some(held)
+    }
+
+    /// The invalidation a change that leaves this session with nothing
+    /// unwritten (clean or removed) takes under `held` before it commits,
+    /// whatever the state reads until then: none where the slot is absent,
+    /// which is `Done`; otherwise the record's removal, or, after a removal
+    /// that was issued and not seen `Done`, the empty record published then
+    /// removed ([`empty_record`]).
+    ///
+    /// The invalidation is the change's commit point. `Done`: the change
+    /// commits, and the journal's removal follows as cleanup. `NotDone`:
+    /// nothing changed, the pair still replays to the head, and the change
+    /// is not taken. `Unknown`: the change commits all the same and the slot
+    /// is unsettled, for the tick's repair: the next state has nothing
+    /// unwritten, so the text the session will serve is in the file whatever
+    /// the store holds, and the old head, which may be gone from the store,
+    /// must not be served again.
+    ///
+    /// A blocking job that failed (it panicked, or the runtime is stopping)
+    /// took the guard with it, its step left in flight: its outcome is not
+    /// known either. The slot is taken again, that step taken as unsettled
+    /// ([`RecordSlot::take_unsettled_step`]), and the answer is `Unknown`
+    /// with the new guard, so the change goes forward as on any `Unknown`,
+    /// decided again under the state lock as after any wait. Where the
+    /// runtime is stopping and the slot cannot be had, nothing more happens.
+    async fn invalidate_held(
+        self: &Arc<Self>,
+        mut held: SlotHeld,
+        workspace: &Arc<Workspace>,
+    ) -> (SlotHeld, StepEnd) {
+        if held.slot.found_absent() {
+            return (held, StepEnd::Done { removed: Ok(()) });
+        }
+        let plan = if held.slot.removal_issued {
+            Plan::Empty(Box::new(empty_record(&self.path)))
+        } else {
+            Plan::Remove
+        };
+        #[cfg(test)]
+        self.wait_at_record_gate().await;
+        match self.run_plan(held, workspace, plan).await {
+            (Some(held), end) => (held, end),
+            (None, end) => {
+                let mut held = self.hold_slot().await;
+                held.slot.take_unsettled_step();
+                let error = match end {
+                    StepEnd::Unknown(error) | StepEnd::NotDone(error) => error,
+                    StepEnd::Done { removed } => removed.err().unwrap_or_default(),
+                };
+                (held, StepEnd::Unknown(error))
+            }
+        }
     }
 
     /// The record step under `held`, a guard on this session's slot its
@@ -3025,21 +3212,25 @@ impl DocSession {
         #[cfg(test)]
         self.wait_at_record_gate().await;
         match plan {
-            Some(plan) => self.run_plan(held, workspace, plan).await,
+            Some(plan) => {
+                let (held, end) = self.run_plan(held, workspace, plan).await;
+                (held, end.result())
+            }
             None => (Some(held), Ok(())),
         }
     }
 
-    /// Run `plan`'s I/O in a blocking job that owns `held`, and settle the
-    /// slot from what the store answered. Gives the guard back with the
-    /// step's result, or none where the job failed, its guard gone with it
-    /// and `in_flight` still set.
+    /// Run `plan`, a record step's I/O, under `held` in a blocking job that
+    /// owns the guard, and settle the slot from what the store answered.
+    /// Gives the guard back with what the step came to, or none where the job
+    /// failed: the guard went with it, `in_flight` still set, and the step is
+    /// `Unknown`. A caller dropped meanwhile leaves the guard with the job.
     async fn run_plan(
         &self,
         mut held: SlotHeld,
         workspace: &Arc<Workspace>,
         plan: Plan,
-    ) -> (Option<SlotHeld>, Result<(), String>) {
+    ) -> (Option<SlotHeld>, StepEnd) {
         let before = held.slot.issue(&plan);
         #[cfg(test)]
         let store_gate = self
@@ -3058,6 +3249,10 @@ impl DocSession {
             if let Some(gate) = &store_gate {
                 gate.landed();
             }
+            #[cfg(test)]
+            if store_job_faults::take(&ws, &path) {
+                panic!("an injected failure of a record step's job");
+            }
             (held, ran)
         })
         .await;
@@ -3069,15 +3264,20 @@ impl DocSession {
             Err(error) => {
                 return (
                     None,
-                    Err(format!("document recovery write task failed: {error}")),
+                    StepEnd::Unknown(format!("document recovery write task failed: {error}")),
                 )
             }
         };
-        let stepped = held.slot.settle(ran, before);
-        match &stepped {
+        let end: fn(Result<(), String>) -> StepEnd = match ran.first() {
+            Outcome::Done(()) => |removed| StepEnd::Done { removed },
+            Outcome::NotDone(_) => |settled| StepEnd::NotDone(settled.err().unwrap_or_default()),
+            Outcome::Unknown(_) => |settled| StepEnd::Unknown(settled.err().unwrap_or_default()),
+        };
+        let settled = held.slot.settle(ran, before);
+        match &settled {
             // The record's name holds the committed state's record, or
-            // nothing, and any journal beside it is void: nothing of a
-            // push's step this session refused is left to load.
+            // nothing, and any journal beside it is void: nothing of a push's
+            // step this session refused is left to load.
             Ok(()) => recovery::unmark(workspace, &self.path),
             Err(error) => {
                 tracing::debug!(
@@ -3088,7 +3288,7 @@ impl DocSession {
                 );
             }
         }
-        (Some(held), stepped)
+        (Some(held), end(settled))
     }
 
     /// Make `intent` durable in this session's pair under `held`, before its
@@ -3134,7 +3334,10 @@ impl DocSession {
                 self.run_frame_step(held, workspace, step, fallback, Some(intent.clone()))
                     .await
             }
-            (None, Some(record)) => self.run_plan(held, workspace, Plan::Rebase(record)).await,
+            (None, Some(record)) => {
+                let (held, end) = self.run_plan(held, workspace, Plan::Rebase(record)).await;
+                (held, end.result())
+            }
             (None, None) => (
                 Some(held),
                 Err("the session holds no unwritten text to record an intent over".into()),
@@ -3427,8 +3630,8 @@ impl DocSession {
             .unwrap_or_else(|error| error.into_inner()) = Some(gate);
     }
 
-    /// Hold this session's next reload that resolves between its change of
-    /// the session and its record step.
+    /// Hold this session's next reload that resolves once it has committed,
+    /// while it still holds `io_lock`.
     #[cfg(test)]
     pub(crate) fn test_hold_after_resolve(&self, gate: RecordGate) {
         *self
@@ -3469,6 +3672,20 @@ impl DocSession {
             .between_updates
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(Box::new(hook));
+    }
+
+    /// Hear where the next caller of [`Self::hold_slot`] on this session is
+    /// about to wait for the slot: a change that commits under the slot has
+    /// parked there.
+    #[cfg(test)]
+    pub(crate) fn test_on_next_slot_wait(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (parked, told) = tokio::sync::oneshot::channel();
+        *self
+            .push_hooks
+            .parked
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(parked);
+        told
     }
 
     /// Hold this session's next push or whole-text write whose step is
@@ -4318,6 +4535,74 @@ impl DocSession {
         }
     }
 
+    /// Enter the conflict over the disk side `disk_version` at
+    /// `disk_mtime_ns` ([`Self::enter_conflict_locked`]) where `still` holds
+    /// of the session's state. An entry over the side the session already
+    /// holds moves that side's time and its pending observation alone:
+    /// bookkeeping, under the state lock alone. Any other entry is decided,
+    /// then the record slot is taken and the entry decided again from the
+    /// state found there (a push may have committed while it waited), then
+    /// committed and recorded by a rebase before the slot is let go
+    /// ([`Self::rebase_held`]): for a session that was clean, that record is
+    /// the first durable copy of its text, since its file holds something
+    /// else now.
+    async fn enter_conflict(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        disk_version: u64,
+        disk_mtime_ns: Option<i64>,
+        still: impl Fn(&DocState) -> bool,
+    ) {
+        {
+            let mut st = self.lock_state();
+            if !still(&st) {
+                return;
+            }
+            if Self::reenters(&st, disk_version) {
+                Self::enter_conflict_locked(&mut st, disk_version, disk_mtime_ns);
+                return;
+            }
+        }
+        let held = self.hold_slot().await;
+        {
+            let mut st = self.lock_state();
+            if self.closed.load(Ordering::SeqCst) || !still(&st) {
+                return;
+            }
+            Self::enter_conflict_locked(&mut st, disk_version, disk_mtime_ns);
+        }
+        self.rebase_held(held, workspace).await;
+    }
+
+    /// Whether entering the conflict over `disk_version` enters again the
+    /// one `st` holds, over that same side from the same baseline.
+    fn reenters(st: &DocState, disk_version: u64) -> bool {
+        matches!(
+            &st.session_state,
+            SessionState::Conflicted(conflict)
+                if conflict.baseline_version == st.baseline.content_hash
+                    && conflict.disk_version == disk_version
+        )
+    }
+
+    /// The rebase that a change leaving unwritten text, with only its
+    /// lifecycle or a conflict's side moved, takes under `held` after its
+    /// commit and before the slot is let go. One that is not `Done` stays
+    /// owed, its record due for the tick, and until a rebase is `Done` the
+    /// session is unrecorded where the store holds no pair at its head.
+    async fn rebase_held(self: &Arc<Self>, held: SlotHeld, workspace: &Arc<Workspace>) {
+        let (_, stepped) = self
+            .step_and_clean(held, workspace, Recording::Always)
+            .await;
+        if let Err(error) = stepped {
+            tracing::warn!(
+                path = %self.path,
+                %error,
+                "a document's record is not done; left for the tick"
+            );
+        }
+    }
+
     /// Fold clean external disk content into the session. Dirty
     /// divergence runs a deterministic three-way merge from the
     /// durable baseline.
@@ -4334,7 +4619,7 @@ impl DocSession {
     /// lock is held throughout, every attempt included: each attempt's job
     /// owns the guard while it runs off the state lock.
     ///
-    /// `disk_verbatim` says whether `disk_text` is byte-for-byte what the file
+    /// The read's text comes with whether it is byte-for-byte what the file
     /// holds. The reconciler normalizes at the read, so only the reader knows;
     /// a baseline stamped verbatim over LF-folded CRLF bytes makes the next CAS
     /// write compare an LF expectation against raw CRLF on disk, and that write
@@ -4346,30 +4631,47 @@ impl DocSession {
     /// no dirty text: where the session has turned dirty, as it can while an
     /// attempt diffs, the read is recorded as an observation instead, and a
     /// later reconcile merges it once it has held.
+    ///
+    /// An adoption, which leaves the session clean over the disk text,
+    /// commits under the record slot: decided as above, then the slot is
+    /// taken and the fold decided again from the state found there (a push
+    /// may have committed while it waited, and a plan that no longer matches
+    /// lets the slot go and is made again), then, unless the slot is absent,
+    /// the invalidation the clean state rests on, then the commit
+    /// ([`Self::invalidate_held`]). An adoption of equal content rests that
+    /// invalidation on bytes chan may not have written, so the read's look, the look
+    /// that read them, is synced first ([`sync_read`]). An invalidation
+    /// `NotDone`, or a sync that fails, takes no change: the read is kept as
+    /// a pending observation ([`Self::observe_untaken`]) and the next
+    /// reconcile plans again.
     async fn merge_disk(
-        &self,
-        disk_text: String,
-        stat: &FileStat,
-        disk_verbatim: bool,
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        read: FileRead,
         corroborated: bool,
         mut io: IoGuard,
     ) -> IoGuard {
-        let disk_text = normalize_lf(disk_text);
+        // A read with no text folds nothing: only a conflicted session takes
+        // such a read in, as its disk side.
+        let FileRead {
+            text: Some((disk_text, disk_verbatim)),
+            stat,
+            hash,
+            looked,
+        } = read
+        else {
+            return io;
+        };
+        let stat = &stat;
         let mut prepared: Option<PreparedFold> = None;
         let mut attempts = 0;
-        loop {
-            let (key, authority, dirty_baseline) = {
+        let mut held: Option<SlotHeld> = None;
+        let (changes, key, mut held) = loop {
+            let next = {
                 let mut st = self.lock_state();
                 let key = FoldKey::of(&st);
                 if key.dirty && !corroborated && disk_text != st.text {
-                    let hash = content_hash(&disk_text);
-                    if !matches!(
-                        st.session_state.content_observation(),
-                        Some((pending_hash, pending_mtime, _))
-                            if pending_hash == hash && pending_mtime == stat.mtime_ns
-                    ) {
-                        st.session_state.observe_content(hash, stat.mtime_ns);
-                    }
+                    Self::observe_untaken(&mut st, hash, stat.mtime_ns);
                     return io;
                 }
                 let dirty_baseline = key.dirty.then_some(st.baseline.content.as_str());
@@ -4385,18 +4687,108 @@ impl DocSession {
                     )),
                     _ => None,
                 };
-                if let Some(fold) = fold {
-                    self.commit_disk_fold(&mut st, disk_text, stat, disk_verbatim, fold);
+                match fold {
+                    Some(DiskFold::Adopt(changes)) => match held.take() {
+                        Some(held) => Fold::Adopt(changes, key, held),
+                        None => {
+                            prepared = Some(PreparedFold {
+                                key,
+                                fold: DiskFold::Adopt(changes),
+                            });
+                            Fold::Slot
+                        }
+                    },
+                    Some(fold) => {
+                        self.commit_disk_fold(&mut st, disk_text, stat, disk_verbatim, fold);
+                        return io;
+                    }
+                    None => Fold::Plan(key, st.text.clone(), dirty_baseline.map(str::to_owned)),
+                }
+            };
+            match next {
+                Fold::Adopt(changes, key, held) => break (changes, key, held),
+                Fold::Slot => held = Some(self.hold_slot().await),
+                Fold::Plan(key, authority, dirty_baseline) => {
+                    held = None;
+                    let (next, back) = self
+                        .fold_off_lock(key, authority, dirty_baseline, disk_text.clone(), io)
+                        .await;
+                    (prepared, io) = (next, back);
+                    attempts += 1;
+                }
+            }
+        };
+        if !held.slot.found_absent() {
+            let synced = match changes {
+                None => sync_read(looked).await,
+                Some(_) => Ok(()),
+            };
+            let ended = match synced {
+                Ok(()) => {
+                    let (back, ended) = self.invalidate_held(held, workspace).await;
+                    held = back;
+                    ended
+                }
+                Err(error) => StepEnd::NotDone(error),
+            };
+            match ended {
+                StepEnd::NotDone(error) => {
+                    tracing::debug!(
+                        path = %self.path,
+                        %error,
+                        "a disk adoption is not taken; its read is kept for the next reconcile"
+                    );
+                    Self::observe_untaken(&mut self.lock_state(), hash, stat.mtime_ns);
                     return io;
                 }
-                let dirty_baseline = dirty_baseline.map(str::to_owned);
-                (key, st.text.clone(), dirty_baseline)
-            };
-            let (next, back) = self
-                .fold_off_lock(key, authority, dirty_baseline, disk_text.clone(), io)
-                .await;
-            (prepared, io) = (next, back);
-            attempts += 1;
+                StepEnd::Unknown(error) => {
+                    tracing::debug!(
+                        path = %self.path,
+                        %error,
+                        "a disk adoption's record removal is not known; the tick repairs it"
+                    );
+                }
+                StepEnd::Done { .. } => {}
+            }
+        }
+        {
+            let mut st = self.lock_state();
+            // Every change of the text takes `io_lock` or the slot, both held
+            // since the decision; a text that moved all the same is no fold's
+            // to replace.
+            if FoldKey::of(&st) != key {
+                return io;
+            }
+            self.commit_disk_fold(
+                &mut st,
+                disk_text,
+                stat,
+                disk_verbatim,
+                DiskFold::Adopt(changes),
+            );
+            st.recovery_pending = false;
+        }
+        self.finish_held(held, workspace).await;
+        io
+    }
+
+    /// Keep a disk read of `hash` at `mtime_ns` that the session did not take
+    /// as its pending observation, so the tick's reconcile reads the file
+    /// again (`reconcile_pending`); one it already holds keeps its time. A
+    /// removed session stays removed, since an observation would end that: it
+    /// is marked as owing a fold (`fold_owed`), and the tick reconciles it
+    /// again all the same.
+    fn observe_untaken(st: &mut DocState, hash: u64, mtime_ns: Option<i64>) {
+        if matches!(st.session_state, SessionState::Removed) {
+            st.fold_owed = true;
+            return;
+        }
+        if !matches!(
+            st.session_state.content_observation(),
+            Some((pending_hash, pending_mtime, _))
+                if pending_hash == hash && pending_mtime == mtime_ns
+        ) {
+            st.session_state.observe_content(hash, mtime_ns);
         }
     }
 
@@ -4404,17 +4796,22 @@ impl DocSession {
     /// caller holds it, and let go after.
     #[cfg(test)]
     async fn merge_disk_now(
-        &self,
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
         disk_text: String,
         stat: &FileStat,
         disk_verbatim: bool,
         corroborated: bool,
     ) {
         let io = self.lock_io().await;
-        drop(
-            self.merge_disk(disk_text, stat, disk_verbatim, corroborated, io)
-                .await,
-        );
+        let disk_text = normalize_lf(disk_text);
+        let read = FileRead {
+            hash: content_hash(&disk_text),
+            text: Some((disk_text, disk_verbatim)),
+            stat: stat.clone(),
+            looked: None,
+        };
+        drop(self.merge_disk(workspace, read, corroborated, io).await);
     }
 
     fn commit_disk_fold(
@@ -4457,17 +4854,72 @@ impl DocSession {
         st.clear_flush_failures();
     }
 
-    /// The file vanished from disk. Forget the token, stop the flush
-    /// clock (a deliberate delete is never resurrected: the session takes
-    /// no edit until a file is back at the path, which folds it back in),
-    /// and tell every client.
-    fn mark_removed(&self) {
-        let mut st = self.lock_state();
-        if st.session_state.is_dirty() {
-            Self::enter_conflict_locked(&mut st, content_hash(REMOVED_DISK_MARKER), None);
+    /// The file vanished from disk, its absence corroborated. A session with
+    /// unwritten text enters the conflict over the removal
+    /// ([`Self::enter_conflict`]). A clean one is removed: forget the token,
+    /// stop the flush clock (a deliberate delete is never resurrected: the
+    /// session takes no edit until a file is back at the path, which folds
+    /// it back in), and tell every client. That leaves it with nothing
+    /// unwritten, so under the record slot, decided again from the state
+    /// found there, it takes its invalidation before it commits, unless the
+    /// slot is absent ([`Self::invalidate_held`]); `NotDone` takes no change
+    /// and leaves the absence observed for the next reconcile.
+    async fn mark_removed(self: &Arc<Self>, workspace: &Arc<Workspace>) {
+        let marker = content_hash(REMOVED_DISK_MARKER);
+        let unwritten = |st: &DocState| st.session_state.is_dirty();
+        let dirty = self.lock_state().session_state.is_dirty();
+        if dirty {
+            self.enter_conflict(workspace, marker, None, unwritten)
+                .await;
             return;
         }
-        Self::removed_locked(&mut st);
+        let held = self.hold_slot().await;
+        let dirty = {
+            let st = self.lock_state();
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            st.session_state.is_dirty()
+        };
+        if dirty {
+            // A push committed while this waited for the slot: its text
+            // enters the conflict over the removal.
+            drop(held);
+            self.enter_conflict(workspace, marker, None, unwritten)
+                .await;
+            return;
+        }
+        let (held, end) = self.invalidate_held(held, workspace).await;
+        match &end {
+            StepEnd::NotDone(error) => {
+                tracing::warn!(
+                    path = %self.path,
+                    %error,
+                    "a removal's record removal is not done; the removal is not taken"
+                );
+                return;
+            }
+            StepEnd::Unknown(error) => {
+                tracing::warn!(
+                    path = %self.path,
+                    %error,
+                    "a removal's record removal is not known; the tick repairs it"
+                );
+            }
+            StepEnd::Done { .. } => {}
+        }
+        {
+            let mut st = self.lock_state();
+            // Every change of the text takes `io_lock` or the slot, both held
+            // since the decision; text unwritten all the same is not the
+            // removal's to let go.
+            if st.session_state.is_dirty() {
+                return;
+            }
+            Self::removed_locked(&mut st);
+            st.recovery_pending = false;
+        }
+        self.finish_held(held, workspace).await;
     }
 
     /// The removal of a session that holds no text its file lacks: what
@@ -4501,10 +4953,18 @@ impl DocSession {
     /// (another window's push, or one a page sent after giving up on its
     /// request) makes it [`Resolution::Stale`], with nothing discarded.
     ///
-    /// A reload that resolves records the state it leaves (a clean or a
-    /// removed session's record removed) before it lets go of `io_lock`,
-    /// which the reaper must take: a session the reload left clean is never
-    /// reaped with the record of its conflict still in the store.
+    /// A reload that resolves takes, before it commits, the invalidation
+    /// its state rests on ([`Self::invalidate_held`]): it leaves the session
+    /// clean or removed, so the record goes first, unless the slot is absent.
+    /// It decides from a read of the file and the state as it finds them,
+    /// then takes the record slot, decides again from the state it finds
+    /// there (a push may have committed while it waited), takes the
+    /// invalidation and commits, all before it lets go of the slot and of
+    /// `io_lock`, which the reaper must take. Over a file it read, the read
+    /// is synced as read first ([`sync_read`]), since the pair is the only
+    /// other copy of what the file may hold. An invalidation `NotDone`, or a
+    /// sync that fails, refuses the reload with nothing changed; `Unknown`
+    /// commits all the same.
     pub(crate) async fn reload_from_disk(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
@@ -4513,14 +4973,31 @@ impl DocSession {
     ) -> Resolution {
         let io = self.lock_io().await;
         let (resolution, _io) = self.reload_locked(workspace, editors, chosen, io).await;
+        #[cfg(test)]
         if resolution == Resolution::Resolved {
-            #[cfg(test)]
             self.wait_at_resolve_gate().await;
-            if let Err(error) = self.persist_record(workspace).await {
-                tracing::warn!(error = %error, path = %self.path, "persist document recovery failed");
-            }
         }
         resolution
+    }
+
+    /// What refuses a reload of this session in `st`, before it takes
+    /// anything: frozen editors, a close that took the session (it takes and
+    /// writes nothing), or a text other than the one the person chose over.
+    fn reload_refusal(
+        &self,
+        st: &DocState,
+        editors: &Freezes,
+        chosen: &ChosenOver,
+    ) -> Option<Resolution> {
+        if editors.held() {
+            return Some(Resolution::Frozen);
+        }
+        if self.closed.load(Ordering::SeqCst) {
+            return Some(Resolution::Closed);
+        }
+        chosen
+            .passed_by(st.version, Some(self.epoch()))
+            .then_some(Resolution::Stale)
     }
 
     /// [`Self::reload_from_disk`] with the caller's `io_lock` guard `io`,
@@ -4534,13 +5011,13 @@ impl DocSession {
     ) -> (Resolution, IoGuard) {
         let ws = Arc::clone(workspace);
         let path = self.path.clone();
-        let read = tokio::task::spawn_blocking(move || ws.read_text_with_stat(&path)).await;
+        let read = tokio::task::spawn_blocking(move || read_disk(&ws, &path)).await;
         let Ok(read) = read else {
             return (Resolution::Failed, io);
         };
-        let (disk_text, disk_stat) = match read {
-            Ok(read) => read,
-            Err(_) => {
+        let (disk_text, disk_stat, looked) = match read {
+            DiskRead::Text { text, stat, looked } => (text, stat, looked),
+            DiskRead::NoLook | DiskRead::Failed(_) => {
                 let ws = Arc::clone(workspace);
                 let probe_path = self.path.clone();
                 // `try_exists`, not `exists`: an unreachable mount must not
@@ -4554,30 +5031,7 @@ impl DocSession {
                     // nothing safe to adopt.
                     return (Resolution::Failed, io);
                 }
-                let mut st = self.lock_state();
-                if editors.held() {
-                    return (Resolution::Frozen, io);
-                }
-                // A close took this session: it takes and writes nothing.
-                if self.closed.load(Ordering::SeqCst) {
-                    return (Resolution::Closed, io);
-                }
-                if chosen.passed_by(st.version, Some(self.epoch())) {
-                    return (Resolution::Stale, io);
-                }
-                let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
-                st.flushed_mtime_ns = None;
-                st.flushed_size = None;
-                st.write_budget = TEXT_WRITE_LIMIT;
-                st.set_session_state(SessionState::Removed);
-                st.flush_now = false;
-                st.clear_flush_failures();
-                if was_conflicted {
-                    let frame = ended_conflict_frame(None);
-                    st.fan(&frame);
-                }
-                st.fan(&serialize(&ServerFrame::Removed));
-                return (Resolution::Resolved, io);
+                return (self.reload_gone(workspace, editors, chosen).await, io);
             }
         };
         let disk_verbatim = !disk_text.contains('\r');
@@ -4585,54 +5039,166 @@ impl DocSession {
         // The update is diffed off the state lock and committed while the
         // authority is still the text it was diffed against; otherwise it is
         // diffed again, and after `OFF_LOCK_ATTEMPTS` lost races under the
-        // lock within the budget the lock allows.
+        // lock within the budget the lock allows. A diff is never made with
+        // the slot held: it lets the slot go first.
         let mut prepared: Option<Prepared> = None;
         let mut attempts = 0;
-        loop {
-            let (version, authority) = {
-                let mut st = self.lock_state();
-                if editors.held() {
-                    return (Resolution::Frozen, io);
+        let mut held: Option<SlotHeld> = None;
+        let (changes, version, held) = loop {
+            let next = {
+                let st = self.lock_state();
+                if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
+                    return (refused, io);
                 }
-                // A close took this session: it takes and writes nothing.
-                if self.closed.load(Ordering::SeqCst) {
-                    return (Resolution::Closed, io);
-                }
-                if chosen.passed_by(st.version, Some(self.epoch())) {
-                    return (Resolution::Stale, io);
-                }
-                if disk_text == st.text {
-                    self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, None);
-                    return (Resolution::Resolved, io);
-                }
-                let changes = match prepared.take() {
-                    Some(prepared) if prepared.version == st.version => Some(prepared.changes),
-                    _ if attempts == OFF_LOCK_ATTEMPTS => Some(synthetic_changes(
-                        &st.text,
-                        &disk_text,
-                        DISK_CLIENT,
-                        DiffBudget::UnderLock,
-                    )),
-                    _ => None,
+                let changes = if disk_text == st.text {
+                    Some(None)
+                } else {
+                    match prepared.take() {
+                        Some(prepared) if prepared.version == st.version => {
+                            Some(Some(prepared.changes))
+                        }
+                        _ if attempts == OFF_LOCK_ATTEMPTS => Some(Some(synthetic_changes(
+                            &st.text,
+                            &disk_text,
+                            DISK_CLIENT,
+                            DiffBudget::UnderLock,
+                        ))),
+                        _ => None,
+                    }
                 };
-                if let Some(changes) = changes {
-                    self.commit_reload_locked(
-                        &mut st,
-                        disk_text,
-                        &disk_stat,
-                        disk_verbatim,
-                        Some(changes),
-                    );
-                    return (Resolution::Resolved, io);
+                match changes {
+                    Some(changes) => match held.take() {
+                        Some(held) => Reload::Commit(changes, st.version, held),
+                        None => {
+                            prepared = changes.map(|changes| Prepared {
+                                version: st.version,
+                                changes,
+                            });
+                            Reload::Slot
+                        }
+                    },
+                    None => Reload::Diff(st.version, st.text.clone()),
                 }
-                (st.version, st.text.clone())
             };
-            let (next, back) = self
-                .diff_off_lock_held(version, authority, disk_text.clone(), io)
-                .await;
-            (prepared, io) = (next, back);
-            attempts += 1;
+            match next {
+                Reload::Commit(changes, version, held) => break (changes, version, held),
+                Reload::Slot => held = Some(self.hold_slot().await),
+                Reload::Diff(version, authority) => {
+                    held = None;
+                    let (next, back) = self
+                        .diff_off_lock_held(version, authority, disk_text.clone(), io)
+                        .await;
+                    (prepared, io) = (next, back);
+                    attempts += 1;
+                }
+            }
+        };
+        let mut held = held;
+        let mut end = StepEnd::Done { removed: Ok(()) };
+        if !held.slot.found_absent() {
+            if let Err(error) = sync_read(looked).await {
+                tracing::warn!(
+                    path = %self.path,
+                    %error,
+                    "a reload's read could not be synced; the reload is refused"
+                );
+                return (Resolution::Failed, io);
+            }
+            let (back, ended) = self.invalidate_held(held, workspace).await;
+            if let StepEnd::NotDone(error) = &ended {
+                tracing::warn!(
+                    path = %self.path,
+                    %error,
+                    "a reload's record removal is not done; the reload is refused"
+                );
+                return (Resolution::Failed, io);
+            }
+            (held, end) = (back, ended);
         }
+        {
+            let mut st = self.lock_state();
+            // Every change of the text takes `io_lock` or the slot, both held
+            // since the decision; a text that moved all the same was not the
+            // one chosen over, and the reload does not discard it.
+            if st.version != version {
+                return (Resolution::Stale, io);
+            }
+            self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, changes);
+            st.recovery_pending = false;
+        }
+        if let StepEnd::Unknown(error) = &end {
+            tracing::warn!(
+                path = %self.path,
+                %error,
+                "a reload's record removal is not known; the tick repairs it"
+            );
+        }
+        self.finish_held(held, workspace).await;
+        (Resolution::Resolved, io)
+    }
+
+    /// A reload over a file that is gone: the session turns removed, with no
+    /// conflict and no record. The invalidation needs no read of the file.
+    /// Decided before the slot and again under it, then the invalidation,
+    /// then the commit, as [`Self::reload_from_disk`] says.
+    async fn reload_gone(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        editors: &Freezes,
+        chosen: &ChosenOver,
+    ) -> Resolution {
+        if let Some(refused) = self.reload_refusal(&self.lock_state(), editors, chosen) {
+            return refused;
+        }
+        let held = self.hold_slot().await;
+        let version = {
+            let st = self.lock_state();
+            if let Some(refused) = self.reload_refusal(&st, editors, chosen) {
+                drop(st);
+                return refused;
+            }
+            st.version
+        };
+        let (held, end) = self.invalidate_held(held, workspace).await;
+        match &end {
+            StepEnd::NotDone(error) => {
+                tracing::warn!(
+                    path = %self.path,
+                    %error,
+                    "a reload's record removal is not done; the reload is refused"
+                );
+                return Resolution::Failed;
+            }
+            StepEnd::Unknown(error) => {
+                tracing::warn!(
+                    path = %self.path,
+                    %error,
+                    "a reload's record removal is not known; the tick repairs it"
+                );
+            }
+            StepEnd::Done { .. } => {}
+        }
+        {
+            let mut st = self.lock_state();
+            if st.version != version {
+                return Resolution::Stale;
+            }
+            let was_conflicted = matches!(st.session_state, SessionState::Conflicted(_));
+            st.flushed_mtime_ns = None;
+            st.flushed_size = None;
+            st.write_budget = TEXT_WRITE_LIMIT;
+            st.set_session_state(SessionState::Removed);
+            st.flush_now = false;
+            st.clear_flush_failures();
+            if was_conflicted {
+                let frame = ended_conflict_frame(None);
+                st.fan(&frame);
+            }
+            st.fan(&serialize(&ServerFrame::Removed));
+            st.recovery_pending = false;
+        }
+        self.finish_held(held, workspace).await;
+        Resolution::Resolved
     }
 
     /// The rest of a reload, under the state lock: log `changes`, which turn
@@ -7008,14 +7574,15 @@ impl DocRegistry {
     }
 
     /// Re-observe sessions holding an uncorroborated disk observation
-    /// (a pending fold or a pending removal). Runs on the flusher tick
+    /// (a pending fold or a pending removal), or a removed session owing a
+    /// fold it could not take (`fold_owed`). Runs on the flusher tick
     /// so a stable observation settles within roughly CORROBORATE_AFTER
     /// plus one tick, without the reconciler ever sleeping.
     pub async fn reconcile_pending(&self, workspace: &Arc<Workspace>) {
         for session in self.sessions_snapshot() {
             let pending = {
                 let st = session.lock_state();
-                st.session_state.has_observation()
+                st.session_state.has_observation() || st.fold_owed
             };
             if pending {
                 reconcile_session(&session, workspace).await;
@@ -7621,6 +8188,90 @@ pub(crate) async fn file_is_back(workspace: &Arc<Workspace>, path: &str) -> bool
     .unwrap_or(false)
 }
 
+/// A session's file as a reconcile or a reload reads it ([`read_disk`]).
+enum DiskRead {
+    /// The file's text and the stat of the handle it was read through, with
+    /// the look that read it, kept for the sync that a change leaving the
+    /// session clean over the file rests on ([`sync_read`]); none where the
+    /// look could not read it as text and a plain read could, which leaves
+    /// nothing to sync.
+    Text {
+        text: String,
+        stat: FileStat,
+        looked: Option<Box<chan_workspace::LookedFile>>,
+    },
+    /// The look found no file at the name, or had no look: the file changed
+    /// under it, or the mount did not answer.
+    NoLook,
+    /// The file cannot be read as text, with the plain read's error: the
+    /// one a conflict's marker of the file names, as an overwrite's look at
+    /// the file names it.
+    Failed(ChanError),
+}
+
+/// A read of a session's file, as a fold ([`DocSession::merge_disk`]) and a
+/// conflicted session's reconcile ([`reconcile_conflicted`]) take it in.
+struct FileRead {
+    /// The file's text, its line ends folded, and whether that is byte for
+    /// byte what the file holds; none for a file it could not read as text.
+    text: Option<(String, bool)>,
+    /// The stat the read had.
+    stat: FileStat,
+    /// What a conflict holds of the file as its disk side: the hash of its
+    /// text, or of the marker of a file it could not read.
+    hash: u64,
+    /// The look that read the text, for the sync that a change leaving the
+    /// session clean over the file rests on ([`sync_read`]); none where no
+    /// look read it.
+    looked: Option<Box<chan_workspace::LookedFile>>,
+}
+
+/// Read `path` in `ws` through a look ([`Workspace::look`]), whose handle
+/// is kept for a sync. Where the look reads bytes that are not UTF-8, or
+/// cannot read the file, a plain read gives the failure, whose words name
+/// the file's side in a conflict, or the text of a file past the look's
+/// bound. Blocking.
+fn read_disk(ws: &Workspace, path: &str) -> DiskRead {
+    match ws.look(path) {
+        Look::Present(looked) => {
+            if let Ok(text) = String::from_utf8(looked.bytes().to_vec()) {
+                let stat = looked.stat().clone();
+                return DiskRead::Text {
+                    text,
+                    stat,
+                    looked: Some(Box::new(looked)),
+                };
+            }
+        }
+        Look::Absent(_) | Look::NoLook(_) => return DiskRead::NoLook,
+        Look::CannotBeRead { .. } => {}
+    }
+    match ws.read_text_with_stat(path) {
+        Ok((text, stat)) => DiskRead::Text {
+            text,
+            stat,
+            looked: None,
+        },
+        Err(error) => DiskRead::Failed(error),
+    }
+}
+
+/// Prove that what `looked` read is on stable storage under its path
+/// ([`chan_workspace::LookedFile::sync_as_read`]), on the blocking pool:
+/// what a change that leaves its session clean over the file rests its
+/// invalidation on, since the bytes may be ones chan did not write and
+/// nobody has synced. A read with no look (`None`) proves nothing and is the
+/// error, as a sync or a check that fails is: the caller takes no change.
+/// Off Unix the sync does nothing and proves nothing.
+async fn sync_read(looked: Option<Box<chan_workspace::LookedFile>>) -> Result<(), String> {
+    let Some(looked) = looked else {
+        return Err("the file's text was not read through a look".to_string());
+    };
+    tokio::task::spawn_blocking(move || looked.sync_as_read().map_err(|error| error.to_string()))
+        .await
+        .unwrap_or_else(|error| Err(format!("the sync of a document's read failed: {error}")))
+}
+
 /// Bring one session in line with the disk: an unchanged token or a
 /// read matching the session's own recent disk content is our flush
 /// echo (adopt the token, keep the authority); equal content adopts
@@ -7654,6 +8305,7 @@ async fn reconcile_session_locked(
     if session.closed.load(Ordering::Relaxed) {
         return io;
     }
+    session.lock_state().fold_owed = false;
     let ws = Arc::clone(workspace);
     let stat_path = session.path.clone();
     let stat = match tokio::task::spawn_blocking(move || ws.stat(&stat_path)).await {
@@ -7669,49 +8321,51 @@ async fn reconcile_session_locked(
                 tokio::task::spawn_blocking(move || ws.try_exists(&probe_path).unwrap_or(true))
                     .await
                     .unwrap_or(true);
-            let mut st = session.lock_state();
-            if exists {
-                if st.session_state.removal_observation().is_some() {
-                    st.session_state.clear_observation();
+            let corroborated = {
+                let mut st = session.lock_state();
+                if exists {
+                    if st.session_state.removal_observation().is_some() {
+                        st.session_state.clear_observation();
+                    }
+                    st.session_state.clear_conflict_observation();
+                    return io;
                 }
-                st.session_state.clear_conflict_observation();
-                return io;
-            }
-            // Absence must corroborate: a non-atomic replace (FUSE
-            // rename as delete + create) vanishes the path for real
-            // milliseconds-to-seconds, and firing `removed` at the
-            // clients mid-typing tears down their session state.
-            if matches!(st.session_state, SessionState::Conflicted(_)) {
-                // A conflicted session corroborates absence through its
-                // own pending slot (observe_removal is a deliberate
-                // no-op there); once held, mark_removed's dirty path
-                // refreshes the retained side to the removal marker so
-                // resolve stops offering a ghost disk side.
-                let marker = content_hash(REMOVED_DISK_MARKER);
-                let held = matches!(
-                    st.session_state.conflict_observation(),
-                    Some((h, m, seen))
-                        if h == marker && m.is_none() && seen.elapsed() >= CORROBORATE_AFTER
-                );
-                let same = matches!(
-                    st.session_state.conflict_observation(),
-                    Some((h, m, _)) if h == marker && m.is_none()
-                );
-                if held {
-                    drop(st);
-                    session.mark_removed();
-                } else if !same {
-                    st.session_state.observe_conflict_content(marker, None);
+                // Absence must corroborate: a non-atomic replace (FUSE
+                // rename as delete + create) vanishes the path for real
+                // milliseconds-to-seconds, and firing `removed` at the
+                // clients mid-typing tears down their session state.
+                if matches!(st.session_state, SessionState::Conflicted(_)) {
+                    // A conflicted session corroborates absence through its
+                    // own pending slot (observe_removal is a deliberate
+                    // no-op there); once held, mark_removed's dirty path
+                    // refreshes the retained side to the removal marker so
+                    // resolve stops offering a ghost disk side.
+                    let marker = content_hash(REMOVED_DISK_MARKER);
+                    let held = matches!(
+                        st.session_state.conflict_observation(),
+                        Some((h, m, seen))
+                            if h == marker && m.is_none() && seen.elapsed() >= CORROBORATE_AFTER
+                    );
+                    let same = matches!(
+                        st.session_state.conflict_observation(),
+                        Some((h, m, _)) if h == marker && m.is_none()
+                    );
+                    if !held && !same {
+                        st.session_state.observe_conflict_content(marker, None);
+                    }
+                    held
+                } else {
+                    match st.session_state.removal_observation() {
+                        Some(first) => first.elapsed() >= CORROBORATE_AFTER,
+                        None => {
+                            st.session_state.observe_removal();
+                            false
+                        }
+                    }
                 }
-                return io;
-            }
-            match st.session_state.removal_observation() {
-                Some(first) if first.elapsed() >= CORROBORATE_AFTER => {
-                    drop(st);
-                    session.mark_removed();
-                }
-                Some(_) => {}
-                None => st.session_state.observe_removal(),
+            };
+            if corroborated {
+                session.mark_removed(workspace).await;
             }
             return io;
         }
@@ -7742,21 +8396,36 @@ async fn reconcile_session_locked(
     }
     let ws = Arc::clone(workspace);
     let read_path = session.path.clone();
-    let (disk_text, disk_stat) =
-        match tokio::task::spawn_blocking(move || ws.read_text_with_stat(&read_path)).await {
-            Ok(Ok(read)) => read,
-            Ok(Err(e)) => {
-                let mut st = session.lock_state();
-                if matches!(st.session_state, SessionState::Conflicted(_)) {
+    let (disk_text, disk_stat, looked) =
+        match tokio::task::spawn_blocking(move || read_disk(&ws, &read_path)).await {
+            Ok(DiskRead::Text { text, stat, looked }) => (text, stat, looked),
+            // The file went, or changed under the look, since the stat: the
+            // next event or tick reads it again.
+            Ok(DiskRead::NoLook) => return io,
+            Ok(DiskRead::Failed(e)) => {
+                let hash = unreadable_disk_hash(&stat, &e);
+                let state = {
+                    let st = session.lock_state();
+                    (
+                        matches!(st.session_state, SessionState::Conflicted(_)),
+                        matches!(st.session_state, SessionState::Removed),
+                    )
+                };
+                if state.0 {
                     // A file it cannot read as text is a disk side too, or
                     // no resolution could ever be asked of it. Its marker
                     // names its size, time and failure, so it is taken in
                     // as any change is, once it holds steady.
-                    let hash = unreadable_disk_hash(&stat, &e);
-                    reconcile_conflicted_locked(&mut st, None, &stat, hash);
+                    let read = FileRead {
+                        text: None,
+                        stat: stat.clone(),
+                        hash,
+                        looked: None,
+                    };
+                    reconcile_conflicted(session, workspace, read).await;
                     return io;
                 }
-                if matches!(st.session_state, SessionState::Removed) {
+                if state.1 {
                     // The session let its text go with its file. A file
                     // back at the path that it cannot read is not that
                     // text's, and a conflict over it would bring the text
@@ -7770,11 +8439,14 @@ async fn reconcile_session_locked(
                     path = %session.path,
                     "doc session reconcile read failed; entering conflict"
                 );
-                DocSession::enter_conflict_locked(
-                    &mut st,
-                    unreadable_disk_hash(&stat, &e),
-                    stat.mtime_ns,
-                );
+                session
+                    .enter_conflict(workspace, hash, stat.mtime_ns, |st| {
+                        !matches!(
+                            st.session_state,
+                            SessionState::Conflicted(_) | SessionState::Removed
+                        )
+                    })
+                    .await;
                 return io;
             }
             Err(_) => return io,
@@ -7785,17 +8457,22 @@ async fn reconcile_session_locked(
     // Every path that folds the disk text in leaves this block, and the
     // state lock with it, before the fold, saying whether the read has held;
     // the others return.
+    let conflicted = matches!(
+        session.lock_state().session_state,
+        SessionState::Conflicted(_)
+    );
+    if conflicted {
+        let read = FileRead {
+            text: Some((disk_text, disk_verbatim)),
+            stat: disk_stat,
+            hash,
+            looked,
+        };
+        reconcile_conflicted(session, workspace, read).await;
+        return io;
+    }
     let corroborated = 'fold: {
         let mut st = session.lock_state();
-        if matches!(st.session_state, SessionState::Conflicted(_)) {
-            reconcile_conflicted_locked(
-                &mut st,
-                Some((disk_text, disk_verbatim)),
-                &disk_stat,
-                hash,
-            );
-            return io;
-        }
         // A file back at a removed session's path is the person's (Save here,
         // a checkout), even when it holds the bytes of the session's last
         // flush: never an echo, so it folds the session back to clean below.
@@ -7887,36 +8564,56 @@ async fn reconcile_session_locked(
         false
     };
     session
-        .merge_disk(disk_text, &disk_stat, disk_verbatim, corroborated, io)
+        .merge_disk(
+            workspace,
+            FileRead {
+                text: Some((disk_text, disk_verbatim)),
+                stat: disk_stat,
+                hash,
+                looked,
+            },
+            corroborated,
+            io,
+        )
         .await
 }
 
-/// A conflicted session's reconcile: authority, baseline, and flushing
-/// stay frozen until the user resolves, but the RETAINED disk side must
-/// track the live disk or the resolve UI offers a ghost. Divergence
-/// from the retained capture corroborates exactly like the dirty-path
-/// fold-in; once corroborated, a disk that converged on the authority
-/// collapses the conflict to clean, a disk restored to the baseline
-/// collapses it to dirty (the flusher resumes), and anything else
-/// refreshes the retained side in place. The retained bytes at another
-/// time take that time at once. Every change of the retained side is
-/// fanned as a `conflict` frame naming its time.
-///
-/// `disk` is the file's text, its line ends folded, and whether that is
-/// byte for byte the file; `None` for a file it could not read as text,
-/// whose side `hash` names by the marker of its size, time and failure.
-/// Such a file is taken in as the retained side once it holds, as any other
-/// change is, and it holds neither side's text, so it never ends the
-/// conflict: an overwrite writes the session's text over it.
-fn reconcile_conflicted_locked(
+/// What a conflicted session's reconcile takes in from a read that has
+/// held, beyond what [`conflicted_read`] keeps under the state lock alone.
+enum ConflictedRead {
+    /// Nothing more: the read is the side the conflict holds, whose time it
+    /// took, or it has not held yet and is the pending observation.
+    Kept,
+    /// The file converged on the session's text: the conflict ends and the
+    /// session is clean over the file.
+    Converged,
+    /// The file is back at the baseline: the conflict ends and the session
+    /// is dirty again.
+    Restored,
+    /// Another side, which the conflict takes in as its retained side.
+    Moved,
+}
+
+/// The part of a conflicted session's reconcile of a read that changes
+/// nothing a step in flight was admitted under, done under the state lock
+/// alone, and what is left to take of the read. `disk` is the file's text,
+/// its line ends folded; `None` for a file it could not read as text, whose
+/// side `hash` names by the marker of its size, time and failure. The
+/// authority, the baseline and the flush stay frozen until the person
+/// resolves, but the retained side must track the live disk or the resolve
+/// offers a ghost: a read of the retained side at another time takes that
+/// time at once, its pages told; a read that differs is the pending
+/// observation until it has held for `CORROBORATE_AFTER`, as a dirty
+/// session's fold does, and only then is it taken in.
+fn conflicted_read(
     st: &mut DocState,
-    disk: Option<(String, bool)>,
+    disk: Option<&str>,
     disk_stat: &FileStat,
     hash: u64,
-) {
+) -> ConflictedRead {
     let retained = match &st.session_state {
         SessionState::Conflicted(conflict) => conflict.disk_version,
-        _ => return,
+        _ => return ConflictedRead::Kept,
     };
     if hash == retained {
         // Disk still holds the retained side. Adopt the fresh token
@@ -7927,7 +8624,7 @@ fn reconcile_conflicted_locked(
         // overwrite names the time its page was told, and one naming the
         // old time is refused for as long as the conflict stands.
         let SessionState::Conflicted(conflict) = &mut st.session_state else {
-            return;
+            return ConflictedRead::Kept;
         };
         conflict.pending = None;
         if conflict.disk_mtime_ns != disk_stat.mtime_ns {
@@ -7935,7 +8632,7 @@ fn reconcile_conflicted_locked(
             let frame = held_conflict_frame(conflict);
             st.fan(&frame);
         }
-        return;
+        return ConflictedRead::Kept;
     }
     let observation = st.session_state.conflict_observation();
     let same_observation = matches!(
@@ -7955,55 +8652,163 @@ fn reconcile_conflicted_locked(
             st.session_state
                 .observe_conflict_content(hash, disk_stat.mtime_ns);
         }
+        return ConflictedRead::Kept;
+    }
+    match disk {
+        // A file it could not read holds neither side's text, so it never
+        // ends the conflict: an overwrite writes the session's text over it.
+        None => ConflictedRead::Moved,
+        Some(disk_text) if disk_text == st.text => ConflictedRead::Converged,
+        Some(disk_text) if disk_text == st.baseline.content => ConflictedRead::Restored,
+        Some(_) => ConflictedRead::Moved,
+    }
+}
+
+/// A conflicted session's reconcile of a read of its file
+/// ([`conflicted_read`]): once the read has held, a file that converged on
+/// the session's text collapses the conflict to clean, one restored to the
+/// baseline collapses it to dirty (the flusher resumes), and anything else
+/// refreshes the retained side in place, each change of it fanned as a
+/// `conflict` frame naming its time.
+///
+/// Each of the three is decided under the state lock, then the record slot
+/// is taken and it is decided again from the state found there (a push may
+/// have committed while it waited, and a collapse to clean that no longer
+/// holds is another change), then committed and stepped before the slot is
+/// let go. The collapse to clean leaves nothing unwritten: unless the slot
+/// is absent its invalidation comes first ([`DocSession::invalidate_held`]),
+/// after the sync of the read it rests on (its look, [`sync_read`]), and a
+/// sync that fails or an invalidation `NotDone` takes no change, the read
+/// still pending for the next reconcile. The collapse to dirty and a new
+/// retained side are recorded by a rebase after the commit
+/// ([`DocSession::rebase_held`]).
+async fn reconcile_conflicted(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    read: FileRead,
+) {
+    let FileRead {
+        text: disk,
+        stat,
+        hash,
+        looked,
+    } = read;
+    let disk_stat = &stat;
+    let text = disk.as_ref().map(|(text, _)| text.as_str());
+    let first = conflicted_read(&mut session.lock_state(), text, disk_stat, hash);
+    if matches!(first, ConflictedRead::Kept) {
         return;
     }
-    let Some((disk_text, disk_verbatim)) = disk else {
-        DocSession::enter_conflict_locked(st, hash, disk_stat.mtime_ns);
+    let mut held = session.hold_slot().await;
+    let converged = {
+        let mut st = session.lock_state();
+        if session.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        match conflicted_read(&mut st, text, disk_stat, hash) {
+            ConflictedRead::Kept => return,
+            ConflictedRead::Restored => {
+                restored_locked(&mut st, hash, disk_stat);
+                None
+            }
+            ConflictedRead::Moved => {
+                DocSession::enter_conflict_locked(&mut st, hash, disk_stat.mtime_ns);
+                None
+            }
+            ConflictedRead::Converged => Some(st.version),
+        }
+    };
+    let Some(version) = converged else {
+        session.rebase_held(held, workspace).await;
         return;
     };
-    if disk_text == st.text {
-        // The external writer converged on the live authority: the
-        // divergence is gone and the conflict evaporates.
-        st.disk_echo.note_adopted(hash);
-        st.flushed_mtime_ns = disk_stat.mtime_ns;
-        st.flushed_size = disk_stat.mtime_ns.map(|_| disk_stat.size);
-        st.baseline = DurableBaseline {
-            content: disk_text,
-            content_hash: hash,
-            mtime_ns: disk_stat.mtime_ns,
-            authority_version: st.version,
-            verbatim: disk_verbatim,
+    if !held.slot.found_absent() {
+        if let Err(error) = sync_read(looked).await {
+            tracing::debug!(
+                path = %session.path,
+                %error,
+                "a conflict's collapse is not taken; its read stays pending"
+            );
+            return;
+        }
+        let (back, end) = session.invalidate_held(held, workspace).await;
+        match &end {
+            StepEnd::NotDone(error) => {
+                tracing::debug!(
+                    path = %session.path,
+                    %error,
+                    "a conflict's collapse is not taken; its read stays pending"
+                );
+                return;
+            }
+            StepEnd::Unknown(error) => {
+                tracing::debug!(
+                    path = %session.path,
+                    %error,
+                    "a conflict collapse's record removal is not known; the tick repairs it"
+                );
+            }
+            StepEnd::Done { .. } => {}
+        }
+        held = back;
+    }
+    {
+        let mut st = session.lock_state();
+        let Some((disk_text, disk_verbatim)) = disk else {
+            return;
         };
-        st.write_budget = semantic_write_budget(Some(disk_stat.size));
-        st.set_session_state(SessionState::Clean);
-        st.clear_flush_failures();
-        let frame = ended_conflict_frame(disk_stat.mtime_ns);
-        st.fan(&frame);
-        let frame = flush_frame(st);
-        st.fan(&frame);
-        return;
+        if st.version != version {
+            return;
+        }
+        converged_locked(&mut st, disk_text, disk_verbatim, disk_stat, hash);
+        st.recovery_pending = false;
     }
-    if disk_text == st.baseline.content {
-        // The external edit was undone: an ordinary dirty session
-        // again; the flusher resumes writing the authority under the
-        // observed token.
-        st.disk_echo.note_adopted(hash);
-        st.flushed_mtime_ns = disk_stat.mtime_ns;
-        st.flushed_size = disk_stat.mtime_ns.map(|_| disk_stat.size);
-        st.set_session_state(SessionState::Dirty {
-            since: Instant::now(),
-        });
-        st.flush_now = true;
-        st.clear_flush_failures();
-        let frame = ended_conflict_frame(disk_stat.mtime_ns);
-        st.fan(&frame);
-        return;
-    }
-    // Still divergent, but the disk moved on: refresh the retained
-    // side so a resolve adopts what is really there. Fans the conflict
-    // frame itself (the disk hash changed, so this is never a silent
-    // re-entry).
-    DocSession::enter_conflict_locked(st, hash, disk_stat.mtime_ns);
+    session.finish_held(held, workspace).await;
+}
+
+/// The end of a conflict whose file converged on the session's text: the
+/// divergence is gone, and the session is clean over the file, its text the
+/// baseline.
+fn converged_locked(
+    st: &mut DocState,
+    disk_text: String,
+    disk_verbatim: bool,
+    disk_stat: &FileStat,
+    hash: u64,
+) {
+    st.disk_echo.note_adopted(hash);
+    st.flushed_mtime_ns = disk_stat.mtime_ns;
+    st.flushed_size = disk_stat.mtime_ns.map(|_| disk_stat.size);
+    st.baseline = DurableBaseline {
+        content: disk_text,
+        content_hash: hash,
+        mtime_ns: disk_stat.mtime_ns,
+        authority_version: st.version,
+        verbatim: disk_verbatim,
+    };
+    st.write_budget = semantic_write_budget(Some(disk_stat.size));
+    st.set_session_state(SessionState::Clean);
+    st.clear_flush_failures();
+    let frame = ended_conflict_frame(disk_stat.mtime_ns);
+    st.fan(&frame);
+    let frame = flush_frame(st);
+    st.fan(&frame);
+}
+
+/// The end of a conflict whose file is back at the baseline: the external
+/// edit was undone, and the session is an ordinary dirty one again; the
+/// flusher resumes writing the authority under the observed token.
+fn restored_locked(st: &mut DocState, hash: u64, disk_stat: &FileStat) {
+    st.disk_echo.note_adopted(hash);
+    st.flushed_mtime_ns = disk_stat.mtime_ns;
+    st.flushed_size = disk_stat.mtime_ns.map(|_| disk_stat.size);
+    st.set_session_state(SessionState::Dirty {
+        since: Instant::now(),
+    });
+    st.flush_now = true;
+    st.clear_flush_failures();
+    let frame = ended_conflict_frame(disk_stat.mtime_ns);
+    st.fan(&frame);
 }
 
 /// What a session task found in the workspace cell without waiting for it.
@@ -9438,7 +10243,8 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         tokio::time::timeout(
             Duration::from_secs(60),
-            ha.session().merge_disk_now(disk, &stat, true, true),
+            ha.session()
+                .merge_disk_now(&fx.workspace, disk, &stat, true, true),
         )
         .await
         .expect("the fold settles");
@@ -9503,7 +10309,8 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         tokio::time::timeout(
             Duration::from_secs(60),
-            ha.session().merge_disk_now(disk, &stat, true, true),
+            ha.session()
+                .merge_disk_now(&fx.workspace, disk, &stat, true, true),
         )
         .await
         .expect("the fold settles");
@@ -9847,7 +10654,7 @@ mod tests {
         fx.external_write("a.md", &disk);
         let stat = fx.workspace.stat("a.md").unwrap();
         ha.session()
-            .merge_disk_now(disk.clone(), &stat, true, true)
+            .merge_disk_now(&fx.workspace, disk.clone(), &stat, true, true)
             .await;
         let st = ha.session().lock_state();
         let SessionState::Conflicted(conflict) = &st.session_state else {
@@ -9910,7 +10717,7 @@ mod tests {
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
         ha.session()
-            .merge_disk_now(disk.to_string(), &stat, true, true)
+            .merge_disk_now(&fx.workspace, disk.to_string(), &stat, true, true)
             .await;
 
         assert_eq!(
@@ -9984,7 +10791,7 @@ mod tests {
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
         ha.session()
-            .merge_disk_now(disk.to_string(), &stat, true, true)
+            .merge_disk_now(&fx.workspace, disk.to_string(), &stat, true, true)
             .await;
         {
             let st = ha.session().lock_state();
@@ -10034,7 +10841,7 @@ mod tests {
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
         ha.session()
-            .merge_disk_now(disk.to_string(), &stat, true, true)
+            .merge_disk_now(&fx.workspace, disk.to_string(), &stat, true, true)
             .await;
         assert!(matches!(
             ha.session().lock_state().session_state,
@@ -10298,7 +11105,7 @@ mod tests {
         fx.external_write("a.md", disk);
         let stat = fx.workspace.stat("a.md").unwrap();
         ha.session()
-            .merge_disk_now(disk.to_string(), &stat, true, true)
+            .merge_disk_now(&fx.workspace, disk.to_string(), &stat, true, true)
             .await;
         drain(&mut rx); // the conflict announcement
 
@@ -12101,7 +12908,13 @@ mod tests {
         fx.external_write("a.md", "alpha disk\nbeta\n");
         let stat = fx.workspace.stat("a.md").unwrap();
         session
-            .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .merge_disk_now(
+                &fx.workspace,
+                "alpha disk\nbeta\n".to_string(),
+                &stat,
+                true,
+                true,
+            )
             .await;
         session.persist_record(&fx.workspace).await.unwrap();
         assert!(
@@ -12156,17 +12969,15 @@ mod tests {
         ReloadToRemoved,
     }
 
-    /// Every change of a session's state records itself: a reload whose
-    /// caller is dropped (a cancelled request) while its record step waits
-    /// for the record lock leaves the session's record due, so the flusher's
-    /// next tick writes or removes it before the reaper may close the
-    /// session. Here that tick was writing the record of the state the
-    /// session held before the change; no record of a conflict the person
-    /// resolved is left for the next open to bring back. A flush, and so an
-    /// overwrite, takes the slot before it publishes and settles its record
-    /// under the hold in which it takes its write in, in a task its caller's
-    /// drop does not cancel, so no flush changes the session while its record
-    /// step waits for that lock.
+    /// No change of a session's state waits for its record step after it
+    /// changed the session: a reload takes the record slot before it changes
+    /// anything, so one whose caller is dropped (a cancelled request) while
+    /// the flusher's tick holds the slot leaves the session and its record as
+    /// they were, and the reaper leaves the session, which still holds text
+    /// its file lacks. A flush, and so an overwrite, takes the slot before it
+    /// publishes and settles its record under the hold in which it takes its
+    /// write in, in a task its caller's drop does not cancel, so no flush
+    /// changes the session while its record step waits for that lock.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_change_whose_record_step_is_cancelled_strands_no_record() {
         for change in [Change::ReloadToClean, Change::ReloadToRemoved] {
@@ -12177,7 +12988,13 @@ mod tests {
             fx.external_write("a.md", "alpha disk\nbeta\n");
             let stat = fx.workspace.stat("a.md").unwrap();
             session
-                .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
+                .merge_disk_now(
+                    &fx.workspace,
+                    "alpha disk\nbeta\n".to_string(),
+                    &stat,
+                    true,
+                    true,
+                )
                 .await;
             session.persist_record(&fx.workspace).await.unwrap();
             let before = record_on_disk(&fx, "a.md");
@@ -12204,8 +13021,8 @@ mod tests {
                 heard_within(entered).await,
                 "fixture: the tick's write was held"
             );
-            // ... while the change runs, and its caller is dropped once the
-            // change is in and its record step waits for that lock.
+            // ... while the reload runs, and its caller is dropped while it
+            // waits for that lock.
             let changing = async {
                 match change {
                     Change::ReloadToClean | Change::ReloadToRemoved => {
@@ -12219,7 +13036,9 @@ mod tests {
                     }
                 }
             };
-            let changed = tokio::time::timeout(Duration::from_secs(10), async {
+            // A reload takes the slot before it changes anything: dropped
+            // while the tick holds it, it has changed nothing.
+            let changed = tokio::time::timeout(Duration::from_millis(500), async {
                 tokio::pin!(changing);
                 loop {
                     tokio::select! {
@@ -12234,9 +13053,8 @@ mod tests {
             .await
             .ok();
             assert_eq!(
-                changed,
-                Some(true),
-                "fixture: {change:?} changed the session and waits at its record step"
+                changed, None,
+                "fixture: {change:?} waits for the slot with the session unchanged"
             );
             let _ = release.send(());
             assert!(
@@ -12252,19 +13070,19 @@ mod tests {
                     record_on_disk(&fx, "a.md"),
                     session.closed.load(Ordering::SeqCst)
                 ),
-                ("missing".to_string(), true),
-                "(the record, the session reaped) after {change:?} was cancelled at its record step"
+                (before, false),
+                "(the record, the session reaped) after {change:?} was cancelled waiting for \
+                 the slot"
             );
         }
     }
 
-    /// A reload that resolves records the state it leaves before it lets go
-    /// of `io_lock`, and the state it leaves says its record is due: a reap
-    /// pass between the reload's change of the session and its record step
-    /// leaves the session, and the record step removes the record of the
-    /// conflict it resolved.
+    /// A reload that resolves removes the record of the conflict it resolved
+    /// before it commits, and lets go of `io_lock` only after: a reap pass
+    /// while it still holds `io_lock` leaves the session, and one after it
+    /// reaps the session, whose record is gone.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reap_between_a_reloads_change_and_its_record_step_leaves_the_session() {
+    async fn a_reap_while_a_reload_holds_its_io_lock_leaves_the_session() {
         let fx = fixture(&[("a.md", "alpha\nbeta\n")]);
         let (handle, _frames) = attach(&fx, "a.md", "w1", None).await;
         let session = Arc::clone(handle.session());
@@ -12272,7 +13090,13 @@ mod tests {
         fx.external_write("a.md", "alpha disk\nbeta\n");
         let stat = fx.workspace.stat("a.md").unwrap();
         session
-            .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .merge_disk_now(
+                &fx.workspace,
+                "alpha disk\nbeta\n".to_string(),
+                &stat,
+                true,
+                true,
+            )
             .await;
         session.persist_record(&fx.workspace).await.unwrap();
         drop(handle);
@@ -12340,7 +13164,13 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         handle
             .session()
-            .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .merge_disk_now(
+                &fx.workspace,
+                "alpha disk\nbeta\n".to_string(),
+                &stat,
+                true,
+                true,
+            )
             .await;
         let session = Arc::clone(handle.session());
         drop(handle);
@@ -12383,7 +13213,13 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         handle
             .session()
-            .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .merge_disk_now(
+                &fx.workspace,
+                "alpha disk\nbeta\n".to_string(),
+                &stat,
+                true,
+                true,
+            )
             .await;
         let session = Arc::clone(handle.session());
         drop(handle);
@@ -12538,7 +13374,13 @@ mod tests {
         let stat = fx.workspace.stat("a.md").unwrap();
         handle
             .session()
-            .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
+            .merge_disk_now(
+                &fx.workspace,
+                "alpha disk\nbeta\n".to_string(),
+                &stat,
+                true,
+                true,
+            )
             .await;
         assert!(
             handle.session().conflict_baseline().is_some(),
@@ -15157,7 +15999,7 @@ mod tests {
         drain(&mut frames);
         // A session turns removed once its file is gone.
         std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
-        handle.session().mark_removed();
+        handle.session().mark_removed(&fx.workspace).await;
         drain(&mut frames);
 
         let (_fresh, mut fresh_frames) = attach(&fx, "a.md", "w2", None).await;
@@ -15190,7 +16032,7 @@ mod tests {
             st.last_flush_error = Some("disk full".into());
         }
         std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
-        handle.session().mark_removed();
+        handle.session().mark_removed(&fx.workspace).await;
         let (_late, mut late_frames) = attach(&fx, "a.md", "w2", None).await;
         assert_eq!(types(&drain(&mut late_frames)), vec!["snapshot", "removed"]);
     }
@@ -18731,7 +19573,8 @@ mod tests {
         /// A session of `a.md`, a file of over 2 MiB of [`KEPT`] lines, whose
         /// edit was recorded and written and whose invalidation then was
         /// `Unknown`, and whose file is then gone: removed, keeping its text,
-        /// its slot unsettled with no version and a removal issued.
+        /// the removal's own invalidation `Unknown` too, its slot unsettled
+        /// with no version and a removal issued.
         async fn removed_after_an_unknown_invalidation(
             fx: &Fixture,
         ) -> (DocAttachHandle, Arc<DocSession>) {
@@ -18759,7 +19602,10 @@ mod tests {
             drop(failing);
             assert_eq!(fired.load(Ordering::SeqCst), 1, "fixture: the hook fired");
             std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
-            session.mark_removed();
+            let (failing, fired) = fail_stage(fx, Stage::UnlinkDirSync, "v1/documents");
+            session.mark_removed(&fx.workspace).await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "fixture: the hook fired");
             {
                 let st = session.lock_state();
                 assert!(
@@ -19456,6 +20302,1539 @@ mod tests {
                     slot_line("recorded", "none", Some(1), false, false, false)
                 ),
                 "(the slot at the load, after the tick)"
+            );
+        }
+    }
+
+    // ---- every change of lifecycle, baseline and budget goes through the slot
+
+    mod census {
+        use super::pair_load::{fail_stage, journal_of, put_pair, record_of, StageHold, ID};
+        use super::record_slot::{pair_on_disk, seen, slot_line};
+        use super::*;
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+
+        const RECORD: &str = "v1/documents/a.md.json";
+        const JOURNAL: &str = "v1/documents/a.md.journal";
+        const DOCUMENTS: &str = "v1/documents";
+
+        /// How long any step of these tests may take.
+        const BOUND: Duration = Duration::from_secs(10);
+
+        /// Await `what` under [`BOUND`].
+        async fn bounded<T>(what: impl std::future::Future<Output = T>) -> T {
+            tokio::time::timeout(BOUND, what)
+                .await
+                .expect("the step ends within the bound")
+        }
+
+        /// Attach `path` in `fx` under [`BOUND`].
+        async fn attached(
+            fx: &Fixture,
+            path: &str,
+        ) -> (DocAttachHandle, mpsc::UnboundedReceiver<String>) {
+            bounded(attach(fx, path, "w1", None)).await
+        }
+
+        /// A session an attach built from a dirty pair of `path`, whose file
+        /// holds `hello`: the record's `hello?` over the baseline `hello` at
+        /// version 1, and a journal of one batch that makes `hello!`, version
+        /// 2. Its slot is recorded at the head over a foreign journal.
+        async fn over_a_pair(fx: &Fixture, path: &str) -> (DocAttachHandle, Arc<DocSession>) {
+            let record = record_of(
+                path,
+                "hello?",
+                "hello",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            let (journal, _) = journal_of(&record, &["hello!"]);
+            put_pair(fx, &record, Some(&journal));
+            let handle = bounded(fx.registry.attach(&fx.workspace, path, "w1", None))
+                .await
+                .expect("the pair attaches");
+            let session = Arc::clone(handle.session());
+            assert_eq!(
+                (state_of(&session), seen(&session)),
+                (
+                    ("hello!".to_string(), "dirty"),
+                    slot_line("recorded", "foreign", Some(2), false, false, false)
+                ),
+                "fixture: the load's head and slot"
+            );
+            (handle, session)
+        }
+
+        /// The pair the load of [`over_a_pair`] found, still in the store.
+        fn the_loaded_pair() -> (Option<(String, u64, Option<String>)>, bool) {
+            (Some(("hello?".to_string(), 1, Some(ID.to_string()))), true)
+        }
+
+        /// What `session` holds: its text and the name of its state.
+        fn state_of(session: &DocSession) -> (String, &'static str) {
+            let st = session.lock_state();
+            let state = match &st.session_state {
+                SessionState::Clean => "clean",
+                SessionState::Dirty { .. } => "dirty",
+                SessionState::Observing {
+                    dirty_since: Some(_),
+                    ..
+                } => "dirty, observing",
+                SessionState::Observing { .. } => "clean, observing",
+                SessionState::Conflicted(_) => "conflicted",
+                SessionState::Removed => "removed",
+            };
+            (st.text.clone(), state)
+        }
+
+        /// Reconcile `session` with its file once, as a watcher event does,
+        /// without the record step that follows a reconcile's.
+        async fn reconcile(session: &Arc<DocSession>, fx: &Fixture) {
+            bounded(async {
+                let io = session.lock_io().await;
+                drop(reconcile_session_locked(session, &fx.workspace, false, io).await);
+            })
+            .await;
+        }
+
+        /// A reload of `session` that names nothing it was shown.
+        async fn reload(session: &Arc<DocSession>, fx: &Fixture) -> Resolution {
+            bounded(session.reload_from_disk(
+                &fx.workspace,
+                &Freezes::default(),
+                &ChosenOver::UNNAMED,
+            ))
+            .await
+        }
+
+        /// [`reconcile`] in a task of its own.
+        fn reconcile_in_task(
+            session: &Arc<DocSession>,
+            fx: &Fixture,
+        ) -> tokio::task::JoinHandle<()> {
+            let (session, workspace) = (Arc::clone(session), Arc::clone(&fx.workspace));
+            tokio::spawn(async move {
+                let io = session.lock_io().await;
+                drop(reconcile_session_locked(&session, &workspace, false, io).await);
+            })
+        }
+
+        /// [`reload`] in a task of its own.
+        fn reload_in_task(
+            session: &Arc<DocSession>,
+            fx: &Fixture,
+        ) -> tokio::task::JoinHandle<Resolution> {
+            let (session, workspace) = (Arc::clone(session), Arc::clone(&fx.workspace));
+            tokio::spawn(async move {
+                session
+                    .reload_from_disk(&workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+                    .await
+            })
+        }
+
+        /// Await `task` for up to ten seconds.
+        async fn ended<T>(task: tokio::task::JoinHandle<T>) -> T {
+            tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("the task ends")
+                .expect("the task does not panic")
+        }
+
+        /// Whether the path a test started reports, within [`BOUND`], that it
+        /// is about to wait for the slot ([`DocSession::test_on_next_slot_wait`]).
+        async fn parked_within(parked: tokio::sync::oneshot::Receiver<()>) -> bool {
+            matches!(tokio::time::timeout(BOUND, parked).await, Ok(Ok(())))
+        }
+
+        /// Hold `session`'s next push between its step's `Done` and its
+        /// commit, where it holds the slot: the receiver that hears it is
+        /// there and the sender that lets it go.
+        fn hold_next_push(
+            session: &DocSession,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (entered, at_gate) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            session.test_hold_next_push_commit(RecordGate {
+                entered,
+                release: released,
+            });
+            (at_gate, release)
+        }
+
+        /// Push `text` at the end of `handle`'s session at `base`, in a task
+        /// that answers the handle and the push's answer as its Debug form.
+        fn push_in_task(
+            handle: DocAttachHandle,
+            fx: &Fixture,
+            base: u64,
+            text: &'static str,
+        ) -> tokio::task::JoinHandle<(DocAttachHandle, String)> {
+            let workspace = Arc::clone(&fx.workspace);
+            tokio::spawn(async move {
+                let end = handle
+                    .session()
+                    .http_read_view()
+                    .content
+                    .encode_utf16()
+                    .count();
+                let pushed = handle
+                    .push(
+                        Ok(&workspace),
+                        base,
+                        None,
+                        vec![update("c1", json!([end, [0, text]]))],
+                    )
+                    .await;
+                (handle, format!("{:?}", pushed.map(|_| ())))
+            })
+        }
+
+        /// Fail every reach of `stage` named `rel` in `fx`'s record store,
+        /// counting them.
+        fn fail_every(
+            fx: &Fixture,
+            stage: Stage,
+            rel: &'static str,
+        ) -> (stages::Observing, Arc<AtomicUsize>) {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let fired = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&fired);
+            let observing = stages::observe(move |at, named, reached| {
+                if at == root.as_path() && named == rel && reached == stage {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    return Err(std::io::Error::other("injected failure"));
+                }
+                Ok(())
+            });
+            (observing, fired)
+        }
+
+        /// Note each stage among a publication's and a removal's that the
+        /// operations on `rel` in `fx`'s record store reach, in order.
+        fn record_stages(
+            fx: &Fixture,
+            rel: &'static str,
+        ) -> (stages::Observing, Arc<Mutex<Vec<Stage>>>) {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let noted = Arc::new(Mutex::new(Vec::new()));
+            let noting = Arc::clone(&noted);
+            let observing = stages::observe(move |at, named, stage| {
+                if at == root.as_path()
+                    && named == rel
+                    && matches!(
+                        stage,
+                        Stage::PublishStart | Stage::PublishEnd | Stage::Unlink
+                    )
+                {
+                    noting.lock().unwrap().push(stage);
+                }
+                Ok(())
+            });
+            (observing, noted)
+        }
+
+        /// A dirty session whose file comes to hold its text is left clean
+        /// only through the invalidation of its pair: `Done` removes the
+        /// pair and commits; `NotDone` changes nothing and keeps the read as
+        /// a pending observation; `Unknown` commits all the same, its slot
+        /// unsettled.
+        #[tokio::test]
+        async fn a_dirty_session_whose_file_holds_its_text_is_left_clean_through_its_invalidation()
+        {
+            for (outcome, failing) in [
+                ("done", None),
+                ("not done", Some((Stage::Unlink, RECORD))),
+                ("unknown", Some((Stage::UnlinkDirSync, DOCUMENTS))),
+            ] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (_handle, session) = over_a_pair(&fx, "a.md").await;
+                fx.external_write("a.md", "hello!");
+                let failure = failing.map(|(stage, rel)| fail_stage(&fx, stage, rel));
+                reconcile(&session, &fx).await;
+                if let Some((failing, fired)) = failure {
+                    drop(failing);
+                    assert_eq!(fired.load(Ordering::SeqCst), 1, "{outcome}: the hook fired");
+                }
+                let expected = match outcome {
+                    "done" => (
+                        ("hello!".to_string(), "clean"),
+                        slot_line("absent", "none", None, false, false, false),
+                        (None, false),
+                    ),
+                    "not done" => (
+                        ("hello!".to_string(), "dirty, observing"),
+                        slot_line("recorded", "foreign", Some(2), true, true, false),
+                        the_loaded_pair(),
+                    ),
+                    _ => (
+                        ("hello!".to_string(), "clean"),
+                        slot_line("unsettled", "foreign", None, true, true, false),
+                        (None, true),
+                    ),
+                };
+                assert_eq!(
+                    (
+                        state_of(&session),
+                        seen(&session),
+                        pair_on_disk(&fx, "a.md")
+                    ),
+                    expected,
+                    "{outcome}: (the session, its slot, the pair)"
+                );
+            }
+        }
+
+        /// A reload commits only once the invalidation of the pair it leaves
+        /// behind is `Done`: while the record's removal is held, the session
+        /// still serves its unwritten head.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_commits_only_after_its_invalidation() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "a.md").await;
+            let hold = StageHold::new(&fx, Stage::Unlink, RECORD, RECORD);
+            let reloading = reload_in_task(&session, &fx);
+            let while_held = (hold.entered(), state_of(&session));
+            hold.release();
+            let resolution = ended(reloading).await;
+            assert_eq!(
+                (
+                    while_held,
+                    resolution,
+                    state_of(&session),
+                    pair_on_disk(&fx, "a.md")
+                ),
+                (
+                    (true, ("hello!".to_string(), "dirty")),
+                    Resolution::Resolved,
+                    ("hello".to_string(), "clean"),
+                    (None, false)
+                ),
+                "(while the record's removal is held (reached, the session), the \
+                 reload, the session, the pair)"
+            );
+        }
+
+        /// An invalidation whose outcome is not known commits the reload all
+        /// the same: the session serves the file's text, its slot is
+        /// unsettled and its record due, and the tick repairs the pair by
+        /// the empty record, published, then removed.
+        #[tokio::test]
+        async fn a_reload_whose_invalidation_is_not_known_commits_and_the_tick_repairs_it() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "a.md").await;
+            let (failing, fired) = fail_stage(&fx, Stage::UnlinkDirSync, DOCUMENTS);
+            let resolution = reload(&session, &fx).await;
+            drop(failing);
+            let after = (
+                resolution,
+                fired.load(Ordering::SeqCst),
+                state_of(&session),
+                seen(&session),
+                session.lock_state().recovery_pending,
+            );
+            let (watching, reached) = record_stages(&fx, RECORD);
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(watching);
+            let reached = reached.lock().unwrap().clone();
+            assert_eq!(
+                (after, reached, seen(&session), pair_on_disk(&fx, "a.md")),
+                (
+                    (
+                        Resolution::Resolved,
+                        1,
+                        ("hello".to_string(), "clean"),
+                        slot_line("unsettled", "foreign", None, true, true, false),
+                        true
+                    ),
+                    vec![Stage::PublishStart, Stage::PublishEnd, Stage::Unlink],
+                    slot_line("absent", "none", None, false, false, false),
+                    (None, false)
+                ),
+                "(after the reload (its answer, the hook, the session, the slot, the \
+                 record due), the tick's stages on the record, the slot, the pair)"
+            );
+        }
+
+        /// A reload over a file that is gone removes the record before it
+        /// commits: while the removal is held the session still serves its
+        /// head; then it is removed and the pair is gone.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_over_a_gone_file_removes_the_record_before_it_commits() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "a.md").await;
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            let hold = StageHold::new(&fx, Stage::Unlink, RECORD, RECORD);
+            let reloading = reload_in_task(&session, &fx);
+            let while_held = (hold.entered(), state_of(&session));
+            hold.release();
+            let resolution = ended(reloading).await;
+            assert_eq!(
+                (
+                    while_held,
+                    resolution,
+                    state_of(&session),
+                    pair_on_disk(&fx, "a.md")
+                ),
+                (
+                    (true, ("hello!".to_string(), "dirty")),
+                    Resolution::Resolved,
+                    ("hello!".to_string(), "removed"),
+                    (None, false)
+                ),
+                "(while the record's removal is held (reached, the session), the \
+                 reload, the session, the pair)"
+            );
+        }
+
+        /// A reload over a file that is gone whose record's removal is
+        /// `NotDone` is refused, and the session, its slot and its pair are
+        /// as they were, the fault noted.
+        #[tokio::test]
+        async fn a_reload_over_a_gone_file_whose_removal_is_not_done_is_refused() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "a.md").await;
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            let (failing, fired) = fail_stage(&fx, Stage::Unlink, RECORD);
+            let resolution = reload(&session, &fx).await;
+            drop(failing);
+            assert_eq!(
+                (
+                    resolution,
+                    fired.load(Ordering::SeqCst),
+                    state_of(&session),
+                    seen(&session),
+                    pair_on_disk(&fx, "a.md")
+                ),
+                (
+                    Resolution::Failed,
+                    1,
+                    ("hello!".to_string(), "dirty"),
+                    slot_line("recorded", "foreign", Some(2), true, true, false),
+                    the_loaded_pair()
+                ),
+                "(the reload, the hook, the session, the slot, the pair)"
+            );
+        }
+
+        /// A copy of the workspace and its store taken between the record's
+        /// removal and its journal's, where a dirty session adopts its own
+        /// text from its file, loads the file clean: the journal left alone
+        /// is void.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_copy_between_the_records_removal_and_the_journals_loads_the_file_clean() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "a.md").await;
+            fx.external_write("a.md", "hello!");
+            let hold = StageHold::new(&fx, Stage::Unlink, JOURNAL, JOURNAL);
+            let folding = reconcile_in_task(&session, &fx);
+            let entered = hold.entered();
+            let at_cut = (entered, pair_on_disk(&fx, "a.md"));
+            let copy = crashed_copy(&fx);
+            hold.release();
+            ended(folding).await;
+            let (copied, served) = served(&copy, "a.md").await;
+            assert_eq!(
+                (at_cut, served, state_of(copied.session())),
+                (
+                    (true, (None, true)),
+                    json!("hello!"),
+                    ("hello!".to_string(), "clean")
+                ),
+                "(at the cut (reached, the pair), what the copy serves, its session)"
+            );
+        }
+
+        /// The observers of [`syncs_and_removals`], each unregistered when it
+        /// drops.
+        #[cfg(unix)]
+        type Watching = (
+            chan_workspace::fs_ops::durability_hooks::ObserverGuard,
+            stages::Observing,
+        );
+
+        /// Note, in order, the syncs of `sub/a.md` in `fx`, of `sub` and of
+        /// the workspace's root, failing the file's where `fail` says so, and
+        /// every removal in `fx`'s record store.
+        #[cfg(unix)]
+        fn syncs_and_removals(fx: &Fixture, fail: bool) -> (Watching, Arc<Mutex<Vec<String>>>) {
+            use chan_workspace::fs_ops::durability_hooks::{self, Op};
+            let root = fx.root.path();
+            let file = durability_hooks::node(&root.join("sub/a.md")).unwrap();
+            let folder = durability_hooks::node(&root.join("sub")).unwrap();
+            let top = durability_hooks::node(root).unwrap();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let synced = Arc::clone(&events);
+            let syncs = durability_hooks::observe(move |op| {
+                let name = match op {
+                    Op::SyncFile(node) if *node == file => "sync file",
+                    Op::SyncDir(node) if *node == folder => "sync folder",
+                    Op::SyncDir(node) if *node == top => "sync root",
+                    _ => return Ok(()),
+                };
+                synced.lock().unwrap().push(name.to_string());
+                if fail && name == "sync file" {
+                    return Err(std::io::Error::other("injected sync failure"));
+                }
+                Ok(())
+            });
+            let store = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let removed = Arc::clone(&events);
+            let removals = stages::observe(move |at, rel, stage| {
+                if at == store.as_path() && stage == Stage::Unlink {
+                    removed.lock().unwrap().push(format!("removed {rel}"));
+                }
+                Ok(())
+            });
+            ((syncs, removals), events)
+        }
+
+        /// A dirty session's adoption of its own text from its file, and a
+        /// reload that takes the file's text, sync the file they read, its
+        /// folder and the workspace's root before the record's removal is
+        /// issued; a sync that fails takes no change and removes nothing.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_adoption_and_a_reload_sync_the_file_they_read_before_the_pair_goes() {
+            for site in ["adoption", "reload"] {
+                for fail in [false, true] {
+                    let fx = fixture(&[("sub/a.md", "hello")]);
+                    let (_handle, session) = over_a_pair(&fx, "sub/a.md").await;
+                    if site == "adoption" {
+                        fx.external_write("sub/a.md", "hello!");
+                    }
+                    let (watching, events) = syncs_and_removals(&fx, fail);
+                    let resolution = if site == "adoption" {
+                        reconcile(&session, &fx).await;
+                        None
+                    } else {
+                        Some(reload(&session, &fx).await)
+                    };
+                    drop(watching);
+                    let events = events.lock().unwrap().clone();
+                    let expected_events: Vec<String> = if fail {
+                        vec!["sync file".to_string()]
+                    } else {
+                        [
+                            "sync file",
+                            "sync folder",
+                            "sync root",
+                            "removed v1/documents/sub/a.md.json",
+                            "removed v1/documents/sub/a.md.journal",
+                        ]
+                        .map(str::to_string)
+                        .to_vec()
+                    };
+                    let expected = match (site, fail) {
+                        ("adoption", false) => (None, ("hello!", "clean"), false),
+                        ("adoption", true) => (None, ("hello!", "dirty, observing"), true),
+                        ("reload", false) => {
+                            (Some(Resolution::Resolved), ("hello", "clean"), false)
+                        }
+                        _ => (Some(Resolution::Failed), ("hello!", "dirty"), true),
+                    };
+                    let (text, state) = state_of(&session);
+                    assert_eq!(
+                        (
+                            events,
+                            resolution,
+                            (text.as_str(), state),
+                            pair_on_disk(&fx, "sub/a.md").0.is_some()
+                        ),
+                        (expected_events, expected.0, expected.1, expected.2),
+                        "{site}, the file's sync failing: {fail}: (the syncs and removals, \
+                         the reload, the session, the record kept)"
+                    );
+                }
+            }
+        }
+
+        /// An adoption whose file is replaced at its name after its look read
+        /// it, while it waits for the slot, syncs the file it read, through
+        /// the handle it read with, and takes no change: its pair stays and
+        /// the read waits as an observation.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_adoption_whose_file_is_swapped_after_its_look_takes_nothing() {
+            use chan_workspace::fs_ops::durability_hooks::{self, Op};
+            let fx = fixture(&[("sub/a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "sub/a.md").await;
+            fx.external_write("sub/a.md", "hello!");
+            let at_name = fx.root.path().join("sub/a.md");
+            let read = durability_hooks::node(&at_name).unwrap();
+            let synced = Arc::new(Mutex::new(Vec::new()));
+            let _syncs = {
+                let (synced, at_name) = (Arc::clone(&synced), at_name.clone());
+                durability_hooks::observe(move |op| {
+                    if let Op::SyncFile(node) = op {
+                        if *node == read || durability_hooks::node(&at_name).ok() == Some(*node) {
+                            synced.lock().unwrap().push(*node);
+                        }
+                    }
+                    Ok(())
+                })
+            };
+            let (looked_tx, looked) = tokio::sync::oneshot::channel();
+            let _looked = chan_workspace::look_hooks::before_second_stat(
+                &fx.workspace.root().join("sub/a.md"),
+                move || {
+                    let _ = looked_tx.send(());
+                    Ok(())
+                },
+            );
+            let slot = Arc::clone(&session.record_slot).lock_owned().await;
+            let folding = reconcile_in_task(&session, &fx);
+            tokio::time::timeout(Duration::from_secs(10), looked)
+                .await
+                .expect("the reconcile looks")
+                .expect("hook");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let dir = fx.root.path().join("sub");
+            std::fs::write(dir.join("a.md.new"), "hello!").unwrap();
+            std::fs::rename(dir.join("a.md.new"), dir.join("a.md")).unwrap();
+            drop(slot);
+            ended(folding).await;
+            assert_ne!(
+                durability_hooks::node(&at_name).unwrap(),
+                read,
+                "fixture: the name holds another file"
+            );
+            assert_eq!(
+                (
+                    synced.lock().unwrap().clone(),
+                    state_of(&session),
+                    pair_on_disk(&fx, "sub/a.md")
+                ),
+                (
+                    vec![read],
+                    ("hello!".to_string(), "dirty, observing"),
+                    the_loaded_pair()
+                ),
+                "(the files synced, the session, the pair)"
+            );
+        }
+
+        /// An adoption whose file is written in place between its look and
+        /// its sync takes no change: its pair stays and the read waits as an
+        /// observation.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_adoption_whose_file_is_written_between_its_look_and_its_sync_takes_nothing() {
+            use chan_workspace::fs_ops::durability_hooks::{self, Op};
+            use std::io::Write as _;
+            let fx = fixture(&[("sub/a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "sub/a.md").await;
+            fx.external_write("sub/a.md", "hello!");
+            let at_name = fx.root.path().join("sub/a.md");
+            let read = durability_hooks::node(&at_name).unwrap();
+            let written = Arc::new(AtomicBool::new(false));
+            let _write = {
+                let written = Arc::clone(&written);
+                durability_hooks::observe(move |op| {
+                    if matches!(op, Op::SyncFile(node) if *node == read)
+                        && !written.swap(true, Ordering::SeqCst)
+                    {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(&at_name)?
+                            .write_all(b"hellO!")?;
+                    }
+                    Ok(())
+                })
+            };
+            reconcile(&session, &fx).await;
+            assert_eq!(
+                (
+                    written.load(Ordering::SeqCst),
+                    state_of(&session),
+                    pair_on_disk(&fx, "sub/a.md")
+                ),
+                (
+                    true,
+                    ("hello!".to_string(), "dirty, observing"),
+                    the_loaded_pair()
+                ),
+                "(the file written at its sync, the session, the pair)"
+            );
+        }
+
+        /// A clean session of `a.md` (`hello`) whose push of `X` is held
+        /// after its step, the slot in its hands, while an outside edit
+        /// (`hello disk`) is folded: whether the fold parked on the slot and
+        /// what the session holds then; then the push's answer, what the
+        /// session holds once both have ended, and whether its text is within
+        /// its budget.
+        async fn a_fold_beside_a_held_push(
+            fx: &Fixture,
+        ) -> (
+            (bool, (String, &'static str)),
+            String,
+            (String, &'static str),
+            bool,
+        ) {
+            let (handle, _frames) = attached(fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            let (at_gate, release) = hold_next_push(&session);
+            let pushing = push_in_task(handle, fx, 0, "X");
+            tokio::time::timeout(Duration::from_secs(10), at_gate)
+                .await
+                .expect("the push reaches its commit")
+                .expect("gate");
+            fx.external_write("a.md", "hello disk");
+            let parked = session.test_on_next_slot_wait();
+            let folding = reconcile_in_task(&session, fx);
+            let while_held = (parked_within(parked).await, state_of(&session));
+            let _ = release.send(());
+            let (_handle, pushed) = ended(pushing).await;
+            ended(folding).await;
+            let within = {
+                let st = session.lock_state();
+                st.text.len() as u64 <= st.write_budget
+            };
+            (while_held, pushed, state_of(&session), within)
+        }
+
+        /// A clean session's fold of an outside edit does not commit while a
+        /// push holds the slot with its step in flight.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_fold_waits_for_a_push_in_flight() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (while_held, pushed, _, within) = a_fold_beside_a_held_push(&fx).await;
+            assert_eq!(
+                (while_held, pushed, within),
+                (
+                    (true, ("hello".to_string(), "clean")),
+                    "Ok(())".to_string(),
+                    true
+                ),
+                "(while the push is held (parked on the slot, the session), the push, the \
+                 text within its budget)"
+            );
+        }
+
+        /// A push that commits while a fold waits for the slot makes the fold
+        /// decide again from what it finds there: the session holds the
+        /// push's text, and the outside edit, which has not held, waits as an
+        /// observation.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_that_commits_while_a_fold_waits_makes_it_decide_again() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (_, pushed, after, within) = a_fold_beside_a_held_push(&fx).await;
+            assert_eq!(
+                (pushed, after, within),
+                (
+                    "Ok(())".to_string(),
+                    ("helloX".to_string(), "dirty, observing"),
+                    true
+                ),
+                "(the push, the session after both, the text within its budget)"
+            );
+        }
+
+        /// A reload does not commit while a push holds the slot with its
+        /// step in flight; once the push has committed, the reload decides
+        /// again and takes the file's text, the push's pair invalidated.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_waits_for_a_push_in_flight() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            let (at_gate, release) = hold_next_push(&session);
+            let pushing = push_in_task(handle, &fx, 0, "X");
+            tokio::time::timeout(Duration::from_secs(10), at_gate)
+                .await
+                .expect("the push reaches its commit")
+                .expect("gate");
+            fx.external_write("a.md", "hello disk");
+            let parked = session.test_on_next_slot_wait();
+            let reloading = reload_in_task(&session, &fx);
+            let while_held = (parked_within(parked).await, state_of(&session));
+            let _ = release.send(());
+            let (_handle, pushed) = ended(pushing).await;
+            let resolution = ended(reloading).await;
+            let within = {
+                let st = session.lock_state();
+                st.text.len() as u64 <= st.write_budget
+            };
+            assert_eq!(
+                (
+                    while_held,
+                    pushed,
+                    resolution,
+                    state_of(&session),
+                    within,
+                    pair_on_disk(&fx, "a.md").0
+                ),
+                (
+                    (true, ("hello".to_string(), "clean")),
+                    "Ok(())".to_string(),
+                    Resolution::Resolved,
+                    ("hello disk".to_string(), "clean"),
+                    true,
+                    None
+                ),
+                "(while the push is held (parked on the slot, the session), the push, the \
+                 reload, the session after both, the text within its budget, the record)"
+            );
+        }
+
+        /// A session left unsettled by a reload's invalidation whose outcome
+        /// is not known, and unwritten again since (here in a conflict, so
+        /// that no flush writes it), is unrecorded until a rebase is `Done`:
+        /// a close keeps it and a removal's hold names it.
+        #[tokio::test]
+        async fn text_unwritten_again_after_a_reloads_unknown_invalidation_is_unrecorded() {
+            for by_close in [true, false] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (_handle, session) = over_a_pair(&fx, "a.md").await;
+                let (once, fired) = fail_stage(&fx, Stage::UnlinkDirSync, DOCUMENTS);
+                assert_eq!(
+                    reload(&session, &fx).await,
+                    Resolution::Resolved,
+                    "fixture: the reload"
+                );
+                drop(once);
+                assert_eq!(fired.load(Ordering::SeqCst), 1, "fixture: the hook fired");
+                let stat = fx.workspace.stat("a.md").unwrap();
+                session.test_force_conflict("hello disk".to_string(), &stat);
+                let unrecorded = {
+                    let slot = session.record_slot.try_lock().expect("the slot is free");
+                    slot.unrecorded(&session.lock_state())
+                };
+                let (failing, refused) = fail_every(&fx, Stage::PublishStart, RECORD);
+                let named = if by_close {
+                    let closed = fx
+                        .registry
+                        .close_all("reset", Some(&fx.workspace), &fx.self_writes)
+                        .await;
+                    closed.kept == vec!["a.md".to_string()]
+                } else {
+                    fx.registry
+                        .flush_and_record_all(Some(&fx.workspace), &fx.self_writes)
+                        .await
+                        == vec!["a.md".to_string()]
+                };
+                drop(failing);
+                assert_eq!(
+                    (unrecorded, named, refused.load(Ordering::SeqCst) > 0),
+                    (true, true, true),
+                    "by a close: {by_close}: (unrecorded, named so, the rebase refused)"
+                );
+            }
+        }
+
+        /// Make `path`'s file in `fx` bytes that are not UTF-8, its time
+        /// moved forward.
+        fn unreadable(fx: &Fixture, path: &str) {
+            std::fs::write(fx.root.path().join(path), [0xff, 0xfe, b'x']).unwrap();
+            fx.advance_mtime(path);
+        }
+
+        /// Backdate `session`'s pending observation, of a content, of a
+        /// removal or of a conflict's side, past the corroboration window,
+        /// as if it had held that long.
+        fn backdate_observation(session: &DocSession) {
+            let past = Instant::now()
+                .checked_sub(CORROBORATE_AFTER + Duration::from_millis(50))
+                .unwrap();
+            let mut st = session.lock_state();
+            if let Some(seen) = st.session_state.content_observation_mut() {
+                *seen = past;
+            }
+            if let Some(seen) = st.session_state.removal_observation_mut() {
+                *seen = past;
+            }
+            if let Some(seen) = st.session_state.conflict_observation_mut() {
+                *seen = past;
+            }
+        }
+
+        /// Reconcile `session` once to note what its file holds, backdate
+        /// that observation, so that the next reconcile takes it as held.
+        async fn observed_and_held(session: &Arc<DocSession>, fx: &Fixture) {
+            reconcile(session, fx).await;
+            backdate_observation(session);
+        }
+
+        /// The disk side `session`'s conflict holds, by its hash, or none.
+        fn side_of(session: &DocSession) -> Option<u64> {
+            match &session.lock_state().session_state {
+                SessionState::Conflicted(conflict) => Some(conflict.disk_version),
+                _ => None,
+            }
+        }
+
+        /// `session`, whose push of `X` at `base` is held after its step with
+        /// the slot in its hands, while a reconcile runs in a task: whether
+        /// the reconcile parked on the slot and what the session holds then,
+        /// the push's answer, and what the session holds once both have ended,
+        /// its conflict's side, and whether its text is within its budget.
+        async fn beside_a_held_push(
+            fx: &Fixture,
+            session: &Arc<DocSession>,
+            handle: DocAttachHandle,
+            base: u64,
+        ) -> (
+            (bool, (String, &'static str)),
+            String,
+            (String, &'static str),
+            Option<u64>,
+            bool,
+        ) {
+            let (at_gate, release) = hold_next_push(session);
+            let pushing = push_in_task(handle, fx, base, "X");
+            tokio::time::timeout(Duration::from_secs(10), at_gate)
+                .await
+                .expect("the push reaches its commit")
+                .expect("gate");
+            let parked = session.test_on_next_slot_wait();
+            let site = reconcile_in_task(session, fx);
+            let while_held = (parked_within(parked).await, state_of(session));
+            let _ = release.send(());
+            let (_handle, pushed) = ended(pushing).await;
+            ended(site).await;
+            let within = {
+                let st = session.lock_state();
+                st.text.len() as u64 <= st.write_budget
+            };
+            (
+                while_held,
+                pushed,
+                state_of(session),
+                side_of(session),
+                within,
+            )
+        }
+
+        /// A clean session whose file turns unreadable enters the conflict
+        /// only once a push that holds the slot with its step in flight has
+        /// settled, and its push's text is what the conflict holds.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_conflicts_entry_waits_for_a_push_in_flight() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            unreadable(&fx, "a.md");
+            let (while_held, pushed, after, _, within) =
+                beside_a_held_push(&fx, &session, handle, 0).await;
+            assert_eq!(
+                (while_held, pushed, after, within),
+                (
+                    (true, ("hello".to_string(), "clean")),
+                    "Ok(())".to_string(),
+                    ("helloX".to_string(), "conflicted"),
+                    true
+                ),
+                "(while the push is held (parked on the slot, the session), the push, \
+                 the session after both, the text within its budget)"
+            );
+        }
+
+        /// A clean session whose file's absence has held is removed only once
+        /// a push that holds the slot with its step in flight has settled;
+        /// the push's text, unwritten then, enters the conflict over the
+        /// removal instead.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_removal_waits_for_a_push_in_flight() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            observed_and_held(&session, &fx).await;
+            let (while_held, pushed, after, side, within) =
+                beside_a_held_push(&fx, &session, handle, 0).await;
+            assert_eq!(
+                (while_held, pushed, after, side, within),
+                (
+                    (true, ("hello".to_string(), "clean, observing")),
+                    "Ok(())".to_string(),
+                    ("helloX".to_string(), "conflicted"),
+                    Some(content_hash(REMOVED_DISK_MARKER)),
+                    true
+                ),
+                "(while the push is held (parked on the slot, the session), the push, \
+                 the session after both, its side, the text within its budget)"
+            );
+        }
+
+        /// A conflicted session whose file comes to hold its text collapses
+        /// only once a push that holds the slot with its step in flight has
+        /// settled; deciding again from the push's text, it takes the file as
+        /// its new retained side instead.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_conflicts_collapse_waits_for_a_push_in_flight() {
+            let fx = fixture(&[("a.md", "base")]);
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            session.apply_replace("c1", "mine").unwrap();
+            fx.external_write("a.md", "theirs");
+            let stat = fx.workspace.stat("a.md").unwrap();
+            session.test_force_conflict("theirs".to_string(), &stat);
+            fx.external_write("a.md", "mine");
+            observed_and_held(&session, &fx).await;
+            let base = session.lock_state().version;
+            let (while_held, pushed, after, side, within) =
+                beside_a_held_push(&fx, &session, handle, base).await;
+            assert_eq!(
+                (while_held, pushed, after, side, within),
+                (
+                    (true, ("mine".to_string(), "conflicted")),
+                    "Ok(())".to_string(),
+                    ("mineX".to_string(), "conflicted"),
+                    Some(content_hash("mine")),
+                    true
+                ),
+                "(while the push is held (parked on the slot, the session), the push, \
+                 the session after both, its side, the text within its budget)"
+            );
+        }
+
+        /// A clean session whose file turns unreadable records its conflict
+        /// before the reconcile lets go of the slot, with no tick and no
+        /// later record write: a load over a copy taken then serves the
+        /// conflict with the text. With the store refusing every
+        /// publication, the session is conflicted and unrecorded.
+        #[tokio::test]
+        async fn a_conflict_entered_from_clean_is_recorded_before_the_reconcile_ends() {
+            for writable in [true, false] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (handle, _frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(handle.session());
+                unreadable(&fx, "a.md");
+                let failing = (!writable).then(|| fail_every(&fx, Stage::PublishStart, RECORD));
+                reconcile(&session, &fx).await;
+                if let Some((failing, fired)) = failing {
+                    drop(failing);
+                    assert!(fired.load(Ordering::SeqCst) > 0, "the hook fired");
+                }
+                let unrecorded = {
+                    let slot = session.record_slot.try_lock().expect("the slot is free");
+                    slot.unrecorded(&session.lock_state())
+                };
+                let recorded = pair_on_disk(&fx, "a.md").0.map(|(text, _, _)| text);
+                assert_eq!(
+                    (state_of(&session), unrecorded, recorded),
+                    (
+                        ("hello".to_string(), "conflicted"),
+                        !writable,
+                        writable.then(|| "hello".to_string())
+                    ),
+                    "the store writable: {writable}: (the session, unrecorded, the record's \
+                     text)"
+                );
+                if writable {
+                    let copy = crashed_copy(&fx);
+                    let (copied, served) = served(&copy, "a.md").await;
+                    assert_eq!(
+                        (served, state_of(copied.session())),
+                        (json!("hello"), ("hello".to_string(), "conflicted")),
+                        "(what a copy serves, its session)"
+                    );
+                }
+            }
+        }
+
+        /// A conflict whose file comes to hold the session's text collapses
+        /// to clean only through the invalidation of its pair: `Done` removes
+        /// it and commits; `NotDone` changes nothing and keeps the read
+        /// pending; `Unknown` commits all the same, the slot unsettled.
+        #[tokio::test]
+        async fn a_conflicts_collapse_to_clean_takes_the_invalidation_first() {
+            for (outcome, failing) in [
+                ("done", None),
+                ("not done", Some((Stage::Unlink, RECORD))),
+                ("unknown", Some((Stage::UnlinkDirSync, DOCUMENTS))),
+            ] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (_handle, session) = over_a_pair(&fx, "a.md").await;
+                fx.external_write("a.md", "hello disk");
+                let stat = fx.workspace.stat("a.md").unwrap();
+                session.test_force_conflict("hello disk".to_string(), &stat);
+                fx.external_write("a.md", "hello!");
+                observed_and_held(&session, &fx).await;
+                let failure = failing.map(|(stage, rel)| fail_stage(&fx, stage, rel));
+                reconcile(&session, &fx).await;
+                if let Some((failing, fired)) = failure {
+                    drop(failing);
+                    assert_eq!(fired.load(Ordering::SeqCst), 1, "{outcome}: the hook fired");
+                }
+                let pending = session.lock_state().session_state.has_observation();
+                let expected = match outcome {
+                    "done" => (("hello!".to_string(), "clean"), false, (None, false)),
+                    "not done" => (
+                        ("hello!".to_string(), "conflicted"),
+                        true,
+                        the_loaded_pair(),
+                    ),
+                    _ => (("hello!".to_string(), "clean"), false, (None, true)),
+                };
+                assert_eq!(
+                    (state_of(&session), pending, pair_on_disk(&fx, "a.md")),
+                    expected,
+                    "{outcome}: (the session, a read pending, the pair)"
+                );
+            }
+        }
+
+        /// A conflict's collapse to clean syncs the file it read, its folder
+        /// and the workspace's root before the record's removal is issued; a
+        /// sync that fails takes no change, the read still pending.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_conflicts_collapse_to_clean_syncs_the_file_it_read_before_the_pair_goes() {
+            for fail in [false, true] {
+                let fx = fixture(&[("sub/a.md", "hello")]);
+                let (_handle, session) = over_a_pair(&fx, "sub/a.md").await;
+                fx.external_write("sub/a.md", "hello disk");
+                let stat = fx.workspace.stat("sub/a.md").unwrap();
+                session.test_force_conflict("hello disk".to_string(), &stat);
+                fx.external_write("sub/a.md", "hello!");
+                observed_and_held(&session, &fx).await;
+                let (watching, events) = syncs_and_removals(&fx, fail);
+                reconcile(&session, &fx).await;
+                drop(watching);
+                let events = events.lock().unwrap().clone();
+                let expected = if fail {
+                    (
+                        vec!["sync file".to_string()],
+                        ("hello!".to_string(), "conflicted"),
+                        true,
+                    )
+                } else {
+                    (
+                        [
+                            "sync file",
+                            "sync folder",
+                            "sync root",
+                            "removed v1/documents/sub/a.md.json",
+                            "removed v1/documents/sub/a.md.journal",
+                        ]
+                        .map(str::to_string)
+                        .to_vec(),
+                        ("hello!".to_string(), "clean"),
+                        false,
+                    )
+                };
+                assert_eq!(
+                    (
+                        events,
+                        state_of(&session),
+                        pair_on_disk(&fx, "sub/a.md").0.is_some()
+                    ),
+                    expected,
+                    "the file's sync failing: {fail}: (the syncs and removals, the \
+                     session, the record kept)"
+                );
+            }
+        }
+
+        /// Put in `session`'s slot an outstanding intent of its head, noted
+        /// maybe published, as a flush whose writer answered `Unknown` leaves
+        /// it, its state saying so, and answer the intent.
+        fn with_a_maybe_published_intent(session: &DocSession) -> journal::Intent {
+            let (intent, text, baseline) = {
+                let st = session.lock_state();
+                (
+                    journal::Intent::of(st.version, &st.text),
+                    st.text.clone(),
+                    st.baseline.content.clone(),
+                )
+            };
+            session
+                .record_slot
+                .try_lock()
+                .expect("the slot is free")
+                .intent = Some(Box::new(SlotIntent {
+                intent: intent.clone(),
+                bytes: Arc::from(text.as_str()),
+                overwrite: false,
+                over: Over::Baseline(baseline),
+                note: IntentNote::MaybePublished,
+            }));
+            session.lock_state().intent_outstanding = true;
+            intent
+        }
+
+        /// The outstanding intent `session`'s slot holds, with its note, and
+        /// whether its state says one is outstanding.
+        fn intent_held(session: &DocSession) -> (Option<(journal::Intent, IntentNote)>, bool) {
+            let held = session
+                .record_slot
+                .try_lock()
+                .expect("the slot is free")
+                .intent
+                .as_ref()
+                .map(|held| (held.intent.clone(), held.note));
+            (held, session.lock_state().intent_outstanding)
+        }
+
+        /// What `path`'s file in `fx` holds, and its time.
+        fn file_at(fx: &Fixture, path: &str) -> (String, Option<i64>) {
+            (
+                std::fs::read_to_string(fx.root.path().join(path)).unwrap(),
+                fx.workspace.stat(path).unwrap().mtime_ns,
+            )
+        }
+
+        /// A dirty session's adoption of its own text from its file, and a
+        /// reload that takes the file's text, that meet an intent maybe
+        /// published (a flush whose writer answered `Unknown`) leave the
+        /// session as they leave it with none, clean over the file's text and
+        /// its pair invalidated, keep the intent in the slot as maybe
+        /// published, and write nothing to the file.
+        #[tokio::test]
+        async fn an_adoption_and_a_reload_over_a_maybe_published_intent_keep_it_and_write_nothing()
+        {
+            for site in ["adoption", "reload"] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (_handle, session) = over_a_pair(&fx, "a.md").await;
+                if site == "adoption" {
+                    fx.external_write("a.md", "hello!");
+                }
+                let intent = with_a_maybe_published_intent(&session);
+                let file = file_at(&fx, "a.md");
+                let resolution = if site == "adoption" {
+                    reconcile(&session, &fx).await;
+                    None
+                } else {
+                    Some(reload(&session, &fx).await)
+                };
+                let text = if site == "adoption" {
+                    "hello!"
+                } else {
+                    "hello"
+                };
+                assert_eq!(
+                    (
+                        resolution,
+                        state_of(&session),
+                        pair_on_disk(&fx, "a.md").0.is_some(),
+                        intent_held(&session),
+                        file_at(&fx, "a.md")
+                    ),
+                    (
+                        (site == "reload").then_some(Resolution::Resolved),
+                        (text.to_string(), "clean"),
+                        false,
+                        (Some((intent, IntentNote::MaybePublished)), true),
+                        file
+                    ),
+                    "{site}: (the reload, the session, the record kept, the slot's intent \
+                     and the state's mark, the file and its time)"
+                );
+            }
+        }
+
+        /// A reload and a dirty session's adoption of its own text from its
+        /// file, whose invalidation's blocking job fails once its I/O has run
+        /// (the record's removal issued and `Done`): the change goes forward
+        /// as on an outcome not known. The session holds the file's text,
+        /// clean, its slot unsettled, and the tick repairs the pair.
+        #[tokio::test]
+        async fn a_change_whose_invalidations_job_fails_goes_forward_and_the_tick_repairs_it() {
+            for site in ["adoption", "reload"] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (_handle, session) = over_a_pair(&fx, "a.md").await;
+                if site == "adoption" {
+                    fx.external_write("a.md", "hello!");
+                }
+                store_job_faults::panic_next(&fx.workspace, "a.md");
+                let resolution = if site == "adoption" {
+                    reconcile(&session, &fx).await;
+                    None
+                } else {
+                    Some(reload(&session, &fx).await)
+                };
+                let after = (resolution, state_of(&session), seen(&session));
+                bounded(session.persist_pending_recovery(&fx.workspace)).await;
+                let text = if site == "adoption" {
+                    "hello!"
+                } else {
+                    "hello"
+                };
+                assert_eq!(
+                    (after, seen(&session), pair_on_disk(&fx, "a.md")),
+                    (
+                        (
+                            (site == "reload").then_some(Resolution::Resolved),
+                            (text.to_string(), "clean"),
+                            slot_line("unsettled", "foreign", None, false, true, false)
+                        ),
+                        slot_line("absent", "none", None, false, false, false),
+                        (None, false)
+                    ),
+                    "{site}: (after the change (the reload, the session, the slot), the \
+                     slot after the tick, the pair)"
+                );
+            }
+        }
+
+        /// A removed session whose file is back and whose fold of it is not
+        /// taken (its invalidation `NotDone`) stays removed and keeps no
+        /// observation, but owes the fold: the flusher's next tick
+        /// reconciles it again, with no watcher event, and takes the file.
+        #[tokio::test]
+        async fn a_removed_sessions_fold_not_taken_is_taken_by_the_next_tick() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            observed_and_held(&session, &fx).await;
+            reconcile(&session, &fx).await;
+            // An unsettled slot: the store may hold a record at the name.
+            let stray = record_of(
+                "a.md",
+                "hello",
+                "hello",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            put_pair(&fx, &stray, None);
+            session.test_mark_record_pending();
+            fx.external_write("a.md", "back");
+            let (failing, fired) = fail_stage(&fx, Stage::Unlink, RECORD);
+            reconcile(&session, &fx).await;
+            drop(failing);
+            let not_taken = (
+                fired.load(Ordering::SeqCst),
+                state_of(&session),
+                session.lock_state().fold_owed,
+            );
+            bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+            assert_eq!(
+                (
+                    not_taken,
+                    state_of(&session),
+                    session.lock_state().fold_owed
+                ),
+                (
+                    (1, ("hello".to_string(), "removed"), true),
+                    ("back".to_string(), "clean"),
+                    false
+                ),
+                "(the fold not taken (the hook, the session, a fold owed), the session \
+                 after the tick, a fold owed)"
+            );
+        }
+
+        /// A reload over a file that is there, whose record's removal is
+        /// `NotDone`, is refused, and the session, its slot and its pair are
+        /// as they were, the fault noted.
+        #[tokio::test]
+        async fn a_reload_whose_invalidation_is_not_done_is_refused() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "a.md").await;
+            let (failing, fired) = fail_stage(&fx, Stage::Unlink, RECORD);
+            let resolution = reload(&session, &fx).await;
+            drop(failing);
+            assert_eq!(
+                (
+                    resolution,
+                    fired.load(Ordering::SeqCst),
+                    state_of(&session),
+                    seen(&session),
+                    pair_on_disk(&fx, "a.md")
+                ),
+                (
+                    Resolution::Failed,
+                    1,
+                    ("hello!".to_string(), "dirty"),
+                    slot_line("recorded", "foreign", Some(2), true, true, false),
+                    the_loaded_pair()
+                ),
+                "(the reload, the hook, the session, the slot, the pair)"
+            );
+        }
+
+        /// A clean session whose file's absence has held, over a slot that is
+        /// not absent, is removed only once its record's removal is `Done`:
+        /// while the removal is held the session is not removed, and with the
+        /// removal `NotDone` it stays as it was, the absence still observed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_removal_commits_only_after_its_invalidation() {
+            for outcome in ["held", "not done"] {
+                let fx = fixture(&[("a.md", "hello")]);
+                let (handle, _frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(handle.session());
+                // An unsettled slot: the store may hold a record at the name.
+                let stray = record_of(
+                    "a.md",
+                    "hello",
+                    "hello",
+                    TEXT_WRITE_LIMIT,
+                    RecoveryState::Dirty,
+                );
+                put_pair(&fx, &stray, None);
+                session.test_mark_record_pending();
+                std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+                observed_and_held(&session, &fx).await;
+                let (while_held, failure) = if outcome == "held" {
+                    let hold = StageHold::new(&fx, Stage::Unlink, RECORD, RECORD);
+                    let removing = reconcile_in_task(&session, &fx);
+                    let while_held = (hold.entered(), state_of(&session));
+                    hold.release();
+                    ended(removing).await;
+                    (Some(while_held), None)
+                } else {
+                    let failure = fail_stage(&fx, Stage::Unlink, RECORD);
+                    reconcile(&session, &fx).await;
+                    (None, Some(failure))
+                };
+                let fired = failure.map(|(failing, fired)| {
+                    drop(failing);
+                    fired.load(Ordering::SeqCst)
+                });
+                let expected = if outcome == "held" {
+                    (
+                        Some((true, ("hello".to_string(), "clean, observing"))),
+                        None,
+                        ("hello".to_string(), "removed"),
+                    )
+                } else {
+                    (None, Some(1), ("hello".to_string(), "clean, observing"))
+                };
+                assert_eq!(
+                    (while_held, fired, state_of(&session)),
+                    expected,
+                    "{outcome}: (while the removal is held (reached, the session), the \
+                     hook, the session)"
+                );
+            }
+        }
+
+        /// What the record of `a.md` in `fx` says: its lifecycle and, in a
+        /// conflict, the disk side it holds.
+        fn record_says(fx: &Fixture) -> Option<(&'static str, Option<u64>)> {
+            match recovery::read(&fx.workspace, RecoveryKind::Document, "a.md") {
+                Ok(recovery::Stored::Record(record)) => Some(match record.lifecycle {
+                    RecoveryState::Dirty => ("dirty", None),
+                    RecoveryState::Conflicted { conflict } => {
+                        ("conflicted", Some(conflict.disk_version))
+                    }
+                    RecoveryState::Clean => ("clean", None),
+                    RecoveryState::Removed => ("removed", None),
+                }),
+                _ => None,
+            }
+        }
+
+        /// A conflict whose file goes back to the baseline collapses to
+        /// dirty, and one whose file moves on to another text takes it as its
+        /// new retained side; each is recorded before the reconcile ends,
+        /// with no tick.
+        #[tokio::test]
+        async fn a_conflicts_collapse_to_dirty_and_its_new_side_are_recorded_before_the_reconcile_ends(
+        ) {
+            for (file, expected) in [
+                ("base", ("dirty", None)),
+                ("other", ("conflicted", Some(content_hash("other")))),
+            ] {
+                let fx = fixture(&[("a.md", "base")]);
+                let (handle, _frames) = attached(&fx, "a.md").await;
+                let session = Arc::clone(handle.session());
+                session.apply_replace("c1", "mine").unwrap();
+                fx.external_write("a.md", "theirs");
+                let stat = fx.workspace.stat("a.md").unwrap();
+                session.test_force_conflict("theirs".to_string(), &stat);
+                fx.external_write("a.md", file);
+                observed_and_held(&session, &fx).await;
+                reconcile(&session, &fx).await;
+                assert_eq!(
+                    record_says(&fx),
+                    Some(expected),
+                    "the file back at {file:?}: what the record says"
+                );
+            }
+        }
+
+        /// A conflict over a file that is gone, whose absence holds again,
+        /// enters itself over the side it already holds: it clears its pending
+        /// observation and takes no slot.
+        #[tokio::test]
+        async fn a_conflicts_entry_over_the_side_it_holds_takes_no_slot() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _frames) = attached(&fx, "a.md").await;
+            let session = Arc::clone(handle.session());
+            session.apply_replace("c1", "hello!").unwrap();
+            std::fs::remove_file(fx.root.path().join("a.md")).unwrap();
+            observed_and_held(&session, &fx).await;
+            reconcile(&session, &fx).await;
+            let marker = content_hash(REMOVED_DISK_MARKER);
+            assert_eq!(side_of(&session), Some(marker), "fixture: over the removal");
+            observed_and_held(&session, &fx).await;
+            assert!(
+                session.lock_state().session_state.has_observation(),
+                "fixture: the absence is pending again"
+            );
+            let mut parked = session.test_on_next_slot_wait();
+            reconcile(&session, &fx).await;
+            assert_eq!(
+                (
+                    parked.try_recv().is_ok(),
+                    side_of(&session),
+                    session.lock_state().session_state.has_observation()
+                ),
+                (false, Some(marker), false),
+                "(parked on the slot, the side, an observation pending)"
+            );
+        }
+
+        /// A reload whose caller is dropped while its invalidation's job is
+        /// held at the store: the job runs to its end, so the record is
+        /// removed, but nothing commits, and the guard goes with the job's
+        /// unread answer. The session keeps its head, unrecorded, its slot
+        /// with a step in flight and its record due; the tick takes that step
+        /// as unsettled and rebases the head.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_dropped_during_its_invalidation_leaves_its_head_for_the_tick() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "a.md").await;
+            let hold = StageHold::new(&fx, Stage::Unlink, RECORD, RECORD);
+            let reloading = reload_in_task(&session, &fx);
+            assert!(hold.entered(), "fixture: the invalidation is held");
+            reloading.abort();
+            hold.release();
+            drop(bounded(session.record_slot.lock()).await);
+            let (unrecorded, due) = {
+                let slot = session.record_slot.try_lock().expect("the slot is free");
+                let st = session.lock_state();
+                (slot.unrecorded(&st), st.recovery_pending)
+            };
+            let dropped = (
+                state_of(&session),
+                seen(&session),
+                unrecorded,
+                due,
+                pair_on_disk(&fx, "a.md"),
+            );
+            bounded(session.persist_pending_recovery(&fx.workspace)).await;
+            let (record, journal) = pair_on_disk(&fx, "a.md");
+            assert_eq!(
+                (
+                    dropped,
+                    seen(&session),
+                    record.map(|(text, version, _)| (text, version)),
+                    journal
+                ),
+                (
+                    (
+                        ("hello!".to_string(), "dirty"),
+                        format!(
+                            "{}, in flight",
+                            slot_line("recorded", "foreign", None, false, true, false)
+                        ),
+                        true,
+                        true,
+                        (None, true)
+                    ),
+                    slot_line("recorded", "none", Some(2), false, false, false),
+                    Some(("hello!".to_string(), 2)),
+                    false
+                ),
+                "(once dropped (the session, the slot, unrecorded, its record due, the \
+                 pair), the slot after the tick, the record, the journal)"
             );
         }
     }
@@ -21363,7 +23742,13 @@ mod tests {
             fx.external_write(chosen, "alpha disk\nbeta\n");
             let stat = fx.workspace.stat(chosen).unwrap();
             session
-                .merge_disk_now("alpha disk\nbeta\n".to_string(), &stat, true, true)
+                .merge_disk_now(
+                    &fx.workspace,
+                    "alpha disk\nbeta\n".to_string(),
+                    &stat,
+                    true,
+                    true,
+                )
                 .await;
             assert!(
                 session.conflict_baseline().is_some(),
@@ -23166,12 +25551,15 @@ mod tests {
             for path in paths {
                 let (handle, _frames) = attach(&fx, path, "w1", None).await;
                 let session = Arc::clone(handle.session());
+                // A removal takes the slot itself, so it comes first.
+                if path == "removed.md" {
+                    session.mark_removed(&fx.workspace).await;
+                }
                 let _slot = Arc::clone(&session.record_slot).lock_owned().await;
                 let _freeze = (path == "frozen.md").then(|| fx.registry.freeze());
                 match path {
                     "closed.md" => session.closed.store(true, Ordering::SeqCst),
                     "moving.md" => session.lock_state().move_mark = Some(SessionState::Clean),
-                    "removed.md" => session.mark_removed(),
                     _ => {}
                 }
                 let epoch = (path == "other.md").then_some("another object");
