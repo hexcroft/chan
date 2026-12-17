@@ -41,7 +41,31 @@ print(json.dumps(m["recovery_marker"]))
 PY
 )
 if [[ $command == reading ]]; then
-    expression="(() => { const marker = $marker; const keys = Object.keys(localStorage).filter(k => k.startsWith('chan:editor-buffer:') && k.includes('recovery/note.md')); return {marker, origin: location.origin, stored: keys.some(k => (localStorage.getItem(k) ?? '').includes(marker)), editor: [...document.querySelectorAll('.cm-content')].some(e => e.textContent.includes(marker)), page: document.readyState}; })()"
+    # A copy's key percent-encodes its root and path, so the note is matched
+    # on the stored value's path. Only a current copy counts, as only one is
+    # offered: no copy names it in preds at its generation and no later
+    # generation of its history replaced it.
+    expression=$(cat <<JS
+(() => {
+  const marker = $marker;
+  const copies = [];
+  for (const key of Object.keys(localStorage)) {
+    if (!key.startsWith('chan:recovery:')) continue;
+    let v = null;
+    try { v = JSON.parse(localStorage.getItem(key) ?? 'null'); } catch { continue; }
+    if (v?.format === 2 && typeof v.history === 'string' && Number.isSafeInteger(v.gen)) copies.push({key, v});
+  }
+  const named = new Set();
+  const top = new Map();
+  for (const {v} of copies) {
+    for (const p of Array.isArray(v.preds) ? v.preds : []) named.add(p?.key + '#' + p?.gen);
+    top.set(v.history, Math.max(top.get(v.history) ?? -1, v.gen));
+  }
+  const current = copies.filter(({key, v}) => v.draft === false && v.part === 'recovery/note.md' && !named.has(key + '#' + v.gen) && v.gen === top.get(v.history));
+  return {marker, origin: location.origin, stored: current.some(({v}) => typeof v.text === 'string' && v.text.includes(marker)), editor: [...document.querySelectorAll('.cm-content')].some(e => e.textContent.includes(marker)), page: document.readyState};
+})()
+JS
+)
     node "$here/inspect.mjs" "$OWNER_INSPECTOR" eval "$OWNER_PAGE" "$expression" > "$output"
     exit 0
 fi

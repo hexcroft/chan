@@ -110,7 +110,9 @@ import { setSocketFactory } from "../api/transport";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import { resetDocSyncForTests } from "./docSync.svelte";
-import { bufferKey, readEditorBuffer } from "./editorBuffer";
+import { installRecovery, recoveryKeys, storedCopies } from "../__tests__/recoveryStorage";
+import type { WorkspaceInfo } from "../api/types";
+import { workspace } from "./workspace.svelte";
 import {
   activeLayout, allPaneTabs, cancelMissingFileCheck, cancelPaneMode, chooseFirstAttachForTab, clearMovedTabMissing, clearRecentlyClosedTabsForTest, forgetFileChecksForTests,
   closeFileTabAfterMove, closeTab, commitPaneMode, conflictDialog, dismissConflict, enterPaneMode, flagExternalChange, forceReloadFromDisk, isDirty,
@@ -948,6 +950,8 @@ const awaited = () => w.http.find((h) => !h.abandoned && !h.delivered && /^(RELO
 
 let app: Record<string, unknown> | null = null;
 let target: HTMLElement | null = null;
+/// The recovery copies, installed for each schedule as the app installs them.
+let stopRecovery: () => void = () => {};
 
 const live = (): FileTab | undefined => readTab(w.tabId);
 /// The panes of a layout, and the file tabs each holds.
@@ -1382,7 +1386,7 @@ function checkStep(): void {
   const removed = (x: string) => [...w.ext.values()].some((did) => did.get(x) === "removed");
   const held = tabTokens();
   for (const x of held) w.shown.add(x);
-  for (const path of [PATH_A, PATH_B]) for (const x of tokensOf(readEditorBuffer(path)?.content)) held.add(x);
+  for (const path of [PATH_A, PATH_B]) for (const copy of storedCopies(path)) for (const x of tokensOf(copy.text)) held.add(x);
   for (const x of w.typed) {
     if (held.has(x) || w.landed.has(x) || taken.has(x) || w.released.has(x) || removed(x)) continue;
     violate("kept", `${x} is in no editor, tab, file or recovery copy, nor in the server's document at the tab's path, and no answer gave it up`);
@@ -1518,6 +1522,9 @@ function install(): void {
   localStorage.setItem("chan.docsync", "1");
   installDemoWorkspace({ metadata: { workspaceRoot: "demo", label: "demo", generatedAt: 1_700_000_000_000, fileCount: 1, textCount: 1 },
     files: [{ path: PATH_A, kind: "document", size: INITIAL.length, mtime: 1, content: INITIAL }] });
+  // The workspace's root names its recovery copies; a window waits for it
+  // before it stores one.
+  workspace.info = { root: "demo" } as unknown as WorkspaceInfo;
   setSocketFactory((url) => new Sock(url) as unknown as WebSocket);
   vi.spyOn(console, "warn").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1536,6 +1543,7 @@ function install(): void {
 }
 
 function uninstall(): void {
+  workspace.info = null;
   setSocketFactory(null);
   uninstallDemoWorkspace();
   localStorage.clear();
@@ -1545,8 +1553,10 @@ function uninstall(): void {
 
 async function begin(): Promise<void> {
   w = new World(`t${(runs += 1)}`);
-  for (const path of [PATH_A, PATH_B]) localStorage.removeItem(bufferKey(path));
+  stopRecovery();
+  for (const key of recoveryKeys()) localStorage.removeItem(key);
   resetLayout([fileTab({ id: w.tabId, path: PATH_A, mode: "source", content: INITIAL, saved: INITIAL, savedMtime: 1, savedMtimeNs: ns(1) })]);
+  stopRecovery = installRecovery();
   target = document.body.appendChild(document.createElement("div"));
   app = mount(Harness, { target });
   await settle();
@@ -1555,6 +1565,8 @@ async function begin(): Promise<void> {
 async function end(): Promise<void> {
   if (app) unmount(app);
   app = null;
+  stopRecovery();
+  stopRecovery = () => {};
   target?.remove();
   target = null;
   cancelPaneMode();

@@ -29,7 +29,8 @@ import { UncertainOutcomeError } from "../api/errors";
 import { setFetchImpl } from "../api/transport";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
-import { flushPendingBufferWrites, readEditorBuffer } from "../state/editorBuffer";
+import { installRecovery, storedCopyText } from "../__tests__/recoveryStorage";
+import { storeAllCopiesNow } from "../state/recoveryCopies.svelte";
 import { dismissStatus, ui } from "../state/store.svelte";
 import { closeTab, isDirty, layout, type FileTab, type LeafNode } from "../state/tabs.svelte";
 import { standaloneDrafts } from "../state/workspace.svelte";
@@ -72,6 +73,7 @@ const NAMED = "Text of the file that was moved or deleted";
 const OFFERED = "This tab may hold the only copy of the draft's text. Save as new draft writes it to a new draft.";
 const mounted: Array<Record<string, unknown>> = [];
 let timers: TimerTrack;
+let stopRecovery: () => void = () => {};
 
 /// The routes a standalone tenant that serves drafts answers the save by: a
 /// new draft or drawing is made and takes a write. It serves no drafts list.
@@ -93,6 +95,7 @@ beforeEach(() => {
   // Every request the case does not stub is one this tenant does not serve.
   setFetchImpl(async () => new Response(JSON.stringify({ error: "not served" }), { status: 404 }));
   localStorage.clear();
+  stopRecovery = installRecovery();
 });
 
 afterEach(async () => {
@@ -101,7 +104,7 @@ afterEach(async () => {
   document.body.innerHTML = "";
   dismissStatus();
   await settle();
-  flushPendingBufferWrites();
+  stopRecovery();
   localStorage.clear();
   await closeTabsAndForgetKeptDrafts();
   standaloneDrafts.dir = null;
@@ -168,10 +171,11 @@ function sentences(target: HTMLElement): string[] {
   );
 }
 
-/// What recovery storage holds for `path` once every queued write has landed.
+/// What recovery storage holds for `path` once every copy a tab needs is
+/// stored.
 function stored(path: string): string | null {
-  flushPendingBufferWrites();
-  return readEditorBuffer(path)?.content ?? null;
+  storeAllCopiesNow();
+  return storedCopyText(path);
 }
 
 describe("the missing state of a standalone window's tab whose draft is gone", () => {

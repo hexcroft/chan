@@ -49,8 +49,8 @@ import { installResumeWakeListeners } from "../wakeGap";
 /// import edge points one way (docSync -> tabs) and the classic save path
 /// works even if this module never loads.
 
+import { SvelteSet } from "svelte/reactivity";
 import {
-  Annotation,
   ChangeSet,
   Compartment,
   Text,
@@ -82,7 +82,7 @@ import {
   WS_RECONNECT_BACKOFF_MAX_MS,
 } from "../api/transport";
 import { sessionWindowId, type ConflictDisk } from "../api/client";
-import { externalValue } from "../editor/base";
+import { externalValue, sessionChange } from "../editor/base";
 import { isDraftPath } from "./workspace.svelte";
 import { isEditableText, isExcalidraw } from "./fileTypes";
 import { linesHeld } from "./linesHeld";
@@ -121,6 +121,7 @@ import {
   noteLocalEdit,
   tabsForPath,
 } from "./tabs.svelte";
+import { storeCopyNowForTab } from "./recoveryCopies.svelte";
 import { uiConfirm } from "./confirm.svelte";
 // Imported after `./tabs.svelte` so `tabs.svelte` always finishes initialising
 // before `store.svelte` registers its top-level sinks. Because `store.svelte`
@@ -136,10 +137,6 @@ setWindowDiscardedReader(
 /// Feature flag. Default ON (the server half is live); localStorage
 /// `chan.docsync = "0"` opts a browser out, and the capability probe
 /// below silently turns everything off against a pre-doc-sync server.
-/// Marks a change of the editor's document the session makes itself (its
-/// replace and replay at an attach): no edit of the person's.
-const sessionChange = Annotation.define<boolean>();
-
 const DOCSYNC_FLAG_KEY = "chan.docsync";
 const DOCSYNC_DEFAULT_ON = true;
 
@@ -532,6 +529,20 @@ type FlushWaiter = {
 // ---- session ---------------------------------------------------------------
 
 const registry = new Map<string, DocSession>();
+/// Moves whenever a session joins or leaves `registry`, so an effect that
+/// read a tab's answer (`localUnflushed`) runs again for the session that
+/// came or went since. Written from a plain count, so a move made inside an
+/// effect does not make that effect depend on it.
+let registryRevision = $state(0);
+let registryMoves = 0;
+
+/// Tabs whose session ended with a push of this window's landed and not
+/// written, as far as it had heard (`ownPushUnflushed`): the server may
+/// still hold that text alone, so the tab is protected as its session
+/// protected it (`localUnflushed`), and nothing marks it unsaved. A
+/// session's flush or snapshot that says the text is written ends it, as do
+/// a classic save that lands, a Reload, a load and the tab's close.
+const unflushedAfterRelease = new SvelteSet<string>();
 
 /// The paths a resolution's request to the resolve route (a Reload's or an
 /// Overwrite's) is out for, each with the number of such requests. The server
@@ -629,7 +640,7 @@ export class DocSession {
   /// and its name. Undefined where none named it (`diskConflictAt`).
   private conflictDisk: ConflictDisk | undefined = undefined;
   private haveSnapshot = false;
-  private firstAttachChoice = false;
+  private firstAttachChoice = $state(false);
   /// The two texts the person said yes over when asked whether Overwrite
   /// server text may take out text another tab of this page shows: the
   /// server's as the session holds it and the editor's
@@ -686,6 +697,13 @@ export class DocSession {
   /// frames so `flush()` can resolve immediately when there is nothing
   /// unflushed.
   private serverDirty = false;
+  /// Whether a push of this window's landed and the server has not said its
+  /// file holds it: set when the push's own echo comes, and by a dirty
+  /// snapshot that settles a push left in doubt, which may be among what the
+  /// server holds unwritten. Only a flush or a snapshot that says the text is
+  /// written ends it, and another writer's update never sets it
+  /// (`localUnflushed`).
+  private ownPushUnflushed = $state(false);
   /// The save error this session wrote for a flush the server could not
   /// make, or the one a marked tab came to it with. A flush that lands or a
   /// snapshot that says the server's text is written clears it, and only
@@ -708,11 +726,11 @@ export class DocSession {
   /// and the next bind, a hold and the session's end judge from it.
   private unboundBase: UnboundBase | null = null;
 
-  private pushInFlight = false;
+  private pushInFlight = $state(false);
   /// The socket that sent the currently in-flight push, so an initial or
   /// mid-session snapshot cannot retire a push owned by this socket.
   private pushSocket: WebSocket | null = null;
-  private pushOutcomeUnresolved = false;
+  private pushOutcomeUnresolved = $state(false);
   /// push-stale latch: the authority version our next push must reach
   /// before re-pushing (the missed broadcasts are already in flight on
   /// this socket).
@@ -885,6 +903,30 @@ export class DocSession {
       return sendableUpdates(this.view.state).length > 0;
     }
     return lf(this.tab.content) !== (this.haveSnapshot ? this.shadowText.toString() : lf(this.tab.saved ?? ""));
+  }
+
+  /// True while this window holds a change of the document that no file is
+  /// known to hold: text held for the person's choice at a first attach, a
+  /// push on the wire or in doubt, a push of its own that landed and has not
+  /// been flushed, or an edit the editor has not sent. Unlike
+  /// `hasUnflushedState`, another writer's unwritten change alone answers
+  /// false. Text typed before collab is installed is the tab's buffer past
+  /// its saved text, which the tab shows itself.
+  ///
+  /// Every term is reactive but the editor's unsent edits, which CodeMirror
+  /// holds: typing changes the tab's buffer, and the edit leaves this term
+  /// through a push, which moves the reactive ones.
+  localUnflushed(): boolean {
+    if (this.firstAttachChoice || this.pushInFlight || this.pushOutcomeUnresolved || this.ownPushUnflushed) return true;
+    return this.view !== null && this.collabInstalled && sendableUpdates(this.view.state).length > 0;
+  }
+
+  /// The server said it holds nothing unwritten: no push of this window's
+  /// is left out of the file, this session's or one an earlier session of
+  /// the tab left (`unflushedAfterRelease`).
+  private endOwnPushUnflushed(): void {
+    this.ownPushUnflushed = false;
+    unflushedAfterRelease.delete(this.tabId);
   }
 
   /// A first snapshot can arrive between editor mounts. Until collab is
@@ -1583,6 +1625,9 @@ export class DocSession {
       this.tab.diskConflicted = false;
       this.tab.saveError = FIRST_ATTACH_CHOICE_REASON;
       this.mirror();
+      // The choice keeps the tab's text; its copy is stored and proved now,
+      // so what the choice says of a recovery copy reads what storage holds.
+      storeCopyNowForTab(this.tabId);
       if (enteringHold) showFirstAttachConflict(this.tab);
       return "hold";
     }
@@ -2677,6 +2722,11 @@ export class DocSession {
     }
     const sameSocket = this.ws !== null && this.snapshotSocket === this.ws;
     const pushOwnedByThisSocket = this.ws !== null && this.pushSocket === this.ws;
+    // A push in doubt that this snapshot settles may have landed in what the
+    // server holds unwritten; the snapshot cannot tell it from another
+    // writer's change.
+    const pushWasInDoubt = this.pushInFlight || this.pushOutcomeUnresolved ||
+      (this.batch !== null && !this.batch.echoed) || this.tab.unresolvedLivePush === true;
     const epoch = typeof f.epoch === "string" ? f.epoch : null;
     this.endNoFileWait();
     // Whether this snapshot comes from another server session object than
@@ -2906,6 +2956,8 @@ export class DocSession {
     }
     this.staleLatch = null;
     this.serverDirty = f.dirty;
+    if (!f.dirty) this.endOwnPushUnflushed();
+    else if (pushWasInDoubt && !this.pushInFlight) this.ownPushUnflushed = true;
     if (!f.dirty) this.endFlushError();
     this.cursors.clear();
     for (const c of f.cursors) {
@@ -3059,6 +3111,10 @@ export class DocSession {
     this.answerTimedOut = false;
     this.savedTextInDoubt = false;
     this.serverDirty = false;
+    // The reload discarded what the server held unwritten, a push of this
+    // window's that landed with it, an earlier session's of the tab
+    // included.
+    this.endOwnPushUnflushed();
     this.shadowConflicted = false;
     this.conflictDisk = undefined;
     this.shadowText = Text.empty;
@@ -3352,7 +3408,10 @@ export class DocSession {
       return false;
     }
     if (this.batch && f.version === this.batch.baseVersion &&
-        sameUpdates(this.batch.updates, f.updates.slice(0, this.batch.updates.length))) this.batch.echoed = true;
+        sameUpdates(this.batch.updates, f.updates.slice(0, this.batch.updates.length))) {
+      this.batch.echoed = true;
+      this.ownPushUnflushed = true;
+    }
     this.shadowText = text;
     this.shadowVersion += parsed.length;
     // The shadow now continues in the object this socket is attached to,
@@ -3464,6 +3523,7 @@ export class DocSession {
     }
     this.endFlushError();
     this.serverDirty = f.dirty;
+    if (!f.dirty) this.endOwnPushUnflushed();
     if (f.mtime_ns !== undefined) {
       this.shadowMtimeNs = f.mtime_ns;
       // The time of the server's write is the file's time for the server's
@@ -3648,7 +3708,16 @@ export class DocSession {
     this.slot = null;
     this.collabInstalled = false;
     this.cursors.clear();
+    // A push of this window's that landed and that the server has not said it
+    // wrote is not known to be in the file after this end either. The tab
+    // keeps the protection, with no unsaved mark: the server writes it. A
+    // rename leaves it at a path the tab is no longer on, and the end marks
+    // the tab unsaved for that (`settleMarkAtEnd`).
+    if (this.ownPushUnflushed && !this.leavingPath && liveFileTabById(this.tabId) !== null) {
+      unflushedAfterRelease.add(this.tabId);
+    }
     registry.delete(this.tabId);
+    registryRevision = ++registryMoves;
     this.settleSaveLineAtEnd();
     setTabDocState(this.tab, null);
   }
@@ -3701,6 +3770,7 @@ export function acquireDocSession(tab: FileTab): DocSession | null {
   }
   const session = new DocSession(tab);
   registry.set(tab.id, session);
+  registryRevision = ++registryMoves;
   return session;
 }
 
@@ -3729,6 +3799,8 @@ export function docSyncRosterChanged(): void {
 export function resetDocSyncForTests(): void {
   for (const s of [...registry.values()]) s.release({ immediate: true });
   registry.clear();
+  unflushedAfterRelease.clear();
+  registryRevision = ++registryMoves;
   resolutionsOut.clear();
   writtenBeforeLoss.clear();
   serverSupportsDocSync = null;
@@ -3817,14 +3889,25 @@ registerLiveSessionKind({
   unflushed(tabId: string) {
     return registry.get(tabId)?.hasUnflushedState() ?? false;
   },
+  localUnflushed(tabId: string) {
+    void registryRevision;
+    return unflushedAfterRelease.has(tabId) || (registry.get(tabId)?.localUnflushed() ?? false);
+  },
   // No classic write of the tab's text lands while a document session
-  // lives, so there is none for it to recover from.
-  fallbackSaved() {},
+  // lives, so there is none for it to recover from. One that lands after
+  // its end writes the tab's text, a push an ended session left unwritten
+  // included, and so does a resolution's answer, which ends here too.
+  fallbackSaved(tabId: string) {
+    unflushedAfterRelease.delete(tabId);
+  },
   // A document session holds nothing of the buffer outside the editor,
   // whose text the resolution's answer replaces; what it holds of the
   // document that went is reset.
   tookDisk(tabId: string) {
     registry.get(tabId)?.resetForDiskText();
+  },
+  bufferEnded(tabId: string) {
+    unflushedAfterRelease.delete(tabId);
   },
   // A session that holds the tab's saves is its one writer, and the base a
   // tab names is written only by its gate.

@@ -4,7 +4,7 @@
 // of tabs and an active tab id. Splits can be horizontal or vertical and
 // nested arbitrarily.
 
-import { flushSync, untrack } from "svelte";
+import { untrack } from "svelte";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { privacy } from "@chan/web-shared/privacy";
 import { programSummary, programVisual, type ProgramStatus } from "./programStatus";
@@ -72,7 +72,6 @@ import {
 import { isDraftPath } from "./workspace.svelte";
 import { decidingStale, DraftGoneError, draftGone, noteDraftBorn, onDraftsListed, refreshDrafts } from "./drafts.svelte";
 import { reportUncertainOutcome } from "./mutationReport";
-import { flushPendingBufferWrites, readEditorBuffer } from "./editorBuffer";
 import {
   configureTabDocs,
   hubFor,
@@ -88,6 +87,13 @@ import {
   recordCaret,
   rekeyCaret,
 } from "./caretIndex";
+import { newUuid } from "./ids";
+import {
+  bumpLocalEdit,
+  flushEditsBeforeLeave as leaveWithEditsKept,
+  flushEditsToRecovery as storeEditsForRecovery,
+  registerRecoveryHost,
+} from "./recoveryCopies.svelte";
 // `uiPathPrompt` lives in store.svelte, which has a TOP-LEVEL side
 // effect (`registerDraftPromotionSink(...)`) that calls back into THIS
 // module. A static `import { uiPathPrompt } from "./store.svelte"`
@@ -355,15 +361,6 @@ export function tabSendsNothing(t: FileTab): boolean {
 export const DOC_RECOVERY_UNAVAILABLE = "No recovery copy is available. Copy this tab's text somewhere safe before reloading the page or choosing Use server text.";
 export const DOC_DISK_CONFLICT_BODY = "Use disk text replaces the shared live document, including other people's live edits, with the file on disk. Overwrite disk writes the server's live document over the external disk changes. Text in this tab that has not reached the server is not included in that write.";
 
-/// Presentation only: a stale or unreadable entry cannot back a copy claim.
-export function hasCurrentRecoveryCopy(path: string, content: string): boolean {
-  try {
-    const entry = readEditorBuffer(path);
-    return entry?.path === path && entry.content === content;
-  } catch {
-    return false;
-  }
-}
 
 /// Live doc-session presence mirrored onto a FileTab (`FileTab.doc`).
 export type DocTabState = {
@@ -403,6 +400,13 @@ export type FileTab = {
   /// "contact" identity surfaces everywhere it matters.
   fileKind: FileKind;
   id: string;
+  /// One id per open life of the tab: an open, a restore from a saved layout
+  /// and a reopen of a closed tab each mint a new one, even where a reopen
+  /// takes the closed tab's `id` back, while a reorder, a move to another
+  /// pane or side, a detach and an editor remount keep it. It keys the tab's
+  /// recovery copy and its close bookkeeping, which belong to one life and
+  /// must not pass to the next. Not persisted: a reload is a new life.
+  tabLifetimeId: string;
   path: string;
   /// In-memory buffer; flushed on save.
   content: string;
@@ -1854,6 +1858,10 @@ function tabForReopen(src: Tab): Tab {
     tab.teamWorkPending = undefined;
   }
   if (tab.kind === "file") {
+    // The reopened tab is a new life even where it takes the closed tab's id
+    // back, so what the closed life's recovery copy and close bookkeeping
+    // were keyed by does not pass to it.
+    tab.tabLifetimeId = newUuid();
     tab.doc = undefined;
     tab.externalChange = undefined;
     // `openedEmpty` is a claim about what a load found on disk. A reopened
@@ -3286,14 +3294,50 @@ export function sendCancelToTerminal(tabId: string, id: string): boolean {
   return sink(id);
 }
 
-const pendingEditFlushes = new Map<string, () => void>();
+/// A mounted editor's two ways to take the input it has not read into its
+/// tab.
+export type PendingEditFlush = {
+  /// Commits the input, and sends what a live session or a board would
+  /// send for it, before a close, a move or a reload inspects the tab.
+  send(): void;
+  /// Commits the input with nothing sent, for a recovery copy written while
+  /// the page hides; true when some input stayed unread.
+  hold(): boolean;
+};
 
-/// Commit a mounted editor's buffered input before close inspects the file.
-export function registerPendingEditFlush(tabId: string, flush: () => void): () => void {
+const pendingEditFlushes = new Map<string, PendingEditFlush>();
+
+/// Registers the flush of the editors mounted on `tabId`; the returned
+/// function unregisters it, unless a later registration replaced it.
+export function registerPendingEditFlush(tabId: string, flush: PendingEditFlush): () => void {
   pendingEditFlushes.set(tabId, flush);
   return () => {
     if (pendingEditFlushes.get(tabId) === flush) pendingEditFlushes.delete(tabId);
   };
+}
+
+/// Runs `tabId`'s hold: true when an editor kept input it could not read,
+/// or the hold threw, which is logged, since what a failed hold read is not
+/// known. A tab with no mounted editor holds nothing: false.
+export function holdTabEdits(tabId: string): boolean {
+  const flush = pendingEditFlushes.get(tabId);
+  if (!flush) return false;
+  try {
+    return flush.hold();
+  } catch (err) {
+    console.error("[chan] holding an editor's input failed", err);
+    return true;
+  }
+}
+
+/// Runs `tabId`'s send, if it has one; a throw reaches the caller.
+export function sendTabEdits(tabId: string): void {
+  pendingEditFlushes.get(tabId)?.send();
+}
+
+/// The tabs with a registered flush: those with a mounted editor.
+export function editFlushTabIds(): string[] {
+  return [...pendingEditFlushes.keys()];
 }
 
 /// Commit the buffered input of each of `tabs` that has a mounted editor,
@@ -3304,33 +3348,27 @@ export function registerPendingEditFlush(tabId: string, flush: () => void): () =
 /// Not called from an effect or a derived, since a commit writes its tab's
 /// buffer.
 export function flushTabEdits(tabs: readonly Tab[]): void {
-  for (const tab of tabs) if (tab.kind === "file") pendingEditFlushes.get(tab.id)?.();
+  for (const tab of tabs) if (tab.kind === "file") sendTabEdits(tab.id);
 }
 
-/// Put every tab's unsaved input in its recovery buffer now, for a window
-/// that goes without closing its tabs: a hide or a close of the window runs
+/// Put every tab's unsaved input in its recovery copy now, for a window
+/// that may go without closing its tabs: a hide or a close of the window runs
 /// none of a tab's closes, and an unload runs no component teardown and may
 /// not come at all when a desktop webview is destroyed. Each mounted editor
-/// commits its buffered input, the effects that queue a recovery write for a
-/// buffer run, and the queued writes are written. It never throws, since its
-/// callers are an unload handler and a window's hide or close, all of which
-/// must finish: a failure is logged and what did commit is still written. Not
-/// called from an effect or a derived: it runs svelte's flush, which an
-/// effect already runs inside, and each commit writes a tab's buffer.
+/// holds its buffered input (`holdTabEdits`: read, nothing sent), svelte's
+/// pending updates run, and every copy a tab needs is stored and proved
+/// (`recoveryCopies.svelte.ts`). It never throws: its callers are an unload
+/// handler and a window's hide or close, all of which must finish. Not
+/// called from an effect or a derived: it runs svelte's flush.
 export function flushEditsToRecovery(): void {
-  for (const flush of pendingEditFlushes.values()) {
-    try {
-      flush();
-    } catch (err) {
-      console.error("[chan] committing an editor's input before the window goes failed", err);
-    }
-  }
-  try {
-    flushSync();
-  } catch (err) {
-    console.error("[chan] running effects before the window goes failed", err);
-  }
-  flushPendingBufferWrites();
+  storeEditsForRecovery();
+}
+
+/// `flushEditsToRecovery`, then each tab's last push before a deliberate
+/// leave (a window's close or hide, a reload): the copies are kept before
+/// anything is sent, so a send that throws loses nothing.
+export function flushEditsBeforeLeave(): void {
+  leaveWithEditsKept();
 }
 
 export function registerTerminalCloseSink(tabId: string, sink: TerminalCloseSink): () => void {
@@ -3754,7 +3792,7 @@ async function confirmCloseTabs(
   const unchecked: FileTab[] = [];
   for (const tab of tabs) {
     if (tab.kind !== "file") continue;
-    pendingEditFlushes.get(tab.id)?.();
+    sendTabEdits(tab.id);
     // A load reads into a buffer of its own, so a loading tab still holds
     // its text until the install, and a read that fails leaves it there. It
     // runs no save, since a save over a load writes nothing, and its close
@@ -4157,6 +4195,7 @@ async function loadTabContent(
     t.refusedUnwritten = false;
     t.unresolvedLivePush = false;
     t.lastLivePushText = undefined;
+    noteBufferEnded(t.id);
     // A push left in doubt at another path carried an edit of the buffer this
     // install replaces.
     t.pushesLeftBehind = undefined;
@@ -4372,6 +4411,7 @@ export async function openInPane(
     kind: "file",
     fileKind,
     id: id("tab"),
+    tabLifetimeId: newUuid(),
     path,
     content: "",
     saved: "",
@@ -4737,6 +4777,7 @@ function dropTabsById(ids: ReadonlySet<string>, detachSessions = false): void {
       );
     }
     if (found.tab.kind === "file") draftLetsGoOfClosedFileTab(id);
+    if (found.tab.kind === "file") noteBufferEnded(id);
   }
   reapTabDocs(liveFileTabIds());
 }
@@ -4802,7 +4843,7 @@ async function closeTabOnce(
   let discarded = false;
   let emptyDiscard: EmptyFileDiscard = "failed";
   // Draft and empty-file closes inspect the buffer before the save funnel.
-  if (tab.kind === "file" && !opts?.force) pendingEditFlushes.get(tab.id)?.();
+  if (tab.kind === "file" && !opts?.force) sendTabEdits(tab.id);
   // A forced close runs no draft flow, so the draft's file is where it was
   // unless the caller says the path was deleted.
   const keptDraft = opts?.force
@@ -4876,6 +4917,7 @@ async function closeTabOnce(
     );
   }
   if (now.tab.kind === "file") draftLetsGoOfClosedFileTab(tabId);
+  if (now.tab.kind === "file") noteBufferEnded(tabId);
   reapTabDocs(liveFileTabIds());
   // Do NOT auto-collapse an empty Hybrid pane. Closing the last tab
   // should leave the pane in place rendering the empty landing so the
@@ -5680,6 +5722,9 @@ const TAB_CLONE_DECISIONS: Record<TabFieldName, "carry" | "drop"> = {
   styleToolbarOpen: "carry",
   submitAgent: "carry",
   syntaxHighlight: "carry",
+  // A move, a reorder and Hybrid Nav are the same life of the tab; a reopen
+  // mints a new one in `tabForReopen`.
+  tabLifetimeId: "carry",
   teamWorkPending: "carry",
   terminalActivity: "carry",
   terminalActivityPulsing: "carry",
@@ -7085,13 +7130,22 @@ export function setTabContent(tab: FileTab, content: string): void {
 /// is counted here, and a Reload answered after it replaces none of it.
 ///
 /// A tab a hub holds takes it through the hub instead, with its line ends
-/// made "\n" as an editor makes them; such a tab has no live session, whose
-/// judgment is all the count is for. "refused" means the hub turned it down,
-/// since it inserts text while a view composes: nothing changed, and the
-/// caller keeps what it would have replaced.
+/// made "\n" as an editor makes them. Such a tab has no live session, the
+/// one reader of `noteLocalEdit`'s count, so only its lifetime's count
+/// (`bumpLocalEdit`) moves, and only when the write changes the hub's text:
+/// the hub answers "applied" to a write of the text it holds. "refused"
+/// means the hub turned it down, since it inserts text while a view
+/// composes: nothing changed, and the caller keeps what it would have
+/// replaced.
 export function setTabContentByPerson(tab: FileTab, content: string): "applied" | "refused" {
   const hub = hubFor(tab.id);
-  if (hub !== undefined) return hub.personWrite(content.replace(/\r\n?/g, "\n"));
+  if (hub !== undefined) {
+    const next = content.replace(/\r\n?/g, "\n");
+    const changes = next !== hub.text();
+    const result = hub.personWrite(next);
+    if (result === "applied" && changes) bumpLocalEdit(tab.tabLifetimeId);
+    return result;
+  }
   if (content === tab.content) return "applied";
   noteLocalEdit(tab.id);
   setTabContent(tab, content);
@@ -7103,11 +7157,17 @@ export function setTabContentByPerson(tab: FileTab, content: string): "applied" 
 /// the runs the strip deletes, built over the hub's text, so a live preedit
 /// beside them stays: a whole-text write would be a diff the hub can refuse
 /// whole while a view composes. "refused" means the strip would delete a
-/// character of a live preedit, and nothing changed. A legacy tab takes the
-/// stripped text as the person's whole-text write.
+/// character of a live preedit, and nothing changed; a strip that deletes
+/// nothing is "applied" and counts no edit. A legacy tab takes the stripped
+/// text as the person's whole-text write.
 export function stripTabTrailingWhitespace(tab: FileTab): "applied" | "refused" {
   const hub = hubFor(tab.id);
-  if (hub !== undefined) return hub.personChange(trailingWhitespaceChange(hub.text()));
+  if (hub !== undefined) {
+    const change = trailingWhitespaceChange(hub.text());
+    const result = hub.personChange(change);
+    if (result === "applied" && !change.empty) bumpLocalEdit(tab.tabLifetimeId);
+    return result;
+  }
   return setTabContentByPerson(tab, stripTrailingWhitespaceText(tab.content));
 }
 
@@ -7210,7 +7270,8 @@ export function isDirty(t: Tab): boolean {
 const AUTOSAVE_DEBOUNCE_MS = 800;
 const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 /// The running save of each tab that has one, which a later call joins.
-const savingTabs = new Map<string, Promise<SaveHold>>();
+/// Reactive, for `saveInFlightOrFailed`.
+const savingTabs = new SvelteMap<string, Promise<SaveHold>>();
 const savingTabActivity = $state<Record<string, boolean>>({});
 
 /// Reactive membership for session acquisition. The editor observes this
@@ -7588,9 +7649,14 @@ function heardPastAnswer(t: FileTab, answer: FileResponse): boolean {
 /// (`noteLocalEdit`).
 const localEdits = new Map<string, number>();
 
-/// Count an edit the person made in `tabId`'s editor or board.
+/// Count an edit the person made in `tabId`'s editor or board, here and in
+/// the count of the tab's lifetime (`bumpLocalEdit`). The tab is looked up
+/// untracked, so a caller inside an effect does not come to follow the
+/// layout.
 export function noteLocalEdit(tabId: string): void {
   localEdits.set(tabId, (localEdits.get(tabId) ?? 0) + 1);
+  const tab = untrack(() => liveFileTabById(tabId));
+  if (tab) bumpLocalEdit(tab.tabLifetimeId);
 }
 
 function localEditsOf(tabId: string): number {
@@ -8103,12 +8169,23 @@ export type LiveSessionKind = {
   /// The force-reload prompt keys on this; for an attached tab
   /// `content === saved` only means "confirmed", not "on disk".
   unflushed: (tabId: string) => boolean;
+  /// Does `tabId`'s session hold a change of this window's that no file is
+  /// known to hold: a local edit it has not confirmed, a push in flight or
+  /// in doubt, a change not yet offered, or a push of its own that changed
+  /// the document and has not been flushed? Such a push of a session that
+  /// has ended answers true too, until a flush or snapshot says it is
+  /// written, a classic save lands (`fallbackSaved`), or the tab's buffer
+  /// ends (`bufferEnded`). Another writer's unflushed change alone answers
+  /// false. The answer is reactive: an effect or a derived that reads it
+  /// runs again when it changes.
+  localUnflushed?: (tabId: string) => boolean;
   /// A classic PUT for `tabId` just landed on disk. A drawing's session
   /// degraded with its channel still up uses this to resync and take
   /// ownership of saves back, so there is one writer again instead of a
-  /// session that stays degraded-classic for the rest of its life. A
-  /// document session has nothing to do here: no classic write of its
-  /// tab's text lands while it lives.
+  /// session that stays degraded-classic for the rest of its life. No
+  /// classic write of a document's text lands while its session lives. Of
+  /// either kind, what a released session of the tab kept for a push of its
+  /// own that the server had not written ends: the file holds the tab's text.
   fallbackSaved: (tabId: string) => void;
   /// `tabId` took the disk's content through a conflict's resolution, which
   /// runs no load: its buffer is the answer's, and the user discarded with
@@ -8139,12 +8216,18 @@ export type LiveSessionKind = {
   /// Optional first-document-attach choice handler. Only the owning
   /// session kind answers; classic and scene conflicts use their paths.
   firstAttachChoice?: (tabId: string, action: "reload" | "overwrite") => boolean;
+  /// `tabId`'s buffer ended: a load put the file's text in it, or the tab
+  /// closed. What a released session of the tab kept for a push of its own
+  /// that the server had not written protects that buffer, and ends with it
+  /// (`localUnflushed`).
+  bufferEnded?: (tabId: string) => void;
 };
 
 const docSaveDelegates: DocSaveDelegate[] = [];
 const docReleaseHooks: ((tabId: string, immediate: boolean, leavingPath?: boolean) => void)[] = [];
 const docSavePausedQueries: ((tabId: string) => boolean)[] = [];
 const docUnflushedQueries: ((tabId: string) => boolean)[] = [];
+const localUnflushedQueries: ((tabId: string) => boolean)[] = [];
 const docFallbackSavedHooks: ((tabId: string) => void)[] = [];
 const docTookDiskHooks: ((tabId: string) => void)[] = [];
 const keptPastReloadHooks: ((tabId: string) => boolean)[] = [];
@@ -8155,6 +8238,13 @@ const diskConflictQueries: ((tabId: string) => ConflictDisk | undefined)[] = [];
 const readConflictDiskHooks: ((path: string, disk: ConflictDisk) => void)[] = [];
 const docResolutionHooks: ((tabId: string, answer: ResolvedText, took: ResolutionTook) => boolean)[] = [];
 const docFirstAttachChoices: ((tabId: string, action: "reload" | "overwrite") => boolean)[] = [];
+const bufferEndedHooks: ((tabId: string) => void)[] = [];
+
+/// Tell the live-session kinds that `tabId`'s buffer ended
+/// (`LiveSessionKind.bufferEnded`).
+function noteBufferEnded(tabId: string): void {
+  for (const hook of bufferEndedHooks) hook(tabId);
+}
 
 /// Register a live-session kind, once per sync module at ITS module load.
 /// A kind answers for the tab ids it holds and defers on the rest, so the
@@ -8164,6 +8254,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   docReleaseHooks.push(kind.release);
   docSavePausedQueries.push(kind.savePaused);
   docUnflushedQueries.push(kind.unflushed);
+  if (kind.localUnflushed) localUnflushedQueries.push(kind.localUnflushed);
   docFallbackSavedHooks.push(kind.fallbackSaved);
   docTookDiskHooks.push(kind.tookDisk);
   if (kind.keptPastReload) keptPastReloadHooks.push(kind.keptPastReload);
@@ -8174,6 +8265,7 @@ export function registerLiveSessionKind(kind: LiveSessionKind): void {
   if (kind.readConflictDisk) readConflictDiskHooks.push(kind.readConflictDisk);
   docResolutionHooks.push(kind.tookResolution);
   if (kind.firstAttachChoice) docFirstAttachChoices.push(kind.firstAttachChoice);
+  if (kind.bufferEnded) bufferEndedHooks.push(kind.bufferEnded);
 }
 
 /// Receives a file's modified time (a nanosecond token) and, when known, its
@@ -8208,6 +8300,19 @@ export function noteSavedStat(
 
 export function isDocUnflushed(tabId: string): boolean {
   return docUnflushedQueries.some((q) => q(tabId));
+}
+
+/// Whether `tabId`'s live session holds a change of this window's that no
+/// file is known to hold (`LiveSessionKind.localUnflushed`). Reactive.
+export function isLocalUnflushed(tabId: string): boolean {
+  return localUnflushedQueries.some((q) => q(tabId));
+}
+
+/// Whether a classic save of `t` is running, or a save error stands on it
+/// while its text is not its saved text. An error left on a tab whose text
+/// is its saved text guards nothing. Reactive.
+export function saveInFlightOrFailed(t: FileTab): boolean {
+  return savingTabs.has(t.id) || (t.saveError != null && t.content !== t.saved);
 }
 
 /// Release a tab's live session, if any. Every registered hook runs (a
@@ -8300,7 +8405,9 @@ export function setTabDocState(t: FileTab, doc: DocTabState | null): void {
 /// and reads the tab as the save left it; a save that fails fails each of
 /// them.
 function performSave(t: FileTab): Promise<SaveHold> {
-  const running = savingTabs.get(t.id);
+  // Read untracked: a save started from an effect must not make that effect
+  // depend on the entry the save then writes.
+  const running = untrack(() => savingTabs.get(t.id));
   if (running) {
     saveAgainAfterCurrent.add(t.id);
     return running;
@@ -10000,7 +10107,7 @@ export async function closeFileTabAfterMove(
 ): Promise<void> {
   const tab = tabNamedInPane(paneId, tabId);
   if (!tab) return;
-  if (tab.kind === "file") pendingEditFlushes.get(tab.id)?.();
+  if (tab.kind === "file") sendTabEdits(tab.id);
   if (tab.kind === "file" && tab.loading && holdsUnsavedText(tab)) {
     notify(`${namedSaveError(tab, "it is still loading from disk")} It stays in this window.`);
     return;
@@ -10211,6 +10318,8 @@ function restoreFileTabFromSer(sertab: SerTab): FileTab {
     kind: "file",
     fileKind: restoredFileKind,
     id: id("tab"),
+    // A saved layout holds no lifetime: the restored tab is a new life.
+    tabLifetimeId: newUuid(),
     path: restoredPath,
     content: "",
     saved: "",
@@ -10557,7 +10666,7 @@ type TabMatch = {
 /// does; so does a missing file's text and a gone draft's, saved or not
 /// (`holdsOnlyCopyText`).
 function reconcileProtectedTab(t: Tab): boolean {
-  if (t.kind === "file") pendingEditFlushes.get(t.id)?.();
+  if (t.kind === "file") sendTabEdits(t.id);
   return (
     t.kind === "file" &&
     (savingTabs.has(t.id) || holdsOnlyCopyText(t))
@@ -11993,3 +12102,32 @@ function followRenameWhileLoading(t: FileTab, before: string, cut = false): void
   if (picked !== undefined) notify(ended);
   void loadTabContent(t.id, t.path);
 }
+
+/// Every file tab the layout holds, on either side of each pane; read
+/// reactively.
+export function openFileTabs(): FileTab[] {
+  const out: FileTab[] = [];
+  for (const node of Object.values(layout.nodes)) {
+    if (node.kind !== "leaf") continue;
+    for (const t of [...node.tabs, ...(node.bTabs ?? [])]) if (t.kind === "file") out.push(t);
+  }
+  return out;
+}
+
+registerRecoveryHost({
+  openFileTabs,
+  tabById: liveFileTabById,
+  // A tab whose text has not arrived (its first load runs or failed) holds
+  // only a placeholder, never text of its own. A push of the tab's still held
+  // unconfirmed may carry text the file does not hold, session or none.
+  protects: (t) =>
+    (t.saved !== undefined && holdsOnlyCopyText(t)) ||
+    t.doc?.firstAttachChoice === true ||
+    t.unresolvedLivePush === true ||
+    isLocalUnflushed(t.id) ||
+    saveInFlightOrFailed(t),
+  flushTabIds: editFlushTabIds,
+  holdEdits: holdTabEdits,
+  sendEdits: sendTabEdits,
+  busy: (tabId) => hubFor(tabId)?.busy() === true,
+});

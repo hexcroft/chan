@@ -9,6 +9,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 
 import { mountApp, stubAppEnvironment, unmountApp } from "./__tests__/app";
+import { plantCopy } from "./__tests__/recoveryStorage";
 
 stubAppEnvironment();
 
@@ -36,12 +37,15 @@ test("the app's load removes the stored snapshots and keeps other keys", async (
   expect(sessionStorage.getItem("chan:term-snapshot:term_f"), "sessionStorage is not swept").toBe("session store");
 });
 
-// The sweep goes ahead of the editor-buffer prune, so a prune the store stops
-// cannot leave a snapshot behind: the snapshot's removal comes before the
-// prune's first read of a buffer entry.
-test("the load removes the snapshots before it prunes the editor buffers", async () => {
+// The sweep goes ahead of the recovery copies' load-time sweep, so a sweep
+// the store stops cannot leave a snapshot behind: the snapshot's removal comes
+// before that sweep's first read of a copy. A format-1 entry an earlier
+// release wrote is that release's to prune, and the load leaves it as it is.
+test("the load removes the snapshots before it sweeps the recovery copies, and leaves a format-1 entry", async () => {
   localStorage.setItem("chan:term-snapshot:term_a", "{}");
-  localStorage.setItem("chan:editor-buffer:order", JSON.stringify({ content: "x", updatedAt: Date.now(), path: "a.md", sessionId: "previous-load" }));
+  const copy = plantCopy("a.md", "x", { root: "/an-earlier-workspace", lock: false });
+  const legacy = JSON.stringify({ content: "x", updatedAt: Date.now(), path: "a.md", sessionId: "previous-load" });
+  localStorage.setItem("chan:editor-buffer:order", legacy);
   const calls: string[] = [];
   const getItem = Storage.prototype.getItem;
   const removeItem = Storage.prototype.removeItem;
@@ -57,10 +61,12 @@ test("the load removes the snapshots before it prunes the editor buffers", async
   await mountApp();
 
   const swept = calls.indexOf("remove chan:term-snapshot:term_a");
-  const pruned = calls.indexOf("get chan:editor-buffer:order");
+  const read = calls.indexOf(`get ${copy}`);
   expect(swept, "the sweep removed the snapshot").toBeGreaterThanOrEqual(0);
-  expect(pruned, "the prune read the buffer entry").toBeGreaterThanOrEqual(0);
-  expect(swept, "the snapshot went before the prune's read").toBeLessThan(pruned);
+  expect(read, "the recovery sweep read the copy").toBeGreaterThanOrEqual(0);
+  expect(swept, "the snapshot went before the recovery sweep's read").toBeLessThan(read);
+  expect(calls.filter((call) => call.startsWith("remove chan:editor-buffer")), "no format-1 entry removed").toEqual([]);
+  expect(getItem.call(localStorage, "chan:editor-buffer:order"), "the format-1 entry is as it was").toBe(legacy);
 });
 
 /// The runner's own process, typed here rather than package-wide: an error
@@ -73,16 +79,16 @@ const runner = globalThis as unknown as {
   };
 };
 
-// The prune's read of a buffer entry the store will not hand over fails
-// inside the prune, so nothing is thrown out of the app's load, and the
-// snapshot sweep still runs.
-test("a buffer entry the prune cannot read throws nothing out of the app's load, and the sweep still runs", async () => {
+// The recovery sweep's read of a copy the store will not hand over fails
+// inside the sweep, so nothing is thrown out of the app's load, the snapshot
+// sweep still runs, and the copy stays.
+test("a recovery copy the sweep cannot read throws nothing out of the app's load, and the snapshot sweep still runs", async () => {
   localStorage.setItem("chan:term-snapshot:term_a", "{}");
-  localStorage.setItem("chan:editor-buffer:unreadable", JSON.stringify({ content: "x", updatedAt: Date.now(), path: "a.md", sessionId: "previous-load" }));
+  const unreadable = plantCopy("a.md", "x", { root: "/an-earlier-workspace", lock: false });
   const getItem = Storage.prototype.getItem;
   let refused = 0;
   vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, key: string) {
-    if (key === "chan:editor-buffer:unreadable") {
+    if (key === unreadable) {
       refused += 1;
       throw new DOMException("storage read refused", "SecurityError");
     }
@@ -99,8 +105,8 @@ test("a buffer entry the prune cannot read throws nothing out of the app's load,
   }
 
   const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)!);
-  expect(refused, "the prune asked for the entry").toBeGreaterThan(0);
+  expect(refused, "the recovery sweep asked for the copy").toBeGreaterThan(0);
   expect(thrown.map(String), "nothing was thrown out of the app's load").toEqual([]);
   expect(keys.filter((key) => key.startsWith("chan:term-snapshot:")), "no snapshot left").toEqual([]);
-  expect(keys, "the entry it could not read is left alone").toContain("chan:editor-buffer:unreadable");
+  expect(keys, "the copy it could not read is left alone").toContain(unreadable);
 });

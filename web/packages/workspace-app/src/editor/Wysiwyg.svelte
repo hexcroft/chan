@@ -12,7 +12,9 @@
   import { parentDir } from "../state/format";
   import {
     createValueSync,
+    createViewInputWatch,
     findField,
+    isLocalEdit,
     makeFindAdapter,
     makeThemeCompartment,
   } from "./base";
@@ -86,7 +88,6 @@
     toggleCodeBlocks,
     trailingWhitespaceHighlight,
   } from "./tools";
-  import { cmDrainInput } from "../state/replica/cmInput";
 
   let {
     value = $bindable(""),
@@ -104,6 +105,7 @@
     onSubmit,
     onSelectionChange,
     onCaretChange,
+    onLocalEdit,
     onTagClick = () => {},
     onWikiClick = () => {},
     onImageClick = () => {},
@@ -148,6 +150,10 @@
     onSubmit?: () => void;
     onSelectionChange?: () => void;
     onCaretChange?: (from: number, to: number) => void;
+    /// Called once for each transaction of the person's own that changes
+    /// the document (`isLocalEdit`), never for one a peer, a session, the
+    /// bound value or a hub brought.
+    onLocalEdit?: () => void;
     onTagClick?: (tag: string) => void;
     onWikiClick?: (args: WikiLinkClickArgs) => void;
     onImageClick?: (args: ImageClickArgs) => void;
@@ -180,6 +186,7 @@
 
   let host: HTMLDivElement | undefined;
   let view: EditorView | undefined;
+  const inputWatch = createViewInputWatch();
   let overlayLifetime: EditorOverlayLifetime | undefined;
 
   /// Focus frames requested and not yet run. One that ran after the editor
@@ -440,12 +447,15 @@
   }
   /// Has the view read, now, the DOM input CodeMirror still holds: on
   /// Android a composition's commit waits for the next frame. The host calls
-  /// it before a move of the tab, whose copy must hold that input. It reads
-  /// untracked, so an effect that drains does not come to follow the text
-  /// and caret the read writes.
-  export function drainInput(): void {
+  /// it before a move of the tab, whose copy must hold that input, and
+  /// before a recovery copy is written, which must not claim to hold input
+  /// the view could not read: true while some stays unread, false with no
+  /// view. It reads untracked, so an effect that drains does not come to
+  /// follow the text and caret the read writes.
+  export function drainInput(): boolean {
     const v = view;
-    if (v) untrack(() => cmDrainInput(v));
+    if (!v) return false;
+    return untrack(() => inputWatch.drain(v));
   }
   /// Every view update throws away the DOM input CodeMirror has not read
   /// yet, so a reconfigure, which nothing typed asked for, has the view read
@@ -670,6 +680,8 @@
         writeSideCompartment.of(writeSideExtensions(readonly)),
         editableCompartment.of(EditorView.editable.of(!readonly)),
         EditorView.updateListener.of((u) => {
+          inputWatch.note(u.view);
+          if (onLocalEdit) for (const tr of u.transactions) if (isLocalEdit(tr)) onLocalEdit();
           if (valueSync) sync.onDocChanged(u, (s) => (value = s));
           if (u.docChanged || u.selectionSet) {
             onSelectionChange?.();
@@ -883,6 +895,7 @@
     // What the view has not read yet reaches the tab before the view goes,
     // and before a bubble's dismissal updates it.
     drainInput();
+    inputWatch.stop();
     if (activeBubble) activeBubble.dismiss();
     overlayLifetime?.destroy();
     view?.destroy();

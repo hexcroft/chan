@@ -15,7 +15,7 @@ import {
 } from "../api/desktop";
 import { discardWindowSessionLocal, retainNativeTerminalExit, recoverFailedWindowClose, setTransientStatus, ui } from "./store.svelte";
 import { connectionHealth } from "./connectionHealth.svelte";
-import { allPaneTabs, consumeLastMovedOutSession, flushEditsToRecovery, hasAnyTab, layout, peekLastMovedOutSession, terminalCloseIdentity } from "./tabs.svelte";
+import { allPaneTabs, consumeLastMovedOutSession, flushEditsBeforeLeave, hasAnyTab, layout, peekLastMovedOutSession, terminalCloseIdentity } from "./tabs.svelte";
 
 export type CloseConfirmChoice = "hide" | "close" | "cancel";
 
@@ -115,7 +115,7 @@ export async function requestNativeWindowClose(options: {
     } else if (native.last_shown) {
       await openConfirm(native, moved, !!options.terminalExit || !hasAnyTab());
     } else {
-      flushEditsToRecovery();
+      flushEditsBeforeLeave();
       const answer = await answerNativeWindowClose(native.id, nativeCloseOccupancy(), true, moved);
       if (answer === "closed") {
         consumeLastMovedOutSession();
@@ -136,7 +136,7 @@ export async function answerCloseConfirm(close: boolean): Promise<boolean> {
   const native = closeConfirmState.native;
   if (!native) return false;
   const prompt = closeConfirmState.resolve;
-  if (close) flushEditsToRecovery();
+  if (close) flushEditsBeforeLeave();
   try {
     const answer = await answerNativeWindowClose(native.id, nativeCloseOccupancy(), close, closeConfirmState.moved);
     if (answer === "closed") {
@@ -181,7 +181,7 @@ export function cancelCloseConfirmForConnectionChange(): void {
 /// with why the desktop kept the window shown, which also goes to the status
 /// bar so a hide from the chord or the command deck reads it, or with `null`.
 export async function flushAndHideWindow(): Promise<string | null> {
-  flushEditsToRecovery();
+  flushEditsBeforeLeave();
   const refusal = await hideWindowFromCloseConfirm();
   if (refusal) setTransientStatus(refusal);
   return refusal;
@@ -197,7 +197,7 @@ export async function flushAndCloseWindow(options?: {
   discard: () => void;
   stillWanted?: () => boolean;
 }): Promise<string | null> {
-  flushEditsToRecovery();
+  flushEditsBeforeLeave();
   if (isManagedNativeCloseSurface() && await requestNativeWindowClose()) return null;
   if (options) {
     const refusal = await closeWindowRefusal();

@@ -14,6 +14,7 @@ import {
   type Tab,
   type TerminalTab,
 } from "../state/tabs.svelte";
+import { newUuid } from "../state/ids";
 
 /// A clean document tab: its content equals what was saved, so closing it
 /// never raises the unsaved-changes prompt.
@@ -22,6 +23,7 @@ export function fileTab(partial: Partial<FileTab> = {}): FileTab {
     kind: "file",
     fileKind: "document",
     id: "file-1",
+    tabLifetimeId: newUuid(),
     path: "notes/a.md",
     content: "saved",
     saved: "saved",
