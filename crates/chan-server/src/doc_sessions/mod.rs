@@ -3221,10 +3221,14 @@ impl DocSession {
     }
 
     /// Run `plan`, a record step's I/O, under `held` in a blocking job that
-    /// owns the guard, and settle the slot from what the store answered.
-    /// Gives the guard back with what the step came to, or none where the job
-    /// failed: the guard went with it, `in_flight` still set, and the step is
-    /// `Unknown`. A caller dropped meanwhile leaves the guard with the job.
+    /// owns the guard, and settle the slot from what the store answered; the
+    /// path's void mark is cleared, under the guard, once the step's first
+    /// operation, its publication or removal of the record, is `Done`
+    /// ([`Ran::first`]), whatever the removal after the empty record
+    /// answers. Gives the guard back with what the step came to, or none
+    /// where the job failed: the guard went with it, `in_flight` still set,
+    /// and the step is `Unknown`. A caller dropped meanwhile leaves the guard
+    /// with the job.
     async fn run_plan(
         &self,
         mut held: SlotHeld,
@@ -3268,25 +3272,28 @@ impl DocSession {
                 )
             }
         };
+        let voids = matches!(ran.first(), Outcome::Done(()));
         let end: fn(Result<(), String>) -> StepEnd = match ran.first() {
             Outcome::Done(()) => |removed| StepEnd::Done { removed },
             Outcome::NotDone(_) => |settled| StepEnd::NotDone(settled.err().unwrap_or_default()),
             Outcome::Unknown(_) => |settled| StepEnd::Unknown(settled.err().unwrap_or_default()),
         };
         let settled = held.slot.settle(ran, before);
-        match &settled {
-            // The record's name holds the committed state's record, or
-            // nothing, and any journal beside it is void: nothing of a push's
-            // step this session refused is left to load.
-            Ok(()) => recovery::unmark(workspace, &self.path),
-            Err(error) => {
-                tracing::debug!(
-                    path = self.path,
-                    %error,
-                    first = held.slot.fault.as_deref(),
-                    "a record step of a document is not done"
-                );
-            }
+        if voids {
+            // The record's name holds the committed state's record, the empty
+            // record or none, and any journal beside it is void: nothing of a
+            // push's step this session refused is left to load. A removal of
+            // the empty record that is not `Done` stays owed, its error the
+            // step's.
+            recovery::unmark(workspace, &self.path);
+        }
+        if let Err(error) = &settled {
+            tracing::debug!(
+                path = self.path,
+                %error,
+                first = held.slot.fault.as_deref(),
+                "a record step of a document is not done"
+            );
         }
         (Some(held), end(settled))
     }
@@ -26502,6 +26509,324 @@ mod tests {
                 ),
                 "(the write's answer, the record unchanged, the journal's batches by client, \
                  what a copy serves)"
+            );
+        }
+    }
+
+    // ---- what a push's answer and the slot's repair leave to the next -----
+
+    mod push_answers {
+        use super::pair_load::fail_stage;
+        use super::record_slot::{pair_on_disk, seen, slot_line};
+        use super::*;
+        use chan_workspace::sidecar_store::stages::Stage;
+
+        const RECORD: &str = "v1/documents/a.md.json";
+
+        /// What `handle`'s push of `text` at the end of its session's text,
+        /// at `base`, answers, as its Debug form.
+        async fn append(handle: &DocAttachHandle, fx: &Fixture, base: u64, text: &str) -> String {
+            let end = handle
+                .session()
+                .http_read_view()
+                .content
+                .encode_utf16()
+                .count();
+            let pushed = handle
+                .push(
+                    Ok(&fx.workspace),
+                    base,
+                    None,
+                    vec![update("c1", json!([end, [0, text]]))],
+                )
+                .await;
+            format!("{:?}", pushed.map(|_| ()))
+        }
+
+        /// Whether `a.md` is marked in `fx`'s store.
+        fn marked(fx: &Fixture) -> bool {
+            recovery::marked(&fx.workspace, "a.md")
+        }
+
+        /// The text of each draft of `fx`, by name.
+        fn drafts(fx: &Fixture) -> Vec<(String, String)> {
+            let Ok(names) = std::fs::read_dir(fx.workspace.drafts_dir()) else {
+                return Vec::new();
+            };
+            let mut drafts: Vec<(String, String)> = names
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter_map(|name| {
+                    let primary = fx.workspace.drafts_dir().join(&name).join("draft.md");
+                    std::fs::read_to_string(primary)
+                        .ok()
+                        .map(|text| (name, text))
+                })
+                .collect();
+            drafts.sort();
+            drafts
+        }
+
+        /// What a new registry of this process serves for `a.md` in `fx`, or
+        /// why its attach was refused, then the drafts, the pair, whether the
+        /// path is marked and the notices the registry holds.
+        async fn later_session(
+            fx: &Fixture,
+        ) -> (
+            Result<Value, String>,
+            Vec<(String, String)>,
+            (Option<(String, u64)>, bool),
+            bool,
+            Vec<RecoveryNotice>,
+        ) {
+            let later = Arc::new(DocRegistry::new());
+            let served = tokio::time::timeout(
+                GATE_BOUND,
+                later.attach(&fx.workspace, "a.md", "w-later", None),
+            )
+            .await
+            .expect("the attach ends");
+            let served = match served {
+                Ok(mut handle) => Ok(drain(&mut handle.take_frames()).remove(0)["doc"].clone()),
+                Err(error) => Err(error.to_string()),
+            };
+            let (record, journal) = pair_on_disk(fx, "a.md");
+            (
+                served,
+                drafts(fx),
+                (record.map(|(text, version, _)| (text, version)), journal),
+                marked(fx),
+                later.recovery_notices(),
+            )
+        }
+
+        /// A session of `a.md` (`hello`) whose push of `X` is refused after
+        /// its record step's rename, the outcome not known, so the path is
+        /// marked; then a tick whose removal of the record is not done, so
+        /// the next repair publishes the empty record first.
+        async fn refused_then_removal_not_done(
+            fx: &Arc<Fixture>,
+        ) -> (DocAttachHandle, mpsc::UnboundedReceiver<String>) {
+            let (handle, rx) = attach(fx, "a.md", "w1", None).await;
+            let session = Arc::clone(handle.session());
+            let (failing, failed) = fail_stage(fx, Stage::PublishEnd, RECORD);
+            let refused = append(&handle, fx, 0, "X").await;
+            drop(failing);
+            let (failing, removal) = fail_stage(fx, Stage::Unlink, RECORD);
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(failing);
+            assert_eq!(
+                (
+                    refused.starts_with("Err(NotRecorded"),
+                    failed.load(Ordering::SeqCst),
+                    removal.load(Ordering::SeqCst),
+                    pair_on_disk(fx, "a.md").0.map(|(text, ..)| text),
+                    marked(fx)
+                ),
+                (true, 1, 1, Some("helloX".to_string()), true),
+                "fixture: (the push refused, its failures, the tick's failed removals, the \
+                 record, marked)"
+            );
+            (handle, rx)
+        }
+
+        /// The schedule of a repair whose empty record is published `Done`
+        /// and whose removal of it fails at `stage` named `rel`, leaving the
+        /// slot holding `owed`: the mark is cleared at the publication, the
+        /// removal stays owed with its error the fault, a push of `Y` is
+        /// confirmed, the session is closed for good with no workspace, and a
+        /// new registry of the process serves `helloY` with no draft and no
+        /// notice.
+        async fn a_published_empty_record_clears_the_mark(
+            stage: Stage,
+            rel: &'static str,
+            owed: &str,
+        ) {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = refused_then_removal_not_done(&fx).await;
+            let session = Arc::clone(handle.session());
+            let (failing, cleanup) = fail_stage(&fx, stage, rel);
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(failing);
+            let after_tick = (cleanup.load(Ordering::SeqCst), seen(&session), marked(&fx));
+            let confirmed = append(&handle, &fx, 0, "Y").await;
+            let closed = fx
+                .registry
+                .close_all_at_shutdown(None, &fx.self_writes, StopKind::Close)
+                .await;
+            assert_eq!(
+                (after_tick, confirmed, closed.lost, later_session(&fx).await),
+                (
+                    (1, slot_line(owed, "none", None, true, true, false), false),
+                    "Ok(())".to_string(),
+                    Vec::<String>::new(),
+                    (
+                        Ok(json!("helloY")),
+                        vec![],
+                        (Some(("helloY".to_string(), 1)), false),
+                        false,
+                        vec![]
+                    )
+                ),
+                "((the tick's failed cleanups, the slot, marked), the push of Y, the close's \
+                 losses, (what a later session serves, the drafts, the pair, marked, the \
+                 notices))"
+            );
+        }
+
+        /// The repair's removal of its published empty record is not done:
+        /// the mark is cleared all the same, and the confirmed `helloY` is
+        /// served by a later session.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_published_empty_record_clears_the_mark_though_its_removal_is_not_done() {
+            a_published_empty_record_clears_the_mark(Stage::Unlink, RECORD, "class none").await;
+        }
+
+        /// The repair's removal of its published empty record is not known:
+        /// the mark is cleared all the same, and the confirmed `helloY` is
+        /// served by a later session.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_published_empty_record_clears_the_mark_though_its_removal_is_not_known() {
+            a_published_empty_record_clears_the_mark(
+                Stage::UnlinkDirSync,
+                "v1/documents",
+                "unsettled",
+            )
+            .await;
+        }
+
+        /// The repair's publication of the empty record is not done: the
+        /// mark stays, and once the session is closed for good with no
+        /// workspace a later session keeps the refused `helloX` as a draft,
+        /// told of, and serves the file.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_empty_record_not_published_leaves_the_mark() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = refused_then_removal_not_done(&fx).await;
+            let session = Arc::clone(handle.session());
+            let (failing, publication) = fail_stage(&fx, Stage::PublishStart, RECORD);
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(failing);
+            let after_tick = (
+                publication.load(Ordering::SeqCst),
+                pair_on_disk(&fx, "a.md").0.map(|(text, ..)| text),
+                marked(&fx),
+            );
+            let closed = fx
+                .registry
+                .close_all_at_shutdown(None, &fx.self_writes, StopKind::Close)
+                .await;
+            let (served, drafts, pair, marked, notices) = later_session(&fx).await;
+            assert_eq!(
+                (
+                    after_tick,
+                    closed.lost,
+                    (served, drafts, pair, marked),
+                    matches!(
+                        notices.as_slice(),
+                        [RecoveryNotice::Draft { path, draft, .. }]
+                            if path == "a.md" && draft == "recovered-a.md"
+                    )
+                ),
+                (
+                    (1, Some("helloX".to_string()), true),
+                    Vec::<String>::new(),
+                    (
+                        Ok(json!("hello")),
+                        vec![("recovered-a.md".to_string(), "helloX".to_string())],
+                        (None, false),
+                        false
+                    ),
+                    true
+                ),
+                "((the tick's failed publications, the record, marked), the close's losses, \
+                 (what a later session serves, the drafts, the pair, marked), the draft told \
+                 of: {notices:?})"
+            );
+        }
+
+        /// The repair's publication of the empty record is not known, its
+        /// rename done: the mark stays. Once the session is closed for good
+        /// with no workspace, a later session sweeps the empty record with
+        /// no draft, since it holds nothing, and serves the file.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_empty_record_whose_publication_is_not_known_leaves_the_mark() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = refused_then_removal_not_done(&fx).await;
+            let session = Arc::clone(handle.session());
+            let (failing, publication) = fail_stage(&fx, Stage::PublishEnd, RECORD);
+            session.persist_pending_recovery(&fx.workspace).await;
+            drop(failing);
+            let after_tick = (
+                publication.load(Ordering::SeqCst),
+                pair_on_disk(&fx, "a.md").0.map(|(text, ..)| text),
+                marked(&fx),
+            );
+            let closed = fx
+                .registry
+                .close_all_at_shutdown(None, &fx.self_writes, StopKind::Close)
+                .await;
+            assert_eq!(
+                (after_tick, closed.lost, later_session(&fx).await),
+                (
+                    (1, Some(String::new()), true),
+                    Vec::<String>::new(),
+                    (Ok(json!("hello")), vec![], (None, false), false, vec![])
+                ),
+                "((the tick's failed publications, the record, marked), the close's losses, \
+                 (what a later session serves, the drafts, the pair, marked, the notices))"
+            );
+        }
+
+        /// A reload of a session whose path is marked, a push's step refused
+        /// with its outcome not known (its journal's creation not known, the
+        /// record step after it not done): the reload's invalidation is `Done`,
+        /// which voids the pair and clears the mark under the slot, so once
+        /// the session is closed for good with no workspace a later session
+        /// serves the file's text with no draft.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reloads_invalidation_done_clears_the_mark_of_a_refused_step() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(handle.session());
+            let recorded = append(&handle, &fx, 0, "!").await;
+            let (creating, created) = fail_stage(&fx, Stage::FileSync, "v1/documents/a.md.journal");
+            let (publishing, published) = fail_stage(&fx, Stage::PublishStart, RECORD);
+            let refused = append(&handle, &fx, 1, "X").await;
+            drop((creating, publishing));
+            let failed = (
+                created.load(Ordering::SeqCst),
+                published.load(Ordering::SeqCst),
+            );
+            let marked_before = marked(&fx);
+            let resolution = tokio::time::timeout(
+                GATE_BOUND,
+                session.reload_from_disk(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED),
+            )
+            .await
+            .expect("the reload ends");
+            let after_reload = (resolution, session.http_read_view().content, marked(&fx));
+            let closed = fx
+                .registry
+                .close_all_at_shutdown(None, &fx.self_writes, StopKind::Close)
+                .await;
+            assert_eq!(
+                (
+                    (recorded, refused.starts_with("Err(NotRecorded"), failed),
+                    marked_before,
+                    after_reload,
+                    closed.lost,
+                    later_session(&fx).await
+                ),
+                (
+                    ("Ok(())".to_string(), true, (1, 1)),
+                    true,
+                    (Resolution::Resolved, "hello".to_string(), false),
+                    Vec::<String>::new(),
+                    (Ok(json!("hello")), vec![], (None, false), false, vec![])
+                ),
+                "((fixture: a push recorded, X refused, its failures), marked before the reload, \
+                 (the reload, the text, marked) after it, the close's losses, (what a later \
+                 session serves, the drafts, the pair, marked, the notices))"
             );
         }
     }
