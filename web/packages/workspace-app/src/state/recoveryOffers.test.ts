@@ -523,6 +523,48 @@ describe("loading tabs of one path share the candidates", () => {
       offers: shown(b),
     }).toEqual({ first: ["the reloaded text"], reloading: { offers: [], holder: "b" }, asked: 1, removedHolding: ["b"], holder: null, offers: [] });
   });
+
+  // The offer was decided on the text before the reload; it is decided
+  // again only once the doubt ends, and shown by no tab until then.
+  test("a reload that ends while a doubt is armed shows no offer decided before it, and decides the claim once the doubt ends", async () => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "the reloaded text" });
+    const b = await load();
+    await seat(b);
+    const first = shown(b).map((o) => o.text);
+    tab(b).loading = true;
+    await settle(b);
+    pagehide(b, true);
+    Object.assign(tab(b), { saved: "the reloaded text", content: "the reloaded text", loading: false });
+    await settle(b);
+    const inDoubt = { armed: b.copies.doubtArmed(), offers: shown(b), holder: manager.holder(name("x")) };
+    pageshow(b, true);
+    await settle(b);
+
+    expect({ first, inDoubt, gone: localStorage.getItem(key), holder: manager.holder(name("x")), offers: shown(b) }).toEqual({
+      first: ["the reloaded text"], inDoubt: { armed: true, offers: [], holder: "b" }, gone: null, holder: null, offers: [],
+    });
+  });
+
+  // An extra was decided on the first tab's text; the tab that takes it
+  // over may already show the copy's own text.
+  test("a tab that takes over an extra whose text it loaded removes that inert copy under its lock and is not offered it", async () => {
+    const now = Date.now();
+    plantText({ path: PATH, id: "x2", keyGen: null, text: "own", writtenAt: now - 1_000 });
+    const key = plantText({ path: PATH, id: "x1", keyGen: null, text: "disk now\n", writtenAt: now - 2_000 });
+    const b = await load();
+    await seat(b);
+    const alone = shown(b).map((o) => o.text);
+    await arrive(b, "t2", { saved: "disk now\n", content: "disk now\n" });
+
+    expect({
+      alone,
+      t1: shown(b, "t1").map((o) => o.text),
+      t2: shown(b, "t2"),
+      gone: localStorage.getItem(key),
+      removedHolding: ops.filter((o) => o.op === "remove" && o.key === key).map((o) => o.holder),
+      holder: manager.holder(name("x1")),
+    }).toEqual({ alone: ["own", "disk now\n"], t1: ["own"], t2: [], gone: null, removedHolding: ["b"], holder: null });
+  });
 });
 
 describe("under every grant", () => {
@@ -1032,6 +1074,38 @@ describe("Restore", () => {
     });
   });
 
+  // While a doubt is armed nothing is removed and no key but the page's own
+  // writes is read, an unprotected key included.
+  test("a Restore of an unprotected copy whose own copy is proved only during a doubt reads and removes nothing until the doubt ends", async () => {
+    const key = plantText({ path: PATH, id: "loose", keyGen: 1, text: "theirs" });
+    const bystander = plantText({ path: OTHER, id: "other", keyGen: 1, text: "another file's copy" });
+    const b = await load();
+    await seat(b);
+    writeFault = (k) => (k.startsWith("chan:recovery:") && k !== key && k !== bystander ? new DOMException("full", "QuotaExceededError") : undefined);
+    const answer = await restore(b, offers(b)[0]!);
+    await settle(b);
+    pagehide(b, true);
+    writeFault = null;
+    const reads: string[] = [];
+    const mark = ops.length;
+    readFault = (k) => {
+      if (k.startsWith("chan:recovery:")) reads.push(k);
+      return undefined;
+    };
+    freeze(b);
+    await settle(b);
+    const written = new Set(ops.slice(mark).filter((o) => o.op === "set").map((o) => o.key));
+    const others = reads.filter((k) => !written.has(k));
+    readFault = null;
+    const inDoubt = { armed: b.copies.doubtArmed(), stored: b.copies.copyStatus(life(b)).stored, wrote: written.size, others, kept: stored(key)?.text };
+    pageshow(b, true);
+    await settle(b);
+
+    expect({ answer, inDoubt, gone: localStorage.getItem(key), bystander: stored(bystander)?.text }).toEqual({
+      answer: "applied", inDoubt: { armed: true, stored: true, wrote: 1, others: [], kept: "theirs" }, gone: null, bystander: "another file's copy",
+    });
+  });
+
   // The press may wait on a confirmation for as long as the person reads
   // it: what it decided on is checked again before the text goes in.
   test.each([
@@ -1100,6 +1174,111 @@ describe("Restore", () => {
 
     expect({ offered, answer, content: tab(b).content, kept: localStorage.getItem(key) !== null }).toEqual({
       offered: ["theirs, later"], answer: "gone", content: SAVED, kept: true,
+    });
+  });
+
+  // An unprotected key rewritten in place holds text the press never saw:
+  // applying the old text would remove the new one with the key.
+  test("a Restore confirmed after another window rewrote its unprotected key in place answers gone and leaves the new text", async () => {
+    const key = plantLooseUnchecked("f", "theirs");
+    const b = await load();
+    await seat(b);
+    const pending = restore(b, offers(b)[0]!);
+    localStorage.setItem(key, JSON.stringify({ ...stored(key), text: "theirs, rewritten" }));
+    storageEvent(b, key, null, localStorage.getItem(key));
+    await settle(b);
+    const offered = shown(b).map((o) => o.text);
+    b.confirm.resolveConfirm(true);
+    const answer = await pending;
+    await settle(b);
+
+    expect({ offered, answer, content: tab(b).content, kept: stored(key)?.text }).toEqual({
+      offered: ["theirs, rewritten"], answer: "gone", content: SAVED, kept: "theirs, rewritten",
+    });
+  });
+
+  // While the first tab's press waits, a second tab of the path arrives and
+  // takes over the extra it pressed: the press answers for its own tab, and
+  // the copy stays with the tab that shows it now.
+  test.each(["the confirmation", "a lineage take"] as const)("a Restore of an extra another tab took over across %s answers gone and leaves the copy to that tab", async (wait) => {
+    const now = Date.now();
+    plantText({ path: PATH, id: "x1", keyGen: null, text: "own", writtenAt: now - 1_000 });
+    const key = wait === "the confirmation"
+      ? plantUnchecked("x2", "the extra", now - 2_000)
+      : plantText({ path: PATH, id: "x2", keyGen: null, text: "the extra", writtenAt: now - 2_000, lineage: [{ id: "a", upTo: 1 }] });
+    const b = await load();
+    let grant!: () => void;
+    b.faults.late = { names: (n) => n === name("a"), until: new Promise<void>((resolve) => (grant = resolve)) };
+    await seat(b);
+    const before = shown(b).map((o) => o.text);
+    const pending = restore(b, offers(b)[1]!);
+    await arrive(b, "t2");
+    const taken = shown(b, "t2").map((o) => o.text);
+    if (b.confirm.confirmState.open) b.confirm.resolveConfirm(true);
+    grant();
+    const answer = await pending;
+    await settle(b);
+
+    expect({ before, taken, answer, content: tab(b).content, t2: shown(b, "t2").map((o) => o.text), kept: stored(key)?.text, holder: manager.holder(name("x2")) }).toEqual({
+      before: ["own", "the extra"], taken: ["the extra"], answer: "gone", content: SAVED, t2: ["the extra"], kept: "the extra", holder: "b",
+    });
+  });
+
+  // A reload keeps the claim's lock but not its offer: what the press read
+  // was decided on the text before the reload.
+  test("a Restore confirmed while its tab reloads answers gone and leaves the claimed copy", async () => {
+    const key = plantUnchecked("q", "theirs");
+    const b = await load();
+    await seat(b);
+    const pending = restore(b, offers(b)[0]!);
+    const asked = b.confirm.confirmState.open;
+    tab(b).loading = true;
+    await settle(b);
+    b.confirm.resolveConfirm(true);
+    const answer = await pending;
+    await settle(b);
+
+    expect({ asked, answer, content: tab(b).content, kept: stored(key)?.text, holder: manager.holder(name("q")) }).toEqual({
+      asked: true, answer: "gone", content: SAVED, kept: "theirs", holder: "b",
+    });
+  });
+
+  test("a Restore pressed as its tab starts a reload answers gone and applies nothing", async () => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs" });
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    tab(b).loading = true;
+    const answer = await restore(b, offer);
+    await settle(b);
+
+    expect({ answer, content: tab(b).content, kept: stored(key)?.text, holder: manager.holder(name("x")) }).toEqual({
+      answer: "gone", content: SAVED, kept: "theirs", holder: "b",
+    });
+  });
+
+  // The first Restore answered the offer; its key waits for the tab's own
+  // copy, and a second press of the offer read before must neither put its
+  // text over what the person typed since nor wait on, and disable Restore
+  // for, a lineage id another window took since.
+  test.each([
+    ["no lineage", []],
+    ["a lineage id another window holds now", [{ id: "a", upTo: 1 }]],
+  ] as const)("a second press of an offer a Restore already answered, with %s, answers gone and keeps the typing", async (_name, lineage) => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [...lineage] });
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    writeFault = (k) => (k.startsWith("chan:recovery:") && k !== key ? new DOMException("full", "QuotaExceededError") : undefined);
+    const first = await restore(b, offer);
+    await settle(b);
+    holdName(manager, "w", name("a"));
+    type(b, "typed after the Restore");
+    const second = await restore(b, offer);
+    await settle(b);
+
+    expect({ first, second, content: tab(b).content, kept: stored(key)?.text, offers: shown(b), blocked: b.offers.offerBlocked(offer) }).toEqual({
+      first: "applied", second: "gone", content: "typed after the Restore", kept: "theirs", offers: [], blocked: false,
     });
   });
 
@@ -1295,22 +1474,67 @@ describe("a manager that fails mid-life", () => {
     });
   });
 
-  // The failed manager's word on a grant is gone, so the page gives nothing
-  // back through it: the lock of each claim it lets go stays with the page.
-  test("after a failure the page keeps the lock of each claim it lets go", async () => {
+  // The failed manager's word on a grant is gone, yet the page still gives
+  // back the lock of each claim it lets go: a window whose manager works
+  // claims the copy, and the failed page, which can prove no lock, still
+  // removes no protected key.
+  test("after a failure the page lets each claim's lock go to a healthy window and still removes no protected key", async () => {
     vi.stubGlobal("isSecureContext", true);
     vi.spyOn(console, "warn").mockImplementation(() => {});
-    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs" });
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs" });
     const b = await load();
     await seat(b);
     const before = manager.holder(name("x"));
     b.faults.query = "reject";
     focus(b);
     await settle(b);
+    const after = manager.holder(name("x"));
+    const c = await load("c");
+    await seat(c);
+    const healthy = { holder: manager.holder(name("x")), offers: shown(c) };
+    const answer = b.offers.discardCopyOffer(offers(b)[0]!);
+    await settle(b);
 
-    expect({ before, failed: b.copies.failedMidLife(), after: manager.holder(name("x")) }).toEqual({
-      before: "b", failed: true, after: "b",
+    expect({
+      before,
+      failed: b.copies.failedMidLife(),
+      after,
+      healthy,
+      answer,
+      kept: stored(key)?.text,
+      removed: ops.filter((o) => o.op === "remove" && o.key === key).length,
+      holder: manager.holder(name("x")),
+    }).toEqual({
+      before: "b",
+      failed: true,
+      after: null,
+      healthy: { holder: "c", offers: [{ key, source: "claim", text: "theirs", writer: "gone" }] },
+      answer: "discarded",
+      kept: "theirs",
+      removed: 0,
+      holder: "c",
     });
+  });
+
+  // A manager that fails while the press asks for a lineage id answers no
+  // probe, so nothing would ever enable Restore again.
+  test("a Restore whose lineage take finds the manager failing answers held and leaves Restore enabled", async () => {
+    vi.stubGlobal("isSecureContext", true);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "a", upTo: 1 }] });
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    b.faults.request = "throw";
+    const answer = await restore(b, offer);
+    await settle(b);
+
+    expect({
+      answer,
+      failed: b.copies.failedMidLife(),
+      blocked: [offer, ...offers(b)].map((o) => b.offers.offerBlocked(o)),
+      content: tab(b).content,
+    }).toEqual({ answer: "held", failed: true, blocked: [false, false], content: SAVED });
   });
 
   test("a page that never had locks restores a copy with a lineage without the gate", async () => {

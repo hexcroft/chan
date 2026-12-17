@@ -323,7 +323,9 @@ function refresh(): void {
   }
 
   // Each tab's offers: its own claimed copy, then extras, then unprotected
-  // copies, and every value this version could not fully check last.
+  // copies, and every value this version could not fully check last. A
+  // claim still to be decided again shows nothing: its offer was decided on
+  // a text its tab does not show now.
   const ranked = new Map<string, Array<{ offer: CopyOffer; rank: number; writtenAt: number }>>();
   const add = (lifetime: string, offer: CopyOffer, rank: number, writtenAt: number): void => {
     const list = ranked.get(lifetime) ?? [];
@@ -331,7 +333,7 @@ function refresh(): void {
     ranked.set(lifetime, list);
   };
   for (const claim of claims.values()) {
-    if (!claim.offer || claim.hidden || claim.lifetime === null || kept.has(claim.key)) continue;
+    if (!claim.offer || claim.hidden || claim.redecide || claim.lifetime === null || kept.has(claim.key)) continue;
     const role = claim.role === "own" ? 0 : 1;
     add(claim.lifetime, claim.offer, claim.offer.source === "unchecked" ? 3 + role : role, claim.writtenAt);
   }
@@ -386,9 +388,12 @@ function sameLineage(a: Lineage, b: Lineage): boolean {
 /// first in load order, before any tab shows a second; the rest are extras
 /// the path's first tab shows. A tab that arrives later takes over an
 /// extra, the next in that order first, never another tab's own candidate.
+/// A held claim that moves to another tab is decided again on that tab's
+/// text, which may be the copy's own.
 function assign(prefix: string, list: Scanned[], tabsOfPath: Array<{ lifetime: string; tab: FileTab }>): void {
   const lifetimesOfPath = new Set(tabsOfPath.map((t) => t.lifetime));
   const ofPath = list.map((c) => claims.get(c.key) ?? newClaim(c, prefix));
+  const shownIn = new Map(ofPath.map((c) => [c, c.lifetime]));
   for (const claim of ofPath) {
     if (claim.lifetime !== null && !lifetimesOfPath.has(claim.lifetime)) claim.lifetime = null;
   }
@@ -406,6 +411,7 @@ function assign(prefix: string, list: Scanned[], tabsOfPath: Array<{ lifetime: s
       claim.lifetime = first;
       claim.role = "extra";
     }
+    if (claim.hold && !claim.hidden && claim.lifetime !== shownIn.get(claim)) claim.redecide = true;
     if (!claim.hold && !claim.take && !claim.ended) startClaim(claim);
   }
 }
@@ -550,12 +556,13 @@ const UNKNOWN_LINEAGE_CONFIRM = {
 /// proved, the offered key is removed and its claim let go.
 ///
 /// Whatever the press waited on, it applies only if the page did not sleep
-/// meanwhile, the tab still shows the same path and text, a claimed offer's
-/// claim still holds its lock and any other offer's key is still offered.
+/// meanwhile, the tab is loaded and still shows the same path and text, a
+/// claimed offer's claim still holds its lock and shows that offer in this
+/// tab, and any other offer is still offered as it was read.
 export async function restoreCopyOffer(lifetime: string, offer: CopyOffer, apply: () => boolean): Promise<RestoreAnswer> {
   if (doubtArmed()) return "doubt";
   const tab = tabOfLifetime(lifetime);
-  if (!tab) return "gone";
+  if (!tab || !loaded(tab)) return "gone";
   if (tabBusy(tab.id)) return "busy";
   const pressRevision = localEditRevision(lifetime);
   const pressText = tab.content;
@@ -568,9 +575,12 @@ export async function restoreCopyOffer(lifetime: string, offer: CopyOffer, apply
   const carries = offer.lineage === "unknown" || offer.lineage.length > 0;
   if (carries && lockFree() && pageLockManager() === null && failedMidLife()) return "held";
   // An offer shown under a claim speaks for its key only while that claim
-  // holds the lock: once it went, another window may hold the key.
+  // holds the lock and shows it in this tab: once the lock went, another
+  // window may hold the key; once the claim moved to another tab, was
+  // answered, or waits to be decided on a reloaded text, the offer read
+  // here is not the one it shows.
   const claimed = offer.source === "claim" || offer.writer === "gone";
-  if (claimed && !holding(claim)) return "gone";
+  if (claimed && !holdingFor(claim, lifetime)) return "gone";
   if (offer.lineage === "unknown") {
     if (!(await uiConfirm(UNKNOWN_LINEAGE_CONFIRM))) return "cancelled";
   } else {
@@ -581,6 +591,8 @@ export async function restoreCopyOffer(lifetime: string, offer: CopyOffer, apply
       if (!locks) continue;
       const hold = await locks.take(copyLockName(entry.id), press, { ifAvailable: true });
       if (!hold) {
+        // A manager that failed during the take answers no probe.
+        if (failedMidLife()) return "held";
         probe(entry.id, offer.key);
         return "held";
       }
@@ -589,9 +601,9 @@ export async function restoreCopyOffer(lifetime: string, offer: CopyOffer, apply
   }
   if (carries && failedMidLife()) return "held";
   if (doubtArmed() || lifeGen() !== pressGen) return "doubt";
-  if ((claimed || claim !== null) && !holding(claim)) return "gone";
+  if ((claimed || claim !== null) && !holdingFor(claim, lifetime)) return "gone";
   const now = tabOfLifetime(lifetime);
-  if (!now || prefixOf(now) !== pressPrefix || tabBusy(now.id) || localEditRevision(lifetime) !== pressRevision || now.content !== pressText) {
+  if (!now || !loaded(now) || prefixOf(now) !== pressPrefix || tabBusy(now.id) || localEditRevision(lifetime) !== pressRevision || now.content !== pressText) {
     return "changed";
   }
   if (!claimed && !stillOffered(lifetime, offer)) return "gone";
@@ -604,12 +616,20 @@ function holding(claim: Claim | null): claim is Claim {
   return claim !== null && !claim.ended && claim.hold !== null;
 }
 
+/// Whether `claim` holds its lock and shows its offer in the tab of
+/// `lifetime`: not moved to another tab, not answered, and not waiting to be
+/// decided again on the text its tab shows now.
+function holdingFor(claim: Claim | null, lifetime: string): claim is Claim {
+  return holding(claim) && claim.lifetime === lifetime && !claim.hidden && !claim.redecide;
+}
+
 /// Whether storage still holds an unclaimed offer's key and the tab still
-/// offers it.
+/// offers it as it was read: a key rewritten in place since holds other
+/// text, which the press never saw.
 function stillOffered(lifetime: string, offer: CopyOffer): boolean {
   const read = readRaw(offer.key);
   if (!("raw" in read) || read.raw === null) return false;
-  return (offers.get(lifetime) ?? []).some((o) => o.key === offer.key);
+  return (offers.get(lifetime) ?? []).some((o) => sameOffer(o, offer));
 }
 
 /// After a Restore applied: the tab's copy is stored now, and only once it
@@ -659,12 +679,13 @@ function removeOffered(offer: CopyOffer, claim: Claim | null): void {
 }
 
 /// A tab's copy was proved: offers it answered with a Restore whose copy
-/// could not be kept then are retired now. A protected key waits while a
-/// doubt is armed, when none may be removed; the doubt's end retires it.
+/// could not be kept then are retired now. Nothing is retired while a doubt
+/// is armed, when no key may be removed and none but the page's own read,
+/// protected or not; the doubt's end retires them.
 function retireAnswered(lifetime: string): void {
+  if (doubtArmed()) return;
   for (const [key, entry] of [...hiddenLoose]) {
     if (entry.lifetime !== lifetime) continue;
-    if (doubtArmed() && isProtectedKey(key)) continue;
     const tab = tabOfLifetime(lifetime);
     const status = untrack(() => copyStatus(lifetime));
     if (tab && needsCopy(tab) && !status.stored) continue;
@@ -685,10 +706,12 @@ const probes = new Set<string>();
 
 /// Waits, through the page's one request for the name, until the id that
 /// refused a Restore is free, then lets it go and re-enables Restore.
+/// A page with no manager has no probe to run, so it disables nothing.
 function probe(id: string, key: string): void {
-  blocked.set(key, id);
   const locks = pageLockManager();
-  if (!locks || probes.has(id)) return;
+  if (!locks) return;
+  blocked.set(key, id);
+  if (probes.has(id)) return;
   probes.add(id);
   const owner = {};
   locks.take(copyLockName(id), owner).then(
@@ -722,11 +745,10 @@ export function installRecoveryOffers(): () => void {
       }
       if (event === "lock-failed") {
         // The manager's word on every hold is gone: no claim speaks for its
-        // key now, and no probe will answer.
-        for (const claim of [...claims.values()]) {
-          claim.hold = null;
-          dropClaim(claim);
-        }
+        // key now, and no probe will answer. Each claim still gives its
+        // hold back, so a window whose manager works can claim the copy;
+        // this page removes no protected key without a lock it can prove.
+        for (const claim of [...claims.values()]) dropClaim(claim);
         probes.clear();
         blocked.clear();
       }
