@@ -1521,7 +1521,7 @@ enum Missed {
 }
 
 impl PushJob {
-    /// Steps 5a to 5f of a push ([`DocAttachHandle::push`]): advance the head
+    /// Steps 5a to 5f of a push ([`DocAttachHandle::push_read_at`]): advance the head
     /// by the batch, admit the next text, choose the step and build its
     /// bytes, then run it, each stage only while the push still waits for
     /// it. Blocking; it waits for no lock.
@@ -3962,7 +3962,7 @@ impl DocSession {
     /// without mutating authority.
     ///
     /// A changed text is recorded before it is applied, as a push is
-    /// ([`DocAttachHandle::push`]), its step a push's of one `$http` update,
+    /// ([`DocAttachHandle::push_read_at`]), its step a push's of one `$http` update,
     /// and settled by `deadline`, which the route counts from the moment it
     /// has read the whole body. In this order:
     ///
@@ -5559,6 +5559,21 @@ impl DocAttachHandle {
         self.frames.take().expect("doc attach frames taken twice")
     }
 
+    /// A push whose frame is read now ([`Self::push_read_at`]): the form for a
+    /// caller with no frame of its own, the tests here and the control
+    /// socket's.
+    #[cfg(test)]
+    pub async fn push(
+        &self,
+        workspace: Result<&Arc<Workspace>, StateAccessError>,
+        base_version: u64,
+        epoch: Option<&str>,
+        updates: Vec<UpdateJson>,
+    ) -> Result<u64, PushError> {
+        self.push_read_at(Instant::now(), workspace, base_version, epoch, updates)
+            .await
+    }
+
     /// Version-gated batch push, recorded in the editor-session store before
     /// it is committed. A base-version mismatch is answered with
     /// `push-stale` on this attachment's own stream and returns Ok. A batch
@@ -5580,14 +5595,18 @@ impl DocAttachHandle {
     /// [`PushError::Resetting`], and no workspace as
     /// [`PushError::NotRecorded`], before any wait.
     ///
-    /// The push is settled within [`PUSH_RECORD_DEADLINE`] of its call, every
-    /// wait bounded by that one instant, in this order:
+    /// The push is settled within [`PUSH_RECORD_DEADLINE`] of `read`, the
+    /// instant its frame was read, which the route also bounds its answer by:
+    /// every wait is bounded by that one instant, however late the push is
+    /// first polled, in this order:
     ///
     /// 1. The reserved client ids, then, under the state lock alone, a
     ///    close, a freeze, another object, a move's mark and the removed
     ///    state, each refused by its own reason before any wait.
     /// 2. The record slot, awaited until the deadline; then the checks of 1
-    ///    again under the slot.
+    ///    again under the slot, and the deadline: one that has passed refuses
+    ///    the push [`PushError::NotRecorded`] before any I/O, the repair's
+    ///    included.
     /// 3. An unsettled slot is repaired first ([`DocSession::step_held`]),
     ///    within the deadline; the push's own step starts only once that is
     ///    `Done`.
@@ -5610,14 +5629,19 @@ impl DocAttachHandle {
     /// Ok carries the position of the answer (`push-ok` or `push-stale`) in
     /// this attachment's outbox: the number of frames queued to it from its
     /// registration up to and including that answer.
-    pub async fn push(
+    pub(crate) async fn push_read_at(
         &self,
+        read: Instant,
         workspace: Result<&Arc<Workspace>, StateAccessError>,
         base_version: u64,
         epoch: Option<&str>,
         updates: Vec<UpdateJson>,
     ) -> Result<u64, PushError> {
-        let deadline = Instant::now() + self.registry.push_deadline();
+        debug_assert!(
+            read <= Instant::now(),
+            "a push's frame is read before it is pushed"
+        );
+        let deadline = read + self.registry.push_deadline();
         // The changes are already grammar-checked (UpdateJson carries a
         // typed ChangeSetJson from frame decode); only the reserved
         // synthetic-participant ids are ours to police.
@@ -5639,6 +5663,10 @@ impl DocAttachHandle {
             return Err(self.not_recorded("the record slot was not free by the deadline", None));
         };
         self.check(epoch)?;
+        if Instant::now() >= deadline {
+            let fault = held.slot.fault.clone();
+            return Err(self.not_recorded("the deadline passed before the push's step", fault));
+        }
         let held = match self.session.repaired_by(held, &workspace, deadline).await {
             Ok(held) => held,
             Err(missed) => return Err(self.not_recorded(&missed.why, missed.fault)),
@@ -26519,7 +26547,7 @@ mod tests {
         use super::pair_load::fail_stage;
         use super::record_slot::{pair_on_disk, seen, slot_line};
         use super::*;
-        use chan_workspace::sidecar_store::stages::Stage;
+        use chan_workspace::sidecar_store::stages::{self, Stage};
 
         const RECORD: &str = "v1/documents/a.md.json";
 
@@ -26827,6 +26855,148 @@ mod tests {
                 "((fixture: a push recorded, X refused, its failures), marked before the reload, \
                  (the reload, the text, marked) after it, the close's losses, (what a later \
                  session serves, the drafts, the pair, marked, the notices))"
+            );
+        }
+
+        /// What `handle`'s push of `text` at the end of its session's text, at
+        /// `base`, answers where its frame was read at `read`, as its Debug
+        /// form.
+        async fn append_read_at(
+            handle: &DocAttachHandle,
+            fx: &Fixture,
+            read: Instant,
+            base: u64,
+            text: &str,
+        ) -> String {
+            let end = handle
+                .session()
+                .http_read_view()
+                .content
+                .encode_utf16()
+                .count();
+            let pushed = handle
+                .push_read_at(
+                    read,
+                    Ok(&fx.workspace),
+                    base,
+                    None,
+                    vec![update("c1", json!([end, [0, text]]))],
+                )
+                .await;
+            format!("{:?}", pushed.map(|_| ()))
+        }
+
+        /// The instant `ago` before now.
+        fn read_ago(ago: Duration) -> Instant {
+            Instant::now()
+                .checked_sub(ago)
+                .expect("the monotonic clock reaches back that far")
+        }
+
+        /// Count every stage reached in `fx`'s record store, holding each
+        /// publication of `a.md`'s record for `step` at its start.
+        fn store_reaches(fx: &Fixture, step: Duration) -> (stages::Observing, Arc<AtomicUsize>) {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let reached = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&reached);
+            let observing = stages::observe(move |at, named, stage| {
+                if at == root.as_path() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    if named == RECORD && stage == Stage::PublishStart {
+                        std::thread::sleep(step);
+                    }
+                }
+                Ok(())
+            });
+            (observing, reached)
+        }
+
+        /// What `session` holds once every job that owns its slot has let it
+        /// go: its text and version.
+        async fn settled_text(session: &DocSession) -> (String, u64) {
+            drop(
+                tokio::time::timeout(GATE_BOUND, session.record_slot.lock())
+                    .await
+                    .expect("the slot is let go"),
+            );
+            let st = session.lock_state();
+            (st.text.clone(), st.version)
+        }
+
+        /// A push whose frame was read 1100 ms ago and whose step takes
+        /// 700 ms in the store misses the deadline counted from that read,
+        /// however recently it was first polled: it is refused and not
+        /// committed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_read_1100_ms_ago_whose_step_takes_700_ms_is_not_committed() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let (slow, reached) = store_reaches(&fx, Duration::from_millis(700));
+            let read = read_ago(Duration::from_millis(1100));
+            let answer = append_read_at(&handle, &fx, read, 0, "X").await;
+            let settled = settled_text(handle.session()).await;
+            drop(slow);
+            assert_eq!(
+                (
+                    answer.starts_with("Err(NotRecorded"),
+                    reached.load(Ordering::SeqCst) > 0,
+                    settled
+                ),
+                (true, true, ("hello".to_string(), 0)),
+                "(the push refused not-recorded, its step reached the store, the text and \
+                 version once the step's job let the slot go): {answer}"
+            );
+        }
+
+        /// The control: a push whose frame is read now and whose step takes
+        /// 700 ms is committed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_read_now_whose_step_takes_700_ms_is_committed() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let (slow, reached) = store_reaches(&fx, Duration::from_millis(700));
+            let answer = append_read_at(&handle, &fx, Instant::now(), 0, "X").await;
+            let settled = settled_text(handle.session()).await;
+            drop(slow);
+            assert_eq!(
+                (answer, reached.load(Ordering::SeqCst) > 0, settled),
+                ("Ok(())".to_string(), true, ("helloX".to_string(), 1)),
+                "(the push's answer, its step reached the store, the text and version)"
+            );
+        }
+
+        /// A push whose deadline, counted from its frame's read, has passed
+        /// by the time it holds an unsettled slot is refused `not-recorded`
+        /// before any I/O: the repair is not begun and nothing reaches the
+        /// store.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_past_its_deadline_at_the_slot_begins_no_repair() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let (failing, failed) = fail_stage(&fx, Stage::PublishEnd, RECORD);
+            let refused = append(&handle, &fx, 0, "X").await;
+            drop(failing);
+            let unsettled = seen(handle.session());
+            let (counting, reached) = store_reaches(&fx, Duration::ZERO);
+            let read = read_ago(PUSH_RECORD_DEADLINE + Duration::from_millis(100));
+            let answer = append_read_at(&handle, &fx, read, 0, "Y").await;
+            let settled = settled_text(handle.session()).await;
+            drop(counting);
+            assert_eq!(
+                (
+                    (
+                        refused.starts_with("Err(NotRecorded"),
+                        failed.load(Ordering::SeqCst),
+                        unsettled.starts_with("unsettled")
+                    ),
+                    answer.starts_with("Err(NotRecorded"),
+                    reached.load(Ordering::SeqCst),
+                    settled
+                ),
+                ((true, 1, true), true, 0, ("hello".to_string(), 0)),
+                "((fixture: X refused, its failures, the slot unsettled), the late push refused \
+                 not-recorded, the stages it reached in the store, the text and version): \
+                 {answer}"
             );
         }
     }

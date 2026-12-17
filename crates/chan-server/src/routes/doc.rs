@@ -399,10 +399,12 @@ async fn pushed(owed: &mut Option<Owed>) -> Result<Result<u64, PushError>, JoinE
 
 /// Run a push in a task of its own, so that it settles by its own deadline
 /// whatever the socket does, and a socket that ends meanwhile cancels no
-/// push whose store write has begun. The task holds the attachment until the
-/// push settles.
+/// push whose store write has begun. The deadline counts from `read_at`, the
+/// instant the socket read the push's frame, however late the task is first
+/// polled. The task holds the attachment until the push settles.
 fn spawn_push(
     handle: &Arc<DocAttachHandle>,
+    read_at: Instant,
     workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
     version: u64,
     epoch: Option<String>,
@@ -415,9 +417,60 @@ fn spawn_push(
             Err(e) => Err(e),
         };
         handle
-            .push(workspace, version, epoch.as_deref(), updates)
+            .push_read_at(
+                read_at.into_std(),
+                workspace,
+                version,
+                epoch.as_deref(),
+                updates,
+            )
             .await
     })
+}
+
+/// What a test has the socket of the tenant over a root wait once, between
+/// reading a push's frame and starting its task, and the flag set once it
+/// waited.
+#[cfg(test)]
+type PushTaskWaits =
+    std::collections::HashMap<std::path::PathBuf, (Duration, Arc<std::sync::atomic::AtomicBool>)>;
+
+/// Test seam: the waits of [`PushTaskWaits`], keyed by the tenant's root.
+#[cfg(test)]
+static TEST_PUSH_TASK_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWaits>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Have the next push a socket of the tenant over `root` reads start its
+/// task `wait` after its frame's read, as a runtime that polls the task late
+/// would; the flag answered is set once the socket waited.
+#[cfg(test)]
+fn test_wait_before_next_push_task(
+    root: &std::path::Path,
+    wait: Duration,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let waited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    TEST_PUSH_TASK_WAITS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(root, (wait, Arc::clone(&waited)));
+    waited
+}
+
+/// The wait [`test_wait_before_next_push_task`] set for `state`'s tenant,
+/// taken once.
+#[cfg(test)]
+async fn wait_before_push_task(state: &AppState) {
+    let root = std::fs::canonicalize(&state.workspace_root)
+        .unwrap_or_else(|_| state.workspace_root.clone());
+    let taken = TEST_PUSH_TASK_WAITS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&root);
+    if let Some((wait, waited)) = taken {
+        waited.store(true, Ordering::SeqCst);
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// How a write to the socket ended.
@@ -565,7 +618,10 @@ async fn doc_ws<S>(
                             // given what the state answers for the workspace
                             // now, and holds it only while it runs.
                             let workspace = state.try_workspace();
-                            let task = spawn_push(&handle, workspace, version, epoch, updates);
+                            #[cfg(test)]
+                            wait_before_push_task(&state).await;
+                            let task =
+                                spawn_push(&handle, read_at, workspace, version, epoch, updates);
                             owed = Some(Owed {
                                 by: read_at + answer_limit,
                                 answer: Answer::Running(task),
@@ -1362,6 +1418,97 @@ mod tests {
                 ("snapshot".to_string(), true, Some(true), vec![]),
                 "(the opening, the step held, the socket ended by its bound and not before, \
                  what the transport took after): {ended:?}"
+            );
+        }
+
+        /// The next thing the transport saw, as [`named`], with an error
+        /// frame's reason; `none` when nothing came within [`WAIT`].
+        async fn next_with_reason(route: &mut Route) -> String {
+            match tokio::time::timeout(WAIT, route.seen.recv()).await {
+                Ok(Some(Seen::Wrote(Message::Text(text)))) => {
+                    let frame: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+                    match frame["reason"].as_str() {
+                        Some(reason) => format!("{} {reason}", frame_type(text.as_str())),
+                        None => frame_type(text.as_str()),
+                    }
+                }
+                Ok(Some(seen)) => named(&seen),
+                _ => "none".to_string(),
+            }
+        }
+
+        /// Count every stage reached in `state`'s record store.
+        fn store_reaches(
+            state: &AppState,
+        ) -> (stages::Observing, Arc<std::sync::atomic::AtomicUsize>) {
+            let root = state
+                .try_workspace()
+                .expect("the state's workspace")
+                .editor_sessions()
+                .expect("the editor-session store")
+                .root()
+                .to_path_buf();
+            let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = Arc::clone(&reached);
+            let observing = stages::observe(move |at, _, _| {
+                if at == root.as_path() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            });
+            (observing, reached)
+        }
+
+        /// A push whose task starts once its deadline, counted from the read
+        /// of its frame, has passed: nothing of it reaches the store, no
+        /// `updates` and no `push-ok` go out, and the page gets the refusal
+        /// of a missed deadline, `not-recorded`, and the close.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_whose_task_starts_past_its_deadline_writes_nothing_and_is_refused() {
+            let (_cfg, root, state) = note_state();
+            state.doc_sessions.test_set_push_deadline(PUSH_DEADLINE);
+            let waited = test_wait_before_next_push_task(
+                root.path(),
+                PUSH_DEADLINE + Duration::from_millis(200),
+            );
+            let mut route = Route::open(&state, TAKES_ALL, None, PUSH_ANSWER_LIMIT);
+            let opened = route.next().await;
+            let (counting, reached) = store_reaches(&state);
+            route.send(append(0, 9));
+            let answered = (
+                route.next().await,
+                next_with_reason(&mut route).await,
+                route.next().await,
+            );
+            let ended = tokio::time::timeout(WAIT, &mut route.ended).await.is_ok();
+            drop(counting);
+            let text = state
+                .doc_sessions
+                .get("a.md")
+                .map(|session| session.http_read_view().content);
+            assert_eq!(
+                (
+                    opened,
+                    waited.load(Ordering::SeqCst),
+                    answered,
+                    ended,
+                    reached.load(Ordering::SeqCst),
+                    text.as_deref()
+                ),
+                (
+                    "snapshot".to_string(),
+                    true,
+                    (
+                        "read".to_string(),
+                        "error not-recorded".to_string(),
+                        "close 1008".to_string()
+                    ),
+                    true,
+                    0,
+                    Some("one note\n")
+                ),
+                "(the opening, the socket waited before the push's task, what the transport \
+                 saw, the socket ended, the stages reached in the store, the session's text)"
             );
         }
 
