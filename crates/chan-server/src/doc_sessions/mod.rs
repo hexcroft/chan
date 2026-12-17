@@ -392,10 +392,14 @@ struct RecordSlot {
     /// the job ran, a job that panicked) leaves it set, and the next step
     /// that finds it set takes what the store holds as unsettled.
     in_flight: bool,
-    /// The first error of a publication or a removal of the record since
-    /// the last one that was `Done`. A journal's removal that fails is
-    /// cleanup and notes none here.
+    /// The first error the store answered a step of this slot since it last
+    /// answered one `Done`, a publication's, a removal's, an append's or a
+    /// creation's. A journal's removal that fails is cleanup and notes none
+    /// here.
     fault: Option<String>,
+    /// The fault this slot last logged at error level ([`Self::fault_to_tell`]):
+    /// one latched again with that text is not logged again.
+    fault_logged: Option<String>,
     /// Whether a removal of the record was issued and has not been seen
     /// `Done` since the slot last saw a record published or the name
     /// emptied: every later invalidation publishes the empty record first
@@ -569,6 +573,7 @@ impl RecordSlot {
             recorded_version: None,
             in_flight: false,
             fault: None,
+            fault_logged: None,
             removal_issued: false,
             intent: None,
         }
@@ -773,6 +778,8 @@ impl RecordSlot {
             }
         };
         if landed.is_ok() {
+            // The store answered the frame step `Done`.
+            self.fault = None;
             if let Holds::Recorded(recorded) = &mut self.holds {
                 recorded.intent = carries;
             }
@@ -854,6 +861,7 @@ impl RecordSlot {
                         *bytes += len;
                         *batches += 1;
                     }
+                    self.fault = None;
                     Ok(())
                 }
                 Outcome::NotDone(error) => Err(Missed::NotDone(self.note(error))),
@@ -865,6 +873,7 @@ impl RecordSlot {
                     bytes: len,
                     batches: 1,
                 };
+                self.fault = None;
                 Ok(())
             }
             PushRan::Recorded {
@@ -892,13 +901,26 @@ impl RecordSlot {
     }
 
     /// Note `error` as the fault where none is noted yet, and answer its
-    /// text.
+    /// text. The holder that lets the slot go logs it ([`Self::fault_to_tell`]),
+    /// knowing the document's path, which the slot does not.
     fn note(&mut self, error: ChanError) -> String {
         let text = error.to_string();
         if self.fault.is_none() {
             self.fault = Some(text.clone());
         }
         text
+    }
+
+    /// The fault, where it is not the text this slot last logged, which it
+    /// then is: what the holder letting the slot go logs at error level, once
+    /// a fault, however often a step latches that text again.
+    fn fault_to_tell(&mut self) -> Option<String> {
+        let fault = self.fault.as_ref()?;
+        if self.fault_logged.as_ref() == Some(fault) {
+            return None;
+        }
+        self.fault_logged = Some(fault.clone());
+        Some(fault.clone())
     }
 
     /// Mark `plan`'s I/O as issued, and answer the version the slot held
@@ -1341,7 +1363,7 @@ impl SlotHeld {
             }
             Err(Missed::Unknown(error)) => {
                 self.slot.holds = Holds::Unsettled;
-                Err(NotRecorded::new(error, self.slot.fault.clone()))
+                Err(NotRecorded::maybe_stored(error, self.slot.fault.clone()))
             }
         }
     }
@@ -1650,23 +1672,39 @@ impl PushJob {
     /// in time.
     async fn landed(self) -> Result<JobEnd, NotRecorded> {
         let (word, deadline) = (Arc::clone(&self.word), self.deadline);
+        // The job holds the guard: a refusal here tells the fault's copy.
+        let session = Arc::clone(&self.held.session);
         let _abandon = Abandon(Arc::clone(&word));
         let mut running = tokio::task::spawn_blocking(move || self.run());
         let end = match tokio::time::timeout_at(deadline.into(), &mut running).await {
             Ok(end) => end,
             Err(_) => {
-                if word.abandon() != JobState::Landed {
-                    return Err(NotRecorded::new(
-                        "the step did not land by the deadline",
-                        None,
-                    ));
+                match word.abandon() {
+                    JobState::Landed => {}
+                    JobState::Writing => {
+                        return Err(NotRecorded::maybe_stored(
+                            "the step was writing at the deadline",
+                            session.copied_fault(),
+                        ))
+                    }
+                    _ => {
+                        return Err(NotRecorded::new(
+                            "the step had not begun to write by the deadline",
+                            session.copied_fault(),
+                        ))
+                    }
                 }
                 // It landed as the deadline came: its end is on its way, and
                 // the commit's clock refuses it.
                 running.await
             }
         };
-        end.map_err(|error| NotRecorded::new(format!("the step's job failed: {error}"), None))
+        end.map_err(|error| {
+            NotRecorded::maybe_stored(
+                format!("the step's job failed: {error}"),
+                session.copied_fault(),
+            )
+        })
     }
 }
 
@@ -1778,7 +1816,22 @@ impl Drop for SlotHeld {
             st.recovery_pending = true;
         }
         st.intent_outstanding = self.slot.intent.is_some();
+        st.slot_fault.clone_from(&self.slot.fault);
+        drop(st);
+        if let Some(fault) = self.slot.fault_to_tell() {
+            tell_fault(&self.session.path, &fault);
+        }
     }
+}
+
+/// Log the record slot's fault for the document at `path`, at error level:
+/// once a fault ([`RecordSlot::fault_to_tell`]).
+fn tell_fault(path: &str, fault: &str) {
+    tracing::error!(
+        path,
+        fault,
+        "a document's step failed in the editor-session store; logged once a fault"
+    );
 }
 
 /// A test's hold on one step: the next record write or removal, between the
@@ -2171,6 +2224,10 @@ struct DocState {
     /// lock where a [`SlotHeld`] lets go, and read by the flusher's pass
     /// without the slot, which settles such a session on every tick.
     intent_outstanding: bool,
+    /// The record slot's fault, as its last holder left it: written as
+    /// `intent_outstanding` is, and read by a push refused with no guard on
+    /// the slot ([`DocSession::copied_fault`]).
+    slot_fault: Option<String>,
     /// A read of the file that a removed session could not take, where an
     /// observation would end its removal: the flusher's tick reconciles the
     /// session again all the same (`reconcile_pending`). Cleared when a
@@ -2288,20 +2345,138 @@ pub(crate) enum HttpWriteError {
     Unrecorded,
 }
 
-/// Why a step that carries new text was not recorded, for the log: what
-/// ended it, and the first error its slot noted since its last publication
-/// or removal that was `Done`.
+/// Why a step that carries new text was not recorded: what ended it, for
+/// the log, the first error its slot noted since its last publication or
+/// removal that was `Done`, and what the store may hold of the step.
 struct NotRecorded {
     why: String,
     fault: Option<String>,
+    left: StepLeft,
 }
 
+/// What a step that carries new text, refused, may have left in the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepLeft {
+    /// Nothing: its I/O never began, or it was `NotDone`.
+    Nothing,
+    /// Possibly the step: its outcome is not known, or it landed and was
+    /// not committed.
+    MaybeTheStep,
+}
+
+/// What a page is told of a push the store may hold and the session did not
+/// apply.
+const MAYBE_STORED: &str = "the edit may or may not be in the store; it was not applied";
+
 impl NotRecorded {
+    /// Nothing of the step reached the store.
     fn new(why: impl Into<String>, fault: Option<String>) -> Self {
         Self {
             why: why.into(),
             fault,
+            left: StepLeft::Nothing,
         }
+    }
+
+    /// The store may hold the step.
+    fn maybe_stored(why: impl Into<String>, fault: Option<String>) -> Self {
+        Self {
+            left: StepLeft::MaybeTheStep,
+            ..Self::new(why, fault)
+        }
+    }
+
+    /// What the page is told: what is known of the store, then the slot's
+    /// fault where it holds one, with the places on the server it names in
+    /// `workspace` cut out ([`without_server_places`]). With no workspace to
+    /// cut by, no fault is told.
+    fn told(&self, workspace: Option<&Workspace>) -> String {
+        let known = match self.left {
+            StepLeft::Nothing => PushError::NotRecorded.to_string(),
+            StepLeft::MaybeTheStep => MAYBE_STORED.to_string(),
+        };
+        match (&self.fault, workspace) {
+            (Some(fault), Some(workspace)) => {
+                format!("{known}: {}", without_server_places(fault, workspace))
+            }
+            _ => known,
+        }
+    }
+}
+
+/// `text` with every absolute place on the server it names in `workspace`
+/// cut down to what follows it, so a page is told a file by its name inside
+/// them: the editor-session store's root, the workspace's metadata root, the
+/// chan home and the workspace's root, the longest first. A place named
+/// alone becomes `.`. Both the shown form of a place and its quoted form
+/// (`{:?}`) are cut.
+fn without_server_places(text: &str, workspace: &Workspace) -> String {
+    let paths = workspace.paths();
+    let mut places: Vec<&std::path::Path> = [
+        Some(paths.editor_sessions.as_path()),
+        Some(paths.root.as_path()),
+        paths.root.ancestors().nth(2),
+        Some(workspace.root()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|place| place.is_absolute() && place.parent().is_some())
+    .collect();
+    places.sort_by_key(|place| std::cmp::Reverse(place.as_os_str().len()));
+    let quoted = |shown: &str| format!("{shown:?}").trim_matches('"').to_string();
+    let separator = std::path::MAIN_SEPARATOR.to_string();
+    let mut text = text.to_string();
+    for place in places {
+        let shown = place.display().to_string();
+        for (place, separator) in [
+            (shown.clone(), separator.clone()),
+            (quoted(&shown), quoted(&separator)),
+        ] {
+            text = text.replace(&format!("{place}{separator}"), "");
+            text = text.replace(&place, ".");
+        }
+    }
+    text
+}
+
+/// A push the session refused, and what its page is told of it: the error
+/// gives the `error` frame's `reason`, which is all a page decides by, and
+/// the words its `message`. A push not recorded is told whether the store
+/// may hold it, and the store's first error where its slot holds one; every
+/// other refusal is told the error's own text.
+#[derive(Debug)]
+pub(crate) struct RefusedPush {
+    error: PushError,
+    told: String,
+}
+
+/// A refusal decided with no knowledge of the store: told its own text, but
+/// [`PushError::NotRecorded`], which is told that the edit may or may not be
+/// in the store, the only words true with nothing known of the step.
+impl From<PushError> for RefusedPush {
+    fn from(error: PushError) -> Self {
+        let told = match error {
+            PushError::NotRecorded => MAYBE_STORED.to_string(),
+            _ => error.to_string(),
+        };
+        Self { error, told }
+    }
+}
+
+impl RefusedPush {
+    /// A push whose task did not return: the store may hold it.
+    pub(crate) fn not_returned() -> Self {
+        PushError::NotRecorded.into()
+    }
+
+    /// The refusal, which gives the frame's `reason`.
+    pub(crate) fn error(&self) -> &PushError {
+        &self.error
+    }
+
+    /// What the page is told: the frame's `message`.
+    pub(crate) fn told(&self) -> &str {
+        &self.told
     }
 }
 
@@ -2648,6 +2823,7 @@ impl DocSession {
                 move_mark: None,
                 overwrite_over: None,
                 intent_outstanding: false,
+                slot_fault: None,
                 fold_owed: false,
             }),
             attach_count: AtomicUsize::new(0),
@@ -2982,6 +3158,7 @@ impl DocSession {
                 move_mark: None,
                 overwrite_over: None,
                 intent_outstanding: false,
+                slot_fault: None,
                 fold_owed: false,
             }),
             attach_count: AtomicUsize::new(0),
@@ -3568,10 +3745,13 @@ impl DocSession {
                 "the pair's repair is not done",
                 held.slot.fault.clone(),
             )),
-            Ok((None, _)) => Err(NotRecorded::new("the pair's repair failed", None)),
+            Ok((None, _)) => Err(NotRecorded::new(
+                "the pair's repair failed",
+                self.copied_fault(),
+            )),
             Err(_) => Err(NotRecorded::new(
                 "the pair was not repaired by the deadline",
-                None,
+                self.copied_fault(),
             )),
         }
     }
@@ -3811,12 +3991,23 @@ impl DocSession {
     /// builds what it knows of the pair before anyone else holds it. The
     /// state's mirror of an outstanding intent follows it, so the flusher's
     /// pass settles a session built over a slot that holds one.
-    fn set_record_slot(&mut self, slot: RecordSlot) {
-        self.state
+    fn set_record_slot(&mut self, mut slot: RecordSlot) {
+        let st = self
+            .state
             .get_mut()
-            .unwrap_or_else(|error| error.into_inner())
-            .intent_outstanding = slot.intent.is_some();
+            .unwrap_or_else(|error| error.into_inner());
+        st.intent_outstanding = slot.intent.is_some();
+        st.slot_fault.clone_from(&slot.fault);
+        if let Some(fault) = slot.fault_to_tell() {
+            tell_fault(&self.path, &fault);
+        }
         self.record_slot = Arc::new(tokio::sync::Mutex::new(slot));
+    }
+
+    /// The record slot's fault as its last holder left it, read with no
+    /// guard on the slot, under the state lock.
+    fn copied_fault(&self) -> Option<String> {
+        self.lock_state().slot_fault.clone()
     }
 
     /// Take this session's io lock, for as long as the caller, or a blocking
@@ -4163,7 +4354,8 @@ impl DocSession {
                 )));
             }
             Ok(JobEnd::Abandoned) => {
-                return Err(self.unrecorded(NotRecorded::new("the step was abandoned", None)));
+                let missed = NotRecorded::maybe_stored("the step was abandoned", None);
+                return Err(self.unrecorded(missed));
             }
             Err(missed) => return Err(self.unrecorded(missed)),
         };
@@ -4179,7 +4371,7 @@ impl DocSession {
             held.slot.holds = Holds::Unsettled;
             drop(st);
             let fault = held.slot.fault.clone();
-            return Err(self.unrecorded(NotRecorded::new(
+            return Err(self.unrecorded(NotRecorded::maybe_stored(
                 "the step landed once the write was judged otherwise or the deadline passed",
                 fault,
             )));
@@ -5572,6 +5764,7 @@ impl DocAttachHandle {
     ) -> Result<u64, PushError> {
         self.push_read_at(Instant::now(), workspace, base_version, epoch, updates)
             .await
+            .map_err(|refused| refused.error)
     }
 
     /// Version-gated batch push, recorded in the editor-session store before
@@ -5624,7 +5817,12 @@ impl DocAttachHandle {
     ///
     /// Once a step's I/O began, the only refusal is
     /// [`PushError::NotRecorded`]: the store may hold the push, and every
-    /// other reason tells the page that nothing of it was applied.
+    /// other reason tells the page that nothing of it was applied. A refusal
+    /// is answered with what the page is told ([`RefusedPush`]): for
+    /// `NotRecorded`, that the edit was not recorded where nothing of it
+    /// reached the store, or that it may or may not be in the store where
+    /// the step's outcome is not known or it landed and was not committed,
+    /// then the store's first error where the slot holds one.
     ///
     /// Ok carries the position of the answer (`push-ok` or `push-stale`) in
     /// this attachment's outbox: the number of frames queued to it from its
@@ -5636,7 +5834,7 @@ impl DocAttachHandle {
         base_version: u64,
         epoch: Option<&str>,
         updates: Vec<UpdateJson>,
-    ) -> Result<u64, PushError> {
+    ) -> Result<u64, RefusedPush> {
         debug_assert!(
             read <= Instant::now(),
             "a push's frame is read before it is pushed"
@@ -5647,36 +5845,42 @@ impl DocAttachHandle {
         // synthetic-participant ids are ours to police.
         for update in &updates {
             if update.client_id.starts_with(RESERVED_CLIENT_PREFIX) {
-                return Err(PushError::ReservedClientId(update.client_id.clone()));
+                return Err(PushError::ReservedClientId(update.client_id.clone()).into());
             }
         }
         self.check(epoch)?;
         let workspace = match workspace {
             Ok(workspace) => Arc::clone(workspace),
-            Err(StateAccessError::Busy) => return Err(PushError::Resetting),
+            Err(StateAccessError::Busy) => return Err(PushError::Resetting.into()),
             Err(StateAccessError::Missing | StateAccessError::Reopening) => {
-                return Err(self.not_recorded("no workspace is open", None));
+                let missed = NotRecorded::new("no workspace is open", None);
+                return Err(self.not_recorded(missed, None));
             }
         };
 
         let Some(held) = self.session.slot_by(deadline).await else {
-            return Err(self.not_recorded("the record slot was not free by the deadline", None));
+            let missed = NotRecorded::new(
+                "the record slot was not free by the deadline",
+                self.session.copied_fault(),
+            );
+            return Err(self.not_recorded(missed, Some(&workspace)));
         };
         self.check(epoch)?;
         if Instant::now() >= deadline {
             let fault = held.slot.fault.clone();
-            return Err(self.not_recorded("the deadline passed before the push's step", fault));
+            let missed = NotRecorded::new("the deadline passed before the push's step", fault);
+            return Err(self.not_recorded(missed, Some(&workspace)));
         }
         let held = match self.session.repaired_by(held, &workspace, deadline).await {
             Ok(held) => held,
-            Err(missed) => return Err(self.not_recorded(&missed.why, missed.fault)),
+            Err(missed) => return Err(self.not_recorded(missed, Some(&workspace))),
         };
 
         let word = Arc::new(JobWord::new());
         let job = {
             let st = self.session.lock_state();
             if let Some(refused) = self.refusal(&st, epoch) {
-                return Err(refused);
+                return Err(refused.into());
             }
             if st.version != base_version {
                 let frame = serialize(&ServerFrame::PushStale {
@@ -5709,7 +5913,7 @@ impl DocAttachHandle {
                 budget: st.write_limit(),
                 updates,
                 held,
-                workspace,
+                workspace: Arc::clone(&workspace),
                 word,
                 deadline,
             }
@@ -5722,13 +5926,18 @@ impl DocAttachHandle {
             Ok(JobEnd::Stepped(stepped)) => *stepped,
             Ok(JobEnd::Refused(held, PushError::NotRecorded)) => {
                 let fault = held.slot.fault.clone();
-                return Err(self.not_recorded("the step was not ready by the deadline", fault));
+                let missed = NotRecorded::new("the step was not ready by the deadline", fault);
+                return Err(self.not_recorded(missed, Some(&workspace)));
             }
-            Ok(JobEnd::Refused(_, refused)) => return Err(refused),
+            Ok(JobEnd::Refused(_, refused)) => return Err(refused.into()),
             Ok(JobEnd::Abandoned) => {
-                return Err(self.not_recorded("the step was abandoned", None));
+                let missed = NotRecorded::maybe_stored(
+                    "the step was abandoned",
+                    self.session.copied_fault(),
+                );
+                return Err(self.not_recorded(missed, Some(&workspace)));
             }
-            Err(missed) => return Err(self.not_recorded(&missed.why, missed.fault)),
+            Err(missed) => return Err(self.not_recorded(missed, Some(&workspace))),
         };
         let Stepped {
             mut held,
@@ -5738,7 +5947,7 @@ impl DocAttachHandle {
             updates,
         } = stepped;
         if let Err(missed) = held.took_step(ran, before) {
-            return Err(self.not_recorded(&missed.why, missed.fault));
+            return Err(self.not_recorded(missed, Some(&workspace)));
         }
 
         #[cfg(test)]
@@ -5750,10 +5959,11 @@ impl DocAttachHandle {
             held.slot.holds = Holds::Unsettled;
             drop(st);
             let fault = held.slot.fault.clone();
-            return Err(self.not_recorded(
+            let missed = NotRecorded::maybe_stored(
                 "the step landed once the session moved on or the deadline passed",
                 fault,
-            ));
+            );
+            return Err(self.not_recorded(missed, Some(&workspace)));
         }
         self.session
             .commit_stepped(&mut st, &mut held, text, updates);
@@ -5802,16 +6012,21 @@ impl DocAttachHandle {
         None
     }
 
-    /// Refuse this push as not recorded, logging `why` with the first error
-    /// the slot noted since its last publication or removal that was `Done`.
-    fn not_recorded(&self, why: &str, fault: Option<String>) -> PushError {
+    /// Refuse this push as not recorded ([`PushError::NotRecorded`]), logging
+    /// why with the slot's fault, and telling the page what is known of the
+    /// store, then that fault with the places on the server it names in
+    /// `workspace` cut out.
+    fn not_recorded(&self, missed: NotRecorded, workspace: Option<&Workspace>) -> RefusedPush {
         tracing::warn!(
             path = self.session.path,
-            why,
-            fault = fault.as_deref(),
+            why = missed.why,
+            fault = missed.fault.as_deref(),
             "a push was not recorded and is refused"
         );
-        PushError::NotRecorded
+        RefusedPush {
+            error: PushError::NotRecorded,
+            told: missed.told(workspace),
+        }
     }
 
     /// Explicit catch-up: inside the log answers the missing updates,
@@ -26544,12 +26759,13 @@ mod tests {
     // ---- what a push's answer and the slot's repair leave to the next -----
 
     mod push_answers {
-        use super::pair_load::fail_stage;
+        use super::pair_load::{fail_stage, StageHold};
         use super::record_slot::{pair_on_disk, seen, slot_line};
         use super::*;
         use chan_workspace::sidecar_store::stages::{self, Stage};
 
         const RECORD: &str = "v1/documents/a.md.json";
+        const JOURNAL: &str = "v1/documents/a.md.journal";
 
         /// What `handle`'s push of `text` at the end of its session's text,
         /// at `base`, answers, as its Debug form.
@@ -26883,7 +27099,7 @@ mod tests {
                     vec![update("c1", json!([end, [0, text]]))],
                 )
                 .await;
-            format!("{:?}", pushed.map(|_| ()))
+            format!("{:?}", pushed.map(|_| ()).map_err(|refused| refused.error))
         }
 
         /// The instant `ago` before now.
@@ -26997,6 +27213,712 @@ mod tests {
                 "((fixture: X refused, its failures, the slot unsettled), the late push refused \
                  not-recorded, the stages it reached in the store, the text and version): \
                  {answer}"
+            );
+        }
+
+        /// Collects one line per event on the calling thread, `LEVEL
+        /// name=value` per field.
+        struct CapturedLogs(Arc<Mutex<Vec<String>>>);
+
+        impl tracing::Subscriber for CapturedLogs {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct Line(String);
+                impl tracing::field::Visit for Line {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        use std::fmt::Write as _;
+                        let _ = write!(self.0, " {}={value:?}", field.name());
+                    }
+                }
+                let mut line = Line(event.metadata().level().to_string());
+                event.record(&mut line);
+                self.0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(line.0);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        /// Set in the re-run of [`the_slots_fault_is_logged_once_as_it_is_latched`]:
+        /// the re-run captures and prints its log lines instead of asserting.
+        const FAULT_LOG_CHILD: &str = "CHAN_TEST_PUSH_FAULT_LOG_CHILD";
+
+        /// Fail every reach of a stage in `stages_named` in `fx`'s record
+        /// store with an error whose text is `text`, counting them.
+        fn failing_with(
+            fx: &Fixture,
+            stages_named: &'static [(Stage, &'static str)],
+            text: impl Into<String>,
+        ) -> (stages::Observing, Arc<AtomicUsize>) {
+            let text: String = text.into();
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let fired = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&fired);
+            let observing = stages::observe(move |at, named, reached| {
+                if at == root.as_path()
+                    && stages_named
+                        .iter()
+                        .any(|(stage, rel)| *stage == reached && *rel == named)
+                {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    return Err(std::io::Error::other(text.clone()));
+                }
+                Ok(())
+            });
+            (observing, fired)
+        }
+
+        /// The schedule the re-run logs: a push whose record step's rename is
+        /// not synced latches the first fault; three pushes are refused, each
+        /// repair failing for another reason; a tick's repair is `Done`; then
+        /// a push whose publication fails latches a new fault. Prints what
+        /// it saw as `SEEN=` lines.
+        async fn refusals_around_a_done_repair() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(handle.session());
+            let (failing, _) = failing_with(
+                &fx,
+                &[(Stage::PublishEnd, RECORD)],
+                "first: the record's rename was not synced",
+            );
+            println!("SEEN=X {}", append(&handle, &fx, 0, "X").await);
+            drop(failing);
+            let (failing, repairs) = failing_with(
+                &fx,
+                &[(Stage::Unlink, RECORD), (Stage::PublishStart, RECORD)],
+                "second: the repair failed",
+            );
+            for _ in 0..3 {
+                println!("SEEN=refused {}", append(&handle, &fx, 0, "Y").await);
+            }
+            drop(failing);
+            println!("SEEN=repairs {}", repairs.load(Ordering::SeqCst));
+            session.persist_pending_recovery(&fx.workspace).await;
+            println!("SEEN=after the repair {}", seen(&session));
+            let (failing, _) = failing_with(
+                &fx,
+                &[(Stage::PublishStart, RECORD)],
+                "third: a new publication failed",
+            );
+            println!("SEEN=Y {}", append(&handle, &fx, 0, "Y").await);
+            drop(failing);
+            println!("SEEN=after Y {}", seen(&session));
+        }
+
+        /// Re-run the test `name` of this module alone in a child process,
+        /// where it captures its log lines ([`capture_logs`]), and answer
+        /// what it printed as `SEEN=` lines and its log lines at error level.
+        /// The capture runs in a process of its own, as tracing caches each
+        /// callsite's interest process-wide.
+        async fn rerun_capturing(name: &str) -> (Vec<String>, Vec<String>) {
+            let test = format!("doc_sessions::tests::push_answers::{name}");
+            let output = tokio::time::timeout(
+                Duration::from_secs(60),
+                tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+                    .args([
+                        "--exact",
+                        test.as_str(),
+                        "--nocapture",
+                        "--test-threads=1",
+                        "--color=never",
+                    ])
+                    .env(FAULT_LOG_CHILD, "1")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .expect("the re-run timed out")
+            .expect("spawn the re-run");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "the re-run did not pass its one test:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let printed = |prefix: &str| -> Vec<String> {
+                stdout
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(prefix))
+                    .map(str::to_string)
+                    .collect()
+            };
+            let errors = printed("LOG=")
+                .into_iter()
+                .filter(|line| line.starts_with("ERROR"))
+                .collect();
+            (printed("SEEN="), errors)
+        }
+
+        /// In a re-run: run `scenario` with the log lines of this thread
+        /// captured, then print them as `LOG=` lines.
+        async fn capture_logs(scenario: impl std::future::Future<Output = ()>) {
+            // libtest can leave the line it names the test on unfinished.
+            println!();
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let guard = tracing::subscriber::set_default(CapturedLogs(Arc::clone(&lines)));
+            scenario.await;
+            drop(guard);
+            println!();
+            for line in lines.lock().unwrap().iter() {
+                println!("LOG={}", line.replace('\n', " "));
+            }
+        }
+
+        /// The slot's fault is logged at error level once, with the
+        /// document's path: three pushes refused while it holds log nothing
+        /// more at error level, and once a repair is `Done` the next fault is
+        /// latched and logged anew.
+        #[tokio::test]
+        async fn the_slots_fault_is_logged_once_as_it_is_latched() {
+            if std::env::var_os(FAULT_LOG_CHILD).is_some() {
+                return capture_logs(refusals_around_a_done_repair()).await;
+            }
+            let (seen, errors) =
+                rerun_capturing("the_slots_fault_is_logged_once_as_it_is_latched").await;
+            assert_eq!(
+                (
+                    seen.iter()
+                        .filter(|line| line.starts_with("refused Err(NotRecorded"))
+                        .count(),
+                    seen.iter()
+                        .find(|line| line.starts_with("after the repair"))
+                        .is_some_and(|line| line.contains("fault false")),
+                    errors.len(),
+                    errors.first().is_some_and(|line| line.contains("first: ")),
+                    errors.get(1).is_some_and(|line| line.contains("third: ")),
+                    errors.iter().all(|line| line.contains("path=\"a.md\"")),
+                ),
+                (3, true, 2, true, true, true),
+                "(the pushes refused, no fault after the repair, the error lines, the first \
+                 one the first fault's, the second the new fault's, each naming the \
+                 document): {seen:#?} {errors:#?}"
+            );
+        }
+
+        /// The schedule of a fault latched again at every pass: a push whose
+        /// record step's rename is not synced unsettles the slot; then four
+        /// ticks, the record's removal failing at each, so the second and
+        /// later each publish the empty record `Done`, which ends the fault,
+        /// and latch the removal's error again.
+        async fn an_empty_records_removal_failing_at_every_tick() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(handle.session());
+            let (failing, _) = failing_with(
+                &fx,
+                &[(Stage::PublishEnd, RECORD)],
+                "first: the record's rename was not synced",
+            );
+            println!("SEEN=X {}", append(&handle, &fx, 0, "X").await);
+            drop(failing);
+            let (failing, removals) =
+                failing_with(&fx, &[(Stage::Unlink, RECORD)], "the removal keeps failing");
+            for tick in 1..=4 {
+                session.persist_pending_recovery(&fx.workspace).await;
+                println!("SEEN=tick {tick} {}", seen(&session));
+            }
+            drop(failing);
+            println!("SEEN=removals {}", removals.load(Ordering::SeqCst));
+        }
+
+        /// A repair whose empty record is published `Done` at every tick
+        /// while its removal keeps failing latches the removal's error at
+        /// every pass: its error line is written once, naming the document.
+        #[tokio::test]
+        async fn a_fault_latched_again_at_every_pass_is_logged_once_with_its_path() {
+            if std::env::var_os(FAULT_LOG_CHILD).is_some() {
+                return capture_logs(an_empty_records_removal_failing_at_every_tick()).await;
+            }
+            let (seen, errors) =
+                rerun_capturing("a_fault_latched_again_at_every_pass_is_logged_once_with_its_path")
+                    .await;
+            assert_eq!(
+                (
+                    seen.iter().any(|line| line == "removals 4"),
+                    seen.iter()
+                        .filter(|line| line.starts_with("tick") && line.contains("class none"))
+                        .count(),
+                    errors
+                        .iter()
+                        .filter(|line| line.contains("the removal keeps failing"))
+                        .count(),
+                    errors.len(),
+                    errors.iter().all(|line| line.contains("path=\"a.md\"")),
+                ),
+                (true, 3, 1, 2, true),
+                "(four failed removals, three passes over the empty record, the removal's \
+                 error lines, all error lines, each naming the document): {seen:#?} \
+                 {errors:#?}"
+            );
+        }
+
+        /// The schedule whose fault names the store's absolute root: a push
+        /// whose record step's rename is not synced, its error naming the
+        /// record by its absolute path. Prints the store's root and what the
+        /// page is told.
+        async fn a_fault_naming_the_stores_root() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let root = fx.workspace.paths().editor_sessions.clone();
+            let text = format!("cannot sync {}", root.join(RECORD).display());
+            let (failing, _) = failing_with(&fx, &[(Stage::PublishEnd, RECORD)], text);
+            let told = told(&handle, &fx, Instant::now(), 0, "X").await;
+            drop(failing);
+            println!("SEEN=root {}", root.display());
+            println!(
+                "SEEN=told {}",
+                told.map(|(_, words)| words).unwrap_or_default()
+            );
+        }
+
+        /// A fault whose text names the store's absolute root is told to the
+        /// page with the record named inside the store and nothing of the
+        /// root's path, and logged whole.
+        #[tokio::test]
+        async fn a_fault_is_told_without_the_servers_places_and_logged_whole() {
+            if std::env::var_os(FAULT_LOG_CHILD).is_some() {
+                return capture_logs(a_fault_naming_the_stores_root()).await;
+            }
+            let (seen, errors) =
+                rerun_capturing("a_fault_is_told_without_the_servers_places_and_logged_whole")
+                    .await;
+            let root = seen
+                .iter()
+                .find_map(|line| line.strip_prefix("root "))
+                .unwrap_or_default();
+            let told = seen
+                .iter()
+                .find_map(|line| line.strip_prefix("told "))
+                .unwrap_or_default();
+            let parts: Vec<&str> = root
+                .split(std::path::MAIN_SEPARATOR)
+                .filter(|part| part.len() > 3)
+                .collect();
+            assert_eq!(
+                (
+                    parts.is_empty(),
+                    told.contains(&format!("cannot sync {RECORD}")),
+                    parts.iter().any(|part| told.contains(part)),
+                    errors
+                        .iter()
+                        .any(|line| line.contains(&format!("cannot sync {root}"))),
+                ),
+                (false, true, false, true),
+                "(no root printed, the record told by its name in the store, a part of the \
+                 root told, the log naming the root whole): {seen:#?} {errors:#?}"
+            );
+        }
+
+        /// What the page is told of `handle`'s push of `text` at the end of
+        /// its session's text, at `base`, its frame read now, where it is
+        /// refused: the error, as its Debug form, and the words.
+        async fn told(
+            handle: &DocAttachHandle,
+            fx: &Fixture,
+            read: Instant,
+            base: u64,
+            text: &str,
+        ) -> Option<(String, String)> {
+            let end = handle
+                .session()
+                .http_read_view()
+                .content
+                .encode_utf16()
+                .count();
+            handle
+                .push_read_at(
+                    read,
+                    Ok(&fx.workspace),
+                    base,
+                    None,
+                    vec![update("c1", json!([end, [0, text]]))],
+                )
+                .await
+                .err()
+                .map(|refused| (format!("{:?}", refused.error), refused.told))
+        }
+
+        /// A push refused after a sync failed at a push's step and the slot's
+        /// repair failed for another reason is told the store's first error
+        /// behind the words of an edit not recorded, not the repair's.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_refused_push_is_told_the_stores_first_error() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let (failing, first) = failing_with(
+                &fx,
+                &[(Stage::PublishEnd, RECORD)],
+                "first: the record's directory sync failed",
+            );
+            let refused = append(&handle, &fx, 0, "X").await;
+            drop(failing);
+            let (failing, second) =
+                failing_with(&fx, &[(Stage::Unlink, RECORD)], "second: the repair failed");
+            let told = told(&handle, &fx, Instant::now(), 0, "Y").await;
+            drop(failing);
+            let (error, words) = told.clone().unwrap_or_default();
+            assert_eq!(
+                (
+                    refused.starts_with("Err(NotRecorded"),
+                    first.load(Ordering::SeqCst),
+                    second.load(Ordering::SeqCst),
+                    error.as_str(),
+                    words.starts_with("the edit was not recorded, so it was not applied: "),
+                    words.contains("first: the record's directory sync failed"),
+                    words.contains("second: ")
+                ),
+                (true, 1, 1, "NotRecorded", true, true, false),
+                "(fixture: X refused, the failed sync, the failed repair; the error, the words \
+                 of an edit not recorded, the first error told, the repair's told): {told:?}"
+            );
+        }
+
+        /// A push whose step's outcome is not known is told that the edit may
+        /// or may not be in the store and was not applied, then the store's
+        /// error, and never that it was not recorded.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_whose_step_is_not_known_is_never_told_it_was_not_recorded() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let (failing, failed) = failing_with(
+                &fx,
+                &[(Stage::PublishEnd, RECORD)],
+                "the record's directory sync failed",
+            );
+            let told = told(&handle, &fx, Instant::now(), 0, "X").await;
+            drop(failing);
+            let (error, words) = told.clone().unwrap_or_default();
+            assert_eq!(
+                (
+                    failed.load(Ordering::SeqCst),
+                    error.as_str(),
+                    words.contains("was not recorded"),
+                    words.starts_with(
+                        "the edit may or may not be in the store; it was not applied: "
+                    ),
+                    words.contains("the record's directory sync failed")
+                ),
+                (1, "NotRecorded", false, true, true),
+                "(the failed sync, the error, said not recorded, the words of an outcome not \
+                 known, the store's error told): {told:?}"
+            );
+        }
+
+        /// After a repair that is `Done`, a push refused for its deadline is
+        /// told the words of an edit not recorded and no fault.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_refused_for_its_deadline_after_a_done_repair_is_told_no_fault() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(handle.session());
+            let (failing, failed) = failing_with(
+                &fx,
+                &[(Stage::PublishEnd, RECORD)],
+                "first: the sync failed",
+            );
+            let refused = append(&handle, &fx, 0, "X").await;
+            drop(failing);
+            session.persist_pending_recovery(&fx.workspace).await;
+            let repaired = seen(&session);
+            let read = read_ago(PUSH_RECORD_DEADLINE + Duration::from_millis(100));
+            let told = told(&handle, &fx, read, 0, "Y").await;
+            assert_eq!(
+                (
+                    (
+                        refused.starts_with("Err(NotRecorded"),
+                        failed.load(Ordering::SeqCst)
+                    ),
+                    repaired,
+                    told
+                ),
+                (
+                    (true, 1),
+                    slot_line("absent", "none", None, false, false, false),
+                    Some((
+                        "NotRecorded".to_string(),
+                        "the edit was not recorded, so it was not applied".to_string()
+                    ))
+                ),
+                "((fixture: X refused, the failed sync), the slot after the tick's repair, what \
+                 the late push is told)"
+            );
+        }
+
+        /// A push refused because another holds the slot past its deadline
+        /// holds no guard on the slot, and is told the store's first error
+        /// all the same, from its copy in the session's state.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_that_never_holds_the_slot_is_told_the_stores_first_error() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let (failing, failed) = failing_with(
+                &fx,
+                &[(Stage::PublishStart, RECORD)],
+                "first: the publication failed",
+            );
+            let refused = append(&handle, &fx, 0, "X").await;
+            drop(failing);
+            let other = tokio::time::timeout(GATE_BOUND, handle.session().record_slot.lock())
+                .await
+                .expect("the slot is free");
+            fx.registry
+                .test_set_push_deadline(Duration::from_millis(300));
+            let told = told(&handle, &fx, Instant::now(), 0, "Y").await;
+            drop(other);
+            let (error, words) = told.clone().unwrap_or_default();
+            assert_eq!(
+                (
+                    (
+                        refused.starts_with("Err(NotRecorded"),
+                        failed.load(Ordering::SeqCst)
+                    ),
+                    error.as_str(),
+                    words.starts_with("the edit was not recorded, so it was not applied: "),
+                    words.contains("first: the publication failed")
+                ),
+                ((true, 1), "NotRecorded", true, true),
+                "((fixture: X refused, its failure), the error, the words of an edit not \
+                 recorded, the first error told): {told:?}"
+            );
+        }
+
+        /// An append's `NotDone` latches a fault, and the next append's `Done`
+        /// ends it: a push refused for its deadline after it is told no
+        /// fault.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_appends_done_ends_the_fault_a_failed_append_latched() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let mut answers = vec![
+                append(&handle, &fx, 0, "X").await,
+                append(&handle, &fx, 1, "Y").await,
+            ];
+            let (failing, failed) =
+                failing_with(&fx, &[(Stage::AppendWrite, JOURNAL)], "an append failed");
+            answers.push(append(&handle, &fx, 2, "Z").await);
+            drop(failing);
+            let latched = seen(handle.session());
+            answers.push(append(&handle, &fx, 2, "W").await);
+            let ended = seen(handle.session());
+            let read = read_ago(PUSH_RECORD_DEADLINE + Duration::from_millis(100));
+            let told = told(&handle, &fx, read, 3, "V").await;
+            assert_eq!(
+                (
+                    answers,
+                    failed.load(Ordering::SeqCst),
+                    latched.contains("journal own") && latched.contains("fault true"),
+                    ended.contains("fault false"),
+                    told
+                ),
+                (
+                    vec![
+                        "Ok(())".to_string(),
+                        "Ok(())".to_string(),
+                        "Err(NotRecorded)".to_string(),
+                        "Ok(())".to_string()
+                    ],
+                    1,
+                    true,
+                    true,
+                    Some((
+                        "NotRecorded".to_string(),
+                        "the edit was not recorded, so it was not applied".to_string()
+                    ))
+                ),
+                "(the pushes: a record step, a journal created, an append refused, an append; \
+                 the failed append, the fault latched over the own journal, the fault ended, \
+                 what the late push is told): {latched} / {ended}"
+            );
+        }
+
+        /// What a push answers whose words say the store may hold it: the
+        /// error, whether its words start with those and whether they say
+        /// the edit was not recorded.
+        fn maybe_stored(told: Option<(String, String)>) -> Option<(String, bool, bool)> {
+            told.map(|(error, words)| {
+                (
+                    error,
+                    words.starts_with(MAYBE_STORED),
+                    words.contains("was not recorded"),
+                )
+            })
+        }
+
+        /// A push whose step is still writing at its deadline is told the
+        /// edit may or may not be in the store, never that it was not
+        /// recorded.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_writing_at_its_deadline_is_told_it_may_be_in_the_store() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            fx.registry
+                .test_set_push_deadline(Duration::from_millis(300));
+            let hold = StageHold::new(&fx, Stage::PublishStart, RECORD, RECORD);
+            let telling = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move { told(&handle, &fx, Instant::now(), 0, "X").await })
+            };
+            let entered = hold.entered();
+            let told = tokio::time::timeout(GATE_BOUND, telling)
+                .await
+                .expect("the push is answered")
+                .unwrap();
+            hold.release();
+            assert_eq!(
+                (entered, maybe_stored(told)),
+                (true, Some(("NotRecorded".to_string(), true, false))),
+                "(the step held while it writes, (the error, the words of a step that may be \
+                 stored, said not recorded))"
+            );
+        }
+
+        /// A push whose job fails is told the edit may or may not be in the
+        /// store, never that it was not recorded.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_whose_job_fails_is_told_it_may_be_in_the_store() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let fired = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&fired);
+            handle.session().test_between_push_updates(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                panic!("the push's job fails between its updates");
+            });
+            let told = handle
+                .push_read_at(
+                    Instant::now(),
+                    Ok(&fx.workspace),
+                    0,
+                    None,
+                    vec![
+                        update("c1", json!([5, [0, "X"]])),
+                        update("c1", json!([6, [0, "Y"]])),
+                    ],
+                )
+                .await
+                .err()
+                .map(|refused| (format!("{:?}", refused.error), refused.told));
+            assert_eq!(
+                (fired.load(Ordering::SeqCst), maybe_stored(told)),
+                (1, Some(("NotRecorded".to_string(), true, false))),
+                "(the hook that fails the job ran, (the error, the words of a step that may \
+                 be stored, said not recorded))"
+            );
+        }
+
+        /// A push whose step is `Done` and held past its deadline before its
+        /// commit is told the edit may or may not be in the store, never that
+        /// it was not recorded.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_done_push_held_past_its_deadline_is_told_it_may_be_in_the_store() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            fx.registry
+                .test_set_push_deadline(Duration::from_millis(300));
+            let (entered, at_gate) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel();
+            handle.session().test_hold_next_push_commit(RecordGate {
+                entered,
+                release: released,
+            });
+            let telling = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move { told(&handle, &fx, Instant::now(), 0, "X").await })
+            };
+            let reached = tokio::time::timeout(GATE_BOUND, at_gate).await.is_ok();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = release.send(());
+            let told = tokio::time::timeout(GATE_BOUND, telling)
+                .await
+                .expect("the push is answered")
+                .unwrap();
+            assert_eq!(
+                (reached, maybe_stored(told)),
+                (true, Some(("NotRecorded".to_string(), true, false))),
+                "(the commit's gate reached, (the error, the words of a step that may be \
+                 stored, said not recorded))"
+            );
+        }
+
+        /// The schedule of an invalidation whose store error is latched: a
+        /// dirty session's reload whose removal of the record is not done,
+        /// then a push refused for its deadline. Prints the reload's answer,
+        /// the slot and what the push is told.
+        async fn a_reloads_invalidation_not_done() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let session = Arc::clone(handle.session());
+            println!("SEEN=recorded {}", append(&handle, &fx, 0, "!").await);
+            let (failing, _) = failing_with(
+                &fx,
+                &[(Stage::Unlink, RECORD)],
+                "the reload's removal failed",
+            );
+            let editors = Freezes::default();
+            let resolution =
+                session.reload_from_disk(&fx.workspace, &editors, &ChosenOver::UNNAMED);
+            let resolution = tokio::time::timeout(GATE_BOUND, resolution)
+                .await
+                .expect("the reload ends");
+            drop(failing);
+            println!("SEEN=reload {resolution:?}");
+            println!("SEEN=slot {}", seen(&session));
+            let read = read_ago(PUSH_RECORD_DEADLINE + Duration::from_millis(100));
+            let told = told(&handle, &fx, read, 1, "X").await;
+            println!(
+                "SEEN=told {}",
+                told.map(|(_, words)| words).unwrap_or_default()
+            );
+        }
+
+        /// A reload's invalidation whose removal is not done latches the
+        /// store's error in the slot as any step does: one error line, with
+        /// the document's path, and a push refused later is told that fault.
+        #[tokio::test]
+        async fn an_invalidations_fault_is_logged_once_and_told_to_a_later_push() {
+            if std::env::var_os(FAULT_LOG_CHILD).is_some() {
+                return capture_logs(a_reloads_invalidation_not_done()).await;
+            }
+            let (seen, errors) =
+                rerun_capturing("an_invalidations_fault_is_logged_once_and_told_to_a_later_push")
+                    .await;
+            let told = seen
+                .iter()
+                .find_map(|line| line.strip_prefix("told "))
+                .unwrap_or_default();
+            assert_eq!(
+                (
+                    seen.iter().any(|line| line == "recorded Ok(())"),
+                    seen.iter().any(|line| line == "reload Failed"),
+                    seen.iter().any(
+                        |line| line.starts_with("slot recorded") && line.contains("fault true")
+                    ),
+                    errors
+                        .iter()
+                        .filter(|line| line.contains("the reload's removal failed"))
+                        .count(),
+                    errors.iter().all(|line| line.contains("path=\"a.md\"")),
+                    told.starts_with("the edit was not recorded, so it was not applied: "),
+                    told.contains("the reload's removal failed"),
+                ),
+                (true, true, true, 1, true, true, true),
+                "(a push recorded, the reload refused, the fault latched over the pair, the \
+                 removal's error lines, each naming the document, the words of a later push \
+                 refused for its deadline, the fault told): {seen:#?} {errors:#?}"
             );
         }
     }

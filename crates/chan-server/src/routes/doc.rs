@@ -41,7 +41,7 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
 use crate::doc_sessions::changes::{ApplyError, UpdateJson};
-use crate::doc_sessions::{AttachError, DocAttachHandle, PushError, Resume};
+use crate::doc_sessions::{AttachError, DocAttachHandle, PushError, RefusedPush, Resume};
 use crate::extract::Query;
 use crate::routes::files::FileRoot;
 use crate::signal::now_unix_secs;
@@ -342,12 +342,13 @@ struct Owed {
 /// Where an owed answer stands.
 enum Answer {
     /// The push runs in a task of its own.
-    Running(JoinHandle<Result<u64, PushError>>),
+    Running(JoinHandle<Result<u64, RefusedPush>>),
     /// The push answered at this position of the outbox: the count of frames
     /// queued to the attachment up to and including its answer.
     At(u64),
-    /// The push was refused: its answer is the error frame and the close.
-    Refused(PushError),
+    /// The push was refused: its answer is the error frame, with what the
+    /// page is told, and the close.
+    Refused(RefusedPush),
 }
 
 impl Owed {
@@ -365,7 +366,7 @@ impl Owed {
     /// `written` frames of the outbox: nothing when its answer is among them.
     fn settle(
         self,
-        joined: Result<Result<u64, PushError>, JoinError>,
+        joined: Result<Result<u64, RefusedPush>, JoinError>,
         written: u64,
     ) -> Option<Self> {
         let answer = match joined {
@@ -376,7 +377,7 @@ impl Owed {
             // is what `not-recorded` tells the page.
             Err(failed) => {
                 tracing::warn!(error = %failed, "a document push's task did not return");
-                Answer::Refused(PushError::NotRecorded)
+                Answer::Refused(RefusedPush::not_returned())
             }
         };
         Some(Self {
@@ -387,7 +388,7 @@ impl Owed {
 }
 
 /// The result of the push `owed` waits for. Polled only while one runs.
-async fn pushed(owed: &mut Option<Owed>) -> Result<Result<u64, PushError>, JoinError> {
+async fn pushed(owed: &mut Option<Owed>) -> Result<Result<u64, RefusedPush>, JoinError> {
     match owed {
         Some(Owed {
             answer: Answer::Running(task),
@@ -409,7 +410,7 @@ fn spawn_push(
     version: u64,
     epoch: Option<String>,
     updates: Vec<UpdateJson>,
-) -> JoinHandle<Result<u64, PushError>> {
+) -> JoinHandle<Result<u64, RefusedPush>> {
     let handle = Arc::clone(handle);
     tokio::spawn(async move {
         let workspace = match workspace {
@@ -612,9 +613,11 @@ async fn doc_ws<S>(
         }) = &owed
         {
             // A refused push's answer, the error frame and the close, is
-            // owed by the same bound; past it the socket is dropped.
-            let message = refused.to_string();
-            refuse_by(&mut socket, &message, push_error_reason(refused), *by).await;
+            // owed by the same bound; past it the socket is dropped. The
+            // frame's message is what the page is told, its reason the
+            // error's.
+            let reason = push_error_reason(refused.error());
+            refuse_by(&mut socket, refused.told(), reason, *by).await;
             break;
         }
         let due = owed.as_ref().map(|owed| owed.by);
@@ -3680,6 +3683,71 @@ mod tests {
         assert!(!scene.contains(&ack_path_write));
         assert!(!files.contains("persist document conflict resolution"));
         assert!(!files.contains("persist scene conflict resolution"));
+    }
+
+    /// A push whose step's outcome the store does not know is answered
+    /// `not-recorded` on the wire with a message that says the edit may or
+    /// may not be in the store and was not applied, then the store's error,
+    /// and its socket closed; nothing of it is applied.
+    #[tokio::test]
+    async fn a_not_recorded_answer_tells_the_page_what_is_known_and_the_stores_error() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let (_cfg, _root, state) = note_state();
+        let root = state
+            .try_workspace()
+            .unwrap()
+            .editor_sessions()
+            .unwrap()
+            .root()
+            .to_path_buf();
+        let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&failed);
+        let _failing = stages::observe(move |at, named, reached| {
+            if at == root.as_path()
+                && named == "v1/documents/a.md.json"
+                && reached == Stage::PublishEnd
+            {
+                counted.fetch_add(1, Ordering::SeqCst);
+                return Err(std::io::Error::other("the record's directory sync failed"));
+            }
+            Ok(())
+        });
+        let (address, server) = serve(state.clone()).await;
+        let (mut page, snapshot) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        send_text(
+            &mut page,
+            format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+        )
+        .await;
+        let (_, answer, close) = answer_to_push(&mut page).await;
+        let message = answer["message"].as_str().unwrap_or_default();
+        let text = state
+            .doc_sessions
+            .get("a.md")
+            .map(|session| session.http_read_view().content);
+        assert_eq!(
+            (
+                failed.load(Ordering::SeqCst),
+                answer["reason"].as_str(),
+                message
+                    .starts_with("the edit may or may not be in the store; it was not applied: "),
+                message.contains("the record's directory sync failed"),
+                close,
+                text.as_deref()
+            ),
+            (
+                1,
+                Some("not-recorded"),
+                true,
+                true,
+                Some((1008, "not-recorded".to_string())),
+                Some("one note\n")
+            ),
+            "(the failed sync, the reason, the words of an outcome not known, the store's error \
+             told, the close, the session's text): {answer}"
+        );
+        server.abort();
     }
 
     /// A push the editor-session store cannot record is answered
