@@ -192,6 +192,7 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	workspace::look_tests::a_look_at_a_file_reads_it_whole \
 	workspace::look_tests::a_look_whose_file_is_written_between_its_stats_is_no_look \
 	workspace::look_tests::a_look_whose_file_is_rewritten_with_its_time_put_back_is_no_look \
+	workspace::look_tests::a_file_written_once_the_clock_wait_returns_is_stamped_later_than_its_target \
 	workspace::look_tests::a_look_reads_a_text_over_the_transfer_ceiling \
 	sidecar_store::tests::a_name_too_long_for_the_file_system_holds_no_file \
 	sidecar_store::tests::a_copy_whose_numbered_leaf_is_too_long_takes_the_numbered_kind_directory \
