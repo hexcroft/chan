@@ -56,6 +56,7 @@ import {
   ownMoveIsOut,
   rekeyTabsForRename,
   reloadTabFromDisk,
+  reopenClosedTab,
   reorderTab,
   saveMissingTabHere,
   saveTab,
@@ -5633,5 +5634,123 @@ describe("a drawing released with a push of its own acked and not yet written", 
     session.tookDisk();
 
     expect({ acked, tookDisk: isLocalUnflushed(tab.id) }).toEqual({ acked: true, tookDisk: false });
+  });
+
+  // The disk's scene replaces what the authority held unwritten, which an
+  // earlier session of the tab's push was part of.
+  test("a later session's take of the disk's scene ends what an earlier session left unwritten at its release", () => {
+    const { tab } = ackedStroke();
+    releaseSceneSession(tab.id, { immediate: true });
+    const next = acquireSceneSession(tab)!;
+    const sock = lastSocket();
+    sock.open();
+    sock.frame(snap([elem("e1"), elem("stroke")], { dirty: true }));
+    const attachedNow = isLocalUnflushed(tab.id);
+    next.tookDisk();
+
+    expect({ attachedNow, tookDisk: isLocalUnflushed(tab.id) }).toEqual({ attachedNow: true, tookDisk: false });
+  });
+
+  /// What a tab the release's wait no longer protects reads.
+  const NOT_KEPT = { local: false, needed: false, line: null, marked: false };
+
+  // A session the tab takes during the wait judges the push at its first
+  // snapshot, and the wait speaks for the tab no more, that session's end
+  // included: a clean flush heard on the released socket may come from
+  // before a push that session made, and ends nothing that push left
+  // unwritten.
+  test("a later session's push left unwritten at its release stays protected through a clean flush on an earlier release's socket", () => {
+    const { tab, sock } = ackedStroke();
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    const next = acquireSceneSession(tab)!;
+    const nextSock = lastSocket();
+    const binding = new FakeBinding();
+    binding.session = next;
+    next.bindCanvas(binding);
+    nextSock.open();
+    nextSock.frame(snap([elem("e1"), elem("stroke")], { dirty: true }));
+    binding.pending.push(elem("stroke2"));
+    binding.flushPendingLocal();
+    nextSock.frame({ type: "push-ok", version: 1, changed: true });
+    releaseSceneSession(tab.id, { immediate: true });
+    const released = kept(tab);
+    sock.frame({ type: "flush", dirty: false, mtime_ns: "2000000000" });
+
+    expect({ released, flushed: kept(tab), closed: sock.closedByClient }).toEqual({
+      released: KEPT,
+      flushed: KEPT,
+      closed: true,
+    });
+  });
+
+  /// A load of the file's text at another version than the release left, as
+  /// a Reload in Source makes.
+  async function reloadedInWait(tab: FileTab): Promise<void> {
+    vi.spyOn(api, "readStream").mockResolvedValue({ path: tab.path, content: SCENE_BUFFER, mtime: 1,
+      mtime_ns: "2000000000", authority_version: 2, writable: true } as Awaited<ReturnType<typeof api.readStream>>);
+    await reloadTabFromDisk(tab.id);
+  }
+
+  // The Reload puts the file's text in place of the one the push was made
+  // over, so the push protects none of the tab's text from there: not while
+  // the wait runs, and not by its answer, which says it changed the scene.
+  test("a Reload inside the wait for a push on the wire leaves nothing kept, through the push's answer and the bound", async () => {
+    vi.useFakeTimers();
+    const { tab, sock } = pushedStroke();
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    const waiting = isLocalUnflushed(tab.id);
+    await reloadedInWait(tab);
+    const reloaded = kept(tab);
+    sock.frame({ type: "push-ok", version: 1, changed: true });
+    const answered = kept(tab);
+    vi.advanceTimersByTime(SCENE_RELEASE_ANSWER_MS);
+
+    expect({ waiting, reloaded, answered, ended: kept(tab) }).toEqual({
+      waiting: true,
+      reloaded: NOT_KEPT,
+      answered: NOT_KEPT,
+      ended: NOT_KEPT,
+    });
+  });
+
+  test("an effect reading the answer runs again as a Reload inside the wait for a push on the wire ends its protection", async () => {
+    const { tab } = pushedStroke();
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    const runs: boolean[] = [];
+    const stop = effect_root(() => {
+      user_effect(() => {
+        runs.push(isLocalUnflushed(tab.id));
+      });
+    });
+    flushSync();
+    await reloadedInWait(tab);
+    flushSync();
+    stop();
+
+    expect({ waiting: runs[0], reloaded: runs.at(-1) }).toEqual({ waiting: true, reloaded: false });
+  });
+
+  // The reopened tab takes the closed one's id back and is a tab of its own:
+  // the wait ended at the close, so its bound neither protects that tab nor
+  // marks its save. The push the close left in doubt is the reopened tab's
+  // own record (`unresolvedLivePush`), which holds its save and keeps its
+  // copy until a session's first snapshot judges the push.
+  test("a tab closed inside the wait for a push on the wire and reopened within the bound is neither kept nor marked by the wait", async () => {
+    vi.useFakeTimers();
+    const { tab, sock } = pushedStroke();
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    await closeTab("pane-scene-test", tab.id);
+    const reopenedNow = reopenClosedTab();
+    const back = readTab(tab.id)!;
+    const state = () => ({ ...kept(back), held: back.unresolvedLivePush === true });
+    const reopened = { ...state(), closed: sock.closedByClient };
+    vi.advanceTimersByTime(SCENE_RELEASE_ANSWER_MS);
+
+    const inDoubt = { local: false, needed: true, line: null, marked: false, held: true };
+    expect({ reopenedNow, reopened, ended: state() }).toEqual({
+      reopenedNow: true,
+      reopened: { ...inDoubt, closed: true },
+      ended: inDoubt,
+    });
   });
 });

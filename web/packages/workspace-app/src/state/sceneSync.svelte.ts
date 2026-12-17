@@ -395,7 +395,8 @@ function takeHandedOnClaim(tabId: string): WireAppState | null {
 /// not yet written, whose socket stays for that push's answer or its flush
 /// (`awaitAnswerAfterRelease`), by tab: the last such release of each tab,
 /// which alone speaks for it. Such a tab is protected while its wait runs
-/// (`localUnflushed`), and a move here moves `registryRevision`.
+/// and protects it (`waitProtectsTab`), and a move here moves
+/// `registryRevision`.
 const releasedAwaitingAnswer = new Map<string, SceneSession>();
 
 /// Tabs whose session ended with a push of this window's that changed the
@@ -410,10 +411,17 @@ const unflushedAfterRelease = new SvelteSet<string>();
 /// `tabId`'s text is written or replaced: a classic save landed, a Reload or
 /// a load took the file's text, or the tab closed. A push a released session
 /// of the tab made protects none of it from here, and a release's wait still
-/// running hands nothing on when it ends.
+/// running protects nothing while it runs, takes no answer as unwritten and
+/// hands nothing on when it ends. A closed tab's wait ends now: a reopen
+/// takes the tab's id back for a tab of its own, which an end later on would
+/// read as this one.
 function forgetReleasedPush(tabId: string): void {
   unflushedAfterRelease.delete(tabId);
-  releasedAwaitingAnswer.get(tabId)?.forgetOwnPush();
+  const waiting = releasedAwaitingAnswer.get(tabId);
+  if (waiting === undefined) return;
+  waiting.forgetOwnPush();
+  registryRevision = ++registryMoves;
+  if (liveFileTabById(tabId) === null) waiting.endAnswerWait(true);
 }
 
 /// The buffer each drawing tab left its board with for Source, by tab, which
@@ -675,7 +683,9 @@ export class SceneSession {
   /// the answer, or by the session before the release), and whether another
   /// writer's change the buffer may lack is in the scene: one handed to the
   /// board before the release and not yet written, or a frame that came
-  /// meanwhile. Null otherwise.
+  /// meanwhile. Also whether the tab's text the push was made over was
+  /// written or replaced since (`forgetReleasedPush`), and whether a session
+  /// took the tab since (`tabTaken`). Null otherwise.
   private answerWait: {
     timer: ReturnType<typeof setTimeout>;
     version: number | null | undefined;
@@ -683,6 +693,8 @@ export class SceneSession {
     answered: boolean;
     stamped: boolean;
     heardOther: boolean;
+    forgotten: boolean;
+    superseded: boolean;
   } | null = null;
   /// The save error this session wrote: for a flush the server could not
   /// make, or for a save it refused for want of a board. A flush that lands
@@ -964,9 +976,25 @@ export class SceneSession {
   }
 
   /// The tab's text this released session's push was made over is written
-  /// or replaced (`forgetReleasedPush`): its wait ends protecting nothing.
+  /// or replaced (`forgetReleasedPush`): its wait protects nothing from
+  /// here, and an answer that comes later leaves nothing of the push
+  /// unwritten for the tab.
   forgetOwnPush(): void {
     this.ownPushUnflushed = false;
+    if (this.answerWait !== null) this.answerWait.forgotten = true;
+  }
+
+  /// A session took this released session's tab: its first snapshot judges
+  /// the push, and this wait speaks for the tab no more, nor once that
+  /// session has gone in its turn (`speaksForTab`).
+  tabTaken(): void {
+    if (this.answerWait !== null) this.answerWait.superseded = true;
+  }
+
+  /// Whether this released session's wait protects its tab: it speaks for
+  /// the tab, and the text its push was made over is still the tab's.
+  waitProtectsTab(): boolean {
+    return this.answerWait !== null && !this.answerWait.forgotten && this.speaksForTab();
   }
 
   /// A classic PUT for this tab just landed on disk while the session was
@@ -1641,7 +1669,10 @@ export class SceneSession {
     this.shadowConflicted = false;
     this.conflictDisk = undefined;
     this.unshadowQueued();
-    if (!keepsScene) this.serverDirty = this.handedUnwritten = this.ownPushUnflushed = false;
+    if (!keepsScene) {
+      this.serverDirty = this.handedUnwritten = false;
+      this.endOwnPushUnflushed();
+    }
     if (this.queued !== null) {
       this.queued = null;
       if (!this.pushInFlight) this.clearPushInFlight("settled");
@@ -2415,14 +2446,18 @@ export class SceneSession {
       answered: acked,
       stamped: acked,
       heardOther: this.handedUnwritten,
+      forgotten: false,
+      superseded: false,
     };
   }
 
   /// Whether this released session's wait speaks for its tab: no session
-  /// has taken the tab since, whose first snapshot judges the push, and no
-  /// later release waits for a push of its own.
+  /// has taken the tab since, whose first snapshot judges the push, whether
+  /// or not it still holds the tab, and no later release waits for a push
+  /// of its own.
   private speaksForTab(): boolean {
-    return !registry.has(this.tabId) && releasedAwaitingAnswer.get(this.tabId) === this;
+    return this.answerWait?.superseded !== true && !registry.has(this.tabId) &&
+      releasedAwaitingAnswer.get(this.tabId) === this;
   }
 
   private onFrameAfterRelease(f: ServerFrame): void {
@@ -2431,7 +2466,7 @@ export class SceneSession {
       case "push-ok": {
         if (wait.answered) return;
         wait.answered = true;
-        if (f.changed === true) this.ownPushUnflushed = true;
+        if (f.changed === true && !wait.forgotten && this.speaksForTab()) this.ownPushUnflushed = true;
         const tab = liveFileTabById(this.tabId);
         if (tab !== null && !wait.heardOther && this.speaksForTab() && tab.authorityVersion === wait.version) {
           tab.authorityVersion = f.version;
@@ -2441,7 +2476,10 @@ export class SceneSession {
         return;
       }
       case "flush": {
-        if (f.error === undefined && !f.dirty) this.endOwnPushUnflushed();
+        // A flush heard on a socket that no longer speaks for the tab may
+        // predate a push a later session of the tab made, which it does not
+        // say is written.
+        if (f.error === undefined && !f.dirty && this.speaksForTab()) this.endOwnPushUnflushed();
         if (!wait.answered) return;
         const tab = liveFileTabById(this.tabId);
         if (f.error === undefined && !f.dirty && f.mtime_ns !== undefined && wait.stamped && !wait.heardOther &&
@@ -2551,6 +2589,7 @@ export function acquireSceneSession(tab: FileTab): SceneSession | null {
   if (existing) {
     existing.release({ immediate: true });
   }
+  releasedAwaitingAnswer.get(tab.id)?.tabTaken();
   const session = new SceneSession(tab);
   registry.set(tab.id, session);
   registryRevision = ++registryMoves;
@@ -2642,11 +2681,13 @@ registerLiveSessionKind({
     return registry.get(tabId)?.hasUnflushedState() ?? false;
   },
   // A release's wait for its push's answer or flush keeps the tab protected
-  // while it runs, and an ended session's push the authority had not written
-  // keeps it until its clearing event (`unflushedAfterRelease`).
+  // while it runs, until a session takes the tab or its text is written or
+  // replaced (`waitProtectsTab`), and an ended session's push the authority
+  // had not written keeps it until its clearing event
+  // (`unflushedAfterRelease`).
   localUnflushed(tabId: string) {
     void registryRevision;
-    if (releasedAwaitingAnswer.has(tabId) || unflushedAfterRelease.has(tabId)) return true;
+    if (releasedAwaitingAnswer.get(tabId)?.waitProtectsTab() === true || unflushedAfterRelease.has(tabId)) return true;
     return registry.get(tabId)?.localUnflushed() ?? false;
   },
   // A classic write of the tab's text, or a resolution's answer, which ends

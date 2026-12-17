@@ -4146,4 +4146,22 @@ describe("a document released with a push of its own landed and not yet written"
 
     expect({ echoed: echoedNow, reset }).toEqual({ echoed: true, reset: false });
   });
+
+  // The Reload discards what the server held unwritten, which an earlier
+  // session of the tab's landed push was part of.
+  test("a later session's reset for the disk's text ends what an earlier session left unwritten at its release", async () => {
+    const tab = await releasedAfterEcho();
+    const session = acquireDocSession(tab)!;
+    const mounted = mountEditor(tab, session);
+    const sock = lastSocket();
+    sock.open();
+    sock.frame(snap("hello!", 1, { dirty: true }));
+    await flushMicro();
+    const attachedNow = isLocalUnflushed(tab.id);
+    session.resetForDiskText();
+    const reset = isLocalUnflushed(tab.id);
+    mounted.cleanup();
+
+    expect({ attachedNow, reset }).toEqual({ attachedNow: true, reset: false });
+  });
 });

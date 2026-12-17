@@ -3112,8 +3112,9 @@ export class DocSession {
     this.savedTextInDoubt = false;
     this.serverDirty = false;
     // The reload discarded what the server held unwritten, a push of this
-    // window's that landed with it.
-    this.ownPushUnflushed = false;
+    // window's that landed with it, an earlier session's of the tab
+    // included.
+    this.endOwnPushUnflushed();
     this.shadowConflicted = false;
     this.conflictDisk = undefined;
     this.shadowText = Text.empty;
