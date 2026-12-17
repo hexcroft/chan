@@ -127,7 +127,7 @@ Opened on 2026-12-09, after the v0.138.0 GA, when the owner set v0.139.0 to its 
 | [version and id end with the object][lineage] | not started | build |
 | [lost answers settled by inference][settlement] | not started | build |
 | [edits live in an editor mount][replica] | part built | build |
-| [one recovery copy per file][recoverycopy] | not started | build |
+| [one recovery copy per file][recoverycopy] | part built | build |
 | [a late classic save doubles][latesave] | not started | build |
 | [closes do not ask the page][closeask] | not started | build |
 | [writers around a live session][pathgate] | not started | build |
