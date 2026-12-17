@@ -1645,3 +1645,39 @@ describe("a browser that drops a waiting request while the page sleeps", () => {
     });
   });
 });
+
+// The end of a check wakes the page's locks before its hooks run, so a
+// request a hook sends is one sent after the wake.
+describe("the wake at the end of a check", () => {
+  test("through PageLife: a request a hook sends once the check has ended the doubt goes out after the wake, so a refusal with an abort before its grant is a failure", async () => {
+    const a = new Win("A");
+    const b = new Win("B");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const pageB = new PageLocks(b.locks, onFailure);
+    const hooked: { take?: Tracked<Hold | null> } = {};
+    const life = new PageLife(a.locks, pageA, SESSION, {
+      lost: () => {},
+      doubtEnded: () => {
+        hooked.take = track(pageA.take("Y", tab1));
+      },
+      failed: () => {},
+    });
+    life.start();
+    await settle();
+    await pageB.take("Y", tabB);
+
+    life.arm();
+    life.check();
+    await settle();
+    fake.evictQueued("A")();
+    await settle();
+
+    expect({
+      value: hooked.take?.value,
+      settled: hooked.take?.settled,
+      causes: failures.map((failure) => (failure.cause as DOMException).name),
+      requests: a.requestsFor("Y"),
+      known: pageA.known("Y"),
+    }).toEqual({ value: null, settled: true, causes: ["AbortError"], requests: 1, known: false });
+  });
+});

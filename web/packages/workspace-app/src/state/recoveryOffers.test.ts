@@ -1443,6 +1443,61 @@ describe("Restore", () => {
     });
   });
 
+  // A rewrite in place that keeps the text but names another id in the
+  // lineage is another offer: a press of the offer read before it answers
+  // at once, before it waits on an id of the old lineage that another
+  // window holds and disables Restore for it.
+  test("a press of a claimed offer read before its claim was decided again on a lineage rewritten in place, its text unchanged, answers gone at once and disables nothing", async () => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "a", upTo: 1 }] });
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "c", upTo: 1 }] });
+    tab(b).loading = true;
+    await settle(b);
+    tab(b).loading = false;
+    await settle(b);
+    holdName(manager, "w", name("a"));
+    const answer = await restore(b, offer);
+    await settle(b);
+
+    expect({ answer, blocked: b.offers.offerBlocked(offer), content: tab(b).content, lineages: offers(b).map((o) => o.lineage), kept: stored(key)?.lineage, holder: manager.holder(name("x")) }).toEqual({
+      answer: "gone", blocked: false, content: SAVED, lineages: [[{ id: "c", upTo: 1 }]], kept: [{ id: "c", upTo: 1 }], holder: "b",
+    });
+  });
+
+  // Two presses of one claimed offer whose lineage takes wait in turn: the
+  // first applies while the second waits, and the second, granted after,
+  // answers gone for an offer its claim already answered, with no decision
+  // again between them.
+  test("a press whose lineage take waits while an earlier press of the same claimed offer applies answers gone", async () => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "a", upTo: 1 }, { id: "c", upTo: 1 }] });
+    const b = await load();
+    let grantC!: () => void;
+    b.faults.late = { names: (n) => n === name("c"), until: new Promise<void>((resolve) => (grantC = resolve)) };
+    await seat(b);
+    const offer = offers(b)[0]!;
+    // The first press takes a and waits on c; the second then waits on a.
+    const first = restore(b, offer);
+    await settle(b);
+    let grantA!: () => void;
+    b.faults.late = { names: (n) => n === name("a"), until: new Promise<void>((resolve) => (grantA = resolve)) };
+    const second = restore(b, offer);
+    await settle(b);
+    // The tab's own copy cannot be stored, so the applied claim stays, answered.
+    writeFault = (k) => (k.startsWith("chan:recovery:") && k !== key ? new DOMException("full", "QuotaExceededError") : undefined);
+    grantC();
+    const applied = await first;
+    await settle(b);
+    grantA();
+    const answer = await second;
+    await settle(b);
+
+    expect({ applied, answer, content: tab(b).content, kept: stored(key)?.text, offers: shown(b) }).toEqual({
+      applied: "applied", answer: "gone", content: "theirs", kept: "theirs", offers: [],
+    });
+  });
+
   test("a Restore whose text equals the saved text removes the offer and its key", async () => {
     const key = plantReplica({ path: PATH, id: "rx", copy: queuedCopy("rx", SAVED), lineage: [{ id: "rx", upTo: 2 }] });
     const b = await load();
