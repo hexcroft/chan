@@ -393,10 +393,11 @@ pub(crate) fn filter_main<R: tauri::Runtime>(
 ///
 /// Resolves the retired origin across `retired`, `committed.last_remote_origin`,
 /// and `pending.target_last_remote_origin` under `navigation_lock`. A WireGuard
-/// selection is left to [`crate::wireguard::stop_selected`]. When only a pending
-/// direct load matches, fails that dispatch and stops the provisional load
-/// without disturbing an unrelated committed page; when the committed page
-/// matches, stops any matching provisional load and navigates home.
+/// selection is left to [`crate::wireguard::stop_selected`]. On full retirement,
+/// clears matching committed `last_remote_origin` and revokes matching pending
+/// targets immediately so a racing same-origin commit is rejected as off-list,
+/// and serializes the pending identity check, `stop_webview_loading`, and
+/// rollback in one UI turn so a successor dispatch can never be stopped.
 pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
@@ -404,7 +405,7 @@ pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
     retired: Option<&DevserverConn>,
 ) {
     let retired_origin = retired.map(crate::devserver::conn_base_origin);
-    let (origin, committed_matches, pending_matches, pending_dispatch_id, has_selected_wg) = {
+    let (origin, has_selected_wg) = {
         let nav = state
             .navigation_lock
             .lock()
@@ -425,6 +426,40 @@ pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
         let Some(origin) = origin else {
             return;
         };
+        let has_selected_wg = nav
+            .committed
+            .selected_wireguard
+            .as_ref()
+            .is_some_and(|selected| selected.id == id)
+            || nav
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.target_selected_wireguard.as_ref())
+                .is_some_and(|selected| selected.id == id);
+        (origin, has_selected_wg)
+    };
+    if main_origin_allowed(state, &origin) || has_selected_wg {
+        return;
+    }
+
+    let (committed_matches, retired_committed_gen, pending_matches, pending_dispatch_id) = {
+        let mut nav = state
+            .navigation_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let has_selected_wg = nav
+            .committed
+            .selected_wireguard
+            .as_ref()
+            .is_some_and(|selected| selected.id == id)
+            || nav
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.target_selected_wireguard.as_ref())
+                .is_some_and(|selected| selected.id == id);
+        if has_selected_wg {
+            return;
+        }
         let committed_matches = nav.committed.url.as_ref().and_then(http_origin).as_deref()
             == Some(origin.as_str())
             || nav
@@ -439,58 +474,164 @@ pub(crate) fn leave_retired_connection<R: tauri::Runtime>(
                     .as_ref()
                     .is_some_and(|(o, held)| o == &origin && held == id)
         });
-        let pending_dispatch_id = pending_matches
-            .then(|| nav.pending.as_ref().map(|pending| pending.dispatch_id))
-            .flatten();
-        let has_selected_wg = nav
-            .committed
-            .selected_wireguard
-            .as_ref()
-            .is_some_and(|selected| selected.id == id)
-            || nav
-                .pending
+        if committed_matches
+            && nav
+                .committed
+                .last_remote_origin
                 .as_ref()
-                .and_then(|pending| pending.target_selected_wireguard.as_ref())
-                .is_some_and(|selected| selected.id == id);
+                .is_some_and(|(o, held)| held == id || o == &origin)
+        {
+            nav.committed.last_remote_origin = None;
+        }
+        let pending_dispatch_id = if pending_matches {
+            nav.pending.as_mut().map(|pending| {
+                pending.target_last_remote_origin = None;
+                pending.target_revoked = true;
+                pending.dispatch_id
+            })
+        } else {
+            None
+        };
         (
-            origin,
             committed_matches,
+            nav.committed.committed_gen,
             pending_matches,
             pending_dispatch_id,
-            has_selected_wg,
         )
     };
-    if main_origin_allowed(state, &origin) {
+    if !committed_matches && !pending_matches {
         return;
     }
-    if (!committed_matches && !pending_matches) || has_selected_wg {
-        return;
-    }
-    let stop_provisional = || {
-        if let Some(platform) = state.platform.get().cloned() {
-            if let Err(error) = app.run_on_main_thread(move || {
-                if let Err(error) = platform.stop_webview_loading("main") {
-                    tracing::warn!(%error, "stopping retired pending WebView load failed");
-                }
-            }) {
-                tracing::warn!(%error, "dispatching stop for retired pending WebView load failed");
+
+    let run_pending_only_ui = |app: &tauri::AppHandle<R>, state: &AppState, dispatch_id: u64| {
+        let still_pending = {
+            let nav = state
+                .navigation_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            nav.pending
+                .as_ref()
+                .is_some_and(|pending| pending.dispatch_id == dispatch_id)
+        };
+        if !still_pending {
+            return;
+        }
+        if let Some(platform) = state.platform.get() {
+            if let Err(error) = platform.stop_webview_loading("main") {
+                tracing::warn!(%error, "stopping retired pending WebView load failed");
             }
         }
+        crate::fail_pending_navigation(app, state, dispatch_id);
     };
+
     if pending_matches && !committed_matches {
-        if let Some(dispatch_id) = pending_dispatch_id {
-            crate::fail_pending_navigation(app, state, dispatch_id);
+        let Some(dispatch_id) = pending_dispatch_id else {
+            return;
+        };
+        if let Some(state_arc) = app.try_state::<Arc<AppState>>() {
+            let app_for_ui = app.clone();
+            let state_for_ui = Arc::clone(state_arc.inner());
+            let ui_closure = move || {
+                run_pending_only_ui(&app_for_ui, &state_for_ui, dispatch_id);
+            };
+            #[cfg(test)]
+            let scheduled = {
+                let hook = state.main_thread_dispatch_hook.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook(Box::new(ui_closure))
+                } else {
+                    app.run_on_main_thread(ui_closure)
+                        .map_err(|err| err.to_string())
+                }
+            };
+            #[cfg(not(test))]
+            let scheduled = app
+                .run_on_main_thread(ui_closure)
+                .map_err(|err| err.to_string());
+            if let Err(error) = scheduled {
+                tracing::warn!(
+                    %error,
+                    "dispatching retired pending WebView stop onto main thread failed"
+                );
+            }
+        } else {
+            run_pending_only_ui(app, state, dispatch_id);
         }
-        stop_provisional();
         return;
     }
-    if pending_matches {
-        stop_provisional();
-    }
+
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    send_main_home(app, &window, state);
+    let run_committed_ui = move |app: &tauri::AppHandle<R>,
+                                 window: &tauri::WebviewWindow<R>,
+                                 state: &AppState,
+                                 origin: &str| {
+        if let Some(dispatch_id) = pending_dispatch_id {
+            let still_pending = {
+                let nav = state
+                    .navigation_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                nav.pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.dispatch_id == dispatch_id)
+            };
+            if still_pending {
+                if let Some(platform) = state.platform.get() {
+                    if let Err(error) = platform.stop_webview_loading("main") {
+                        tracing::warn!(%error, "stopping retired pending WebView load failed");
+                    }
+                }
+                crate::fail_pending_navigation(app, state, dispatch_id);
+            }
+        }
+        let should_go_home = {
+            let nav = state
+                .navigation_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let still_on_retired_doc = nav.committed.committed_gen == retired_committed_gen
+                || nav.committed.url.as_ref().and_then(http_origin).as_deref() == Some(origin);
+            let has_unrevoked_successor = nav
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !pending.target_revoked);
+            still_on_retired_doc && !has_unrevoked_successor
+        };
+        if should_go_home {
+            send_main_home_on_ui_thread(app, window, state);
+        }
+    };
+    if let Some(state_arc) = app.try_state::<Arc<AppState>>() {
+        let app_for_ui = app.clone();
+        let window_for_ui = window.clone();
+        let state_for_ui = Arc::clone(state_arc.inner());
+        let origin_for_ui = origin.clone();
+        let ui_closure = move || {
+            run_committed_ui(&app_for_ui, &window_for_ui, &state_for_ui, &origin_for_ui);
+        };
+        #[cfg(test)]
+        let scheduled = {
+            let hook = state.main_thread_dispatch_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(Box::new(ui_closure))
+            } else {
+                app.run_on_main_thread(ui_closure)
+                    .map_err(|err| err.to_string())
+            }
+        };
+        #[cfg(not(test))]
+        let scheduled = app
+            .run_on_main_thread(ui_closure)
+            .map_err(|err| err.to_string());
+        if let Err(error) = scheduled {
+            tracing::warn!(%error, "scheduling retired connection return home failed");
+            run_committed_ui(app, &window, state, &origin);
+        }
+    } else {
+        run_committed_ui(app, &window, state, &origin);
+    }
 }
 
 #[cfg(test)]

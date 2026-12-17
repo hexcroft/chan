@@ -1897,12 +1897,73 @@ pub(super) fn fail_gateway_signin<R: tauri::Runtime>(
 
 /// Pause or resume roster polling on mobile. Ticks skip their fetch while
 /// suspended; the loop itself keeps sleeping, so resume needs no restart.
+#[cfg(test)]
 pub(super) fn set_roster_poll_suspended(state: &Arc<AppState>, suspended: bool) {
     let mut live = state.gateway_manager.state.lock().unwrap();
     if suspended {
         live.suspend_generation = live.suspend_generation.wrapping_add(1);
     }
     live.suspended = suspended;
+}
+
+/// Pause roster polling and devserver feed focus atomically under
+/// `gateway_manager.state` when the platform backgrounds the app.
+pub(super) fn pause_polls_for_suspend(state: &Arc<AppState>) {
+    let mut live = state.gateway_manager.state.lock().unwrap();
+    live.suspend_generation = live.suspend_generation.wrapping_add(1);
+    live.suspended = true;
+    state.devserver_feed.set_focused(false);
+}
+
+/// Pause roster polling and devserver feed focus atomically under
+/// `gateway_manager.state` only while `token` has not been cancelled.
+///
+/// Serializing the token check and pause under `gateway_manager.state` prevents
+/// a stale listener-retry caller from overtaking a concurrent foreground resume
+/// unpause while keeping `gateway_manager.state` disjoint from
+/// `recovery_event_lock`.
+pub(super) fn pause_polls_if_token_active(
+    state: &Arc<AppState>,
+    token: &CancellationToken,
+) -> bool {
+    let mut live = state.gateway_manager.state.lock().unwrap();
+    if token.is_cancelled() {
+        return false;
+    }
+    live.suspend_generation = live.suspend_generation.wrapping_add(1);
+    live.suspended = true;
+    state.devserver_feed.set_focused(false);
+    true
+}
+
+/// Unpause roster polling and devserver feed focus atomically under
+/// `gateway_manager.state` while the foreground suspend epoch and fabric resume
+/// ticket are still current.
+pub(super) fn unpause_polls_if_foreground(
+    state: &Arc<AppState>,
+    expected_suspend_epoch: u64,
+    expected_fabric_epoch: Option<u64>,
+) -> bool {
+    let mut live = state.gateway_manager.state.lock().unwrap();
+    if state
+        .mobile_suspended
+        .load(std::sync::atomic::Ordering::Acquire)
+        || state
+            .suspend_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != expected_suspend_epoch
+        || state
+            .gateway_manager
+            .fabric
+            .get()
+            .zip(expected_fabric_epoch)
+            .is_some_and(|(fabric, epoch)| fabric.resume_ticket() != epoch)
+    {
+        return false;
+    }
+    live.suspended = false;
+    state.devserver_feed.set_focused(true);
+    true
 }
 
 /// Whether mobile background suspension currently pauses background polling.

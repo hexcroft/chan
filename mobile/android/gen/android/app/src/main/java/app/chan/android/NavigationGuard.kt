@@ -40,12 +40,17 @@ internal class NavigationGuard(
     @Volatile private var loadSeq: Long = 0L
     @Volatile private var lastInterceptedUrl: String? = null
     @Volatile private var pendingUrlRedirect: String? = null
-    @Volatile private var lastErroredUrl: String? = null
     // UI-thread-confined load history binding delayed commit/finish/error
-    // callbacks back to the load sequence that started their URL.
-    private var currentStartedSeq: Long = 0L
-    private var currentStartedUrl: String? = null
-    private val startedLoads = ArrayDeque<Pair<Long, String>>(MAX_STARTED_LOADS)
+    // callbacks back to the exact load sequence that started their URL.
+    private val startedLoads = ArrayDeque<StartedLoad>(MAX_STARTED_LOADS)
+
+    private data class StartedLoad(
+        val seq: Long,
+        val key: String,
+        var errored: Boolean = false,
+        var committed: Boolean = false,
+        var finished: Boolean = false,
+    )
 
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         if (!request.isForMainFrame) return !allowed(request)
@@ -69,14 +74,11 @@ internal class NavigationGuard(
 
     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
         val seq = ++loadSeq
-        lastErroredUrl = null
-        currentStartedSeq = seq
-        currentStartedUrl = url
         if (url != null) {
             if (startedLoads.size >= MAX_STARTED_LOADS) {
                 startedLoads.removeFirst()
             }
-            startedLoads.addLast(seq to url)
+            startedLoads.addLast(StartedLoad(seq = seq, key = normalizeUrlForMatch(url)))
             onStarted(seq, url)
         }
         delegate.onPageStarted(view, url, favicon)
@@ -84,16 +86,22 @@ internal class NavigationGuard(
 
     override fun onPageCommitVisible(view: WebView, url: String?) {
         delegate.onPageCommitVisible(view, url)
-        if (url != null && url != lastErroredUrl) {
-            onCommitVisible(resolveSeqForUrl(url), url)
+        if (url != null) {
+            val seq = resolveCompletionSeq(url, forFinish = false)
+            if (seq != UNMATCHED_SEQ) {
+                onCommitVisible(seq, url)
+            }
         }
     }
 
     override fun onPageFinished(view: WebView, url: String?) {
         // Notify native code before wry's onPageFinished so Tauri's Finished
         // hook observes the committed document state for this load.
-        if (url != null && url != lastErroredUrl) {
-            onFinished(resolveSeqForUrl(url), url)
+        if (url != null) {
+            val seq = resolveCompletionSeq(url, forFinish = true)
+            if (seq != UNMATCHED_SEQ) {
+                onFinished(seq, url)
+            }
         }
         delegate.onPageFinished(view, url)
         if (url != null && home(url)) view.clearHistory()
@@ -111,36 +119,92 @@ internal class NavigationGuard(
 
     internal fun recordMainFrameError(reqUrl: String?, errorCode: Int, forward: () -> Unit = {}) {
         val retrying = errorCode == ERROR_CONNECT && reqUrl != null && reqUrl != lastInterceptedUrl
-        if (!retrying) {
-            lastErroredUrl = reqUrl
-        }
+        val seq = resolveErrorSeq(reqUrl, markErrored = !retrying)
         forward()
         // Arm pendingUrlRedirect after forwarding so a synchronous intercept
         // triggered inside wry's onReceivedError mirrors RustWebViewClient.
         if (retrying) {
             pendingUrlRedirect = reqUrl
         }
-        onMainFrameError(reqUrl?.let(::resolveSeqForUrl) ?: loadSeq, reqUrl, errorCode, retrying)
+        if (seq != UNMATCHED_SEQ) {
+            onMainFrameError(seq, reqUrl, errorCode, retrying)
+        }
     }
 
     internal fun hasPendingUrlRedirect(): Boolean = pendingUrlRedirect != null
 
-    private fun resolveSeqForUrl(url: String): Long {
-        val currentUrl = currentStartedUrl
-        if (currentUrl != null && sameUrlIgnoringFragment(currentUrl, url)) {
-            return currentStartedSeq
-        }
-        for (index in startedLoads.lastIndex downTo 0) {
-            val entry = startedLoads[index]
-            if (sameUrlIgnoringFragment(entry.second, url)) {
-                return entry.first
+    // Bind a commit or finish callback to the single eligible started load that
+    // matches its normalized URL. Repeated unfinished loads with identical URLs
+    // or callbacks matching no live started load return UNMATCHED_SEQ so a stale
+    // load's callback is never mislabeled onto a newer navigation's sequence.
+    private fun resolveCompletionSeq(url: String, forFinish: Boolean): Long {
+        val key = normalizeUrlForMatch(url)
+        var match: StartedLoad? = null
+        var matchCount = 0
+        for (entry in startedLoads) {
+            val eligible = if (forFinish) !entry.finished else (!entry.committed && !entry.finished)
+            if (eligible && entry.key == key) {
+                match = entry
+                matchCount++
             }
         }
-        return currentStartedSeq
+        if (matchCount != 1 || match == null) {
+            return UNMATCHED_SEQ
+        }
+        if (forFinish) {
+            match.finished = true
+        } else {
+            match.committed = true
+        }
+        return if (match.errored) UNMATCHED_SEQ else match.seq
     }
 
-    private fun sameUrlIgnoringFragment(a: String, b: String): Boolean =
-        a.substringBefore('#') == b.substringBefore('#')
+    private fun resolveErrorSeq(url: String?, markErrored: Boolean): Long {
+        if (url == null) return loadSeq
+        val key = normalizeUrlForMatch(url)
+        var latestUnfinished: StartedLoad? = null
+        var unfinishedCount = 0
+        for (entry in startedLoads) {
+            if (!entry.finished && entry.key == key) {
+                latestUnfinished = entry
+                unfinishedCount++
+            }
+        }
+        if (unfinishedCount == 1 && latestUnfinished != null) {
+            if (markErrored) {
+                latestUnfinished.errored = true
+            }
+            return latestUnfinished.seq
+        }
+        if (unfinishedCount > 1) {
+            if (markErrored) {
+                startedLoads.firstOrNull { !it.finished && !it.errored && it.key == key }
+                    ?.let { it.errored = true }
+            }
+            return UNMATCHED_SEQ
+        }
+        val latestAny = startedLoads.lastOrNull { it.key == key }
+        if (latestAny != null) {
+            if (markErrored) {
+                latestAny.errored = true
+            }
+            return latestAny.seq
+        }
+        return loadSeq
+    }
+
+    // Compare URLs ignoring the fragment and the transient `t` bearer parameter
+    // that the workspace SPA strips with history.replaceState, while preserving
+    // all other query parameters including unique launcher dispatch markers.
+    private fun normalizeUrlForMatch(url: String): String {
+        val withoutFragment = url.substringBefore('#')
+        val queryStart = withoutFragment.indexOf('?')
+        if (queryStart < 0) return withoutFragment
+        val base = withoutFragment.substring(0, queryStart)
+        val query = withoutFragment.substring(queryStart + 1)
+        val kept = query.split('&').filter { it.isNotEmpty() && it.substringBefore('=') != "t" }
+        return if (kept.isEmpty()) base else "$base?${kept.joinToString("&")}"
+    }
 
     // A 204 ends a navigation with the current document still in place.
     private fun noContent() = WebResourceResponse(
@@ -153,6 +217,7 @@ internal class NavigationGuard(
     )
 
     companion object {
-        private const val MAX_STARTED_LOADS = 8
+        internal const val UNMATCHED_SEQ: Long = 0L
+        private const val MAX_STARTED_LOADS = 16
     }
 }

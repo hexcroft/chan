@@ -228,6 +228,84 @@ class NavigationGuardTest {
     }
 
     @Test
+    fun repeatedLauncherRetryAfterFailureIgnoresStaleSyntheticFinish() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        driver.guard.onPageStarted(driver.page, remote, null)
+        driver.guard.onPageCommitVisible(driver.page, remote)
+        driver.guard.onPageStarted(driver.page, launcher, null)
+        driver.guard.recordMainFrameError(launcher, WebViewClient.ERROR_HOST_LOOKUP) {
+            driver.calls += "wry-error"
+        }
+        driver.guard.onPageStarted(driver.page, launcher, null)
+        // Delayed synthetic finish for failed seq 2 must not claim retry seq 3.
+        driver.guard.onPageFinished(driver.page, launcher)
+        assertFalse(driver.calls.contains("cb:finished 3 $launcher"))
+        assertFalse(driver.calls.contains("cb:commit 3 $launcher"))
+
+        // With unique dispatch markers, the failed load's synthetic finish is
+        // suppressed while the retry's commit and finish correlate cleanly.
+        val marked1 = "$launcher?t=tok&chan_dispatch=10"
+        val marked2 = "$launcher?t=tok&chan_dispatch=11"
+        driver.calls.clear()
+        driver.guard.onPageStarted(driver.page, marked1, null)
+        driver.guard.recordMainFrameError(marked1, WebViewClient.ERROR_HOST_LOOKUP)
+        driver.guard.onPageStarted(driver.page, marked2, null)
+        driver.guard.onPageFinished(driver.page, marked1)
+        assertFalse(driver.calls.any { it.startsWith("cb:finished ") })
+        driver.guard.onPageCommitVisible(driver.page, marked2)
+        driver.guard.onPageFinished(driver.page, marked2)
+        assertTrue(driver.calls.contains("cb:commit 5 $marked2"))
+        assertTrue(driver.calls.contains("cb:finished 5 $marked2"))
+    }
+
+    @Test
+    fun returningToRepeatedLauncherUrlAfterRemoteIgnoresAmbiguousStaleFinish() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        driver.guard.onPageStarted(driver.page, launcher, null)
+        driver.guard.onPageCommitVisible(driver.page, launcher)
+        driver.guard.onPageStarted(driver.page, remote, null)
+        driver.guard.onPageCommitVisible(driver.page, remote)
+        driver.guard.onPageStarted(driver.page, launcher, null)
+        // Delayed finish from unfinished initial launcher load seq 1 must not
+        // relabel onto returning launcher load seq 3.
+        driver.guard.onPageFinished(driver.page, launcher)
+        assertFalse(driver.calls.contains("cb:finished 3 $launcher"))
+        // Genuine commit visible for seq 3 is unambiguous because seq 1 already committed.
+        driver.guard.onPageCommitVisible(driver.page, launcher)
+        assertTrue(driver.calls.contains("cb:commit 3 $launcher"))
+    }
+
+    @Test
+    fun strippedTokenQueryLateFinishStillMapsBackToOriginalRemoteSeq() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        val remoteWithToken = "https://devserver.example/notes?w=w1&t=tok-secret"
+        val remoteStripped = "https://devserver.example/notes?w=w1"
+        val computers = "$launcher?t=launcher-tok&chan_dispatch=2"
+
+        driver.guard.onPageStarted(driver.page, remoteWithToken, null)
+        driver.guard.onPageCommitVisible(driver.page, remoteStripped)
+        driver.guard.onPageStarted(driver.page, computers, null)
+        // Workspace SPA stripped ?t= via history.replaceState before Finish(A).
+        driver.guard.onPageFinished(driver.page, remoteStripped)
+        driver.guard.onPageCommitVisible(driver.page, computers)
+
+        assertTrue(driver.calls.contains("cb:commit 1 $remoteStripped"))
+        assertTrue(driver.calls.contains("cb:finished 1 $remoteStripped"))
+        assertFalse(driver.calls.contains("cb:finished 2 $remoteStripped"))
+        assertTrue(driver.calls.contains("cb:commit 2 $computers"))
+    }
+
+    @Test
+    fun unknownUrlCompletionIsIgnoredWithoutFallingBackToCurrentStartedSeq() {
+        val driver = Driver(recordCallbacks = true, provideRequestUrl = true)
+        driver.guard.onPageStarted(driver.page, launcher, null)
+        driver.guard.onPageCommitVisible(driver.page, "https://unrelated.example/page")
+        driver.guard.onPageFinished(driver.page, "https://unrelated.example/page")
+        assertFalse(driver.calls.any { it.startsWith("cb:commit ") })
+        assertFalse(driver.calls.any { it.startsWith("cb:finished ") })
+    }
+
+    @Test
     fun errorConnectSetsPendingUrlRedirectAfterForwardingToWry() {
         val driver = Driver(recordCallbacks = true, provideRequestUrl = true, allowRemote = true)
         driver.load(launcher, main = true)

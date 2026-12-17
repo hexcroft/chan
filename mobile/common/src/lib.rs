@@ -582,16 +582,14 @@ pub(crate) async fn navigate_main_async<R: tauri::Runtime>(
         Ok(result) => result,
         Err(error) => {
             if let Some((op_id, doc_id, committed_gen, native_incarnation)) = abort_restore {
-                if state.committed_gen() == committed_gen
-                    && state.native_incarnation() == native_incarnation
-                {
-                    close_preflight::dispatch_resume_and_restore_op(
-                        window,
-                        &op_id,
-                        &uuid::Uuid::new_v4().to_string(),
-                        &doc_id,
-                    );
-                }
+                close_preflight::restore_operation_if_same_document_unowned(
+                    state,
+                    window,
+                    native_incarnation,
+                    committed_gen,
+                    &op_id,
+                    &doc_id,
+                );
             }
             Err(error.to_string())
         }
@@ -622,10 +620,12 @@ pub(crate) fn navigate_main_on_ui_thread<R: tauri::Runtime>(
                     }
                 });
         if let Err(reason) = gate_check {
-            close_preflight::dispatch_resume_and_restore_op(
+            close_preflight::restore_operation_if_same_document_unowned(
+                state,
                 window,
+                prepared.native_incarnation,
+                prepared.committed_gen,
                 &prepared.operation_id,
-                &uuid::Uuid::new_v4().to_string(),
                 &prepared.document_id,
             );
             return Err(format!("commit gate refused: {reason}"));
@@ -641,10 +641,12 @@ pub(crate) fn navigate_main_on_ui_thread<R: tauri::Runtime>(
             Ok(staged) => staged,
             Err(error) => {
                 if let Some(ref prepared) = prepared_telemetry {
-                    close_preflight::dispatch_resume_and_restore_op(
+                    close_preflight::restore_operation_if_same_document_unowned(
+                        state,
                         window,
+                        prepared.native_incarnation,
+                        prepared.committed_gen,
                         &prepared.operation_id,
-                        &uuid::Uuid::new_v4().to_string(),
                         &prepared.document_id,
                     );
                 }
@@ -656,7 +658,7 @@ pub(crate) fn navigate_main_on_ui_thread<R: tauri::Runtime>(
         close_preflight::dispatch_commit_point_informational(window, prepared);
     }
 
-    if let Err(error) = window.navigate(url.clone()) {
+    if let Err(error) = window.navigate(staged.dispatched_url.clone()) {
         fail_pending_navigation(app, state, staged.dispatch_id);
         return Err(error.to_string());
     }
@@ -670,7 +672,7 @@ pub(crate) fn navigate_main_on_ui_thread<R: tauri::Runtime>(
             .is_some();
     #[cfg(test)]
     if !defer_commit {
-        commit_navigation(app, state, &url, None);
+        commit_navigation(app, state, &staged.dispatched_url, None);
         return Ok(staged.dispatch_id);
     }
 
@@ -992,7 +994,7 @@ pub(crate) fn on_main_page_load<R: tauri::Runtime>(
         #[cfg(target_os = "android")]
         {
             if !nav.committed.url.as_ref().is_some_and(|committed| {
-                close_preflight::same_url_ignoring_fragment(committed, url)
+                close_preflight::same_url_ignoring_token_and_fragment(committed, url)
             }) {
                 return;
             }
@@ -11364,6 +11366,9 @@ mod tests {
     #[tokio::test]
     async fn ios_uncommitted_watch_keeps_equal_url_reload_frozen_and_reverts_query_switch() {
         let (_dir, state) = test_state();
+        let _ = state
+            .platform
+            .set(Arc::new(platform::FakePlatform::default()));
         let (_library, _notify) = install_test_embedded(&state).await;
         state.listeners_proved.store(true, Ordering::Release);
         let app = runtime_capability::tests::mock_mobile_app();
@@ -11747,7 +11752,9 @@ mod tests {
             "dev-post".into(),
             devserver::direct_conn(&origin, "fresh-tok").unwrap(),
         );
-        commit_navigation(app.handle(), &state, &home, None);
+        let dispatched_home = main.url().unwrap();
+        assert!(same_page(&dispatched_home, &home));
+        commit_navigation(app.handle(), &state, &dispatched_home, None);
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
             .await
             .expect("close finished after commit")
@@ -11784,7 +11791,9 @@ mod tests {
             "dev-other".into(),
             devserver::direct_conn(&origin, "other-tok").unwrap(),
         );
-        commit_navigation(app.handle(), &state, &home, None);
+        let dispatched_home2 = main.url().unwrap();
+        assert!(same_page(&dispatched_home2, &home));
+        commit_navigation(app.handle(), &state, &dispatched_home2, None);
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
             .await
             .expect("close finished after owner swap")
@@ -11936,6 +11945,7 @@ mod tests {
             acknowledged_generation: 0,
             latest_ready_sequence: Some((3, 99)),
             js_listener_ready: false,
+            pending_ready_clear: false,
         });
         close_preflight::close_preflight_register_impl(&state, "doc-a".into(), 1, true, None)
             .unwrap();
@@ -12649,10 +12659,19 @@ mod tests {
 
         let mut finalize_rx = responder.await.unwrap();
 
-        // Android starts load 2 for Computers, then a late Finish for outgoing
-        // page A arrives (even with seq 2), followed by a terminal ERROR_CONNECT
-        // on Computers. The late finish must not commit or trigger DELETE A.
-        on_android_page_started(app.handle(), 2, home.as_str());
+        // Android starts load 2 for the dispatched Computers URL (carrying its
+        // unique chan_dispatch marker), then a late Finish for outgoing page A
+        // arrives (even with seq 2), followed by a terminal ERROR_CONNECT on
+        // Computers. The late finish must not commit or trigger DELETE A.
+        let dispatched_home = main.url().unwrap();
+        assert!(same_page(&dispatched_home, &home));
+        assert!(
+            dispatched_home
+                .query_pairs()
+                .any(|(k, _)| k == close_preflight::LAUNCHER_DISPATCH_PARAM),
+            "launcher close departure must carry a unique dispatch marker: {dispatched_home}"
+        );
+        on_android_page_started(app.handle(), 2, dispatched_home.as_str());
         on_android_page_finished(app.handle(), 2, remote_a.as_str());
         assert!(
             state.has_pending_navigation(),
@@ -12662,7 +12681,7 @@ mod tests {
         assert_eq!(state.committed_gen(), gen_a);
         assert_eq!(delete_hits.load(Ordering::Acquire), 0);
 
-        on_android_main_frame_error(app.handle(), 2, Some(home.as_str()), -6, false);
+        on_android_main_frame_error(app.handle(), 2, Some(dispatched_home.as_str()), -6, false);
 
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
             .await
@@ -14089,5 +14108,1426 @@ mod tests {
         );
 
         state.cancel_listener_recovery();
+    }
+
+    #[tokio::test]
+    async fn remote_reload_non_parking_holds_through_retry_backoff_and_clears_when_superseded() {
+        let (dir, state) = test_state();
+        let embedded = embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let fabric = wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        state.listeners_proved.store(true, Ordering::Release);
+        fabric.set_proxy_loopback_allowed(true);
+
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let origin = "https://reload-retry-nonpark.example";
+        let remote_url: url::Url = format!("{origin}/notes?w=w-retry").parse().unwrap();
+        state.devservers.set(
+            "dev-retry".into(),
+            devserver::direct_conn(origin, "tok").unwrap(),
+        );
+        let main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+        state.set_committed_url_for_test(Some(remote_url.clone()));
+        state.set_committed_last_remote_origin(Some((origin.into(), "dev-retry".into())));
+        close_preflight::close_preflight_register_impl(&state, "doc-retry".into(), 1, true, None)
+            .unwrap();
+
+        // Queue two consecutive WouldBlock probe failures: the first fails the
+        // initial reload attempt, and the second fails inside the scheduled
+        // retry_listeners loop after RECOVERY_INITIAL_BACKOFF.
+        fabric.queue_proxy_probe_for_test(Err(std::io::ErrorKind::WouldBlock));
+        fabric.queue_proxy_probe_for_test(Err(std::io::ErrorKind::WouldBlock));
+
+        let mut preflight_rx = state.close_preflight.tap_preflight_events();
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+        let (tap_tx, mut tap_rx) = tokio::sync::mpsc::unbounded_channel();
+        *state.recovery_event_tap.lock().unwrap() = Some(tap_tx);
+        let state_responder = Arc::clone(&state);
+        let responder = tokio::spawn(async move {
+            let ev = preflight_rx.recv().await.unwrap();
+            assert_eq!(ev.action, close_preflight::ClosePreflightAction::Reload);
+            close_preflight::close_preflight_ack_impl(
+                &state_responder,
+                &ev.request_id,
+                "doc-retry",
+            )
+            .unwrap();
+            close_preflight::close_preflight_report_impl(
+                &state_responder,
+                clean_preflight_report(&ev.request_id, "doc-retry", "clean", 1),
+            )
+            .unwrap();
+        });
+
+        let err = reload_window_impl(&main, &state)
+            .await
+            .expect_err("initial broken proxy probe must return Err");
+        responder.await.unwrap();
+        assert!(err.contains("proxy listener identity is unknown"), "{err}");
+        assert!(state.is_non_parking_reload_active());
+
+        // Drain initial Retrying event, then wait past the first retry backoff
+        // for the retry task's own probe failure and Retrying publication.
+        let first_retry = tokio::time::timeout(std::time::Duration::from_secs(2), tap_rx.recv())
+            .await
+            .expect("initial Retrying event emitted")
+            .unwrap();
+        assert_eq!(first_retry["phase"], "retrying");
+
+        let second_retry = tokio::time::timeout(std::time::Duration::from_secs(3), tap_rx.recv())
+            .await
+            .expect("retry_listeners second failure must emit Retrying")
+            .unwrap();
+        assert_eq!(second_retry["phase"], "retrying");
+
+        // After the retry failed, the mounted editor URL and committed state
+        // must remain unchanged and unfrozen (never parked on computers_unavailable_url).
+        assert_eq!(main.url().unwrap(), remote_url);
+        assert_ne!(main.url().unwrap(), computers_unavailable_url());
+        assert_eq!(state.committed_url(), Some(remote_url.clone()));
+        assert!(!state.is_computers_error_page());
+        assert!(finalize_rx.try_recv().is_err());
+        assert!(state.is_non_parking_reload_active());
+
+        // A superseding user navigation clears non-parking reload mode cleanly.
+        let _claim = state.claim_async_leave_ticket();
+        assert!(!state.is_non_parking_reload_active());
+
+        state.cancel_listener_recovery();
+    }
+
+    #[tokio::test]
+    async fn remote_reload_joining_inflight_recovery_keeps_editor_unparked_on_failure() {
+        let (dir, state) = test_state();
+        let embedded = embedded::EmbeddedServer::for_tests_listening(
+            chan_workspace::Library::open_at(dir.path().join("library.toml")).unwrap(),
+        )
+        .await;
+        state.embedded.set(embedded).ok().unwrap();
+        let fabric = wireguard::tests::fabric().await;
+        state
+            .gateway_manager
+            .fabric
+            .set(Arc::clone(&fabric))
+            .ok()
+            .unwrap();
+        state.listeners_proved.store(true, Ordering::Release);
+        fabric.set_proxy_loopback_allowed(true);
+
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        let origin = "https://reload-join-inflight.example";
+        let remote_url: url::Url = format!("{origin}/notes?w=w-join").parse().unwrap();
+        state.devservers.set(
+            "dev-join".into(),
+            devserver::direct_conn(origin, "tok").unwrap(),
+        );
+        let main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+        state.set_committed_url_for_test(Some(remote_url.clone()));
+        state.set_committed_last_remote_origin(Some((origin.into(), "dev-join".into())));
+        close_preflight::close_preflight_register_impl(&state, "doc-join".into(), 1, true, None)
+            .unwrap();
+
+        // Pause an already-in-flight parking mobile_recover_connection behind
+        // recovery_gate so reload joins it before the failing probe runs.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *state.recovery_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        fabric.queue_proxy_probe_for_test(Err(std::io::ErrorKind::WouldBlock));
+
+        let inflight_task = tokio::spawn({
+            let app_h = app.handle().clone();
+            let main_c = main.clone();
+            let state_c = Arc::clone(&state);
+            async move {
+                mobile_auth::mobile_recover_connection_internal(&app_h, &main_c, &state_c, true)
+                    .await
+            }
+        });
+
+        // Wait until the parking recovery task is registered and blocked at the gate.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while state.recovery_runs.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("in-flight recovery entered gate");
+
+        let mut preflight_rx = state.close_preflight.tap_preflight_events();
+        let state_responder = Arc::clone(&state);
+        let responder = tokio::spawn(async move {
+            let ev = preflight_rx.recv().await.unwrap();
+            assert_eq!(ev.action, close_preflight::ClosePreflightAction::Reload);
+            close_preflight::close_preflight_ack_impl(&state_responder, &ev.request_id, "doc-join")
+                .unwrap();
+            close_preflight::close_preflight_report_impl(
+                &state_responder,
+                clean_preflight_report(&ev.request_id, "doc-join", "clean", 1),
+            )
+            .unwrap();
+        });
+
+        let reload_task = tokio::spawn({
+            let main_c = main.clone();
+            let state_c = Arc::clone(&state);
+            async move { reload_window_impl(&main_c, &state_c).await }
+        });
+
+        // Wait until reload completes preflight and arms non-parking mode before
+        // joining the in-flight recovery slot, then release the gate.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !state.is_non_parking_reload_active() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("reload armed non-parking mode before joining in-flight recovery");
+        responder.await.unwrap();
+        gate.notify_waiters();
+
+        let reload_err = reload_task
+            .await
+            .unwrap()
+            .expect_err("joined reload failure must return Err");
+        let inflight_err = inflight_task
+            .await
+            .unwrap()
+            .expect_err("in-flight recovery failure must return Err");
+        assert!(reload_err.contains("proxy listener identity is unknown"));
+        assert!(inflight_err.contains("proxy listener identity is unknown"));
+
+        // Non-parking held through the joined failure: editor stayed mounted.
+        assert_eq!(main.url().unwrap(), remote_url);
+        assert_ne!(main.url().unwrap(), computers_unavailable_url());
+        assert_eq!(state.committed_url(), Some(remote_url));
+        assert!(!state.is_computers_error_page());
+        assert_eq!(
+            state.recovery_runs.load(Ordering::Acquire),
+            1,
+            "reload must join the existing recovery run instead of spawning a second one"
+        );
+
+        state.cancel_listener_recovery();
+    }
+
+    #[tokio::test]
+    async fn android_close_window_five_step_schedule_emits_exactly_one_delete_after_computers_visible(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits_r = Arc::clone(&delete_hits);
+        let router = axum::Router::new().route(
+            "/api/library/windows/{wid}",
+            axum::routing::delete(move || {
+                let hits = Arc::clone(&delete_hits_r);
+                async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let origin_a = format!("http://{addr}");
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        state.devservers.set(
+            "dev-5step".into(),
+            devserver::direct_conn(&origin_a, "tok-a").unwrap(),
+        );
+        state.devserver_feed.register_windows(
+            "dev-5step".into(),
+            Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                sample_remote_record("lib-5s", "w-5s", chan_server::WindowKind::Workspace),
+            ]))),
+        );
+        let remote_a_with_token: url::Url = format!("{origin_a}/notes?w=w-5s&lib=lib-5s&t=tok-a")
+            .parse()
+            .unwrap();
+        let remote_a_stripped: url::Url = format!("{origin_a}/notes?w=w-5s&lib=lib-5s")
+            .parse()
+            .unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote_a_with_token.as_str());
+        state.set_defer_mock_commit_for_test(true);
+        *state.uncommitted_bound_for_test.lock().unwrap() = Some(std::time::Duration::from_secs(5));
+
+        // Step 1 & 2: Start(A?t=tok), Visible(A) (after SPA stripped ?t=).
+        on_android_page_started(app.handle(), 1, remote_a_with_token.as_str());
+        on_android_commit_visible(app.handle(), 1, remote_a_stripped.as_str());
+        assert_eq!(state.committed_url(), Some(remote_a_stripped.clone()));
+        close_preflight::close_preflight_register_impl(&state, "doc-5s".into(), 1, true, None)
+            .unwrap();
+
+        let mut preflight_rx = state.close_preflight.tap_preflight_events();
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+        let state_responder = Arc::clone(&state);
+        let responder = tokio::spawn(async move {
+            let ev = preflight_rx.recv().await.unwrap();
+            close_preflight::close_preflight_ack_impl(&state_responder, &ev.request_id, "doc-5s")
+                .unwrap();
+            close_preflight::close_preflight_report_impl(
+                &state_responder,
+                clean_preflight_report(&ev.request_id, "doc-5s", "clean", 1),
+            )
+            .unwrap();
+            let freeze = finalize_rx.recv().await.unwrap();
+            close_preflight::close_preflight_finalized_impl(
+                &state_responder,
+                close_preflight::ClosePreflightFinalized {
+                    operation_id: freeze.operation_id,
+                    request_id: freeze.request_id,
+                    document_id: "doc-5s".into(),
+                    status: close_preflight::FinalizeStatus::FrozenOk,
+                    short_lease_disarmed: true,
+                    verified_targets: Vec::new(),
+                    updated_report: None,
+                    reasons: Vec::new(),
+                },
+            )
+            .unwrap();
+            let cp = finalize_rx.recv().await.unwrap();
+            assert_eq!(cp.action, close_preflight::FinalizeAction::CommitPoint);
+        });
+
+        let dispatch_wait = state.pending_dispatch_notify.notified();
+        let main_for_close = main.clone();
+        let state_for_close = Arc::clone(&state);
+        let close_task = tokio::spawn(async move {
+            request_close_window_impl(&main_for_close, &state_for_close).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), dispatch_wait)
+            .await
+            .expect("close staged Computers departure");
+        responder.await.unwrap();
+
+        let computers_url = main.url().unwrap();
+        assert!(computers_url
+            .query_pairs()
+            .any(|(k, _)| k == close_preflight::LAUNCHER_DISPATCH_PARAM));
+
+        // Step 3: Start(Computers).
+        on_android_page_started(app.handle(), 2, computers_url.as_str());
+        assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+        assert!(state.has_pending_navigation());
+
+        // Step 4: Finish(A) (stripped ?t=, original seq 1) arrives late.
+        on_android_page_finished(app.handle(), 1, remote_a_stripped.as_str());
+        assert!(
+            state.has_pending_navigation(),
+            "late Finish(A) must leave Computers departure pending"
+        );
+        assert_eq!(
+            delete_hits.load(Ordering::Acquire),
+            0,
+            "late Finish(A) must not trigger premature DELETE"
+        );
+
+        // Step 5: Visible(Computers) proves replacement and authorizes exactly one DELETE.
+        on_android_commit_visible(app.handle(), 2, computers_url.as_str());
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+            .await
+            .expect("close finishes after Visible(Computers)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, close_preflight::MobileLeaveOutcome::Navigated);
+        assert_eq!(delete_hits.load(Ordering::Acquire), 1);
+        let gen_computers = state.committed_gen();
+
+        // Trailing Finish(Computers) with already-committed seq 2 is a no-op.
+        on_android_page_finished(app.handle(), 2, computers_url.as_str());
+        assert_eq!(state.committed_gen(), gen_computers);
+        assert_eq!(delete_hits.load(Ordering::Acquire), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn android_close_window_rejects_unmatched_stale_marker_and_unstarted_visible_with_zero_delete(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits_r = Arc::clone(&delete_hits);
+        let router = axum::Router::new().route(
+            "/api/library/windows/{wid}",
+            axum::routing::delete(move || {
+                let hits = Arc::clone(&delete_hits_r);
+                async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let origin_a = format!("http://{addr}");
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let bare_home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        state.devservers.set(
+            "dev-stale-cb".into(),
+            devserver::direct_conn(&origin_a, "tok-a").unwrap(),
+        );
+        state.devserver_feed.register_windows(
+            "dev-stale-cb".into(),
+            Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                sample_remote_record("lib-scb", "w-scb", chan_server::WindowKind::Workspace),
+            ]))),
+        );
+        let remote_a: url::Url = format!("{origin_a}/notes?w=w-scb&lib=lib-scb&t=tok-a")
+            .parse()
+            .unwrap();
+        let remote_a_stripped: url::Url = format!("{origin_a}/notes?w=w-scb&lib=lib-scb")
+            .parse()
+            .unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote_a.as_str());
+        state.set_defer_mock_commit_for_test(true);
+        *state.uncommitted_bound_for_test.lock().unwrap() = Some(std::time::Duration::from_secs(5));
+
+        on_android_page_started(app.handle(), 1, remote_a.as_str());
+        on_android_commit_visible(app.handle(), 1, remote_a_stripped.as_str());
+        let gen_a = state.committed_gen();
+        // An unmatched stripped-?t= finish when pending is None and no active
+        // load exists must not bump committed_gen as an organic commit.
+        on_android_page_finished(app.handle(), 99, remote_a_stripped.as_str());
+        assert_eq!(state.committed_gen(), gen_a);
+        close_preflight::record_native_vocabulary(&state, None);
+
+        let dispatch_wait = state.pending_dispatch_notify.notified();
+        let main_for_close = main.clone();
+        let state_for_close = Arc::clone(&state);
+        let close_task = tokio::spawn(async move {
+            request_close_window_impl(&main_for_close, &state_for_close).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), dispatch_wait)
+            .await
+            .expect("close staged Computers departure");
+
+        let dispatched_home = main.url().unwrap();
+        let mut stale_marker_home = bare_home.clone();
+        stale_marker_home
+            .query_pairs_mut()
+            .append_pair(close_preflight::LAUNCHER_DISPATCH_PARAM, "999");
+
+        // 1. Ambiguous/unmatched sentinel seq 0 must be ignored.
+        on_android_commit_visible(app.handle(), 0, dispatched_home.as_str());
+        on_android_page_finished(app.handle(), 0, dispatched_home.as_str());
+        assert!(state.has_pending_navigation());
+        assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+
+        // 2. Visible callback for Computers BEFORE any matching onPageStarted
+        // for this dispatch must be ignored.
+        on_android_commit_visible(app.handle(), 2, dispatched_home.as_str());
+        assert!(state.has_pending_navigation());
+        assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+
+        // 3. Stale bare launcher URL (missing dispatch marker) and wrong-marker
+        // launcher URL must never satisfy this close departure.
+        on_android_page_started(app.handle(), 2, dispatched_home.as_str());
+        on_android_commit_visible(app.handle(), 2, bare_home.as_str());
+        on_android_page_finished(app.handle(), 2, bare_home.as_str());
+        on_android_commit_visible(app.handle(), 2, stale_marker_home.as_str());
+        on_android_page_finished(app.handle(), 2, stale_marker_home.as_str());
+        assert!(state.has_pending_navigation());
+        assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+
+        // Fail the pending departure cleanly and verify zero DELETE occurred.
+        on_android_main_frame_error(app.handle(), 2, Some(dispatched_home.as_str()), -6, false);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+            .await
+            .expect("close returns after error")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            outcome,
+            close_preflight::MobileLeaveOutcome::stayed("departure_failed")
+        );
+        assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+        assert_eq!(state.committed_gen(), gen_a);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mobile_departure_timeout_failed_ui_post_and_failed_stop_refuse_delete_and_retain_ownership(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits_r = Arc::clone(&delete_hits);
+        let router = axum::Router::new().route(
+            "/api/library/windows/{wid}",
+            axum::routing::delete(move || {
+                let hits = Arc::clone(&delete_hits_r);
+                async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let origin = format!("http://{addr}");
+
+        // Part A: failed UI post (run_on_main_thread returns Err) after Android
+        // start observed before timeout refuses DELETE immediately and retains
+        // pending ownership without resuming edits while the load is active.
+        {
+            let (_dir, state) = test_state();
+            let (_library, _notify) = install_test_embedded(&state).await;
+            state.listeners_proved.store(true, Ordering::Release);
+            let fake = Arc::new(platform::FakePlatform::default());
+            let _ = state.platform.set(Arc::clone(&fake) as _);
+            let app = runtime_capability::tests::mock_mobile_app();
+            app.manage(Arc::clone(&state));
+            state.devservers.set(
+                "dev-exp-post".into(),
+                devserver::direct_conn(&origin, "tok").unwrap(),
+            );
+            state.devserver_feed.register_windows(
+                "dev-exp-post".into(),
+                Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                    sample_remote_record("lib-ep", "w-ep", chan_server::WindowKind::Workspace),
+                ]))),
+            );
+            let remote_url: url::Url = format!("{origin}/notes?w=w-ep&lib=lib-ep").parse().unwrap();
+            let main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+            state.set_committed_url_for_test(Some(remote_url.clone()));
+            close_preflight::close_preflight_register_impl(&state, "doc-ep".into(), 1, true, None)
+                .unwrap();
+
+            state.set_defer_mock_commit_for_test(true);
+            *state.uncommitted_bound_for_test.lock().unwrap() =
+                Some(std::time::Duration::from_millis(80));
+
+            let mut preflight_rx = state.close_preflight.tap_preflight_events();
+            let mut finalize_rx = state.close_preflight.tap_finalize_events();
+            let state_r = Arc::clone(&state);
+            let responder = tokio::spawn(async move {
+                let ev = preflight_rx.recv().await.unwrap();
+                close_preflight::close_preflight_ack_impl(&state_r, &ev.request_id, "doc-ep")
+                    .unwrap();
+                close_preflight::close_preflight_report_impl(
+                    &state_r,
+                    clean_preflight_report(&ev.request_id, "doc-ep", "clean", 1),
+                )
+                .unwrap();
+                let freeze = finalize_rx.recv().await.unwrap();
+                close_preflight::close_preflight_finalized_impl(
+                    &state_r,
+                    close_preflight::ClosePreflightFinalized {
+                        operation_id: freeze.operation_id.clone(),
+                        request_id: freeze.request_id,
+                        document_id: "doc-ep".into(),
+                        status: close_preflight::FinalizeStatus::FrozenOk,
+                        short_lease_disarmed: true,
+                        verified_targets: Vec::new(),
+                        updated_report: None,
+                        reasons: Vec::new(),
+                    },
+                )
+                .unwrap();
+                let cp = finalize_rx.recv().await.unwrap();
+                assert_eq!(cp.action, close_preflight::FinalizeAction::CommitPoint);
+                (finalize_rx, freeze.operation_id)
+            });
+
+            let dispatch_wait = state.pending_dispatch_notify.notified();
+            let main_c = main.clone();
+            let state_c = Arc::clone(&state);
+            let close_task =
+                tokio::spawn(async move { request_close_window_impl(&main_c, &state_c).await });
+            tokio::time::timeout(std::time::Duration::from_secs(2), dispatch_wait)
+                .await
+                .expect("close staged Computers departure");
+            let (mut finalize_rx, op_id) = responder.await.unwrap();
+
+            // Observe onPageStarted before timeout, then fail UI posting for expiry.
+            let computers_url = main.url().unwrap();
+            on_android_page_started(app.handle(), 2, computers_url.as_str());
+            *state.main_thread_dispatch_hook.lock().unwrap() =
+                Some(Arc::new(|_job| Err("main thread queue full".into())));
+
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+                .await
+                .expect("close returns departure_timeout immediately on failed UI post")
+                .unwrap()
+                .unwrap();
+            *state.main_thread_dispatch_hook.lock().unwrap() = None;
+            assert_eq!(
+                outcome,
+                close_preflight::MobileLeaveOutcome::stayed("departure_timeout")
+            );
+            assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+            assert!(
+                state.has_pending_navigation(),
+                "failed UI post must retain pending expiry ownership"
+            );
+            assert!(
+                state
+                    .navigation_lock
+                    .lock()
+                    .unwrap()
+                    .pending
+                    .as_ref()
+                    .is_some_and(
+                        |p| p.expired && p.recovery_ops.iter().any(|op| op.operation_id == op_id)
+                    ),
+                "retained expired pending ticket must keep recovery_ops"
+            );
+            assert!(
+                finalize_rx.try_recv().is_err(),
+                "must not resume editing while timed-out load stop was not proved"
+            );
+        }
+
+        // Part B: failed stop_webview_loading after start observed before
+        // timeout refuses DELETE immediately and retains pending ownership
+        // until terminal error proves the page survived.
+        {
+            let (_dir, state) = test_state();
+            let (_library, _notify) = install_test_embedded(&state).await;
+            state.listeners_proved.store(true, Ordering::Release);
+            let fake = Arc::new(platform::FakePlatform::default());
+            fake.fail_stop.store(true, Ordering::Release);
+            let _ = state.platform.set(Arc::clone(&fake) as _);
+            let app = runtime_capability::tests::mock_mobile_app();
+            app.manage(Arc::clone(&state));
+            state.devservers.set(
+                "dev-exp-stop".into(),
+                devserver::direct_conn(&origin, "tok").unwrap(),
+            );
+            state.devserver_feed.register_windows(
+                "dev-exp-stop".into(),
+                Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                    sample_remote_record("lib-es", "w-es", chan_server::WindowKind::Workspace),
+                ]))),
+            );
+            let remote_url: url::Url = format!("{origin}/notes?w=w-es&lib=lib-es").parse().unwrap();
+            let main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+            state.set_committed_url_for_test(Some(remote_url.clone()));
+            close_preflight::close_preflight_register_impl(&state, "doc-es".into(), 1, true, None)
+                .unwrap();
+
+            state.set_defer_mock_commit_for_test(true);
+            *state.uncommitted_bound_for_test.lock().unwrap() =
+                Some(std::time::Duration::from_millis(80));
+
+            let mut preflight_rx = state.close_preflight.tap_preflight_events();
+            let mut finalize_rx = state.close_preflight.tap_finalize_events();
+            let state_r = Arc::clone(&state);
+            let responder = tokio::spawn(async move {
+                let ev = preflight_rx.recv().await.unwrap();
+                close_preflight::close_preflight_ack_impl(&state_r, &ev.request_id, "doc-es")
+                    .unwrap();
+                close_preflight::close_preflight_report_impl(
+                    &state_r,
+                    clean_preflight_report(&ev.request_id, "doc-es", "clean", 1),
+                )
+                .unwrap();
+                let freeze = finalize_rx.recv().await.unwrap();
+                close_preflight::close_preflight_finalized_impl(
+                    &state_r,
+                    close_preflight::ClosePreflightFinalized {
+                        operation_id: freeze.operation_id.clone(),
+                        request_id: freeze.request_id,
+                        document_id: "doc-es".into(),
+                        status: close_preflight::FinalizeStatus::FrozenOk,
+                        short_lease_disarmed: true,
+                        verified_targets: Vec::new(),
+                        updated_report: None,
+                        reasons: Vec::new(),
+                    },
+                )
+                .unwrap();
+                let cp = finalize_rx.recv().await.unwrap();
+                assert_eq!(cp.action, close_preflight::FinalizeAction::CommitPoint);
+                (finalize_rx, freeze.operation_id)
+            });
+
+            let dispatch_wait = state.pending_dispatch_notify.notified();
+            let main_c = main.clone();
+            let state_c = Arc::clone(&state);
+            let close_task =
+                tokio::spawn(async move { request_close_window_impl(&main_c, &state_c).await });
+            tokio::time::timeout(std::time::Duration::from_secs(2), dispatch_wait)
+                .await
+                .expect("close staged Computers departure");
+            let (mut finalize_rx, op_id) = responder.await.unwrap();
+
+            let computers_url = main.url().unwrap();
+            on_android_page_started(app.handle(), 4, computers_url.as_str());
+
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+                .await
+                .expect("close returns departure_timeout immediately on failed stop")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                outcome,
+                close_preflight::MobileLeaveOutcome::stayed("departure_timeout")
+            );
+            assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+            assert!(fake
+                .calls
+                .lock()
+                .unwrap()
+                .contains(&"stop:main".to_string()));
+            assert!(
+                state.has_pending_navigation(),
+                "failed stop_webview_loading must retain pending ownership"
+            );
+            assert!(
+                finalize_rx.try_recv().is_err(),
+                "must not restore surviving page before load stop or terminal error"
+            );
+
+            // Once a terminal error finally proves the unstopped load failed,
+            // the retained recovery_op restores cleanly and clears pending.
+            on_android_main_frame_error(app.handle(), 4, Some(computers_url.as_str()), -6, false);
+            assert!(!state.has_pending_navigation());
+            let restore =
+                tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+                    .await
+                    .expect("terminal error after failed stop dispatches resume_and_restore")
+                    .unwrap();
+            assert_eq!(
+                restore.action,
+                close_preflight::FinalizeAction::ResumeAndRestore
+            );
+            assert_eq!(restore.operation_id, op_id);
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mobile_departure_timeout_watermark_rejects_post_stop_stale_callbacks_and_allows_surviving_reregister(
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        let delete_hits = Arc::new(AtomicUsize::new(0));
+        let delete_hits_r = Arc::clone(&delete_hits);
+        let router = axum::Router::new().route(
+            "/api/library/windows/{wid}",
+            axum::routing::delete(move || {
+                let hits = Arc::clone(&delete_hits_r);
+                async move {
+                    hits.fetch_add(1, Ordering::AcqRel);
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let origin = format!("http://{addr}");
+
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+        state.devservers.set(
+            "dev-wm".into(),
+            devserver::direct_conn(&origin, "tok").unwrap(),
+        );
+        state.devserver_feed.register_windows(
+            "dev-wm".into(),
+            Arc::new(Mutex::new(state::DevserverWindowSnapshot::from(vec![
+                sample_remote_record("lib-wm", "w-wm", chan_server::WindowKind::Workspace),
+            ]))),
+        );
+        let remote_url: url::Url = format!("{origin}/notes?w=w-wm&lib=lib-wm").parse().unwrap();
+        let main = runtime_capability::tests::window_at(&app, "main", remote_url.as_str());
+        state.set_committed_url_for_test(Some(remote_url.clone()));
+        let gen_a = state.committed_gen();
+        close_preflight::close_preflight_register_impl(&state, "doc-wm".into(), 1, true, None)
+            .unwrap();
+
+        state.set_defer_mock_commit_for_test(true);
+        *state.uncommitted_bound_for_test.lock().unwrap() =
+            Some(std::time::Duration::from_millis(80));
+
+        let mut preflight_rx = state.close_preflight.tap_preflight_events();
+        let mut finalize_rx = state.close_preflight.tap_finalize_events();
+        let state_r = Arc::clone(&state);
+        let responder = tokio::spawn(async move {
+            let ev = preflight_rx.recv().await.unwrap();
+            close_preflight::close_preflight_ack_impl(&state_r, &ev.request_id, "doc-wm").unwrap();
+            close_preflight::close_preflight_report_impl(
+                &state_r,
+                clean_preflight_report(&ev.request_id, "doc-wm", "clean", 1),
+            )
+            .unwrap();
+            let freeze = finalize_rx.recv().await.unwrap();
+            close_preflight::close_preflight_finalized_impl(
+                &state_r,
+                close_preflight::ClosePreflightFinalized {
+                    operation_id: freeze.operation_id,
+                    request_id: freeze.request_id,
+                    document_id: "doc-wm".into(),
+                    status: close_preflight::FinalizeStatus::FrozenOk,
+                    short_lease_disarmed: true,
+                    verified_targets: Vec::new(),
+                    updated_report: None,
+                    reasons: Vec::new(),
+                },
+            )
+            .unwrap();
+            let cp = finalize_rx.recv().await.unwrap();
+            assert_eq!(cp.action, close_preflight::FinalizeAction::CommitPoint);
+            finalize_rx
+        });
+
+        let dispatch_wait = state.pending_dispatch_notify.notified();
+        let main_c = main.clone();
+        let state_c = Arc::clone(&state);
+        let close_task =
+            tokio::spawn(async move { request_close_window_impl(&main_c, &state_c).await });
+        tokio::time::timeout(std::time::Duration::from_secs(2), dispatch_wait)
+            .await
+            .expect("close staged Computers departure");
+        let mut finalize_rx = responder.await.unwrap();
+
+        let computers_url = main.url().unwrap();
+        on_android_page_started(app.handle(), 5, computers_url.as_str());
+
+        // Deliver synchronous stale callbacks INSIDE stop_webview_loading to
+        // prove the watermark is recorded strictly BEFORE stopLoading() runs.
+        let app_in_stop = app.handle().clone();
+        let computers_in_stop = computers_url.clone();
+        *fake.on_stop_webview_loading.lock().unwrap() = Some(Arc::new(move |_label| {
+            on_android_commit_visible(&app_in_stop, 5, computers_in_stop.as_str());
+            on_android_page_finished(&app_in_stop, 5, computers_in_stop.as_str());
+            Ok(())
+        }));
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), close_task)
+            .await
+            .expect("close returns departure_timeout")
+            .unwrap()
+            .unwrap();
+        *fake.on_stop_webview_loading.lock().unwrap() = None;
+        assert_eq!(
+            outcome,
+            close_preflight::MobileLeaveOutcome::stayed("departure_timeout")
+        );
+        assert_eq!(delete_hits.load(Ordering::Acquire), 0);
+        assert_eq!(state.committed_url(), Some(remote_url.clone()));
+        assert_eq!(state.committed_gen(), gen_a);
+        assert!(!state.has_pending_navigation());
+
+        let restore = tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+            .await
+            .expect("resume_and_restore sent after successful stop")
+            .unwrap();
+        assert_eq!(
+            restore.action,
+            close_preflight::FinalizeAction::ResumeAndRestore
+        );
+
+        // Post-stop stale callbacks <= watermark (seq 5) are rejected cleanly.
+        on_android_commit_visible(app.handle(), 5, computers_url.as_str());
+        on_android_page_finished(app.handle(), 5, computers_url.as_str());
+        assert_eq!(state.committed_url(), Some(remote_url));
+        assert_eq!(state.committed_gen(), gen_a);
+
+        // Associated android_active_load (seq 5) was cleared, so surviving page
+        // registration executes directly against committed state instead of
+        // being buffered into an abandoned load.
+        assert!(
+            state
+                .navigation_lock
+                .lock()
+                .unwrap()
+                .android_active_load
+                .is_none(),
+            "expired dispatch's android_active_load must be cleared on stop"
+        );
+        close_preflight::close_preflight_register_impl(&state, "doc-wm".into(), 1, true, None)
+            .expect("surviving page re-registration succeeds directly after timeout");
+
+        // Verify selective clearing: failing an older dispatch never clears a
+        // newer unrelated android_active_load (seq 6).
+        let other_url: url::Url = format!("{origin}/notes?w=w-other&lib=lib-wm")
+            .parse()
+            .unwrap();
+        let d_other = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            computers_url.clone(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta::default(),
+        )
+        .unwrap();
+        on_android_page_started(app.handle(), 6, other_url.as_str());
+        assert!(fail_pending_navigation_with_timeout(
+            app.handle(),
+            &state,
+            d_other,
+            true
+        ));
+        assert_eq!(
+            state
+                .navigation_lock
+                .lock()
+                .unwrap()
+                .android_active_load
+                .as_ref()
+                .map(|a| a.load_seq),
+            Some(6),
+            "failing an expired dispatch must not clear a newer unrelated android_active_load"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn revoked_pending_same_origin_reload_commit_before_stop_selected_is_rejected_and_sent_home(
+    ) {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let origin = "https://revoked-reload.example";
+        let page: url::Url = format!("{origin}/notes?w=w-rev").parse().unwrap();
+        let id = "gw:aabbccdd:alice:dev-rev";
+        state
+            .devservers
+            .set(id.into(), devserver::direct_conn(origin, "tok").unwrap());
+        let main = runtime_capability::tests::window_at(&app, "main", page.as_str());
+        let policy_gen = state.native_policy_generation(id);
+
+        // Commit initial WireGuard page, then stage a pending same-origin reload.
+        close_preflight::stage_pending_navigation_core(
+            &state,
+            page.clone(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                target_selected_wireguard: Some(state::StagedWireguardSelection {
+                    id: id.into(),
+                    origin: origin.into(),
+                    generation: policy_gen,
+                }),
+                target_last_remote_origin: Some((origin.into(), id.into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let init = close_preflight::apply_commit_navigation_core(&state, &page, None);
+        assert!(init.committed && !init.off_list);
+
+        state.set_defer_mock_commit_for_test(true);
+        let _reload_dispatch = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            page.clone(),
+            state::NavigationClaim::Force,
+            staged_meta_for_remote_reload(&state, &page, None),
+        )
+        .unwrap();
+
+        // Hold stop_selected's UI closure while full retirement runs.
+        type QueuedJob = Box<dyn FnOnce() + Send + 'static>;
+        let queued_stop: Arc<Mutex<Option<QueuedJob>>> = Arc::new(Mutex::new(None));
+        {
+            let slot = Arc::clone(&queued_stop);
+            *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+                *slot.lock().unwrap() = Some(job);
+                Ok(())
+            }));
+        }
+        state.devservers.remove(id);
+        state.bump_native_policy_generation(id);
+        wireguard::stop_selected(app.handle(), &state, id);
+        *state.main_thread_dispatch_hook.lock().unwrap() = None;
+
+        // Even if committed.last_remote_origin were still parked, a revoked
+        // pending reload committing BEFORE stop_selected runs on the UI thread
+        // must be rejected as off_list and send main home.
+        state.set_committed_last_remote_origin(Some((origin.into(), id.into())));
+        state.set_defer_mock_commit_for_test(false);
+        let res = close_preflight::apply_commit_navigation_core(&state, &page, None);
+        assert!(
+            res.committed && res.off_list,
+            "revoked pending same-origin reload must be rejected before parked-origin exception"
+        );
+        assert!(state.last_remote_origin_snapshot().is_none());
+
+        // Repeat through commit_navigation so send_main_home runs end-to-end.
+        state.set_committed_url_for_test(Some(page.clone()));
+        state.set_committed_last_remote_origin(Some((origin.into(), id.into())));
+        close_preflight::stage_pending_navigation_core(
+            &state,
+            page.clone(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                target_selected_wireguard: Some(state::StagedWireguardSelection {
+                    id: id.into(),
+                    origin: origin.into(),
+                    generation: state.native_policy_generation(id),
+                }),
+                target_last_remote_origin: Some((origin.into(), id.into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let _ = state.take_selected_wireguard_for(id);
+        assert!(commit_navigation(app.handle(), &state, &page, None));
+        assert!(
+            same_page(&main.url().unwrap(), &home),
+            "revoked pending reload commit must send main home before stop_selected runs"
+        );
+
+        // Running the delayed stop_selected closure later is a safe no-op.
+        if let Some(job) = queued_stop.lock().unwrap().take() {
+            job();
+        }
+        assert!(same_page(&main.url().unwrap(), &home));
+    }
+
+    #[tokio::test]
+    async fn committed_only_organic_same_origin_commit_during_policy_changed_retirement_is_rejected_and_sent_home(
+    ) {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let gw_id = "gw-11223344";
+        let synth_id = gateway::synthesized_row_id(gw_id, "alice", "dev-pol");
+        let origin = "https://policy-retire.example";
+        let page1: url::Url = format!("{origin}/notes?w=w-1").parse().unwrap();
+        let page2: url::Url = format!("{origin}/notes?w=w-2").parse().unwrap();
+
+        let setup_committed = |state: &Arc<AppState>, main: &tauri::WebviewWindow<_>| {
+            state.devservers.set(
+                synth_id.clone(),
+                devserver::direct_conn(origin, "tok").unwrap(),
+            );
+            main.navigate(page1.clone()).unwrap();
+            let gen = state.native_policy_generation(&synth_id);
+            close_preflight::stage_pending_navigation_core(
+                state,
+                page1.clone(),
+                state::NavigationClaim::Force,
+                state::StagedNavigationMeta {
+                    target_selected_wireguard: Some(state::StagedWireguardSelection {
+                        id: synth_id.clone(),
+                        origin: origin.into(),
+                        generation: gen,
+                    }),
+                    target_last_remote_origin: Some((origin.into(), synth_id.clone())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let committed = close_preflight::apply_commit_navigation_core(state, &page1, None);
+            assert!(committed.committed && !committed.off_list);
+        };
+
+        let main = runtime_capability::tests::window_at(&app, "main", page1.as_str());
+
+        // Control: RestartOnly (reconnect-in-place) keeps parked origin intact.
+        setup_committed(&state, &main);
+        wireguard::invalidate_native(
+            app.handle(),
+            &state,
+            gw_id,
+            wireguard::RouteChange::RestartOnly,
+        );
+        assert_eq!(
+            state.last_remote_origin_snapshot(),
+            Some((origin.into(), synth_id.clone())),
+            "RestartOnly must preserve committed last_remote_origin for reconnect-in-place"
+        );
+        assert!(state.selected_wireguard_snapshot().is_some());
+
+        // PolicyChanged full retirement: hold stop_selected's UI closure so an
+        // organic same-origin commit races in before stop_selected runs.
+        setup_committed(&state, &main);
+        type QueuedJob = Box<dyn FnOnce() + Send + 'static>;
+        let queued_stop: Arc<Mutex<Option<QueuedJob>>> = Arc::new(Mutex::new(None));
+        {
+            let slot = Arc::clone(&queued_stop);
+            *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+                *slot.lock().unwrap() = Some(job);
+                Ok(())
+            }));
+        }
+        wireguard::invalidate_native(
+            app.handle(),
+            &state,
+            gw_id,
+            wireguard::RouteChange::PolicyChanged,
+        );
+        *state.main_thread_dispatch_hook.lock().unwrap() = None;
+        assert!(
+            state.last_remote_origin_snapshot().is_none(),
+            "PolicyChanged must clear committed last_remote_origin immediately"
+        );
+
+        // Organic same-origin commit arriving before queued stop_selected runs
+        // must be rejected as off_list and send main home.
+        let organic = close_preflight::apply_commit_navigation_core(&state, &page2, None);
+        assert!(
+            organic.committed && organic.off_list,
+            "organic same-origin commit during PolicyChanged retirement must be off_list"
+        );
+        assert!(commit_navigation(app.handle(), &state, &page2, None));
+        assert!(same_page(&main.url().unwrap(), &home));
+
+        if let Some(job) = queued_stop.lock().unwrap().take() {
+            job();
+        }
+        assert!(same_page(&main.url().unwrap(), &home));
+    }
+
+    #[tokio::test]
+    async fn pending_only_direct_retirement_racing_successor_dispatch_never_stops_successor() {
+        let (_dir, state) = test_state();
+        let (_library, _notify) = install_test_embedded(&state).await;
+        state.listeners_proved.store(true, Ordering::Release);
+        let fake = Arc::new(platform::FakePlatform::default());
+        let _ = state.platform.set(Arc::clone(&fake) as _);
+        let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+        let app = runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let origin_old = "https://direct-old.example";
+        let origin_new = "https://direct-new.example";
+        let conn_old = devserver::direct_conn(origin_old, "tok-old").unwrap();
+        let conn_new = devserver::direct_conn(origin_new, "tok-new").unwrap();
+        state.devservers.set("dev-old".into(), conn_old.clone());
+        state.devservers.set("dev-new".into(), conn_new);
+
+        let main = runtime_capability::tests::window_at(&app, "main", home.as_str());
+        state.set_committed_url_for_test(Some(home));
+        state.set_defer_mock_commit_for_test(true);
+        *state.uncommitted_bound_for_test.lock().unwrap() = Some(std::time::Duration::from_secs(5));
+
+        // Stage pending-only direct load N1 to dev-old while committed page is launcher.
+        let url_old: url::Url = format!("{origin_old}/notes?w=w-old").parse().unwrap();
+        let _n1 = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            url_old,
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin_old.into(), "dev-old".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Capture leave_retired_connection's queued UI turn before it runs.
+        type QueuedJob = Box<dyn FnOnce() + Send + 'static>;
+        let queued_retire: Arc<Mutex<Option<QueuedJob>>> = Arc::new(Mutex::new(None));
+        {
+            let slot = Arc::clone(&queued_retire);
+            *state.main_thread_dispatch_hook.lock().unwrap() = Some(Arc::new(move |job| {
+                *slot.lock().unwrap() = Some(job);
+                Ok(())
+            }));
+        }
+        state.devservers.remove("dev-old");
+        navigation::leave_retired_connection(app.handle(), &state, "dev-old", Some(&conn_old));
+        *state.main_thread_dispatch_hook.lock().unwrap() = None;
+
+        // Before the queued retirement turn runs, successor dispatch N2 stages
+        // for a different live devserver dev-new.
+        let url_new: url::Url = format!("{origin_new}/notes?w=w-new").parse().unwrap();
+        let n2 = navigate_main_on_ui_thread(
+            app.handle(),
+            &main,
+            &state,
+            url_new.clone(),
+            state::NavigationClaim::Force,
+            state::StagedNavigationMeta {
+                target_last_remote_origin: Some((origin_new.into(), "dev-new".into())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Execute the stale retirement UI turn: it must see N2 != N1 and
+        // invoke ZERO stop_webview_loading calls and NOT fail N2.
+        let retire_job = queued_retire
+            .lock()
+            .unwrap()
+            .take()
+            .expect("leave_retired_connection queued UI turn");
+        retire_job();
+
+        assert!(
+            !fake.calls.lock().unwrap().iter().any(|c| c == "stop:main"),
+            "stale pending-only retirement must never stop successor dispatch N2"
+        );
+        assert_eq!(
+            state
+                .navigation_lock
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .map(|p| p.dispatch_id),
+            Some(n2),
+            "successor dispatch N2 must remain pending"
+        );
+
+        // N2 commits cleanly.
+        assert!(commit_navigation(app.handle(), &state, &url_new, None));
+        assert_eq!(state.committed_url(), Some(url_new));
+        assert_eq!(
+            state.last_remote_origin_snapshot(),
+            Some((origin_new.into(), "dev-new".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn forced_home_supersession_immediately_after_commit_discard_reply_adopts_recovery_op_on_commit_and_failure(
+    ) {
+        for home_fails_provisionally in [false, true] {
+            let (_dir, state) = test_state();
+            let (_library, _notify) = install_test_embedded(&state).await;
+            state.listeners_proved.store(true, Ordering::Release);
+            let home = mobile_auth::mobile_launcher_url(&state).unwrap();
+            let app = runtime_capability::tests::mock_mobile_app();
+            app.manage(Arc::clone(&state));
+
+            let origin = "https://handoff-gap.example";
+            let remote_a: url::Url = format!("{origin}/notes?w=w-gap&lib=lib-gap")
+                .parse()
+                .unwrap();
+            let remote_b: url::Url = format!("{origin}/notes?w=w-other&lib=lib-gap")
+                .parse()
+                .unwrap();
+            let main = runtime_capability::tests::window_at(&app, "main", remote_a.as_str());
+            state.set_committed_url_for_test(Some(remote_a.clone()));
+            close_preflight::close_preflight_register_impl(&state, "doc-gap".into(), 1, true, None)
+                .unwrap();
+            let ticket_a = state.capture_navigation_ticket();
+
+            let mut finalize_rx = state.close_preflight.tap_finalize_events();
+            let approved_discard = close_preflight::ApprovedMobilePreflight {
+                committed_gen: ticket_a.page_generation,
+                native_incarnation: state.native_incarnation(),
+                document_id: "doc-gap".into(),
+                decision: close_preflight::ClosePreflightDecision::Discard,
+                report: clean_preflight_report("req-gap", "doc-gap", "discard", 1),
+                action: close_preflight::ClosePreflightAction::SwitchWindow,
+                drain_ms: close_preflight::NORMAL_DRAIN_MS,
+            };
+            let prepare_task = tokio::spawn({
+                let state_c = Arc::clone(&state);
+                let main_c = main.clone();
+                async move {
+                    close_preflight::run_mobile_commit_prepare(
+                        &state_c,
+                        &main_c,
+                        approved_discard,
+                        close_preflight::ActiveTransferKind::None,
+                    )
+                    .await
+                }
+            });
+
+            let freeze =
+                tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+                    .await
+                    .expect("freeze_and_verify dispatched")
+                    .unwrap();
+            close_preflight::close_preflight_finalized_impl(
+                &state,
+                close_preflight::ClosePreflightFinalized {
+                    operation_id: freeze.operation_id.clone(),
+                    request_id: freeze.request_id,
+                    document_id: "doc-gap".into(),
+                    status: close_preflight::FinalizeStatus::FrozenOk,
+                    short_lease_disarmed: false,
+                    verified_targets: vec![close_preflight::VerifiedTarget {
+                        tab_id: "t1".into(),
+                        tab_lifetime_id: "lt1".into(),
+                        local_edit_revision: 1,
+                        copy_id: Some("c1".into()),
+                        storage_key: Some("k1".into()),
+                        revision: 1,
+                    }],
+                    updated_report: None,
+                    reasons: Vec::new(),
+                },
+            )
+            .unwrap();
+
+            let discard =
+                tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+                    .await
+                    .expect("commit_discard dispatched")
+                    .unwrap();
+            assert_eq!(
+                discard.action,
+                close_preflight::FinalizeAction::CommitDiscard
+            );
+            let op_id = discard.operation_id.clone();
+
+            // Deliver commit_discard DiscardedOk reply; run_mobile_commit_prepare
+            // returns Ready(prepared), leaving the caller in the exact gap
+            // BEFORE stage_pending_navigation_core runs.
+            close_preflight::close_preflight_finalized_impl(
+                &state,
+                close_preflight::ClosePreflightFinalized {
+                    operation_id: op_id.clone(),
+                    request_id: discard.request_id,
+                    document_id: "doc-gap".into(),
+                    status: close_preflight::FinalizeStatus::DiscardedOk,
+                    short_lease_disarmed: true,
+                    verified_targets: vec![close_preflight::VerifiedTarget {
+                        tab_id: "t1".into(),
+                        tab_lifetime_id: "lt1".into(),
+                        local_edit_revision: 1,
+                        copy_id: Some("c1".into()),
+                        storage_key: Some("k1".into()),
+                        revision: 1,
+                    }],
+                    updated_report: None,
+                    reasons: Vec::new(),
+                },
+            )
+            .unwrap();
+            let prepared =
+                match tokio::time::timeout(std::time::Duration::from_secs(2), prepare_task)
+                    .await
+                    .expect("prepare returned Ready")
+                    .unwrap()
+                {
+                    close_preflight::MobileCommitPrepareOutcome::Ready(p) => p,
+                    other => panic!("expected Ready(prepared), got {other:?}"),
+                };
+            assert_eq!(prepared.operation_id, op_id);
+
+            // Forced Home overtakes in the finalize-to-staging gap before the
+            // old switch calls navigate_main_on_ui_thread.
+            state.set_defer_mock_commit_for_test(true);
+            *state.uncommitted_bound_for_test.lock().unwrap() =
+                Some(std::time::Duration::from_secs(5));
+            let forced_outcome = mobile_auth::mobile_back_to_computers_impl(
+                app.handle(),
+                &main,
+                &state,
+                Some("window_hidden".into()),
+                Some("w-gap".into()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                forced_outcome,
+                close_preflight::MobileLeaveOutcome::Navigated
+            );
+
+            let home_dispatch_id = {
+                let nav = state.navigation_lock.lock().unwrap();
+                let pending = nav.pending.as_ref().expect("forced Home is pending");
+                assert!(
+                    pending
+                        .recovery_ops
+                        .iter()
+                        .any(|op| op.operation_id == op_id),
+                    "forced Home must adopt finalized op_id from finalize-to-staging handoff"
+                );
+                pending.dispatch_id
+            };
+
+            // The old switch now reaches navigate_main_on_ui_thread with its
+            // stale Exact(ticket_a) claim: it must fail with superseded and
+            // MUST NOT spuriously dispatch resume_and_restore while Home loads.
+            let stale_err = navigate_main_on_ui_thread(
+                app.handle(),
+                &main,
+                &state,
+                remote_b,
+                state::NavigationClaim::Exact(ticket_a),
+                state::StagedNavigationMeta {
+                    prepared_commit: Some(prepared),
+                    ..Default::default()
+                },
+            )
+            .expect_err("superseded switch must fail Exact claim");
+            assert!(stale_err.contains("superseded"), "{stale_err}");
+            assert!(
+                finalize_rx.try_recv().is_err(),
+                "superseded switch must not restore A while forced Home owns op_id"
+            );
+
+            if home_fails_provisionally {
+                // Provisional failure of forced Home restores A via adopted op_id.
+                assert!(fail_pending_navigation(
+                    app.handle(),
+                    &state,
+                    home_dispatch_id
+                ));
+                let restore =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), finalize_rx.recv())
+                        .await
+                        .expect("failed forced Home must restore adopted op_id")
+                        .unwrap();
+                assert_eq!(
+                    restore.action,
+                    close_preflight::FinalizeAction::ResumeAndRestore
+                );
+                assert_eq!(restore.operation_id, op_id);
+                assert_eq!(state.committed_url(), Some(remote_a));
+            } else {
+                // Successful commit of forced Home leaves A un-restored and lands on Home.
+                let dispatched_home = main.url().unwrap();
+                assert!(commit_navigation(
+                    app.handle(),
+                    &state,
+                    &dispatched_home,
+                    None
+                ));
+                assert!(same_page(&state.committed_url().unwrap(), &home));
+                assert!(
+                    finalize_rx.try_recv().is_err(),
+                    "committed forced Home must send zero resume_and_restore events for A"
+                );
+            }
+        }
     }
 }

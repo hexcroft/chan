@@ -89,10 +89,36 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // URL & deadline helpers
 // ---------------------------------------------------------------------------
 
+/// Query parameter carrying the unique native dispatch id on launcher loads so
+/// delayed Android callbacks from earlier loads of the same launcher URL cannot
+/// satisfy a newer departure wait.
+pub(crate) const LAUNCHER_DISPATCH_PARAM: &str = "chan_dispatch";
+
+fn attach_launcher_dispatch_marker(url: &mut url::Url, dispatch_id: u64) {
+    let preserved: Vec<(String, String)> = url
+        .query_pairs()
+        .filter(|(k, _)| k != LAUNCHER_DISPATCH_PARAM)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut query = url.query_pairs_mut();
+    query.clear();
+    for (k, v) in preserved {
+        query.append_pair(&k, &v);
+    }
+    query.append_pair(LAUNCHER_DISPATCH_PARAM, &dispatch_id.to_string());
+}
+
+fn launcher_dispatch_marker(url: &url::Url) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k == LAUNCHER_DISPATCH_PARAM)
+        .map(|(_, v)| v.into_owned())
+}
+
 /// Compare two URLs for navigation identity ignoring only the fragment.
 ///
 /// Unlike `crate::same_page`, this preserves query parameters so `?w=` window
 /// switches on the same origin never compare equal to the outgoing page.
+#[cfg(test)]
 pub(crate) fn same_url_ignoring_fragment(left: &url::Url, right: &url::Url) -> bool {
     left.scheme() == right.scheme()
         && left.username() == right.username()
@@ -103,19 +129,37 @@ pub(crate) fn same_url_ignoring_fragment(left: &url::Url, right: &url::Url) -> b
         && left.query() == right.query()
 }
 
+/// Compare two URLs ignoring the fragment and transient `t` bearer query
+/// parameter while preserving all other query parameters (including `?w=`
+/// window ids and unique launcher dispatch markers).
+pub(crate) fn same_url_ignoring_token_and_fragment(left: &url::Url, right: &url::Url) -> bool {
+    if left.scheme() != right.scheme()
+        || left.username() != right.username()
+        || left.password() != right.password()
+        || left.host() != right.host()
+        || left.port() != right.port()
+        || left.path() != right.path()
+    {
+        return false;
+    }
+    let left_params: Vec<_> = left.query_pairs().filter(|(k, _)| k != "t").collect();
+    let right_params: Vec<_> = right.query_pairs().filter(|(k, _)| k != "t").collect();
+    left_params == right_params
+}
+
 /// Decide whether observing `observed_url` proves that a pending navigation to
 /// `target_url` from `committed_url` reverted without committing.
 ///
 /// Returns `false` whenever `target_url` and `committed_url` match ignoring
-/// fragment (for example, same-URL reload), because an equal URL cannot
-/// distinguish a pending reload from a revert.
+/// token and fragment (for example, same-URL reload), because an equal URL
+/// cannot distinguish a pending reload from a revert.
 pub(crate) fn should_infer_url_revert(
     target_url: &url::Url,
     committed_url: &url::Url,
     observed_url: &url::Url,
 ) -> bool {
-    !same_url_ignoring_fragment(target_url, committed_url)
-        && same_url_ignoring_fragment(observed_url, committed_url)
+    !same_url_ignoring_token_and_fragment(target_url, committed_url)
+        && same_url_ignoring_token_and_fragment(observed_url, committed_url)
 }
 
 /// Report whether the remaining short commit lease is too tight to complete a
@@ -987,10 +1031,23 @@ struct PendingFinalizeEntry {
     tx: Option<oneshot::Sender<Result<ClosePreflightFinalized, WaiterAbort>>>,
 }
 
+/// Finalized freeze/discard operation retained across the gap between
+/// `close_preflight_finalized` reply and `stage_pending_navigation_core` so an
+/// overtaking forced departure adopts recovery ownership instead of dropping it
+/// or letting the superseded caller restore the outgoing page mid-navigation.
+struct HandoffRecoveryOp {
+    native_incarnation: u64,
+    committed_gen: u64,
+    operation_id: String,
+    request_id: String,
+    document_id: String,
+}
+
 #[derive(Default)]
 struct ClosePreflightInner {
     pending_reports: HashMap<String, PendingReportEntry>,
     pending_finalizes: HashMap<String, PendingFinalizeEntry>,
+    handoff_recovery_ops: Vec<HandoffRecoveryOp>,
     timed_out_dispatch_id: Option<u64>,
     #[cfg(test)]
     preflight_tap: Option<tokio::sync::mpsc::UnboundedSender<ClosePreflightEventDetail>>,
@@ -1112,6 +1169,35 @@ impl ClosePreflightState {
         retired
     }
 
+    /// Drain finalized recovery operations waiting in the finalize-to-staging
+    /// handoff for `(native_incarnation, committed_gen)` so the next staged
+    /// navigation adopts recovery ownership atomically under `navigation_lock`.
+    pub(crate) fn take_handoff_ops_for_gen(
+        &self,
+        native_incarnation: u64,
+        committed_gen: u64,
+    ) -> Vec<(String, String, String)> {
+        let mut inner = lock_or_recover(&self.inner);
+        let mut taken = Vec::new();
+        let mut kept = Vec::with_capacity(inner.handoff_recovery_ops.len());
+        for op in inner.handoff_recovery_ops.drain(..) {
+            if op.native_incarnation == native_incarnation && op.committed_gen == committed_gen {
+                taken.push((op.operation_id, op.request_id, op.document_id));
+            } else {
+                kept.push(op);
+            }
+        }
+        inner.handoff_recovery_ops = kept;
+        taken
+    }
+
+    /// Remove a handoff recovery operation once explicitly resumed or restored.
+    pub(crate) fn remove_handoff_op(&self, operation_id: &str) {
+        lock_or_recover(&self.inner)
+            .handoff_recovery_ops
+            .retain(|op| op.operation_id != operation_id);
+    }
+
     /// Immediately retire every active report and finalize waiter on proven
     /// replacement or WebView lifecycle teardown so awaiting tasks wake and
     /// exit without waiting out timeouts.
@@ -1130,6 +1216,7 @@ impl ClosePreflightState {
                 let _ = tx.send(Err(WaiterAbort::NavigationChanged));
             }
         }
+        inner.handoff_recovery_ops.clear();
     }
 
     /// Register a report waiter before dispatching `chan:close-preflight`.
@@ -1577,6 +1664,33 @@ pub(crate) fn close_preflight_finalized_impl(
         ));
     }
     if let Some(mut entry) = inner.pending_finalizes.remove(&request_id) {
+        if matches!(
+            reply.status,
+            FinalizeStatus::FrozenOk | FinalizeStatus::DiscardedOk | FinalizeStatus::LeaseRenewed
+        ) {
+            if let Some(existing) = inner
+                .handoff_recovery_ops
+                .iter_mut()
+                .find(|op| op.operation_id == reply.operation_id)
+            {
+                existing.native_incarnation = win_inc;
+                existing.committed_gen = win_gen;
+                existing.request_id = reply.request_id.clone();
+                existing.document_id = reply.document_id.clone();
+            } else {
+                inner.handoff_recovery_ops.push(HandoffRecoveryOp {
+                    native_incarnation: win_inc,
+                    committed_gen: win_gen,
+                    operation_id: reply.operation_id.clone(),
+                    request_id: reply.request_id.clone(),
+                    document_id: reply.document_id.clone(),
+                });
+            }
+        } else if reply.status == FinalizeStatus::ResumedOk || reply.is_not_frozen_error() {
+            inner
+                .handoff_recovery_ops
+                .retain(|op| op.operation_id != reply.operation_id);
+        }
         if let Some(tx) = entry.tx.take() {
             let _ = tx.send(Ok(reply));
         }
@@ -2503,26 +2617,29 @@ pub(crate) async fn run_mobile_leave_preflight<R: tauri::Runtime>(
     }
 }
 
-/// Dispatch `resume_and_restore` for `operation_id` if `approved`'s document
-/// is still committed and no pending navigation already adopted recovery
-/// ownership for `operation_id`.
-fn restore_if_same_document_unowned<R: tauri::Runtime>(
+/// Dispatch `resume_and_restore` for `operation_id` if `(native_incarnation,
+/// committed_gen)` is still the committed document and no pending navigation
+/// has already adopted recovery ownership for `operation_id`.
+pub(crate) fn restore_operation_if_same_document_unowned<R: tauri::Runtime>(
     state: &AppState,
     window: &tauri::WebviewWindow<R>,
-    approved: &ApprovedMobilePreflight,
+    native_incarnation: u64,
+    committed_gen: u64,
     operation_id: &str,
+    document_id: &str,
 ) {
     let should_restore = {
         let nav = lock_or_recover(&state.navigation_lock);
-        if nav.committed.committed_gen != approved.committed_gen
-            || nav.native_incarnation != approved.native_incarnation
+        // Strict lock order: `navigation_lock -> close_preflight`.
+        state.close_preflight.remove_handoff_op(operation_id);
+        if nav.committed.committed_gen != committed_gen
+            || nav.native_incarnation != native_incarnation
         {
             false
         } else {
             let owned_by_pending = nav.pending.as_ref().is_some_and(|pending| {
                 pending.recovery_ops.iter().any(|op| {
-                    op.operation_id == operation_id
-                        && op.from_committed_gen == approved.committed_gen
+                    op.operation_id == operation_id && op.from_committed_gen == committed_gen
                 })
             });
             !owned_by_pending
@@ -2533,9 +2650,28 @@ fn restore_if_same_document_unowned<R: tauri::Runtime>(
             window,
             operation_id,
             &Uuid::new_v4().to_string(),
-            &approved.document_id,
+            document_id,
         );
     }
+}
+
+/// Dispatch `resume_and_restore` for `operation_id` if `approved`'s document
+/// is still committed and no pending navigation already adopted recovery
+/// ownership for `operation_id`.
+fn restore_if_same_document_unowned<R: tauri::Runtime>(
+    state: &AppState,
+    window: &tauri::WebviewWindow<R>,
+    approved: &ApprovedMobilePreflight,
+    operation_id: &str,
+) {
+    restore_operation_if_same_document_unowned(
+        state,
+        window,
+        approved.native_incarnation,
+        approved.committed_gen,
+        operation_id,
+        &approved.document_id,
+    );
 }
 
 /// Run short commit prepare (`freeze_and_verify` + optional `renew_lease` /
@@ -2634,6 +2770,7 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
                         reason: "newly_protected_limit".to_string(),
                     };
                 }
+                state.close_preflight.remove_handoff_op(&operation_id);
                 dispatch_resume_op(window, &operation_id, &approved.document_id);
                 reruns += 1;
                 let ack_timeout = mobile_ack_timeout(state);
@@ -2930,6 +3067,7 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
 #[derive(Debug, Clone)]
 pub(crate) struct StagedDispatch {
     pub dispatch_id: u64,
+    pub dispatched_url: url::Url,
     #[cfg(test)]
     pub committed_gen: u64,
     #[cfg(any(target_os = "ios", test))]
@@ -2962,6 +3100,7 @@ pub(crate) fn stage_pending_navigation_core(
         nav.next_dispatch_id = nav.next_dispatch_id.saturating_add(1);
         let dispatch_id = nav.next_dispatch_id;
         nav.navigation_epoch = nav.navigation_epoch.saturating_add(1);
+        nav.non_parking_reload = None;
         let from_committed_gen = nav.committed.committed_gen;
 
         let prev = nav.pending.take();
@@ -2973,10 +3112,15 @@ pub(crate) fn stage_pending_navigation_core(
         let retired_finalizes = state
             .close_preflight
             .retire_finalizes_for_gen(from_committed_gen);
+        let handoff_ops = state
+            .close_preflight
+            .take_handoff_ops_for_gen(nav.native_incarnation, from_committed_gen);
 
         // Adopt our prepared commit, any recovery ops carried by an overtaken
-        // dispatch leaving the same document, and any in-flight finalize ops
-        // retired on this document so provisional failure restores all of them.
+        // dispatch leaving the same document, any in-flight finalize ops
+        // retired on this document, and any already-replied finalize ops waiting
+        // in the finalize-to-staging handoff so provisional failure restores all
+        // of them and an overtaking forced departure owns them atomically.
         let mut recovery_ops: Vec<PendingRecoveryOp> = Vec::new();
         let mut push_unique = |op: PendingRecoveryOp| {
             if !recovery_ops
@@ -2998,6 +3142,15 @@ pub(crate) fn stage_pending_navigation_core(
             }
         }
         for (operation_id, request_id, document_id) in retired_finalizes {
+            push_unique(PendingRecoveryOp {
+                dispatch_id,
+                from_committed_gen,
+                operation_id,
+                request_id,
+                document_id,
+            });
+        }
+        for (operation_id, request_id, document_id) in handoff_ops {
             push_unique(PendingRecoveryOp {
                 dispatch_id,
                 from_committed_gen,
@@ -3031,10 +3184,17 @@ pub(crate) fn stage_pending_navigation_core(
             )
         });
 
+        let mut target_url = target_url;
+        if is_loopback_launcher_url(state, &target_url)
+            && (cfg!(target_os = "android") || meta.departure_tx.is_some())
+        {
+            attach_launcher_dispatch_marker(&mut target_url, dispatch_id);
+        }
+
         nav.pending = Some(PendingNavigationTicket {
             dispatch_id,
             from_committed_gen,
-            target_url,
+            target_url: target_url.clone(),
             target_selected_wireguard,
             target_last_remote_origin: meta.target_last_remote_origin.take(),
             target_computers_error_page: meta.target_computers_error_page,
@@ -3045,10 +3205,12 @@ pub(crate) fn stage_pending_navigation_core(
             left_listening_launcher,
             phase: PendingNavPhase::Dispatched,
             target_revoked: false,
+            expired: false,
         });
 
         StagedDispatch {
             dispatch_id,
+            dispatched_url: target_url,
             #[cfg(test)]
             committed_gen: from_committed_gen,
             #[cfg(any(target_os = "ios", test))]
@@ -3119,7 +3281,13 @@ fn pending_target_matches_url(
         return false;
     }
     if is_loopback_launcher_url(state, &pending.target_url) {
-        is_loopback_launcher_url(state, url) && state.listeners_proved.load(Ordering::Acquire)
+        let marker_matches = match launcher_dispatch_marker(&pending.target_url) {
+            Some(expected) => launcher_dispatch_marker(url).as_deref() == Some(expected.as_str()),
+            None => true,
+        };
+        is_loopback_launcher_url(state, url)
+            && marker_matches
+            && state.listeners_proved.load(Ordering::Acquire)
     } else if pending.target_computers_error_page {
         *url == crate::computers_unavailable_url()
     } else if let Some((origin, _)) = pending.target_last_remote_origin.as_ref() {
@@ -3153,7 +3321,9 @@ pub(crate) fn apply_commit_navigation_core(
     android_load_seq: Option<u64>,
 ) -> CommitNavigationResult {
     let url_origin = crate::navigation::http_origin(committed_url);
-    let may_show_now = crate::navigation::main_may_show(state, committed_url);
+    let filter_allowed = crate::navigation::decide(committed_url, |origin| {
+        crate::navigation::main_origin_allowed(state, origin)
+    }) == crate::navigation::Decision::Allow;
 
     let (
         committed_gen,
@@ -3169,10 +3339,14 @@ pub(crate) fn apply_commit_navigation_core(
     ) = {
         let mut nav = lock_or_recover(&state.navigation_lock);
         if let Some(seq) = android_load_seq {
-            if nav
-                .committed
-                .last_committed_android_load_seq
-                .is_some_and(|last| seq <= last)
+            if seq == 0
+                || nav
+                    .expired_android_seq_watermark
+                    .is_some_and(|wm| seq <= wm)
+                || nav
+                    .committed
+                    .last_committed_android_load_seq
+                    .is_some_and(|last| seq <= last)
             {
                 return CommitNavigationResult {
                     committed: false,
@@ -3181,6 +3355,10 @@ pub(crate) fn apply_commit_navigation_core(
                     off_list: false,
                 };
             }
+            nav.last_observed_android_load_seq = Some(
+                nav.last_observed_android_load_seq
+                    .map_or(seq, |prev| prev.max(seq)),
+            );
             nav.committed.last_committed_android_load_seq = Some(seq);
         }
 
@@ -3204,6 +3382,11 @@ pub(crate) fn apply_commit_navigation_core(
             }
         };
 
+        let pending_matches_revoked_origin = nav.pending.as_ref().is_some_and(|p| {
+            p.target_revoked
+                && url_origin.is_some()
+                && crate::navigation::http_origin(&p.target_url) == url_origin
+        });
         let pending_allowed = nav.pending.as_ref().is_some_and(|p| {
             if p.target_revoked {
                 false
@@ -3225,7 +3408,17 @@ pub(crate) fn apply_commit_navigation_core(
                 }
             }
         });
-        let allowed = may_show_now || pending_allowed;
+        // Reject a revoked pending target before checking the parked
+        // `committed.last_remote_origin` exception so full retirement cannot be
+        // bypassed by a same-origin reload committing before stop runs.
+        let parked_origin_allowed = !pending_matches_revoked_origin
+            && url_origin.as_deref().is_some_and(|origin| {
+                nav.committed
+                    .last_remote_origin
+                    .as_ref()
+                    .is_some_and(|(parked, _)| parked == origin)
+            });
+        let allowed = filter_allowed || parked_origin_allowed || pending_allowed;
 
         let buffered = match android_load_seq {
             Some(seq) => match nav.android_active_load.as_ref() {
@@ -3242,6 +3435,7 @@ pub(crate) fn apply_commit_navigation_core(
         nav.committed.committed_gen = nav.committed.committed_gen.saturating_add(1);
         let new_committed_gen = nav.committed.committed_gen;
         let nav_epoch = nav.navigation_epoch;
+        nav.non_parking_reload = None;
         nav.committed.document_support = DocumentSupport::Unregistered;
         nav.committed.launcher_listening = false;
         state.close_preflight.retire_active();
@@ -3250,6 +3444,15 @@ pub(crate) fn apply_commit_navigation_core(
         let notify = Arc::clone(&nav.committed.support_notify);
 
         if !allowed {
+            if pending_matches_revoked_origin
+                && nav
+                    .committed
+                    .last_remote_origin
+                    .as_ref()
+                    .is_some_and(|(parked, _)| url_origin.as_deref() == Some(parked.as_str()))
+            {
+                nav.committed.last_remote_origin = None;
+            }
             let (departure_tx, rollback_show_card) = match pending {
                 Some(mut p) => (p.departure_tx.take(), p.pending_show_card_written),
                 None => (None, false),
@@ -3274,7 +3477,20 @@ pub(crate) fn apply_commit_navigation_core(
             let mut reseed_remote = None;
 
             let matches_pending = pending.as_ref().is_some_and(|p| {
-                pending_target_matches_url(state, p, committed_url, old_committed_url.as_ref())
+                let android_start_matches = match android_load_seq {
+                    Some(seq) => matches!(
+                        p.phase,
+                        PendingNavPhase::AndroidStartedUnproven { load_seq, .. } if load_seq == seq
+                    ),
+                    None => true,
+                };
+                android_start_matches
+                    && pending_target_matches_url(
+                        state,
+                        p,
+                        committed_url,
+                        old_committed_url.as_ref(),
+                    )
                     && pending_remote_owned(p)
             });
 
@@ -3292,7 +3508,7 @@ pub(crate) fn apply_commit_navigation_core(
                 nav.committed.last_remote_origin = p.target_last_remote_origin.take();
                 nav.committed.computers_error_page = p.target_computers_error_page;
                 departure_tx = p.departure_tx.take();
-                departure_ok = true;
+                departure_ok = !p.expired;
                 transport_seed = p.target_transport_seed.take();
             } else {
                 if let Some(mut p) = pending {
@@ -3355,7 +3571,8 @@ pub(crate) fn apply_commit_navigation_core(
 
             let mut recovery_acks: Vec<Option<u64>> = Vec::new();
             if let Some(buf) = buffered {
-                let matches_load = same_url_ignoring_fragment(&buf.started_url, committed_url);
+                let matches_load =
+                    same_url_ignoring_token_and_fragment(&buf.started_url, committed_url);
                 if matches_load && !is_non_editable_mobile_url(state, committed_url) {
                     for event in buf.events {
                         match event {
@@ -3434,6 +3651,7 @@ pub(crate) fn apply_commit_navigation_core(
                 acknowledged_generation: 0,
                 latest_ready_sequence: None,
                 js_listener_ready: false,
+                pending_ready_clear: false,
             });
             if let Some(st) = transport.as_mut() {
                 for ack_gen in replayed_recovery_acks {
@@ -3501,11 +3719,56 @@ pub(crate) fn apply_fail_pending_navigation_core<R: tauri::Runtime>(
                 left_listening_launcher: false,
             };
         };
+        let associated_seq = match &failed.phase {
+            PendingNavPhase::AndroidStartedUnproven { load_seq, .. } => Some(*load_seq),
+            PendingNavPhase::Dispatched => nav
+                .android_active_load
+                .as_ref()
+                .filter(|active| {
+                    pending_target_matches_url(
+                        state,
+                        &failed,
+                        &active.started_url,
+                        nav.committed.url.as_ref(),
+                    )
+                })
+                .map(|active| active.load_seq),
+        };
         if timed_out {
             // Strict lock order: `navigation_lock -> close_preflight`.
             state
                 .close_preflight
                 .mark_dispatch_timed_out(failed_dispatch_id);
+            if let Some(seq) = associated_seq {
+                nav.expired_android_seq_watermark = Some(
+                    nav.expired_android_seq_watermark
+                        .map_or(seq, |prev| prev.max(seq)),
+                );
+            }
+        }
+        // Clear only the Android active load associated with this failed
+        // dispatch so a surviving page can re-register cleanly without wiping a
+        // newer unrelated load.
+        let clear_active =
+            nav.android_active_load
+                .as_ref()
+                .is_some_and(|active| match associated_seq {
+                    Some(seq) => active.load_seq == seq,
+                    None => {
+                        timed_out
+                            && nav
+                                .expired_android_seq_watermark
+                                .is_some_and(|wm| active.load_seq <= wm)
+                            && pending_target_matches_url(
+                                state,
+                                &failed,
+                                &active.started_url,
+                                nav.committed.url.as_ref(),
+                            )
+                    }
+                });
+        if clear_active {
+            nav.android_active_load = None;
         }
         (failed, nav.committed.committed_gen)
     };
@@ -3538,46 +3801,155 @@ pub(crate) fn apply_fail_pending_navigation_core<R: tauri::Runtime>(
     }
 }
 
-/// Expire `dispatch_id` on the main UI thread if it is still pending: stop
-/// WebView loading outside locks, then atomically record timeout and fail the
-/// matching dispatch so a successor navigation can never be stopped.
+/// Expire `dispatch_id` if it is still pending: mark the pending dispatch
+/// expired immediately so remote removal is refused, record an Android sequence
+/// watermark before `stop_webview_loading`, and only restore the surviving page
+/// once stop succeeds. If UI scheduling or `stop_webview_loading` fails, refuse
+/// removal immediately via `departure_tx(false)` while retaining pending
+/// ownership until supersession, commit, or terminal load error proves outcome.
 #[cfg(any(target_os = "ios", target_os = "android", test))]
 pub(crate) fn expire_pending_navigation<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: Arc<AppState>,
     dispatch_id: u64,
 ) {
+    let still_pending = {
+        let mut nav = lock_or_recover(&state.navigation_lock);
+        match nav.pending.as_mut() {
+            Some(pending) if pending.dispatch_id == dispatch_id => {
+                pending.expired = true;
+                // Strict lock order: `navigation_lock -> close_preflight`.
+                state.close_preflight.mark_dispatch_timed_out(dispatch_id);
+                true
+            }
+            _ => false,
+        }
+    };
+    if !still_pending {
+        return;
+    }
+
     let app_for_ui = app.clone();
     let state_for_ui = Arc::clone(&state);
-    let posted = app.run_on_main_thread(move || {
-        let still_pending = {
-            let nav = lock_or_recover(&state_for_ui.navigation_lock);
-            nav.pending
-                .as_ref()
-                .is_some_and(|pending| pending.dispatch_id == dispatch_id)
+    let ui_closure = move || {
+        let stop_plan = {
+            let mut nav = lock_or_recover(&state_for_ui.navigation_lock);
+            let Some(pending) = nav.pending.as_ref() else {
+                return;
+            };
+            if pending.dispatch_id != dispatch_id {
+                return;
+            }
+            let prev_watermark = nav.expired_android_seq_watermark;
+            let associated_seq = match &pending.phase {
+                PendingNavPhase::AndroidStartedUnproven { load_seq, .. } => Some(*load_seq),
+                PendingNavPhase::Dispatched => nav
+                    .android_active_load
+                    .as_ref()
+                    .filter(|active| {
+                        pending_target_matches_url(
+                            &state_for_ui,
+                            pending,
+                            &active.started_url,
+                            nav.committed.url.as_ref(),
+                        )
+                    })
+                    .map(|active| active.load_seq),
+            };
+            let target_watermark = associated_seq.or(nav.last_observed_android_load_seq);
+            let new_watermark =
+                target_watermark.map(|wm| prev_watermark.map_or(wm, |prev| prev.max(wm)));
+            if let Some(wm) = new_watermark {
+                nav.expired_android_seq_watermark = Some(wm);
+            }
+            (prev_watermark, new_watermark)
         };
-        if !still_pending {
-            return;
-        }
+        let (prev_watermark, new_watermark) = stop_plan;
+
         tracing::warn!(
             dispatch_id,
             "pending mobile departure exceeded bound; stopping WebView load and restoring"
         );
-        if let Err(error) = state_for_ui
+        match state_for_ui
             .platform()
             .and_then(|platform| platform.stop_webview_loading("main"))
         {
-            tracing::warn!(%error, "stopping timed-out WebView departure failed");
+            Ok(()) => {
+                crate::fail_pending_navigation_with_timeout(
+                    &app_for_ui,
+                    &state_for_ui,
+                    dispatch_id,
+                    true,
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    dispatch_id,
+                    %error,
+                    "stopping timed-out WebView departure failed; refusing removal and retaining ownership"
+                );
+                let departure_tx = {
+                    let mut nav = lock_or_recover(&state_for_ui.navigation_lock);
+                    let matches = nav
+                        .pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.dispatch_id == dispatch_id);
+                    if matches {
+                        if nav.expired_android_seq_watermark == new_watermark {
+                            nav.expired_android_seq_watermark = prev_watermark;
+                        }
+                        state_for_ui
+                            .close_preflight
+                            .mark_dispatch_timed_out(dispatch_id);
+                        nav.pending
+                            .as_mut()
+                            .and_then(|pending| pending.departure_tx.take())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(tx) = departure_tx {
+                    let _ = tx.send(false);
+                }
+            }
         }
-        crate::fail_pending_navigation_with_timeout(&app_for_ui, &state_for_ui, dispatch_id, true);
-    });
+    };
+
+    #[cfg(test)]
+    let posted = {
+        let hook = state.main_thread_dispatch_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(Box::new(ui_closure))
+        } else {
+            app.run_on_main_thread(ui_closure)
+                .map_err(|err| err.to_string())
+        }
+    };
+    #[cfg(not(test))]
+    let posted = app
+        .run_on_main_thread(ui_closure)
+        .map_err(|err| err.to_string());
+
     if let Err(error) = posted {
         tracing::warn!(
             dispatch_id,
             %error,
-            "dispatching timed-out departure expiry onto main thread failed; failing directly"
+            "dispatching timed-out departure expiry onto main thread failed; refusing removal and retaining ownership"
         );
-        crate::fail_pending_navigation_with_timeout(app, &state, dispatch_id, true);
+        let departure_tx = {
+            let mut nav = lock_or_recover(&state.navigation_lock);
+            nav.pending.as_mut().and_then(|pending| {
+                if pending.dispatch_id == dispatch_id {
+                    state.close_preflight.mark_dispatch_timed_out(dispatch_id);
+                    pending.departure_tx.take()
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(tx) = departure_tx {
+            let _ = tx.send(false);
+        }
     }
 }
 
@@ -3953,6 +4325,9 @@ pub fn on_android_webview_attached<R: tauri::Runtime>(app: &tauri::AppHandle<R>)
         nav.committed.launcher_listening = false;
         nav.committed.last_committed_android_load_seq = None;
         nav.android_active_load = None;
+        nav.last_observed_android_load_seq = None;
+        nav.expired_android_seq_watermark = None;
+        nav.non_parking_reload = None;
         let old = nav.pending.take();
         state.close_preflight.retire_active();
         (Arc::clone(&nav.committed.support_notify), old)
@@ -3976,7 +4351,8 @@ pub fn on_android_activity_destroyed<R: tauri::Runtime>(app: &tauri::AppHandle<R
         return;
     };
     let notify = {
-        let nav = lock_or_recover(&state.navigation_lock);
+        let mut nav = lock_or_recover(&state.navigation_lock);
+        nav.non_parking_reload = None;
         state.close_preflight.retire_active();
         Arc::clone(&nav.committed.support_notify)
     };
@@ -3984,8 +4360,43 @@ pub fn on_android_activity_destroyed<R: tauri::Runtime>(app: &tauri::AppHandle<R
     reset_back_request_if_stale(state.inner(), None);
 }
 
+fn android_active_load_matches_url(
+    state: &AppState,
+    active: &BufferedBootIpc,
+    observed: &url::Url,
+) -> bool {
+    if same_url_ignoring_token_and_fragment(&active.started_url, observed) {
+        return true;
+    }
+    if is_loopback_launcher_url(state, &active.started_url)
+        || is_loopback_launcher_url(state, observed)
+    {
+        return false;
+    }
+    crate::navigation::http_origin(&active.started_url).is_some_and(|origin| {
+        crate::navigation::http_origin(observed).as_deref() == Some(origin.as_str())
+    })
+}
+
 fn apply_android_page_started_core(state: &AppState, load_seq: u64, started_url: url::Url) {
+    if load_seq == 0 {
+        return;
+    }
     let mut nav = lock_or_recover(&state.navigation_lock);
+    if nav
+        .expired_android_seq_watermark
+        .is_some_and(|wm| load_seq <= wm)
+        || nav
+            .committed
+            .last_committed_android_load_seq
+            .is_some_and(|last| load_seq <= last)
+    {
+        return;
+    }
+    nav.last_observed_android_load_seq = Some(
+        nav.last_observed_android_load_seq
+            .map_or(load_seq, |prev| prev.max(load_seq)),
+    );
     nav.android_active_load = Some(BufferedBootIpc {
         started_url: started_url.clone(),
         load_seq,
@@ -4012,6 +4423,9 @@ pub fn on_android_page_started<R: tauri::Runtime>(
     load_seq: u64,
     url: &str,
 ) {
+    if load_seq == 0 {
+        return;
+    }
     let Ok(started_url) = url::Url::parse(url) else {
         return;
     };
@@ -4028,26 +4442,95 @@ pub fn on_android_commit_visible<R: tauri::Runtime>(
     load_seq: u64,
     url: &str,
 ) {
+    if load_seq == 0 {
+        return;
+    }
     let Ok(committed_url) = url::Url::parse(url) else {
         return;
     };
     let Some(state) = app.try_state::<Arc<AppState>>() else {
         return;
     };
-    let ignore = {
+    let admit = {
         let nav = lock_or_recover(&state.navigation_lock);
-        nav.committed
-            .last_committed_android_load_seq
-            .is_some_and(|last| load_seq <= last)
-            || matches!(
-                nav.pending.as_ref().map(|pending| &pending.phase),
-                Some(PendingNavPhase::AndroidStartedUnproven {
-                    load_seq: started_seq,
-                    ..
-                }) if load_seq < *started_seq
-            )
+        if nav
+            .expired_android_seq_watermark
+            .is_some_and(|wm| load_seq <= wm)
+            || nav
+                .committed
+                .last_committed_android_load_seq
+                .is_some_and(|last| load_seq <= last)
+        {
+            false
+        } else {
+            match nav.pending.as_ref() {
+                Some(pending) => match &pending.phase {
+                    PendingNavPhase::AndroidStartedUnproven {
+                        load_seq: started_seq,
+                        started_url,
+                    } => {
+                        if load_seq < *started_seq {
+                            false
+                        } else if load_seq == *started_seq {
+                            let reverted = nav.committed.url.as_ref().is_some_and(|committed| {
+                                should_infer_url_revert(
+                                    &pending.target_url,
+                                    committed,
+                                    &committed_url,
+                                )
+                            });
+                            !reverted
+                                && (pending_target_matches_url(
+                                    state.inner(),
+                                    pending,
+                                    &committed_url,
+                                    nav.committed.url.as_ref(),
+                                ) || (!is_loopback_launcher_url(
+                                    state.inner(),
+                                    &pending.target_url,
+                                ) && same_url_ignoring_token_and_fragment(
+                                    &committed_url,
+                                    started_url,
+                                )))
+                        } else {
+                            nav.android_active_load.as_ref().is_some_and(|active| {
+                                active.load_seq == load_seq
+                                    && android_active_load_matches_url(
+                                        state.inner(),
+                                        active,
+                                        &committed_url,
+                                    )
+                            })
+                        }
+                    }
+                    PendingNavPhase::Dispatched => {
+                        // A pending dispatch must observe its own matching start
+                        // before committing; only a distinct superseding started
+                        // load may commit while the pending dispatch is unstarted.
+                        nav.android_active_load.as_ref().is_some_and(|active| {
+                            active.load_seq == load_seq
+                                && android_active_load_matches_url(
+                                    state.inner(),
+                                    active,
+                                    &committed_url,
+                                )
+                                && !pending_target_matches_url(
+                                    state.inner(),
+                                    pending,
+                                    &committed_url,
+                                    nav.committed.url.as_ref(),
+                                )
+                        })
+                    }
+                },
+                None => nav.android_active_load.as_ref().is_some_and(|active| {
+                    active.load_seq == load_seq
+                        && android_active_load_matches_url(state.inner(), active, &committed_url)
+                }),
+            }
+        }
     };
-    if ignore {
+    if !admit {
         return;
     }
     crate::commit_navigation(app, state.inner(), &committed_url, Some(load_seq));
@@ -4056,14 +4539,17 @@ pub fn on_android_commit_visible<R: tauri::Runtime>(
 /// Handle Android `WebViewClient.onPageFinished` before Wry's page-load
 /// callback runs.
 ///
-/// Rejects stale or already-committed `load_seq` values and delayed outgoing
-/// finishes so a late finish from the departing document never proves arrival
-/// at the pending target or double-bumps `committed_gen`.
+/// Rejects stale, unmatched, or already-committed `load_seq` values and delayed
+/// outgoing finishes so a late finish from a departing or earlier load never
+/// proves arrival at the pending target or double-bumps `committed_gen`.
 pub fn on_android_page_finished<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     load_seq: u64,
     url: &str,
 ) {
+    if load_seq == 0 {
+        return;
+    }
     let Ok(finished_url) = url::Url::parse(url) else {
         return;
     };
@@ -4080,9 +4566,12 @@ pub fn on_android_page_finished<R: tauri::Runtime>(
     let action = {
         let nav = lock_or_recover(&state.navigation_lock);
         if nav
-            .committed
-            .last_committed_android_load_seq
-            .is_some_and(|last| load_seq <= last)
+            .expired_android_seq_watermark
+            .is_some_and(|wm| load_seq <= wm)
+            || nav
+                .committed
+                .last_committed_android_load_seq
+                .is_some_and(|last| load_seq <= last)
         {
             Action::Ignore
         } else {
@@ -4103,21 +4592,29 @@ pub fn on_android_page_finished<R: tauri::Runtime>(
                                 )
                             }) {
                                 Action::Ignore
-                            } else if same_url_ignoring_fragment(&finished_url, started_url)
-                                || pending_target_matches_url(
-                                    state.inner(),
-                                    pending,
-                                    &finished_url,
-                                    nav.committed.url.as_ref(),
-                                )
-                            {
+                            } else if pending_target_matches_url(
+                                state.inner(),
+                                pending,
+                                &finished_url,
+                                nav.committed.url.as_ref(),
+                            ) || (!is_loopback_launcher_url(
+                                state.inner(),
+                                &pending.target_url,
+                            ) && same_url_ignoring_token_and_fragment(
+                                &finished_url,
+                                started_url,
+                            )) {
                                 Action::Commit
                             } else {
                                 Action::Ignore
                             }
                         } else if nav.android_active_load.as_ref().is_some_and(|active| {
                             active.load_seq == load_seq
-                                && same_url_ignoring_fragment(&active.started_url, &finished_url)
+                                && android_active_load_matches_url(
+                                    state.inner(),
+                                    active,
+                                    &finished_url,
+                                )
                         }) {
                             Action::Commit
                         } else {
@@ -4129,22 +4626,34 @@ pub fn on_android_page_finished<R: tauri::Runtime>(
                             should_infer_url_revert(&pending.target_url, committed, &finished_url)
                         }) {
                             Action::FailPending(pending.dispatch_id)
+                        } else if nav.android_active_load.as_ref().is_some_and(|active| {
+                            active.load_seq == load_seq
+                                && android_active_load_matches_url(
+                                    state.inner(),
+                                    active,
+                                    &finished_url,
+                                )
+                                && !pending_target_matches_url(
+                                    state.inner(),
+                                    pending,
+                                    &finished_url,
+                                    nav.committed.url.as_ref(),
+                                )
+                        }) {
+                            Action::Commit
                         } else {
                             Action::Ignore
                         }
                     }
                 },
                 None => {
-                    if nav.committed.url.as_ref().is_some_and(|committed| {
-                        same_url_ignoring_fragment(committed, &finished_url)
-                    }) && nav
-                        .android_active_load
-                        .as_ref()
-                        .is_none_or(|active| active.load_seq != load_seq)
-                    {
-                        Action::Ignore
-                    } else {
+                    if nav.android_active_load.as_ref().is_some_and(|active| {
+                        active.load_seq == load_seq
+                            && android_active_load_matches_url(state.inner(), active, &finished_url)
+                    }) {
                         Action::Commit
+                    } else {
+                        Action::Ignore
                     }
                 }
             }
@@ -4180,7 +4689,7 @@ pub fn on_android_main_frame_error<R: tauri::Runtime>(
         retrying,
         "Android main-frame error observed"
     );
-    if retrying {
+    if retrying || load_seq == 0 {
         return;
     }
     let Some(state) = app.try_state::<Arc<AppState>>() else {
@@ -4190,18 +4699,21 @@ pub fn on_android_main_frame_error<R: tauri::Runtime>(
     let failed_dispatch_id = {
         let mut nav = lock_or_recover(&state.navigation_lock);
         if nav
-            .committed
-            .last_committed_android_load_seq
-            .is_some_and(|last| load_seq <= last)
+            .expired_android_seq_watermark
+            .is_some_and(|wm| load_seq <= wm)
+            || nav
+                .committed
+                .last_committed_android_load_seq
+                .is_some_and(|last| load_seq <= last)
         {
             return;
         }
         if nav.android_active_load.as_ref().is_some_and(|active| {
             active.load_seq == load_seq
                 || (load_seq >= active.load_seq
-                    && parsed_url
-                        .as_ref()
-                        .is_some_and(|u| same_url_ignoring_fragment(u, &active.started_url)))
+                    && parsed_url.as_ref().is_some_and(|u| {
+                        same_url_ignoring_token_and_fragment(u, &active.started_url)
+                    }))
         }) {
             nav.android_active_load = None;
         }
@@ -4213,13 +4725,13 @@ pub fn on_android_main_frame_error<R: tauri::Runtime>(
                 } => {
                     *started_seq == load_seq
                         || parsed_url.as_ref().is_some_and(|u| {
-                            same_url_ignoring_fragment(u, started_url)
-                                || same_url_ignoring_fragment(u, &pending.target_url)
+                            same_url_ignoring_token_and_fragment(u, started_url)
+                                || same_url_ignoring_token_and_fragment(u, &pending.target_url)
                         })
                 }
                 PendingNavPhase::Dispatched => parsed_url
                     .as_ref()
-                    .is_some_and(|u| same_url_ignoring_fragment(u, &pending.target_url)),
+                    .is_some_and(|u| same_url_ignoring_token_and_fragment(u, &pending.target_url)),
             };
             matches.then_some(pending.dispatch_id)
         })
@@ -4401,6 +4913,7 @@ mod tests {
             acknowledged_generation: 0,
             latest_ready_sequence: Some((2, 11)),
             js_listener_ready: false,
+            pending_ready_clear: false,
         });
 
         let reg = close_preflight_register_impl(&state, "doc-1".into(), 1, true, None).unwrap();

@@ -2548,6 +2548,10 @@ impl Selected {
         }
     }
 
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin
+    }
+
     pub(crate) fn mark_committed(&mut self, committed_gen: u64) {
         self.committed_gen = Some(committed_gen);
     }
@@ -2606,7 +2610,7 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
     };
     let app_for_stop = app.clone();
     let (send, receive) = tokio::sync::oneshot::channel();
-    if let Err(error) = app.run_on_main_thread(move || {
+    let ui_closure = move || {
         let state = app_for_stop.state::<Arc<crate::AppState>>();
         let matches_origin = window
             .url()
@@ -2624,7 +2628,22 @@ pub(crate) fn stop_selected<R: tauri::Runtime>(
             crate::navigation::send_main_home(&app_for_stop, &window, &state);
         }
         let _ = send.send(());
-    }) {
+    };
+    #[cfg(test)]
+    let scheduled = {
+        let hook = state.main_thread_dispatch_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(Box::new(ui_closure))
+        } else {
+            app.run_on_main_thread(ui_closure)
+                .map_err(|err| err.to_string())
+        }
+    };
+    #[cfg(not(test))]
+    let scheduled = app
+        .run_on_main_thread(ui_closure)
+        .map_err(|err| err.to_string());
+    if let Err(error) = scheduled {
         tracing::warn!(%error, "dispatching WireGuard page stop failed");
         return;
     }
@@ -2838,16 +2857,14 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
         };
         if result.is_err() && !handed_to_commit {
             if let Some((op_id, doc_id, committed_gen, native_incarnation)) = main_abort_restore {
-                if state_for_main.committed_gen() == committed_gen
-                    && state_for_main.native_incarnation() == native_incarnation
-                {
-                    crate::close_preflight::dispatch_resume_and_restore_op(
-                        &window_for_main_abort,
-                        &op_id,
-                        &uuid::Uuid::new_v4().to_string(),
-                        &doc_id,
-                    );
-                }
+                crate::close_preflight::restore_operation_if_same_document_unowned(
+                    &state_for_main,
+                    &window_for_main_abort,
+                    native_incarnation,
+                    committed_gen,
+                    &op_id,
+                    &doc_id,
+                );
             }
         }
         result
@@ -2855,16 +2872,14 @@ pub(crate) async fn navigate_guarded<R: tauri::Runtime>(
     .await;
     let restore_if_not_run = || {
         if let Some((op_id, doc_id, committed_gen, native_incarnation)) = abort_restore {
-            if state.committed_gen() == committed_gen
-                && state.native_incarnation() == native_incarnation
-            {
-                crate::close_preflight::dispatch_resume_and_restore_op(
-                    &window_for_abort,
-                    &op_id,
-                    &uuid::Uuid::new_v4().to_string(),
-                    &doc_id,
-                );
-            }
+            crate::close_preflight::restore_operation_if_same_document_unowned(
+                state,
+                &window_for_abort,
+                native_incarnation,
+                committed_gen,
+                &op_id,
+                &doc_id,
+            );
         }
     };
     match dispatch {

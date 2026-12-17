@@ -71,6 +71,7 @@ pub(crate) struct PageTransportState {
     pub acknowledged_generation: u64,
     pub latest_ready_sequence: Option<(u64, u64)>,
     pub js_listener_ready: bool,
+    pub pending_ready_clear: bool,
 }
 
 /// WireGuard selection inputs staged before dispatch so the stamped
@@ -157,6 +158,7 @@ pub(crate) struct PendingNavigationTicket {
     pub left_listening_launcher: bool,
     pub phase: PendingNavPhase,
     pub target_revoked: bool,
+    pub expired: bool,
 }
 
 /// Committed document state for `"main"`, mutated only at boot or on proven
@@ -197,6 +199,9 @@ pub(crate) struct NavigationState {
     pub committed: CommittedDocumentState,
     pub pending: Option<PendingNavigationTicket>,
     pub android_active_load: Option<BufferedBootIpc>,
+    pub last_observed_android_load_seq: Option<u64>,
+    pub expired_android_seq_watermark: Option<u64>,
+    pub non_parking_reload: Option<NavigationTicket>,
     pub navigation_epoch: u64,
     pub next_dispatch_id: u64,
     pub native_incarnation: u64,
@@ -208,6 +213,9 @@ impl Default for NavigationState {
             committed: CommittedDocumentState::default(),
             pending: None,
             android_active_load: None,
+            last_observed_android_load_seq: None,
+            expired_android_seq_watermark: None,
+            non_parking_reload: None,
             navigation_epoch: 0,
             next_dispatch_id: 0,
             native_incarnation: 1,
@@ -643,6 +651,34 @@ impl AppState {
             && nav.navigation_epoch == ticket.navigation_epoch
     }
 
+    /// Arm non-parking listener recovery for the currently mounted page
+    /// identified by `ticket` so retries and joined recovery runs keep an
+    /// unfrozen editor mounted until a new navigation, foreground operation,
+    /// or successful listener proof supersedes it.
+    pub(crate) fn arm_non_parking_reload(&self, ticket: NavigationTicket) {
+        let mut nav = lock_or_recover(&self.navigation_lock);
+        if nav.committed.committed_gen == ticket.page_generation
+            && nav.navigation_epoch == ticket.navigation_epoch
+        {
+            nav.non_parking_reload = Some(ticket);
+        }
+    }
+
+    /// Clear any active reload non-parking mode.
+    pub(crate) fn clear_non_parking_reload(&self) {
+        lock_or_recover(&self.navigation_lock).non_parking_reload = None;
+    }
+
+    /// Whether a reload non-parking ticket still matches the currently
+    /// committed page generation and navigation epoch.
+    pub(crate) fn is_non_parking_reload_active(&self) -> bool {
+        let nav = lock_or_recover(&self.navigation_lock);
+        nav.non_parking_reload.is_some_and(|ticket| {
+            ticket.page_generation == nav.committed.committed_gen
+                && ticket.navigation_epoch == nav.navigation_epoch
+        })
+    }
+
     /// Claim `navigation_epoch` ahead of an async leave only while
     /// `(committed_gen, navigation_epoch)` still match `expected`, retiring
     /// report waiters without disturbing active finalize operations.
@@ -657,6 +693,7 @@ impl AppState {
             return Err("navigation was superseded".to_string());
         }
         nav.navigation_epoch = nav.navigation_epoch.saturating_add(1);
+        nav.non_parking_reload = None;
         self.close_preflight.retire_reports_only();
         Ok(NavigationTicket {
             page_generation: nav.committed.committed_gen,
@@ -670,6 +707,7 @@ impl AppState {
     pub(crate) fn claim_async_leave_ticket(&self) -> NavigationTicket {
         let mut nav = lock_or_recover(&self.navigation_lock);
         nav.navigation_epoch = nav.navigation_epoch.saturating_add(1);
+        nav.non_parking_reload = None;
         self.close_preflight.retire_reports_only();
         NavigationTicket {
             page_generation: nav.committed.committed_gen,
@@ -722,6 +760,11 @@ impl AppState {
     /// Remove and return the newest WireGuard selection matching `id` across
     /// pending and committed state so `wireguard::stop_selected` can stop both
     /// committed and in-flight navigations.
+    ///
+    /// Also revokes any matching pending navigation and clears matching
+    /// committed `last_remote_origin` so a same-origin reload or organic commit
+    /// arriving before `stop_selected` executes on the UI thread is rejected as
+    /// off-list rather than kept via the parked-origin reconnect exception.
     pub(crate) fn take_selected_wireguard_for(
         &self,
         id: &str,
@@ -733,8 +776,6 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|selected| selected.id == id)
             {
-                // Clear staged remote ownership so a late commit before
-                // stop_selected runs on the main thread is treated as off_list.
                 pending.target_last_remote_origin = None;
                 pending.target_revoked = true;
                 pending.target_selected_wireguard.take()
@@ -752,7 +793,32 @@ impl AppState {
         } else {
             None
         };
-        pending_match.or(committed_match)
+        let taken = pending_match.or(committed_match);
+        if let Some(ref selected) = taken {
+            let revoked_origin = selected.origin().to_string();
+            if let Some(pending) = nav.pending.as_mut() {
+                let targets_revoked = crate::navigation::http_origin(&pending.target_url)
+                    .as_deref()
+                    == Some(revoked_origin.as_str())
+                    || pending
+                        .target_last_remote_origin
+                        .as_ref()
+                        .is_some_and(|(o, held)| held == id || o == &revoked_origin);
+                if targets_revoked {
+                    pending.target_last_remote_origin = None;
+                    pending.target_revoked = true;
+                }
+            }
+            if nav
+                .committed
+                .last_remote_origin
+                .as_ref()
+                .is_some_and(|(o, held)| held == id || o == &revoked_origin)
+            {
+                nav.committed.last_remote_origin = None;
+            }
+        }
+        taken
     }
 
     /// Origin of the currently pending navigation target, if any.

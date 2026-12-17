@@ -178,6 +178,9 @@ pub(crate) struct FakePlatform {
     #[allow(clippy::type_complexity)]
     pub(crate) on_show_back_confirm:
         std::sync::Mutex<Option<Arc<dyn Fn(u64, &str, &str) -> Result<(), String> + Send + Sync>>>,
+    #[allow(clippy::type_complexity)]
+    pub(crate) on_stop_webview_loading:
+        std::sync::Mutex<Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>>,
     /// Act as a platform that clears nothing from Rust, as Android does.
     pub(crate) no_cache_clear: std::sync::atomic::AtomicBool,
     #[allow(clippy::type_complexity)]
@@ -210,6 +213,10 @@ impl MobilePlatform for FakePlatform {
     }
     fn stop_webview_loading(&self, label: &str) -> Result<(), String> {
         self.calls.lock().unwrap().push(format!("stop:{label}"));
+        let hook = self.on_stop_webview_loading.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            return hook(label);
+        }
         if self.fail_stop.load(std::sync::atomic::Ordering::Relaxed) {
             Err("fake stop failed".into())
         } else {
