@@ -211,6 +211,24 @@ function predKeys(key: string): Array<{ key: string; gen: number }> {
   return (stored(key)?.preds as Array<{ key: string; gen: number }> | undefined) ?? [];
 }
 
+/// How many requests the page sent for `name`.
+function requestsFor(p: Page, name: string): number {
+  return p.locks.requests.filter((r) => r.name === name).length;
+}
+
+/// Whether the page's doubt was armed as each request it sends for `name`
+/// from now on went out, in order.
+function armedAtRequests(p: Page, name: string): boolean[] {
+  const armed: boolean[] = [];
+  const requests = p.locks.requests;
+  const push = requests.push.bind(requests);
+  requests.push = (...items) => {
+    for (const item of items) if (item.name === name) armed.push(p.copies.doubtArmed());
+    return push(...items);
+  };
+  return armed;
+}
+
 /// A dirty tab of PATH holding `text`, its copy written and proved under its
 /// protected key.
 async function proved(text = "unsaved one", options: PageOptions = {}): Promise<{ p: Page; key: string }> {
@@ -998,6 +1016,80 @@ describe("the wake check", () => {
       lockFree: false,
       now: [{ form: "protected", text: "unsaved one" }],
       stored: true,
+    });
+  });
+
+  // WebKit also drops a cached page's queued requests, and rejects each
+  // with an AbortError, never granted, once the page is shown again: a
+  // claim waiting on a live writer's copy must wait on, not fail the page.
+  test.each([
+    ["before its wake check ends", false],
+    ["after its wake check ends", true],
+  ])("a claim queued on a live writer's copy whose request the browser drops across the back/forward cache, rejected %s, waits on with locks working and claims the copy once the writer closes", async (_when, late) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { key } = await proved();
+    const name = `chan:copy:${idOf(key)}`;
+    const b = await load("b");
+    seat(b);
+    await settle(b);
+    const before = { offers: b.offers.copyOffers(life(b)), waiting: manager.waiting(name), asked: requestsFor(b, name) };
+
+    const sent = armedAtRequests(b, name);
+    pagehide(b, true);
+    manager.evict("b");
+    const drop = manager.evictQueued("b");
+    const dropped = { waiting: manager.waiting(name) };
+    pageshow(b, true);
+    let armedAtDrop: boolean | null = null;
+    if (!late) {
+      drop();
+      queueMicrotask(() => (armedAtDrop = b.copies.doubtArmed()));
+    }
+    await settle(b);
+    if (late) {
+      armedAtDrop = b.copies.doubtArmed();
+      drop();
+      await settle(b);
+    }
+    const woken = {
+      armedAtDrop,
+      armed: b.copies.doubtArmed(),
+      lockFree: b.copies.lockFree(),
+      failedMidLife: b.copies.failedMidLife(),
+      warned: warn.mock.calls.length,
+      offers: b.offers.copyOffers(life(b)),
+      sent: [...sent],
+      waiting: manager.waiting(name),
+      holder: manager.holder(name),
+    };
+
+    type(b, "typed in b");
+    vi.advanceTimersByTime(500);
+    await settle(b);
+    const edit = keyHolding("typed in b");
+    const written = { form: form(edit), holder: manager.holder(`chan:copy:${idOf(edit)}`) };
+
+    manager.kill("a");
+    await settle(b);
+
+    expect({
+      before,
+      dropped,
+      woken,
+      written,
+      claimed: manager.holder(name),
+      offers: b.offers.copyOffers(life(b)).map((o) => ({ key: o.key, source: o.source, text: o.text, writer: o.writer })),
+      lockFree: b.copies.lockFree(),
+    }).toEqual({
+      before: { offers: [], waiting: 1, asked: 2 },
+      dropped: { waiting: 0 },
+      woken: {
+        armedAtDrop: !late, armed: false, lockFree: false, failedMidLife: false, warned: 0, offers: [], sent: [false], waiting: 1, holder: "a",
+      },
+      written: { form: "protected", holder: "b" },
+      claimed: "b",
+      offers: [{ key, source: "claim", text: "unsaved one", writer: "gone" }],
+      lockFree: false,
     });
   });
 });

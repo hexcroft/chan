@@ -3,8 +3,9 @@
 // window the way a closed or crashed page ends: every lock it holds is
 // released and its pending requests are dropped without settling. `evict`
 // takes a living window's locks back the way WebKit does for a page entering
-// the back/forward cache. Only the exclusive mode is modelled; the recovery
-// liveness code uses no other.
+// the back/forward cache, and `evictQueued` drops its queued requests the
+// same way. Only the exclusive mode is modelled; the recovery liveness code
+// uses no other.
 //
 // Grants run their callback in a microtask, as the browser runs it in a later
 // task, so a test observes a grant only after awaiting. Nothing here reads a
@@ -32,6 +33,11 @@ interface Held {
 }
 
 export type FakeLockClient = Pick<LockManager, "request" | "query">;
+
+/// The rejection WebKit gives a cached page's requests once it is shown.
+function goingAway(): DOMException {
+  return new DOMException("Promise was rejected because the browsing context is going away", "AbortError");
+}
 
 export class FakeLockManager {
   #held = new Map<string, Held>();
@@ -88,8 +94,29 @@ export class FakeLockManager {
     for (const [name, held] of [...this.#held]) {
       if (held.client !== id) continue;
       this.#release(name);
-      held.pending.reject(new DOMException("Promise was rejected because the browsing context is going away", "AbortError"));
+      held.pending.reject(goingAway());
     }
+  }
+
+  /// Drops every queued request of the living window `id`, as WebKit does
+  /// for a page entering the back/forward cache: each leaves its queue now,
+  /// is never granted, and keeps its signal unaborted. The returned step
+  /// rejects each with the `AbortError` WebKit gives once the page is shown
+  /// again, so a test can put that rejection before or after the page's wake
+  /// check. The window's held locks stay with it and it can still request.
+  evictQueued(id: string): () => void {
+    const dropped: Pending[] = [];
+    for (const queue of this.#queues.values()) {
+      for (const pending of [...queue]) {
+        if (pending.client !== id) continue;
+        queue.splice(queue.indexOf(pending), 1);
+        if (pending.onAbort) pending.signal?.removeEventListener("abort", pending.onAbort);
+        dropped.push(pending);
+      }
+    }
+    return () => {
+      for (const pending of dropped) pending.reject(goingAway());
+    };
   }
 
   /// Which window holds `name`, if any.

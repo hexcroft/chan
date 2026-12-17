@@ -95,6 +95,9 @@ interface NameState {
   releaseBrowser: (() => void) | null;
   /// Withdraws the page's one blocking request while it waits.
   request: AbortController | null;
+  /// The browser dropped the page's request while the page slept and owners
+  /// still wait: it is asked for again at the wake.
+  parked: boolean;
 }
 
 class PageHold implements Hold {
@@ -118,8 +121,9 @@ class PageHold implements Hold {
 
 /// Raised to the page when its lock manager fails in a way that leaves no
 /// lock it could prove (it threw, answered without a promise, or rejected a
-/// request for a reason other than the page's own abort or the browser
-/// taking back a lock it had granted).
+/// request for a reason other than the page's own abort, the browser taking
+/// back a lock it had granted, or the browser dropping a request while the
+/// page slept).
 export class LockManagerFailure extends Error {
   constructor(readonly cause: unknown) {
     super("lock manager failed");
@@ -149,11 +153,25 @@ function isAbortError(error: unknown): boolean {
 /// A granted request that later rejects with an `AbortError` is the browser
 /// taking that hold back: the page forgets it as `forget` does and reports
 /// the name to `onRevoked`, never to `onFailure`.
+///
+/// A request that rejects with an `AbortError` before its grant, while the
+/// page sleeps or after a sleep that began once it was sent, is one the
+/// browser dropped from its queue for a page it put to sleep (WebKit does so
+/// for a page entering the back/forward cache): it says nothing about the
+/// manager. Its owners keep waiting, and the page asks for the name again at
+/// `wake`, or at once when the rejection comes after it; a dropped
+/// `ifAvailable` take answers null. Any other rejection before a grant is a
+/// failure.
 export class PageLocks {
   readonly #locks: LockManagerLike;
   readonly #names = new Map<string, NameState>();
   readonly #onFailure: (failure: LockManagerFailure) => void;
   readonly #onRevoked: ((name: string) => void) | undefined;
+  /// Bumped at each `wake` that ends a sleep: a request sent before the page
+  /// last woke reads a different epoch, and one dropped while the page still
+  /// sleeps reads `#asleep`.
+  #epoch = 0;
+  #asleep = false;
 
   constructor(
     locks: LockManagerLike,
@@ -187,6 +205,28 @@ export class PageLocks {
     return state?.holder ? state.grant : null;
   }
 
+  /// The page may be put to sleep: a request the browser drops from now
+  /// until `wake` waits in the page instead of being asked for again.
+  sleep(): void {
+    this.#asleep = true;
+  }
+
+  /// The page's wake check has ended: every name whose request the browser
+  /// dropped while the page slept is asked for again, or forgotten when no
+  /// owner waits on it. A wake with no sleep before it changes nothing, so
+  /// an ordinary check is no sleep for a request sent before it.
+  wake(): void {
+    if (!this.#asleep) return;
+    this.#epoch += 1;
+    this.#asleep = false;
+    for (const [name, state] of [...this.#names]) {
+      if (!state.parked) continue;
+      state.parked = false;
+      if (state.waiters.length > 0) this.#requestBlocking(name, state);
+      else this.#names.delete(name);
+    }
+  }
+
   take(name: string, owner: object, options: TakeOptions = {}): Promise<Hold | null> {
     const { ifAvailable = false, signal } = options;
     if (ifAvailable) {
@@ -202,7 +242,7 @@ export class PageLocks {
       let state = this.#names.get(name);
       const fresh = state === undefined;
       if (!state) {
-        state = { holder: null, grant: null, waiters: [], releaseBrowser: null, request: null };
+        state = { holder: null, grant: null, waiters: [], releaseBrowser: null, request: null, parked: false };
         this.#names.set(name, state);
       }
       state.waiters.push(waiter);
@@ -233,7 +273,7 @@ export class PageLocks {
   }
 
   #takeIfAvailable(name: string, owner: object, signal: AbortSignal | undefined): Promise<Hold | null> {
-    const state: NameState = { holder: null, grant: null, waiters: [], releaseBrowser: null, request: null };
+    const state: NameState = { holder: null, grant: null, waiters: [], releaseBrowser: null, request: null, parked: false };
     this.#names.set(name, state);
     return new Promise<Hold | null>((resolve) => {
       let answered = false;
@@ -256,6 +296,11 @@ export class PageLocks {
       }, (error) => {
         answer(null);
         this.#fail(name, state, error);
+      }, () => {
+        // An `ifAvailable` take may always answer null; owners that queued
+        // behind it in the page still want the name.
+        answer(null);
+        if (this.#names.get(name) === state && state.holder === null) this.#askAgain(name, state);
       });
     });
   }
@@ -274,7 +319,20 @@ export class PageLocks {
     }, (error) => {
       if (request.signal.aborted) return;
       this.#fail(name, state, error);
+    }, () => {
+      if (request.signal.aborted || this.#names.get(name) !== state || state.request !== request) return;
+      state.request = null;
+      this.#askAgain(name, state);
     });
+  }
+
+  /// The browser dropped the page's request for `name` while the page slept.
+  /// Owners still waiting get a new request at the wake, or at once when the
+  /// page is awake again; with none the name is forgotten.
+  #askAgain(name: string, state: NameState): void {
+    if (state.waiters.length === 0) this.#names.delete(name);
+    else if (this.#asleep) state.parked = true;
+    else this.#requestBlocking(name, state);
   }
 
   /// Hands a browser grant to the first waiting owner and returns the
@@ -319,9 +377,11 @@ export class PageLocks {
     if (state) {
       const at = state.waiters.indexOf(waiter);
       if (at >= 0) state.waiters.splice(at, 1);
-      // The page's request is withdrawn only once no owner waits on it.
-      if (state.waiters.length === 0 && state.holder === null && state.request) {
-        state.request.abort();
+      // The page's request is withdrawn only once no owner waits on it, and
+      // a name parked until the wake is forgotten then. An `ifAvailable` ask
+      // still out has neither, and its answer settles the name.
+      if (state.waiters.length === 0 && state.holder === null && (state.request || state.parked)) {
+        state.request?.abort();
         state.request = null;
         this.#names.delete(name);
       }
@@ -330,16 +390,20 @@ export class PageLocks {
   }
 
   /// Sends one browser request for `state`. `callback` gets the token this
-  /// request's grant is known by; `onError` gets every rejection but an
-  /// `AbortError` after the grant, which ends that grant's hold instead.
+  /// request's grant is known by. An `AbortError` after the grant ends that
+  /// grant's hold; one before it, while the page sleeps or after a sleep
+  /// that began once the request was sent, goes to `onEvicted`; `onError`
+  /// gets every other rejection.
   #ask(
     name: string,
     state: NameState,
     options: LockOptions,
     callback: (lock: Lock | null, grant: object) => Promise<void> | undefined,
     onError: (error: unknown) => void,
+    onEvicted: () => void,
   ): void {
     const grant = {};
+    const epoch = this.#epoch;
     let granted = false;
     let answer: unknown;
     try {
@@ -357,6 +421,7 @@ export class PageLocks {
     }
     (answer as Promise<unknown>).then(undefined, (error: unknown) => {
       if (granted && isAbortError(error)) this.#revoked(name, state, grant);
+      else if (isAbortError(error) && (this.#epoch !== epoch || this.#asleep)) onEvicted();
       else onError(error);
     });
   }
@@ -424,6 +489,12 @@ export interface PageLifeHooks {
 /// entry is asked for again only at the end of a check, after it found the
 /// entry missing or the browser took the lock back, so its own new grant is
 /// never read as proof.
+///
+/// An arm also puts `PageLocks` to sleep, and the end of a check that
+/// answered wakes it, so a request the browser dropped while the page slept
+/// is asked for again only once the doubt has ended. The page's own request,
+/// dropped before its grant across an arm, is asked for again at the end of
+/// a check the same way.
 export class PageLife {
   readonly #locks: LockManagerLike;
   readonly #pageLocks: PageLocks;
@@ -470,9 +541,11 @@ export class PageLife {
   }
 
   /// The page may be put to sleep: void every continuation that started
-  /// before now and put every name held now in doubt.
+  /// before now, put every name held now in doubt, and let the page's locks
+  /// sleep until a check answers.
   arm(): void {
     this.#lifeGen += 1;
+    this.#pageLocks.sleep();
     const doubt = this.#doubt ?? new Map<string, object>();
     for (const name of this.#pageLocks.heldNames()) {
       const grant = this.#pageLocks.grantOf(name);
@@ -540,6 +613,7 @@ export class PageLife {
     for (const name of lost) this.#pageLocks.forget(name);
     if (this.#pageHeld && !(doubt && clientId === null ? false : mine(this.#pageName))) this.#dropPage();
     this.#doubt = null;
+    this.#pageLocks.wake();
     // A hook that throws is reported and does not stop the others: the
     // doubt has ended and the page's own lock must still be asked for.
     if (lost.length > 0) report(() => this.#hooks.lost(lost));
@@ -563,6 +637,7 @@ export class PageLife {
     this.#pageAsked = true;
     const request = {};
     this.#pageRequest = request;
+    const gen = this.#lifeGen;
     let granted = false;
     let answer: unknown;
     const onGrant = async (): Promise<void> => {
@@ -596,6 +671,16 @@ export class PageLife {
       return;
     }
     (answer as Promise<unknown>).then(undefined, (error: unknown) => {
+      // An abort before the grant, after an arm since the ask or while the
+      // doubt is armed, is the browser dropping the queued ask of a page it
+      // put to sleep: a check runs and its end asks for the lock again.
+      if (!granted && isAbortError(error) && (gen !== this.#lifeGen || this.#doubt !== null)) {
+        if (this.#pageRequest !== request) return;
+        this.#pageRequest = null;
+        this.#pageAsked = false;
+        this.check();
+        return;
+      }
       if (!granted || !isAbortError(error)) {
         this.#doubt = null;
         this.#hooks.failed(new LockManagerFailure(error));

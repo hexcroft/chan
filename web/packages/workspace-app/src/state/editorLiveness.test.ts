@@ -1252,3 +1252,396 @@ describe("a browser that takes a granted lock back", () => {
     expect({ failed: seen.failed.map((failure) => failure.cause), asked }).toEqual({ failed: [refused], asked: 1 });
   });
 });
+
+// WebKit drops a page's queued requests when it puts the page in the
+// back/forward cache, and rejects each with an AbortError, never granted,
+// once the page is shown again. The page's owners must keep waiting.
+describe("a browser that drops a waiting request while the page sleeps", () => {
+  test("a waiting take whose request the browser drops while the page sleeps keeps waiting, is asked for again only at the wake, and is granted once the other window lets go", async () => {
+    const a = new Win("A");
+    const b = new Win("B");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const pageB = new PageLocks(b.locks, onFailure);
+    const bX = (await pageB.take("X", tabB))!;
+    const bY = (await pageB.take("Y", tabB))!;
+
+    // X is asked for before the page sleeps, Y while it sleeps.
+    const x = track(pageA.take("X", tab1));
+    pageA.sleep();
+    const y = track(pageA.take("Y", tab1));
+    await settle();
+    expect([fake.waiting("X"), fake.waiting("Y")]).toEqual([1, 1]);
+    fake.evictQueued("A")();
+    await settle();
+    const asleep = {
+      failures: failures.length,
+      settled: [x.settled, y.settled],
+      requests: [a.requestsFor("X"), a.requestsFor("Y")],
+      listed: [await requestsFrom("A", "X"), await requestsFrom("A", "Y")],
+      known: [pageA.known("X"), pageA.known("Y")],
+    };
+
+    pageA.wake();
+    await settle();
+    const woken = { requests: [a.requestsFor("X"), a.requestsFor("Y")], waiting: [fake.waiting("X"), fake.waiting("Y")] };
+
+    // A later sleep that drops nothing asks for nothing again at its wake.
+    pageA.sleep();
+    pageA.wake();
+    await settle();
+    const again = { requests: [a.requestsFor("X"), a.requestsFor("Y")], waiting: [fake.waiting("X"), fake.waiting("Y")] };
+
+    bX.release();
+    bY.release();
+    await settle();
+
+    expect({ asleep, woken, again, granted: [Boolean(x.value), Boolean(y.value)], owners: [pageA.owner("X"), pageA.owner("Y")], failures }).toEqual({
+      asleep: { failures: 0, settled: [false, false], requests: [1, 1], listed: [0, 0], known: [true, true] },
+      woken: { requests: [2, 2], waiting: [1, 1] },
+      again: { requests: [2, 2], waiting: [1, 1] },
+      granted: [true, true],
+      owners: [tab1, tab1],
+      failures: [],
+    });
+  });
+
+  test("requests dropped while the page slept whose rejections come after the wake are asked for again at once and granted once the other window lets go", async () => {
+    const a = new Win("A");
+    const b = new Win("B");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const pageB = new PageLocks(b.locks, onFailure);
+    const bX = (await pageB.take("X", tabB))!;
+    const bY = (await pageB.take("Y", tabB))!;
+
+    // X is asked for before the page sleeps, Y while it sleeps.
+    const x = track(pageA.take("X", tab1));
+    pageA.sleep();
+    const y = track(pageA.take("Y", tab1));
+    await settle();
+    const drop = fake.evictQueued("A");
+    pageA.wake();
+    await settle();
+    const woken = { requests: [a.requestsFor("X"), a.requestsFor("Y")], listed: [await requestsFrom("A", "X"), await requestsFrom("A", "Y")] };
+    drop();
+    await settle();
+    const dropped = {
+      failures: failures.length,
+      settled: [x.settled, y.settled],
+      requests: [a.requestsFor("X"), a.requestsFor("Y")],
+      waiting: [fake.waiting("X"), fake.waiting("Y")],
+    };
+
+    bX.release();
+    bY.release();
+    await settle();
+
+    expect({ woken, dropped, granted: [Boolean(x.value), Boolean(y.value)], owners: [pageA.owner("X"), pageA.owner("Y")], failures }).toEqual({
+      woken: { requests: [1, 1], listed: [0, 0] },
+      dropped: { failures: 0, settled: [false, false], requests: [2, 2], waiting: [1, 1] },
+      granted: [true, true],
+      owners: [tab1, tab1],
+      failures: [],
+    });
+  });
+
+  test("an abort before the grant reads as a drop only across a sleep: a request sent before a sleep and refused after its wake is asked for again, while one sent after the wake, or across a wake with no sleep, is a failure", async () => {
+    const refuse: Array<(reason: unknown) => void> = [];
+    const requests: string[] = [];
+    const page = new PageLocks(
+      stub((name) => new Promise((_resolve, reject) => {
+        requests.push(name as string);
+        refuse.push(reject);
+      })),
+      onFailure,
+    );
+
+    const across = track(page.take("X", tab1));
+    page.sleep();
+    page.wake();
+    refuse[0]!(goingAway());
+    await settle();
+    const dropped = { failures: failures.length, settled: across.settled, requests: [...requests], known: page.known("X") };
+
+    const after = track(page.take("Y", tab1));
+    await settle();
+    refuse[2]!(goingAway());
+    await settle();
+
+    // An ordinary wake check, with no arm before it, is no sleep.
+    const plain = track(page.take("Z", tab1));
+    page.wake();
+    await settle();
+    refuse[3]!(goingAway());
+    await settle();
+
+    expect({
+      dropped,
+      after: after.value,
+      plain: plain.value,
+      causes: failures.map((failure) => (failure.cause as DOMException).name),
+      requests,
+      known: [page.known("Y"), page.known("Z")],
+    }).toEqual({
+      dropped: { failures: 0, settled: false, requests: ["X", "X"], known: true },
+      after: null,
+      plain: null,
+      causes: ["AbortError", "AbortError"],
+      requests: ["X", "X", "Y", "Z"],
+      known: [false, false],
+    });
+  });
+
+  test("a dropped name whose last waiting owner withdraws while the page sleeps is forgotten, and the wake asks nothing for it", async () => {
+    const a = new Win("A");
+    const b = new Win("B");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const pageB = new PageLocks(b.locks, onFailure);
+    await pageB.take("X", tabB);
+    const close1 = new AbortController();
+    const close2 = new AbortController();
+    const first = track(pageA.take("X", tab1, { signal: close1.signal }));
+    const second = track(pageA.take("X", tab2, { signal: close2.signal }));
+    await settle();
+
+    pageA.sleep();
+    fake.evictQueued("A")();
+    await settle();
+    const reason1 = new Error("first tab closed");
+    close1.abort(reason1);
+    await settle();
+    const oneLeft = { known: pageA.known("X"), error: first.error };
+    const reason2 = new Error("second tab closed");
+    close2.abort(reason2);
+    await settle();
+    const none = { known: pageA.known("X"), error: second.error };
+
+    pageA.wake();
+    await settle();
+
+    expect({ oneLeft, none, requests: a.requestsFor("X"), listed: await requestsFrom("A", "X"), failures }).toEqual({
+      oneLeft: { known: true, error: reason1 },
+      none: { known: false, error: reason2 },
+      requests: 1,
+      listed: 0,
+      failures: [],
+    });
+  });
+
+  test("an ifAvailable take the browser drops answers null, the owners that queued behind it in the page are asked for at the wake, and with none behind it the name is forgotten", async () => {
+    const a = new Win("A");
+    const b = new Win("B");
+    const pageB = new PageLocks(b.locks, onFailure);
+    // The page's `ifAvailable` asks stay unanswered until the test rejects
+    // them, as asks still out when the page went to sleep; every other
+    // request reaches the fake.
+    const unanswered: Array<(reason: unknown) => void> = [];
+    const locks: LockManagerLike = {
+      request: ((name: string, options: LockOptions, callback: LockGrantedCallback<unknown>) =>
+        options.ifAvailable
+          ? new Promise((_resolve, reject) => unanswered.push(reject))
+          : a.locks.request(name, options, callback)) as LockManager["request"],
+      query: a.locks.query,
+    };
+    const pageA = new PageLocks(locks, onFailure);
+
+    pageA.sleep();
+    const probe = track(pageA.take("X", tab1, { ifAvailable: true }));
+    const behind = track(pageA.take("X", tab2));
+    const lone = track(pageA.take("Y", tab1, { ifAvailable: true }));
+    await settle();
+    // Another window takes X while the page sleeps.
+    const bX = (await pageB.take("X", tabB))!;
+    for (const reject of unanswered) reject(goingAway());
+    await settle();
+    const dropped = {
+      probe: probe.value,
+      lone: lone.value,
+      behind: behind.settled,
+      known: [pageA.known("X"), pageA.known("Y")],
+      requests: a.requestsFor("X"),
+    };
+
+    pageA.wake();
+    await settle();
+    const woken = { requests: a.requestsFor("X"), waiting: fake.waiting("X") };
+
+    bX.release();
+    await settle();
+
+    expect({ dropped, woken, behind: Boolean(behind.value), owner: pageA.owner("X"), failures }).toEqual({
+      dropped: { probe: null, lone: null, behind: false, known: [true, false], requests: 0 },
+      woken: { requests: 1, waiting: 1 },
+      behind: true,
+      owner: tab2,
+      failures: [],
+    });
+  });
+
+  test("an owner that queued behind an ifAvailable take still out and withdraws leaves the take its answer", async () => {
+    const a = new Win("A");
+    const pageA = new PageLocks(a.locks, onFailure);
+
+    const probe = track(pageA.take("X", tab1, { ifAvailable: true }));
+    const close = new AbortController();
+    const reason = new Error("tab closed");
+    const behind = track(pageA.take("X", tab2, { signal: close.signal }));
+    close.abort(reason);
+    await settle();
+
+    expect({ probe: Boolean(probe.value), behind: behind.error, owner: pageA.owner("X"), holder: fake.holder("X"), failures }).toEqual({
+      probe: true, behind: reason, owner: tab1, holder: "A", failures: [],
+    });
+  });
+
+  test("through PageLife: a take dropped after an arm is asked for again only once the check has ended, and the doubt still ends", async () => {
+    const a = new Win("A");
+    const b = new Win("B");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const pageB = new PageLocks(b.locks, onFailure);
+    const { life, seen } = pageLife(a.locks, pageA);
+    life.start();
+    await settle();
+    const bX = (await pageB.take("X", tabB))!;
+    const x = track(pageA.take("X", tab1));
+    await settle();
+
+    life.arm();
+    fake.evictQueued("A")();
+    await settle();
+    a.parking = true;
+    life.check();
+    await settle();
+    const checking = { parked: a.parked, requests: a.requestsFor("X"), failures: failures.length, failed: seen.failed.length, settled: x.settled };
+    const mark = a.log.length;
+    await a.answer();
+    await settle();
+    const ended = { log: a.log.slice(mark), ended: seen.ended, armed: life.doubtArmed };
+
+    bX.release();
+    await settle();
+
+    expect({ checking, ended, granted: Boolean(x.value), owner: pageA.owner("X"), failed: seen.failed, failures }).toEqual({
+      checking: { parked: 1, requests: 1, failures: 0, failed: 0, settled: false },
+      ended: { log: ["answer", "request X"], ended: 1, armed: false },
+      granted: true,
+      owner: tab1,
+      failed: [],
+      failures: [],
+    });
+  });
+
+  test("through PageLife: a take whose drop is rejected after the check ended the doubt is asked for again at once", async () => {
+    const a = new Win("A");
+    const b = new Win("B");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const pageB = new PageLocks(b.locks, onFailure);
+    const { life, seen } = pageLife(a.locks, pageA);
+    life.start();
+    await settle();
+    const bX = (await pageB.take("X", tabB))!;
+    const x = track(pageA.take("X", tab1));
+    await settle();
+
+    life.arm();
+    const drop = fake.evictQueued("A");
+    life.check();
+    await settle();
+    const ended = { ended: seen.ended, requests: a.requestsFor("X") };
+    drop();
+    await settle();
+    const dropped = { requests: a.requestsFor("X"), waiting: fake.waiting("X"), failures: failures.length, settled: x.settled };
+
+    bX.release();
+    await settle();
+
+    expect({ ended, dropped, granted: Boolean(x.value), owner: pageA.owner("X"), failed: seen.failed, failures }).toEqual({
+      ended: { ended: 1, requests: 1 },
+      dropped: { requests: 2, waiting: 1, failures: 0, settled: false },
+      granted: true,
+      owner: tab1,
+      failed: [],
+      failures: [],
+    });
+  });
+
+  test("through PageLife: an ordinary check is no sleep, so a take queued before it whose request is refused with an abort after it is a failure", async () => {
+    const a = new Win("A");
+    const b = new Win("B");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const pageB = new PageLocks(b.locks, onFailure);
+    const { life, seen } = pageLife(a.locks, pageA);
+    life.start();
+    await settle();
+    await pageB.take("X", tabB);
+    const x = track(pageA.take("X", tab1));
+    await settle();
+
+    life.check();
+    await settle();
+    fake.evictQueued("A")();
+    await settle();
+
+    expect({
+      value: x.value,
+      causes: failures.map((failure) => (failure.cause as DOMException).name),
+      requests: a.requestsFor("X"),
+      known: pageA.known("X"),
+      failed: seen.failed,
+    }).toEqual({ value: null, causes: ["AbortError"], requests: 1, known: false, failed: [] });
+  });
+
+  test.each([
+    ["queued before an arm and dropped while the doubt is armed", async (life: PageLife, a: Win) => {
+      life.start();
+      await settle();
+      life.arm();
+      a.parking = true;
+      fake.evictQueued("A")();
+    }],
+    ["queued before an arm and dropped after a check ended the doubt", async (life: PageLife, a: Win) => {
+      life.start();
+      await settle();
+      life.arm();
+      const drop = fake.evictQueued("A");
+      life.check();
+      await settle();
+      a.parking = true;
+      drop();
+    }],
+    ["asked while the doubt is armed and dropped in it", async (life: PageLife, a: Win) => {
+      life.arm();
+      life.start();
+      await settle();
+      a.parking = true;
+      fake.evictQueued("A")();
+    }],
+  ])("the page's own request %s is no failure: a check runs, its end asks for the lock again, and that grant records the client id", async (_when, dropIt) => {
+    // A stale window still holds the page's lock name, so the page's request waits.
+    fake.client("W").request(PAGE, () => new Promise<void>(() => {})).catch(() => {});
+    const a = new Win("A");
+    const pageA = new PageLocks(a.locks, onFailure);
+    const { life, seen } = pageLife(a.locks, pageA);
+    await dropIt(life, a);
+    await settle();
+    // The drop started a check, which waits on its query; nothing is asked yet.
+    expect({ parked: a.parked, asked: a.requestsFor(PAGE), failed: seen.failed, clientId: life.clientId }).toEqual({
+      parked: 1, asked: 1, failed: [], clientId: null,
+    });
+    const mark = a.log.length;
+    await a.answer();
+    await settle();
+    const log = a.log.slice(mark);
+
+    a.parking = false;
+    fake.kill("W");
+    await settle();
+
+    expect({ log, ended: seen.ended, clientId: life.clientId, holder: fake.holder(PAGE), failed: seen.failed }).toEqual({
+      log: ["answer", `request ${PAGE}`],
+      ended: 1,
+      clientId: "A",
+      holder: "A",
+      failed: [],
+    });
+  });
+});
