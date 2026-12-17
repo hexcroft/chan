@@ -1351,6 +1351,98 @@ describe("Restore", () => {
     });
   });
 
+  // While a press waits on its confirmation, a writer that ignores the lock
+  // rewrites the claimed key in place and the tab reloads with its text
+  // unchanged, so the claim is decided again on the new value. The press
+  // read the old value: it neither puts that text in the tab nor removes
+  // the new value with the key, and the offer the tab shows now applies.
+  test("a press confirmed after its claim was decided again on a key rewritten in place answers gone and leaves the new value, and the offer shown now applies", async () => {
+    const key = plantUnchecked("q", "theirs");
+    const b = await load();
+    await seat(b);
+    const pending = restore(b, offers(b)[0]!);
+    const asked = b.confirm.confirmState.open;
+    localStorage.setItem(key, JSON.stringify({ ...stored(key), text: "theirs, rewritten" }));
+    tab(b).loading = true;
+    await settle(b);
+    tab(b).loading = false;
+    await settle(b);
+    const now = offers(b)[0]!;
+    b.confirm.resolveConfirm(true);
+    const answer = await pending;
+    await settle(b);
+    const stale = { answer, content: tab(b).content, kept: stored(key)?.text, holder: manager.holder(name("q")) };
+    const second = restore(b, now);
+    b.confirm.resolveConfirm(true);
+    const applied = await second;
+    await settle(b);
+
+    expect({ asked, now: now.text, stale, applied, content: tab(b).content, gone: localStorage.getItem(key), holder: manager.holder(name("q")) }).toEqual({
+      asked: true,
+      now: "theirs, rewritten",
+      stale: { answer: "gone", content: SAVED, kept: "theirs, rewritten", holder: "b" },
+      applied: "applied",
+      content: "theirs, rewritten",
+      gone: null,
+      holder: null,
+    });
+  });
+
+  // A rewrite in place that keeps the text but names another id in the
+  // lineage is another offer: the press took only the ids it read, and the
+  // copy now carries edits of an id another window holds.
+  test("a press whose lineage take waits while its claim is decided again on a lineage rewritten in place answers gone, and the offer shown now waits for the id it names", async () => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "a", upTo: 1 }] });
+    holdName(manager, "w", name("c"));
+    const b = await load();
+    let grant!: () => void;
+    b.faults.late = { names: (n) => n === name("a"), until: new Promise<void>((resolve) => (grant = resolve)) };
+    await seat(b);
+    const pending = restore(b, offers(b)[0]!);
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "c", upTo: 1 }] });
+    tab(b).loading = true;
+    await settle(b);
+    tab(b).loading = false;
+    await settle(b);
+    const now = offers(b)[0]!;
+    grant();
+    const answer = await pending;
+    await settle(b);
+    const fresh = await restore(b, now);
+    await settle(b);
+
+    expect({ now: { text: now.text, lineage: now.lineage }, answer, fresh, content: tab(b).content, kept: stored(key)?.lineage, holder: manager.holder(name("x")) }).toEqual({
+      now: { text: "theirs", lineage: [{ id: "c", upTo: 1 }] },
+      answer: "gone",
+      fresh: "held",
+      content: SAVED,
+      kept: [{ id: "c", upTo: 1 }],
+      holder: "b",
+    });
+  });
+
+  // A press of an offer its claim no longer shows, because the claim was
+  // decided again on a value rewritten in place, answers at once, before it
+  // waits on a lineage id another window holds and disables Restore for it.
+  test("a press of a claimed offer read before its claim was decided again on a key rewritten in place answers gone at once and disables nothing", async () => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "a", upTo: 1 }] });
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    plantText({ path: PATH, id: "x", keyGen: null, text: "theirs, rewritten", lineage: [{ id: "a", upTo: 2 }] });
+    tab(b).loading = true;
+    await settle(b);
+    tab(b).loading = false;
+    await settle(b);
+    holdName(manager, "w", name("a"));
+    const answer = await restore(b, offer);
+    await settle(b);
+
+    expect({ answer, blocked: b.offers.offerBlocked(offer), content: tab(b).content, offers: shown(b).map((o) => o.text), kept: stored(key)?.text, holder: manager.holder(name("x")) }).toEqual({
+      answer: "gone", blocked: false, content: SAVED, offers: ["theirs, rewritten"], kept: "theirs, rewritten", holder: "b",
+    });
+  });
+
   test("a Restore whose text equals the saved text removes the offer and its key", async () => {
     const key = plantReplica({ path: PATH, id: "rx", copy: queuedCopy("rx", SAVED), lineage: [{ id: "rx", upTo: 2 }] });
     const b = await load();

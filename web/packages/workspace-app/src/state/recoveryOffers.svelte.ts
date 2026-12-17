@@ -577,10 +577,11 @@ export async function restoreCopyOffer(lifetime: string, offer: CopyOffer, apply
   // An offer shown under a claim speaks for its key only while that claim
   // holds the lock and shows it in this tab: once the lock went, another
   // window may hold the key; once the claim moved to another tab, was
-  // answered, or waits to be decided on a reloaded text, the offer read
-  // here is not the one it shows.
+  // answered, waits to be decided on a reloaded text, or was decided again
+  // on a value its key holds since, the offer read here is not the one it
+  // shows.
   const claimed = offer.source === "claim" || offer.writer === "gone";
-  if (claimed && !holdingFor(claim, lifetime)) return "gone";
+  if (claimed && !holdingFor(claim, lifetime, offer)) return "gone";
   if (offer.lineage === "unknown") {
     if (!(await uiConfirm(UNKNOWN_LINEAGE_CONFIRM))) return "cancelled";
   } else {
@@ -601,7 +602,7 @@ export async function restoreCopyOffer(lifetime: string, offer: CopyOffer, apply
   }
   if (carries && failedMidLife()) return "held";
   if (doubtArmed() || lifeGen() !== pressGen) return "doubt";
-  if ((claimed || claim !== null) && !holdingFor(claim, lifetime)) return "gone";
+  if ((claimed || claim !== null) && !holdingFor(claim, lifetime, offer)) return "gone";
   const now = tabOfLifetime(lifetime);
   if (!now || !loaded(now) || prefixOf(now) !== pressPrefix || tabBusy(now.id) || localEditRevision(lifetime) !== pressRevision || now.content !== pressText) {
     return "changed";
@@ -616,11 +617,19 @@ function holding(claim: Claim | null): claim is Claim {
   return claim !== null && !claim.ended && claim.hold !== null;
 }
 
-/// Whether `claim` holds its lock and shows its offer in the tab of
-/// `lifetime`: not moved to another tab, not answered, and not waiting to be
-/// decided again on the text its tab shows now.
-function holdingFor(claim: Claim | null, lifetime: string): claim is Claim {
-  return holding(claim) && claim.lifetime === lifetime && !claim.hidden && !claim.redecide;
+/// Whether `claim` holds its lock and shows `offer` in the tab of
+/// `lifetime`: not moved to another tab, not answered, not waiting to be
+/// decided again on the text its tab shows now, and showing that very offer
+/// (a claim decided again on what its key holds since shows another).
+function holdingFor(claim: Claim | null, lifetime: string, offer: CopyOffer): claim is Claim {
+  return (
+    holding(claim) &&
+    claim.lifetime === lifetime &&
+    !claim.hidden &&
+    !claim.redecide &&
+    claim.offer !== null &&
+    sameOffer(claim.offer, offer)
+  );
 }
 
 /// Whether storage still holds an unclaimed offer's key and the tab still
