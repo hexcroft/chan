@@ -4246,8 +4246,10 @@ impl DocSession {
     ///
     /// A changed text is recorded before it is applied, as a push is
     /// ([`DocAttachHandle::push_read_at`]), its step a push's of one `$http` update,
-    /// and settled by `deadline`, which the route counts from the moment it
-    /// has read the whole body. In this order:
+    /// and settled by a deadline `length` after the end of its diff (1
+    /// below): the diff holds neither the session's state lock nor its record
+    /// slot, and its time grows with the text, so the deadline bounds the
+    /// wait for the slot, the repair, the step and the commit. In this order:
     ///
     /// 1. The judgment ([`Self::http_replace_refusal`]) under the state lock,
     ///    then the update diffed off every lock against the text it judged.
@@ -4331,7 +4333,7 @@ impl DocSession {
         new_text: &str,
         preconditions: WritePreconditions,
         editors: &Freezes,
-        deadline: Instant,
+        length: Duration,
     ) -> Result<HttpReplaceOutcome, HttpWriteError> {
         // The body enters the authority as every other text does, its line
         // ends LF ([`normalize_lf`]): a CR would reach every page, and an
@@ -4360,6 +4362,10 @@ impl DocSession {
         let prepared = self
             .diff_off_lock(version, authority, new_text.to_owned(), client_id)
             .await;
+        // The deadline counts from here: the diff holds neither the state lock
+        // nor the record slot, and its time grows with the text, so the
+        // deadline bounds what waits for the slot or holds it.
+        let deadline = Instant::now() + length;
 
         let Some(held) = self.slot_by(deadline).await else {
             return Err(self.unrecorded(NotRecorded::new(
@@ -7056,11 +7062,10 @@ impl DocRegistry {
         PUSH_RECORD_DEADLINE
     }
 
-    /// The deadline of a whole-text write whose body the route had read whole
-    /// at `read`: a push's length from then, as a push's clock starts once
-    /// its whole frame is read ([`DocSession::apply_http_replace`]).
-    pub(crate) fn write_deadline(&self, read: Instant) -> Instant {
-        read + self.push_deadline()
+    /// The length of a whole-text write's deadline, a push's, which the write
+    /// counts from the end of its diff ([`DocSession::apply_http_replace`]).
+    pub(crate) fn write_deadline_length(&self) -> Duration {
+        self.push_deadline()
     }
 
     /// Settle every push from now on within `deadline` in place of
@@ -9483,7 +9488,7 @@ pub(crate) async fn characterization_http_trace(
                 "local",
                 WritePreconditions::default(),
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await
             .expect("precondition outcome"),
@@ -9501,7 +9506,7 @@ pub(crate) async fn characterization_http_trace(
                     ..WritePreconditions::default()
                 },
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await
             .expect("stale outcome"),
@@ -9519,7 +9524,7 @@ pub(crate) async fn characterization_http_trace(
                 "local",
                 WritePreconditions::default(),
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await
             .expect("conflict outcome"),
@@ -10228,7 +10233,7 @@ mod tests {
                     "mine",
                     named(at_path),
                     &Freezes::default(),
-                    Instant::now() + PUSH_RECORD_DEADLINE,
+                    PUSH_RECORD_DEADLINE,
                 )
                 .await
                 .unwrap();
@@ -10257,7 +10262,7 @@ mod tests {
                 "mine",
                 named(PathLook::NoFile),
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -10285,7 +10290,7 @@ mod tests {
                 "ONE\ntwo\nthreE\n",
                 current_preconditions(ha.session()),
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -10348,7 +10353,7 @@ mod tests {
                 new,
                 preconditions,
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -10462,7 +10467,7 @@ mod tests {
                 "one\nTWO\nthree\n",
                 current_preconditions(ha.session()),
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             ),
         )
         .await
@@ -10511,7 +10516,7 @@ mod tests {
                 "one\nTWO\nthree\n",
                 current_preconditions(ha.session()),
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -10808,7 +10813,7 @@ mod tests {
                 &new,
                 current_preconditions(ha.session()),
                 &Freezes::default(),
-                Instant::now() + Duration::from_secs(60),
+                Duration::from_secs(60),
             )
             .await
             .unwrap();
@@ -10849,7 +10854,7 @@ mod tests {
                 &new,
                 current_preconditions(ha.session()),
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -13158,7 +13163,7 @@ mod tests {
                     ..WritePreconditions::default()
                 },
                 fx.registry.freezes(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await;
         let _ = reaped.persist_record(&fx.workspace).await;
@@ -13680,7 +13685,7 @@ mod tests {
                     ..WritePreconditions::default()
                 },
                 fx.registry.freezes(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await;
         let reload = session
@@ -16779,7 +16784,7 @@ mod tests {
                 "replaced",
                 current_preconditions(session),
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -17535,7 +17540,7 @@ mod tests {
                 "helloY",
                 arriving(fence),
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -17546,7 +17551,7 @@ mod tests {
                 "helloY",
                 arriving(fence + Duration::from_nanos(1)),
                 &Freezes::default(),
-                Instant::now() + PUSH_RECORD_DEADLINE,
+                PUSH_RECORD_DEADLINE,
             )
             .await
             .unwrap();
@@ -24280,7 +24285,7 @@ mod tests {
                 text,
                 preconditions,
                 fx.registry.freezes(),
-                fx.registry.write_deadline(Instant::now()),
+                fx.registry.write_deadline_length(),
             ))
             .await;
             match written {
@@ -27137,8 +27142,8 @@ mod tests {
         }
 
         /// What `session`'s whole-text write of `text` under `preconditions`
-        /// answers, settled within the registry's deadline from now, as the
-        /// route's is once it has read the body.
+        /// answers, settled within the registry's deadline length from the
+        /// end of its diff, as the route's is.
         async fn write(
             fx: &Fixture,
             session: &Arc<DocSession>,
@@ -27152,7 +27157,7 @@ mod tests {
                     text,
                     preconditions,
                     fx.registry.freezes(),
-                    fx.registry.write_deadline(Instant::now()),
+                    fx.registry.write_deadline_length(),
                 )
                 .await
         }
@@ -27640,6 +27645,167 @@ mod tests {
                 ),
                 "(the write's answer, the record unchanged, the journal's batches by client, \
                  what a copy serves)"
+            );
+        }
+
+        /// The length of a write's deadline in the tests below.
+        const LENGTH: Duration = Duration::from_secs(1);
+
+        /// How far past that length a test holds a write's diff, and waits
+        /// past a deadline before it lets go of what it holds.
+        const PAST: Duration = Duration::from_millis(500);
+
+        /// Hold `session` past each of its diffs off the state lock for
+        /// `hold`, on the thread its write runs on, as a diff that long
+        /// would: what hears the instant each hold ended, right before the
+        /// write waits for the record slot.
+        fn diffing_for(session: &DocSession, hold: Duration) -> mpsc::UnboundedReceiver<Instant> {
+            let (tx, rx) = mpsc::unbounded_channel();
+            on_off_lock_diff(session, move |_| {
+                std::thread::sleep(hold);
+                let _ = tx.send(Instant::now());
+            });
+            rx
+        }
+
+        /// A whole-text write whose diff off every lock outlasts the length
+        /// of its deadline (held past it at the seam after the diff) is
+        /// recorded, applied and answered, since its deadline is counted
+        /// from the end of the diff: the page is sent its update, the path
+        /// is not marked, and a copy of the store loaded by a fresh registry
+        /// serves its text.
+        #[tokio::test]
+        async fn a_whole_text_write_whose_diff_outlasts_its_deadline_is_recorded_and_applied() {
+            let fx = fixture(&[("a.md", "hello")]);
+            fx.registry.test_set_push_deadline(LENGTH);
+            let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+            drain(&mut rxa);
+            let session = Arc::clone(ha.session());
+            let mut diffed = diffing_for(&session, LENGTH + PAST);
+            let started = Instant::now();
+            let preconditions = current_preconditions(&session);
+            let written = answer(write(&fx, &session, "helloY", preconditions).await);
+            let outlasted = diffed
+                .try_recv()
+                .is_ok_and(|ended| ended.duration_since(started) > LENGTH);
+            assert_eq!(
+                (
+                    outlasted,
+                    written,
+                    session.http_read_view().content,
+                    kinds(&mut rxa),
+                    marked(&fx),
+                    loaded_copy(&fx).await
+                ),
+                (
+                    true,
+                    "applied at 1".to_string(),
+                    "helloY".to_string(),
+                    vec!["updates".to_string()],
+                    false,
+                    json!("helloY")
+                ),
+                "(the diff held past the deadline's length, the write's answer, the text, the \
+                 page's frames, marked, a copy)"
+            );
+        }
+
+        /// After a diff that outlasts the length of its deadline, that
+        /// deadline still bounds the write's wait for the record slot: with
+        /// a push's step held in the store past it, the write is answered
+        /// not recorded by then and applies nothing.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_write_whose_slot_is_held_past_its_deadline_after_a_long_diff_applies_nothing() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            fx.registry.test_set_push_deadline(LENGTH);
+            let (ha, _rxa) = attach(&fx, "a.md", "w1", None).await;
+            let (_hb, mut rxb) = attach(&fx, "a.md", "w2", None).await;
+            drain(&mut rxb);
+            let session = Arc::clone(ha.session());
+            let hold = StageHold::new(&fx, Stage::PublishStart, RECORD, RECORD);
+            let pushing = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move { append(&ha, &fx, 0, "X").await })
+            };
+            let entered = hold.entered();
+            let mut diffed = diffing_for(&session, LENGTH + PAST);
+            let writing = {
+                let (fx, session) = (Arc::clone(&fx), Arc::clone(&session));
+                tokio::spawn(async move {
+                    let preconditions = current_preconditions(&session);
+                    answer(write(&fx, &session, "helloY", preconditions).await)
+                })
+            };
+            let ended = bounded("the write's diff", diffed.recv())
+                .await
+                .expect("the write diffed");
+            tokio::time::sleep_until((ended + LENGTH + PAST).into()).await;
+            let in_time = writing.is_finished();
+            hold.release();
+            let written = answered(writing).await;
+            let _ = bounded("the push", pushing).await;
+            assert_eq!(
+                (
+                    entered,
+                    in_time,
+                    written,
+                    session.http_read_view().content,
+                    kinds(&mut rxb)
+                ),
+                (
+                    true,
+                    true,
+                    "Unrecorded".to_string(),
+                    "hello".to_string(),
+                    vec![]
+                ),
+                "(the push's step held, the write answered by its deadline, its answer, the \
+                 text, the other page's frames)"
+            );
+        }
+
+        /// After a diff that outlasts the length of its deadline, that
+        /// deadline still bounds the write's step: its step held in the
+        /// store past it is answered not recorded by then, nothing is
+        /// applied, and the path is marked once the step's job lets go of
+        /// the slot.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_write_whose_step_is_held_past_its_deadline_after_a_long_diff_applies_nothing() {
+            let fx = Arc::new(fixture(&[("a.md", "hello")]));
+            fx.registry.test_set_push_deadline(LENGTH);
+            let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
+            drain(&mut rxa);
+            let session = Arc::clone(ha.session());
+            let mut diffed = diffing_for(&session, LENGTH + PAST);
+            let (hold, writing) = write_held(&fx, &session, current_preconditions(&session));
+            let ended = bounded("the write's diff", diffed.recv())
+                .await
+                .expect("the write diffed");
+            let entered = hold.entered();
+            tokio::time::sleep_until((ended + LENGTH + PAST).into()).await;
+            let in_time = writing.is_finished();
+            hold.release();
+            let written = answered(writing).await;
+            drop(bounded("the slot", session.record_slot.lock()).await);
+            assert_eq!(
+                (
+                    entered,
+                    in_time,
+                    written,
+                    session.http_read_view().content,
+                    kinds(&mut rxa),
+                    marked(&fx)
+                ),
+                (
+                    true,
+                    true,
+                    "Unrecorded".to_string(),
+                    "hello".to_string(),
+                    vec![],
+                    true
+                ),
+                "(the write's step held, the write answered by its deadline, its answer, the \
+                 text, the page's frames, marked)"
             );
         }
     }

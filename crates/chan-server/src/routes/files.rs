@@ -3616,7 +3616,6 @@ pub async fn api_write_file(
     let mut workspace = workspace;
     let mut body = Some(body);
     let mut text: Option<String> = None;
-    let mut body_read: Option<std::time::Instant> = None;
     let mut dispatches = 0;
     loop {
         dispatches += 1;
@@ -3646,12 +3645,12 @@ pub async fn api_write_file(
                     Ok(content) => content,
                     Err(response) => return response,
                 };
-                // The write's clock starts once its whole body is read, as a
-                // push's once its whole frame is: a slow body takes none of
-                // the time its step has. A write dispatched again keeps it.
-                let deadline = state
-                    .doc_sessions
-                    .write_deadline(*body_read.get_or_insert_with(std::time::Instant::now));
+                // The write's clock starts once the session that takes it has
+                // diffed it ([`write_via_session`]): neither a slow body nor a
+                // slow diff takes the time its step has. A write dispatched
+                // again is diffed again by the session it meets, and its clock
+                // starts again from the end of that diff.
+                //
                 // The session's change and the flush that answers it run as
                 // a task of their own: a request dropped meanwhile drops only
                 // its wait, never the flush's bookkeeping or its record.
@@ -3669,7 +3668,6 @@ pub async fn api_write_file(
                             &session,
                             preconditions,
                             &content,
-                            deadline,
                         )
                         .await;
                         (answer, content)
@@ -4178,25 +4176,28 @@ fn session_write_flush_response(
 /// the flush, which writes only where it expects one: the 503 below, or the
 /// conflict.
 ///
-/// The session records a changed text before it applies it, settled by
-/// `deadline`. A write it did not record (its slot not had by then, the
-/// slot's repair not done, failed or late, or its step not committed) is
+/// The session records a changed text before it applies it, settled by a
+/// deadline a push's length after the end of its diff of the text. A write
+/// it did not record (its slot not had by then, the slot's repair not done,
+/// failed or late, or its step not committed) is
 /// answered 503 `write_unrecorded` ([`write_unrecorded_response`]), never
 /// `None`: once its step's I/O began the store may hold it, so it is not
 /// judged again and the disk path never writes the file behind it.
 ///
 /// For a write that names no file token the path's lock is held across the
 /// session's step, through its last judgment, which reads the look made
-/// under that lock; it is let go before the flush. A second such write of
-/// the same path waits behind it, and one that gets the lock past its own
-/// deadline is answered `write_unrecorded` with nothing written.
+/// under that lock; it is let go before the flush. That lock covers the
+/// look, the session's diff of the text and the deadline's length after that
+/// diff, and a second diff where the head moved meanwhile, which the deadline
+/// does not cut short. A second such write of the same path waits behind
+/// it, and its own clock starts once it holds the lock and the session has
+/// diffed it.
 async fn write_via_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
     session: &Arc<DocSession>,
     mut preconditions: WritePreconditions,
     content: &str,
-    deadline: std::time::Instant,
 ) -> Option<Response> {
     let path_lock = if !preconditions.names_a_file_token() {
         let held = state.doc_sessions.path_locks().lock(&session.path).await;
@@ -4224,7 +4225,7 @@ async fn write_via_session(
             content,
             preconditions,
             state.doc_sessions.freezes(),
-            deadline,
+            state.doc_sessions.write_deadline_length(),
         )
         .await
     {
@@ -21993,9 +21994,9 @@ mod text_safety_tests {
             .unwrap()
     }
 
-    /// A whole-text write's clock starts once its whole body is read: a body
-    /// that takes longer than the step's deadline to arrive is applied, and
-    /// the file holds it.
+    /// A whole-text write's clock starts once the session has diffed its
+    /// text, after its whole body is read: a body that takes longer than the
+    /// step's deadline to arrive is applied, and the file holds it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_whole_text_write_whose_body_takes_longer_than_its_deadline_is_applied() {
         let (_cfg, _root, state) = divert_app();
