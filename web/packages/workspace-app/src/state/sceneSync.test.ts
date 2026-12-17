@@ -5683,6 +5683,29 @@ describe("a drawing released with a push of its own acked and not yet written", 
     });
   });
 
+  // A session that takes the tab during the wait judges the push at its
+  // first snapshot: one that finds the scene written leaves the wait
+  // protecting nothing, while that session holds the tab and once it has
+  // gone in its turn, though the wait still runs.
+  test("a session that takes the tab inside the wait and finds the scene written leaves nothing kept, through its own release", () => {
+    const { tab, sock } = pushedStroke();
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    const waiting = isLocalUnflushed(tab.id);
+    acquireSceneSession(tab);
+    const nextSock = lastSocket();
+    nextSock.open();
+    nextSock.frame(snap([elem("e1"), elem("stroke")], { dirty: false }));
+    const attached = isLocalUnflushed(tab.id);
+    releaseSceneSession(tab.id, { immediate: true });
+
+    expect({ waiting, attached, released: isLocalUnflushed(tab.id), stillWaiting: !sock.closedByClient }).toEqual({
+      waiting: true,
+      attached: false,
+      released: false,
+      stillWaiting: true,
+    });
+  });
+
   /// A load of the file's text at another version than the release left, as
   /// a Reload in Source makes.
   async function reloadedInWait(tab: FileTab): Promise<void> {

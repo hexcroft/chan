@@ -1282,6 +1282,75 @@ describe("Restore", () => {
     });
   });
 
+  // An offer read before a second tab took its extra over is that tab's
+  // now: the press answers at once, before it waits on a lineage id another
+  // window holds and disables Restore for it.
+  test("a press of an extra another tab took over before it answers gone at once and disables nothing", async () => {
+    const now = Date.now();
+    plantText({ path: PATH, id: "x1", keyGen: null, text: "own", writtenAt: now - 1_000 });
+    const key = plantText({ path: PATH, id: "x2", keyGen: null, text: "the extra", writtenAt: now - 2_000, lineage: [{ id: "a", upTo: 1 }] });
+    const b = await load();
+    await seat(b);
+    const extra = offers(b)[1]!;
+    await arrive(b, "t2");
+    holdName(manager, "w", name("a"));
+    const answer = await restore(b, extra);
+    await settle(b);
+
+    expect({ text: extra.text, answer, blocked: b.offers.offerBlocked(extra), content: tab(b).content, t2: shown(b, "t2").map((o) => o.text), kept: stored(key)?.text, holder: manager.holder(name("x2")) }).toEqual({
+      text: "the extra", answer: "gone", blocked: false, content: SAVED, t2: ["the extra"], kept: "the extra", holder: "b",
+    });
+  });
+
+  // A reload keeps the claim's lock and decides its offer again on the text
+  // it brought. A press of the offer read before it, as the reload ends and
+  // before that decision, answers at once, before it waits on a lineage id
+  // another window holds and disables Restore for it.
+  test("a press of a claimed offer as its tab's reload ends, before the claim is decided again, answers gone at once and disables nothing", async () => {
+    const key = plantText({ path: PATH, id: "x", keyGen: null, text: "theirs", lineage: [{ id: "a", upTo: 1 }] });
+    const b = await load();
+    await seat(b);
+    const offer = offers(b)[0]!;
+    tab(b).loading = true;
+    await settle(b);
+    holdName(manager, "w", name("a"));
+    tab(b).loading = false;
+    const answer = await restore(b, offer);
+    await settle(b);
+
+    expect({ answer, blocked: b.offers.offerBlocked(offer), content: tab(b).content, offers: shown(b).map((o) => o.text), kept: stored(key)?.text, holder: manager.holder(name("x")) }).toEqual({
+      answer: "gone", blocked: false, content: SAVED, offers: ["theirs"], kept: "theirs", holder: "b",
+    });
+  });
+
+  // While a press waits on its confirmation, a reload decides its claim
+  // again on the key's new value, and a press of that offer applies it: the
+  // claim is answered, and the first press answers for an offer the page no
+  // longer shows.
+  test("a press confirmed after a later press of its claim's offer applied answers gone", async () => {
+    const key = plantUnchecked("q", "theirs");
+    const b = await load();
+    await seat(b);
+    const pending = restore(b, offers(b)[0]!);
+    const asked = b.confirm.confirmState.open;
+    plantText({ path: PATH, id: "q", keyGen: null, text: "theirs, rewritten" });
+    tab(b).loading = true;
+    await settle(b);
+    tab(b).loading = false;
+    await settle(b);
+    const second = offers(b)[0]!;
+    writeFault = (k) => (k.startsWith("chan:recovery:") && k !== key ? new DOMException("full", "QuotaExceededError") : undefined);
+    const applied = await restore(b, second);
+    await settle(b);
+    b.confirm.resolveConfirm(true);
+    const answer = await pending;
+    await settle(b);
+
+    expect({ asked, second: second.text, applied, answer, content: tab(b).content, kept: stored(key)?.text }).toEqual({
+      asked: true, second: "theirs, rewritten", applied: "applied", answer: "gone", content: "theirs, rewritten", kept: "theirs, rewritten",
+    });
+  });
+
   test("a Restore whose text equals the saved text removes the offer and its key", async () => {
     const key = plantReplica({ path: PATH, id: "rx", copy: queuedCopy("rx", SAVED), lineage: [{ id: "rx", upTo: 2 }] });
     const b = await load();
