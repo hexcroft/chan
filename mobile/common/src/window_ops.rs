@@ -108,7 +108,9 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
             };
             let _ = reply.send(result);
         }
-        DesktopWindowOp::Close { id, policy, reply } => {
+        DesktopWindowOp::Close {
+            id, policy, reply, ..
+        } => {
             close_window(app, state, id, policy, reply).await;
         }
         DesktopWindowOp::ConnectDevserver { id, reply } => {

@@ -11305,7 +11305,8 @@ pub(crate) fn control_run_matches(
     match (&guard.expected_generation, &guard.expected_tenant) {
         (Some(expected_gen), chan_server::ExpectedControlTenant::Exact(expected_prefix)) => current
             .is_some_and(|run| run.generation == *expected_gen && run.prefix == *expected_prefix),
-        (None, chan_server::ExpectedControlTenant::Absent) => current.is_none(),
+        (None, chan_server::ExpectedControlTenant::Exact(_))
+        | (None, chan_server::ExpectedControlTenant::Absent) => current.is_none(),
         (_, chan_server::ExpectedControlTenant::Any) => true,
         _ => false,
     }
@@ -12915,11 +12916,14 @@ pub(crate) async fn execute_tmux_detach_rpc(
         let embedded = state
             .embedded()
             .ok_or_else(|| "embedded local server is unavailable".to_string())?;
-        if embedded.tmux_request(connection, chan_server::TmuxRequest::Detach) {
-            Ok(())
-        } else {
-            Err(format!("tmux connection {connection} was not found"))
-        }
+        embedded
+            .try_tmux_request(connection, chan_server::TmuxRequest::Detach)
+            .map_err(|err| match err {
+                chan_server::TmuxRequestError::NotFound => {
+                    format!("tmux connection {connection} was not found")
+                }
+                other => format!("tmux detach for {connection} failed: {other}"),
+            })
     } else {
         let devserver_id = state
             .devserver_feed
@@ -23831,6 +23835,271 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn detach_tmux_connection_propagates_503_queue_full_and_restores_frozen_pages() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            // Case 1: remote devserver returns 503 (TooManyPending) on Detach.
+            // Desktop must treat refusal as Err and restore all frozen siblings.
+            {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let (port, reqs, srv) =
+                    start_mock_status_server(axum::http::StatusCode::SERVICE_UNAVAILABLE).await;
+                state
+                    .devservers
+                    .set("ds-sat".into(), mock_devserver_conn(port, "box-sat"));
+                let (_, initial_gen) = state.devservers.get_with_gen("ds-sat").expect("conn gen");
+                let mark = Some(chan_server::TmuxWindowMark {
+                    connection: "tmux-sat".into(),
+                    control: false,
+                    user_label: false,
+                });
+                state.devserver_feed.register_windows(
+                    "ds-sat".into(),
+                    Arc::new(Mutex::new(
+                        window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                            sample_remote_record("lib-sat", "w-1", mark.clone()),
+                            sample_remote_record("lib-sat", "w-2", mark),
+                        ]),
+                    )),
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window("lib-sat::w-1", "Sat 1", "doc-1");
+                driver.add_registered_window("lib-sat::w-2", "Sat 2", "doc-2");
+
+                let res = detach_tmux_connection(
+                    &driver,
+                    &state,
+                    "lib-sat",
+                    "tmux-sat",
+                    Some(("ds-sat", initial_gen)),
+                    None,
+                )
+                .await;
+                assert!(
+                    matches!(&res, Err(msg) if msg.contains("503")),
+                    "503 queue-full detach refusal must propagate as Err, got {res:?}"
+                );
+                assert_eq!(reqs.lock().unwrap().len(), 1);
+                let mut restored = driver.restored_labels();
+                restored.sort();
+                assert_eq!(
+                    restored,
+                    vec!["lib-sat::w-1".to_string(), "lib-sat::w-2".to_string()],
+                    "all prepared frozen pages must be restored on detach refusal"
+                );
+                assert!(!state.close_preflight.claims.has_non_quit_claim());
+                srv.abort();
+            }
+
+            // Case 2: unsaturated remote control (204) succeeds cleanly without restoring.
+            {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let (port, reqs, srv) =
+                    start_mock_status_server(axum::http::StatusCode::NO_CONTENT).await;
+                state
+                    .devservers
+                    .set("ds-ok".into(), mock_devserver_conn(port, "box-ok"));
+                let (_, initial_gen) = state.devservers.get_with_gen("ds-ok").expect("conn gen");
+                let mark = Some(chan_server::TmuxWindowMark {
+                    connection: "tmux-ok".into(),
+                    control: false,
+                    user_label: false,
+                });
+                state.devserver_feed.register_windows(
+                    "ds-ok".into(),
+                    Arc::new(Mutex::new(
+                        window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                            sample_remote_record("lib-ok", "w-1", mark),
+                        ]),
+                    )),
+                );
+
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.install_clean_page_responders();
+                driver.add_registered_window("lib-ok::w-1", "Ok 1", "doc-1");
+
+                let res = detach_tmux_connection(
+                    &driver,
+                    &state,
+                    "lib-ok",
+                    "tmux-ok",
+                    Some(("ds-ok", initial_gen)),
+                    None,
+                )
+                .await;
+                assert_eq!(res, Ok(close_preflight::TmuxDetachOutcome::Detached));
+                assert_eq!(reqs.lock().unwrap().len(), 1);
+                assert!(driver.restored_labels().is_empty());
+                assert!(!state.close_preflight.claims.has_non_quit_claim());
+                srv.abort();
+            }
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn local_embedded_detach_propagates_too_many_pending_and_restores_pages() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            if !embedded::in_own_chan_home(
+                "tests::close_preflight_integration::local_embedded_detach_propagates_too_many_pending_and_restores_pages",
+            ) {
+                return;
+            }
+            let cfg_dir = chan_workspace::paths::config_dir();
+            std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+            let shell_path = chan_server::user_shell();
+            let shell_name = std::path::Path::new(&shell_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sh");
+            let mut trust = vec!["sh", "bash", "dash", "zsh", "fish", "sleep"];
+            if !trust.contains(&shell_name) {
+                trust.push(shell_name);
+            }
+            let trust_toml: Vec<String> = trust.iter().map(|s| format!("{s:?}")).collect();
+            std::fs::write(
+                cfg_dir.join("server.toml"),
+                format!(
+                    "[terminal.tmux]\nenabled = true\ntrust = [{}]\n",
+                    trust_toml.join(", ")
+                ),
+            )
+            .expect("write server.toml");
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let library =
+                chan_workspace::Library::open_at(cfg_dir.join("config.toml")).expect("library");
+            let embedded = embedded::EmbeddedServer::for_tests(library).await;
+            embedded.install_local_window_registry_for_tests();
+            let term_url = embedded
+                .open_terminal()
+                .await
+                .expect("open shared /terminal tenant");
+            assert!(state.embedded.set(embedded).is_ok());
+
+            // Speak a minimal tmux 3.8 control-mode handshake with one window
+            // @1, then stay silent so subsequent new-window commands remain
+            // pending until the 256-slot client queue saturates.
+            let fake_tmux_cmd = concat!(
+                "stty raw -echo; trap '' INT; ",
+                "printf '\\033P1000p%%begin 1 1 0\\r\\n%%end 1 1 0\\r\\n%%sessions-changed\\r\\n%%session-changed $0 main\\r\\n'; ",
+                "IFS= read -r _; ",
+                "IFS= read -r _; ",
+                "printf '%%begin 2 2 1\\r\\n%%error 2 2 1\\r\\n%%begin 2 3 1\\r\\n3.8\\r\\n%%end 2 3 1\\r\\n'; ",
+                "n=4; ",
+                "while IFS= read -r line; do ",
+                "case \"$line\" in ",
+                "list-windows*) printf '%%begin 2 %d 1\\r\\n@1 b25d,80x24,0,0,0 b25d,80x24,0,0,0 * shell\\r\\n%%end 2 %d 1\\r\\n' \"$n\" \"$n\"; break ;; ",
+                "*) printf '%%begin 2 %d 1\\r\\n%%end 2 %d 1\\r\\n' \"$n\" \"$n\" ;; ",
+                "esac; ",
+                "n=$((n+1)); ",
+                "done; ",
+                "sleep 30"
+            );
+            let embedded_ref = state.embedded().expect("embedded");
+            embedded_ref
+                .spawn_terminal_command_for_tests(&term_url, None, fake_tmux_cmd)
+                .await;
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let (conn_id, minted_win_id) = loop {
+                let conns = embedded_ref.tmux_connections();
+                let records = embedded_ref.assemble_window_records();
+                if let (Some(conn), Some(win)) = (
+                    conns.first(),
+                    records
+                        .iter()
+                        .find(|r| r.tmux.as_ref().is_some_and(|m| !m.control)),
+                ) {
+                    break (conn.connection.clone(), win.window_id.clone());
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for local fake tmux connection and minted window; conns={conns:?}; out={:?}",
+                    embedded_ref.read_control_terminal_output("/terminal")
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
+
+            // Saturate all remaining slots in the 256-slot pending queue with
+            // unanswered NewWindow requests.
+            let mut accepted = 0usize;
+            for _ in 0..300 {
+                match embedded_ref.try_tmux_request(&conn_id, chan_server::TmuxRequest::NewWindow) {
+                    Ok(()) => accepted += 1,
+                    Err(chan_server::TmuxRequestError::TooManyPending) => break,
+                    Err(other) => panic!("unexpected tmux error while filling queue: {other}"),
+                }
+            }
+            assert!(
+                accepted > 0 && accepted <= 256,
+                "expected to fill up to 256 pending slots, filled {accepted}"
+            );
+
+            let label = format!("local::{minted_win_id}");
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.install_clean_page_responders();
+            driver.add_registered_window(&label, "Tmux Local", "doc-local-tmux");
+
+            let res = detach_tmux_connection(&driver, &state, "local", &conn_id, None, None).await;
+            assert!(
+                matches!(&res, Err(msg) if msg.contains("tmux command queue is full")),
+                "saturated local detach must fail with queue-full error, got {res:?}"
+            );
+            assert_eq!(
+                driver.restored_labels(),
+                vec![label],
+                "frozen local tmux page must be restored when local Detach hits TooManyPending"
+            );
+            assert!(!state.close_preflight.claims.has_non_quit_claim());
+
+            // Unsaturated control: a second local fake tmux connection accepts
+            // Detach cleanly with no page restoration.
+            embedded_ref
+                .spawn_terminal_command_for_tests(&term_url, None, fake_tmux_cmd)
+                .await;
+            let deadline_ok = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let (ok_conn_id, ok_win_id) = loop {
+                let conns = embedded_ref.tmux_connections();
+                let records = embedded_ref.assemble_window_records();
+                if let Some(conn) = conns.iter().find(|c| c.connection != conn_id) {
+                    if let Some(win) = records.iter().find(|r| {
+                        r.tmux
+                            .as_ref()
+                            .is_some_and(|m| !m.control && m.connection == conn.connection)
+                    }) {
+                        break (conn.connection.clone(), win.window_id.clone());
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline_ok,
+                    "timed out waiting for unsaturated local fake tmux connection"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
+            let ok_label = format!("local::{ok_win_id}");
+            let driver_ok = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver_ok.install_clean_page_responders();
+            driver_ok.add_registered_window(&ok_label, "Tmux Ok", "doc-ok-tmux");
+
+            let ok_res =
+                detach_tmux_connection(&driver_ok, &state, "local", &ok_conn_id, None, None).await;
+            assert_eq!(ok_res, Ok(close_preflight::TmuxDetachOutcome::Detached));
+            assert!(driver_ok.restored_labels().is_empty());
+            assert!(!state.close_preflight.claims.has_non_quit_claim());
+
+            embedded_ref
+                .shutdown_all()
+                .await
+                .expect("shutdown embedded");
+        }
+
+        #[tokio::test]
         async fn gateway_disconnect_recomputes_membership_across_prompt_barriers_and_zero_target() {
             use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
 
@@ -24562,6 +24831,202 @@ mod tests {
                     .control_tenant_prefix(&ct_label)
                     .as_deref(),
                 Some(prefix_new.as_str())
+            );
+
+            state
+                .embedded()
+                .expect("embedded")
+                .shutdown_all()
+                .await
+                .expect("shutdown embedded");
+        }
+
+        #[tokio::test]
+        async fn queued_control_close_refuses_pre_dequeue_tenant_swap_and_preserves_post_reply_reconnect(
+        ) {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            if !embedded::in_own_chan_home(
+                "tests::close_preflight_integration::queued_control_close_refuses_pre_dequeue_tenant_swap_and_preserves_post_reply_reconnect",
+            ) {
+                return;
+            }
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let library = chan_workspace::Library::open_at(
+                chan_workspace::paths::config_dir().join("config.toml"),
+            )
+            .expect("library");
+            let embedded = embedded::EmbeddedServer::for_tests(library).await;
+            embedded.install_local_window_registry_for_tests();
+            let (_, prefix_1) = embedded
+                .open_terminal_with_command("true".into())
+                .await
+                .expect("mount /control-1");
+            let (_, prefix_2) = embedded
+                .open_terminal_with_command("true".into())
+                .await
+                .expect("mount /control-2");
+            let (_, prefix_3) = embedded
+                .open_terminal_with_command("true".into())
+                .await
+                .expect("mount /control-3");
+
+            let ds_id = "ds-ctrl-swap";
+            let ct_label = serve::control_terminal_label(ds_id);
+            embedded
+                .mint_control_window(ct_label.clone(), "lib-ctrl-swap".into(), prefix_1.clone())
+                .expect("mint /control-1");
+            assert!(state.embedded.set(embedded).is_ok());
+
+            // Simulate a queued close that captured `Exact(prefix_1)`, while
+            // a replacement `/control-2` arrives BEFORE desktop dequeues it.
+            state
+                .embedded()
+                .expect("embedded")
+                .mint_control_window(ct_label.clone(), "lib-ctrl-swap".into(), prefix_2.clone())
+                .expect("swap to /control-2 before dequeue");
+            state
+                .devservers
+                .set(ds_id.into(), mock_devserver_conn(9992, "box-ctrl-swap"));
+            state.control_terminal_runs.lock().unwrap().insert(
+                ds_id.into(),
+                ControlTerminalRun {
+                    generation: 2,
+                    prefix: prefix_2.clone(),
+                    script_based: true,
+                },
+            );
+
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.install_clean_page_responders();
+            driver.add_registered_window(&ct_label, "Control Swap", "doc-ctrl-swap");
+            driver.add_registered_window("local::other", "Other", "doc-other");
+
+            // Case 1: connected pre-dequeue swap (`Exact(prefix_1)` against live `prefix_2`).
+            let (tx1, rx1) = tokio::sync::oneshot::channel();
+            window_ops::close_window_with_expected_tenant(
+                driver.clone(),
+                Arc::clone(&state),
+                ct_label.clone(),
+                chan_server::CloseOpPolicy::InteractiveCheckTerminals,
+                chan_server::ExpectedControlTenant::Exact(prefix_1.clone()),
+                tx1,
+            )
+            .await;
+            let res1 = rx1.await.expect("case 1 reply");
+            assert!(
+                matches!(&res1, Err(msg) if msg.contains("was replaced before removal")),
+                "pre-dequeue swap must be refused before admission: {res1:?}"
+            );
+            assert!(driver.has_window(&ct_label));
+            assert!(state.devservers.is_connected(ds_id));
+            assert_eq!(
+                state
+                    .embedded()
+                    .expect("embedded")
+                    .control_tenant_prefix(&ct_label)
+                    .as_deref(),
+                Some(prefix_2.as_str())
+            );
+            assert_eq!(
+                state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .get(ds_id)
+                    .map(|r| (r.generation, r.prefix.clone())),
+                Some((2, prefix_2.clone()))
+            );
+
+            // Case 2: disconnected pre-dequeue `Absent` against live `prefix_2`.
+            state.devservers.remove(ds_id);
+            let (tx2, rx2) = tokio::sync::oneshot::channel();
+            window_ops::close_window_with_expected_tenant(
+                driver.clone(),
+                Arc::clone(&state),
+                ct_label.clone(),
+                chan_server::CloseOpPolicy::InteractiveCheckTerminals,
+                chan_server::ExpectedControlTenant::Absent,
+                tx2,
+            )
+            .await;
+            let res2 = rx2.await.expect("case 2 reply");
+            assert!(
+                matches!(&res2, Err(msg) if msg.contains("was replaced before removal")),
+                "Absent precondition against live replacement must be refused: {res2:?}"
+            );
+            assert!(driver.has_window(&ct_label));
+            assert_eq!(
+                state
+                    .embedded()
+                    .expect("embedded")
+                    .control_tenant_prefix(&ct_label)
+                    .as_deref(),
+                Some(prefix_2.as_str())
+            );
+
+            // Case 3: matching `Exact(prefix_2)` removes cleanly and returns
+            // `CloseOutcome::Removed`; a subsequent reconnect minting `prefix_3`
+            // survives any late stale close carrying `Exact(prefix_2)`.
+            let (tx3, rx3) = tokio::sync::oneshot::channel();
+            window_ops::close_window_with_expected_tenant(
+                driver.clone(),
+                Arc::clone(&state),
+                ct_label.clone(),
+                chan_server::CloseOpPolicy::InteractiveAllowTerminals,
+                chan_server::ExpectedControlTenant::Exact(prefix_2.clone()),
+                tx3,
+            )
+            .await;
+            let res3 = rx3.await.expect("case 3 reply");
+            assert_eq!(res3, Ok(chan_server::CloseOutcome::Removed));
+            assert!(!driver.has_window(&ct_label));
+            assert!(state
+                .embedded()
+                .expect("embedded")
+                .control_tenant_prefix(&ct_label)
+                .is_none());
+
+            // Immediate post-reply reconnect mints `prefix_3`.
+            state
+                .embedded()
+                .expect("embedded")
+                .mint_control_window(ct_label.clone(), "lib-ctrl-swap".into(), prefix_3.clone())
+                .expect("mint /control-3 after reply");
+            state.control_terminal_runs.lock().unwrap().insert(
+                ds_id.into(),
+                ControlTerminalRun {
+                    generation: 3,
+                    prefix: prefix_3.clone(),
+                    script_based: true,
+                },
+            );
+            driver.add_registered_window(&ct_label, "Control Swap v3", "doc-ctrl-swap-v3");
+
+            let (tx4, rx4) = tokio::sync::oneshot::channel();
+            window_ops::close_window_with_expected_tenant(
+                driver.clone(),
+                Arc::clone(&state),
+                ct_label.clone(),
+                chan_server::CloseOpPolicy::ForceDrainOnly,
+                chan_server::ExpectedControlTenant::Exact(prefix_2),
+                tx4,
+            )
+            .await;
+            let res4 = rx4.await.expect("case 4 reply");
+            assert!(
+                matches!(&res4, Err(msg) if msg.contains("was replaced before removal")),
+                "late close targeting old prefix_2 must refuse and keep prefix_3: {res4:?}"
+            );
+            assert!(driver.has_window(&ct_label));
+            assert_eq!(
+                state
+                    .embedded()
+                    .expect("embedded")
+                    .control_tenant_prefix(&ct_label)
+                    .as_deref(),
+                Some(prefix_3.as_str())
             );
 
             state

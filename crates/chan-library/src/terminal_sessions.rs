@@ -91,6 +91,26 @@ use terminal_program::{Foreground, TerminalProgram};
 pub use tmux_connection::{TmuxConnectionStatus, TmuxOrigin, TmuxSessionStatus, TmuxWindowStatus};
 pub use tmux_gate::{TmuxAnswer, TmuxConsentSnapshot, TmuxQuestion, TmuxRequest, TmuxResizeAxis};
 
+/// Why a tmux control-mode request was not dispatched to tmux.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TmuxRequestError {
+    /// No live tmux control-mode connection matched the target session or
+    /// connection id.
+    #[error("tmux connection not found")]
+    NotFound,
+    /// The tmux client's pending command queue is full, so the command was not
+    /// submitted.
+    #[error("tmux command queue is full; try again once pending commands finish")]
+    TooManyPending,
+    /// The tmux client refused the command arguments.
+    #[error("tmux command refused: {0}")]
+    BadArgument(String),
+    /// The tmux control stream or PTY input sink failed before accepting the
+    /// command.
+    #[error("tmux control stream closed: {0}")]
+    Closed(String),
+}
+
 const BROADCAST_CAP: usize = 1024;
 
 /// The most one PTY read takes. Each read is one ring push and, while the
@@ -2582,18 +2602,23 @@ impl Registry {
         for work in work {
             match work {
                 tmux_connection::TmuxWork::AddPane { spec, sink } => {
+                    let connection = spec.pane.connection;
+                    if session.tmux_connection_id() != Some(connection) {
+                        continue;
+                    }
                     let pane = spec.pane.pane;
                     let done = match self.add_tmux_pane(spec, sink) {
                         Ok(added) => tmux_connection::WorkDone::PaneAdded {
+                            connection,
                             pane,
                             session: added,
                         },
                         Err(CreateError::Closed) => {
-                            tmux_connection::WorkDone::PaneWindowClosed { pane }
+                            tmux_connection::WorkDone::PaneWindowClosed { connection, pane }
                         }
                         Err(error) => {
                             tracing::warn!(pane = %pane, ?error, "no session for a tmux pane");
-                            tmux_connection::WorkDone::PaneRefused { pane }
+                            tmux_connection::WorkDone::PaneRefused { connection, pane }
                         }
                     };
                     session.tmux_work_done(done);
@@ -2632,13 +2657,25 @@ impl Registry {
                     session: pane_session,
                     window_id,
                 } => {
+                    if pane_session.tmux_pane.is_some_and(|pane_ref| {
+                        session.tmux_connection_id() != Some(pane_ref.connection)
+                    }) {
+                        self.retire_tmux_pane_mirror(&pane_session);
+                        continue;
+                    }
                     if !self.bind_tmux_pane_window(&pane_session, &window_id) {
                         if let Some(pane_ref) = pane_session.tmux_pane {
                             session.tmux_work_done(tmux_connection::WorkDone::PaneWindowClosed {
+                                connection: pane_ref.connection,
                                 pane: pane_ref.pane,
                             });
                         }
                     }
+                }
+                tmux_connection::TmuxWork::RetirePane {
+                    session: pane_session,
+                } => {
+                    self.retire_tmux_pane_mirror(&pane_session);
                 }
                 tmux_connection::TmuxWork::ResolveWindow { window_id } => {
                     self.resolve_pending_tmux_window(&window_id);
@@ -2648,7 +2685,14 @@ impl Registry {
                         hook.label(&window_id, &label);
                     }
                 }
-                tmux_connection::TmuxWork::MintWindow { key, title } => {
+                tmux_connection::TmuxWork::MintWindow {
+                    connection,
+                    key,
+                    title,
+                } => {
+                    if session.tmux_connection_id() != Some(connection) {
+                        continue;
+                    }
                     let hook = self.tmux_window_hook();
                     let window_id = if let Some(hook) = hook.as_ref() {
                         let _lifecycle = self
@@ -2666,14 +2710,27 @@ impl Registry {
                     } else {
                         None
                     };
-                    if let (Some(hook), Some(_)) = (hook.as_ref(), window_id.as_ref()) {
-                        // The connection has a window of its own now: the
-                        // window the control tab came from may let it go.
-                        self.flush_tmux_release(session, hook.as_ref());
-                    }
-                    session
-                        .tmux_work_done(tmux_connection::WorkDone::WindowMinted { key, window_id });
+                    session.tmux_work_done(tmux_connection::WorkDone::WindowMinted {
+                        connection,
+                        key,
+                        window_id: window_id.clone(),
+                    });
                     self.drain_tmux_pane_window_binds(session);
+                    if let Some(window_id) = window_id.as_deref() {
+                        if session.take_tmux_window_removal(window_id) {
+                            // The connection ended, changed, or dropped the tmux
+                            // window while minting was in flight; roll back both
+                            // the pending reservation and the minted row at once.
+                            self.resolve_pending_tmux_window(window_id);
+                            if let Some(hook) = hook.as_ref() {
+                                hook.remove(window_id);
+                            }
+                        } else if let Some(hook) = hook.as_ref() {
+                            // The connection has a window of its own now: the
+                            // window the control tab came from may let it go.
+                            self.flush_tmux_release(session, hook.as_ref());
+                        }
+                    }
                 }
                 tmux_connection::TmuxWork::RemoveWindow { window_id } => {
                     self.resolve_pending_tmux_window(&window_id);
@@ -2750,6 +2807,7 @@ impl Registry {
             if !self.bind_tmux_pane_window(&pane_session, &window_id) {
                 if let Some(pane_ref) = pane_session.tmux_pane {
                     control.tmux_work_done(tmux_connection::WorkDone::PaneWindowClosed {
+                        connection: pane_ref.connection,
                         pane: pane_ref.pane,
                     });
                 }
@@ -2758,6 +2816,29 @@ impl Registry {
         for window_id in control.take_tmux_window_resolutions() {
             self.resolve_pending_tmux_window(&window_id);
         }
+        for pane_session in control.take_tmux_pane_retirements() {
+            self.retire_tmux_pane_mirror(&pane_session);
+        }
+    }
+
+    /// Remove and retire a stale tmux pane mirror session without killing the
+    /// real tmux pane.
+    fn retire_tmux_pane_mirror(&self, pane_session: &Arc<Session>) {
+        {
+            let _lifecycle = self
+                .window_lifecycle
+                .lock()
+                .expect("terminal window lifecycle poisoned");
+            let mut sessions = self.sessions.lock().expect("terminal registry poisoned");
+            if sessions
+                .get(&pane_session.id)
+                .is_some_and(|current| Arc::ptr_eq(current, pane_session))
+            {
+                sessions.remove(&pane_session.id);
+            }
+        }
+        pane_session.retire_without_kill(CloseReason::Shutdown);
+        self.notify_roster_change();
     }
 
     /// Clear `window_id` from `pending_tmux_windows` under `window_lifecycle`.
@@ -2868,11 +2949,11 @@ impl Registry {
         }
     }
 
-    /// A client's request of the tmux connection session `id` belongs to: a
-    /// pane session's goes to the control session that holds its connection,
-    /// a control session's to its own gate. `false` when `id` names no
-    /// session, or a pane whose connection is gone, and nothing was asked.
-    pub fn tmux_request(&self, id: &str, request: TmuxRequest) -> bool {
+    /// A client's request of the tmux connection session `id` belongs to,
+    /// returning a typed [`TmuxRequestError`] when the session is absent, the
+    /// connection is not live, the tmux command queue is full, or delivery
+    /// fails.
+    pub fn try_tmux_request(&self, id: &str, request: TmuxRequest) -> Result<(), TmuxRequestError> {
         let session = self
             .sessions
             .lock()
@@ -2881,22 +2962,30 @@ impl Registry {
             .cloned();
         let Some(session) = session else {
             tracing::debug!(id, ?request, "tmux request for an unknown session");
-            return false;
+            return Err(TmuxRequestError::NotFound);
         };
         tracing::debug!(id, ?request, pane = ?session.tmux_pane, "tmux request");
         match session.tmux_pane {
-            Some(pane) => self.tmux_request_for(&pane, request),
-            None => {
-                session.tmux_request(request);
-                true
-            }
+            Some(pane) => self.try_tmux_request_for(&pane, request),
+            None => session.try_tmux_request(request),
         }
     }
 
+    /// A client's request of the tmux connection session `id` belongs to: a
+    /// pane session's goes to the control session that holds its connection,
+    /// a control session's to its own gate. `false` when `id` names no live
+    /// connection or submission is refused.
+    pub fn tmux_request(&self, id: &str, request: TmuxRequest) -> bool {
+        self.try_tmux_request(id, request).is_ok()
+    }
+
     /// Hand a pane session's request of its tmux connection to the control
-    /// session that holds the connection. `false` when the connection is
-    /// gone, and nothing was asked.
-    pub fn tmux_request_for(&self, pane: &TmuxPaneRef, request: TmuxRequest) -> bool {
+    /// session that holds the connection, propagating submission refusal.
+    pub fn try_tmux_request_for(
+        &self,
+        pane: &TmuxPaneRef,
+        request: TmuxRequest,
+    ) -> Result<(), TmuxRequestError> {
         let control = self
             .tmux_controls
             .lock()
@@ -2904,12 +2993,16 @@ impl Registry {
             .get(&pane.connection)
             .and_then(Weak::upgrade);
         match control {
-            Some(control) => {
-                control.tmux_request(request);
-                true
-            }
-            None => false,
+            Some(control) => control.try_tmux_request(request),
+            None => Err(TmuxRequestError::NotFound),
         }
+    }
+
+    /// Hand a pane session's request of its tmux connection to the control
+    /// session that holds the connection. `false` when the connection is
+    /// gone or submission is refused.
+    pub fn tmux_request_for(&self, pane: &TmuxPaneRef, request: TmuxRequest) -> bool {
+        self.try_tmux_request_for(pane, request).is_ok()
     }
 
     /// Resolve a terminal session id (either a tmux pane session or a live
@@ -3833,6 +3926,151 @@ impl Registry {
         let (sink, _commands) = std::sync::mpsc::channel();
         self.add_tmux_pane(spec, sink)
             .map(|session| session.attach(None))
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn connect_tmux_control_for_test(
+        &self,
+        id: &str,
+    ) -> (String, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let (command_tx, command_rx) = std::sync::mpsc::channel();
+        let (output_tx, _) = broadcast::channel(BROADCAST_CAP);
+        let (write_queue, last_deliver_at, awaiting_gen) = fresh_queue_state();
+        let size = PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        let session = Arc::new(Session {
+            id: id.to_string(),
+            live_metadata: Mutex::new(LiveTerminalMetadata {
+                name: None,
+                group: DEFAULT_TERMINAL_GROUP.to_string(),
+            }),
+            spawn_name: None,
+            spawn_group: Some(DEFAULT_TERMINAL_GROUP.to_string()),
+            window_id: Mutex::new(None),
+            pane_id: Mutex::new(None),
+            side: Mutex::new(None),
+            tab_id: Mutex::new(None),
+            generation: 0,
+            workspace_root: PathBuf::from("/"),
+            spawn_opts: CreateOptions {
+                size,
+                tab_name: None,
+                tab_group: None,
+                window_id: None,
+                mcp_env: true,
+                cwd: None,
+                command: None,
+                profile: None,
+                env: BTreeMap::new(),
+            },
+            exec_argv: None,
+            tmux_pane: None,
+            tmux_name: Mutex::new(None),
+            tmux_control_window: Mutex::new(None),
+            child_pid: None,
+            #[cfg(target_os = "linux")]
+            child_start_time: None,
+            #[cfg(unix)]
+            master_fd: None,
+            command_tx: CommandSink::Pty(command_tx),
+            output_tx,
+            lifecycle_tx: watch::channel(None).0,
+            pacing: Pacing::new(1 << 16, 0),
+            output: Mutex::new(SessionOutput::new(RingBuffer::new(1 << 16), true)),
+            program_refresh: OnceLock::new(),
+            last_activity: AtomicI64::new(now_unix_secs() as i64),
+            last_output_at: AtomicI64::new(now_unix_millis()),
+            visible_scan: Mutex::new(VisibleScan::default()),
+            tmux: Mutex::new(tmux_gate::TmuxGate::new(
+                TerminalTmuxConfig {
+                    enabled: true,
+                    trust: Vec::new(),
+                },
+                10,
+            )),
+            #[cfg(unix)]
+            tmux_foreground_group: std::sync::atomic::AtomicU32::new(0),
+            tmux_work: Mutex::new(VecDeque::new()),
+            #[cfg(test)]
+            tmux_foreground: Mutex::new(None),
+            write_queue,
+            last_deliver_at,
+            awaiting_gen,
+            attach_count: AtomicUsize::new(0),
+            detached_at: AtomicI64::new(now_unix_secs() as i64),
+            winsize: Mutex::new(size),
+            requested_size: Mutex::new(RequestedSize {
+                size,
+                client_sized: false,
+            }),
+            focus_epoch: AtomicU64::new(0),
+            bytes_since_focus: AtomicU64::new(0),
+            in_alt_screen: AtomicBool::new(false),
+            output_tail: Mutex::new(OpenSequence::None),
+            private_modes: Mutex::new(BTreeSet::new()),
+            dsr_query_at: AtomicI64::new(0),
+            reply_forwarded_at: AtomicI64::new(0),
+            dsr_tail: Mutex::new(Vec::new()),
+            broadcast: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            fdstore_parked: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            lossy_restore: None,
+            reader_stop: ReaderStop::default(),
+            #[cfg(target_os = "linux")]
+            reader_wake: Arc::new(ReaderWake::new()),
+            exit: Mutex::new(None),
+            ended: ChildEnded::default(),
+        });
+        {
+            let mut sessions = self.sessions.lock().expect("terminal registry poisoned");
+            sessions.insert(session.id.clone(), Arc::clone(&session));
+        }
+        let drain_writes = |rx: &std::sync::mpsc::Receiver<PtyCommand>| -> usize {
+            let mut count = 0;
+            while let Ok(cmd) = rx.try_recv() {
+                if matches!(cmd, PtyCommand::Input(_)) {
+                    count += 1;
+                }
+            }
+            count
+        };
+        session.record_output(
+            b"\x1bP1000p%begin 1 1 0\r\n%end 1 1 0\r\n%sessions-changed\r\n%session-changed $0 main\r\n",
+        );
+        session.answer_tmux(TmuxAnswer::Allow);
+        let _ = drain_writes(&command_rx);
+        session.record_output(
+            b"%begin 2 2 1\r\n%error 2 2 1\r\n%begin 2 3 1\r\n3.8\r\n%end 2 3 1\r\n",
+        );
+        let startup_cmds = drain_writes(&command_rx);
+        self.perform_tmux_work(&session);
+        let start_ok: String = (0..startup_cmds)
+            .map(|i| format!("%begin 2 {n} 1\r\n%end 2 {n} 1\r\n", n = 4 + i))
+            .collect();
+        session.record_output(start_ok.as_bytes());
+        self.perform_tmux_work(&session);
+        let _ = drain_writes(&command_rx);
+
+        let (bytes_tx, bytes_rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("chan-tmux-test-sink".into())
+            .spawn(move || {
+                while let Ok(cmd) = command_rx.recv() {
+                    if let PtyCommand::Input(bytes) = cmd {
+                        if bytes_tx.send(bytes).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        (session.id.clone(), bytes_rx)
     }
 
     #[cfg(test)]
@@ -8544,14 +8782,35 @@ impl Session {
         self.perform_tmux_actions(actions);
     }
 
-    /// A client's request of the live connection.
-    fn tmux_request(&self, request: TmuxRequest) {
-        let actions = self
+    /// A client's request of the live connection, reporting submission refusal.
+    fn try_tmux_request(&self, request: TmuxRequest) -> Result<(), TmuxRequestError> {
+        let (actions, result) = self
             .tmux
             .lock()
             .expect("terminal tmux gate poisoned")
-            .request(request, std::time::Instant::now());
-        self.perform_tmux_actions(actions);
+            .try_request(request, std::time::Instant::now());
+        let delivered = self.perform_tmux_actions(actions);
+        result?;
+        if !delivered {
+            return Err(TmuxRequestError::Closed(
+                "terminal input channel is closed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A client's request of the live connection.
+    fn tmux_request(&self, request: TmuxRequest) {
+        let _ = self.try_tmux_request(request);
+    }
+
+    /// The active tmux connection generation id, if control mode is currently
+    /// connected.
+    fn tmux_connection_id(&self) -> Option<TmuxConnectionId> {
+        self.tmux
+            .lock()
+            .expect("terminal tmux gate poisoned")
+            .active_connection_id()
     }
 
     /// The gate's deadlines, from the registry's drainer.
@@ -8586,12 +8845,16 @@ impl Session {
     }
 
     /// Writes go to the PTY through its controller, as a client's input
-    /// does; a notice is chan's own line in the terminal.
-    fn perform_tmux_actions(&self, actions: Vec<tmux_gate::Action>) {
+    /// does; a notice is chan's own line in the terminal. Returns `false` if
+    /// any write failed because the underlying input channel is closed.
+    fn perform_tmux_actions(&self, actions: Vec<tmux_gate::Action>) -> bool {
+        let mut writes_ok = true;
         for action in actions {
             match action {
                 tmux_gate::Action::Write(bytes) => {
-                    self.command_tx.send(PtyCommand::Input(bytes));
+                    if !self.command_tx.try_send(PtyCommand::Input(bytes)) {
+                        writes_ok = false;
+                    }
                 }
                 tmux_gate::Action::Notice(text) => {
                     self.record_plain_output(format!("\r\n[chan] {text}\r\n").as_bytes());
@@ -8611,6 +8874,7 @@ impl Session {
                 }
             }
         }
+        writes_ok
     }
 
     /// The connection's work queued since the last drain.
@@ -8656,6 +8920,42 @@ impl Session {
         }
         *queue = remaining;
         resolved
+    }
+
+    /// Drain only pending `RetirePane` items, preserving other queued work in
+    /// order for the next drainer pass.
+    fn take_tmux_pane_retirements(&self) -> Vec<Arc<Session>> {
+        let mut queue = self.tmux_work.lock().expect("terminal tmux work poisoned");
+        let mut retired = Vec::new();
+        let mut remaining = VecDeque::with_capacity(queue.len());
+        while let Some(item) = queue.pop_front() {
+            match item {
+                tmux_connection::TmuxWork::RetirePane { session } => retired.push(session),
+                other => remaining.push_back(other),
+            }
+        }
+        *queue = remaining;
+        retired
+    }
+
+    /// Pop a queued `RemoveWindow` matching `window_id`, if present, leaving
+    /// all other queued work in order.
+    fn take_tmux_window_removal(&self, target_window_id: &str) -> bool {
+        let mut queue = self.tmux_work.lock().expect("terminal tmux work poisoned");
+        let mut matched = false;
+        let mut remaining = VecDeque::with_capacity(queue.len());
+        while let Some(item) = queue.pop_front() {
+            match item {
+                tmux_connection::TmuxWork::RemoveWindow { window_id }
+                    if !matched && window_id == target_window_id =>
+                {
+                    matched = true;
+                }
+                other => remaining.push_back(other),
+            }
+        }
+        *queue = remaining;
+        matched
     }
 
     /// The registry answered a piece of the connection's work.
@@ -9280,13 +9580,15 @@ impl CommandSink {
     /// Deliver `command`. A sink whose reader is gone drops it, as a
     /// controller that has returned does.
     fn send(&self, command: PtyCommand) {
+        let _ = self.try_send(command);
+    }
+
+    /// Deliver `command`, reporting whether the underlying receiver accepted
+    /// it.
+    fn try_send(&self, command: PtyCommand) -> bool {
         match self {
-            CommandSink::Pty(tx) => {
-                let _ = tx.send(command);
-            }
-            CommandSink::TmuxPane { pane, tx } => {
-                let _ = tx.send((*pane, command));
-            }
+            CommandSink::Pty(tx) => tx.send(command).is_ok(),
+            CommandSink::TmuxPane { pane, tx } => tx.send((*pane, command)).is_ok(),
         }
     }
 }
@@ -9356,16 +9658,19 @@ impl std::fmt::Debug for dyn TmuxWindowHook {
 pub struct TmuxControl(Weak<Session>);
 
 impl TmuxControl {
-    /// A client's request of the connection. `false` when the control
-    /// session is gone, and nothing was asked.
-    pub fn request(&self, request: TmuxRequest) -> bool {
+    /// A client's request of the connection, propagating connection absence or
+    /// submission refusal.
+    pub fn try_request(&self, request: TmuxRequest) -> Result<(), TmuxRequestError> {
         match self.0.upgrade() {
-            Some(session) => {
-                session.tmux_request(request);
-                true
-            }
-            None => false,
+            Some(session) => session.try_tmux_request(request),
+            None => Err(TmuxRequestError::NotFound),
         }
+    }
+
+    /// A client's request of the connection. `false` when the control
+    /// session is gone or submission was refused.
+    pub fn request(&self, request: TmuxRequest) -> bool {
+        self.try_request(request).is_ok()
     }
 
     /// A handle on a session that is gone, for a host test of the stores
@@ -14493,6 +14798,191 @@ mod tests {
         );
 
         registry.close_all(CloseReason::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn tmux_mint_window_dropped_and_rolled_back_on_exit_before_drain() {
+        // Case 1: %window-add @1 and %exit arrive in the same input before the
+        // work queue drains. Draining twice leaves zero pending reservations,
+        // zero non-control tmux rows, and emits no kill-pane.
+        {
+            let (host, registry, control, commands, _cfg, _store) = setup_host_tmux_rig().await;
+            control.record_output(b"%begin 2 9 1\r\n%end 2 9 1\r\n");
+            registry.perform_tmux_work(&control);
+            while commands.try_recv().is_ok() {}
+
+            control.record_output(b"%window-add @1\r\n%exit\r\n");
+            registry.perform_tmux_work(&control);
+            registry.perform_tmux_work(&control);
+
+            assert!(
+                registry.pending_tmux_windows.lock().unwrap().is_empty(),
+                "no pending tmux window reservation may survive exit before drain"
+            );
+            let stray_rows: Vec<_> = host
+                .assemble_window_records()
+                .into_iter()
+                .filter(|row| !row.control && row.tmux.is_some())
+                .collect();
+            assert!(
+                stray_rows.is_empty(),
+                "no non-control tmux window row may survive exit before drain: {stray_rows:?}"
+            );
+            let mut sent = Vec::new();
+            while let Ok(cmd) = commands.try_recv() {
+                if let PtyCommand::Input(bytes) = cmd {
+                    sent.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+            }
+            assert!(
+                !sent.iter().any(|line| line.contains("kill-pane")),
+                "exit rollback must not emit kill-pane: {sent:?}"
+            );
+            registry.close_all(CloseReason::Shutdown);
+        }
+
+        // Case 2: connection exits after MintWindow has already minted a row
+        // and recorded its pending mark, before WorkDone::WindowMinted reaches
+        // the gate. Rollback clears both the pending mark and the minted row
+        // without killing any pane.
+        {
+            let (host, registry, control, commands, _cfg, _store) = setup_host_tmux_rig().await;
+            control.record_output(b"%begin 2 9 1\r\n%end 2 9 1\r\n");
+            registry.perform_tmux_work(&control);
+            while commands.try_recv().is_ok() {}
+
+            let conn_id = control.tmux_connection_id().expect("connected");
+            let hook = registry.tmux_window_hook().expect("tmux window hook");
+            let minted = {
+                let _lifecycle = registry.window_lifecycle.lock().unwrap();
+                let wid = hook.mint(&control.id, "tmux @2").expect("minted row");
+                registry
+                    .pending_tmux_windows
+                    .lock()
+                    .unwrap()
+                    .insert(wid.clone());
+                wid
+            };
+            assert!(registry
+                .pending_tmux_windows
+                .lock()
+                .unwrap()
+                .contains(&minted));
+
+            // Connection exits before WindowMinted completion lands.
+            control.record_output(b"%exit\r\n");
+            control.tmux_work_done(tmux_connection::WorkDone::WindowMinted {
+                connection: conn_id,
+                key: chan_tmux::WindowId(2),
+                window_id: Some(minted.clone()),
+            });
+            registry.perform_tmux_work(&control);
+            registry.perform_tmux_work(&control);
+
+            assert!(
+                registry.pending_tmux_windows.lock().unwrap().is_empty(),
+                "rollback must clear pending_tmux_windows for {minted}"
+            );
+            assert!(
+                host.assemble_window_records()
+                    .into_iter()
+                    .all(|row| row.window_id != minted),
+                "rollback must remove minted stray tmux row {minted}"
+            );
+            let mut sent = Vec::new();
+            while let Ok(cmd) = commands.try_recv() {
+                if let PtyCommand::Input(bytes) = cmd {
+                    sent.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+            }
+            assert!(
+                !sent.iter().any(|line| line.contains("kill-pane")),
+                "late WindowMinted rollback must not emit kill-pane: {sent:?}"
+            );
+            registry.close_all(CloseReason::Shutdown);
+        }
+    }
+
+    #[tokio::test]
+    async fn tmux_detach_propagates_too_many_pending_refusal_and_succeeds_when_unsaturated() {
+        // Case 1: fill the 256-slot pending queue with unanswered NewWindow
+        // requests; Detach must fail with TooManyPending through Registry,
+        // TmuxControl, and WorkspaceHost, emitting no detach-client.
+        {
+            let (host, registry, control, commands, _cfg, _store) = setup_host_tmux_rig().await;
+            control.record_output(b"%begin 2 9 1\r\n%end 2 9 1\r\n");
+            registry.perform_tmux_work(&control);
+            while commands.try_recv().is_ok() {}
+
+            for i in 0..256 {
+                assert_eq!(
+                    host.try_tmux_request(&control.id, TmuxRequest::NewWindow),
+                    Ok(()),
+                    "NewWindow #{i} should fit in the pending command queue"
+                );
+            }
+            let mut queued_cmds = 0usize;
+            while let Ok(cmd) = commands.try_recv() {
+                if matches!(cmd, PtyCommand::Input(_)) {
+                    queued_cmds += 1;
+                }
+            }
+            assert_eq!(queued_cmds, 256);
+
+            assert_eq!(
+                registry.try_tmux_request(&control.id, TmuxRequest::Detach),
+                Err(TmuxRequestError::TooManyPending)
+            );
+            assert_eq!(
+                host.try_tmux_request(&control.id, TmuxRequest::Detach),
+                Err(TmuxRequestError::TooManyPending)
+            );
+            assert!(!host.tmux_request(&control.id, TmuxRequest::Detach));
+
+            let mut after_detach = Vec::new();
+            while let Ok(cmd) = commands.try_recv() {
+                if let PtyCommand::Input(bytes) = cmd {
+                    after_detach.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+            }
+            assert!(
+                !after_detach
+                    .iter()
+                    .any(|line| line.contains("detach-client")),
+                "saturated Detach must not emit detach-client: {after_detach:?}"
+            );
+            registry.close_all(CloseReason::Shutdown);
+        }
+
+        // Case 2: unsaturated control succeeds and emits detach-client.
+        {
+            let (host, registry, control, commands, _cfg, _store) = setup_host_tmux_rig().await;
+            control.record_output(b"%begin 2 9 1\r\n%end 2 9 1\r\n");
+            registry.perform_tmux_work(&control);
+            while commands.try_recv().is_ok() {}
+
+            assert_eq!(
+                host.try_tmux_request(&control.id, TmuxRequest::NewWindow),
+                Ok(())
+            );
+            while commands.try_recv().is_ok() {}
+
+            assert_eq!(
+                host.try_tmux_request(&control.id, TmuxRequest::Detach),
+                Ok(())
+            );
+            let mut after_detach = Vec::new();
+            while let Ok(cmd) = commands.try_recv() {
+                if let PtyCommand::Input(bytes) = cmd {
+                    after_detach.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+            }
+            assert!(
+                after_detach.iter().any(|line| line == "detach-client\n"),
+                "unsaturated Detach must emit detach-client: {after_detach:?}"
+            );
+            registry.close_all(CloseReason::Shutdown);
+        }
     }
 
     #[test]

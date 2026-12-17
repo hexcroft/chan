@@ -24,8 +24,8 @@ use crate::state::{StateAccessError, WorkspaceCell};
 use crate::terminal_sessions::Registry as TerminalRegistry;
 use crate::terminal_sessions::{AttachHandle, CreateOptions, RestartOverrides};
 use crate::{
-    DiscardPolicy, DiscardWindowOutcome, ExpectedControlTenant, ReapControlWindowOutcome,
-    WindowOwner, WindowRecord,
+    is_unmanaged_window_label, DiscardPolicy, DiscardWindowOutcome, ExpectedControlTenant,
+    ReapControlWindowOutcome, WindowOwner, WindowRecord,
 };
 
 /// Settable handle to the terminal registry. The registry is built after
@@ -2049,7 +2049,7 @@ where
         ControlRequest::WindowHide {
             id,
             cancel_on_eof: _,
-        } => handle_window_hide(desktop, unserve, id, client_eof).await,
+        } => handle_window_hide(desktop, unserve, library_id.as_deref(), id, client_eof).await,
         ControlRequest::Close {
             path,
             remove,
@@ -4278,12 +4278,51 @@ async fn delete_stale_layout_or_missing(
     }
 }
 
-/// `cs window hide`: validate the target against the host when present, then
-/// forward to the desktop bridge while honoring optional client EOF
-/// cancellation so a waiting prompt tears down when the caller disconnects.
+/// Validate a window id in standalone mode (no `WorkspaceHost` attached),
+/// returning the bare id after stripping a matching `{library_id}::` prefix.
+/// Refuses empty ids, malformed composites, composite `control-terminal-*`
+/// ids, foreign library prefixes, and unmanaged desktop labels (`about`,
+/// `main`, `terminal-exec`) in both bare and composite spellings.
+fn validate_standalone_window_id<'a>(
+    id: &'a str,
+    library_id: Option<&str>,
+) -> Result<&'a str, String> {
+    if id.is_empty() {
+        return Err("window id must not be empty".into());
+    }
+    if let Some((lib_prefix, bare)) = id.split_once("::") {
+        if lib_prefix.is_empty()
+            || bare.is_empty()
+            || bare.contains("::")
+            || bare.starts_with("control-terminal-")
+        {
+            return Err(format!("invalid window id: {id}"));
+        }
+        if is_unmanaged_window_label(bare) {
+            return Err(format!("window {id} is not a managed window"));
+        }
+        if lib_prefix != library_id.unwrap_or("local") {
+            return Err(format!(
+                "window {id} does not belong to library {lib_prefix}"
+            ));
+        }
+        Ok(bare)
+    } else {
+        if is_unmanaged_window_label(id) {
+            return Err(format!("window {id} is not a managed window"));
+        }
+        Ok(id)
+    }
+}
+
+/// `cs window hide`: validate the target against the host when present (or
+/// standalone window-id rules when unhosted), then forward to the desktop
+/// bridge while honoring optional client EOF cancellation so a waiting prompt
+/// tears down when the caller disconnects.
 async fn handle_window_hide<F>(
     desktop: &crate::desktop_window_ops::DesktopBridge,
     unserve: &UnserveScope,
+    library_id: Option<&str>,
     id: String,
     client_eof: &mut F,
 ) -> ControlResponse
@@ -4300,6 +4339,8 @@ where
                 message: err.to_string(),
             };
         }
+    } else if let Err(message) = validate_standalone_window_id(&id, library_id) {
+        return ControlResponse::Error { message };
     }
     let result = tokio::select! {
         res = desktop.dispatch(|reply| DesktopWindowOp::Hide {
@@ -4315,14 +4356,12 @@ where
     into_response(result.map(|()| format!("hid window {id}")))
 }
 
-async fn reap_control_after_close(
+async fn reap_control_headless(
     host: &Arc<dyn chan_library::HostControl>,
     id: &str,
     bare_id: &str,
     expected: ExpectedControlTenant,
     discard_policy: DiscardPolicy,
-    not_found_ok: Option<String>,
-    replaced_ok: Option<String>,
 ) -> ControlResponse {
     match host
         .reap_control_window_with_policy(bare_id, expected, discard_policy)
@@ -4334,17 +4373,11 @@ async fn reap_control_after_close(
         Ok(ReapControlWindowOutcome::HasLiveTerminals(live)) => {
             live_terminals_close_error(id, live)
         }
-        Ok(ReapControlWindowOutcome::Replaced) => match replaced_ok {
-            Some(message) => ControlResponse::Ok { message },
-            None => ControlResponse::Error {
-                message: format!("control window {id} was replaced before removal"),
-            },
+        Ok(ReapControlWindowOutcome::Replaced) => ControlResponse::Error {
+            message: format!("control window {id} was replaced before removal"),
         },
-        Ok(ReapControlWindowOutcome::NotFound) => match not_found_ok {
-            Some(message) => ControlResponse::Ok { message },
-            None => ControlResponse::Error {
-                message: format!("no window or saved layout for {id}"),
-            },
+        Ok(ReapControlWindowOutcome::NotFound) => ControlResponse::Error {
+            message: format!("no window or saved layout for {id}"),
         },
         Err(err) => ControlResponse::Error {
             message: err.to_string(),
@@ -4390,27 +4423,20 @@ where
     let bare_id = if let Some(target) = target.as_ref() {
         target.bare_id.as_str()
     } else if host.is_some() {
-        // `resolve_window_target` already validated that any `{library}::{bare}`
-        // prefix matches this host's library and carries a valid bare window id.
-        id.split_once("::").map_or(id.as_str(), |(_, bare)| bare)
-    } else if let Some((lib_prefix, bare)) = id.split_once("::") {
-        if lib_prefix.is_empty()
-            || bare.is_empty()
-            || bare.contains("::")
-            || bare.starts_with("control-terminal-")
-        {
+        // `resolve_window_target` already validated any `{library}::{bare}`
+        // prefix and rejected unmanaged labels in both bare and composite forms.
+        let bare = id.split_once("::").map_or(id.as_str(), |(_, bare)| bare);
+        if is_unmanaged_window_label(bare) {
             return ControlResponse::Error {
-                message: format!("invalid window id: {id}"),
-            };
-        }
-        if lib_prefix != library_id.unwrap_or("local") {
-            return ControlResponse::Error {
-                message: format!("window {id} does not belong to library {lib_prefix}"),
+                message: format!("window {id} is not a managed window"),
             };
         }
         bare
     } else {
-        id.as_str()
+        match validate_standalone_window_id(&id, library_id) {
+            Ok(bare) => bare,
+            Err(message) => return ControlResponse::Error { message },
+        }
     };
     let is_control = matches!(
         target.as_ref().map(|t| &t.owner),
@@ -4459,6 +4485,7 @@ where
         res = desktop.dispatch(|reply| DesktopWindowOp::Close {
             id: id.clone(),
             policy: close_policy,
+            expected_control_tenant: expected_control_tenant.clone(),
             reply,
         }) => res,
         () = &mut *client_eof => {
@@ -4470,21 +4497,10 @@ where
 
     match desktop_result {
         Ok(CloseOutcome::Removed) => {
-            if is_control {
-                if let Some(host) = host.as_ref() {
-                    let msg = format!("removed window {id}");
-                    return reap_control_after_close(
-                        host,
-                        &id,
-                        bare_id,
-                        expected_control_tenant,
-                        discard_policy,
-                        Some(msg.clone()),
-                        Some(msg),
-                    )
-                    .await;
-                }
-            } else if !is_remote {
+            // For control windows, the guarded desktop operation owns host
+            // reaping under its connection seal so a post-seal reap here can
+            // never disturb a newly minted replacement tenant.
+            if !is_control && !is_remote {
                 if let Some(host) = host.as_ref() {
                     if let Ok(DiscardWindowOutcome::HasLiveTerminals(live)) =
                         host.discard_window_with_policy(bare_id, discard_policy)
@@ -4498,20 +4514,7 @@ where
             }
         }
         Ok(CloseOutcome::Closed) => {
-            if is_control {
-                if let Some(host) = host.as_ref() {
-                    return reap_control_after_close(
-                        host,
-                        &id,
-                        bare_id,
-                        expected_control_tenant,
-                        discard_policy,
-                        Some(format!("closed window {id}")),
-                        None,
-                    )
-                    .await;
-                }
-            } else if !is_remote {
+            if !is_control && !is_remote {
                 if let Some(host) = host.as_ref() {
                     match host.discard_window_with_policy(bare_id, discard_policy) {
                         Ok(DiscardWindowOutcome::Discarded) => {
@@ -4531,25 +4534,12 @@ where
             }
         }
         Ok(CloseOutcome::NotFound) => {
-            if is_remote {
+            if is_remote || is_control {
                 return ControlResponse::Error {
                     message: format!("no window or saved layout for {id}"),
                 };
             }
-            if is_control {
-                if let Some(host) = host.as_ref() {
-                    return reap_control_after_close(
-                        host,
-                        &id,
-                        bare_id,
-                        expected_control_tenant,
-                        discard_policy,
-                        None,
-                        None,
-                    )
-                    .await;
-                }
-            } else if let Some(host) = host.as_ref() {
+            if let Some(host) = host.as_ref() {
                 match host.discard_window_with_policy(bare_id, discard_policy) {
                     Ok(DiscardWindowOutcome::Discarded) => {
                         return ControlResponse::Ok {
@@ -4577,14 +4567,12 @@ where
             }
             if is_control {
                 if let Some(host) = host.as_ref() {
-                    return reap_control_after_close(
+                    return reap_control_headless(
                         host,
                         &id,
                         bare_id,
                         expected_control_tenant,
                         discard_policy,
-                        None,
-                        None,
                     )
                     .await;
                 }
@@ -11315,12 +11303,17 @@ mod tests {
                     "window id must not be empty".into(),
                 ));
             }
-            if matches!(id, "about" | "main" | "terminal-exec") {
+            if is_unmanaged_window_label(id) {
                 return Err(chan_library::Error::BadRequest(format!(
                     "window {id} is not a managed window"
                 )));
             }
             if let Some((lib, bare)) = id.split_once("::") {
+                if is_unmanaged_window_label(bare) {
+                    return Err(chan_library::Error::BadRequest(format!(
+                        "window {id} is not a managed window"
+                    )));
+                }
                 if let Some(row) = self
                     .rows
                     .iter()
@@ -11707,86 +11700,186 @@ mod tests {
     /// the desktop bridge, local discard, or saved workspace blobs.
     #[tokio::test]
     async fn window_rm_and_hide_refuse_mismatched_composites_and_unmanaged_labels() {
-        let (_cfg, _root, cell) = bound_empty_cell();
-        let mut remote_row = window_record("remote-w", crate::WindowKind::Terminal, false, false);
-        remote_row.library_id = "lib-remote".into();
-        let local_row = window_record("local-w", crate::WindowKind::Terminal, false, false);
-        let fake = Arc::new(FakeHost {
-            rows: vec![local_row, remote_row],
-            discards: true,
-            ..FakeHost::new(0)
-        });
-        let host: Arc<dyn chan_library::HostControl> = fake.clone();
-        let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
-        ctx.unserve = UnserveScope::Host(Arc::downgrade(&host));
-        let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
-        ctx.desktop.window_ops = Some(ops_tx);
-
-        let rejected = [
-            "local::remote-w",
-            "lib-wrong::local-w",
-            "about",
-            "main",
-            "terminal-exec",
-        ];
-        let blob_keys = ["about", "main", "terminal-exec", "remote-w", "local-w"];
-        {
-            let guard = cell.read().await;
-            let ws = &guard.as_ref().unwrap().workspace;
-            for key in blob_keys {
-                ws.put_session(key, br#"{"tabs":[]}"#).unwrap();
+        struct RemoteFeed(Vec<WindowRecord>);
+        impl chan_library::DevserverFeedSource for RemoteFeed {
+            fn windows(&self) -> Vec<WindowRecord> {
+                self.0.clone()
+            }
+            fn tmux_connections(&self) -> Vec<chan_library::windows::TmuxConnectionRecord> {
+                Vec::new()
+            }
+            fn workspaces(&self) -> Vec<chan_library::LauncherWorkspace> {
+                Vec::new()
+            }
+            fn pane_color(&self, _: &str) -> Option<String> {
+                None
             }
         }
 
-        for id in rejected {
-            let rm_resp = handle_request(
-                ControlRequest::WindowClose {
-                    id: id.into(),
-                    force: true,
-                    cancel_on_eof: false,
-                },
-                &ctx,
-            )
-            .await;
+        let blob_keys = ["about", "main", "terminal-exec", "remote-w", "local-w"];
+
+        // Hosted mode: exercise production `WorkspaceHost::resolve_window_target`.
+        {
+            let (_cfg_ws, _root, cell) = bound_empty_cell();
+            {
+                let guard = cell.read().await;
+                let ws = &guard.as_ref().unwrap().workspace;
+                for key in blob_keys {
+                    ws.put_session(key, br#"{"tabs":[]}"#).unwrap();
+                }
+            }
+            let (host, _cfg_host) = standalone_host().await;
+            let local_row = host
+                .mint_window(crate::WindowKind::Terminal, None)
+                .expect("mint local row");
+            let mut remote_row =
+                window_record("remote-w", crate::WindowKind::Terminal, false, false);
+            remote_row.library_id = "lib-remote".into();
+            host.install_devserver_feed(Arc::new(RemoteFeed(vec![remote_row])));
+
+            let control_host: Arc<dyn chan_library::HostControl> = host.clone();
+            let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+            ctx.unserve = UnserveScope::Host(Arc::downgrade(&control_host));
+            let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
+            ctx.desktop.window_ops = Some(ops_tx);
+
+            let foreign_local = format!("lib-wrong::{}", local_row.window_id);
+            let rejected = [
+                "local::remote-w",
+                foreign_local.as_str(),
+                "about",
+                "main",
+                "terminal-exec",
+                "local::about",
+                "local::main",
+                "local::terminal-exec",
+                "lib-remote::about",
+                "lib-remote::main",
+                "lib-remote::terminal-exec",
+            ];
+
+            for id in rejected {
+                for force in [false, true] {
+                    let rm_resp = handle_request(
+                        ControlRequest::WindowClose {
+                            id: id.into(),
+                            force,
+                            cancel_on_eof: false,
+                        },
+                        &ctx,
+                    )
+                    .await;
+                    assert!(
+                        matches!(rm_resp, ControlResponse::Error { .. }),
+                        "hosted rm {id} (force={force}) should be refused, got {rm_resp:?}"
+                    );
+                }
+                let hide_resp = handle_request(
+                    ControlRequest::WindowHide {
+                        id: id.into(),
+                        cancel_on_eof: false,
+                    },
+                    &ctx,
+                )
+                .await;
+                assert!(
+                    matches!(hide_resp, ControlResponse::Error { .. }),
+                    "hosted hide {id} should be refused, got {hide_resp:?}"
+                );
+            }
+
             assert!(
-                matches!(rm_resp, ControlResponse::Error { .. }),
-                "rm {id} should be refused, got {rm_resp:?}"
+                ops_rx.try_recv().is_err(),
+                "hosted refused targets must not reach the desktop bridge"
             );
-            let hide_resp = handle_request(
-                ControlRequest::WindowHide {
-                    id: id.into(),
-                    cancel_on_eof: false,
-                },
-                &ctx,
-            )
-            .await;
             assert!(
-                matches!(hide_resp, ControlResponse::Error { .. }),
-                "hide {id} should be refused, got {hide_resp:?}"
+                host.assemble_window_records()
+                    .iter()
+                    .any(|row| row.window_id == local_row.window_id),
+                "hosted local row must survive refused targets"
             );
+            let guard = cell.read().await;
+            let ws = &guard.as_ref().unwrap().workspace;
+            for key in blob_keys {
+                assert!(
+                    ws.get_session(key).unwrap().is_some(),
+                    "hosted saved blob {key} must survive refused target"
+                );
+            }
+            let _ = host.shutdown_all().await;
         }
 
-        assert!(
-            ops_rx.try_recv().is_err(),
-            "refused targets must not reach the desktop bridge"
-        );
-        assert!(
-            !fake.discarded.load(std::sync::atomic::Ordering::SeqCst),
-            "refused targets must not reach local discard"
-        );
-        let guard = cell.read().await;
-        let ws = &guard.as_ref().unwrap().workspace;
-        for key in blob_keys {
-            assert!(
-                ws.get_session(key).unwrap().is_some(),
-                "saved blob {key} must survive refused target"
-            );
+        // Standalone mode (no `WorkspaceHost`): both unforced and forced rm and
+        // hide refuse bare and composite unmanaged labels and foreign prefixes
+        // without deleting saved workspace layouts or reaching the desktop bridge.
+        {
+            let (_cfg_ws, _root, cell) = bound_empty_cell();
+            {
+                let guard = cell.read().await;
+                let ws = &guard.as_ref().unwrap().workspace;
+                for key in blob_keys {
+                    ws.put_session(key, br#"{"tabs":[]}"#).unwrap();
+                }
+            }
+            let mut ctx = test_ctx(Arc::clone(&cell), ControlTenant::Workspace);
+            ctx.unserve = UnserveScope::Unsupported;
+            ctx.desktop.window_ops = None;
+
+            let rejected = [
+                "lib-wrong::local-w",
+                "about",
+                "main",
+                "terminal-exec",
+                "local::about",
+                "local::main",
+                "local::terminal-exec",
+                "lib-wrong::main",
+            ];
+            for id in rejected {
+                for force in [false, true] {
+                    let rm_resp = handle_request(
+                        ControlRequest::WindowClose {
+                            id: id.into(),
+                            force,
+                            cancel_on_eof: false,
+                        },
+                        &ctx,
+                    )
+                    .await;
+                    assert!(
+                        matches!(rm_resp, ControlResponse::Error { .. }),
+                        "standalone rm {id} (force={force}) should be refused, got {rm_resp:?}"
+                    );
+                }
+                let hide_resp = handle_request(
+                    ControlRequest::WindowHide {
+                        id: id.into(),
+                        cancel_on_eof: false,
+                    },
+                    &ctx,
+                )
+                .await;
+                assert!(
+                    matches!(hide_resp, ControlResponse::Error { .. }),
+                    "standalone hide {id} should be refused, got {hide_resp:?}"
+                );
+            }
+
+            let guard = cell.read().await;
+            let ws = &guard.as_ref().unwrap().workspace;
+            for key in blob_keys {
+                assert!(
+                    ws.get_session(key).unwrap().is_some(),
+                    "standalone saved blob {key} must survive refused target"
+                );
+            }
         }
     }
 
-    /// Unforced `WindowClose` on a control window refuses when a live control
-    /// session spawns after the pre-check and before the host reap, leaving the
-    /// control tenant and its row intact; `--force` then reaps it cleanly.
+    /// Unforced `WindowClose` on a control window carries the captured
+    /// `ExpectedControlTenant` to desktop (which owns guarded control reaping)
+    /// and also enforces live-terminal refusal on the headless `NO_DESKTOP`
+    /// fallback path.
     #[tokio::test]
     async fn window_rm_control_terminal_refuses_when_live_session_appears_before_reap() {
         use axum::body::Body;
@@ -11818,15 +11911,26 @@ mod tests {
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
         ctx.desktop.window_ops = Some(ops_tx);
 
-        // Desktop stub spawns a live windowless session in /control-1 before
-        // answering Removed, racing the unforced WindowClose reap.
+        // Desktop receives ExpectedControlTenant::Exact("/control-1"), spawns a
+        // racing live session in /control-1, and runs the guarded host reap
+        // (returning live-terminal refusal).
         let host_for_desktop = Arc::clone(&host);
         let desktop = tokio::spawn(async move {
-            let Some(DesktopWindowOp::Close { id, policy, reply }) = ops_rx.recv().await else {
+            let Some(DesktopWindowOp::Close {
+                id,
+                policy,
+                expected_control_tenant,
+                reply,
+            }) = ops_rx.recv().await
+            else {
                 panic!("expected DesktopWindowOp::Close");
             };
             assert_eq!(id, "control-terminal-ds1");
             assert_eq!(policy, CloseOpPolicy::InteractiveCheckTerminals);
+            assert_eq!(
+                expected_control_tenant,
+                ExpectedControlTenant::Exact("/control-1".into())
+            );
             let req = Request::builder()
                 .method("POST")
                 .uri("/control-1/api/terminals")
@@ -11840,7 +11944,20 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::CREATED);
-            let _ = reply.send(Ok(CloseOutcome::Removed));
+            let reap = host_for_desktop
+                .reap_control_window_with_policy(
+                    &id,
+                    expected_control_tenant,
+                    DiscardPolicy::RequireNoLiveTerminals,
+                )
+                .await
+                .expect("guarded reap");
+            let ReapControlWindowOutcome::HasLiveTerminals(n) = reap else {
+                panic!("expected HasLiveTerminals, got {reap:?}");
+            };
+            let _ = reply.send(Err(format!(
+                "window {id} has {n} live terminal session(s); re-run with --force to remove them"
+            )));
             ops_rx
         });
 
@@ -11853,7 +11970,7 @@ mod tests {
             &ctx,
         )
         .await;
-        let mut ops_rx = desktop.await.expect("desktop stand-in");
+        let _ops_rx = desktop.await.expect("desktop stand-in");
         match resp {
             ControlResponse::Error { message } => {
                 assert!(
@@ -11877,14 +11994,21 @@ mod tests {
             "/control-1 mapping must survive unforced refusal"
         );
 
-        // Forced close reaps control-terminal-ds1 and /control-1 cleanly.
-        let desktop_force = tokio::spawn(async move {
-            let Some(DesktopWindowOp::Close { policy, reply, .. }) = ops_rx.recv().await else {
-                panic!("expected forced DesktopWindowOp::Close");
-            };
-            assert_eq!(policy, CloseOpPolicy::ForceDrainOnly);
-            let _ = reply.send(Ok(CloseOutcome::Removed));
-        });
+        // Headless (NO_DESKTOP): unforced still refuses, forced reaps cleanly.
+        ctx.desktop.window_ops = None;
+        let headless_unforced = handle_request(
+            ControlRequest::WindowClose {
+                id: "control-terminal-ds1".into(),
+                force: false,
+                cancel_on_eof: false,
+            },
+            &ctx,
+        )
+        .await;
+        assert!(
+            matches!(&headless_unforced, ControlResponse::Error { message } if message.contains("1 live terminal")),
+            "expected headless live-terminal refusal, got {headless_unforced:?}"
+        );
         let forced = handle_request(
             ControlRequest::WindowClose {
                 id: "control-terminal-ds1".into(),
@@ -11894,10 +12018,9 @@ mod tests {
             &ctx,
         )
         .await;
-        desktop_force.await.expect("forced desktop stand-in");
         assert!(
             matches!(&forced, ControlResponse::Ok { message } if message == "removed window control-terminal-ds1"),
-            "expected forced removal, got {forced:?}"
+            "expected headless forced removal, got {forced:?}"
         );
         assert_eq!(host.live_terminal_count("control-terminal-ds1"), 0);
         assert!(host
@@ -11907,14 +12030,14 @@ mod tests {
         let _ = host.shutdown_all().await;
     }
 
-    /// Capturing the control-tenant prefix before dispatching to desktop keeps
-    /// the post-dispatch reap from tearing down a replacement `/control-2`
-    /// tenant that started after `/control-1` was already removed, and refuses
-    /// with a replacement error when desktop did not remove `/control-1`.
+    /// `WindowClose` carries `ExpectedControlTenant` end to end in
+    /// `DesktopWindowOp::Close` and leaves desktop as sole owner of control
+    /// removal, so neither a pre-dequeue swap nor a post-reply reconnect can
+    /// destroy the replacement tenant.
     #[tokio::test]
     async fn window_rm_control_terminal_does_not_reap_replacement_tenant() {
         let (host, _cfg) = standalone_host().await;
-        for prefix in ["/control-1", "/control-2"] {
+        for prefix in ["/control-1", "/control-2", "/control-3"] {
             host.open_terminal_session_with_command(
                 chan_library::ServeConfig {
                     prefix: prefix.to_string(),
@@ -11939,13 +12062,24 @@ mod tests {
         let (ops_tx, mut ops_rx) = tokio::sync::mpsc::channel(4);
         ctx.desktop.window_ops = Some(ops_tx);
 
-        // Case 1: desktop answers Closed without removing /control-1, while a
-        // fresh idle /control-2 replaces the mapping -> refuse and keep /control-2.
+        // Case 1: tenant swaps from /control-1 to /control-2 before desktop
+        // executes the queued op. Desktop sees ExpectedControlTenant::Exact("/control-1")
+        // against current "/control-2" and rejects without disturbing /control-2.
         let host_swap = Arc::clone(&host);
-        let desktop_closed = tokio::spawn(async move {
-            let Some(DesktopWindowOp::Close { reply, .. }) = ops_rx.recv().await else {
+        let desktop_swap = tokio::spawn(async move {
+            let Some(DesktopWindowOp::Close {
+                id,
+                expected_control_tenant,
+                reply,
+                ..
+            }) = ops_rx.recv().await
+            else {
                 panic!("expected DesktopWindowOp::Close");
             };
+            assert_eq!(
+                expected_control_tenant,
+                ExpectedControlTenant::Exact("/control-1".into())
+            );
             host_swap
                 .mint_control_window(
                     "control-terminal-ds1".into(),
@@ -11953,10 +12087,21 @@ mod tests {
                     "/control-2".into(),
                 )
                 .expect("replace with /control-2");
-            let _ = reply.send(Ok(CloseOutcome::Closed));
+            let reap = host_swap
+                .reap_control_window_with_policy(
+                    &id,
+                    expected_control_tenant,
+                    DiscardPolicy::RequireNoLiveTerminals,
+                )
+                .await
+                .expect("reap check");
+            assert_eq!(reap, ReapControlWindowOutcome::Replaced);
+            let _ = reply.send(Err(format!(
+                "control window {id} was replaced before removal"
+            )));
             ops_rx
         });
-        let resp_closed = handle_request(
+        let resp_swap = handle_request(
             ControlRequest::WindowClose {
                 id: "control-terminal-ds1".into(),
                 force: false,
@@ -11965,10 +12110,10 @@ mod tests {
             &ctx,
         )
         .await;
-        let mut ops_rx = desktop_closed.await.expect("desktop stand-in");
+        let mut ops_rx = desktop_swap.await.expect("desktop stand-in");
         assert!(
-            matches!(&resp_closed, ControlResponse::Error { message } if message.contains("replaced")),
-            "expected replacement error, got {resp_closed:?}"
+            matches!(&resp_swap, ControlResponse::Error { message } if message.contains("replaced")),
+            "expected replacement error, got {resp_swap:?}"
         );
         assert_eq!(
             host.control_tenant_prefix("control-terminal-ds1")
@@ -11978,27 +12123,27 @@ mod tests {
         );
 
         // Case 2: desktop authoritatively reaps /control-2 and replies Removed,
-        // and a brand-new idle /control-3 is minted before handle_window_close
-        // finishes -> Ok response AND /control-3 survives untouched.
-        host.open_terminal_session_with_command(
-            chan_library::ServeConfig {
-                prefix: "/control-3".to_string(),
-                ..no_token_serve_config()
-            },
-            Some("sleep 60".into()),
-            None,
-        )
-        .await
-        .expect("mount /control-3");
+        // and a brand-new idle /control-3 is minted immediately after desktop
+        // replies -> Ok response AND /control-3 survives untouched with no
+        // post-seal reap from control_socket.
         let host_removed = Arc::clone(&host);
         let desktop_removed = tokio::spawn(async move {
-            let Some(DesktopWindowOp::Close { reply, .. }) = ops_rx.recv().await else {
+            let Some(DesktopWindowOp::Close {
+                expected_control_tenant,
+                reply,
+                ..
+            }) = ops_rx.recv().await
+            else {
                 panic!("expected second DesktopWindowOp::Close");
             };
+            assert_eq!(
+                expected_control_tenant,
+                ExpectedControlTenant::Exact("/control-2".into())
+            );
             let outcome = host_removed
                 .reap_control_window_with_policy(
                     "control-terminal-ds1",
-                    ExpectedControlTenant::Exact("/control-2".into()),
+                    expected_control_tenant,
                     DiscardPolicy::RequireNoLiveTerminals,
                 )
                 .await

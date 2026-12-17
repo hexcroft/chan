@@ -20,7 +20,7 @@
 use tokio::sync::{mpsc, oneshot};
 
 use crate::gateway_registry::GatewayEntry;
-use crate::host::LauncherWorkspace;
+use crate::host::{ExpectedControlTenant, LauncherWorkspace};
 use crate::window_titles::SharedWindowTitles;
 
 /// Which kind of window `cs window new` spawns. The control socket fills
@@ -138,9 +138,13 @@ pub enum DesktopWindowOp {
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Close or discard a window according to `policy` and report the outcome.
+    /// For control-terminal windows, `expected_control_tenant` binds the op to
+    /// the control-tenant prefix captured at admission so a queued close cannot
+    /// reap a replacement tenant.
     Close {
         id: String,
         policy: CloseOpPolicy,
+        expected_control_tenant: ExpectedControlTenant,
         reply: oneshot::Sender<Result<CloseOutcome, String>>,
     },
     /// Bury (hide) a window -- the OS close-button behaviour.

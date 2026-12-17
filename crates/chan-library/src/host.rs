@@ -33,7 +33,8 @@ use crate::tenant::{
     EDITOR_PAGES_EXIT_BOUND,
 };
 use crate::terminal_sessions::{
-    CloseReason, TerminalExit, TmuxConnectionStatus, TmuxControl, TmuxRequest, TmuxWindowHook,
+    CloseReason, TerminalExit, TmuxConnectionStatus, TmuxControl, TmuxRequest, TmuxRequestError,
+    TmuxWindowHook,
 };
 #[cfg(target_os = "linux")]
 use crate::terminal_sessions::{
@@ -237,6 +238,13 @@ pub enum DiscardWindowOutcome {
     /// The discard was refused under [`DiscardPolicy::RequireNoLiveTerminals`]
     /// because this many live terminal sessions belong to the window.
     HasLiveTerminals(usize),
+}
+
+/// Whether `label` names a reserved unmanaged desktop window (`about`, `main`,
+/// or `terminal-exec`) that `cs window` lifecycle verbs must never close, hide,
+/// or delete saved layouts for.
+pub fn is_unmanaged_window_label(label: &str) -> bool {
+    matches!(label, "about" | "main" | "terminal-exec")
 }
 
 /// Control-tenant mapping precondition for
@@ -1912,16 +1920,29 @@ impl WorkspaceHost {
     }
 
     /// A client's request of the live tmux connection `connection` (a
-    /// control session's id). `false` when no such connection is live, and
-    /// nothing was asked.
-    pub fn tmux_request(&self, connection: &str, request: TmuxRequest) -> bool {
+    /// control session's id), propagating lookup and submission refusals.
+    pub fn try_tmux_request(
+        &self,
+        connection: &str,
+        request: TmuxRequest,
+    ) -> Result<(), TmuxRequestError> {
         let control = self
             .tmux_controls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(connection)
             .cloned();
-        control.is_some_and(|control| control.request(request))
+        match control {
+            Some(control) => control.try_request(request),
+            None => Err(TmuxRequestError::NotFound),
+        }
+    }
+
+    /// A client's request of the live tmux connection `connection` (a
+    /// control session's id). `false` when no such connection is live or the
+    /// command could not be submitted.
+    pub fn tmux_request(&self, connection: &str, request: TmuxRequest) -> bool {
+        self.try_tmux_request(connection, request).is_ok()
     }
 
     /// Resolve a local terminal session id (tmux pane or control session) across
@@ -5030,6 +5051,11 @@ impl WorkspaceHost {
             {
                 return Err(Error::BadRequest(format!("invalid window id: {id}")));
             }
+            if is_unmanaged_window_label(bare) {
+                return Err(Error::BadRequest(format!(
+                    "window {id} is not a managed window"
+                )));
+            }
             let local_library_id = self.library_id();
             if lib_prefix == local_library_id {
                 let local_found = self.window_registry().is_some_and(|registry| {
@@ -5071,7 +5097,7 @@ impl WorkspaceHost {
                 "window {id} does not belong to library {lib_prefix}"
             )));
         }
-        if matches!(id, "about" | "main" | "terminal-exec") {
+        if is_unmanaged_window_label(id) {
             return Err(Error::BadRequest(format!(
                 "window {id} is not a managed window"
             )));
@@ -6620,6 +6646,27 @@ impl WorkspaceHost {
             .shutdown_release_budget
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(budget);
+    }
+
+    /// Mount a connected fake tmux control session in the mounted `/terminal`
+    /// tenant and return its connection id plus emitted PTY command bytes.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn test_connect_tmux_control(
+        &self,
+        id: &str,
+    ) -> (String, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let sessions = {
+            let guard = self.workspaces.read().expect("workspaces lock poisoned");
+            Arc::clone(
+                &guard
+                    .get("/terminal")
+                    .expect("mounted /terminal tenant")
+                    .artifacts
+                    .terminal_sessions,
+            )
+        };
+        sessions.connect_tmux_control_for_test(id)
     }
 
     /// The teardown permits of a workspace runtime a close has taken out of
@@ -21647,12 +21694,22 @@ pub(crate) mod tests {
             );
         }
 
-        // Bare ids: unmanaged rejections, unique local/remote, absent, ambiguous.
-        for unmanaged in ["about", "main", "terminal-exec"] {
+        // Bare and composite unmanaged ids must all be refused.
+        for unmanaged in [
+            "about",
+            "main",
+            "terminal-exec",
+            "local::about",
+            "local::main",
+            "local::terminal-exec",
+            "lib-a::about",
+            "lib-a::main",
+            "lib-a::terminal-exec",
+        ] {
             assert!(
                 matches!(
                     host.resolve_window_target(unmanaged),
-                    Err(Error::BadRequest(_))
+                    Err(Error::BadRequest(msg)) if msg.contains("is not a managed window")
                 ),
                 "expected BadRequest for unmanaged {unmanaged:?}"
             );

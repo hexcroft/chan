@@ -42,9 +42,10 @@ use crate::extract::{Bytes, Json, Path as AxumPath, Query};
 use crate::static_assets::{serve_launcher, serve_phone_launcher, LauncherSurface};
 use crate::{
     CloseOpPolicy, CloseOutcome, CreateWindow, DesktopWindowOp, DevserverEntry, DevserverInput,
-    DiscardPolicy, DiscardWindowOutcome, GatewayEntry, GatewayInput, LauncherWorkspace,
-    SetWorkspaceOnOutcome, TmuxRequest, TmuxWindowMark, WindowKind, WindowOrigin, WindowRecord,
-    WindowSet, WireguardKeyOutcome, WorkspaceHost, WorkspaceLifecycleOutcome, WorkspaceStatus,
+    DiscardPolicy, DiscardWindowOutcome, ExpectedControlTenant, GatewayEntry, GatewayInput,
+    LauncherWorkspace, SetWorkspaceOnOutcome, TmuxRequest, TmuxRequestError, TmuxWindowMark,
+    WindowKind, WindowOrigin, WindowRecord, WindowSet, WireguardKeyOutcome, WorkspaceHost,
+    WorkspaceLifecycleOutcome, WorkspaceStatus,
 };
 
 /// State shared by the `/api/library/workspaces` handlers: a host handle plus
@@ -2167,27 +2168,48 @@ async fn handle_tmux_connection_request(
         })
         .await;
     }
-    if host.tmux_request(&connection, request) {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        crate::error::err(StatusCode::NOT_FOUND, "tmux connection not found".into())
+    match host.try_tmux_request(&connection, request) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(TmuxRequestError::NotFound) => {
+            crate::error::err(StatusCode::NOT_FOUND, "tmux connection not found".into())
+        }
+        Err(TmuxRequestError::TooManyPending) => crate::error::err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            TmuxRequestError::TooManyPending.to_string(),
+        ),
+        Err(TmuxRequestError::BadArgument(msg)) => crate::error::err(StatusCode::BAD_REQUEST, msg),
+        Err(TmuxRequestError::Closed(msg)) => crate::error::err(
+            StatusCode::CONFLICT,
+            format!("tmux connection unavailable: {msg}"),
+        ),
     }
 }
 
 /// `POST /api/library/windows/{window_id}/close`: close a native window through
-/// the desktop manager, then discard any local durable row. Remote close is
-/// routed by the desktop op to the owning devserver. The route does not check
-/// live terminals; callers confirm first, and the bridge close has no second
-/// native prompt.
+/// the desktop manager, then discard any local durable row when the desktop did
+/// not already remove it. For control-terminal windows, captures the current
+/// control-tenant precondition before dispatch and gives the guarded desktop
+/// operation sole ownership of removal so no post-seal discard can destroy a
+/// newly minted replacement tenant.
 async fn handle_close_library_window(
     Host(host): Host,
     AxumPath(window_id): AxumPath<String>,
 ) -> Response {
+    let is_control = window_id.starts_with("control-terminal-");
+    let expected_control_tenant = if is_control {
+        match host.control_tenant_prefix(&window_id) {
+            Some(prefix) => ExpectedControlTenant::Exact(prefix),
+            None => ExpectedControlTenant::Absent,
+        }
+    } else {
+        ExpectedControlTenant::Any
+    };
     let outcome = match host
         .desktop_bridge()
         .dispatch(|reply| DesktopWindowOp::Close {
             id: window_id.clone(),
             policy: CloseOpPolicy::InteractiveAllowTerminals,
+            expected_control_tenant,
             reply,
         })
         .await
@@ -2196,17 +2218,23 @@ async fn handle_close_library_window(
         Err(msg) => return crate::error::err(StatusCode::CONFLICT, msg),
     };
     match outcome {
-        CloseOutcome::Removed | CloseOutcome::Closed => {
-            if host.window_registry().is_some() {
+        CloseOutcome::Removed => StatusCode::NO_CONTENT.into_response(),
+        CloseOutcome::Closed => {
+            if !is_control && host.window_registry().is_some() {
                 let _ = host.discard_window(&window_id);
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        CloseOutcome::NotFound => match host.discard_window(&window_id) {
-            Ok(true) => StatusCode::NO_CONTENT.into_response(),
-            Ok(false) => crate::error::err(StatusCode::NOT_FOUND, "window not found".into()),
-            Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-        },
+        CloseOutcome::NotFound => {
+            if is_control {
+                return crate::error::err(StatusCode::NOT_FOUND, "window not found".into());
+            }
+            match host.discard_window(&window_id) {
+                Ok(true) => StatusCode::NO_CONTENT.into_response(),
+                Ok(false) => crate::error::err(StatusCode::NOT_FOUND, "window not found".into()),
+                Err(e) => crate::error::err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
     }
 }
 
@@ -2214,11 +2242,20 @@ async fn handle_close_phone_library_window(
     Host(host): Host,
     AxumPath(window_id): AxumPath<String>,
 ) -> Response {
+    let expected_control_tenant = if window_id.starts_with("control-terminal-") {
+        match host.control_tenant_prefix(&window_id) {
+            Some(prefix) => ExpectedControlTenant::Exact(prefix),
+            None => ExpectedControlTenant::Absent,
+        }
+    } else {
+        ExpectedControlTenant::Any
+    };
     let outcome = match host
         .desktop_bridge()
         .dispatch(|reply| DesktopWindowOp::Close {
             id: window_id,
             policy: CloseOpPolicy::InteractiveAllowTerminals,
+            expected_control_tenant,
             reply,
         })
         .await
@@ -7673,7 +7710,10 @@ mod window_op_route_tests {
         let desktop_host = Arc::clone(&host);
         tokio::spawn(async move {
             while let Some(op) = rx.recv().await {
-                if let DesktopWindowOp::Close { id, policy, reply } = op {
+                if let DesktopWindowOp::Close {
+                    id, policy, reply, ..
+                } = op
+                {
                     assert_eq!(policy, CloseOpPolicy::InteractiveAllowTerminals);
                     let outcome = if id == "desktop-only" {
                         CloseOutcome::Closed
@@ -9995,6 +10035,253 @@ mod refusal_envelopes {
         };
         let (response, ()) = tokio::join!(request, reply);
         assert_refusal(response, StatusCode::CONFLICT, "desktop refused this close").await;
+    }
+
+    #[tokio::test]
+    async fn window_close_control_terminal_passes_expected_tenant_and_skips_post_seal_discard() {
+        let (_dir, host, mut rx) = bridge_host(true);
+        for prefix in ["/control-1", "/control-2"] {
+            host.open_terminal_session_with_command(
+                ServeConfig {
+                    addr: "127.0.0.1:0".parse().unwrap(),
+                    no_token: true,
+                    prefix: prefix.into(),
+                    idle_timeout: None,
+                    open_browser: false,
+                    search_aggression: None,
+                    verbose: false,
+                    settings_disabled: false,
+                },
+                Some("sleep 60".into()),
+                None,
+            )
+            .await
+            .expect("mount control tenant");
+        }
+        host.mint_control_window(
+            "control-terminal-ds1".into(),
+            "lib-remote".into(),
+            "/control-1".into(),
+        )
+        .expect("mint /control-1");
+
+        let app = launcher_router(Arc::clone(&host), None, None);
+
+        // Case 1: desktop reaps /control-1, a reconnect immediately mints
+        // /control-2 before desktop replies Removed -> route returns 204 and
+        // does not call unqualified discard_window on /control-2.
+        let req_removed = send(
+            &app,
+            "POST",
+            "/api/library/windows/control-terminal-ds1/close",
+            None,
+        );
+        let host_reply = Arc::clone(&host);
+        let reply_removed = async move {
+            let DesktopWindowOp::Close {
+                id,
+                policy,
+                expected_control_tenant,
+                reply,
+            } = rx.recv().await.unwrap()
+            else {
+                panic!("close op expected")
+            };
+            assert_eq!(id, "control-terminal-ds1");
+            assert_eq!(policy, CloseOpPolicy::InteractiveAllowTerminals);
+            assert_eq!(
+                expected_control_tenant,
+                ExpectedControlTenant::Exact("/control-1".into())
+            );
+            let _ = host_reply
+                .reap_control_window_with_policy(
+                    &id,
+                    expected_control_tenant,
+                    DiscardPolicy::AllowLiveTerminals,
+                )
+                .await
+                .expect("reap /control-1");
+            host_reply
+                .mint_control_window(
+                    "control-terminal-ds1".into(),
+                    "lib-remote".into(),
+                    "/control-2".into(),
+                )
+                .expect("reconnect mints /control-2");
+            reply.send(Ok(CloseOutcome::Removed)).unwrap();
+            rx
+        };
+        let (response, mut rx) = tokio::join!(req_removed, reply_removed);
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            host.control_tenant_prefix("control-terminal-ds1")
+                .as_deref(),
+            Some("/control-2"),
+            "replacement /control-2 must survive post-Removed close response"
+        );
+        assert!(
+            host.assemble_window_records()
+                .iter()
+                .any(|row| row.window_id == "control-terminal-ds1"),
+            "replacement control-terminal-ds1 row must survive post-Removed close response"
+        );
+
+        // Case 2: desktop replies NotFound while /control-2 is live -> route
+        // returns 404 and does not call unqualified discard_window on /control-2.
+        let req_not_found = send(
+            &app,
+            "POST",
+            "/api/library/windows/control-terminal-ds1/close",
+            None,
+        );
+        let reply_not_found = async {
+            let DesktopWindowOp::Close {
+                expected_control_tenant,
+                reply,
+                ..
+            } = rx.recv().await.unwrap()
+            else {
+                panic!("close op expected")
+            };
+            assert_eq!(
+                expected_control_tenant,
+                ExpectedControlTenant::Exact("/control-2".into())
+            );
+            reply.send(Ok(CloseOutcome::NotFound)).unwrap();
+        };
+        let (response, ()) = tokio::join!(req_not_found, reply_not_found);
+        assert_refusal(response, StatusCode::NOT_FOUND, "window not found").await;
+        assert_eq!(
+            host.control_tenant_prefix("control-terminal-ds1")
+                .as_deref(),
+            Some("/control-2"),
+            "replacement /control-2 must survive NotFound response"
+        );
+        assert!(host
+            .assemble_window_records()
+            .iter()
+            .any(|row| row.window_id == "control-terminal-ds1"));
+
+        // Case 3: unmapped control window sends ExpectedControlTenant::Absent.
+        let req_absent = send(
+            &app,
+            "POST",
+            "/api/library/windows/control-terminal-absent/close",
+            None,
+        );
+        let reply_absent = async {
+            let DesktopWindowOp::Close {
+                expected_control_tenant,
+                reply,
+                ..
+            } = rx.recv().await.unwrap()
+            else {
+                panic!("close op expected")
+            };
+            assert_eq!(expected_control_tenant, ExpectedControlTenant::Absent);
+            reply.send(Ok(CloseOutcome::NotFound)).unwrap();
+        };
+        let (response, ()) = tokio::join!(req_absent, reply_absent);
+        assert_refusal(response, StatusCode::NOT_FOUND, "window not found").await;
+        let _ = host.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn tmux_request_route_returns_503_on_too_many_pending_and_204_when_unsaturated() {
+        let (_dir, host, _rx) = bridge_host(true);
+        host.open_terminal_session(
+            ServeConfig {
+                addr: "127.0.0.1:0".parse().unwrap(),
+                no_token: true,
+                prefix: "/terminal".into(),
+                idle_timeout: None,
+                open_browser: false,
+                search_aggression: None,
+                verbose: false,
+                settings_disabled: false,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("mount /terminal");
+        let app = launcher_router(Arc::clone(&host), None, None);
+
+        // Saturated connection: 256 unanswered new-window requests fill the
+        // queue, then detach returns 503 and emits no detach-client.
+        let (sat_id, sat_rx) = host.test_connect_tmux_control("term-sat");
+        for i in 0..256 {
+            let resp = send(
+                &app,
+                "POST",
+                &format!("/api/library/tmux/{sat_id}/request"),
+                Some(serde_json::json!({ "request": "new-window" })),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::NO_CONTENT,
+                "new-window #{i} must fit"
+            );
+        }
+        let mut drained = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while drained < 256 && std::time::Instant::now() < deadline {
+            if sat_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_ok()
+            {
+                drained += 1;
+            }
+        }
+        assert_eq!(drained, 256);
+
+        let detach_resp = send(
+            &app,
+            "POST",
+            &format!("/api/library/tmux/{sat_id}/request"),
+            Some(serde_json::json!({ "request": "detach" })),
+        )
+        .await;
+        assert_refusal(
+            detach_resp,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tmux command queue is full; try again once pending commands finish",
+        )
+        .await;
+        assert!(
+            sat_rx
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "refused Detach must not emit detach-client"
+        );
+
+        // Unsaturated control succeeds with 204 and emits detach-client.
+        let (ok_id, ok_rx) = host.test_connect_tmux_control("term-ok");
+        let new_resp = send(
+            &app,
+            "POST",
+            &format!("/api/library/tmux/{ok_id}/request"),
+            Some(serde_json::json!({ "request": "new-window" })),
+        )
+        .await;
+        assert_eq!(new_resp.status(), StatusCode::NO_CONTENT);
+        let _ = ok_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("new-window write");
+        let ok_detach = send(
+            &app,
+            "POST",
+            &format!("/api/library/tmux/{ok_id}/request"),
+            Some(serde_json::json!({ "request": "detach" })),
+        )
+        .await;
+        assert_eq!(ok_detach.status(), StatusCode::NO_CONTENT);
+        let detach_bytes = ok_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("detach-client write");
+        assert_eq!(detach_bytes, b"detach-client\n");
+        let _ = host.shutdown_all().await;
     }
 
     #[tokio::test]

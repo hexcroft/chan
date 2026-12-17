@@ -143,8 +143,17 @@ pub(super) enum TmuxWork {
     /// its initial pane admission check with no panes bound or requested.
     ResolveWindow { window_id: String },
     /// Ask the host for a chan window for a tmux window; answered with
-    /// [`WorkDone::WindowMinted`].
-    MintWindow { key: WindowId, title: String },
+    /// [`WorkDone::WindowMinted`]. Bound to `connection` so a work item drained
+    /// after disconnect or reconnect cannot publish a stale window row.
+    MintWindow {
+        connection: TmuxConnectionId,
+        key: WindowId,
+        title: String,
+    },
+    /// Retire a pane mirror session locally without killing the real tmux pane,
+    /// used when a pane-creation completion lands after the connection ended or
+    /// changed.
+    RetirePane { session: Arc<Session> },
     /// Give a minted chan window the label its tmux window's name now
     /// makes, after tmux renamed the window or first named it in a list.
     LabelWindow { window_id: String, label: String },
@@ -181,21 +190,37 @@ pub(super) enum TmuxWork {
 #[derive(Debug)]
 pub(super) enum WorkDone {
     PaneAdded {
+        connection: TmuxConnectionId,
         pane: PaneId,
         session: Arc<Session>,
     },
     PaneRefused {
+        connection: TmuxConnectionId,
         pane: PaneId,
     },
     /// The target chan window was already closed, so the pane mirror retired
     /// locally without signalling tmux to kill the live pane.
     PaneWindowClosed {
+        connection: TmuxConnectionId,
         pane: PaneId,
     },
     WindowMinted {
+        connection: TmuxConnectionId,
         key: WindowId,
         window_id: Option<String>,
     },
+}
+
+impl WorkDone {
+    /// The tmux connection generation that queued the work item.
+    pub(super) fn connection(&self) -> TmuxConnectionId {
+        match self {
+            WorkDone::PaneAdded { connection, .. }
+            | WorkDone::PaneRefused { connection, .. }
+            | WorkDone::PaneWindowClosed { connection, .. }
+            | WorkDone::WindowMinted { connection, .. } => *connection,
+        }
+    }
 }
 
 /// What a submitted command's reply is for.
@@ -368,6 +393,11 @@ impl TmuxConnection {
         )
     }
 
+    /// The connection's process-unique generation id.
+    pub(super) fn id(&self) -> TmuxConnectionId {
+        self.id
+    }
+
     /// The connection as the gate publishes it.
     pub(super) fn status(&self) -> TmuxConnectionStatus {
         TmuxConnectionStatus {
@@ -415,6 +445,7 @@ impl TmuxConnection {
         let title = window_label(window, &w.name);
         w.label = Some(title.clone());
         steps.push(Step::Action(Action::Work(TmuxWork::MintWindow {
+            connection: self.id,
             key: window,
             title,
         })));
@@ -752,6 +783,7 @@ impl TmuxConnection {
             WorkDone::PaneAdded {
                 pane: pane_id,
                 session,
+                ..
             } => {
                 let Some(pane) = self.panes.get_mut(&pane_id) else {
                     // Closed while the registry worked; end it again.
@@ -800,7 +832,7 @@ impl TmuxConnection {
                 self.push_layout(tmux_window, &mut steps);
                 return steps;
             }
-            WorkDone::PaneRefused { pane } => {
+            WorkDone::PaneRefused { pane, .. } => {
                 tracing::warn!(connection = self.id.0, pane = %pane, "no session for a tmux pane");
                 let window = self.panes.remove(&pane).map(|p| p.window);
                 self.note_error(format!("no session for pane {pane}: the session cap"));
@@ -808,10 +840,10 @@ impl TmuxConnection {
                     self.maybe_resolve_window(window, &mut steps);
                 }
             }
-            WorkDone::PaneWindowClosed { pane } => {
+            WorkDone::PaneWindowClosed { pane, .. } => {
                 self.panes.remove(&pane);
             }
-            WorkDone::WindowMinted { key, window_id } => {
+            WorkDone::WindowMinted { key, window_id, .. } => {
                 self.dirty = true;
                 if let Some(window) = self.windows.get_mut(&key) {
                     window.chan_window = window_id.clone();
@@ -920,6 +952,9 @@ impl TmuxConnection {
             }
             Purpose::ListPanes(window) if !self.unlisted.contains(&window) => {
                 self.unlisted.push(window);
+            }
+            Purpose::NewWindow => {
+                self.pending_new_windows = self.pending_new_windows.saturating_sub(1);
             }
             _ => {}
         }
@@ -1070,6 +1105,7 @@ impl TmuxConnection {
         );
         if materialized {
             steps.push(Step::Action(Action::Work(TmuxWork::MintWindow {
+                connection: self.id,
                 key: window,
                 title,
             })));

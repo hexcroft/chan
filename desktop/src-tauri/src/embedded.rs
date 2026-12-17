@@ -744,6 +744,12 @@ impl EmbeddedServer {
         self.host.reap_control_window(window_id).await
     }
 
+    /// Return the currently mapped control-tenant prefix for `window_id`, if
+    /// one is mounted.
+    pub fn control_tenant_prefix(&self, window_id: &str) -> Option<String> {
+        self.host.control_tenant_prefix(window_id)
+    }
+
     /// Atomically reap a control window only when its mapped control tenant
     /// matches `expected` and its live terminals satisfy `policy`.
     pub async fn reap_control_window_with_policy(
@@ -1072,9 +1078,21 @@ impl EmbeddedServer {
     }
 
     /// Forward a tmux control request to the live connection `connection`,
+    /// propagating lookup and submission refusals (such as a full pending
+    /// command queue).
+    pub fn try_tmux_request(
+        &self,
+        connection: &str,
+        request: chan_server::TmuxRequest,
+    ) -> Result<(), chan_server::TmuxRequestError> {
+        self.host.try_tmux_request(connection, request)
+    }
+
+    /// Forward a tmux control request to the live connection `connection`,
     /// returning whether a matching connection accepted it.
+    #[cfg(test)]
     pub fn tmux_request(&self, connection: &str, request: chan_server::TmuxRequest) -> bool {
-        self.host.tmux_request(connection, request)
+        self.try_tmux_request(connection, request).is_ok()
     }
 
     /// Resolve a local terminal session id (tmux pane or control session) to
@@ -1136,6 +1154,19 @@ impl EmbeddedServer {
     /// own terminal route as a page does, and wait until the host counts it.
     #[cfg(test)]
     pub(crate) async fn spawn_terminal_for_tests(&self, launch_url: &str, window_id: Option<&str>) {
+        self.spawn_terminal_command_for_tests(launch_url, window_id, LONG_RUNNING_TEST_COMMAND)
+            .await;
+    }
+
+    /// Spawn a terminal session running `command` in the tenant `launch_url`
+    /// names, owned by `window_id`, and wait until the host counts it.
+    #[cfg(test)]
+    pub(crate) async fn spawn_terminal_command_for_tests(
+        &self,
+        launch_url: &str,
+        window_id: Option<&str>,
+        command: &str,
+    ) {
         let url = reqwest::Url::parse(launch_url).expect("launch url");
         let token = url
             .query_pairs()
@@ -1152,7 +1183,7 @@ impl EmbeddedServer {
         let server = tokio::spawn(async move { axum::serve(listener, router).await });
         let body = serde_json::json!({
             "name": "test",
-            "command": LONG_RUNNING_TEST_COMMAND,
+            "command": command,
             "window_id": window_id,
         });
         let response = reqwest::Client::new()

@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use chan_server::{
     CloseOpPolicy, CloseOutcome, DesktopWindowOp, DiscardPolicy, DiscardWindowOutcome,
-    NewWindowKind, WindowOwner,
+    ExpectedControlTenant, NewWindowKind, WindowOwner,
 };
 use tauri::AppHandle;
 use tokio::sync::{mpsc, oneshot};
@@ -80,8 +80,21 @@ async fn handle(app: AppHandle, state: Arc<AppState>, op: DesktopWindowOp) {
         DesktopWindowOp::Hide { id, reply } => {
             hide_window_async(app, state, id, reply).await;
         }
-        DesktopWindowOp::Close { id, policy, reply } => {
-            close_window(app, state, id, policy, reply).await;
+        DesktopWindowOp::Close {
+            id,
+            policy,
+            expected_control_tenant,
+            reply,
+        } => {
+            close_window_with_expected_tenant(
+                app,
+                state,
+                id,
+                policy,
+                expected_control_tenant,
+                reply,
+            )
+            .await;
         }
         DesktopWindowOp::ConnectDevserver { id, reply } => {
             // The launcher's Connect button fires this over the bridge; it runs
@@ -776,14 +789,103 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
     .await;
 }
 
+enum ControlTenantCheckError {
+    Replaced,
+    NotFound,
+}
+
+/// Validate a caller-supplied [`ExpectedControlTenant`] against both desktop's
+/// `control_terminal_runs` and the embedded host's `control_tenant_prefix`
+/// BEFORE admission, preflight, or reap so a queued close cannot adopt or reap
+/// a replacement tenant.
+fn validate_expected_control_tenant(
+    state: &AppState,
+    devserver_id: &str,
+    label: &str,
+    expected: &ExpectedControlTenant,
+) -> Result<(Option<u64>, ExpectedControlTenant), ControlTenantCheckError> {
+    let captured_run = state
+        .control_terminal_runs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(devserver_id)
+        .cloned();
+    let embedded_prefix = state
+        .embedded()
+        .and_then(|embedded| embedded.control_tenant_prefix(label));
+    match expected {
+        ExpectedControlTenant::Exact(expected_prefix) => {
+            if captured_run
+                .as_ref()
+                .is_some_and(|run| run.prefix != *expected_prefix)
+                || embedded_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| prefix != expected_prefix.as_str())
+            {
+                return Err(ControlTenantCheckError::Replaced);
+            }
+            if state.embedded().is_some() && embedded_prefix.is_none() {
+                return Err(ControlTenantCheckError::NotFound);
+            }
+            if captured_run.is_none() && embedded_prefix.is_none() {
+                return Err(ControlTenantCheckError::NotFound);
+            }
+            Ok((
+                captured_run.map(|run| run.generation),
+                ExpectedControlTenant::Exact(expected_prefix.clone()),
+            ))
+        }
+        ExpectedControlTenant::Absent => {
+            if captured_run.is_some() || embedded_prefix.is_some() {
+                return Err(ControlTenantCheckError::Replaced);
+            }
+            Ok((None, ExpectedControlTenant::Absent))
+        }
+        ExpectedControlTenant::Any => {
+            if let Some(run) = captured_run {
+                if embedded_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| prefix != run.prefix.as_str())
+                {
+                    return Err(ControlTenantCheckError::Replaced);
+                }
+                Ok((
+                    Some(run.generation),
+                    ExpectedControlTenant::Exact(run.prefix),
+                ))
+            } else if let Some(prefix) = embedded_prefix {
+                Ok((None, ExpectedControlTenant::Exact(prefix)))
+            } else {
+                Ok((None, ExpectedControlTenant::Absent))
+            }
+        }
+    }
+}
+
 /// Truly destroy a window after applying last-window admission, target
 /// resolution, policy-driven close preflight, exact target identity checks,
 /// and cooperative caller retirement.
+#[cfg(test)]
 pub(crate) async fn close_window<D: DesktopActionHost>(
     app: D,
     state: Arc<AppState>,
     id: String,
     policy: CloseOpPolicy,
+    reply: oneshot::Sender<Result<CloseOutcome, String>>,
+) {
+    close_window_with_expected_tenant(app, state, id, policy, ExpectedControlTenant::Any, reply)
+        .await;
+}
+
+/// Destroy a window while enforcing a caller-captured [`ExpectedControlTenant`]
+/// precondition for control-terminal targets before admission, preflight, or
+/// reap.
+pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
+    app: D,
+    state: Arc<AppState>,
+    id: String,
+    policy: CloseOpPolicy,
+    expected_control_tenant: ExpectedControlTenant,
     reply: oneshot::Sender<Result<CloseOutcome, String>>,
 ) {
     run_with_reply_retirement(reply, move |retired| async move {
@@ -802,15 +904,64 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
         };
         let resolved_was_some = resolved.is_some();
 
-        // Refuse unmanaged desktop windows (about, main, terminal-exec).
+        // Refuse unmanaged desktop windows (about, main, terminal-exec) in both
+        // bare and composite spellings when no embedded resolver ran.
+        let bare_candidate = id.split_once("::").map_or(id.as_str(), |(_, bare)| bare);
         if resolved.is_none()
             && matches!(
-                id.as_str(),
+                bare_candidate,
                 "about" | "main" | crate::terminal_mode::WINDOW_LABEL
             )
         {
             return Some(Ok(CloseOutcome::NotFound));
         }
+
+        // Validate control-terminal tenant preconditions before last-window
+        // admission or teardown so a queued close cannot adopt a replacement.
+        let prechecked_control = match resolved.as_ref().map(|t| &t.owner) {
+            Some(WindowOwner::ControlTerminal(devserver_id)) => {
+                let label = resolved.as_ref().map_or(id.as_str(), |t| t.label.as_str());
+                match validate_expected_control_tenant(
+                    &state,
+                    devserver_id,
+                    label,
+                    &expected_control_tenant,
+                ) {
+                    Ok(bound) => Some(bound),
+                    Err(ControlTenantCheckError::Replaced) => {
+                        return Some(Err(format!(
+                            "control window {label} was replaced before removal"
+                        )));
+                    }
+                    Err(ControlTenantCheckError::NotFound) => {
+                        return Some(Ok(CloseOutcome::NotFound));
+                    }
+                }
+            }
+            None => {
+                if let Some(ds_id) = id.strip_prefix("control-terminal-") {
+                    match validate_expected_control_tenant(
+                        &state,
+                        ds_id,
+                        &id,
+                        &expected_control_tenant,
+                    ) {
+                        Ok(bound) => Some(bound),
+                        Err(ControlTenantCheckError::Replaced) => {
+                            return Some(Err(format!(
+                                "control window {id} was replaced before removal"
+                            )));
+                        }
+                        Err(ControlTenantCheckError::NotFound) => {
+                            return Some(Ok(CloseOutcome::NotFound));
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
 
         if let Err(refusal) = close_refusal_host(&app, &state, &id) {
             return Some(Err(refusal));
@@ -857,18 +1008,26 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
         };
 
         if let WindowOwner::ControlTerminal(devserver_id) = target.owner {
-            let captured_run = state
-                .control_terminal_runs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&devserver_id)
-                .cloned();
-            let expected_generation = captured_run.as_ref().map(|r| r.generation);
-            let expected_tenant = captured_run
-                .as_ref()
-                .map_or(chan_server::ExpectedControlTenant::Absent, |r| {
-                    chan_server::ExpectedControlTenant::Exact(r.prefix.clone())
-                });
+            let (expected_generation, expected_tenant) = match prechecked_control {
+                Some(bound) => bound,
+                None => match validate_expected_control_tenant(
+                    &state,
+                    &devserver_id,
+                    &target.label,
+                    &expected_control_tenant,
+                ) {
+                    Ok(bound) => bound,
+                    Err(ControlTenantCheckError::Replaced) => {
+                        return Some(Err(format!(
+                            "control window {} was replaced before removal",
+                            target.label
+                        )));
+                    }
+                    Err(ControlTenantCheckError::NotFound) => {
+                        return Some(Ok(CloseOutcome::NotFound));
+                    }
+                },
+            };
             let discard_policy = match policy {
                 CloseOpPolicy::InteractiveCheckTerminals => DiscardPolicy::RequireNoLiveTerminals,
                 CloseOpPolicy::InteractiveAllowTerminals | CloseOpPolicy::ForceDrainOnly => {
@@ -896,7 +1055,7 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
                 options.control_reap = Some(reap_guard);
                 options.caller_retired = Some(retired.clone());
                 let result = crate::run_sealed_connection_teardown(&app, &state, options).await;
-                return Some(result.map(|_| CloseOutcome::Closed));
+                return Some(result.map(|_| CloseOutcome::Removed));
             }
 
             // Disconnected or dead control terminal: run single-window preflight
@@ -1269,7 +1428,7 @@ pub(crate) async fn close_window<D: DesktopActionHost>(
             drop(reservation);
             drop(seal_guard);
             drop(claim_guard);
-            return Some(closed_native.map(|_| CloseOutcome::Closed));
+            return Some(closed_native.map(|_| CloseOutcome::Removed));
         }
 
         let remote_target: Option<RemoteCloseTarget> = match &target.owner {
@@ -2119,8 +2278,8 @@ mod tests {
     fn a_removal_asks_the_guard_before_it_discards_or_destroys() {
         const WINDOW_OPS_RS: &str = include_str!("window_ops.rs");
         let body = WINDOW_OPS_RS
-            .split_once("\npub(crate) async fn close_window<")
-            .expect("close_window")
+            .split_once("\npub(crate) async fn close_window_with_expected_tenant<")
+            .expect("close_window_with_expected_tenant")
             .1;
         let body = &body[..body.find("\n}\n").expect("close_window ends")];
         let guard = body
