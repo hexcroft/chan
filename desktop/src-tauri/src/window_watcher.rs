@@ -555,6 +555,15 @@ fn begin_pending_delete(entry: &mut PendingDelete) -> Option<PendingDeleteAttemp
     })
 }
 
+/// Expected native window identity bound to a user-requested Reload handoff so
+/// the watcher ignores a stale handoff if the window was replaced or navigated
+/// before the watcher pass runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReloadTargetIdentity {
+    pub native_incarnation: u64,
+    pub started_gen: u64,
+}
+
 /// The native window surface a reconcile drives. Abstracted behind a trait so the
 /// reconcile is unit-testable without a live Tauri app (the production impl wraps
 /// the `AppHandle` + the renamed `remote_*` window builder).
@@ -570,6 +579,18 @@ pub trait NativeSurface {
     /// retarget when the authoritative record's launch data changes. `reload`
     /// requests immediate admission even for an unchanged target.
     fn refresh(&self, _record: &WindowRecord, _reload: bool) {}
+    /// Synchronize a native window that already exists for `record`, carrying
+    /// any expected target identity from a user-requested Reload handoff.
+    /// `reload` is `None` for normal feed refreshes, `Some(None)` for an
+    /// unconstrained Reload, and `Some(Some(expected))` for an identity-bound
+    /// Reload handoff.
+    fn refresh_with_reload_target(
+        &self,
+        record: &WindowRecord,
+        reload: Option<Option<ReloadTargetIdentity>>,
+    ) {
+        self.refresh(record, reload.is_some());
+    }
     /// Close the native window labelled `label`.
     fn close(&self, label: &str);
     /// Drop attempts outside the desired native surface.
@@ -634,14 +655,14 @@ pub fn reconcile(
     buried: &HashSet<String>,
     surface: &impl NativeSurface,
 ) {
-    reconcile_with_reloads(library_id, snapshot, buried, &HashSet::new(), true, surface);
+    reconcile_with_reloads(library_id, snapshot, buried, &HashMap::new(), true, surface);
 }
 
 fn reconcile_with_reloads(
     library_id: &str,
     snapshot: &[WindowRecord],
     buried: &HashSet<String>,
-    reloads: &HashSet<String>,
+    reloads: &HashMap<String, Option<ReloadTargetIdentity>>,
     open_missing: bool,
     surface: &impl NativeSurface,
 ) {
@@ -665,8 +686,8 @@ fn reconcile_with_reloads(
     for record in snapshot.iter().filter(|r| should_show(r, buried)) {
         let label = native_label(record);
         if actual.contains(&label) {
-            surface.refresh(record, reloads.contains(&label));
-        } else if open_missing && !reloads.contains(&label) {
+            surface.refresh_with_reload_target(record, reloads.get(&label).copied());
+        } else if open_missing && !reloads.contains_key(&label) {
             // A Reload only addresses the existing native window. A later
             // authoritative reconcile may still open this desired record.
             surface.open(record);
@@ -714,9 +735,11 @@ pub struct WatcherViewState {
 
 #[derive(Default)]
 struct ViewRequests {
-    labels: HashSet<String>,
+    labels: HashMap<String, Option<ReloadTargetIdentity>>,
     stopped: bool,
     reconcile: bool,
+    #[cfg(test)]
+    on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for WatcherViewState {
@@ -727,8 +750,26 @@ impl Default for WatcherViewState {
 
 impl WatcherViewState {
     pub(crate) fn wake(&self) {
-        self.requests.lock().unwrap().reconcile = true;
+        #[cfg(test)]
+        let on_wake = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.reconcile = true;
+            requests.on_wake.clone()
+        };
+        #[cfg(not(test))]
+        {
+            self.requests.lock().unwrap().reconcile = true;
+        }
         self.changed.notify_one();
+        #[cfg(test)]
+        if let Some(cb) = on_wake {
+            cb();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_on_wake_for_tests(&self, cb: impl Fn() + Send + Sync + 'static) {
+        self.requests.lock().unwrap().on_wake = Some(Arc::new(cb));
     }
 
     fn take_reconcile_request(&self) -> bool {
@@ -767,18 +808,37 @@ impl WatcherViewState {
 
     /// Queue a user-requested retarget for this watcher's next pass. The loop
     /// checks its fresh snapshot and native presence before dispatching it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn request_reload(&self, label: &str) -> bool {
+        self.request_reload_for_target(label, None)
+    }
+
+    /// Queue a user-requested retarget bound to `expected` native identity.
+    pub(crate) fn request_reload_for_target(
+        &self,
+        label: &str,
+        expected: Option<ReloadTargetIdentity>,
+    ) -> bool {
         let mut requests = self.requests.lock().unwrap();
         if requests.stopped {
             return false;
         }
-        requests.labels.insert(label.to_string());
+        requests.labels.insert(label.to_string(), expected);
         self.changed.notify_one();
         true
     }
 
-    pub(crate) fn take_reload_requests(&self) -> HashSet<String> {
+    pub(crate) fn take_reload_requests_with_targets(
+        &self,
+    ) -> HashMap<String, Option<ReloadTargetIdentity>> {
         std::mem::take(&mut self.requests.lock().unwrap().labels)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_reload_requests(&self) -> HashSet<String> {
+        self.take_reload_requests_with_targets()
+            .into_keys()
+            .collect()
     }
 
     /// Refuse every later Reload and drop the queued ones.
@@ -891,7 +951,7 @@ pub async fn watch_loop<F, S, C>(
         tokio::pin!(view_changed);
         view_changed.as_mut().enable();
 
-        let reloads = view.take_reload_requests();
+        let reloads = view.take_reload_requests_with_targets();
         // A buffered Reload notification can outlive consumption of its
         // labels. Only an authoritative or ordinary view wake may open windows.
         let view_reconcile = view.take_reconcile_request();

@@ -338,14 +338,21 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                 .on_main(move || {
                     let label = app_probe.resolve_window_label(&id_probe);
                     let probed = app_probe.probe_window(&label)?;
+                    let snap = state_probe
+                        .close_preflight
+                        .registry
+                        .snapshot_window(&label);
+                    let expected_identity = snap.map(|s| (s.native_incarnation, s.started_gen));
                     let has_live_watcher =
                         serve::has_live_watcher_view_for_lib(&state_probe, &label);
-                    let has_remote_transfer = has_live_watcher
-                        && state_probe.devserver_window_has_active_transfer(&label);
+                    let has_remote_transfer =
+                        crate::active_transfer_kind_for_window(&state_probe, &label)
+                            == ActiveTransferKind::Remote;
                     let last_tmux = app_probe.last_shown_tmux_connection(&state_probe, &label);
                     Some((
                         label,
                         probed.title,
+                        expected_identity,
                         has_live_watcher,
                         has_remote_transfer,
                         last_tmux,
@@ -363,7 +370,8 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                 }
             };
 
-            let (label, title, has_live_watcher, has_remote_transfer, last_tmux) = probe;
+            let (label, title, expected_identity, has_live_watcher, has_remote_transfer, last_tmux) =
+                probe;
             let consequence = classify_hide_consequence(
                 &label,
                 has_live_watcher,
@@ -409,19 +417,49 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                         return committed;
                     }
 
-                    // Remote active-transfer window: ask "Hide" / "Keep open" and
-                    // recheck transfer and last-tmux status at admission before
-                    // hiding in place.
+                    // Remote active-transfer window: hold a single-window claim
+                    // and bind expected target identity across the "Hide" /
+                    // "Keep open" prompt so a same-label replacement opened
+                    // mid-prompt is never hidden in place.
+                    let (claim, expected_target) =
+                        match crate::try_claim_single_window(&state, &label, ClaimKind::SingleHide)
+                        {
+                            Ok(claimed) => claimed,
+                            Err(err) => return Some(Err(err)),
+                        };
+                    let (exp_inc, exp_gen) = match expected_target {
+                        ExpectedNativeTarget::Present {
+                            native_incarnation,
+                            started_gen,
+                        } => (native_incarnation, started_gen),
+                        ExpectedNativeTarget::Absent => (0, 0),
+                    };
+                    if let Some((probed_inc, probed_gen)) = expected_identity {
+                        if (probed_inc, probed_gen) != (exp_inc, exp_gen) {
+                            drop(claim);
+                            continue;
+                        }
+                    } else if exp_inc != 0 {
+                        drop(claim);
+                        continue;
+                    }
+                    let expected_claimed = vec![(label.clone(), exp_inc, exp_gen)];
+                    let op_id = claim.op_id();
+
                     let message = format!(
                         "\"{title}\" has a file transfer in progress. Keep the window open to \
                          watch it finish, or hide it; the transfer keeps running in the \
                          background (cancel it from the transfer bar if you need to)."
                     );
                     let chose_hide = tokio::select! {
-                        _ = retired.retired() => return None,
+                        _ = retired.retired() => {
+                            drop(claim);
+                            return None;
+                        }
                         ans = app.prompt_confirm("Transfer in progress", &message, "Hide", "Keep open") => ans,
                     };
                     if !chose_hide {
+                        drop(claim);
                         return Some(Err("cancelled".to_string()));
                     }
 
@@ -439,6 +477,20 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                             if retired_commit.is_retired() {
                                 return TransferCommit::CallerClosed;
                             }
+                            if crate::verify_native_target_on_main(
+                                &app_commit,
+                                &state_commit,
+                                &label_commit,
+                                Some(op_id),
+                                expected_target,
+                                &expected_claimed,
+                            )
+                            .is_err()
+                            {
+                                return TransferCommit::Done(Err(
+                                    "window changed during hide preflight".to_string(),
+                                ));
+                            }
                             let live_watcher =
                                 serve::has_live_watcher_view_for_lib(&state_commit, &label_commit);
                             if !live_watcher {
@@ -450,7 +502,9 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                             {
                                 return TransferCommit::Rerun;
                             }
-                            if !state_commit.devserver_window_has_active_transfer(&label_commit) {
+                            if crate::active_transfer_kind_for_window(&state_commit, &label_commit)
+                                != ActiveTransferKind::Remote
+                            {
                                 // Transfer ended while the prompt was open; hiding now
                                 // tears down the webview, so re-run destructive preflight.
                                 return TransferCommit::Rerun;
@@ -469,8 +523,12 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                         .await
                     {
                         Ok(step) => step,
-                        Err(err) => return Some(Err(err)),
+                        Err(err) => {
+                            drop(claim);
+                            return Some(Err(err));
+                        }
                     };
+                    drop(claim);
                     match commit_step {
                         TransferCommit::CallerClosed => return None,
                         TransferCommit::Done(res) => return Some(res),
@@ -517,7 +575,11 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                     )
                     .await
                     {
-                        Ok(outcome) => outcome,
+                        Ok(crate::SinglePreflightStep::Ready(outcome)) => *outcome,
+                        Ok(crate::SinglePreflightStep::Reclassify) => {
+                            drop(claim);
+                            continue;
+                        }
                         Err(err) => {
                             drop(claim);
                             return if retired.is_retired() {
@@ -592,12 +654,12 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                             }
                             let live_watcher =
                                 serve::has_live_watcher_view_for_lib(&state_commit, &label_commit);
-                            let has_remote_transfer = live_watcher
-                                && state_commit.devserver_window_has_active_transfer(&label_commit);
                             let current_transfer = crate::active_transfer_kind_for_window(
                                 &state_commit,
                                 &label_commit,
                             );
+                            let has_remote_transfer =
+                                current_transfer == ActiveTransferKind::Remote;
                             let has_local_transfer = current_transfer == ActiveTransferKind::Local;
                             let last_tmux_now = app_commit
                                 .last_shown_tmux_connection(&state_commit, &label_commit);
@@ -707,8 +769,7 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                                 state_commit.close_preflight.webview2.note_keep_promised();
                                 let barrier = state_commit
                                     .close_preflight
-                                    .destroy_barriers
-                                    .register(vec![label_commit.clone()]);
+                                    .register_destroy_barrier(vec![label_commit.clone()]);
                                 app_commit.bury_window_now(&state_commit, &label_commit);
                                 if app_commit.window_exists(&label_commit) {
                                     state_commit
@@ -772,6 +833,7 @@ pub(crate) async fn hide_window_async<D: DesktopActionHost>(
                             restore_guard.disarm();
                             crate::await_destroy_barrier_with_fallback(
                                 &app,
+                                &state,
                                 &barrier,
                                 std::slice::from_ref(&label),
                             )
@@ -1045,6 +1107,18 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                     .unwrap_or_else(|e| e.into_inner())
                     .contains(&devserver_id);
             if is_connected_or_connecting {
+                let mut closing_set = crate::collect_live_labels_for_devservers(
+                    &app,
+                    &state,
+                    std::slice::from_ref(&devserver_id),
+                );
+                if !closing_set.contains(&target.label) {
+                    closing_set.push(target.label.clone());
+                }
+                if let Err(refusal) = app.last_window_check_set(&state, &closing_set, Gesture::Close)
+                {
+                    return Some(Err(refusal));
+                }
                 let mut options = if policy == CloseOpPolicy::ForceDrainOnly {
                     crate::SealedTeardownOptions::force_drain_devserver(devserver_id.clone(), false)
                 } else {
@@ -1101,10 +1175,15 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                     )
                     .await
                     {
-                        Ok(outcome) => {
+                        Ok(crate::SinglePreflightStep::Ready(outcome)) => {
+                            let outcome = *outcome;
                             restore_guard.record_option(outcome.prepared.clone());
                             claim_guard = Some(claim);
                             preflight_outcome = Some(outcome);
+                        }
+                        Ok(crate::SinglePreflightStep::Reclassify) => {
+                            drop(claim);
+                            continue;
                         }
                         Err(err) => {
                             drop(claim);
@@ -1270,8 +1349,7 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                             Some(
                                 state_gate
                                     .close_preflight
-                                    .destroy_barriers
-                                    .register(vec![label_gate.clone()]),
+                                    .register_destroy_barrier(vec![label_gate.clone()]),
                             )
                         } else {
                             None
@@ -1418,6 +1496,7 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                             if keep_promised {
                                 crate::await_destroy_barrier_with_fallback(
                                     &app,
+                                    &state,
                                     barrier,
                                     std::slice::from_ref(&target.label),
                                 )
@@ -1527,10 +1606,15 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                 )
                 .await
                 {
-                    Ok(outcome) => {
+                    Ok(crate::SinglePreflightStep::Ready(outcome)) => {
+                        let outcome = *outcome;
                         restore_guard.record_option(outcome.prepared.clone());
                         claim_guard = Some(claim);
                         preflight_outcome = Some(outcome);
+                    }
+                    Ok(crate::SinglePreflightStep::Reclassify) => {
+                        drop(claim);
+                        continue;
                     }
                     Err(err) => {
                         drop(claim);
@@ -1677,8 +1761,7 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                         Some(
                             state_gate
                                 .close_preflight
-                                .destroy_barriers
-                                .register(vec![label_gate.clone()]),
+                                .register_destroy_barrier(vec![label_gate.clone()]),
                         )
                     } else {
                         None
@@ -1847,6 +1930,7 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                 if keep_promised {
                     crate::await_destroy_barrier_with_fallback(
                         &app,
+                        &state,
                         barrier,
                         std::slice::from_ref(&label),
                     )

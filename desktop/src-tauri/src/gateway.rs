@@ -458,11 +458,6 @@ impl GatewayManager {
             .runtimes
             .insert(gateway_id.to_string(), rt);
     }
-
-    #[cfg(test)]
-    pub(crate) fn clear_test_runtime(&self, gateway_id: &str) {
-        self.state.lock().unwrap().runtimes.remove(gateway_id);
-    }
 }
 
 /// Split a synthesized row id back into (gateway id, owner, devserver id);
@@ -2201,13 +2196,14 @@ fn invalidate_gateway(
     }
 }
 
-/// Invalidate work and intent together before waiting for policy or teardown.
-/// Successors can start, but wait for the ordered teardown before discovery.
-pub async fn cascade_disconnect<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+/// Invalidate work and intent together before waiting for policy or teardown,
+/// parameterized on the UI row-change notifier so both production Tauri callers
+/// and scripted host tests exercise the exact same cascade implementation.
+pub(crate) async fn cascade_disconnect_with_notify(
     state: &Arc<AppState>,
     gateway_id: &str,
     reason: CascadeReason,
+    notify_rows_changed: impl FnOnce(),
 ) {
     let GatewayTeardown {
         attempt,
@@ -2222,7 +2218,7 @@ pub async fn cascade_disconnect<R: tauri::Runtime>(
                 parse_synthesized_id(ds_id).is_some_and(|(gw_id, _, _)| gw_id == gateway_id)
             });
     }
-    signal_rows_changed(app, state);
+    notify_rows_changed();
     if let Some(previous) = previous {
         previous.cancelled().await;
     }
@@ -2258,6 +2254,20 @@ pub async fn cascade_disconnect<R: tauri::Runtime>(
         live.teardowns.remove(gateway_id);
     }
     finished.cancel();
+}
+
+/// Invalidate work and intent together before waiting for policy or teardown.
+/// Successors can start, but wait for the ordered teardown before discovery.
+pub async fn cascade_disconnect<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &Arc<AppState>,
+    gateway_id: &str,
+    reason: CascadeReason,
+) {
+    cascade_disconnect_with_notify(state, gateway_id, reason, || {
+        signal_rows_changed(app, state);
+    })
+    .await;
 }
 
 /// Startup autoconnect: every enabled gateway connects non-interactively

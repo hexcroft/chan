@@ -3769,17 +3769,27 @@ pub(crate) fn handle_macos_should_terminate(app: &tauri::AppHandle) -> usize {
 // DestroyBarrier and multi-barrier hub
 // ---------------------------------------------------------------------------
 
-/// Barrier awaiting `WindowEvent::Destroyed` across a set of window labels.
+/// Barrier awaiting `WindowEvent::Destroyed` across a set of window labels,
+/// optionally pinned to each label's `(native_incarnation, started_gen)` at
+/// registration time so an overdue fallback never destroys a replacement.
 pub(crate) struct DestroyBarrier {
-    remaining: Mutex<HashSet<String>>,
+    remaining: Mutex<HashMap<String, Option<(u64, u64)>>>,
     notify: Notify,
 }
 
 impl DestroyBarrier {
     /// Construct a barrier tracking `labels`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(labels: impl IntoIterator<Item = String>) -> Self {
+        Self::new_with_identities(labels.into_iter().map(|label| (label, None)))
+    }
+
+    /// Construct a barrier tracking `(label, expected_identity)` pairs.
+    pub(crate) fn new_with_identities(
+        entries: impl IntoIterator<Item = (String, Option<(u64, u64)>)>,
+    ) -> Self {
         Self {
-            remaining: Mutex::new(labels.into_iter().collect()),
+            remaining: Mutex::new(entries.into_iter().collect()),
             notify: Notify::new(),
         }
     }
@@ -3788,7 +3798,7 @@ impl DestroyBarrier {
     pub(crate) fn mark_destroyed(&self, label: &str) {
         let empty = {
             let mut remaining = lock_or_recover(&self.remaining);
-            if !remaining.remove(label) {
+            if remaining.remove(label).is_none() {
                 return;
             }
             remaining.is_empty()
@@ -3798,10 +3808,28 @@ impl DestroyBarrier {
         }
     }
 
+    /// Whether `label` is still pending destruction in this barrier and, if an
+    /// expected `(native_incarnation, started_gen)` identity was recorded at
+    /// registration time, still matches `current_identity`.
+    pub(crate) fn is_pending_matching(
+        &self,
+        label: &str,
+        current_identity: Option<(u64, u64)>,
+    ) -> bool {
+        let remaining = lock_or_recover(&self.remaining);
+        let Some(expected) = remaining.get(label) else {
+            return false;
+        };
+        match expected {
+            Some(exp) => current_identity == Some(*exp),
+            None => true,
+        }
+    }
+
     /// Snapshot sorted labels that have not yet been destroyed.
     pub(crate) fn remaining_labels(&self) -> Vec<String> {
         let remaining = lock_or_recover(&self.remaining);
-        let mut labels: Vec<String> = remaining.iter().cloned().collect();
+        let mut labels: Vec<String> = remaining.keys().cloned().collect();
         labels.sort();
         labels
     }
@@ -3848,6 +3876,11 @@ impl DestroyBarrierRegistration {
         &self.barrier
     }
 
+    /// Clone a handle to the underlying `DestroyBarrier` for main-thread checks.
+    pub(crate) fn barrier_arc(&self) -> Arc<DestroyBarrier> {
+        Arc::clone(&self.barrier)
+    }
+
     /// Wait up to `timeout` for all labels registered on this barrier.
     pub(crate) async fn wait_all(&self, timeout: Duration) -> Vec<String> {
         self.barrier.wait_all(timeout).await
@@ -3863,12 +3896,21 @@ impl Drop for DestroyBarrierRegistration {
 
 impl DestroyBarrierHub {
     /// Register a new `DestroyBarrier` for `labels`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn register(
         &self,
         labels: impl IntoIterator<Item = String>,
     ) -> DestroyBarrierRegistration {
+        self.register_with_identities(labels.into_iter().map(|label| (label, None)))
+    }
+
+    /// Register a new `DestroyBarrier` pinned to each label's expected identity.
+    pub(crate) fn register_with_identities(
+        &self,
+        entries: impl IntoIterator<Item = (String, Option<(u64, u64)>)>,
+    ) -> DestroyBarrierRegistration {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let barrier = Arc::new(DestroyBarrier::new(labels));
+        let barrier = Arc::new(DestroyBarrier::new_with_identities(entries));
         {
             let mut map = lock_or_recover(&self.barriers);
             map.insert(id, Arc::clone(&barrier));
@@ -4009,6 +4051,21 @@ impl WebView2FlushTracker {
                 && signal.pid == pid
                 && signal.outcome() == WebView2ExitOutcome::Running
         })
+    }
+
+    /// Return the subset of tracked `(udf, generation)` keys that are no longer
+    /// `Running` and whose COM event subscriptions can safely be retired.
+    pub(crate) fn settled_token_keys(
+        &self,
+        keys: impl IntoIterator<Item = (WebView2Udf, u64)>,
+    ) -> Vec<(WebView2Udf, u64)> {
+        let map = lock_or_recover(&self.processes);
+        keys.into_iter()
+            .filter(|key| {
+                !map.get(key)
+                    .is_some_and(|signal| signal.outcome() == WebView2ExitOutcome::Running)
+            })
+            .collect()
     }
 
     /// Track a browser process `(udf, pid)`, reusing an existing running entry
@@ -4397,6 +4454,23 @@ pub(crate) mod webview2_windows {
         });
     }
 
+    /// Retire COM `BrowserProcessExited` tokens ONLY for generations that are
+    /// no longer `Running`, retaining subscriptions for still-running browser
+    /// processes so late exits after a flush timeout are still observed.
+    pub(crate) fn retire_settled_tokens_on_main(tracker: &WebView2FlushTracker) {
+        WEBVIEW2_ENV_TOKENS.with(|tokens| {
+            if let Ok(mut map) = tokens.try_borrow_mut() {
+                let settled = tracker.settled_token_keys(map.keys().copied());
+                for key in settled {
+                    if let Some((env5, token)) = map.remove(&key) {
+                        // SAFETY: every stored environment/token belongs to this STA thread.
+                        let _ = unsafe { env5.remove_BrowserProcessExited(token) };
+                    }
+                }
+            }
+        });
+    }
+
     /// Retire every active `BrowserProcessExited` token on the main STA thread.
     pub(crate) fn retire_all_tokens_on_main() {
         WEBVIEW2_ENV_TOKENS.with(|tokens| {
@@ -4481,6 +4555,23 @@ impl ClosePreflightState {
         self.claims
             .invalidate_for_navigation(label, incarnation, new_started_gen);
         Some(new_started_gen)
+    }
+
+    /// Register a `DestroyBarrier` pinned to each label's current
+    /// `(native_incarnation, started_gen)` snapshot so an overdue fallback
+    /// never destroys a replacement window.
+    pub(crate) fn register_destroy_barrier(
+        &self,
+        labels: impl IntoIterator<Item = String>,
+    ) -> DestroyBarrierRegistration {
+        let entries = labels.into_iter().map(|label| {
+            let identity = self
+                .registry
+                .snapshot_window(&label)
+                .map(|snap| (snap.native_incarnation, snap.started_gen));
+            (label, identity)
+        });
+        self.destroy_barriers.register_with_identities(entries)
     }
 
     /// Propagate `WindowEvent::Destroyed` to the document registry, active

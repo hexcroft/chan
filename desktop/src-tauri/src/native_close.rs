@@ -1,7 +1,6 @@
 //! Decisions for one native window, before any session or registry discard.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -10,15 +9,53 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use crate::{last_window, AppState};
 
 #[derive(Default)]
-pub(crate) struct NativeCloses {
-    windows: Mutex<HashMap<String, NativeWindow>>,
-    closing: AtomicUsize,
+struct ExitHoldState {
+    closing: usize,
+    exit_requested_while_closing: bool,
+    on_exit_released: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-struct Closing<'a>(&'a AtomicUsize);
+#[derive(Default)]
+pub(crate) struct NativeCloses {
+    windows: Mutex<HashMap<String, NativeWindow>>,
+    exit_hold: Mutex<ExitHoldState>,
+}
+
+pub(crate) struct Closing<'a> {
+    exit_hold: &'a Mutex<ExitHoldState>,
+    released: bool,
+}
+
+impl Closing<'_> {
+    /// Release the exit hold immediately before the caller explicitly triggers
+    /// last-window quit so the drop callback does not fire a duplicate retry.
+    pub(crate) fn release_for_quit(mut self) {
+        self.released = true;
+        let mut hold = self.exit_hold.lock().unwrap_or_else(|e| e.into_inner());
+        hold.closing = hold.closing.saturating_sub(1);
+        if hold.closing == 0 {
+            hold.exit_requested_while_closing = false;
+        }
+    }
+}
+
 impl Drop for Closing<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if self.released {
+            return;
+        }
+        let callback = {
+            let mut hold = self.exit_hold.lock().unwrap_or_else(|e| e.into_inner());
+            hold.closing = hold.closing.saturating_sub(1);
+            if hold.closing == 0 && std::mem::take(&mut hold.exit_requested_while_closing) {
+                hold.on_exit_released.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(cb) = callback {
+            cb();
+        }
     }
 }
 
@@ -97,13 +134,38 @@ pub(crate) enum Answer {
 }
 
 impl NativeCloses {
-    pub(crate) fn closing(&self) -> bool {
-        self.closing.load(Ordering::SeqCst) > 0
+    /// Atomically check whether a last-window native close currently holds
+    /// exit; if so, latch a deferred exit retry so releasing the hold invokes
+    /// the registered `on_exit_released` callback instead of stranding a
+    /// 0-window process.
+    pub(crate) fn defer_exit_if_closing(&self) -> bool {
+        let mut hold = self.exit_hold.lock().unwrap_or_else(|e| e.into_inner());
+        if hold.closing > 0 {
+            hold.exit_requested_while_closing = true;
+            return true;
+        }
+        false
     }
 
-    fn hold_exit(&self) -> Closing<'_> {
-        self.closing.fetch_add(1, Ordering::SeqCst);
-        Closing(&self.closing)
+    /// Install the callback invoked when the last [`Closing`] guard drops after
+    /// an exit trigger arrived while the hold was active.
+    pub(crate) fn set_on_exit_released<F>(&self, callback: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self.exit_hold
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_exit_released = Some(Arc::new(callback));
+    }
+
+    pub(crate) fn hold_exit(&self) -> Closing<'_> {
+        let mut hold = self.exit_hold.lock().unwrap_or_else(|e| e.into_inner());
+        hold.closing = hold.closing.saturating_add(1);
+        Closing {
+            exit_hold: &self.exit_hold,
+            released: false,
+        }
     }
 
     /// Called before build/navigation. A destroy retires the identity, so a
@@ -476,7 +538,8 @@ pub(crate) async fn answer_with_revision(
     // An owner can destroy the surface while its asynchronous teardown is
     // still running. Hold Tauri's implicit exit until cleanup finishes; an
     // explicit app quit still follows its existing confirmed shutdown path.
-    let _closing = (close && pending.decision.last_shown).then(|| state.native_closes.hold_exit());
+    let mut closing =
+        (close && pending.decision.last_shown).then(|| state.native_closes.hold_exit());
     if let Some(exit) = pending.exit {
         let applied = if let Some(window_id) = label.strip_prefix("local::") {
             state
@@ -523,6 +586,9 @@ pub(crate) async fn answer_with_revision(
             }
             drop(window_claim.take());
             if pending.decision.last_shown {
+                if let Some(hold) = closing.take() {
+                    hold.release_for_quit();
+                }
                 quit_after_close(&app);
             }
             return Ok(Answer::Closed);
@@ -566,6 +632,9 @@ pub(crate) async fn answer_with_revision(
             res.commit_awaiting_destroy();
         }
         drop(window_claim.take());
+        if let Some(hold) = closing.take() {
+            hold.release_for_quit();
+        }
         quit_after_close(&app);
         return Ok(Answer::Closed);
     }
@@ -624,7 +693,7 @@ pub(super) async fn close_remote_window(
 }
 
 fn quit_after_close(app: &AppHandle) {
-    crate::request_quit(app);
+    crate::request_last_window_quit_after_close(app);
 }
 
 /// A connecting/control page has no SPA modal. The same native decision is

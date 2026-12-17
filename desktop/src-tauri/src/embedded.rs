@@ -51,6 +51,8 @@ pub struct EmbeddedServer {
     /// in its URL as `?t=`, and the SPA presents it on every `/api/library/*`
     /// call; it gates that loopback surface (see [`launcher_token`](Self::launcher_token)).
     launcher_token: String,
+    #[cfg(test)]
+    test_active_transfers: Mutex<HashSet<String>>,
 }
 
 /// Everything the launcher's registries and stores need from the desktop,
@@ -270,6 +272,8 @@ impl EmbeddedServer {
             terminal_url: tokio::sync::Mutex::new(None),
             pending_window_ops: tokio::sync::Mutex::new(pending_window_ops),
             launcher_token,
+            #[cfg(test)]
+            test_active_transfers: Mutex::new(HashSet::new()),
         }
     }
 
@@ -439,10 +443,32 @@ impl EmbeddedServer {
     /// transfers live on that server, so it's absent from these records and reads
     /// `false` -- correct, it's not ours to guard.
     pub fn window_has_active_transfer(&self, window_id: &str) -> bool {
+        #[cfg(test)]
+        if self
+            .test_active_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(window_id)
+        {
+            return true;
+        }
         let records = self.local_window_records();
         match tenant_prefix_for_window(&records, window_id) {
             Some(prefix) => self.host.tenant_has_active_transfer(&prefix, window_id),
             None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_window_active_transfer_for_tests(&self, window_id: &str, active: bool) {
+        let mut set = self
+            .test_active_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if active {
+            set.insert(window_id.to_string());
+        } else {
+            set.remove(window_id);
         }
     }
 

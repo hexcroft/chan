@@ -73,7 +73,7 @@ pub(crate) trait PreflightPageHost: Send + Sync + Clone + 'static {
     fn on_main<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> T + Send + 'static,
-    ) -> impl Future<Output = Result<T, String>> + Send;
+    ) -> impl Future<Output = Result<T, String>> + Send + 'static;
 
     /// Best-effort synchronous main-thread scheduling used by RAII drop paths
     /// that cannot await a round-trip.
@@ -119,7 +119,7 @@ pub(crate) trait PreflightPageHost: Send + Sync + Clone + 'static {
         reason: &str,
         active_transfer: ActiveTransferKind,
         confirm_label: &str,
-    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send;
+    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send + 'static;
 
     fn prompt_multi_window_unconfirmed(
         &self,
@@ -127,7 +127,7 @@ pub(crate) trait PreflightPageHost: Send + Sync + Clone + 'static {
         title: &str,
         summary: &MultiWindowPromptSummary,
         confirm_label: &str,
-    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send;
+    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send + 'static;
 
     fn close_window_graceful(&self, label: &str) -> Result<(), String>;
 
@@ -155,6 +155,26 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
         gesture: last_window::Gesture,
     ) -> Result<(Option<last_window::Reading>, last_window::CloseReservation), String>;
 
+    fn last_window_check_set(
+        &self,
+        state: &AppState,
+        labels: &[String],
+        gesture: last_window::Gesture,
+    ) -> Result<(), String>;
+
+    fn last_window_reserve_set(
+        &self,
+        state: &AppState,
+        labels: &[String],
+        gesture: last_window::Gesture,
+    ) -> Result<
+        (
+            Option<last_window::Reading>,
+            last_window::CloseSetReservation,
+        ),
+        String,
+    >;
+
     fn last_shown_tmux_connection(&self, state: &AppState, label: &str)
         -> Option<(String, String)>;
 
@@ -180,6 +200,13 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
         state: &Arc<AppState>,
         version: &str,
     ) -> impl Future<Output = ()> + Send;
+
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    fn deliver_pending_update_ui(
+        &self,
+        state: &Arc<AppState>,
+        wait_for_host: bool,
+    ) -> impl Future<Output = bool> + Send;
 
     fn notify_host_event(&self, state: &AppState, event: HostNotice);
 
@@ -217,7 +244,7 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
 
     fn register_webview2_windows_on_main(&self, state: &AppState);
 
-    fn retire_webview2_tokens_on_main(&self);
+    fn retire_webview2_tokens_on_main(&self, state: &AppState, retain_running: bool);
 
     fn stop_all_embedded(&self, state: &AppState) -> impl Future<Output = ()> + Send;
 
@@ -233,8 +260,9 @@ impl PreflightPageHost for tauri::AppHandle {
     fn on_main<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> T + Send + 'static,
-    ) -> impl Future<Output = Result<T, String>> + Send {
-        crate::window_ops::on_main(self, f)
+    ) -> impl Future<Output = Result<T, String>> + Send + 'static {
+        let app = self.clone();
+        async move { crate::window_ops::on_main(&app, f).await }
     }
 
     fn schedule_on_main(&self, f: impl FnOnce() + Send + 'static) {
@@ -309,7 +337,7 @@ impl PreflightPageHost for tauri::AppHandle {
         reason: &str,
         active_transfer: ActiveTransferKind,
         confirm_label: &str,
-    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send {
+    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send + 'static {
         let app = self.clone();
         let parent_label = parent_label.map(str::to_string);
         let title = title.to_string();
@@ -339,7 +367,7 @@ impl PreflightPageHost for tauri::AppHandle {
         title: &str,
         summary: &MultiWindowPromptSummary,
         confirm_label: &str,
-    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send {
+    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send + 'static {
         let app = self.clone();
         let parent_label = parent_label.map(str::to_string);
         let title = title.to_string();
@@ -407,6 +435,30 @@ impl DesktopActionHost for tauri::AppHandle {
         gesture: last_window::Gesture,
     ) -> Result<(Option<last_window::Reading>, last_window::CloseReservation), String> {
         last_window::reserve_window(self, state, &state.last_window_gate, label, gesture)
+    }
+
+    fn last_window_check_set(
+        &self,
+        state: &AppState,
+        labels: &[String],
+        gesture: last_window::Gesture,
+    ) -> Result<(), String> {
+        last_window::check_set(self, state, labels, gesture)
+    }
+
+    fn last_window_reserve_set(
+        &self,
+        state: &AppState,
+        labels: &[String],
+        gesture: last_window::Gesture,
+    ) -> Result<
+        (
+            Option<last_window::Reading>,
+            last_window::CloseSetReservation,
+        ),
+        String,
+    > {
+        last_window::reserve_window_set(self, state, &state.last_window_gate, labels, gesture)
     }
 
     fn last_shown_tmux_connection(
@@ -491,38 +543,21 @@ impl DesktopActionHost for tauri::AppHandle {
         let state = Arc::clone(state);
         let version = version.to_string();
         async move {
-            let app_check = app.clone();
-            let open = crate::window_ops::on_main(&app, move || {
-                app_check
-                    .webview_windows()
-                    .into_keys()
-                    .filter(|l| last_window::keeps_chan_running(l))
-                    .count()
-            })
-            .await
-            .unwrap_or(0);
-            if open == 0 {
-                if let Err(err) = crate::ensure_boot_window_for_host(Arc::clone(&state)).await {
-                    tracing::warn!(
-                        error = %err,
-                        "restoring a window after postponed update failed"
-                    );
-                }
-            }
-            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-            crate::notify_desktop_update_ready(&app, &version, false);
-            gateway::emit_notice(
-                &app,
-                "warning",
-                "desktop",
-                "desktop",
-                "chan-desktop",
-                "Update postponed",
-                &format!(
-                    "Chan {version} update was postponed because browser storage flush could not be verified. Restart when you are ready to try again."
-                ),
-            );
+            #[cfg(any(windows, test))]
+            crate::restore_update_ready_ui_with(&app, &state, &version).await;
+            #[cfg(not(any(windows, test)))]
+            let _ = (&app, &state, &version);
         }
+    }
+
+    fn deliver_pending_update_ui(
+        &self,
+        state: &Arc<AppState>,
+        wait_for_host: bool,
+    ) -> impl Future<Output = bool> + Send {
+        let app = self.clone();
+        let state = Arc::clone(state);
+        async move { crate::deliver_pending_update_ui_on_app(&app, &state, wait_for_host).await }
     }
 
     fn notify_host_event(&self, _state: &AppState, event: HostNotice) {
@@ -613,9 +648,17 @@ impl DesktopActionHost for tauri::AppHandle {
         let _ = state;
     }
 
-    fn retire_webview2_tokens_on_main(&self) {
+    fn retire_webview2_tokens_on_main(&self, state: &AppState, retain_running: bool) {
         #[cfg(windows)]
-        close_preflight::webview2_windows::retire_all_tokens_on_main();
+        if retain_running {
+            close_preflight::webview2_windows::retire_settled_tokens_on_main(
+                &state.close_preflight.webview2,
+            );
+        } else {
+            close_preflight::webview2_windows::retire_all_tokens_on_main();
+        }
+        #[cfg(not(windows))]
+        let _ = (state, retain_running);
     }
 
     fn stop_all_embedded(&self, state: &AppState) -> impl Future<Output = ()> + Send {
@@ -658,7 +701,7 @@ impl<R: tauri::Runtime> PreflightPageHost for TauriReloadHost<R> {
     fn on_main<T: Send + 'static>(
         &self,
         f: impl FnOnce() -> T + Send + 'static,
-    ) -> impl Future<Output = Result<T, String>> + Send {
+    ) -> impl Future<Output = Result<T, String>> + Send + 'static {
         let app = self.app.clone();
         async move {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -742,7 +785,7 @@ impl<R: tauri::Runtime> PreflightPageHost for TauriReloadHost<R> {
         reason: &str,
         active_transfer: ActiveTransferKind,
         confirm_label: &str,
-    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send {
+    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send + 'static {
         let title = title.to_string();
         let window_title = window_title.to_string();
         let reason = reason.to_string();
@@ -769,7 +812,7 @@ impl<R: tauri::Runtime> PreflightPageHost for TauriReloadHost<R> {
         title: &str,
         summary: &MultiWindowPromptSummary,
         confirm_label: &str,
-    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send {
+    ) -> impl Future<Output = UnconfirmedCloseChoice> + Send + 'static {
         let title = title.to_string();
         let summary = summary.clone();
         let confirm_label = confirm_label.to_string();
@@ -932,6 +975,7 @@ pub(crate) mod test_driver {
         confirm_hook: Mutex<Option<ConfirmHandler>>,
         on_main_hook: Mutex<Option<OnMainHook>>,
         on_main_fail_at: Mutex<Option<usize>>,
+        reload_in_page_error: Mutex<Option<String>>,
         tmux_detach_hook: Mutex<Option<TmuxDetachHook>>,
         remote_discard_hook: Mutex<Option<RemoteDiscardHook>>,
         on_main_calls: AtomicUsize,
@@ -956,6 +1000,8 @@ pub(crate) mod test_driver {
         cascaded_gateways: Mutex<Vec<(String, gateway::CascadeReason)>>,
         launcher_refreshes: AtomicUsize,
         launchers_closed: AtomicUsize,
+        launcher_ready: AtomicBool,
+        webview2_subscriptions: Mutex<HashMap<(close_preflight::WebView2Udf, u64), u32>>,
         embedded_stopped: AtomicUsize,
         terminal_shutdown_actions: Mutex<Vec<ShutdownTargetAction>>,
     }
@@ -992,6 +1038,7 @@ pub(crate) mod test_driver {
                     confirm_hook: Mutex::new(None),
                     on_main_hook: Mutex::new(None),
                     on_main_fail_at: Mutex::new(None),
+                    reload_in_page_error: Mutex::new(None),
                     tmux_detach_hook: Mutex::new(None),
                     remote_discard_hook: Mutex::new(None),
                     on_main_calls: AtomicUsize::new(0),
@@ -1016,6 +1063,8 @@ pub(crate) mod test_driver {
                     cascaded_gateways: Mutex::new(Vec::new()),
                     launcher_refreshes: AtomicUsize::new(0),
                     launchers_closed: AtomicUsize::new(0),
+                    launcher_ready: AtomicBool::new(true),
+                    webview2_subscriptions: Mutex::new(HashMap::new()),
                     embedded_stopped: AtomicUsize::new(0),
                     terminal_shutdown_actions: Mutex::new(Vec::new()),
                 }),
@@ -1221,6 +1270,79 @@ pub(crate) mod test_driver {
 
         pub(crate) fn fail_on_main_at(&self, turn: usize) {
             *self.inner.on_main_fail_at.lock().unwrap() = Some(turn);
+        }
+
+        pub(crate) fn set_reload_in_page_error(&self, error: Option<String>) {
+            *self.inner.reload_in_page_error.lock().unwrap() = error;
+        }
+
+        pub(crate) fn set_launcher_ready(&self, ready: bool) {
+            self.inner.launcher_ready.store(ready, Ordering::SeqCst);
+        }
+
+        pub(crate) fn subscribe_webview2_process(
+            &self,
+            udf: close_preflight::WebView2Udf,
+            pid: u32,
+        ) -> (u64, Arc<close_preflight::WebView2ProcessSignal>) {
+            let (generation, signal) = self
+                .inner
+                .state
+                .close_preflight
+                .webview2
+                .record_process(udf, pid);
+            self.inner
+                .webview2_subscriptions
+                .lock()
+                .unwrap()
+                .insert((udf, generation), pid);
+            (generation, signal)
+        }
+
+        /// Simulate a COM `BrowserProcessExited` callback: succeeds ONLY while
+        /// `(udf, generation)` still holds an active subscription token.
+        pub(crate) fn deliver_webview2_exit(
+            &self,
+            udf: close_preflight::WebView2Udf,
+            generation: u64,
+            normal: bool,
+        ) -> bool {
+            let pid = {
+                let map = self.inner.webview2_subscriptions.lock().unwrap();
+                map.get(&(udf, generation)).copied()
+            };
+            let Some(pid) = pid else {
+                return false;
+            };
+            let recorded = self
+                .inner
+                .state
+                .close_preflight
+                .webview2
+                .record_process_exit(udf, generation, pid, normal);
+            if recorded {
+                self.inner
+                    .webview2_subscriptions
+                    .lock()
+                    .unwrap()
+                    .remove(&(udf, generation));
+            }
+            recorded
+        }
+
+        pub(crate) fn active_webview2_subscriptions(
+            &self,
+        ) -> Vec<(close_preflight::WebView2Udf, u64)> {
+            let mut keys: Vec<_> = self
+                .inner
+                .webview2_subscriptions
+                .lock()
+                .unwrap()
+                .keys()
+                .copied()
+                .collect();
+            keys.sort();
+            keys
         }
 
         pub(crate) fn set_tmux_detach_hook<F>(&self, hook: F)
@@ -1436,7 +1558,7 @@ pub(crate) mod test_driver {
         fn on_main<T: Send + 'static>(
             &self,
             f: impl FnOnce() -> T + Send + 'static,
-        ) -> impl Future<Output = Result<T, String>> + Send {
+        ) -> impl Future<Output = Result<T, String>> + Send + 'static {
             let driver = self.clone();
             async move {
                 let turn = driver.inner.on_main_calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1554,7 +1676,7 @@ pub(crate) mod test_driver {
             reason: &str,
             active_transfer: ActiveTransferKind,
             confirm_label: &str,
-        ) -> impl Future<Output = UnconfirmedCloseChoice> + Send {
+        ) -> impl Future<Output = UnconfirmedCloseChoice> + Send + 'static {
             let driver = self.clone();
             let body = close_preflight::format_single_window_unverified_prompt(
                 window_title,
@@ -1589,7 +1711,7 @@ pub(crate) mod test_driver {
             _title: &str,
             summary: &MultiWindowPromptSummary,
             _confirm_label: &str,
-        ) -> impl Future<Output = UnconfirmedCloseChoice> + Send {
+        ) -> impl Future<Output = UnconfirmedCloseChoice> + Send + 'static {
             let driver = self.clone();
             self.inner
                 .multi_prompt_parents
@@ -1647,6 +1769,9 @@ pub(crate) mod test_driver {
         fn reload_in_page(&self, label: &str) -> Result<(), String> {
             if !self.has_window(label) {
                 return Err(format!("window {label} is not open"));
+            }
+            if let Some(err) = self.inner.reload_in_page_error.lock().unwrap().clone() {
+                return Err(err);
             }
             self.inner
                 .reloaded_in_page
@@ -1719,6 +1844,41 @@ pub(crate) mod test_driver {
             )
         }
 
+        fn last_window_check_set(
+            &self,
+            state: &AppState,
+            labels: &[String],
+            gesture: last_window::Gesture,
+        ) -> Result<(), String> {
+            let buried = last_window::put_away(state);
+            let shown = self.shown_labels_excluding(&buried);
+            last_window::check_set_with_shown(&shown, state, labels, gesture)
+        }
+
+        fn last_window_reserve_set(
+            &self,
+            state: &AppState,
+            labels: &[String],
+            gesture: last_window::Gesture,
+        ) -> Result<
+            (
+                Option<last_window::Reading>,
+                last_window::CloseSetReservation,
+            ),
+            String,
+        > {
+            let buried = last_window::put_away(state);
+            let shown = self.shown_labels_excluding(&buried);
+            last_window::reserve_set_with_shown(
+                &shown,
+                &buried,
+                state,
+                &state.last_window_gate,
+                labels,
+                gesture,
+            )
+        }
+
         fn last_shown_tmux_connection(
             &self,
             state: &AppState,
@@ -1736,20 +1896,17 @@ pub(crate) mod test_driver {
                 .get(label)
                 .map(|w| w.title.clone())
                 .unwrap_or_else(|| label.to_string());
-            state.bury_window(label, &title);
+            if label.starts_with("control-terminal-") {
+                if let Some(win) = self.inner.windows.lock().unwrap().get_mut(label) {
+                    win.visible = false;
+                }
+            }
             self.inner
                 .buried_labels
                 .lock()
                 .unwrap()
                 .push(label.to_string());
-            if label.starts_with("local::") {
-                if let Some(view) = state.local_watcher_view() {
-                    view.bury(label);
-                }
-                crate::persist_window_hidden(state, label, true);
-            } else if label.starts_with("control-terminal-") {
-                crate::persist_window_hidden(state, label, true);
-            }
+            serve::bury_window_state(state, label, &title);
         }
 
         fn hide_window_in_place(&self, state: &AppState, label: &str) {
@@ -1837,23 +1994,72 @@ pub(crate) mod test_driver {
 
         fn restore_update_ready_ui(
             &self,
-            _state: &Arc<AppState>,
+            state: &Arc<AppState>,
             version: &str,
         ) -> impl Future<Output = ()> + Send {
-            self.inner
-                .restored_update_ui
-                .lock()
-                .unwrap()
-                .push(version.to_string());
-            self.inner
-                .notices
-                .lock()
-                .unwrap()
-                .push(HostNotice::UpdateReady {
-                    version: version.to_string(),
-                    installed: false,
-                });
-            std::future::ready(())
+            let driver = self.clone();
+            let state = Arc::clone(state);
+            let version = version.to_string();
+            async move {
+                driver
+                    .inner
+                    .restored_update_ui
+                    .lock()
+                    .unwrap()
+                    .push(version.clone());
+                crate::restore_update_ready_ui_with(&driver, &state, &version).await;
+            }
+        }
+
+        fn deliver_pending_update_ui(
+            &self,
+            state: &Arc<AppState>,
+            _wait_for_host: bool,
+        ) -> impl Future<Output = bool> + Send {
+            let driver = self.clone();
+            let state = Arc::clone(state);
+            async move {
+                if !driver.inner.launcher_ready.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let has_visible_host = driver
+                    .on_main({
+                        let drv = driver.clone();
+                        move || {
+                            drv.list_window_labels().into_iter().any(|label| {
+                                crate::launcher_panel::can_host_panel(&label)
+                                    && drv.probe_window(&label).is_some_and(|p| p.visible)
+                            })
+                        }
+                    })
+                    .await
+                    .unwrap_or(false);
+                if !has_visible_host {
+                    return false;
+                }
+                let Some(replay) = state.take_pending_update_ui_replay() else {
+                    return false;
+                };
+                driver.notify_host_event(
+                    &state,
+                    HostNotice::UpdateReady {
+                        version: replay.version,
+                        installed: replay.installed,
+                    },
+                );
+                driver.notify_host_event(
+                    &state,
+                    HostNotice::Gateway {
+                        level: "warning".to_string(),
+                        scope: "desktop".to_string(),
+                        source_id: "desktop".to_string(),
+                        source_label: "chan-desktop".to_string(),
+                        title: replay.notice_title,
+                        body: replay.notice_body,
+                    },
+                );
+                true
+            }
         }
 
         fn notify_host_event(&self, _state: &AppState, event: HostNotice) {
@@ -1949,22 +2155,16 @@ pub(crate) mod test_driver {
                 .lock()
                 .unwrap()
                 .push((id.to_string(), reason));
-            let synth_ids = gateway::synthesized_devserver_ids_for_gateway(state, id);
-            state
-                .close_preflight
-                .connection_admission
-                .invalidate_gateway_with(id, &synth_ids, |_| {
-                    for synth_id in &synth_ids {
-                        state.devservers.remove(synth_id);
-                        state
-                            .devserver_connecting
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(synth_id);
+            let state = Arc::clone(state);
+            let id = id.to_string();
+            async move {
+                gateway::cascade_disconnect_with_notify(&state, &id, reason, || {
+                    if let Some(embedded) = state.embedded() {
+                        embedded.signal_library_change();
                     }
-                });
-            state.gateway_manager.clear_test_runtime(id);
-            std::future::ready(())
+                })
+                .await;
+            }
         }
 
         fn refresh_launcher(&self, state: &AppState) {
@@ -1980,7 +2180,20 @@ pub(crate) mod test_driver {
 
         fn register_webview2_windows_on_main(&self, _state: &AppState) {}
 
-        fn retire_webview2_tokens_on_main(&self) {}
+        fn retire_webview2_tokens_on_main(&self, state: &AppState, retain_running: bool) {
+            let mut map = self.inner.webview2_subscriptions.lock().unwrap();
+            if retain_running {
+                let settled = state
+                    .close_preflight
+                    .webview2
+                    .settled_token_keys(map.keys().copied());
+                for key in settled {
+                    map.remove(&key);
+                }
+            } else {
+                map.clear();
+            }
+        }
 
         fn stop_all_embedded(&self, state: &AppState) -> impl Future<Output = ()> + Send {
             self.inner.embedded_stopped.fetch_add(1, Ordering::SeqCst);

@@ -26,19 +26,51 @@ use tokio::sync::{watch, Notify};
 use crate::devserver::{ConnectionRows, DevserverConn};
 use crate::window_watcher::{
     native_label, watch_loop, NativeSurface, PendingDeleteAttempt, PendingDeleteState, PendingHide,
-    PendingHideState, WatchLoopStop, WatcherViewState, WindowFeed,
+    PendingHideState, ReloadTargetIdentity, WatchLoopStop, WatcherViewState, WindowFeed,
 };
 use crate::{serve, AppState};
 
 /// Library id of the embedded local-disk library.
 const LOCAL_LIBRARY_ID: &str = "local";
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn request_devserver_reload(
     label: &str,
     connected: bool,
     view: Option<&WatcherViewState>,
 ) -> bool {
-    connected && view.is_some_and(|view| view.request_reload(label))
+    request_devserver_reload_for_target(label, connected, view, None)
+}
+
+pub(crate) fn request_devserver_reload_for_target(
+    label: &str,
+    connected: bool,
+    view: Option<&WatcherViewState>,
+    expected: Option<ReloadTargetIdentity>,
+) -> bool {
+    connected && view.is_some_and(|view| view.request_reload_for_target(label, expected))
+}
+
+/// Verify that `label` still holds the `(native_incarnation, started_gen)`
+/// captured at reload approval time, rejecting stale watcher handoffs after a
+/// replacement or intervening navigation.
+pub(crate) fn reload_target_matches(
+    state: &AppState,
+    label: &str,
+    expected: Option<ReloadTargetIdentity>,
+) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    let snap = state.close_preflight.registry.snapshot_window(label);
+    if expected.native_incarnation > 0 {
+        snap.is_some_and(|s| {
+            s.native_incarnation == expected.native_incarnation
+                && s.started_gen == expected.started_gen
+        })
+    } else {
+        snap.is_none()
+    }
 }
 
 async fn prepare_remote_navigation(
@@ -1019,7 +1051,12 @@ impl TauriNativeSurface {
     /// A vanished retarget never builds a window: authoritative
     /// reconciliation owns reopening, subject to the current visibility and
     /// pending-delete state.
-    fn navigate_remote(&self, record: &WindowRecord, retarget: Option<Retarget>) {
+    fn navigate_remote(
+        &self,
+        record: &WindowRecord,
+        retarget: Option<Retarget>,
+        expected_reload_target: Option<ReloadTargetIdentity>,
+    ) {
         let WindowOpener::Remote { conn } = &self.opener else {
             return;
         };
@@ -1164,7 +1201,13 @@ impl TauriNativeSurface {
                                         .mark_dispatched(&label_for_mark, ticket_for_mark);
                                 };
                                 serve::retarget_watched_remote_window(
-                                    app, &url, record, ticket, raise, mark,
+                                    app,
+                                    &url,
+                                    record,
+                                    ticket,
+                                    raise,
+                                    expected_reload_target,
+                                    mark,
                                 )
                                 .await
                             }
@@ -1406,11 +1449,19 @@ impl NativeSurface for TauriNativeSurface {
             // Remote builds resolve their navigation URL asynchronously
             // first (a gateway mint is an HTTP round trip); the in-flight
             // marker covers the whole gap.
-            WindowOpener::Remote { .. } => self.navigate_remote(&record, None),
+            WindowOpener::Remote { .. } => self.navigate_remote(&record, None, None),
         }
     }
 
     fn refresh(&self, record: &WindowRecord, reload: bool) {
+        self.refresh_with_reload_target(record, reload.then_some(None));
+    }
+
+    fn refresh_with_reload_target(
+        &self,
+        record: &WindowRecord,
+        reload: Option<Option<ReloadTargetIdentity>>,
+    ) {
         if self.is_sealed() {
             return;
         }
@@ -1441,16 +1492,34 @@ impl NativeSurface for TauriNativeSurface {
             });
         }
         if let WindowOpener::Local { addr } = &self.opener {
-            refresh_local_window(&self.app, *addr, record, reload, reload_in_page_or_log);
+            refresh_local_window_for_target(
+                &self.app,
+                *addr,
+                record,
+                reload.is_some(),
+                reload.flatten(),
+                reload_in_page_or_log,
+            );
             return;
         }
         let label = native_label(record);
+        let (reload_admitted, expected_reload_target) = match reload {
+            Some(expected) if reload_target_matches(&state, &label, expected) => (true, expected),
+            Some(_) => {
+                tracing::debug!(
+                    window = %label,
+                    "window watcher: ignoring stale remote Reload handoff"
+                );
+                (false, None)
+            }
+            None => (false, None),
+        };
         let present = self.app.get_webview_window(&label).is_some();
         if let Some(retarget) =
             self.remote_launches
-                .admit(record, self.opener.is_gateway(), reload, present)
+                .admit(record, self.opener.is_gateway(), reload_admitted, present)
         {
-            self.navigate_remote(record, Some(retarget));
+            self.navigate_remote(record, Some(retarget), expected_reload_target);
         }
     }
 
@@ -1620,6 +1689,7 @@ fn finish_surface_close_on_main(
 /// navigated (no target can be composed, or the navigation is refused) reloads
 /// the window with `in_page` instead. Generic over the runtime so that the
 /// mock runtime can drive it.
+#[cfg_attr(not(test), allow(dead_code))]
 fn refresh_local_window<R: Runtime>(
     app: &AppHandle<R>,
     addr: SocketAddr,
@@ -1627,11 +1697,30 @@ fn refresh_local_window<R: Runtime>(
     reload: bool,
     in_page: impl FnOnce(&WebviewWindow<R>),
 ) {
+    refresh_local_window_for_target(app, addr, record, reload, None, in_page);
+}
+
+fn refresh_local_window_for_target<R: Runtime>(
+    app: &AppHandle<R>,
+    addr: SocketAddr,
+    record: &WindowRecord,
+    reload: bool,
+    expected_target: Option<ReloadTargetIdentity>,
+    in_page: impl FnOnce(&WebviewWindow<R>),
+) {
     if !reload {
         return;
     }
     let label = native_label(record);
-    match serve::reload_watched_local_window(app, addr, record) {
+    let state = app.state::<Arc<AppState>>();
+    if !reload_target_matches(&state, &label, expected_target) {
+        tracing::debug!(
+            window = %label,
+            "window watcher: ignoring stale local Reload handoff"
+        );
+        return;
+    }
+    match serve::reload_watched_local_window(app, addr, record, expected_target) {
         Ok(serve::RetargetOutcome::Navigated) => {}
         Ok(outcome) => tracing::debug!(
             window = %label,
@@ -1639,6 +1728,9 @@ fn refresh_local_window<R: Runtime>(
             "window watcher: a local Reload navigated nothing"
         ),
         Err(error) => {
+            if !reload_target_matches(&state, &label, expected_target) {
+                return;
+            }
             tracing::warn!(
                 window = %label,
                 %error,

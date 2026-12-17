@@ -674,6 +674,9 @@ async fn show_async(app: &AppHandle, host: &str) -> Result<(), String> {
         eval_host(&host_window, "hostReset", 0).await;
     }
     eval_launcher(app, host, "launcherShown", 0).await;
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        crate::replay_pending_update_ui_on_launcher_shown(app, state.inner());
+    }
     Ok(())
 }
 
@@ -1016,11 +1019,19 @@ pub(crate) fn reclaim_keyboard(host: &str) {
 /// keyboard back. Any thread.
 pub(crate) fn host_page_loaded(webview: &tauri::Webview) {
     let host = webview.label().to_string();
-    if !can_host_panel(&host) || !panel_is_visible(&host) {
+    if !can_host_panel(&host) {
+        return;
+    }
+    let app = webview.app_handle().clone();
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        if state.has_pending_update_ui_replay() {
+            crate::trigger_pending_update_ui_on_visible_host(&app, state.inner());
+        }
+    }
+    if !panel_is_visible(&host) {
         return;
     }
     let _ = webview.eval(stage_js("hostCovered", 0));
-    let app = webview.app_handle().clone();
     let _ = app.run_on_main_thread(move || reclaim_keyboard(&host));
 }
 

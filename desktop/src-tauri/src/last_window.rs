@@ -32,6 +32,9 @@ pub(crate) struct Reading {
     pub own: usize,
 }
 
+/// Reserved `(label, token)` pairs returned by [`LastWindowState::check_and_reserve_close_set`].
+pub(crate) type CloseSetEntries = Vec<(String, u64)>;
+
 /// Tracks native window labels whose close or hide has been admitted under the
 /// last-window guard but whose `Destroyed` event has not yet settled.
 ///
@@ -129,6 +132,41 @@ impl LastWindowState {
         })
     }
 
+    /// Compute the last-window reading when closing or hiding every label in
+    /// `closing` simultaneously against `shown`, treating both `buried` and
+    /// already-reserved closing labels from concurrent operations as put away.
+    pub(crate) fn reading_for_set(
+        &self,
+        shown: &[String],
+        buried: &HashSet<String>,
+        closing: &[String],
+        live: usize,
+        own: usize,
+    ) -> Option<Reading> {
+        let closing_set: HashSet<&str> = closing.iter().map(String::as_str).collect();
+        let effective: HashSet<&str> = shown
+            .iter()
+            .map(String::as_str)
+            .filter(|candidate| {
+                keeps_chan_running(candidate)
+                    && !buried.contains(*candidate)
+                    && !self.contains(candidate)
+            })
+            .collect();
+        let closing_shown_count = effective
+            .iter()
+            .filter(|candidate| closing_set.contains(**candidate))
+            .count();
+        if closing_shown_count == 0 {
+            return None;
+        }
+        Some(Reading {
+            others_shown: effective.len() - closing_shown_count,
+            live,
+            own,
+        })
+    }
+
     /// Atomically evaluate [`refusal`] against `buried U pending_closing_labels`
     /// and reserve `label` when allowed. Returns the reading observed before
     /// reserving (`None` if `label` was not counted as shown) and the minted
@@ -153,6 +191,103 @@ impl LastWindowState {
         }
         let token = self.reserve_closing(label);
         Ok((reading, token))
+    }
+
+    /// Atomically evaluate [`refusal`] for closing all `labels` together
+    /// against `buried U pending_closing_labels` and reserve every unique label
+    /// in `labels` when allowed.
+    pub(crate) fn check_and_reserve_close_set(
+        &mut self,
+        shown: &[String],
+        buried: &HashSet<String>,
+        labels: &[String],
+        gesture: Gesture,
+        live: usize,
+        own: usize,
+    ) -> Result<(Option<Reading>, CloseSetEntries), String> {
+        let reading = self.reading_for_set(shown, buried, labels, live, own);
+        if let Some(reading) = reading {
+            let skip_refusal = gesture == Gesture::Hide
+                && !labels.is_empty()
+                && labels
+                    .iter()
+                    .all(|label| label.starts_with("control-terminal-"));
+            if !skip_refusal {
+                if let Some(sentence) = refusal(gesture, &reading) {
+                    return Err(sentence);
+                }
+            }
+        }
+        let mut unique_labels: Vec<String> = labels.to_vec();
+        unique_labels.sort();
+        unique_labels.dedup();
+        let tokens = unique_labels
+            .into_iter()
+            .map(|label| {
+                let token = self.reserve_closing(&label);
+                (label, token)
+            })
+            .collect();
+        Ok((reading, tokens))
+    }
+}
+
+/// RAII guard for a multi-label reservation in [`LastWindowState`].
+///
+/// Dropping an uncommitted guard immediately releases every `(label, token)` so
+/// cancelled, refused, or reinventory paths leave no stale entries behind.
+/// Calling [`commit_awaiting_destroy_for`](Self::commit_awaiting_destroy_for)
+/// retains only the labels whose native destruction was actually committed (so
+/// `on_destroyed` clears them via [`LastWindowState::clear_label`]) and
+/// immediately releases every other reserved label.
+#[derive(Debug)]
+pub(crate) struct CloseSetReservation {
+    gate: Arc<Mutex<LastWindowState>>,
+    entries: Vec<(String, u64)>,
+    committed_awaiting_destroy: bool,
+}
+
+impl CloseSetReservation {
+    pub(crate) fn new(gate: Arc<Mutex<LastWindowState>>, entries: Vec<(String, u64)>) -> Self {
+        Self {
+            gate,
+            entries,
+            committed_awaiting_destroy: false,
+        }
+    }
+
+    /// Disarm automatic rollback for labels in `committed_labels` and
+    /// immediately release any reserved label that is not being destroyed.
+    pub(crate) fn commit_awaiting_destroy_for(&mut self, committed_labels: &[String]) {
+        let committed: HashSet<&str> = committed_labels.iter().map(String::as_str).collect();
+        let mut retained = Vec::new();
+        let mut to_release = Vec::new();
+        for (label, token) in std::mem::take(&mut self.entries) {
+            if committed.contains(label.as_str()) {
+                retained.push((label, token));
+            } else {
+                to_release.push((label, token));
+            }
+        }
+        if !to_release.is_empty() {
+            let mut guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            for (label, token) in to_release {
+                guard.release_reservation(&label, token);
+            }
+        }
+        self.entries = retained;
+        self.committed_awaiting_destroy = true;
+    }
+}
+
+impl Drop for CloseSetReservation {
+    fn drop(&mut self) {
+        if !self.committed_awaiting_destroy && !self.entries.is_empty() {
+            let mut guard = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+            for (label, token) in self.entries.drain(..) {
+                guard.release_reservation(&label, token);
+            }
+        }
     }
 }
 
@@ -447,6 +582,116 @@ pub(crate) fn reserve_with_shown(
         reading,
         CloseReservation::new(Arc::clone(gate), label, token),
     ))
+}
+
+fn own_sessions_for_set(
+    state: &AppState,
+    embedded: &crate::embedded::EmbeddedServer,
+    labels: &[String],
+) -> usize {
+    let mut seen = HashSet::new();
+    let mut total = 0usize;
+    for label in labels {
+        if seen.insert(label.as_str()) {
+            total = total.saturating_add(own_sessions(state, embedded, label));
+        }
+    }
+    total
+}
+
+/// Ask the rule about closing or hiding every label in `labels` simultaneously
+/// given an already-collected list of shown window labels, excluding any labels
+/// currently reserved in `state.last_window_gate`.
+pub(crate) fn check_set_with_shown(
+    shown: &[String],
+    state: &AppState,
+    labels: &[String],
+    gesture: Gesture,
+) -> Result<(), String> {
+    let buried = put_away(state);
+    let gate = state
+        .last_window_gate
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(embedded) = state.embedded() else {
+        return Ok(());
+    };
+    let own = match gesture {
+        Gesture::Hide => 0,
+        Gesture::Close => own_sessions_for_set(state, embedded, labels),
+    };
+    let live = embedded.live_terminal_sessions();
+    let Some(reading) = gate.reading_for_set(shown, &buried, labels, live, own) else {
+        return Ok(());
+    };
+    let skip_refusal = gesture == Gesture::Hide
+        && !labels.is_empty()
+        && labels
+            .iter()
+            .all(|label| label.starts_with("control-terminal-"));
+    if skip_refusal {
+        return Ok(());
+    }
+    match refusal(gesture, &reading) {
+        Some(sentence) => Err(sentence),
+        None => Ok(()),
+    }
+}
+
+/// Ask the rule about closing or hiding every label in `labels` simultaneously
+/// on the running desktop.
+pub(crate) fn check_set<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    labels: &[String],
+    gesture: Gesture,
+) -> Result<(), String> {
+    let buried = put_away(state);
+    let shown = shown_windows_excluding(app, &buried);
+    check_set_with_shown(&shown, state, labels, gesture)
+}
+
+/// Atomically check [`refusal`] and reserve every unique label in `labels`
+/// under `gate` using a caller-supplied snapshot of shown windows.
+pub(crate) fn reserve_set_with_shown(
+    shown: &[String],
+    buried: &HashSet<String>,
+    state: &AppState,
+    gate: &Arc<Mutex<LastWindowState>>,
+    labels: &[String],
+    gesture: Gesture,
+) -> Result<(Option<Reading>, CloseSetReservation), String> {
+    let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gone = put_away_with_pending(state, &guard);
+    gone.extend(buried.iter().cloned());
+    let (live, own) = state
+        .embedded()
+        .map(|embedded| {
+            let own = match gesture {
+                Gesture::Hide => 0,
+                Gesture::Close => own_sessions_for_set(state, embedded, labels),
+            };
+            (embedded.live_terminal_sessions(), own)
+        })
+        .unwrap_or((0, 0));
+    let (reading, tokens) =
+        guard.check_and_reserve_close_set(shown, &gone, labels, gesture, live, own)?;
+    drop(guard);
+    Ok((reading, CloseSetReservation::new(Arc::clone(gate), tokens)))
+}
+
+/// Atomically check [`refusal`] and reserve every unique label in `labels`
+/// under `gate` on the running desktop.
+pub(crate) fn reserve_window_set<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    gate: &Arc<Mutex<LastWindowState>>,
+    labels: &[String],
+    gesture: Gesture,
+) -> Result<(Option<Reading>, CloseSetReservation), String> {
+    let buried = put_away(state);
+    let shown = shown_windows_excluding(app, &buried);
+    reserve_set_with_shown(&shown, &buried, state, gate, labels, gesture)
 }
 
 /// Atomically check [`refusal`] and reserve `label` under `gate` on the
