@@ -24664,7 +24664,7 @@ mod tests {
                 &"b".repeat(BIG),
                 current_preconditions(&session),
                 &Freezes::default(),
-                Instant::now() + Duration::from_secs(60),
+                Duration::from_secs(60),
             ))
             .await
             {
