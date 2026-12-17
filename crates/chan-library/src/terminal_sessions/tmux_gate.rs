@@ -14,8 +14,10 @@ use chan_tmux::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::tmux_connection::{self, Purpose, Step, TmuxConnection, TmuxOrigin, TmuxWork, WorkDone};
-use super::{PtyCommand, TerminalExit, TmuxConnectionId, TmuxRequestError};
+use super::tmux_connection::{
+    self, Purpose, Step, TmuxConnection, TmuxOrigin, TmuxWork, UnsentOutcome, WorkDone,
+};
+use super::{PtyCommand, TerminalExit, TmuxConnectionId, TmuxPaneTarget, TmuxRequestError};
 use crate::config::TerminalTmuxConfig;
 
 /// Numbers connections across the process.
@@ -185,6 +187,9 @@ pub(super) struct TmuxGate {
     phase: Phase,
     /// An earlier answer of allow-for-tab; dies with the session.
     allow_for_tab: bool,
+    /// Permanently closed with its control session; rejects late output and
+    /// stale work completions so no windows publish after close.
+    closed: bool,
     published: watch::Sender<Arc<TmuxConsentSnapshot>>,
     revision: u64,
 }
@@ -200,6 +205,7 @@ impl TmuxGate {
             scrollback_mb,
             phase: Phase::Plain,
             allow_for_tab: false,
+            closed: false,
             published,
             revision: 0,
         }
@@ -209,7 +215,7 @@ impl TmuxGate {
     /// on. A connection already in control mode runs on until it ends, and
     /// an open question stands until it is answered or times out.
     pub(super) fn set_policy(&mut self, policy: TerminalTmuxConfig) {
-        self.client.arm(policy.enabled);
+        self.client.arm(policy.enabled && !self.closed);
         self.policy = policy;
     }
 
@@ -364,16 +370,21 @@ impl TmuxGate {
         self.try_request(request, now).0
     }
 
-    /// A pane session's command, from the gateway thread.
+    /// A pane session's command, from the gateway thread. Both the active
+    /// connection id and the pane's incarnation are validated atomically under
+    /// the gate lock before forwarding any command to tmux.
     pub(super) fn pane_command(
         &mut self,
-        pane: PaneId,
+        target: TmuxPaneTarget,
         command: PtyCommand,
         now: Instant,
     ) -> Vec<Action> {
         let mut actions = Vec::new();
         if let Phase::Connected { connection, .. } = &mut self.phase {
-            let steps = connection.on_pane_command(pane, command);
+            if connection.id() != target.connection {
+                return actions;
+            }
+            let steps = connection.on_pane_command(target.pane, target.incarnation, command);
             if let Err(error) = drive(&mut self.client, connection, steps, &mut actions) {
                 self.end_control(
                     &format!("tmux control mode ended: {error}"),
@@ -394,6 +405,16 @@ impl TmuxGate {
         if !matches!(self.phase, Phase::Plain) {
             self.reset();
         }
+        actions
+    }
+
+    /// The control session closed explicitly: invalidate the active connection
+    /// generation immediately and disarm the parser so neither queued work nor
+    /// trailing output can publish new windows after close.
+    pub(super) fn control_closed(&mut self) -> Vec<Action> {
+        self.closed = true;
+        let actions = self.control_exited();
+        self.client.arm(false);
         actions
     }
 
@@ -446,6 +467,10 @@ impl TmuxGate {
         foreground: impl FnOnce() -> Foreground,
     ) -> Fed {
         let mut fed = Fed::default();
+        if self.closed {
+            fed.passthrough.extend_from_slice(bytes);
+            return fed;
+        }
         if let Phase::Asking { held_bytes, .. } = &mut self.phase {
             *held_bytes += bytes.len();
             if *held_bytes > HELD_BYTES_MAX {
@@ -753,7 +778,7 @@ impl TmuxGate {
 
     fn reset(&mut self) {
         self.client = Client::new(Limits::default());
-        self.client.arm(self.policy.enabled);
+        self.client.arm(self.policy.enabled && !self.closed);
         self.phase = Phase::Plain;
     }
 
@@ -811,9 +836,15 @@ fn drive(
                     if let Command::SendKeys { pane, bytes } = command {
                         connection.backlog(pane, bytes);
                     } else {
-                        tracing::debug!(?purpose, "tmux command queue full; not sent");
-                        connection.unsent(purpose);
-                        report.too_many_pending = true;
+                        match connection.unsent(purpose) {
+                            UnsentOutcome::Deferred => {
+                                tracing::debug!(?purpose, "tmux command queue full; deferred");
+                            }
+                            UnsentOutcome::Refused => {
+                                tracing::debug!(?purpose, "tmux command queue full; not sent");
+                                report.too_many_pending = true;
+                            }
+                        }
                     }
                 }
                 Err(chan_tmux::Error::BadArgument(what)) => {
@@ -1793,6 +1824,92 @@ mod tests {
         assert!(
             writes(&detach_actions).is_empty(),
             "refused Detach must emit no PTY write"
+        );
+    }
+
+    #[test]
+    fn try_request_accepts_open_window_with_deferred_list_panes_while_refusing_saturated_detach() {
+        let now = Instant::now();
+        let mut gate = TmuxGate::new(policy(true, &[]), 10);
+        gate.feed(&entry(), now, tmux);
+        let startup = gate.feed(
+            b"%begin 2 2 1\r\n%error 2 2 1\r\n%begin 2 3 1\r\n3.8\r\n%end 2 3 1\r\n",
+            now,
+            tmux,
+        );
+        let startup_cmds = writes(&startup.actions).len();
+        let mut seq = 4u64;
+        for _ in 0..startup_cmds - 1 {
+            let reply = format!("%begin 2 {seq} 1\r\n%end 2 {seq} 1\r\n");
+            gate.feed(reply.as_bytes(), now, tmux);
+            seq += 1;
+        }
+        // Answer list-windows with 10 windows so @8 and @9 sit past WINDOW_CAP (8).
+        let mut list = format!("%begin 2 {seq} 1\r\n");
+        for i in 0..10 {
+            list.push_str(&format!(
+                "@{i} b25d,80x24,0,0,{i} b25d,80x24,0,0,{i} - w{i}\r\n"
+            ));
+        }
+        list.push_str(&format!("%end 2 {seq} 1\r\n"));
+        seq += 1;
+        let listed = gate.feed(list.as_bytes(), now, tmux);
+        let list_panes_count = writes(&listed.actions).len();
+        assert_eq!(list_panes_count, 8, "initial 8 windows submit list-panes");
+        for _ in 0..list_panes_count {
+            let reply = format!("%begin 2 {seq} 1\r\n%end 2 {seq} 1\r\n");
+            gate.feed(reply.as_bytes(), now, tmux);
+            seq += 1;
+        }
+
+        // Fill all 256 pending command slots.
+        for i in 0..256 {
+            let (actions, res) = gate.try_request(TmuxRequest::NewWindow, now);
+            assert_eq!(res, Ok(()), "NewWindow #{i} should fit in queue");
+            assert_eq!(writes(&actions).len(), 1);
+        }
+
+        // OpenWindow queues MintWindow and defers ListPanes(@9): must succeed, not return TooManyPending.
+        let (open_actions, open_res) = gate.try_request(
+            TmuxRequest::OpenWindow {
+                window: "@9".into(),
+            },
+            now,
+        );
+        assert_eq!(
+            open_res,
+            Ok(()),
+            "accepted OpenWindow with deferred ListPanes must not return TooManyPending"
+        );
+        assert!(
+            open_actions.iter().any(|action| matches!(
+                action,
+                Action::Work(TmuxWork::MintWindow { key, .. }) if *key == WindowId(9)
+            )),
+            "OpenWindow must still emit MintWindow for @9: {open_actions:?}"
+        );
+        assert!(
+            writes(&open_actions).is_empty(),
+            "saturated OpenWindow must defer ListPanes rather than writing immediately"
+        );
+
+        // Unsent Detach on the same saturated queue must still return TooManyPending.
+        let (detach_actions, detach_res) = gate.try_request(TmuxRequest::Detach, now);
+        assert_eq!(detach_res, Err(TmuxRequestError::TooManyPending));
+        assert!(
+            writes(&detach_actions).is_empty(),
+            "refused Detach must emit no PTY write"
+        );
+
+        // Free one slot: deferred ListPanes(@9) submits automatically.
+        let free_one = format!("%begin 2 {seq} 1\r\n%end 2 {seq} 1\r\n");
+        let after_free = gate.feed(free_one.as_bytes(), now, tmux);
+        assert!(
+            writes(&after_free.actions)
+                .iter()
+                .any(|cmd| cmd.starts_with(b"list-panes -t @9 ")),
+            "deferred ListPanes(@9) must submit once a pending slot frees: {:?}",
+            writes(&after_free.actions)
         );
     }
 }

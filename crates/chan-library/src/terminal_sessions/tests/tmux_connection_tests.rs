@@ -1355,6 +1355,131 @@ fn a_pane_moved_to_another_window_keeps_its_name_in_the_session_it_gets_there() 
     assert_eq!(rig.shown_name(&after), "top");
 }
 
+#[test]
+fn a_moved_pane_retires_old_mirror_without_killing_live_pane_and_live_close_still_kills() {
+    let drain_inputs_for = |rig: &Rig, wait: Duration| -> Vec<String> {
+        let mut out = Vec::new();
+        let deadline = Instant::now() + wait;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match rig
+                .commands
+                .recv_timeout(remaining.min(Duration::from_millis(20)))
+            {
+                Ok(PtyCommand::Input(bytes)) => {
+                    out.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        out
+    };
+
+    // Case 1: moving %1 from @0 to @1 within one connection retires the old
+    // mirror locally and emits zero kill-pane over a full gateway drain window.
+    {
+        let (mut rig, _first, hook) = attached_with_hook();
+        let split = layout_with_checksum("80x24,0,0{40x24,0,0,0,39x24,41,0,1}");
+        rig.feed(format!("%layout-change @0 {split} {split} *\r\n").as_bytes());
+        rig.work();
+        let before = rig.pane(1);
+        let capture = rig.capture(1, 0, 24, &[b"$ "]);
+        rig.feed(&capture);
+        rig.work();
+        rig.inputs();
+        calls(&hook);
+        add_unnamed_window(&mut rig, &hook);
+        rig.work();
+
+        let left = layout_with_checksum("80x24,0,0,0");
+        let joined = layout_with_checksum("80x24,0,0[80x12,0,0,5,80x11,0,13,1]");
+        rig.feed(format!("%layout-change @0 {left} {left} -\r\n").as_bytes());
+        rig.feed(format!("%layout-change @1 {joined} {joined} *\r\n").as_bytes());
+        rig.work();
+        rig.work();
+        let after = rig.pane(1);
+        assert_ne!(after.id, before.id);
+        assert!(rig.registry.attach(&before.id, None).is_none());
+        assert_eq!(after.window_id().as_deref(), Some("w-2"));
+
+        let drained = drain_inputs_for(&rig, Duration::from_millis(250));
+        assert!(
+            !drained.iter().any(|line| line.contains("kill-pane")),
+            "moving %1 between windows must not emit kill-pane: {drained:?}"
+        );
+
+        // Intentional user close of the moved live pane still kills %1.
+        assert!(rig.registry.close(&after.id, CloseReason::Explicit));
+        let kill = rig.wait_input(|b| b.starts_with(b"kill-pane"));
+        assert_eq!(kill, b"kill-pane -t %1\n");
+    }
+
+    // Case 2: even when an explicit close hits the stale pre-move mirror BEFORE
+    // EndPane drains (so PtyCommand::Kill travels over the SAME active
+    // connection's gateway), the pane-incarnation guard rejects it under the
+    // gate lock and spares the live %1 pane in @1.
+    {
+        let (mut rig, _first, hook) = attached_with_hook();
+        let split = layout_with_checksum("80x24,0,0{40x24,0,0,0,39x24,41,0,1}");
+        rig.feed(format!("%layout-change @0 {split} {split} *\r\n").as_bytes());
+        rig.work();
+        let before = rig.pane(1);
+        let capture = rig.capture(1, 0, 24, &[b"$ "]);
+        rig.feed(&capture);
+        rig.work();
+        rig.inputs();
+        calls(&hook);
+        add_unnamed_window(&mut rig, &hook);
+        rig.work();
+
+        let left = layout_with_checksum("80x24,0,0,0");
+        let joined = layout_with_checksum("80x24,0,0[80x12,0,0,5,80x11,0,13,1]");
+        rig.feed(format!("%layout-change @0 {left} {left} -\r\n").as_bytes());
+        rig.feed(format!("%layout-change @1 {joined} {joined} *\r\n").as_bytes());
+
+        // Hold back EndPane so `before` stays registered while `after`
+        // materializes with a newer pane incarnation on the same connection.
+        let mut stashed_end = Vec::new();
+        {
+            let mut queue = rig.control.tmux_work.lock().unwrap();
+            let mut kept = VecDeque::with_capacity(queue.len());
+            while let Some(item) = queue.pop_front() {
+                if matches!(item, tmux_connection::TmuxWork::EndPane { .. }) {
+                    stashed_end.push(item);
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            *queue = kept;
+        }
+        rig.work();
+        rig.work();
+        let after = rig.pane(1);
+        assert_ne!(after.id, before.id);
+        rig.inputs();
+
+        // Explicit close on the stale mirror emits PtyCommand::Kill with the
+        // older incarnation; the active connection must reject it.
+        assert!(rig.registry.close(&before.id, CloseReason::Explicit));
+        let drained = drain_inputs_for(&rig, Duration::from_millis(250));
+        assert!(
+            !drained.iter().any(|line| line.contains("kill-pane")),
+            "explicit close of stale pre-move mirror must not kill moved %1: {drained:?}"
+        );
+        drop(stashed_end);
+
+        // Intentional user close of the live moved mirror still kills %1.
+        assert!(rig.registry.close(&after.id, CloseReason::Explicit));
+        let kill = rig.wait_input(|b| b.starts_with(b"kill-pane"));
+        assert_eq!(kill, b"kill-pane -t %1\n");
+    }
+}
+
 /// A window past the cap has no pane sessions, and tmux names its panes all
 /// the same; opened later, its panes' sessions are made with those names.
 #[test]

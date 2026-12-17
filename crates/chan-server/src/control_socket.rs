@@ -11826,16 +11826,31 @@ mod tests {
             ctx.desktop.window_ops = None;
 
             let rejected = [
-                "lib-wrong::local-w",
-                "about",
-                "main",
-                "terminal-exec",
-                "local::about",
-                "local::main",
-                "local::terminal-exec",
-                "lib-wrong::main",
+                (
+                    "lib-wrong::local-w",
+                    "window lib-wrong::local-w does not belong to library lib-wrong",
+                ),
+                ("about", "window about is not a managed window"),
+                ("main", "window main is not a managed window"),
+                (
+                    "terminal-exec",
+                    "window terminal-exec is not a managed window",
+                ),
+                (
+                    "local::about",
+                    "window local::about is not a managed window",
+                ),
+                ("local::main", "window local::main is not a managed window"),
+                (
+                    "local::terminal-exec",
+                    "window local::terminal-exec is not a managed window",
+                ),
+                (
+                    "lib-wrong::main",
+                    "window lib-wrong::main is not a managed window",
+                ),
             ];
-            for id in rejected {
+            for (id, expected_message) in rejected {
                 for force in [false, true] {
                     let rm_resp = handle_request(
                         ControlRequest::WindowClose {
@@ -11846,10 +11861,15 @@ mod tests {
                         &ctx,
                     )
                     .await;
-                    assert!(
-                        matches!(rm_resp, ControlResponse::Error { .. }),
-                        "standalone rm {id} (force={force}) should be refused, got {rm_resp:?}"
-                    );
+                    match rm_resp {
+                        ControlResponse::Error { message } => assert_eq!(
+                            message, expected_message,
+                            "standalone rm {id} (force={force}) must return label validation error"
+                        ),
+                        other => panic!(
+                            "standalone rm {id} (force={force}) should be refused, got {other:?}"
+                        ),
+                    }
                 }
                 let hide_resp = handle_request(
                     ControlRequest::WindowHide {
@@ -11859,10 +11879,13 @@ mod tests {
                     &ctx,
                 )
                 .await;
-                assert!(
-                    matches!(hide_resp, ControlResponse::Error { .. }),
-                    "standalone hide {id} should be refused, got {hide_resp:?}"
-                );
+                match hide_resp {
+                    ControlResponse::Error { message } => assert_eq!(
+                        message, expected_message,
+                        "standalone hide {id} must return label validation error"
+                    ),
+                    other => panic!("standalone hide {id} should be refused, got {other:?}"),
+                }
             }
 
             let guard = cell.read().await;

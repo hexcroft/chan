@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use super::tmux_gate::Action;
 use super::{
-    PaneCommand, PtyCommand, PtySize, Session, TerminalExit, TmuxConnectionId, TmuxPaneRef,
-    TmuxPaneSpec,
+    PaneCommand, PtyCommand, PtySize, Session, TerminalExit, TmuxConnectionId, TmuxPaneIncarnation,
+    TmuxPaneRef, TmuxPaneSpec,
 };
 
 /// Most tmux windows a connection materializes as chan windows; the rest are
@@ -126,10 +126,15 @@ pub(super) enum TmuxWork {
     /// [`WorkDone::PaneRefused`].
     AddPane {
         spec: TmuxPaneSpec,
+        incarnation: TmuxPaneIncarnation,
         sink: Sender<PaneCommand>,
     },
-    /// Record the pane's exit and close its session.
-    EndPane { id: String, exit: TerminalExit },
+    /// Record the pane's exit and retire its local mirror session without
+    /// signalling tmux to kill the live pane.
+    EndPane {
+        session: Arc<Session>,
+        exit: TerminalExit,
+    },
     /// Name a pane session `name`, what tmux calls its pane.
     RenamePane { id: String, name: String },
     /// Bind a pane session to a minted chan window under the registry's
@@ -192,17 +197,20 @@ pub(super) enum WorkDone {
     PaneAdded {
         connection: TmuxConnectionId,
         pane: PaneId,
+        incarnation: TmuxPaneIncarnation,
         session: Arc<Session>,
     },
     PaneRefused {
         connection: TmuxConnectionId,
         pane: PaneId,
+        incarnation: TmuxPaneIncarnation,
     },
     /// The target chan window was already closed, so the pane mirror retired
     /// locally without signalling tmux to kill the live pane.
     PaneWindowClosed {
         connection: TmuxConnectionId,
         pane: PaneId,
+        incarnation: TmuxPaneIncarnation,
     },
     WindowMinted {
         connection: TmuxConnectionId,
@@ -295,9 +303,19 @@ fn pane_label(pane: PaneId, name: Option<&str>) -> String {
     }
 }
 
+/// Whether a command that hit tmux's pending-command bound was deferred for
+/// automatic retry on the next reply or dropped and refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnsentOutcome {
+    Deferred,
+    Refused,
+}
+
 #[derive(Debug)]
 struct Pane {
     window: WindowId,
+    /// Monotonic mirror incarnation within this connection.
+    incarnation: TmuxPaneIncarnation,
     session: Option<Arc<Session>>,
     /// The capture landed, and output is the session's from here. Output
     /// read before it is dropped: tmux writes a pane's `%output` and its
@@ -354,6 +372,8 @@ pub(super) struct TmuxConnection {
     /// Sessions ended through the registry, by session id, so an end is
     /// asked for once.
     ending: Vec<String>,
+    /// Next monotonic incarnation assigned to a materialized pane mirror.
+    next_pane_incarnation: u64,
 }
 
 impl TmuxConnection {
@@ -388,6 +408,7 @@ impl TmuxConnection {
                 dirty: true,
                 errors: VecDeque::new(),
                 ending: Vec::new(),
+                next_pane_incarnation: 1,
             },
             rx,
         )
@@ -782,15 +803,19 @@ impl TmuxConnection {
         match done {
             WorkDone::PaneAdded {
                 pane: pane_id,
+                incarnation,
                 session,
                 ..
             } => {
-                let Some(pane) = self.panes.get_mut(&pane_id) else {
-                    // Closed while the registry worked; end it again.
-                    steps.push(Step::Action(Action::Work(TmuxWork::EndPane {
-                        id: session.id.clone(),
-                        exit: TerminalExit::Code { code: 0 },
-                    })));
+                let Some(pane) = self
+                    .panes
+                    .get_mut(&pane_id)
+                    .filter(|pane| pane.incarnation == incarnation)
+                else {
+                    // Closed or replaced by a newer incarnation while the
+                    // registry worked; retire the stale mirror locally without
+                    // killing the live tmux pane.
+                    steps.push(Step::Action(Action::Work(TmuxWork::RetirePane { session })));
                     return steps;
                 };
                 pane.requested = false;
@@ -832,7 +857,16 @@ impl TmuxConnection {
                 self.push_layout(tmux_window, &mut steps);
                 return steps;
             }
-            WorkDone::PaneRefused { pane, .. } => {
+            WorkDone::PaneRefused {
+                pane, incarnation, ..
+            } => {
+                if !self
+                    .panes
+                    .get(&pane)
+                    .is_some_and(|current| current.incarnation == incarnation)
+                {
+                    return steps;
+                }
                 tracing::warn!(connection = self.id.0, pane = %pane, "no session for a tmux pane");
                 let window = self.panes.remove(&pane).map(|p| p.window);
                 self.note_error(format!("no session for pane {pane}: the session cap"));
@@ -840,8 +874,16 @@ impl TmuxConnection {
                     self.maybe_resolve_window(window, &mut steps);
                 }
             }
-            WorkDone::PaneWindowClosed { pane, .. } => {
-                self.panes.remove(&pane);
+            WorkDone::PaneWindowClosed {
+                pane, incarnation, ..
+            } => {
+                if self
+                    .panes
+                    .get(&pane)
+                    .is_some_and(|current| current.incarnation == incarnation)
+                {
+                    self.panes.remove(&pane);
+                }
             }
             WorkDone::WindowMinted { key, window_id, .. } => {
                 self.dirty = true;
@@ -880,10 +922,21 @@ impl TmuxConnection {
         steps
     }
 
-    /// A pane session's command, from the gateway thread.
-    pub(super) fn on_pane_command(&mut self, pane: PaneId, command: PtyCommand) -> Vec<Step> {
+    /// A pane session's command, from the gateway thread. Commands whose pane
+    /// incarnation no longer matches the active mirror for `pane` are dropped
+    /// so a retired or moved mirror cannot act on a replacement pane.
+    pub(super) fn on_pane_command(
+        &mut self,
+        pane: PaneId,
+        incarnation: TmuxPaneIncarnation,
+        command: PtyCommand,
+    ) -> Vec<Step> {
         let mut steps = Vec::new();
-        if !self.panes.contains_key(&pane) {
+        if !self
+            .panes
+            .get(&pane)
+            .is_some_and(|current| current.incarnation == incarnation)
+        {
             return steps;
         }
         match command {
@@ -941,22 +994,28 @@ impl TmuxConnection {
         self.input_backlog.push_back((pane, bytes));
     }
 
-    /// The client refused a submit for a full queue and dropped it. A
-    /// window's close question is kept, once per window however often tmux
-    /// reports the close, and asked when a reply frees a slot; anything else
-    /// a later reply resubmits or the state replaces.
-    pub(super) fn unsent(&mut self, purpose: Purpose) {
+    /// The client refused a submit for a full queue. `Unlinked` and `ListPanes`
+    /// are deferred once per window and resubmitted automatically once a reply
+    /// frees a slot; all other commands are dropped and reported as refused.
+    pub(super) fn unsent(&mut self, purpose: Purpose) -> UnsentOutcome {
         match purpose {
-            Purpose::Unlinked(window) if !self.unasked.contains(&window) => {
-                self.unasked.push(window);
+            Purpose::Unlinked(window) => {
+                if !self.unasked.contains(&window) {
+                    self.unasked.push(window);
+                }
+                UnsentOutcome::Deferred
             }
-            Purpose::ListPanes(window) if !self.unlisted.contains(&window) => {
-                self.unlisted.push(window);
+            Purpose::ListPanes(window) => {
+                if !self.unlisted.contains(&window) {
+                    self.unlisted.push(window);
+                }
+                UnsentOutcome::Deferred
             }
             Purpose::NewWindow => {
                 self.pending_new_windows = self.pending_new_windows.saturating_sub(1);
+                UnsentOutcome::Refused
             }
-            _ => {}
+            Purpose::Fire | Purpose::ListWindows | Purpose::Capture(_) => UnsentOutcome::Refused,
         }
     }
 
@@ -1317,10 +1376,13 @@ impl TmuxConnection {
                 continue;
             }
             let named = pane_label(pane_id, self.names.get(&pane_id).map(String::as_str));
+            let incarnation = TmuxPaneIncarnation(self.next_pane_incarnation);
+            self.next_pane_incarnation += 1;
             self.panes.insert(
                 pane_id,
                 Pane {
                     window,
+                    incarnation,
                     session: None,
                     captured: false,
                     requested: true,
@@ -1344,6 +1406,7 @@ impl TmuxConnection {
                         pixel_height: 0,
                     },
                 },
+                incarnation,
                 sink: self.sink.clone(),
             })));
         }
@@ -1366,7 +1429,7 @@ impl TmuxConnection {
             if !self.ending.contains(&session.id) {
                 self.ending.push(session.id.clone());
                 steps.push(Step::Action(Action::Work(TmuxWork::EndPane {
-                    id: session.id.clone(),
+                    session,
                     exit,
                 })));
             }

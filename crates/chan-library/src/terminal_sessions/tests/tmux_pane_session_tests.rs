@@ -32,7 +32,7 @@ fn a_pane_session_records_output_into_its_ring_and_is_listed() {
     let registry = Registry::new(test_config(4096, 4, 10));
     let (sink, _commands) = std::sync::mpsc::channel();
     let session = registry
-        .add_tmux_pane(pane_spec(3, "editor"), sink)
+        .add_tmux_pane(pane_spec(3, "editor"), TmuxPaneIncarnation(1), sink)
         .unwrap();
     assert!(session.is_tmux_pane());
     assert!(session.child_pid.is_none());
@@ -65,9 +65,11 @@ fn the_roster_carries_a_panes_own_name_beside_its_unique_tab_name() {
     let registry = Registry::new(test_config(4096, 4, 10));
     let (sink, _commands) = std::sync::mpsc::channel();
     let first = registry
-        .add_tmux_pane(pane_spec(1, "bash"), sink.clone())
+        .add_tmux_pane(pane_spec(1, "bash"), TmuxPaneIncarnation(1), sink.clone())
         .unwrap();
-    let second = registry.add_tmux_pane(pane_spec(2, "bash"), sink).unwrap();
+    let second = registry
+        .add_tmux_pane(pane_spec(2, "bash"), TmuxPaneIncarnation(2), sink)
+        .unwrap();
     let (plain, _plain_commands) = test_session_with_commands(4096);
     register_session(&registry, &plain);
     let roster = serde_json::to_value(registry.roster()).unwrap();
@@ -92,7 +94,9 @@ fn the_roster_carries_a_panes_own_name_beside_its_unique_tab_name() {
 fn a_marker_inside_a_pane_is_pane_bytes() {
     let registry = Registry::new(test_config(4096, 4, 10));
     let (sink, _commands) = std::sync::mpsc::channel();
-    let session = registry.add_tmux_pane(pane_spec(0, "shell"), sink).unwrap();
+    let session = registry
+        .add_tmux_pane(pane_spec(0, "shell"), TmuxPaneIncarnation(1), sink)
+        .unwrap();
     let mut events = session.output_tx.subscribe();
     session.record_output(b"\x1bP1000p%begin 1 1 0\r\n");
     assert_eq!(drain_output(&mut events), b"\x1bP1000p%begin 1 1 0\r\n");
@@ -103,9 +107,11 @@ fn pane_commands_carry_the_pane_id_on_the_connection_channel() {
     let registry = Registry::new(test_config(4096, 4, 10));
     let (sink, commands) = std::sync::mpsc::channel();
     let a = registry
-        .add_tmux_pane(pane_spec(7, "a"), sink.clone())
+        .add_tmux_pane(pane_spec(7, "a"), TmuxPaneIncarnation(11), sink.clone())
         .unwrap();
-    let b = registry.add_tmux_pane(pane_spec(9, "b"), sink).unwrap();
+    let b = registry
+        .add_tmux_pane(pane_spec(9, "b"), TmuxPaneIncarnation(22), sink)
+        .unwrap();
     a.send_input(b"ls\r");
     b.resize(PtySize {
         cols: 100,
@@ -113,22 +119,46 @@ fn pane_commands_carry_the_pane_id_on_the_connection_channel() {
         ..test_size()
     });
     assert!(registry.close(&a.id, CloseReason::Explicit));
-    // (pane, what, detail): the input's bytes, the resize's columns.
-    let got: Vec<(u32, &str, Vec<u8>)> = commands
+    // (connection, pane, incarnation, what, detail): the input's bytes, the resize's columns.
+    let got: Vec<(u64, u32, u64, &str, Vec<u8>)> = commands
         .try_iter()
-        .map(|(pane, command)| match command {
-            PtyCommand::Input(bytes) => (pane.0, "input", bytes),
-            PtyCommand::Resize(size) => (pane.0, "resize", size.cols.to_string().into_bytes()),
-            PtyCommand::Kill => (pane.0, "kill", Vec::new()),
-            _ => (pane.0, "other", Vec::new()),
+        .map(|PaneCommand { target, command }| match command {
+            PtyCommand::Input(bytes) => (
+                target.connection.0,
+                target.pane.0,
+                target.incarnation.0,
+                "input",
+                bytes,
+            ),
+            PtyCommand::Resize(size) => (
+                target.connection.0,
+                target.pane.0,
+                target.incarnation.0,
+                "resize",
+                size.cols.to_string().into_bytes(),
+            ),
+            PtyCommand::Kill => (
+                target.connection.0,
+                target.pane.0,
+                target.incarnation.0,
+                "kill",
+                Vec::new(),
+            ),
+            _ => (
+                target.connection.0,
+                target.pane.0,
+                target.incarnation.0,
+                "other",
+                Vec::new(),
+            ),
         })
         .collect();
     assert_eq!(
         got,
         vec![
-            (7, "input", b"ls\r".to_vec()),
-            (9, "resize", b"100".to_vec()),
-            (7, "kill", Vec::new()),
+            (1, 7, 11, "input", b"ls\r".to_vec()),
+            (1, 9, 22, "resize", b"100".to_vec()),
+            (1, 7, 11, "kill", Vec::new()),
         ]
     );
     assert!(
@@ -141,7 +171,9 @@ fn pane_commands_carry_the_pane_id_on_the_connection_channel() {
 fn a_pane_session_is_not_restarted() {
     let registry = Registry::new(test_config(4096, 4, 10));
     let (sink, commands) = std::sync::mpsc::channel();
-    let session = registry.add_tmux_pane(pane_spec(1, "p"), sink).unwrap();
+    let session = registry
+        .add_tmux_pane(pane_spec(1, "p"), TmuxPaneIncarnation(1), sink)
+        .unwrap();
     assert!(!registry
         .restart(&session.id, RestartOverrides::default())
         .unwrap());
@@ -159,7 +191,9 @@ fn a_pane_session_is_not_restarted() {
 fn the_idle_pruner_leaves_a_detached_pane_alone() {
     let registry = Registry::new(test_config(4096, 4, 10));
     let (sink, _commands) = std::sync::mpsc::channel();
-    let session = registry.add_tmux_pane(pane_spec(1, "p"), sink).unwrap();
+    let session = registry
+        .add_tmux_pane(pane_spec(1, "p"), TmuxPaneIncarnation(1), sink)
+        .unwrap();
     assert_eq!(
         registry.prune_idle_at(now_unix_secs() as i64 + 1_000_000),
         0
@@ -182,11 +216,15 @@ fn panes_are_capped_apart_from_ptys() {
     let (sink, _commands) = std::sync::mpsc::channel();
     for i in 0..TMUX_PANE_SESSION_CAP {
         registry
-            .add_tmux_pane(pane_spec(i as u32, "p"), sink.clone())
+            .add_tmux_pane(
+                pane_spec(i as u32, "p"),
+                TmuxPaneIncarnation((i + 1) as u64),
+                sink.clone(),
+            )
             .unwrap_or_else(|e| panic!("pane {i}: {e:?}"));
     }
     assert!(matches!(
-        registry.add_tmux_pane(pane_spec(9999, "p"), sink),
+        registry.add_tmux_pane(pane_spec(9999, "p"), TmuxPaneIncarnation(9999), sink),
         Err(CreateError::Capped)
     ));
     assert_eq!(registry.len(), TMUX_PANE_SESSION_CAP);
@@ -196,7 +234,9 @@ fn panes_are_capped_apart_from_ptys() {
 fn a_recorded_exit_reaches_an_attached_client_and_the_reaper() {
     let registry = Registry::new(test_config(4096, 4, 10));
     let (sink, _commands) = std::sync::mpsc::channel();
-    let session = registry.add_tmux_pane(pane_spec(2, "p"), sink).unwrap();
+    let session = registry
+        .add_tmux_pane(pane_spec(2, "p"), TmuxPaneIncarnation(1), sink)
+        .unwrap();
     let mut handle = registry.attach(&session.id, None).unwrap();
     session.record_tmux_pane_exit(TerminalExit::Code { code: 0 });
     let mut saw_exit = false;
@@ -228,7 +268,9 @@ fn a_recorded_exit_reaches_an_attached_client_and_the_reaper() {
 fn the_fdstore_manifest_skips_a_pane_session() {
     let registry = Registry::new(test_config(4096, 4, 10));
     let (sink, _commands) = std::sync::mpsc::channel();
-    let session = registry.add_tmux_pane(pane_spec(2, "p"), sink).unwrap();
+    let session = registry
+        .add_tmux_pane(pane_spec(2, "p"), TmuxPaneIncarnation(1), sink)
+        .unwrap();
     assert!(session.window_id().is_some());
     let root = registry.config.workspace_root.clone();
     assert!(registry
@@ -249,7 +291,7 @@ fn tmux_connection_for_session_resolves_pane_and_control_and_ignores_dropped_con
 
     let (sink, _commands) = std::sync::mpsc::channel();
     let pane = registry
-        .add_tmux_pane(pane_spec(7, "editor"), sink)
+        .add_tmux_pane(pane_spec(7, "editor"), TmuxPaneIncarnation(1), sink)
         .unwrap();
     let (plain, _plain_rx) = test_agent_session(1024, "plain-session", None, None, None, &[]);
     register_session(&registry, &plain);
