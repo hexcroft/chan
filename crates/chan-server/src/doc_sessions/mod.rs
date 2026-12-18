@@ -2306,12 +2306,14 @@ mod write_budget {
             self.sticky_cap = None;
         }
 
-        /// A flush's publication landed: the budget is the open cap where
-        /// one was taken, else `budget`, read from the stat after the write,
-        /// and both caps go. Where a cap was taken the stat is not read:
-        /// another program may have written the path since the publication.
-        pub(super) fn published(&mut self, budget: u64) {
-            self.budget = self.open_cap.take().unwrap_or(budget);
+        /// A flush's publication landed: the budget is `limit`, the
+        /// workspace's budget for the bytes it published, and both caps go.
+        /// Every head admitted before it is within that limit: within the
+        /// open cap, which is that limit, where one was taken, else within
+        /// the old budget, which is at most that limit.
+        pub(super) fn published(&mut self, limit: u64) {
+            self.budget = limit;
+            self.open_cap = None;
             self.sticky_cap = None;
         }
 
@@ -5692,9 +5694,9 @@ impl DocSession {
     /// nothing waits on the settlement that follows it under the same hold.
     /// A push whose step is in flight holds the slot, so the baseline and
     /// the budget do not move before that push has settled. The budget is
-    /// the open cap where the flush took one, never read from `stat`, which
-    /// is a stat of the path that another program may have written since the
-    /// publication; else the budget of `stat`'s size. The caps go.
+    /// the workspace's budget for `content`, the bytes the writer published,
+    /// never read from `stat`, which is a stat of the path that another
+    /// program may have written since the publication, and the caps go.
     fn finish_flush(&self, slot: &mut RecordSlot, epoch: u64, stat: &FileStat, content: &str) {
         let mut st = self.lock_state();
         if let Some(held) = slot.intent.as_mut() {
@@ -5714,7 +5716,7 @@ impl DocSession {
             verbatim: true,
         };
         st.write_budget
-            .published(semantic_write_budget(Some(stat.size)));
+            .published(semantic_write_budget(Some(content.len() as u64)));
         if st.version == epoch {
             st.clear_after_flush();
         }
@@ -24522,6 +24524,20 @@ mod tests {
             format!("doc-too-large: {bytes} over {limit}")
         }
 
+        /// What `handle`'s push of `changes` at `base` answers.
+        #[cfg(unix)]
+        async fn pushed(
+            handle: &DocAttachHandle,
+            fx: &Fixture,
+            base: u64,
+            changes: Value,
+        ) -> String {
+            answered(
+                bounded(handle.push(Ok(&fx.workspace), base, None, vec![update("c1", changes)]))
+                    .await,
+            )
+        }
+
         /// What `handle`'s push at `base` that grows a text of [`SMALL`]
         /// bytes back to [`BIG`] answers.
         #[cfg(unix)]
@@ -24819,6 +24835,113 @@ mod tests {
             );
         }
 
+        /// Another program's write of `len` bytes at `name` in `fx`'s root
+        /// right after the next publication's rename there, before the
+        /// writer's stat of the path: the observer that makes it, and whether
+        /// it wrote.
+        #[cfg(unix)]
+        fn written_after_rename(
+            fx: &Fixture,
+            name: &'static str,
+            len: usize,
+        ) -> (durability_hooks::ObserverGuard, Arc<AtomicBool>) {
+            let folder = durability_hooks::node(fx.root.path()).unwrap();
+            let target = fx.root.path().join(name);
+            let published = AtomicBool::new(false);
+            let wrote = Arc::new(AtomicBool::new(false));
+            let writing = Arc::clone(&wrote);
+            let observing = durability_hooks::observe(move |op| {
+                match op {
+                    Op::Publish { dir, leaf } if *dir == folder && leaf == name => {
+                        published.store(true, Ordering::SeqCst);
+                    }
+                    Op::SyncDir(dir)
+                        if *dir == folder
+                            && published.load(Ordering::SeqCst)
+                            && !writing.swap(true, Ordering::SeqCst) =>
+                    {
+                        std::fs::write(&target, "c".repeat(len))?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            });
+            (observing, wrote)
+        }
+
+        /// A publication that takes no cap, of the file's own length, sets the
+        /// budget to the limit of the bytes it published, whatever another
+        /// program puts at the path between the rename and the writer's stat:
+        /// with a push committed during the write, the head stays within the
+        /// budget, the settlement that records it over the published text
+        /// lands, a push that keeps the file's length is acknowledged and the
+        /// next pass takes a capture.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_publications_budget_is_the_limit_of_its_own_bytes_and_its_settlement_lands() {
+            let name = "unshrunk.md";
+            let fx = Arc::new(fixture(&[]));
+            fx.registry.test_set_push_deadline(Duration::from_secs(60));
+            std::fs::write(fx.root.path().join(name), "a".repeat(BIG)).unwrap();
+            let (handle, _frames) = bounded(attach(&fx, name, "w1", None)).await;
+            let session = Arc::clone(handle.session());
+            assert_eq!(
+                pushed(&handle, &fx, 0, json!([BIG - 1, [1, "z"]])).await,
+                "acknowledged",
+                "fixture: the capture's edit"
+            );
+            let (_outside, wrote) = written_after_rename(&fx, name, 100);
+            let (held, gate) = HeldWrite::new();
+            session.test_hold_in_next_write(gate);
+            let flush = flushing_in(&session, &fx);
+            assert!(held.entered(), "fixture: the publication is held");
+            let during = pushed(&handle, &fx, 1, json!([[1, "y"], BIG - 1])).await;
+            assert!(held.release_and_end(), "the publication ends");
+            let flushed = bounded(flush).await.unwrap();
+            let fault = session
+                .record_slot
+                .try_lock()
+                .expect("no step holds the slot")
+                .fault
+                .clone();
+            let published = (
+                flushed,
+                wrote.load(Ordering::SeqCst),
+                fx.workspace.stat(name).unwrap().size,
+                limits(&session),
+                note(&session),
+                fault.is_none(),
+            );
+            let after = pushed(&handle, &fx, 2, json!([1, [1, "x"], BIG - 2])).await;
+            backdate_dirty(&session);
+            let (entered, mut captured) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            drop(release);
+            session.test_hold_next_write(RecordGate {
+                entered,
+                release: released,
+            });
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            let big = BIG as u64;
+            assert_eq!(
+                (
+                    during.as_str(),
+                    published,
+                    after.as_str(),
+                    captured.try_recv().is_ok()
+                ),
+                (
+                    "acknowledged",
+                    (true, true, 100, (big, big), None, true),
+                    "acknowledged",
+                    true
+                ),
+                "(a push during the write, once published (flushed, the other program wrote \
+                 after the rename, the file's size, (limit, budget), the note, no store fault: \
+                 {fault:?}), a push that keeps the file's length, the next pass took a capture)"
+            );
+        }
+
         /// The budget a publication that took a cap leaves is the cap, not
         /// read from the stat after the write: another program's larger write
         /// right after the rename leaves it the capture's limit.
@@ -24833,27 +24956,7 @@ mod tests {
                 session,
             } = shrunk(name).await;
             let larger = BIG + 4096;
-            let folder = durability_hooks::node(fx.root.path()).unwrap();
-            let target = fx.root.path().join(name);
-            let published = Arc::new(AtomicBool::new(false));
-            let wrote = Arc::new(AtomicBool::new(false));
-            let (seen, writing) = (Arc::clone(&published), Arc::clone(&wrote));
-            let _outside = durability_hooks::observe(move |op| {
-                match op {
-                    Op::Publish { dir, leaf } if *dir == folder && leaf == name => {
-                        seen.store(true, Ordering::SeqCst);
-                    }
-                    Op::SyncDir(dir)
-                        if *dir == folder
-                            && seen.load(Ordering::SeqCst)
-                            && !writing.swap(true, Ordering::SeqCst) =>
-                    {
-                        std::fs::write(&target, "c".repeat(larger))?;
-                    }
-                    _ => {}
-                }
-                Ok(())
-            });
+            let (_outside, wrote) = written_after_rename(&fx, name, larger);
             let flushed = bounded(flush_alone(&session, &fx)).await;
             let size = fx.workspace.stat(name).unwrap().size;
             let small = SMALL as u64;
