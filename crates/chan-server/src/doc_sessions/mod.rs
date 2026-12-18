@@ -2337,6 +2337,12 @@ mod write_budget {
                 self.sticky_cap = Some(self.sticky_cap.map_or(cap, |sticky| sticky.min(cap)));
             }
         }
+
+        /// The open and the sticky cap, as they stand.
+        #[cfg(test)]
+        pub(super) fn caps(&self) -> (Option<u64>, Option<u64>) {
+            (self.open_cap, self.sticky_cap)
+        }
     }
 }
 
@@ -8126,9 +8132,10 @@ async fn flush_and_record(
 ///    the file's write and the writer's answer, each noted and acted on
 ///    under the slot. A flush whose head outran that limit ends before its
 ///    intent with nothing written and nothing told: its self-write
-///    reservation is cancelled, the session stays unwritten and due, and the
-///    next pass captures again. It answers false, as any flush that left the
-///    file without the text.
+///    reservation is cancelled and the session stays unwritten; a plain
+///    capture's session stays due, so the next pass captures again, and an
+///    overwrite's request is answered, the person asking again. It answers
+///    false, as any flush that left the file without the text.
 ///
 /// The task owns the io lock's guard, which it hands back through its join
 /// when it ends: a move or a close that goes on under the lock after the
@@ -8346,8 +8353,12 @@ async fn flush_task(
         } else if st.text.len() as u64 > limit {
             // A publication of the capture would leave the file a limit the
             // head is past, which no later write could publish. The pass
-            // that comes next captures the head.
-            st.flush_now = true;
+            // that comes next captures the head; an overwrite's request is
+            // answered instead, and the person asks again, so its session is
+            // not made due.
+            if !overwrite {
+                st.flush_now = true;
+            }
             drop(st);
             drop(held);
             tracing::debug!(
@@ -24498,6 +24509,35 @@ mod tests {
             }
         }
 
+        /// `session`'s open and sticky caps.
+        #[cfg(unix)]
+        fn caps(session: &DocSession) -> (Option<u64>, Option<u64>) {
+            session.lock_state().write_budget.caps()
+        }
+
+        /// Restart `session`'s dirty clock, so that the debounce does not make
+        /// it due before its time.
+        #[cfg(unix)]
+        fn restart_dirty_clock(session: &DocSession) {
+            session.lock_state().session_state = SessionState::Dirty {
+                since: Instant::now(),
+            };
+        }
+
+        /// Whether the flusher's next pass takes a capture of `session`.
+        #[cfg(unix)]
+        async fn next_pass_captures(session: &DocSession, fx: &Fixture) -> bool {
+            let (entered, mut captured) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            drop(release);
+            session.test_hold_next_write(RecordGate {
+                entered,
+                release: released,
+            });
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            captured.try_recv().is_ok()
+        }
+
         /// `session`'s write limit and its budget.
         #[cfg(unix)]
         fn limits(session: &DocSession) -> (u64, u64) {
@@ -24589,7 +24629,8 @@ mod tests {
         /// A flush whose head outran the limit of its capture's publication
         /// before the step that decides it, back to the file's length, ends
         /// there: no intent, nothing published, no failure told, its
-        /// self-write reservation cancelled; the next pass writes the head.
+        /// self-write reservation cancelled; the session stays due, so the
+        /// next pass writes the head, its dirty clock restarted.
         #[cfg(unix)]
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_flush_whose_head_outran_its_publications_limit_ends_before_its_intent() {
@@ -24625,6 +24666,7 @@ mod tests {
                 told,
                 fx.self_writes.should_suppress(name),
             );
+            restart_dirty_clock(&session);
             bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
             let dirty = session.lock_state().session_state.is_dirty();
             let next = (file_holds(&fx, name, &head), dirty, limits(&session));
@@ -24647,6 +24689,129 @@ mod tests {
                  the intent in the store, the journal's frames, a failure told, the reservation \
                  held), after the next pass (the file (length, the head), dirty, (limit, \
                  budget)))"
+            );
+        }
+
+        /// A flush whose capture is a conflict's overwrite (its expected bytes
+        /// set as `overwrite_conflict` sets them), its head outrun past the
+        /// limit of its publication, ends at that step and makes nothing due:
+        /// the overwrite answers its request and the person asks again, so the
+        /// next pass takes no capture.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_overwrites_flush_ended_at_the_limits_step_makes_nothing_due() {
+            let name = "overwrite-outrun.md";
+            let Shrunk {
+                fx,
+                handle,
+                frames: _frames,
+                session,
+            } = shrunk(name).await;
+            session.lock_state().overwrite_over = Some("a".repeat(BIG));
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            session.test_hold_next_write(RecordGate {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            let flush = flushing_in(&session, &fx);
+            bounded(entered)
+                .await
+                .expect("fixture: the flush took its capture and holds");
+            let grown = grow(&handle, &fx, 1).await;
+            let _ = release.send(());
+            let flushed = bounded(flush).await.unwrap();
+            let asked = session.lock_state().flush_now;
+            restart_dirty_clock(&session);
+            let captured = next_pass_captures(&session, &fx).await;
+            assert_eq!(
+                (
+                    grown.as_str(),
+                    flushed,
+                    asked,
+                    captured,
+                    file_holds(&fx, name, &"a".repeat(BIG))
+                ),
+                ("acknowledged", false, false, false, (BIG, true)),
+                "(the push back to the file's length, flushed, a flush asked of the session, the \
+                 next pass took a capture, the file (length, as it was))"
+            );
+        }
+
+        /// The limit's step reads the head under the record slot: a push past
+        /// the capture's limit, its step done and holding the slot while the
+        /// flush waits for it, commits first, and the flush then ends at that
+        /// step with no intent and nothing published; the next pass writes the
+        /// head.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_limits_step_reads_the_head_a_push_holding_the_slot_commits() {
+            let name = "slot-held.md";
+            let Shrunk {
+                fx,
+                handle,
+                frames: _frames,
+                session,
+            } = shrunk(name).await;
+            let (write_entered, at_write) = tokio::sync::oneshot::channel();
+            let (write_release, write_released) = tokio::sync::oneshot::channel();
+            session.test_hold_next_write(RecordGate {
+                entered: write_entered,
+                release: write_released,
+            });
+            let flush = flushing_in(&session, &fx);
+            bounded(at_write)
+                .await
+                .expect("fixture: the flush took its capture and holds");
+            let (commit_entered, at_commit) = tokio::sync::oneshot::channel();
+            let (commit_release, commit_released) = tokio::sync::oneshot::channel();
+            session.test_hold_next_push_commit(RecordGate {
+                entered: commit_entered,
+                release: commit_released,
+            });
+            let push = {
+                let fx = Arc::clone(&fx);
+                tokio::spawn(async move {
+                    let grown = grow(&handle, &fx, 1).await;
+                    (handle, grown)
+                })
+            };
+            bounded(at_commit)
+                .await
+                .expect("fixture: the push's step is done and holds the slot");
+            let _ = write_release.send(());
+            // The flush reserves its write after its preflight, then hashes
+            // its capture on the pool and waits for the slot the push holds:
+            // a second past the reservation it waits there.
+            bounded(async {
+                while !fx.self_writes.should_suppress(name) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let _ = commit_release.send(());
+            let (_handle, grown) = bounded(push).await.unwrap();
+            let flushed = bounded(flush).await.unwrap();
+            let head = session.lock_state().text.clone();
+            let ended = (
+                grown,
+                flushed,
+                intent_in_store(&fx, name),
+                file_holds(&fx, name, &"a".repeat(BIG)),
+            );
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            let big = BIG as u64;
+            assert_eq!(
+                (ended, file_holds(&fx, name, &head), limits(&session)),
+                (
+                    ("acknowledged".to_string(), false, None, (BIG, true)),
+                    (BIG, true),
+                    (big, big)
+                ),
+                "((the push past the limit, flushed, the intent in the store, the file (length, \
+                 as it was)), after the next pass (the file (length, the head)), (limit, \
+                 budget))"
             );
         }
 
@@ -25048,7 +25213,7 @@ mod tests {
                 seam.entered.recv_timeout(GATE_BOUND).is_ok(),
                 "fixture: the write reached its seam"
             );
-            let open = limits(&session);
+            let open = (limits(&session), caps(&session));
             stopping.shutdown_background();
             seam.release(true);
             main.block_on(async {
@@ -25058,7 +25223,7 @@ mod tests {
                 );
                 assert_eq!(note(&session), Some(IntentNote::Open), "fixture: left open");
                 bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
-                let passed = (note(&session), limits(&session));
+                let passed = (note(&session), limits(&session), caps(&session));
                 let reloaded = bounded(session.reload_from_disk(
                     &fx.workspace,
                     &Freezes::default(),
@@ -25067,15 +25232,20 @@ mod tests {
                 .await;
                 let (big, small) = (BIG as u64, SMALL as u64);
                 assert_eq!(
-                    (open, passed, reloaded, limits(&session)),
+                    (open, passed, reloaded, (limits(&session), caps(&session))),
                     (
-                        (small, big),
-                        (Some(IntentNote::MaybePublished), (small, big)),
+                        ((small, big), (Some(small), None)),
+                        (
+                            Some(IntentNote::MaybePublished),
+                            (small, big),
+                            (None, Some(small))
+                        ),
                         Resolution::Resolved,
-                        (big, big)
+                        ((big, big), (None, None))
                     ),
-                    "((limit, budget) during the write, after the next pass (the note, (limit, \
-                     budget)), the reload, (limit, budget) after it)"
+                    "(((limit, budget), (open, sticky)) during the write, after the next pass \
+                     (the note, (limit, budget), (open, sticky)), the reload, ((limit, budget), \
+                     (open, sticky)) after it)"
                 );
             });
         }
@@ -25110,14 +25280,14 @@ mod tests {
             budget.open_cap(2500);
             let both = budget.limit();
             budget.drop_open_cap();
-            let sticky = budget.limit();
+            let sticky = (budget.limit(), budget.caps());
             budget.open_cap(3500);
             budget.set(5000);
             let open = budget.limit();
             budget.drop_open_cap();
             assert_eq!(
                 (both, sticky, open, budget.limit(), budget.budget()),
-                (2500, 3000, 3500, 5000, 5000),
+                (2500, (3000, (None, Some(3000))), 3500, 5000, 5000),
                 "(the limit under both caps, once the open cap went, once the budget was \
                  written under an open cap, once that went, the budget)"
             );
