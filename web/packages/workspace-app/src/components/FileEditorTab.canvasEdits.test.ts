@@ -319,9 +319,15 @@ async function draw(over: Partial<FileTab> = {}) {
 async function paneExec(op: Record<string, unknown>) {
   const reply = vi.spyOn(api, "windowReply").mockResolvedValue(undefined);
   reply.mockClear();
+  const received = Date.now();
   onWatchEvent({
     type: "window_command", window_id: sessionWindowId(), command: "pane_exec", request_id: "pane-exec", op,
   });
+  await vi.dynamicImportSettled();
+  for (let i = 0; i < 20 && reply.mock.calls.length === 0; i++) await vi.advanceTimersByTimeAsync(0);
+  // An unforced close waits on what it closes for up to its budget from the
+  // receipt before it judges, and answers by then.
+  if (reply.mock.calls.length === 0) await vi.advanceTimersByTimeAsync(received + 2_000 - Date.now());
   for (let i = 0; i < 20 && reply.mock.calls.length === 0; i++) await vi.advanceTimersByTimeAsync(0);
   expect(reply).toHaveBeenCalledTimes(1);
   const { ok, summary, blocked } = reply.mock.calls[0]![0].payload as {
@@ -1441,10 +1447,11 @@ describe("a live drawing", () => {
       .toEqual({ ok: true, gone: true, pushes: [] });
   });
 
-  // An unforced close commits every tab's input and checks it in the task its
-  // frame arrives in, and closes in the turns after, so what can still wait
-  // when the tabs go is a stroke drawn after that check.
-  test.each(["close_pane", "close_all"])("an unforced %s delivers a stroke drawn after its check", async (kind) => {
+  // An unforced close commits every tab's input in the task its frame arrives
+  // in, then waits on what it closes for up to its budget before it judges:
+  // a stroke drawn after that commit goes out, and the drawing, changed since
+  // the receipt, is blocked as changed during the close, not closed.
+  test.each(["close_pane", "close_all"])("an unforced %s delivers a stroke drawn after its receipt, and blocks the drawing as changed during the close", async (kind) => {
     const { pane, tab, board, socket } = await attachedDrawing();
     vi.useFakeTimers();
     const closing = paneExec({ kind, pane_id: pane.id });
@@ -1457,8 +1464,8 @@ describe("a live drawing", () => {
       gone: readTab(tab.id) === undefined,
       pushed: socket.pushes().map((f) => (f.elements as { id: string }[]).map((e) => e.id)),
     }).toEqual({
-      closed: { ok: true, summary: kind === "close_pane" ? `closed pane ${pane.id}` : "closed 1 tab(s)", blocked: [] },
-      gone: true,
+      closed: { ok: false, summary: "blocked 1 tab(s)", blocked: [{ tab: "live.excalidraw", reason: "changed during close" }] },
+      gone: false,
       pushed: [["stroke"]],
     });
   });

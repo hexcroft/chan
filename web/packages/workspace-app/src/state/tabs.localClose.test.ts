@@ -1,0 +1,509 @@
+// @vitest-environment jsdom
+//
+// A tab's or a pane's close the person starts, run as one close of the page's
+// close controller: the drain with the close's one save, the decision with
+// its questions, the capture check that freezes the close's own tabs only,
+// the steps that cannot be undone re-checked one by one, the discard of the
+// departing tabs' recovery copies with their removal, and the classic writes
+// the close holds from its drain to its end. Each page here is a fresh load
+// over the shared jsdom storage (`recoveryHarness`).
+
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+import { deferred } from "../__tests__/closePreflightHost";
+import { FakeLockManager } from "../__tests__/fakeLocks";
+import { closePages, openPage, recoveryKeys, stored, type Page } from "../__tests__/recoveryHarness";
+import { newUuid } from "./ids";
+import type { FileTab, LeafNode, Tab } from "./tabs.svelte";
+
+type Controller = typeof import("./closePreflight.svelte");
+type NotifyModule = typeof import("./notify.svelte");
+type ClientModule = typeof import("../api/client");
+type ErrorsModule = typeof import("../api/errors");
+
+const SAVED = "saved\n";
+const WRITTEN = { mtime: 200, mtime_ns: "200000000000" };
+
+let manager: FakeLockManager;
+let controller: Controller | null = null;
+
+beforeEach(() => {
+  manager = new FakeLockManager();
+  localStorage.clear();
+});
+
+afterEach(() => {
+  controller?.resetClosePreflightForTests();
+  controller = null;
+  closePages();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  localStorage.clear();
+});
+
+interface Booted {
+  p: Page;
+  cp: Controller;
+  api: ClientModule["api"];
+  errors: ErrorsModule;
+  notices: string[];
+  /// Pane A (the root) and pane B, side by side.
+  paneA: string;
+  paneB: string;
+}
+
+/// A page with two panes: A holds `a`, B holds `b` (a clean tab `t2` unless
+/// given). The controller has started, as the app root starts it.
+async function boot(a: Tab[], b?: Tab[]): Promise<Booted> {
+  const p = await openPage(manager, "a");
+  p.harness.resetLayout(a);
+  const paneB = p.tabs.splitPane("pane-test", "row", "after", false)!;
+  const leaf = p.tabs.layout.nodes[paneB] as LeafNode;
+  const bTabs = b ?? [p.harness.fileTab({ id: "t2", path: "notes/b.md", content: "kept\n", saved: "kept\n" })];
+  leaf.tabs = bTabs;
+  leaf.activeTabId = bTabs[0]?.id ?? null;
+  p.flush();
+  const cp = (await import("./closePreflight.svelte")) as Controller;
+  controller = cp;
+  const { api } = (await import("../api/client")) as ClientModule;
+  const errors = (await import("../api/errors")) as ErrorsModule;
+  const notify = (await import("./notify.svelte")) as NotifyModule;
+  const notices: string[] = [];
+  notify.setNotifyHandler((msg) => notices.push(msg));
+  cp.startClosePreflight();
+  p.flush();
+  return { p, cp, api, errors, notices, paneA: "pane-test", paneB };
+}
+
+function tab(p: Page, id: string): FileTab {
+  return p.harness.readTab(id)!;
+}
+
+function life(p: Page, id: string): string {
+  return tab(p, id).tabLifetimeId;
+}
+
+/// The paths whose recovery copies storage holds.
+function copiedPaths(): string[] {
+  return recoveryKeys().map((key) => String(stored(key)?.part ?? "")).sort();
+}
+
+/// Let pending continuations, the close's waits on its own steps included,
+/// run without moving any clock.
+async function turns(n = 40): Promise<void> {
+  for (let i = 0; i < n; i += 1) await Promise.resolve();
+}
+
+async function asked(p: Page): Promise<string> {
+  await vi.waitFor(() => expect(p.confirm.confirmState.open).toBe(true));
+  return p.confirm.confirmState.message;
+}
+
+describe("a pane's close with a pane that stays", () => {
+  test("Close without saving removes the closed tab's recovery copy, and the pane that stays takes typing right after", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "unsaved one")]);
+    vi.spyOn(b.api, "write").mockRejectedValue(new Error("disk full"));
+    b.p.copies.storeCopyNow(life(b.p, "t1"));
+    const before = copiedPaths();
+    const closing = b.p.tabs.closePane(b.paneA);
+    await asked(b.p);
+    b.p.confirm.resolveConfirm(true);
+    const closed = await closing;
+    const typed = b.p.tabs.setTabContentByPerson(tab(b.p, "t2"), "typed in B\n");
+    b.p.flush();
+    const status = b.p.copies.storeCopyNow(life(b.p, "t2"));
+
+    expect({ before, closed, open: b.p.harness.readTab("t1") !== undefined, copies: copiedPaths(), typed, text: tab(b.p, "t2").content, stored: status.stored }).toEqual({
+      before: ["notes/a.md"],
+      closed: true,
+      open: false,
+      copies: ["notes/b.md"],
+      typed: "applied",
+      text: "typed in B\n",
+      stored: true,
+    });
+  });
+
+  test("while its shell closes, the closing pane's tab refuses an edit and the pane that stays takes one", async () => {
+    const b = await boot(
+      [fileTabOf("t1", "notes/a.md", "trailing   \n", "trailing   \n"), terminalOf("sh1")],
+      [fileTabOf("t2", "notes/b.md", "kept   \n", "kept   \n")],
+    );
+    const sink = deferred<boolean>();
+    const sinking = vi.fn(() => sink.promise);
+    b.p.tabs.registerTerminalCloseSink("sh1", sinking);
+    const closing = b.p.tabs.closePane(b.paneA);
+    await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
+    const target = b.p.tabs.stripTabTrailingWhitespace(tab(b.p, "t1"));
+    const survivor = b.p.tabs.stripTabTrailingWhitespace(tab(b.p, "t2"));
+    sink.resolve(true);
+    const closed = await closing;
+
+    expect({ target, survivor, kept: tab(b.p, "t2").content, closed }).toEqual({
+      target: "refused",
+      survivor: "applied",
+      kept: "kept\n",
+      closed: true,
+    });
+  });
+
+  test("a tab that changed while its pane's shell closed stays, and the line says the shell closed", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", SAVED, SAVED), terminalOf("sh1", "build")]);
+    const sink = deferred<boolean>();
+    const sinking = vi.fn(() => sink.promise);
+    b.p.tabs.registerTerminalCloseSink("sh1", sinking);
+    const closing = b.p.tabs.closePane(b.paneA);
+    await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
+    // Another window's layout puts a new life of the tab in its place.
+    const pane = b.p.tabs.layout.nodes[b.paneA] as LeafNode;
+    const reopened = fileTabOf("t1", "notes/a.md", "other text\n", SAVED);
+    pane.tabs = pane.tabs.map((t) => (t.id === "t1" ? reopened : t));
+    sink.resolve(true);
+    const closed = await closing;
+
+    expect({ closed, stays: b.p.harness.readTab("t1")?.tabLifetimeId === reopened.tabLifetimeId, line: b.notices.at(-1) }).toEqual({
+      closed: false,
+      stays: true,
+      line: "build closed; the other tabs changed and stayed open.",
+    });
+  });
+
+  test("a throwing send of the first tab neither stops the second tab's send nor the close", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", SAVED, SAVED), fileTabOf("t3", "notes/c.md", SAVED, SAVED)]);
+    const sent: string[] = [];
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    b.p.tabs.registerPendingEditFlush("t1", { send: () => { sent.push("t1"); throw new Error("editor gone"); }, hold: () => false });
+    b.p.tabs.registerPendingEditFlush("t3", { send: () => void sent.push("t3"), hold: () => false });
+    const closed = await b.p.tabs.closePane(b.paneA).catch((e: unknown) => String(e));
+
+    expect({ sent, closed, open: ["t1", "t3"].filter((id) => b.p.harness.readTab(id) !== undefined) }).toEqual({
+      sent: ["t1", "t3"],
+      closed: true,
+      open: [],
+    });
+  });
+});
+
+describe("a tab's close", () => {
+  test("a tab whose editor's send throws still has its input read and is closed", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", SAVED, SAVED)]);
+    const held: string[] = [];
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    b.p.tabs.registerPendingEditFlush("t1", { send: () => { throw new Error("editor gone"); }, hold: () => (held.push("t1"), false) });
+    const closed = await b.p.tabs.closeTab(b.paneA, "t1").then(() => "closed", (e: unknown) => String(e));
+
+    expect({ closed, held: held.length > 0, open: b.p.harness.readTab("t1") !== undefined }).toEqual({ closed: "closed", held: true, open: false });
+  });
+
+  test("a tab reopened under the same id while the close asked is not closed by the answer", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "unsaved one")]);
+    vi.spyOn(b.api, "write").mockRejectedValue(new Error("disk full"));
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await asked(b.p);
+    const pane = b.p.tabs.layout.nodes[b.paneA] as LeafNode;
+    const reopened = fileTabOf("t1", "notes/a.md", "unsaved one");
+    pane.tabs = [reopened];
+    b.p.flush();
+    b.p.confirm.resolveConfirm(true);
+    await closing;
+
+    expect(b.p.harness.readTab("t1")?.tabLifetimeId).toBe(reopened.tabLifetimeId);
+  });
+
+  test("the close tries one save and opens no conflict dialog: the question names the conflict", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "typed\n", SAVED, { savedMtimeNs: "100" })]);
+    const write = vi.spyOn(b.api, "write").mockRejectedValue(
+      new b.errors.ApiError(409, "write conflict", { code: "write_conflict", current_mtime: 5, current_mtime_ns: "5" }),
+    );
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    const message = await asked(b.p);
+    const dialog = b.p.tabs.conflictDialog.tabId;
+    b.p.confirm.resolveConfirm(false);
+    await closing;
+
+    expect({ writes: write.mock.calls.length, dialog, message, open: b.p.harness.readTab("t1") !== undefined }).toEqual({
+      writes: 1,
+      dialog: null,
+      message: "a.md was not saved because the save request failed (the file changed on disk since this tab read it). Its changes will be lost.",
+      open: true,
+    });
+  });
+
+  test("a save already running is waited on within the drain, and the question then says it may still complete", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "typed\n", SAVED, { savedMtimeNs: "100" })]);
+    vi.useFakeTimers();
+    const write = deferred<Awaited<ReturnType<typeof b.api.write>>>();
+    const writes = vi.spyOn(b.api, "write").mockImplementation(() => write.promise);
+    const saving = b.p.tabs.saveTab(tab(b.p, "t1"));
+    b.p.tabs.setTabContent(tab(b.p, "t1"), "typed more\n");
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.advanceTimersByTimeAsync(1_999);
+    const early = b.p.confirm.confirmState.open;
+    await vi.advanceTimersByTimeAsync(1);
+    await turns();
+    const message = b.p.confirm.confirmState.open ? b.p.confirm.confirmState.message : null;
+    if (b.p.confirm.confirmState.open) b.p.confirm.resolveConfirm(false);
+    await turns(80);
+    // The close observed the running save and queued nothing behind it: what
+    // the save left unsaved waits for the autosave the close's end arms.
+    write.resolve(WRITTEN);
+    await saving;
+    await turns();
+    const after = writes.mock.calls.length;
+    await closing;
+
+    expect({ early, message, writes: after }).toEqual({
+      early: false,
+      message: "a.md holds edits that are not confirmed saved. They will be lost. A save is still running and may still complete.",
+      writes: 1,
+    });
+  });
+
+  test("an autosave due while the close asks writes nothing, and Keep editing arms it again", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "unsaved one")]);
+    vi.useFakeTimers();
+    const write = vi.spyOn(b.api, "write").mockRejectedValueOnce(new Error("disk full")).mockResolvedValue(WRITTEN);
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.advanceTimersByTimeAsync(0);
+    await turns();
+    const asking = b.p.confirm.confirmState.open;
+    const held = b.p.tabs.classicWriteSuspended(life(b.p, "t1"));
+    b.p.tabs.scheduleAutosave(b.paneA, "t1");
+    await vi.advanceTimersByTimeAsync(1_000);
+    const whileAsked = write.mock.calls.length;
+    b.p.confirm.resolveConfirm(false);
+    await closing;
+    const released = b.p.tabs.classicWriteSuspended(life(b.p, "t1"));
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect({ asking, held, whileAsked, released, after: write.mock.calls.length, saved: tab(b.p, "t1").saved }).toEqual({
+      asking: true,
+      held: true,
+      whileAsked: 1,
+      released: false,
+      after: 2,
+      saved: "unsaved one",
+    });
+  });
+
+  test("a save asked for while the close holds the tab's writes does not run, and nothing reads as saving", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "unsaved one")]);
+    const write = vi.spyOn(b.api, "write").mockRejectedValue(new Error("disk full"));
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await asked(b.p);
+    const saved = b.p.tabs.saveTab(tab(b.p, "t1")).then(() => "settled", (e: unknown) => String(e));
+    const saving = b.p.tabs.saveInFlightOrFailed({ ...tab(b.p, "t1"), saveError: null });
+    const answer = await saved;
+    b.p.confirm.resolveConfirm(false);
+    await closing;
+
+    expect({ saving, answer, writes: write.mock.calls.length }).toEqual({ saving: false, answer: "settled", writes: 1 });
+  });
+
+  test("a pass queued behind a save that runs when the close begins writes nothing once the close holds the tab", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "typed\n", SAVED, { savedMtimeNs: "100" })]);
+    const first = deferred<Awaited<ReturnType<typeof b.api.write>>>();
+    const write = vi.spyOn(b.api, "write").mockImplementationOnce(() => first.promise).mockResolvedValue(WRITTEN);
+    const saving = b.p.tabs.saveTab(tab(b.p, "t1"));
+    b.p.tabs.setTabContent(tab(b.p, "t1"), "typed more\n");
+    const queued = b.p.tabs.saveTab(tab(b.p, "t1"));
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await turns();
+    first.resolve(WRITTEN);
+    await saving;
+    await queued;
+    await asked(b.p);
+    const writes = write.mock.calls.length;
+    b.p.confirm.resolveConfirm(false);
+    await closing;
+
+    expect({ writes, text: tab(b.p, "t1").content }).toEqual({ writes: 1, text: "typed more\n" });
+  });
+
+  test("a pass queued behind the close's own save is not the close's and writes nothing", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "typed\n", SAVED, { savedMtimeNs: "100" })]);
+    const own = deferred<Awaited<ReturnType<typeof b.api.write>>>();
+    const write = vi.spyOn(b.api, "write").mockImplementationOnce(() => own.promise).mockResolvedValue(WRITTEN);
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    b.p.tabs.setTabContent(tab(b.p, "t1"), "typed more\n");
+    const queued = b.p.tabs.saveTab(tab(b.p, "t1"));
+    own.resolve(WRITTEN);
+    await queued;
+    await asked(b.p);
+    const writes = write.mock.calls.length;
+    b.p.confirm.resolveConfirm(false);
+    await closing;
+
+    expect(writes).toBe(1);
+  });
+
+  test("a draft's write answered stale before the close began is not sent again once the close holds the tab", async () => {
+    const { draftPath } = await import("../__tests__/drafts");
+    const path = draftPath("untitled-5");
+    const b = await boot([fileTabOf("t1", path, "# Draft\n\ntyped\n", "# Draft\n", { savedMtimeNs: "100" })]);
+    const listed = deferred<Awaited<ReturnType<typeof b.api.listDrafts>>>();
+    vi.spyOn(b.api, "listDrafts").mockImplementation(() => listed.promise);
+    const write = vi.spyOn(b.api, "write").mockRejectedValue(
+      new b.errors.ApiError(409, "draft `untitled-5` session closed", { code: "draft_stale", name: "untitled-5" }),
+    );
+    const saving = b.p.tabs.saveTab(tab(b.p, "t1")).catch(() => {});
+    await vi.waitFor(() => expect(b.api.listDrafts).toHaveBeenCalled());
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await turns();
+    listed.resolve({ drafts: [{ draftId: "life-untitled-5", name: "untitled-5" }], warnings: [] } as never);
+    await saving;
+    await turns();
+    if (b.p.confirm.confirmState.open) b.p.confirm.resolveConfirm(false);
+    if (b.p.tabs.draftCloseState.open) b.p.tabs.resolveDraftClose("cancel");
+    await closing;
+
+    expect({ writes: write.mock.calls.length, open: b.p.harness.readTab("t1") !== undefined }).toEqual({ writes: 1, open: true });
+  });
+
+  test("a pass queued behind a save writes nothing once its tab has closed", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "typed\n", SAVED, { savedMtimeNs: "100" })]);
+    const first = deferred<Awaited<ReturnType<typeof b.api.write>>>();
+    const write = vi.spyOn(b.api, "write").mockImplementationOnce(() => first.promise).mockResolvedValue(WRITTEN);
+    const saving = b.p.tabs.saveTab(tab(b.p, "t1"));
+    b.p.tabs.setTabContent(tab(b.p, "t1"), "typed more\n");
+    const queued = b.p.tabs.saveTab(tab(b.p, "t1"));
+    await b.p.tabs.closeTab(b.paneA, "t1", { force: true });
+    first.resolve(WRITTEN);
+    await saving;
+    await queued;
+
+    expect({ writes: write.mock.calls.length, open: b.p.harness.readTab("t1") !== undefined }).toEqual({ writes: 1, open: false });
+  });
+
+  test("a save's answer that comes after its tab closed and reopened under the same id leaves the new tab as it is", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "typed\n", SAVED, { savedMtimeNs: "100" })]);
+    const write = deferred<Awaited<ReturnType<typeof b.api.write>>>();
+    vi.spyOn(b.api, "write").mockImplementation(() => write.promise);
+    const saving = b.p.tabs.saveTab(tab(b.p, "t1"));
+    await b.p.tabs.closeTab(b.paneA, "t1", { force: true });
+    expect(b.p.tabs.reopenClosedTab()).toBe(true);
+    const reopened = tab(b.p, "t1");
+    const before = { saved: reopened.saved, mtime: reopened.savedMtimeNs };
+    write.resolve(WRITTEN);
+    await saving;
+
+    expect({ saved: tab(b.p, "t1").saved, mtime: tab(b.p, "t1").savedMtimeNs }).toEqual(before);
+  });
+});
+
+describe("what a close does without asking", () => {
+  test("an empty file's tab whose editor holds input it could not read is asked about and not deleted", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "", "", { openedEmpty: true })]);
+    const remove = vi.spyOn(b.api, "remove").mockResolvedValue(undefined as never);
+    b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold: () => true });
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    const message = await asked(b.p);
+    b.p.confirm.resolveConfirm(false);
+    await closing;
+
+    expect({ message, removes: remove.mock.calls.length, open: b.p.harness.readTab("t1") !== undefined }).toEqual({
+      message: "a.md holds edits that are not confirmed saved. They will be lost.",
+      removes: 0,
+      open: true,
+    });
+  });
+
+  test("a new draft whose editor holds input it could not read is not discarded unasked: its dialog asks", async () => {
+    const { draftPath } = await import("../__tests__/drafts");
+    const path = draftPath("untitled-3");
+    const b = await boot([fileTabOf("t1", path, "# Draft\n", "# Draft\n")]);
+    const discard = vi.spyOn(b.api, "discardDraft").mockResolvedValue(undefined as never);
+    vi.spyOn(b.api, "inspectDraft").mockResolvedValue({ name: "untitled-3", has_attachments: false } as never);
+    b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold: () => true });
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.waitFor(() => expect(b.p.tabs.draftCloseState.open || b.p.confirm.confirmState.open).toBe(true));
+    const dialog = b.p.tabs.draftCloseState.open;
+    if (dialog) b.p.tabs.resolveDraftClose("cancel");
+    else b.p.confirm.resolveConfirm(false);
+    await closing;
+
+    expect({ dialog, discards: discard.mock.calls.length, open: b.p.harness.readTab("t1") !== undefined }).toEqual({
+      dialog: true,
+      discards: 0,
+      open: true,
+    });
+  });
+
+  test("a new draft whose save still runs past the drain is not discarded unasked: its dialog asks", async () => {
+    const { draftPath } = await import("../__tests__/drafts");
+    const path = draftPath("untitled-6");
+    const b = await boot([fileTabOf("t1", path, "# Draft\n", "# Draft\n", { savedMtimeNs: "100" })]);
+    vi.useFakeTimers();
+    const discard = vi.spyOn(b.api, "discardDraft").mockResolvedValue(undefined as never);
+    vi.spyOn(b.api, "inspectDraft").mockResolvedValue({ name: "untitled-6", has_attachments: false } as never);
+    vi.spyOn(b.api, "write").mockImplementation(() => new Promise(() => {}));
+    void b.p.tabs.saveTab(tab(b.p, "t1"));
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await turns();
+    const dialog = b.p.tabs.draftCloseState.open;
+    if (dialog) b.p.tabs.resolveDraftClose("cancel");
+    if (b.p.confirm.confirmState.open) b.p.confirm.resolveConfirm(false);
+    await closing;
+
+    expect({ dialog, discards: discard.mock.calls.length, open: b.p.harness.readTab("t1") !== undefined }).toEqual({
+      dialog: true,
+      discards: 0,
+      open: true,
+    });
+  });
+
+  test("a new draft typed into while its close reads it is not discarded unasked", async () => {
+    const { draftPath } = await import("../__tests__/drafts");
+    const path = draftPath("untitled-4");
+    const b = await boot([fileTabOf("t1", path, "# Draft\n", "# Draft\n", { savedMtimeNs: "100" })]);
+    const discard = vi.spyOn(b.api, "discardDraft").mockResolvedValue(undefined as never);
+    vi.spyOn(b.api, "write").mockRejectedValue(new Error("disk full"));
+    const inspect = deferred<Awaited<ReturnType<typeof b.api.inspectDraft>>>();
+    vi.spyOn(b.api, "inspectDraft").mockImplementation(() => inspect.promise);
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.waitFor(() => expect(b.api.inspectDraft).toHaveBeenCalled());
+    b.p.tabs.setTabContentByPerson(tab(b.p, "t1"), "# Draft\n\ntyped meanwhile\n");
+    inspect.resolve({ name: "untitled-4", has_attachments: false } as never);
+    await closing;
+    await turns();
+    if (b.p.tabs.draftCloseState.open) b.p.tabs.resolveDraftClose("cancel");
+    if (b.p.confirm.confirmState.open) b.p.confirm.resolveConfirm(false);
+
+    expect({ discards: discard.mock.calls.length, text: b.p.harness.readTab("t1")?.content ?? null }).toEqual({
+      discards: 0,
+      text: "# Draft\n\ntyped meanwhile\n",
+    });
+  });
+});
+
+function fileTabOf(id: string, path: string, content: string, saved = SAVED, more: Partial<FileTab> = {}): FileTab {
+  return {
+    kind: "file",
+    fileKind: "document",
+    id,
+    tabLifetimeId: newUuid(),
+    path,
+    content,
+    saved,
+    savedMtime: 1,
+    mode: "source",
+    loading: false,
+    error: null,
+    fileMissing: null,
+    inspectorOpen: false,
+    outlineOpen: false,
+    readMode: false,
+    fsWritable: true,
+    styleToolbarOpen: false,
+    syntaxHighlight: true,
+    highlightTrailingWhitespace: false,
+    codeBlocksCollapsed: false,
+    ...more,
+  };
+}
+
+function terminalOf(id: string, title = "Terminal"): Tab {
+  return { kind: "terminal", id, title, createdAt: 1, broadcastEnabled: false, broadcastTargetIds: [] };
+}

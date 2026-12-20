@@ -704,7 +704,7 @@ describe("a close while a load reads", () => {
     held!.meta(file!);
     await settle();
     const closing = closeTab("pane-test", TAB);
-    await settle();
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
     const asked = { open: confirmState.open, title: confirmState.title, message: confirmState.message };
     if (confirmState.open) resolveConfirm(false);
     await closing;

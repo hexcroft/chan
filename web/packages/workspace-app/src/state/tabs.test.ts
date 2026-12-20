@@ -215,7 +215,7 @@ describe("tab close confirmation", () => {
     const unregister = registerTerminalInputSink(tab.id, () => {});
 
     const close = closeTab(pane.id, tab.id);
-    expect(confirmState.open).toBe(true);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
     expect(confirmState.message).toContain("still running");
     resolveConfirm(false);
     await close;
@@ -4142,9 +4142,13 @@ describe("autosave", () => {
     const live = activePane().tabs[0] as FileTab;
     expect(live.saveError).toBeFalsy();
     expect(conflictDialog.open).toBe(true);
+    // The close's own save meets the conflict again and asks, naming it.
     const closing = closeTab(pane.id, tab.id);
+    await vi.waitFor(() => expect(confirmState.open).toBe(true));
+    const message = confirmState.message;
+    resolveConfirm(false);
     await closing;
-    expect(confirmState.open).toBe(false);
+    expect(message).toContain("the file changed on disk since this tab read it");
     expect(activePane().tabs).toHaveLength(1);
   });
 

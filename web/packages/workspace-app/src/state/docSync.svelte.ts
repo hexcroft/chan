@@ -799,6 +799,11 @@ export class DocSession {
   /// drop it.
   private echoProof: EchoProof | null = $state.raw(null);
   private echoProofBatch: SentBatch | null = null;
+  /// A save over the files route landed after this session stopped for good
+  /// (`filesRouteSaved`): the file holds the tab's text, so the edits no echo
+  /// will confirm, the write error and the disk conflict this session last
+  /// heard of speak for that text no more.
+  private savedPastStop = $state(false);
   /// Waits on the close reading (`whenSettled`), each answered at most once.
   private settleWaiters: SettleWaiter[] = [];
   /// Above zero while a dial or a frame is being taken. The session between
@@ -1037,24 +1042,44 @@ export class DocSession {
     unflushedAfterRelease.delete(this.tabId);
   }
 
+  /// A save over the files route, or a resolution's answer, landed for the
+  /// tab. A session that still owns the saves hears the server's word on it
+  /// itself. One that has stopped for good hears nothing more, so what it
+  /// kept of the tab's text (a push of its own not known written, a write
+  /// error, a disk conflict, edits no echo will confirm) is of text the file
+  /// now holds: its close reading leaves those to the tab's own text and
+  /// marks, and its release hands no push of its own on.
+  filesRouteSaved(): void {
+    if (this.ownsSaves()) return;
+    this.savedPastStop = true;
+    this.endOwnPushUnflushed();
+  }
+
   /// What a close reads of this session (`DocCloseReading`). The disk-only
   /// evidence is narrowed only where the current socket's `hello` named the
   /// durable-ack capability and the exact own echo of the batch that raised
   /// it came on that socket after its `hello`: the server recorded that batch
   /// before it echoed it. A landed push another socket's echo raised, one a
   /// snapshot raised, one an earlier session of the tab left, the tab's
-  /// unsaved mark, and every other term stand as they are.
+  /// unsaved mark, and every other term stand as they are. A session that
+  /// stopped for good before a files route save landed reads none of its
+  /// unechoed edits, its write error or its disk conflict (`filesRouteSaved`).
   closeReading(): DocCloseReading {
     const ws = this.ws;
     const durable = ws !== null && this.socketDurable;
     const proof = this.echoProof;
     const proved = durable && proof !== null && proof.socket === ws && proof.afterHello;
-    const unechoed = this.unechoedLocal();
+    // Past a files route save that landed after the stop, no echo, flush or
+    // answer can reach the session, and the edits, write error and conflict
+    // it last heard of are of text the file holds: the tab's own text and
+    // marks read what is typed from here.
+    const own = !this.savedPastStop;
+    const unechoed = own && this.unechoedLocal();
     const pushInDoubt = this.pushOutcomeUnresolved || this.tab.unresolvedLivePush === true;
     const unresolved = pushInDoubt && !(proved && this.batch !== null && this.echoProofBatch === this.batch);
     const discardFence = this.discardedVersion !== null;
-    const writeError = this.flushError !== null;
-    const conflict = this.shadowConflicted;
+    const writeError = own && this.flushError !== null;
+    const conflict = own && this.shadowConflicted;
     const staleLatch = this.staleLatch !== null;
     const firstAttachChoice = this.firstAttachChoice;
     const leftByEarlier = unflushedAfterRelease.has(this.tabId);
@@ -4179,9 +4204,11 @@ registerLiveSessionKind({
   // No classic write of the tab's text lands while a document session
   // lives, so there is none for it to recover from. One that lands after
   // its end writes the tab's text, a push an ended session left unwritten
-  // included, and so does a resolution's answer, which ends here too.
+  // included, and so does a resolution's answer, which ends here too: a
+  // session that stopped for good and still holds the tab is told.
   fallbackSaved(tabId: string) {
     unflushedAfterRelease.delete(tabId);
+    registry.get(tabId)?.filesRouteSaved();
   },
   // A document session holds nothing of the buffer outside the editor,
   // whose text the resolution's answer replaces; what it holds of the

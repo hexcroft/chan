@@ -5,7 +5,7 @@
 // close confirm and the terminal close sink, so anything that reshapes the
 // pane while the dialog is up redirects the removal onto a bystander.
 
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { confirmState, resolveConfirm } from "./confirm.svelte";
 import {
@@ -75,6 +75,11 @@ async function settle(): Promise<void> {
   for (let i = 0; i < 10; i += 1) await Promise.resolve();
 }
 
+/// Wait until the close asks: it drains the tabs it closes first.
+async function asked(): Promise<void> {
+  await vi.waitFor(() => expect(confirmState.open).toBe(true));
+}
+
 describe("closePane on a non-root pane", () => {
   test("keeps the pane when a tab arrived during the prompt", async () => {
     // The conditional collapse is invisible on the root pane, which never
@@ -107,7 +112,7 @@ describe("closePane on a non-root pane", () => {
     layout.activePaneId = PANE_ID;
 
     const closing = closePane(PANE_ID);
-    await settle();
+    await asked();
     expect(confirmState.open).toBe(true);
     (layout.nodes[PANE_ID] as LeafNode).tabs.push(fileTab("late"));
 
@@ -126,7 +131,7 @@ describe("a close that waits on a prompt", () => {
     resetLayout([fileTab("a"), liveTerminalTab("b"), fileTab("c")]);
 
     const closing = closeTab(PANE_ID, "b");
-    await settle();
+    await asked();
     expect(confirmState.open).toBe(true);
 
     reorderTab(PANE_ID, "c", 0);
@@ -143,7 +148,7 @@ describe("a close that waits on a prompt", () => {
     resetLayout([fileTab("a"), liveTerminalTab("b"), fileTab("c")]);
 
     const closing = closeTab(PANE_ID, "b");
-    await settle();
+    await asked();
     expect(confirmState.open).toBe(true);
 
     moveTab(PANE_ID, "b", PANE_ID, undefined, { toSide: "b" });
@@ -176,7 +181,7 @@ describe("a close that waits on a prompt", () => {
     resetLayout([liveTerminalTab("b"), fileTab("a")]);
 
     const closing = closeTabsInPane(PANE_ID);
-    await settle();
+    await asked();
     expect(confirmState.open).toBe(true);
 
     // A peer's tab landing in this pane, which nobody confirmed closing.
@@ -193,7 +198,7 @@ describe("a close that waits on a prompt", () => {
     resetLayout([liveTerminalTab("b"), fileTab("a")]);
 
     const closing = closePane(PANE_ID);
-    await settle();
+    await asked();
     expect(confirmState.open).toBe(true);
 
     pane().tabs.push(fileTab("late"));
@@ -221,7 +226,7 @@ describe("a close records where the tab ended up", () => {
     pane0.activeTabId = "b";
 
     const closing = closeTab(PANE_ID, "b");
-    await settle();
+    await asked();
     moveTab(PANE_ID, "b", PANE_ID, undefined, { toSide: "b" });
     expect(paneActiveTabId(pane(), "b")).toBe("b");
 
@@ -237,7 +242,7 @@ describe("a close records where the tab ended up", () => {
     resetLayout([fileTab("a"), liveTerminalTab("b"), fileTab("c")]);
 
     const closing = closeTab(PANE_ID, "b");
-    await settle();
+    await asked();
     moveTab(PANE_ID, "b", PANE_ID, undefined, { toSide: "b" });
 
     resolveConfirm(true);
@@ -257,7 +262,7 @@ describe("the bulk closes follow their tabs", () => {
     resetLayout([liveTerminalTab("b"), fileTab("a")]);
 
     const closing = closeTabsInPane(PANE_ID);
-    await settle();
+    await asked();
     expect(confirmState.open).toBe(true);
     moveTab(PANE_ID, "a", PANE_ID, undefined, { toSide: "b" });
     expect(sideB()).toEqual(["a"]);
@@ -276,7 +281,7 @@ describe("the bulk closes follow their tabs", () => {
     resetLayout([liveTerminalTab("b"), fileTab("a")]);
 
     const closing = closeTabsInPane(PANE_ID);
-    await settle();
+    await asked();
     expect(confirmState.open).toBe(true);
     enterPaneMode();
     commitPaneMode();

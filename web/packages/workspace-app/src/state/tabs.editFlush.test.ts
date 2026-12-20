@@ -96,6 +96,36 @@ describe("editFlushTabIds", () => {
   });
 });
 
+describe("a tab's or a pane's close reads each editor's input before it sends it", () => {
+  /// The order the flush's hold and send ran in.
+  function order(flush: ReturnType<typeof register>): string[] {
+    const calls = [
+      ...flush.hold.mock.invocationCallOrder.map((n) => [n, "hold"] as const),
+      ...flush.send.mock.invocationCallOrder.map((n) => [n, "send"] as const),
+    ];
+    return calls.sort((a, b) => a[0] - b[0]).map(([, what]) => what);
+  }
+
+  test("a tab's close", async () => {
+    const tab = fileTab({ id: "t" });
+    const pane = resetLayout([tab]);
+    const flush = register("t");
+    await closeTab(pane.id, "t");
+
+    expect({ closed: pane.tabs.length, first: order(flush).slice(0, 2) }).toEqual({ closed: 0, first: ["hold", "send"] });
+  });
+
+  test("a pane's close", async () => {
+    const pane = resetLayout([fileTab({ id: "t" }), fileTab({ id: "u", path: "notes/b.md" })]);
+    const t = register("t");
+    const u = register("u");
+    await closeTabsInPane(pane.id);
+
+    expect({ closed: pane.tabs.length, t: order(t).slice(0, 2), u: order(u).slice(0, 2), sends: [t.send.mock.calls.length, u.send.mock.calls.length] })
+      .toEqual({ closed: 0, t: ["hold", "send"], u: ["hold", "send"], sends: [1, 1] });
+  });
+});
+
 describe("the callers that send never hold", () => {
   test("flushTabEdits", () => {
     const tab = fileTab({ id: "t" });
@@ -104,27 +134,6 @@ describe("the callers that send never hold", () => {
     flushTabEdits([tab]);
 
     expect({ sends: flush.send.mock.calls.length, holds: flush.hold.mock.calls.length }).toEqual({ sends: 1, holds: 0 });
-  });
-
-  test("a tab's close, and the close confirmation it runs", async () => {
-    const tab = fileTab({ id: "t" });
-    const pane = resetLayout([tab]);
-    const flush = register("t");
-    await closeTab(pane.id, "t");
-
-    expect({ closed: pane.tabs.length, sent: flush.send.mock.calls.length >= 1, holds: flush.hold.mock.calls.length }).toEqual({
-      closed: 0, sent: true, holds: 0,
-    });
-  });
-
-  test("a pane's close confirmation", async () => {
-    const pane = resetLayout([fileTab({ id: "t" }), fileTab({ id: "u", path: "notes/b.md" })]);
-    const t = register("t");
-    const u = register("u");
-    await closeTabsInPane(pane.id);
-
-    expect({ closed: pane.tabs.length, sends: [t.send.mock.calls.length, u.send.mock.calls.length], holds: t.hold.mock.calls.length + u.hold.mock.calls.length })
-      .toEqual({ closed: 0, sends: [1, 1], holds: 0 });
   });
 
   test("the close of a tab moved to another window", async () => {

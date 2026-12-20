@@ -26,6 +26,7 @@ import {
   createNativeLibraryWindow,
   focusNativeLibraryWindow,
   isTauriDesktop,
+  isTauriMobileShell,
   returnMobileToComputersIfSupported,
 } from "./desktop";
 import { sessionWindowId } from "./client";
@@ -37,6 +38,8 @@ import {
   type ScopedLibrarySnapshot,
   type ScopedLibraryWindow,
 } from "./libraryCommand";
+import { beginWindowClose, refuseUnconfirmed, requestPhoneWindowClose } from "../state/closePreflight.svelte";
+import { closeHostMode, mayMutateServerBeforeHost } from "../state/closePreflightRegistration";
 
 /// The two actions that bring a new library window into being.
 export type CreateLibraryWindowAction =
@@ -383,6 +386,28 @@ export async function openLibraryWindow(
   await openBrowserLibraryWindow(bridge, window, false);
 }
 
+/// Hide or close the window showing this page through the app's close
+/// preflight, with no change to the server first: on a phone the app's own
+/// Close (`request_close_window`, which removes the record once the page
+/// left) or its Back to Computers, both of which ask the page; on the
+/// desktop the window's own close, or for Hide its red dot's question. A
+/// stay, a veto or an error keeps the page and tries nothing else. While the
+/// app has not confirmed the page nothing happens but a status line. False
+/// only for a desktop window the preflight does not manage, which keeps the
+/// older path.
+async function closeShownWindow(close: boolean): Promise<boolean> {
+  if (closeHostMode() !== "preflight") {
+    refuseUnconfirmed();
+    return true;
+  }
+  if (isTauriMobileShell()) {
+    if (close) await requestPhoneWindowClose();
+    else await returnMobileToComputersIfSupported();
+    return true;
+  }
+  return beginWindowClose({ source: close ? "explicit" : "red-dot" }) !== "unmanaged";
+}
+
 /// Hide a library window, or close it outright.
 export async function buryLibraryWindow(
   bridge: LibraryWindowBridge,
@@ -393,6 +418,9 @@ export async function buryLibraryWindow(
     ? { action: "close_window", window_id: window.window_id }
     : { action: "set_window_visibility", window_id: window.window_id, hidden: true };
   if (isTauriDesktop()) {
+    // The window showing this page goes only once the app has asked the page
+    // about its edits, so nothing changes on the server first.
+    if (window.window_id === sessionWindowId() && !mayMutateServerBeforeHost() && (await closeShownWindow(close))) return;
     // On chan-desktop, both mutations make the record fail the watcher's show
     // test and reconcile closes the OS window; on chan-ios's single webview,
     // burying or closing the currently shown window returns to Computers.

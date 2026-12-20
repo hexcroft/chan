@@ -322,6 +322,14 @@ describe("windowReload departure hooks", () => {
         // library discard latch remains permanently set.
         recoverFailedWindowClose("navigation failed");
         expect(isWindowDiscardedByLibrary()).toBe(true);
+        // The phone's forced return to Computers first reads the editors'
+        // input into their recovery copies, sending nothing; a browser
+        // raises its cover and reads nothing.
+        expect({ holds: flush.hold.mock.calls.length, sends: flush.send.mock.calls.length }).toEqual({
+          holds: mode === "mobile-tauri" ? 1 : 0,
+          sends: 0,
+        });
+        flush.hold.mockClear();
 
         replaceSpy.mockClear();
         storageWrites.mockClear();
@@ -378,19 +386,25 @@ describe("windowReload departure hooks", () => {
       // Pre-recovery editor flush ran before discard arrived.
       expect(flush.hold).toHaveBeenCalledTimes(1);
 
-      // Library discard arrives while recovery is in flight.
+      // Library discard arrives while recovery is in flight. The forced
+      // return to Computers reads the editors' input into their recovery
+      // copies once, sending nothing.
+      const sends = flush.send.mock.calls.length;
       onWatchEvent({
         type: "window_command",
         window_id: sessionWindowId(),
         command: "window_discarded",
       });
       recoverFailedWindowClose("navigation failed");
+      expect(flush.hold).toHaveBeenCalledTimes(2);
+      expect(flush.send).toHaveBeenCalledTimes(sends);
 
       finishRecovery();
       await pending;
 
       // No departure editor flush, no session write, no ownReload, no reload_window.
-      expect(flush.hold).toHaveBeenCalledTimes(1);
+      expect(flush.hold).toHaveBeenCalledTimes(2);
+      expect(flush.send).toHaveBeenCalledTimes(sends);
       expect(invoke.mock.calls.some(([cmd]) => cmd === "reload_window")).toBe(false);
       expect(locationReload).not.toHaveBeenCalled();
       expect(sessionRequests("PUT")).toHaveLength(0);
@@ -461,6 +475,9 @@ describe("windowReload departure hooks", () => {
         command: "window_discarded",
       });
       recoverFailedWindowClose("navigation failed");
+      // The forced return to Computers reads the editors' input into their
+      // recovery copies once; the reload's own flushes never run.
+      expect(flush.hold).toHaveBeenCalledTimes(1);
 
       const vocab = {
         version: "0.137.0",
@@ -470,7 +487,7 @@ describe("windowReload departure hooks", () => {
       for (const resolve of vocabResolvers.splice(0)) resolve(vocab);
       await pending;
 
-      expect(flush.hold).not.toHaveBeenCalled();
+      expect(flush.hold).toHaveBeenCalledTimes(1);
       expect(flush.send).not.toHaveBeenCalled();
       expect(invoke.mock.calls.some(([cmd]) => cmd === "mobile_recover_connection")).toBe(false);
       expect(invoke.mock.calls.some(([cmd]) => cmd === "reload_window")).toBe(false);
@@ -514,17 +531,23 @@ describe("windowReload departure hooks", () => {
       await vi.waitFor(() => expect(rejectRecovery).toBeDefined());
       expect(flush.hold).toHaveBeenCalledTimes(1);
 
+      const sends = flush.send.mock.calls.length;
       onWatchEvent({
         type: "window_command",
         window_id: sessionWindowId(),
         command: "window_discarded",
       });
       recoverFailedWindowClose("navigation failed");
+      // The forced return to Computers reads the editors' input into their
+      // recovery copies once, sending nothing.
+      expect(flush.hold).toHaveBeenCalledTimes(2);
+      expect(flush.send).toHaveBeenCalledTimes(sends);
 
       rejectRecovery(new Error("tunnel offline"));
       await expect(pending).resolves.toBeUndefined();
 
-      expect(flush.hold).toHaveBeenCalledTimes(1);
+      expect(flush.hold).toHaveBeenCalledTimes(2);
+      expect(flush.send).toHaveBeenCalledTimes(sends);
       expect(warnSpy).not.toHaveBeenCalled();
       expect(invoke.mock.calls.some(([cmd]) => cmd === "reload_window")).toBe(false);
       expect(locationReload).not.toHaveBeenCalled();

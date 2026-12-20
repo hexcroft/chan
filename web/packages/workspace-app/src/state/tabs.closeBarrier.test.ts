@@ -152,6 +152,10 @@ type EntryPoint = {
   call: (byOp?: string) => unknown;
   nothing: unknown;
   acted: () => boolean;
+  /// A close of tabs or panes the person or the CLI starts, which takes the
+  /// page's one close slot of its own: it starts none while another close
+  /// holds the page, whatever that close covers.
+  ownClose?: true;
 };
 
 /// What `applyPaneExec` answers the CLI for an op it did not run.
@@ -253,6 +257,7 @@ const entryPoints: EntryPoint[] = [
   },
   {
     name: "closeTab",
+    ownClose: true,
     nothing: undefined,
     covering: () => targets([lifetime("tab-a")]),
     call: (byOp) => closeTab(PANE_A, "tab-a", { byOp }),
@@ -260,6 +265,7 @@ const entryPoints: EntryPoint[] = [
   },
   {
     name: "closeTabsInPane",
+    ownClose: true,
     nothing: false,
     covering: () => targets([], [PANE_A]),
     call: (byOp) => closeTabsInPane(PANE_A, { byOp }),
@@ -267,6 +273,7 @@ const entryPoints: EntryPoint[] = [
   },
   {
     name: "closePane",
+    ownClose: true,
     nothing: false,
     covering: () => targets([lifetime("tab-sibling")]),
     call: (byOp) => closePane(PANE_A, { byOp }),
@@ -362,6 +369,7 @@ const entryPoints: EntryPoint[] = [
   },
   {
     name: "applyPaneExec close_tab",
+    ownClose: true,
     nothing: notRun,
     covering: () => targets([lifetime("tab-a")]),
     call: (byOp) => applyPaneExec({ kind: "close_tab", pane_id: PANE_A, tab_id: "tab-a", force: true }, byOp),
@@ -369,6 +377,7 @@ const entryPoints: EntryPoint[] = [
   },
   {
     name: "applyPaneExec close_pane",
+    ownClose: true,
     nothing: notRun,
     covering: () => targets([lifetime("tab-sibling")]),
     call: (byOp) => applyPaneExec({ kind: "close_pane", pane_id: PANE_A, force: true }, byOp),
@@ -433,8 +442,12 @@ describe.each(entryPoints)("$name", (entry) => {
     expect(await run(entry, () => ({ kind: "page" }))).toEqual({ acted: false, unchanged: true, requests: 0, answered: entry.nothing });
   });
 
-  test("acts while a close holds the barrier over a tab and a pane it does not touch", async () => {
+  test.runIf(entry.ownClose !== true)("acts while a close holds the barrier over a tab and a pane it does not touch", async () => {
     expect((await run(entry, outside)).acted).toBe(true);
+  });
+
+  test.runIf(entry.ownClose === true)("starts no close of its own while another close holds the barrier, even over a tab and a pane it does not touch", async () => {
+    expect(await run(entry, outside)).toEqual({ acted: false, unchanged: true, requests: 0, answered: entry.nothing });
   });
 
   test("acts as a step of the close that holds the barrier over what it touches", async () => {

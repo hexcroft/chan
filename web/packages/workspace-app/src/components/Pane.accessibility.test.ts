@@ -95,11 +95,21 @@ function webKitActionElement(tab: HTMLElement): HTMLElement {
   return tab.querySelector<HTMLElement>("button, select") ?? tab;
 }
 
+/// Let a close the gesture may have started run to its end, or to its
+/// question: a tab's close drains and takes the page's close slot first, in
+/// continuations that set no timer and all run before the next task.
+async function closesSettled(): Promise<void> {
+  await settle();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await settle();
+}
+
 async function press(element: HTMLElement): Promise<void> {
   for (const type of ["mousedown", "mouseup", "click"]) {
     element.dispatchEvent(new MouseEvent(type, { button: 0, bubbles: true, cancelable: true }));
     await settle();
   }
+  await closesSettled();
 }
 
 function expectSelectedAndOpen(tab: Tab): void {
@@ -131,16 +141,16 @@ describe("tab accessibility activation", () => {
 
       await press(button);
       if (kind.live) {
-        expect(confirmState.open, "a live terminal asks before closing").toBe(true);
+        // The close drains the tab and takes the page's close slot first.
+        await vi.waitFor(() => expect(confirmState.open, "a live terminal asks before closing").toBe(true));
         expect(confirmState.title).toBe("Close tab?");
         expect(confirmState.message).toContain("Live is still running");
         expect(pane().tabs.some((item) => item.id === tab.id)).toBe(true);
         expect(api.closeTerminal).not.toHaveBeenCalled();
         resolveConfirm(true);
-      } else {
-        expect(confirmState.open, "an idle terminal or clean file needs no prompt").toBe(false);
       }
       await vi.waitFor(() => expect(pane().tabs.map((item) => item.id)).toEqual([KEPT]));
+      if (!kind.live) expect(confirmState.open, "an idle terminal or clean file needs no prompt").toBe(false);
       if (kind.live) expect(api.closeTerminal).toHaveBeenCalledExactlyOnceWith("session-live");
       else expect(api.closeTerminal).not.toHaveBeenCalled();
     });
@@ -152,7 +162,7 @@ describe("tab accessibility activation", () => {
       expect(document.activeElement).toBe(element);
       const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
       element.dispatchEvent(event);
-      await settle();
+      await closesSettled();
       expectSelectedAndOpen(tab);
       expect(element.getAttribute("aria-selected")).toBe("true");
       expect(event.defaultPrevented, "activation does not also scroll or invoke a window command").toBe(true);

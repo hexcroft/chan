@@ -5,7 +5,9 @@
 // SPA mounts must still yield workspace close/split/reload chords while the
 // pane tree owns input (Filter tabs focus and page-level focus-repair
 // fallback), keep Mod+Shift+H suppressed, and restore close/split once the
-// tree is dismissed.
+// tree is dismissed. A tab's close drains and takes the page's close slot
+// before it removes the tab, so the layout is read once a close a chord
+// started has had its turns, behind the tree and after it alike.
 
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -22,7 +24,7 @@ vi.mock("../api/desktop", async (importOriginal) => ({
   hideWindowFromCloseConfirm: desktopMocks.hideWindowFromCloseConfirm,
 }));
 
-import { mountApp, settle, stubAppEnvironment, unmountApp } from "../__tests__/app";
+import { closesSettled, mountApp, settle, stubAppEnvironment, unmountApp } from "../__tests__/app";
 import { fileTab, resetLayout } from "../__tests__/tabs";
 import { closePaneTree } from "./paneTree.svelte";
 import { cancelPaneMode, layout, paneMode, type LeafNode } from "./tabs.svelte";
@@ -133,7 +135,7 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
 
     // Open pane tree with Cmd+Shift+A.
     dispatchKey(document.body, { key: "A", code: "KeyA", metaKey: true, shiftKey: true });
-    await settle();
+    await closesSettled();
     const filterInput = document.querySelector<HTMLInputElement>('.pane-tree input[role="combobox"]');
     expect(filterInput, "pane tree opened with Filter tabs input").not.toBeNull();
     filterInput!.focus();
@@ -144,7 +146,7 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     dispatchKey(filterInput!, { key: "/", code: "Slash", metaKey: true });
     dispatchKey(filterInput!, { key: "r", code: "KeyR", metaKey: true });
     dispatchKey(filterInput!, { key: "H", code: "KeyH", metaKey: true, shiftKey: true });
-    await settle();
+    await closesSettled();
     expect(layoutSnapshot(), "tabs and panes stay intact while filter holds focus").toEqual(initial);
     expect(desktopMocks.reloadWindow).not.toHaveBeenCalled();
     expect(desktopMocks.hideWindowFromCloseConfirm).not.toHaveBeenCalled();
@@ -155,17 +157,17 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     dispatchKey(document.body, { key: "w", code: "KeyW", metaKey: true });
     dispatchKey(document.body, { key: "/", code: "Slash", metaKey: true });
     dispatchKey(document.body, { key: "H", code: "KeyH", metaKey: true, shiftKey: true });
-    await settle();
+    await closesSettled();
     expect(layoutSnapshot(), "tabs and panes stay intact during focus-repair fallback").toEqual(initial);
     expect(desktopMocks.hideWindowFromCloseConfirm).not.toHaveBeenCalled();
 
     // Dismiss pane tree with Escape; split and close must work again.
     dispatchKey(document.body, { key: "Escape", code: "Escape" });
-    await settle();
+    await closesSettled();
     expect(document.querySelector(".pane-tree")).toBeNull();
 
     dispatchKey(document.body, { key: "/", code: "Slash", metaKey: true });
-    await settle();
+    await closesSettled();
     expect(leafPanes().length, "Cmd+/ splits again after dismissing the pane tree").toBe(2);
 
     // Focus back on the pane with the two tabs and close one with Cmd+W.
@@ -173,7 +175,7 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     layout.activePaneId = originalPane.id;
     await settle();
     dispatchKey(document.body, { key: "w", code: "KeyW", metaKey: true });
-    await settle();
+    await closesSettled();
     const afterClose = layout.nodes[originalPane.id];
     expect(afterClose?.kind).toBe("leaf");
     expect((afterClose as LeafNode).tabs.map((t) => t.id)).toHaveLength(1);
@@ -194,7 +196,7 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     invokedIpc.splice(0);
 
     dispatchKey(document.body, { key: "A", code: "KeyA", ctrlKey: true, shiftKey: true });
-    await settle();
+    await closesSettled();
     const filterInput = document.querySelector<HTMLInputElement>('.pane-tree input[role="combobox"]');
     expect(filterInput, "pane tree opened on Android").not.toBeNull();
     filterInput!.focus();
@@ -202,18 +204,18 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     dispatchKey(filterInput!, { key: "W", code: "KeyW", ctrlKey: true, shiftKey: true });
     dispatchKey(filterInput!, { key: "R", code: "KeyR", ctrlKey: true, shiftKey: true });
     dispatchKey(filterInput!, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true });
-    await settle();
+    await closesSettled();
     expect(layoutSnapshot(), "tabs stay intact behind open pane tree on Android").toEqual(initial);
     expect(desktopMocks.reloadWindow).not.toHaveBeenCalled();
     expect(desktopMocks.hideWindowFromCloseConfirm).not.toHaveBeenCalled();
     expect(invokedIpc).toEqual([]);
 
     dispatchKey(filterInput!, { key: "Escape", code: "Escape" });
-    await settle();
+    await closesSettled();
     expect(document.querySelector(".pane-tree")).toBeNull();
 
     dispatchKey(document.body, { key: "W", code: "KeyW", ctrlKey: true, shiftKey: true });
-    await settle();
+    await closesSettled();
     const after = layoutSnapshot();
     expect(after).toHaveLength(1);
     expect(after[0].tabs).toHaveLength(1);
@@ -235,7 +237,7 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     invokedIpc.splice(0);
 
     dispatchKey(document.body, { key: "A", code: "KeyA", metaKey: true, shiftKey: true });
-    await settle();
+    await closesSettled();
     const panel = document.querySelector(".pane-tree");
     expect(panel, "pane tree is open").not.toBeNull();
 
@@ -251,7 +253,7 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     dispatchKey(cmContent, { key: "w", code: "KeyW", metaKey: true });
     dispatchKey(cmContent, { key: "r", code: "KeyR", metaKey: true });
     const hideEvent = dispatchKey(cmContent, { key: "H", code: "KeyH", metaKey: true, shiftKey: true });
-    await settle();
+    await closesSettled();
 
     expect(layoutSnapshot(), "Cmd+/ and Cmd+W on refocused editor behind open pane tree must not act").toEqual(initial);
     expect(desktopMocks.reloadWindow, "Cmd+R on refocused editor behind open pane tree must not reload").not.toHaveBeenCalled();
@@ -261,11 +263,11 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     expect(invokedIpc).toEqual([]);
 
     dispatchKey(cmContent, { key: "Escape", code: "Escape" });
-    await settle();
+    await closesSettled();
     expect(document.querySelector(".pane-tree"), "Escape from refocused editor closes pane tree").toBeNull();
 
     dispatchKey(document.body, { key: "/", code: "Slash", metaKey: true });
-    await settle();
+    await closesSettled();
     expect(leafPanes().length, "Cmd+/ splits again after dismissing the pane tree").toBe(2);
     expect(invokedIpc).toEqual([]);
   });
@@ -285,7 +287,7 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     invokedIpc.splice(0);
 
     dispatchKey(document.body, { key: "A", code: "KeyA", ctrlKey: true, shiftKey: true });
-    await settle();
+    await closesSettled();
     const panel = document.querySelector(".pane-tree");
     expect(panel, "pane tree is open on Android").not.toBeNull();
 
@@ -300,7 +302,7 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     dispatchKey(cmContent, { key: "W", code: "KeyW", ctrlKey: true, shiftKey: true });
     dispatchKey(cmContent, { key: "R", code: "KeyR", ctrlKey: true, shiftKey: true });
     const hideEvent = dispatchKey(cmContent, { key: "H", code: "KeyH", ctrlKey: true, shiftKey: true });
-    await settle();
+    await closesSettled();
 
     expect(layoutSnapshot(), "Ctrl+Shift+W on refocused editor behind open pane tree must not close tab").toEqual(initial);
     expect(desktopMocks.reloadWindow, "Ctrl+Shift+R on refocused editor behind open pane tree must not reload").not.toHaveBeenCalled();
@@ -310,11 +312,11 @@ describe("mobile key bridge yields to an open PaneTreeOverlay", () => {
     expect(invokedIpc).toEqual([]);
 
     dispatchKey(cmContent, { key: "Escape", code: "Escape" });
-    await settle();
+    await closesSettled();
     expect(document.querySelector(".pane-tree"), "Escape from refocused editor closes pane tree").toBeNull();
 
     dispatchKey(document.body, { key: "W", code: "KeyW", ctrlKey: true, shiftKey: true });
-    await settle();
+    await closesSettled();
     const after = layoutSnapshot();
     expect(after).toHaveLength(1);
     expect(after[0].tabs).toHaveLength(1);

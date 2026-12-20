@@ -1288,14 +1288,18 @@ describe("text the server holds unwritten, heard of in a resume's answer or at a
     await f.observerSocket.drain();
     await save(writer(), DOC_FLUSH_TIMEOUT_MS + 1);
     const held = kept();
+    const started = Date.now();
     const closing = closeTab("pane-test", "writer");
+    await vi.dynamicImportSettled();
     await turns();
     await redial(f);
     await turns();
     const read = { open: readTab("writer") !== undefined, asked: confirmState.open };
     f.authority.failing = "disk full";
     f.authority.flush(); await f.socket.drain(); await f.observerSocket.drain();
-    await turns();
+    // The failed write leaves the text at risk, so the close waits out its
+    // drain's bound before it asks.
+    await vi.advanceTimersByTimeAsync(started + 2_000 - Date.now());
     const asked = confirmState.open;
     if (asked) resolveConfirm(false);
     await closing;
@@ -2857,11 +2861,15 @@ describe("a session that ends while a held save's text is not known to be in the
 
   test("a tab closed over the held save asks first, and Close without saving is the person's answer", async () => {
     const f = await heldUnwritten();
+    const started = Date.now();
     const closing = closeTab("pane-test", "writer");
+    await vi.dynamicImportSettled();
     await micro();
     f.authority.flush();
     await f.socket.drain(); await f.observerSocket.drain();
-    await turns();
+    // The close waits on the session for its drain's bound, and the write
+    // error leaves the text at risk through it.
+    await vi.advanceTimersByTimeAsync(started + 2_000 - Date.now());
     expect({ asked: confirmState.open, names: confirmState.message.includes("the server could not write it (disk full)") }).toEqual({
       asked: true, names: true,
     });
@@ -2869,6 +2877,84 @@ describe("a session that ends while a held save's text is not known to be in the
     await closing;
     expect({ writes, open: readTab("writer") !== undefined, session: docSessionFor("writer") !== undefined }).toEqual({
       writes: [], open: false, session: false,
+    });
+  });
+
+  /// The close of the writer, read once its drain's bound has passed: whether
+  /// it asked, the person then keeping the tab, and whether the tab stayed.
+  async function closeOutcome() {
+    const started = Date.now();
+    const closing = closeTab("pane-test", "writer");
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(started + 2_000 - Date.now());
+    const asked = confirmState.open;
+    if (asked) resolveConfirm(false);
+    await closing;
+    return { asked, open: readTab("writer") !== undefined };
+  }
+  /// What the stopped session's close reading keeps against the tab.
+  function stoppedReading() {
+    const r = docSessionFor("writer")!.closeReading();
+    return { unechoed: r.unechoed, writeError: r.writeError, diskOnly: r.diskOnly, atRisk: r.atRisk };
+  }
+  const NOTHING_AT_RISK = { unechoed: false, writeError: false, diskOnly: false, atRisk: false };
+
+  test("a files route save that lands after the session stopped over a write error leaves the session nothing at risk, and the close asks nothing", async () => {
+    const f = await heldUnwritten();
+    await closedByServer(f);
+    f.authority.failing = null;
+    await autosave();
+    expect({ disk: f.authority.disk, ...left(), reading: stoppedReading(), close: await closeOutcome() }).toEqual({
+      disk: "helloY", writes: ["helloY"], line: null, unsaved: false, mark: false, held: false,
+      reading: NOTHING_AT_RISK, close: { asked: false, open: false },
+    });
+  });
+
+  test("an edit typed after the session stopped, once the files route wrote it, leaves the close nothing to ask", async () => {
+    const f = await heldUnwritten();
+    await closedByServer(f);
+    f.authority.failing = null;
+    append(f.view, "Z"); await micro();
+    await autosave();
+    expect({ disk: f.authority.disk, ...left(), reading: stoppedReading(), close: await closeOutcome() }).toEqual({
+      disk: "helloYZ", writes: ["helloYZ"], line: null, unsaved: false, mark: false, held: false,
+      reading: NOTHING_AT_RISK, close: { asked: false, open: false },
+    });
+  });
+
+  test("a stopped session let go after the files route saved past its stop hands no push of its own on: the close asks nothing", async () => {
+    const f = await heldUnwritten();
+    await closedByServer(f);
+    f.authority.failing = null;
+    await autosave();
+    releaseDocSession("writer", { immediate: true });
+    expect({ session: docSessionFor("writer") !== undefined, ...left(), close: await closeOutcome() }).toEqual({
+      session: false, writes: ["helloY"], line: null, unsaved: false, mark: false, held: false,
+      close: { asked: false, open: false },
+    });
+  });
+
+  test("a stopped session's edit the files route has not written yet still keeps the tab at risk, and the close asks", async () => {
+    const f = await heldUnwritten();
+    await closedByServer(f);
+    append(f.view, "Z"); await micro();
+    expect({ reading: stoppedReading(), close: await closeOutcome() }).toEqual({
+      reading: { unechoed: true, writeError: true, diskOnly: true, atRisk: true }, close: { asked: true, open: true },
+    });
+  });
+
+  test("a disk conflict the session stopped over, once a files route save lands, leaves the session nothing at risk, and the close asks nothing", async () => {
+    const f = await setup();
+    f.authority.disk = "from another program";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    await saveTab(writer());
+    await closedByServer(f);
+    await autosave();
+    const r = docSessionFor("writer")!.closeReading();
+    expect({ disk: f.authority.disk, ...left(), reading: { conflict: r.conflict, atRisk: r.atRisk }, close: await closeOutcome() }).toEqual({
+      disk: "hello", writes: ["hello"], line: null, unsaved: false, mark: false, held: false,
+      reading: { conflict: false, atRisk: false }, close: { asked: false, open: false },
     });
   });
 
@@ -8760,6 +8846,22 @@ describe("a disk conflict's resolution ends nothing that is not settled and eras
     await overwriting;
     await micro();
   }
+
+  test("Overwrite disk over a live session leaves its close reading its own: an edit typed after the answer is unechoed until its echo", async () => {
+    const f = await setup();
+    f.authority.disk = "theirs";
+    f.authority.conflict(true);
+    await f.socket.drain(); await f.observerSocket.drain();
+    vi.spyOn(api, "resolveSessionConflict").mockImplementation(() => f.authority.resolveOverwrite());
+    await overwriteDisk();
+    await f.socket.drain(); await f.observerSocket.drain();
+    append(f.view, "Z"); await micro();
+    const typed = f.session.closeReading();
+    f.authority.process(f.socket);
+    await f.socket.drain(); await f.observerSocket.drain();
+    expect({ live: f.session.ownsSaves(), disk: f.authority.disk, typed: typed.unechoed, echoed: f.session.closeReading().unechoed })
+      .toEqual({ live: true, disk: "hello", typed: true, echoed: false });
+  });
 
   test("a push its released session left in doubt, the tab taken live again and Overwrite disk before the new socket's first snapshot, then the push landing after that snapshot: the push stays in doubt and is never sent twice", async () => {
     const f = await setup();

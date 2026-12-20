@@ -1143,6 +1143,17 @@ export class SceneSession {
     return this.answerWait !== null && !this.answerWait.forgotten && this.speaksForTab();
   }
 
+  /// A save over the files route, or a resolution's answer, landed for the
+  /// tab. The file then holds the tab's buffer, which carries the changes of
+  /// this window's pushes, made by the board and mirrored into it, or the
+  /// authority's scene, which took them: a push of its own not known written
+  /// ends here, so neither the close reading nor a release keeps the tab at
+  /// risk for it. A session that stopped retrying hears no flush or snapshot
+  /// that would end it otherwise.
+  filesRouteSaved(): void {
+    this.endOwnPushUnflushed();
+  }
+
   /// A classic PUT for this tab just landed on disk while the session was
   /// degraded with its channel still up. The authority's scene is now
   /// behind the file, so promoting on the snapshot it already has would
@@ -2870,7 +2881,9 @@ registerLiveSessionKind({
   // A classic write of the tab's text, or a resolution's answer, which ends
   // here too, puts the tab's text in the file.
   fallbackSaved(tabId: string) {
-    registry.get(tabId)?.healAfterFallbackSave();
+    const session = registry.get(tabId);
+    session?.filesRouteSaved();
+    session?.healAfterFallbackSave();
     forgetReleasedPush(tabId);
   },
   tookDisk(tabId: string) {

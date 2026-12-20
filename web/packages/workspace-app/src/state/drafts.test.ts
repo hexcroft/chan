@@ -246,6 +246,17 @@ describe("a stale answer to a draft's request", () => {
     expect(api.listDrafts).toHaveBeenCalledTimes(1);
   });
 
+  test("with the lifetime still listed but the caller's grounds gone once the list is in, the stale answer stands and nothing is asked again", async () => {
+    vi.spyOn(api, "listDrafts").mockResolvedValue(listed("untitled"));
+    const first = stale();
+    const request = vi.fn<() => Promise<string>>().mockRejectedValueOnce(first).mockResolvedValue("read");
+    const grounds = vi.fn(() => false);
+
+    await expect(decidingStale(DRAFT, request, grounds)).rejects.toBe(first);
+
+    expect({ requests: request.mock.calls.length, asked: grounds.mock.calls.length }).toEqual({ requests: 1, asked: 1 });
+  });
+
   test("with the lifetime gone from the list, fails as a draft that no longer exists, with no second request", async () => {
     vi.spyOn(api, "listDrafts").mockResolvedValue(listed());
     const request = vi.fn<() => Promise<string>>().mockRejectedValue(stale());
