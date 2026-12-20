@@ -1139,6 +1139,32 @@ describe("Hide", () => {
     });
   });
 
+  test("a burial answered stale before any freeze retires its gate: a late freeze naming it is stale while the question asked again runs a live hide", async () => {
+    const b = await boot();
+    await asked(b);
+    const calls: Answer[] = [];
+    const live = deferred<unknown>();
+    host.answer("hide_window_from_close_confirm", (args) => {
+      calls.push(args as Answer);
+      return calls.length === 1 ? "stale" : live.promise;
+    });
+    host.answer("prepare_window_close", () => decision({ hide_consequence: "hidden_live" }));
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+    gateFreeze(b, calls[0]!);
+    await settled(b);
+
+    expect({
+      hides: calls.map((c) => c.expectedConsequence),
+      late: host.replies().map((r) => r.status),
+      frozen: b.barrier.isPageFrozen(),
+    }).toEqual({ hides: ["departing", "hidden_live"], late: ["stale"], frozen: false });
+    live.resolve("hidden_live");
+    await settled(b);
+  });
+
   test("a live hide answered stale asks again, and the new question's Hide follows the new decision's detach_tmux", async () => {
     const b = await boot(undefined, { decision: { hide_consequence: "hidden_live" } });
     await asked(b);
