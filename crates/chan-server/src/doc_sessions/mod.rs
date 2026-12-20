@@ -6901,7 +6901,7 @@ fn overwrite_look(ws: &Workspace, path: &str) -> Option<OverwriteLook> {
         Look::NoLook(_) => return None,
         Look::CannotBeRead { .. } => {}
     }
-    match ws.read_text_with_stat(path) {
+    match read_past_the_look(ws, path) {
         Ok((text, stat)) => Some(OverwriteLook {
             found: DiskFound {
                 mtime_ns: stat.mtime_ns,
@@ -7385,7 +7385,10 @@ const LOOK_AGAIN_AFTER: Duration = Duration::from_millis(50);
 ///   [`PairFile::Unreadable`], hashed from the look's stat (the
 ///   classification's where the look had none) and its failure. Bytes that
 ///   are not UTF-8 fail as a text read of the file fails them, so the hash
-///   is the one the reconcile makes of that file.
+///   is the one the reconcile makes of that file. A file the look cannot
+///   read that the plain text read can ([`read_past_the_look`], a file past
+///   the look's bound) is hashed from that text at that read's time, as the
+///   reconcile and an overwrite's look name it.
 /// - `NoLook` (the file changed between the look's stats, or its mount does
 ///   not answer) at every look: the last look's error, and nothing settles.
 /// - `Absent` (the file went since its path was classified): an error at
@@ -7416,9 +7419,13 @@ fn look_beside_record(
                     Err(error) => Ok(unreadable(file.stat(), &ChanError::from(error))),
                 }
             }
-            Look::CannotBeRead { error, stat } => {
-                Ok(unreadable(stat.as_ref().unwrap_or(classified_stat), &error))
-            }
+            Look::CannotBeRead { error, stat } => match read_past_the_look(ws, path) {
+                Ok((text, read)) => Ok(PairFile::Unreadable(
+                    document_disk_hash(&text),
+                    read.mtime_ns,
+                )),
+                Err(_) => Ok(unreadable(stat.as_ref().unwrap_or(classified_stat), &error)),
+            },
             Look::NoLook(error) => Err(error),
             Look::Absent(error) => Err(ChanError::Io(format!(
                 "{path} went while it was looked at ({error}); look again once it is quiet"
@@ -10345,6 +10352,17 @@ struct FileRead {
     looked: Option<Box<chan_workspace::LookedFile>>,
 }
 
+/// What a file a look could not give as text is, to every reader of a
+/// session's file (a reconcile and a reload, an overwrite's look, a load): the
+/// plain text read of it, through a handle of its own. Where it reads the
+/// file, its text is the file's side at that read's time, named by the hash
+/// of that text: a file past the look's bound, a text no record holds and no
+/// session takes in. Where it fails, its failure names the file's marker.
+/// Blocking.
+fn read_past_the_look(ws: &Workspace, path: &str) -> Result<(String, FileStat), ChanError> {
+    ws.read_text_with_stat(path)
+}
+
 /// Read `path` in `ws` through a look ([`Workspace::look`]), whose handle
 /// is kept for a sync. Where the look reads bytes that are not UTF-8, or
 /// cannot read the file, a plain read gives the failure, whose words name
@@ -10365,7 +10383,7 @@ fn read_disk(ws: &Workspace, path: &str) -> DiskRead {
         Look::Absent(_) | Look::NoLook(_) => return DiskRead::NoLook,
         Look::CannotBeRead { .. } => {}
     }
-    match ws.read_text_with_stat(path) {
+    match read_past_the_look(ws, path) {
         Ok((text, stat)) => DiskRead::Text {
             text,
             stat,
@@ -10936,7 +10954,7 @@ fn read_under_intent(
         },
         Look::CannotBeRead { stat, .. } => stat,
     };
-    match ws.read_text_with_stat(path) {
+    match read_past_the_look(ws, path) {
         Ok((text, stat)) => IntentRead::Text {
             text,
             stat,
@@ -35620,6 +35638,48 @@ mod tests {
                 "(the file at the reload, the overwrite's answer, the reload's, publications \
                  at the reload and after three passes, the session, its text, note, intent in \
                  the store, record, file)"
+            );
+        }
+
+        /// A copy whose pair holds the page's text, its file then rewritten by
+        /// another program as valid text one byte past the bound of a look:
+        /// the load enters the conflict over that file named by its text's
+        /// hash, as a reconcile and an overwrite's look name it, so an
+        /// overwrite that names the side its page was shown writes the
+        /// session's text over it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_load_names_a_side_past_the_looks_bound_as_a_reconcile_does() {
+            let name = "loaded-past-the-bound.md";
+            let fx = Arc::new(fixture(&[(name, BASE)]));
+            let (handle, _frames) = attach(&fx, name, "w1", None).await;
+            assert_eq!(
+                push(&handle, &fx, 0, json!([5, [0, " local"], 6])).await,
+                "acknowledged",
+                "fixture: mine"
+            );
+            bounded(handle.session().persist_record(&fx.workspace))
+                .await
+                .unwrap();
+            let copy = Arc::new(crashed_copy(&fx));
+            let bound = chan_workspace::workspace::RECOVERY_RECORD_LIMIT as usize;
+            let mut theirs = "x".repeat(bound);
+            theirs.push('\n');
+            std::fs::write(copy.root.path().join(name), &theirs).unwrap();
+            let (loaded, _loaded_frames) = attach(&copy, name, "w2", None).await;
+            let session = Arc::clone(loaded.session());
+            let held = conflict_hash(&session);
+            let chosen = shown(&session);
+            let answer = bounded(choosing(&session, &copy, chosen)).await.unwrap();
+            let file = std::fs::read(copy.root.path().join(name)).unwrap();
+            assert_eq!(
+                (
+                    held == Some(content_hash(&theirs)),
+                    answer,
+                    file == MINE.as_bytes()
+                ),
+                (true, Resolution::Resolved, true),
+                "(the load's conflict names the file by its text's hash, the overwrite's \
+                 answer, the file holds the page's text)"
             );
         }
 
