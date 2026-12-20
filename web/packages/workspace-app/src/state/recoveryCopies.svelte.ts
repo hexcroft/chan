@@ -664,6 +664,14 @@ export function noteInputHold(tabId: string, stillUncaptured: boolean): void {
   tick(tab.tabLifetimeId);
 }
 
+/// Whether the editor of `lifetime`'s tab holds input its last hold could
+/// not read, read reactively; it writes nothing. The record stands where the
+/// copy status cannot show it: beside a refusal the status names in its
+/// place, and before the lifetime starts here.
+export function inputUncaptured(lifetime: string): boolean {
+  return uncaptured.has(lifetime);
+}
+
 /// A write trigger (the debounce, a wake, a grant, a re-key, the doubt's
 /// end, a storage event): a tab with uncaptured input is held again first.
 /// With `verify`, a proof counts only while storage still holds its bytes.
@@ -1077,6 +1085,24 @@ function openTabOf(lifetime: string): FileTab | null {
   return untrack(() => host?.openFileTabs() ?? []).find((t) => t.tabLifetimeId === lifetime) ?? null;
 }
 
+/// What a close names of one lifetime's copy.
+export type CopyFields = Pick<VerifiedTarget, "copyId" | "storageKey" | "revision">;
+
+/// The copy fields of `lifetime` as they stand: its copy id (null while its
+/// lifetime has not started here), the key its proof names only while that
+/// proof names what the open tab would store now (its text, path and key
+/// form, as the status reads them), and the generation of its latest proved
+/// write (0 before the first). It writes nothing, reads no storage and
+/// records no read, so a close may read them between a discard's read and
+/// its commit without changing what the commit accepts.
+export function copyFieldsOf(lifetime: string): CopyFields {
+  const l = lifetimes.get(lifetime);
+  if (l === undefined) return { copyId: null, storageKey: null, revision: 0 };
+  const tab = openTabOf(lifetime);
+  const proved = tab !== null && untrack(() => provedCurrent(l, tab, false));
+  return { copyId: l.copyId, storageKey: proved ? l.proof!.key : null, revision: l.gen };
+}
+
 /// The lifetimes the latest `prepareDiscard` returned, with the operation it
 /// read them for. A commit removes no lifetime its own operation did not
 /// read, so targets read for an older close, or a lifetime a later read
@@ -1091,16 +1117,7 @@ export function prepareDiscard(operationId: string, ids: readonly string[]): Ver
   for (const id of ids) {
     const tab = openTabOf(id);
     if (!tab) continue;
-    const l = lifetimes.get(id);
-    const proved = l !== undefined && untrack(() => provedCurrent(l, tab, false));
-    out.push({
-      tabId: tab.id,
-      tabLifetimeId: id,
-      localEditRevision: localEditRevision(id),
-      copyId: l?.copyId ?? null,
-      storageKey: proved ? l!.proof!.key : null,
-      revision: l?.gen ?? 0,
-    });
+    out.push({ tabId: tab.id, tabLifetimeId: id, localEditRevision: localEditRevision(id), ...copyFieldsOf(id) });
   }
   preparedRead = { operationId, lifetimes: new Set(out.map((t) => t.tabLifetimeId)) };
   return out;

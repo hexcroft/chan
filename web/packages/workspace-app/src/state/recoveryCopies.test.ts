@@ -1167,6 +1167,31 @@ describe("uncaptured input", () => {
     });
   });
 
+  test("inputUncaptured reads the record beside a refusal the status names and before the lifetime starts, reading no storage, until a hold reads the input", async () => {
+    const { p } = await proved();
+    register(p, () => true);
+    type(p, "typed");
+    writeFault = (k) => (k.startsWith("chan:recovery:") ? quota() : undefined);
+    p.copies.flushEditsToRecovery();
+    const opened = p.harness.fileTab({ id: "t2", path: OTHER, content: SAVED, saved: SAVED });
+    p.harness.resetLayout([tab(p), opened]);
+    p.copies.noteInputHold("t2", true);
+    const mark = ops.length;
+    const readMark = reads.length;
+    const held = [p.copies.inputUncaptured(life(p)), p.copies.inputUncaptured(opened.tabLifetimeId)];
+    const touched = { ops: ops.slice(mark), reads: reads.slice(readMark) };
+    const failures = [status(p).failure, p.copies.copyStatus(opened.tabLifetimeId).failure];
+    p.copies.noteInputHold("t1", false);
+    p.copies.noteInputHold("t2", false);
+
+    expect({
+      held,
+      touched,
+      failures,
+      read: [p.copies.inputUncaptured(life(p)), p.copies.inputUncaptured(opened.tabLifetimeId)],
+    }).toEqual({ held: [true, true], touched: { ops: [], reads: [] }, failures: ["quota", null], read: [false, false] });
+  });
+
   test("a tab whose input stays unread and whose copy is current writes no doubt copy at a trailing freeze", async () => {
     const { p } = await proved();
     register(p, () => true);
@@ -1590,6 +1615,39 @@ describe("a close's discard", () => {
         touched: [],
         fenced: true,
         needed: true,
+      });
+    });
+
+    test("names for each target the copy fields copyFieldsOf reads, which reads no storage and records no read, so a read of them before the commit leaves it to go through", async () => {
+      const { p, keys } = await provedTabs("first", "second");
+      type(p, "typed after its write", "t2");
+      const opened = p.harness.fileTab({ id: "t3", path: THIRD, content: "unsaved third", saved: SAVED });
+      p.harness.resetLayout([tab(p), tab(p, "t2"), opened]);
+      const ids = [life(p), life(p, "t2"), opened.tabLifetimeId];
+      freezeFor(p);
+      const targets = p.copies.prepareDiscard(OP, ids);
+      const mark = ops.length;
+      const readMark = reads.length;
+      const fields = [...ids, "not-open"].map((id) => p.copies.copyFieldsOf(id));
+      const touched = { ops: ops.slice(mark), reads: reads.slice(readMark) };
+      const expected = [
+        { copyId: idOf(keys[0]!), storageKey: keys[0], revision: stored(keys[0]!)!.gen },
+        { copyId: idOf(keys[1]!), storageKey: null, revision: stored(keys[1]!)!.gen },
+        { copyId: null, storageKey: null, revision: 0 },
+        { copyId: null, storageKey: null, revision: 0 },
+      ];
+      const commit = p.copies.commitDiscard(OP, DOC, p.copies.documentEditRevision(), targets);
+
+      expect({
+        fields,
+        targets: targets.map(({ copyId, storageKey, revision }) => ({ copyId, storageKey, revision })),
+        touched,
+        commit: commit.aborted,
+      }).toEqual({
+        fields: expected,
+        targets: expected.slice(0, 3),
+        touched: { ops: [], reads: [] },
+        commit: null,
       });
     });
   });

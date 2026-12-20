@@ -12225,6 +12225,19 @@ export function openFileTabs(): FileTab[] {
   return out;
 }
 
+/// The close's reading of whether a tab may lose text (`closeState`), less
+/// the unread input the registry counts itself. This module cannot import
+/// it: it reads the live sessions, which import this module, so it registers
+/// itself here at its load.
+let closeReadsAtRisk: ((t: FileTab) => boolean) | null = null;
+
+/// The close's reading registers its predicate here (null: none), so that
+/// every tab a close holds at risk needs a recovery copy and Keep can be
+/// proved for it.
+export function registerCloseRisk(next: ((t: FileTab) => boolean) | null): void {
+  closeReadsAtRisk = next;
+}
+
 registerRecoveryHost({
   openFileTabs,
   tabById: liveFileTabById,
@@ -12236,7 +12249,8 @@ registerRecoveryHost({
     t.doc?.firstAttachChoice === true ||
     t.unresolvedLivePush === true ||
     isLocalUnflushed(t.id) ||
-    saveInFlightOrFailed(t),
+    saveInFlightOrFailed(t) ||
+    closeReadsAtRisk?.(t) === true,
   flushTabIds: editFlushTabIds,
   holdEdits: holdTabEdits,
   sendEdits: sendTabEdits,
