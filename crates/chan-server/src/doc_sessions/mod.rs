@@ -8198,7 +8198,7 @@ impl DocRegistry {
     /// pair the session's load left unproven is removed in each round before
     /// the mark, behind a look of the move's own
     /// ([`DocSession::settle_owed_removal`]); one not proven gone answers
-    /// [`MoveWrite::Unwritten`].
+    /// [`MoveWrite::Unproven`].
     pub(crate) async fn write_for_move(
         &self,
         path: &str,
@@ -8232,7 +8232,7 @@ impl DocRegistry {
                 break MoveWrite::Nothing;
             }
             if unproven {
-                break MoveWrite::Unwritten;
+                break MoveWrite::Unproven;
             }
             if durable && !st.session_state.is_dirty() {
                 let left = st.set_session_state(SessionState::Removed);
@@ -8317,6 +8317,12 @@ pub(crate) enum MoveWrite {
     /// The session still holds text its file lacks: the move must not go
     /// ahead.
     Unwritten,
+    /// The session holds no text its file lacks, but its file is not yet
+    /// proven to hold that text on stable storage: the pair its load left
+    /// unproven, the only proven copy, is not yet removed behind a look
+    /// ([`DocSession::settle_owed_removal`]). The move must not go ahead, and
+    /// may be asked again shortly.
+    Unproven,
     /// The session's text is in its file, and the session is marked removed
     /// until the move settles it.
     Leaving(Leaving),
@@ -24004,7 +24010,8 @@ mod tests {
         /// the file, its folder and the root are synced before the record's
         /// removal and the session leaves with the move; with the sync
         /// failing, and with the file changed, the pair is retained and the
-        /// move is refused, the session unmarked.
+        /// move is refused as over a file not yet proven, the session
+        /// unmarked.
         #[cfg(unix)]
         #[tokio::test]
         async fn a_move_settles_an_owed_pair_before_it_marks_its_session() {
@@ -24025,6 +24032,7 @@ mod tests {
                 let answer = match &moved {
                     MoveWrite::Nothing => "nothing",
                     MoveWrite::Unwritten => "unwritten",
+                    MoveWrite::Unproven => "unproven",
                     MoveWrite::Leaving(_) => "leaving",
                 };
                 let after = (
@@ -24044,14 +24052,14 @@ mod tests {
                         "removed",
                     ),
                     "sync fails" => (
-                        "unwritten",
+                        "unproven",
                         vec!["sync file".to_string()],
                         left_pair(),
                         (true, true),
                         "clean",
                     ),
                     _ => (
-                        "unwritten",
+                        "unproven",
                         Vec::new(),
                         left_pair(),
                         (true, true),

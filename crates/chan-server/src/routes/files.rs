@@ -9349,6 +9349,8 @@ impl MoveHold {
 /// its rename and [`MoveHold::settle`]. A session that still holds text its
 /// file lacks after that (a conflict, a conflict over its file's removal, a
 /// write that failed) refuses the whole move ([`unwritten_edits_refusal`]),
+/// and so does one whose file is not yet proven to hold its text
+/// ([`unproven_text_refusal`]),
 /// so a moved file never leaves behind an edit its pages were told was
 /// taken.
 ///
@@ -9385,6 +9387,7 @@ async fn write_sessions_a_move_takes(
     // Every session first, so a refusal names each file that holds text it
     // lacks and marks no session.
     let mut unwritten = Vec::new();
+    let mut unproven = Vec::new();
     for path in &paths {
         let doc_unwritten = state
             .doc_sessions
@@ -9410,6 +9413,7 @@ async fn write_sessions_a_move_takes(
         {
             crate::doc_sessions::MoveWrite::Leaving(leaving) => hold.documents.push(leaving),
             crate::doc_sessions::MoveWrite::Unwritten => held_back = true,
+            crate::doc_sessions::MoveWrite::Unproven => unproven.push(path.clone()),
             crate::doc_sessions::MoveWrite::Nothing => {}
         }
         match state
@@ -9425,11 +9429,40 @@ async fn write_sessions_a_move_takes(
             unwritten.push(path.clone());
         }
     }
-    if unwritten.is_empty() {
-        Ok(hold)
-    } else {
+    if !unwritten.is_empty() {
         Err(unwritten_edits_refusal(&unwritten))
+    } else if !unproven.is_empty() {
+        Err(unproven_text_refusal(&unproven))
+    } else {
+        Ok(hold)
     }
+}
+
+/// The refusal of a move over `paths`, whose live sessions hold no edit their
+/// files lack but whose files are not yet proven to hold their text on stable
+/// storage (`MoveWrite::Unproven`): nothing was moved, and the move can be
+/// asked again shortly. It has the status and the code of
+/// [`unwritten_edits_refusal`], so a page meets no new code, and words of its
+/// own, since nothing is left to save.
+fn unproven_text_refusal(paths: &[String]) -> Response {
+    let error = match paths.split_last() {
+        Some((only, [])) => format!(
+            "nothing was moved: {only} is not yet proven to hold its text on disk; move again \
+             shortly"
+        ),
+        Some((last, first)) => format!(
+            "nothing was moved: {} and {last} are not yet proven to hold their text on disk; \
+             move again shortly",
+            first.join(", ")
+        ),
+        None => "nothing was moved: a file is not yet proven to hold its text on disk".into(),
+    };
+    err_code(
+        StatusCode::CONFLICT,
+        error,
+        "unwritten_edits",
+        serde_json::json!({ "paths": paths }),
+    )
 }
 
 /// The `409 unwritten_edits` refusal of a move over `paths`, whose live
@@ -22258,6 +22291,49 @@ mod text_safety_tests {
             (StatusCode::PAYLOAD_TOO_LARGE, true, SMALL, true),
             "(the answer, refused as read under the capture's limit: {error}, the session's \
              text's length, the flush wrote the file)"
+        );
+    }
+
+    /// The refusal of a move over files not yet proven to hold their text
+    /// keeps the status and the code of the refusal of unwritten edits, so a
+    /// page meets no new code, and says what is true: nothing is left to
+    /// save, the files are not yet proven on disk, and the move can be asked
+    /// again shortly.
+    #[tokio::test]
+    async fn a_move_over_files_not_yet_proven_is_refused_in_words_of_its_own() {
+        let mut answers = Vec::new();
+        for paths in [vec!["a.md"], vec!["a.md", "b/c.md", "d.md"]] {
+            let paths: Vec<String> = paths.into_iter().map(str::to_string).collect();
+            let response = super::unproven_text_refusal(&paths);
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            answers.push((status, serde_json::from_slice::<Value>(&body).unwrap()));
+        }
+        assert_eq!(
+            answers,
+            vec![
+                (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "nothing was moved: a.md is not yet proven to hold its text on \
+                                  disk; move again shortly",
+                        "code": "unwritten_edits",
+                        "paths": ["a.md"]
+                    })
+                ),
+                (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "nothing was moved: a.md, b/c.md and d.md are not yet proven \
+                                  to hold their text on disk; move again shortly",
+                        "code": "unwritten_edits",
+                        "paths": ["a.md", "b/c.md", "d.md"]
+                    })
+                )
+            ],
+            "(status, body) for one file and for three"
         );
     }
 }
