@@ -40,6 +40,11 @@ function editorFlush(): { send: Mock<() => void>; hold: Mock<() => boolean> } {
 
 type W = Window & typeof globalThis & { __TAURI_INTERNALS__?: unknown };
 
+/// What a desktop older than the close preflight advertises: a page there
+/// keeps the older reload, with its departure hooks before the IPC. A page
+/// that cannot read the vocabulary at all does not reload.
+const OLDER_DESKTOP = { version: "0.139.0", build: "t", commands: ["native_vocabulary", "reload_window"] };
+
 let requests: ReturnType<typeof recordRequests>;
 let originalLocation: Location;
 let locationReload: ReturnType<typeof vi.fn>;
@@ -128,6 +133,7 @@ describe("windowReload departure hooks", () => {
     vi.stubGlobal("fetch", fetchSpy);
 
     const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "native_vocabulary") return OLDER_DESKTOP;
       order.push(cmd);
       return undefined;
     });
@@ -165,7 +171,7 @@ describe("windowReload departure hooks", () => {
       throw new Error("sync fetch failure");
     });
     vi.stubGlobal("fetch", fetchSpy);
-    const invoke = vi.fn(async () => undefined);
+    const invoke = vi.fn(async (cmd: string) => (cmd === "native_vocabulary" ? OLDER_DESKTOP : undefined));
     (window as W).__TAURI_INTERNALS__ = { invoke };
 
     try {
@@ -184,7 +190,7 @@ describe("windowReload departure hooks", () => {
   });
 
   test("does not save a discarded window on reload", async () => {
-    const invoke = vi.fn(async () => undefined);
+    const invoke = vi.fn(async (cmd: string) => (cmd === "native_vocabulary" ? OLDER_DESKTOP : undefined));
     (window as W).__TAURI_INTERNALS__ = { invoke };
 
     discardWindowSessionLocal();
@@ -533,6 +539,7 @@ describe("windowReload departure hooks", () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     let rejectReload!: (err: Error) => void;
     const invoke = vi.fn(async (cmd: string): Promise<unknown> => {
+      if (cmd === "native_vocabulary") return OLDER_DESKTOP;
       if (cmd === "reload_window") {
         return await new Promise<void>((_resolve, reject) => {
           rejectReload = reject;

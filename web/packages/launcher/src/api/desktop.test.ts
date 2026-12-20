@@ -114,6 +114,23 @@ describe("restartDesktopAfterUpdate", () => {
 
     expect(invoke).toHaveBeenCalledWith("restart_desktop_after_update", undefined);
   });
+
+  // The desktop asks its windows before it restarts, so it can answer that it
+  // will not: the user kept a window's edits, or a restart or quit is already
+  // under way. An app that predates the answer resolves with nothing.
+  it.each([
+    [{ outcome: "proceeding" }, "proceeding"],
+    [{ outcome: "cancelled" }, "cancelled"],
+    [{ outcome: "busy" }, "busy"],
+    [undefined, "proceeding"],
+  ] as const)("reads %j as %s", async (answer, outcome) => {
+    Object.defineProperty(window, "__TAURI__", {
+      value: { core: { invoke: vi.fn().mockResolvedValue(answer) } },
+      configurable: true,
+    });
+
+    await expect(restartDesktopAfterUpdate()).resolves.toEqual({ outcome });
+  });
 });
 
 describe("requestDesktopQuit", () => {

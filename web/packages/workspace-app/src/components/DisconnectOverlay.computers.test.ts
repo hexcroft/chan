@@ -159,7 +159,7 @@ describe("Show in Computers on the reconnecting cover", () => {
   test("is offered from the moment the cover shows, before Restart connection and Abandon", async () => {
     desktopWindow("dev-1");
     const target = await mountCover();
-    expect(invoke).toHaveBeenCalledWith("native_vocabulary", undefined);
+    expect(invoke).toHaveBeenCalledWith("native_vocabulary", { preflightProtocol: 1 });
     const cover = await dropConnection(target);
 
     expect(labels(target)).toEqual(["Show in Computers"]);

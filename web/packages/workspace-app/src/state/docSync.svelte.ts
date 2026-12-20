@@ -405,8 +405,9 @@ type ServerFrame =
   /// it attaches the session. `onFrame` has no arm for it: as a socket's
   /// first frame it sets the latch, ends the attach window and starts the
   /// snapshot bound on a fresh dial or while the session is not attached.
-  /// A slow attach is not read as a dial that failed.
-  | { type: "hello" }
+  /// A slow attach is not read as a dial that failed. `caps` names what the
+  /// server behind this socket promises (`helloSaysDurable`).
+  | { type: "hello"; caps?: unknown }
   /// `epoch` on the four versioned frames names the server session object
   /// their `version` counts in. A server that sends none leaves it unknown.
   | {
@@ -483,6 +484,84 @@ export type PeerCursor = {
   anchor: number;
   head: number;
   version: number;
+};
+
+/// Whether a socket's `hello` says its server records a push before it
+/// answers it, so an exact echo there is the edit held durably. Anything but
+/// an array naming `durable-ack` says nothing: an older server, a missing or
+/// malformed list, and a socket whose `hello` has not come.
+function helloSaysDurable(f: { caps?: unknown }): boolean {
+  return Array.isArray(f.caps) && f.caps.includes("durable-ack");
+}
+
+/// The proof that a batch of this window's landed: its exact own echo,
+/// matched update for update, on the socket named here. The batch's updates
+/// occupy versions `from` up to `to` of the server object `epoch` names.
+/// `afterHello` says the echo came after that socket's `hello`, which is
+/// what lets its capability speak for the echo.
+export type EchoProof = {
+  readonly clientId: string;
+  readonly from: number;
+  readonly to: number;
+  readonly epoch: string | null;
+  readonly baseVersion: number;
+  readonly lifetime: string;
+  readonly socket: WebSocket;
+  readonly afterHello: boolean;
+};
+
+/// What a close reads of a document session: the terms that keep its tab at
+/// risk, beside the tab's own (text that differs from its saved text, a
+/// missing or gone file, a save in flight or failed, input not yet
+/// captured), which the tab answers and this reading leaves out. Equal text
+/// is never proof: only an exact own echo is.
+///
+/// While a session lives, `unresolved` answers for the tab's
+/// `unresolvedLivePush`, and the tab's `unresolvedLiveSave` is read through
+/// `diskOnly` and is never narrowed: the tab raises and ends that mark as
+/// well as the session, so nothing here can say which push alone it stands
+/// for. A tab with no session reads its own marks and `localUnflushed` as
+/// they are.
+export type DocCloseReading = {
+  /// The current socket's `hello` named the durable-ack capability.
+  durable: boolean;
+  /// An edit of this window's the server has not echoed: one the editor has
+  /// not sent or that waits for its echo, or text no editor carries that is
+  /// not the server's.
+  unechoed: boolean;
+  /// A push whose outcome is unknown, this session's or the tab's mark of
+  /// one, and that no proved echo of the batch on the wire settles.
+  unresolved: boolean;
+  /// A batch given up for the server's text that can still land.
+  discardFence: boolean;
+  /// The server said it could not write the document.
+  writeError: boolean;
+  /// The server holds a conflict with the disk.
+  conflict: boolean;
+  /// A stale answer named an update the session has not heard yet.
+  staleLatch: boolean;
+  firstAttachChoice: boolean;
+  /// Evidence only that the file may lack text the server took: a push of
+  /// this window's that landed and is not known written (this session's, or
+  /// one an earlier session of the tab left), or the tab's unsaved mark.
+  diskOnly: boolean;
+  /// Every disk-only reason is covered by an exact echo proved on the
+  /// current socket, whose `hello` named the capability. The tab's unsaved
+  /// mark never is.
+  diskOnlyNarrowable: boolean;
+  echoProof: EchoProof | null;
+  /// Any of the terms above holds, with the disk-only ones left out where
+  /// they are narrowable.
+  atRisk: boolean;
+};
+
+/// How a wait on a session's close reading ended: nothing left at risk, a
+/// transport with no socket up or dialing, the absolute deadline, or the
+/// caller's signal.
+export type SettleOutcome = "settled" | "down" | "deadline" | "aborted";
+
+type SettleWaiter = {
+  finish: (outcome: SettleOutcome) => void;
 };
 
 /// How a save's wait on the session ended. Only `flushed` saved the tab,
@@ -704,6 +783,30 @@ export class DocSession {
   /// written ends it, and another writer's update never sets it
   /// (`localUnflushed`).
   private ownPushUnflushed = $state(false);
+  /// The socket every raise of `ownPushUnflushed` since it was last clear came
+  /// on as an exact own echo after its `hello`, and null where one came
+  /// another way (a dirty snapshot that settles a push left in doubt) or on
+  /// another socket. Only such a mark can be covered by a proved echo.
+  private ownUnflushedSocket: WebSocket | null = $state.raw(null);
+  /// Whether the current socket's `hello` named the durable-ack capability,
+  /// and whether that `hello` has come. Both belong to one socket: each dial
+  /// and each lost socket starts them over.
+  private socketDurable = $state(false);
+  private helloOnSocket = false;
+  /// The exact own echo of the batch sent last (`EchoProof`), with that
+  /// batch. Apart from the send guard: the batch's `push-ok` and its
+  /// forgetting keep it. The socket it came on going, and a newer batch sent,
+  /// drop it.
+  private echoProof: EchoProof | null = $state.raw(null);
+  private echoProofBatch: SentBatch | null = null;
+  /// Waits on the close reading (`whenSettled`), each answered at most once.
+  private settleWaiters: SettleWaiter[] = [];
+  /// Above zero while a dial or a frame is being taken. The session between
+  /// two of its steps is no state a wait may end on (a resume's catch-up is
+  /// applied before the conflict and flush that close it; the old socket is
+  /// gone before the new one is made), so the waits are read once the dial or
+  /// the frame is done.
+  private settleCheckDepth = 0;
   /// The save error this session wrote for a flush the server could not
   /// make, or the one a marked tab came to it with. A flush that lands or a
   /// snapshot that says the server's text is written clears it, and only
@@ -849,28 +952,32 @@ export class DocSession {
     this.dial(this.pushOutcomeUnresolved);
   }
 
-  /// On mobile, when the native core reports that a listener or tunnel backing
-  /// this page was actually replaced, redial once if already OPEN, synced, and
-  /// idle with nothing in flight or unresolved (or expedite backoff), without
-  /// cancelling a socket still CONNECTING or awaiting its initial snapshot.
-  /// Never close a socket whose push is in flight or unresolved: the ack or
-  /// the socket's own close ends it.
+  /// The native core replaced a listener or tunnel backing this page. A socket
+  /// that rode it, open, still dialing or carrying a push, may never hear the
+  /// server again, so it is retired with its timers now and the session dials
+  /// again: the redial a lost socket waits its backoff for, made at once. A
+  /// push on the retired socket is left unanswered, as at a lost socket, and
+  /// nothing that socket says later reaches the session. The new socket's
+  /// answer judges the batch before anything is sent again: a resume's
+  /// catch-up that holds the batch's own updates settles it as landed, and
+  /// one that does not, or a snapshot at the batch's base, has it sent again
+  /// under its own client id. A session with no socket and no redial waiting
+  /// has nothing to retire.
   private recoverAfterTransportReplacement(): void {
     if (this.closedByUs || this.retryStopped || serverSupportsDocSync === false || clientDetached()) {
       return;
     }
-    if (this.reconnectTimer !== null && this.ws === null) {
-      this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
-      this.dial(this.pushOutcomeUnresolved);
-      return;
+    if (this.ws === null && this.reconnectTimer === null) return;
+    // A `removed` that waited for the retired socket's answer to its push
+    // goes with it, as with a lost socket: the push stays in doubt and the
+    // file is gone all the same.
+    if (this.removedTimer !== null) {
+      this.fileWent();
+      if (this.closedByUs || this.retryStopped) return;
     }
-    if (this.ws?.readyState !== WebSocket.OPEN || this.awaitingInitialSnapshot) return;
-    // Never close until answered or dropped: a push in doubt, and one still in
-    // flight whose outcome a snapshot settled, whose answer is on its way.
-    if (this.pushInFlight || this.pushOutcomeUnresolved) return;
     this.backoffMs = WS_RECONNECT_BACKOFF_MIN_MS;
     if (this.status === "attached") this.setStatus("reconnecting");
-    this.dial(false);
+    this.dial();
   }
 
   // ---- public surface ------------------------------------------------------
@@ -926,7 +1033,110 @@ export class DocSession {
   /// the tab left (`unflushedAfterRelease`).
   private endOwnPushUnflushed(): void {
     this.ownPushUnflushed = false;
+    this.ownUnflushedSocket = null;
     unflushedAfterRelease.delete(this.tabId);
+  }
+
+  /// What a close reads of this session (`DocCloseReading`). The disk-only
+  /// evidence is narrowed only where the current socket's `hello` named the
+  /// durable-ack capability and the exact own echo of the batch that raised
+  /// it came on that socket after its `hello`: the server recorded that batch
+  /// before it echoed it. A landed push another socket's echo raised, one a
+  /// snapshot raised, one an earlier session of the tab left, the tab's
+  /// unsaved mark, and every other term stand as they are.
+  closeReading(): DocCloseReading {
+    const ws = this.ws;
+    const durable = ws !== null && this.socketDurable;
+    const proof = this.echoProof;
+    const proved = durable && proof !== null && proof.socket === ws && proof.afterHello;
+    const unechoed = this.unechoedLocal();
+    const pushInDoubt = this.pushOutcomeUnresolved || this.tab.unresolvedLivePush === true;
+    const unresolved = pushInDoubt && !(proved && this.batch !== null && this.echoProofBatch === this.batch);
+    const discardFence = this.discardedVersion !== null;
+    const writeError = this.flushError !== null;
+    const conflict = this.shadowConflicted;
+    const staleLatch = this.staleLatch !== null;
+    const firstAttachChoice = this.firstAttachChoice;
+    const leftByEarlier = unflushedAfterRelease.has(this.tabId);
+    const marked = this.tab.unresolvedLiveSave === true;
+    const diskOnly = this.ownPushUnflushed || leftByEarlier || marked;
+    const ownCovered = !this.ownPushUnflushed || (proved && this.ownUnflushedSocket === ws);
+    const diskOnlyNarrowable = diskOnly && ownCovered && !leftByEarlier && !marked;
+    return {
+      durable,
+      unechoed,
+      unresolved,
+      discardFence,
+      writeError,
+      conflict,
+      staleLatch,
+      firstAttachChoice,
+      diskOnly,
+      diskOnlyNarrowable,
+      echoProof: proof,
+      atRisk: unechoed || unresolved || discardFence || writeError || conflict || staleLatch || firstAttachChoice ||
+        (diskOnly && !diskOnlyNarrowable),
+    };
+  }
+
+  /// An edit of this window's that no exact echo has confirmed: a batch sent
+  /// and not echoed, an edit the editor holds unconfirmed, or, with no editor
+  /// carrying the text, a tab's text that is not the server's (the saved
+  /// text's, before a first snapshot brought the server's).
+  private unechoedLocal(): boolean {
+    if (this.batch !== null && !this.batch.echoed) return true;
+    if (this.view && this.collabInstalled) return sendableUpdates(this.view.state).length > 0;
+    const base = this.haveSnapshot ? this.shadowText.toString() : lf(this.tab.saved ?? "");
+    return lf(this.tab.content) !== base;
+  }
+
+  /// The answer to a wait on the close reading where none needs to wait:
+  /// "settled" with nothing left at risk, "down" with no socket up or
+  /// dialing to bring an answer (a redial waiting out its backoff, a session
+  /// that stopped or was released), and null while an answer can still come.
+  settledNow(): "settled" | "down" | null {
+    if (!this.closeReading().atRisk) return "settled";
+    if (this.closedByUs || this.retryStopped || this.ws === null) return "down";
+    return null;
+  }
+
+  /// Wait until the close reading has nothing at risk, the transport is
+  /// down, the absolute `deadline` (epoch milliseconds) passes, or `signal`
+  /// aborts. The reading is taken again at every frame, settlement, socket
+  /// loss and replacement. Where `settledNow` answers, or the deadline or the
+  /// signal has passed already, the promise is resolved with no timer set;
+  /// otherwise its timer and listener go with its answer. A save's `flush`
+  /// is another wait and keeps its own meaning.
+  whenSettled(deadline: number, signal?: AbortSignal): Promise<SettleOutcome> {
+    const now = this.settledNow();
+    if (now !== null) return Promise.resolve(now);
+    if (signal?.aborted === true) return Promise.resolve("aborted");
+    const left = deadline - Date.now();
+    if (left <= 0) return Promise.resolve("deadline");
+    return new Promise<SettleOutcome>((resolve) => {
+      const onAbort = () => waiter.finish("aborted");
+      const timer = setTimeout(() => waiter.finish("deadline"), left);
+      const waiter: SettleWaiter = {
+        finish: (outcome) => {
+          const i = this.settleWaiters.indexOf(waiter);
+          if (i === -1) return;
+          this.settleWaiters.splice(i, 1);
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          resolve(outcome);
+        },
+      };
+      this.settleWaiters.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /// Answer every wait on the close reading that can be answered now.
+  private checkSettleWaiters(): void {
+    if (this.settleWaiters.length === 0 || this.settleCheckDepth > 0) return;
+    const outcome = this.settledNow();
+    if (outcome === null) return;
+    for (const w of [...this.settleWaiters]) w.finish(outcome);
   }
 
   /// A first snapshot can arrive between editor mounts. Until collab is
@@ -1248,6 +1458,7 @@ export class DocSession {
     this.mirror();
     this.settleSaveLineAtEnd();
     this.settleFlushWaiters("stopped");
+    this.checkSettleWaiters();
   }
 
   /// The one teardown of a session that ends, whatever ends it: a stop for
@@ -1963,6 +2174,10 @@ export class DocSession {
       this.batch = { baseText: this.shadowText.toString(), baseVersion: this.shadowVersion, baseEpoch: this.shadowEpoch,
         baseMtimeNs: this.shadowMtimeNs, sentText: sent.toString(), updates: wire, slot: this.slot!, echoed: false };
       this.endForgotUnsent = false;
+      // Newer edits went out after the last proved echo, which says nothing of
+      // them.
+      this.echoProof = null;
+      this.echoProofBatch = null;
     }
     this.pushInFlight = true;
     this.pushSocket = this.ws;
@@ -2163,6 +2378,16 @@ export class DocSession {
 
   private dial(fresh = false): void {
     if (clientDetached()) return;
+    this.settleCheckDepth += 1;
+    try {
+      this.dialSocket(fresh);
+    } finally {
+      this.settleCheckDepth -= 1;
+    }
+    this.checkSettleWaiters();
+  }
+
+  private dialSocket(fresh: boolean): void {
     this.clearReconnectTimer();
     this.clearAttachTimer();
     if (this.pushInFlight) this.clearPushInFlight("unresolved");
@@ -2231,6 +2456,12 @@ export class DocSession {
       } catch {
         return;
       }
+      // The capability is read off every `hello` before anything else takes
+      // the frame: a resumed judgment swallows it.
+      if (frame.type === "hello") {
+        this.socketDurable = helloSaysDurable(frame);
+        this.helloOnSocket = true;
+      }
       // Any frame says the channel is alive to a save that waits on it.
       this.noteFlushProgress();
       if (!this.sawFrameOnSocket) {
@@ -2260,7 +2491,13 @@ export class DocSession {
           }, DOC_SNAPSHOT_TIMEOUT_MS);
         }
       }
-      this.onFrame(frame);
+      this.settleCheckDepth += 1;
+      try {
+        this.onFrame(frame);
+      } finally {
+        this.settleCheckDepth -= 1;
+      }
+      this.checkSettleWaiters();
     };
     ws.onclose = () => { if (this.ws === ws) this.onSocketClosed(); };
     ws.onerror = () => {
@@ -2342,6 +2579,7 @@ export class DocSession {
     // The socket went before it answered the push a `removed` waited on:
     // the push stays in doubt, and the file is gone all the same.
     if (this.removedTimer !== null) this.fileWent();
+    this.checkSettleWaiters();
     if (this.closedByUs || this.retryStopped) return;
     // Capability probe: the first doc-ws connect the SERVER closes
     // before any frame means an old server; latch module-wide and go
@@ -2396,6 +2634,11 @@ export class DocSession {
     }
     const w = this.ws;
     this.ws = null;
+    // What a socket's `hello` and echoes proved goes with it.
+    this.socketDurable = false;
+    this.helloOnSocket = false;
+    this.echoProof = null;
+    this.echoProofBatch = null;
     if (!w) return;
     // Defuse before close so a queued onclose can't fire after a newer
     // socket already took over (the openWatch reconnect race).
@@ -2957,7 +3200,10 @@ export class DocSession {
     this.staleLatch = null;
     this.serverDirty = f.dirty;
     if (!f.dirty) this.endOwnPushUnflushed();
-    else if (pushWasInDoubt && !this.pushInFlight) this.ownPushUnflushed = true;
+    else if (pushWasInDoubt && !this.pushInFlight) {
+      this.ownPushUnflushed = true;
+      this.ownUnflushedSocket = null;
+    }
     if (!f.dirty) this.endFlushError();
     this.cursors.clear();
     for (const c of f.cursors) {
@@ -3190,6 +3436,14 @@ export class DocSession {
   }
 
   chooseFirstAttach(action: "reload" | "overwrite"): boolean {
+    const taken = this.takeFirstAttachChoice(action);
+    // The choice ends the tab's unsaved mark after the last move it mirrors,
+    // so the waits on the close reading are read again once it is taken.
+    this.checkSettleWaiters();
+    return taken;
+  }
+
+  private takeFirstAttachChoice(action: "reload" | "overwrite"): boolean {
     if (!this.firstAttachChoice) return false;
     // A read-only tab sends nothing, so it cannot put its text over the
     // server's: the question stays open, and says why.
@@ -3379,6 +3633,30 @@ export class DocSession {
     this.mirror();
   }
 
+  /// The exact own echo of `batch` came at `version` on the current socket:
+  /// the push landed, and the server has not said its file holds it. The
+  /// echo is the proof that batch landed on this socket, and the mark it
+  /// raises is one such a proof can cover only while every raise of it came
+  /// that way on this socket, after its `hello`.
+  private noteProvedEcho(batch: SentBatch, version: number): void {
+    const ws = this.ws;
+    const sameWay = this.helloOnSocket && (!this.ownPushUnflushed || this.ownUnflushedSocket === ws);
+    this.ownUnflushedSocket = sameWay ? ws : null;
+    this.ownPushUnflushed = true;
+    if (ws === null) return;
+    this.echoProof = {
+      clientId: batch.updates[0]?.clientID ?? "",
+      from: version,
+      to: version + batch.updates.length,
+      epoch: this.socketEpoch !== undefined ? this.socketEpoch : this.shadowEpoch,
+      baseVersion: batch.baseVersion,
+      lifetime: this.tab.tabLifetimeId,
+      socket: ws,
+      afterHello: this.helloOnSocket,
+    };
+    this.echoProofBatch = batch;
+  }
+
   /// Apply an `updates` frame to the shadow and the editor. False when the
   /// frame was not applied and the session resynced instead.
   private onUpdates(f: Extract<ServerFrame, { type: "updates" }>): boolean {
@@ -3410,7 +3688,7 @@ export class DocSession {
     if (this.batch && f.version === this.batch.baseVersion &&
         sameUpdates(this.batch.updates, f.updates.slice(0, this.batch.updates.length))) {
       this.batch.echoed = true;
-      this.ownPushUnflushed = true;
+      this.noteProvedEcho(this.batch, f.version);
     }
     this.shadowText = text;
     this.shadowVersion += parsed.length;
@@ -3609,6 +3887,9 @@ export class DocSession {
     if (line?.startsWith("Save unconfirmed:") || (line === WAITING_FOR_EDITOR_REASON && this.tab.unresolvedLiveSave === true)) {
       this.tab.saveError = saveUnconfirmedReason;
     }
+    // A move of the status or the tab's marks can answer a wait on the close
+    // reading with no frame behind it.
+    this.checkSettleWaiters();
   }
 
   /// Text in the tab that no push carries yet. With no editor attached it
@@ -3633,6 +3914,7 @@ export class DocSession {
   }
 
   private checkFlushWaiters(): void {
+    this.checkSettleWaiters();
     if (this.flushWaiters.length === 0) return;
     if (!this.ownsSaves()) {
       // Stopped for good mid-wait: the save is the classic path's now.
@@ -3720,6 +4002,7 @@ export class DocSession {
     registryRevision = ++registryMoves;
     this.settleSaveLineAtEnd();
     setTabDocState(this.tab, null);
+    this.checkSettleWaiters();
   }
 
   private clearReconnectTimer(): void {

@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import {
+  closePreflightSupport,
   hostRunsTransfer,
   hostSavesPageBytes,
   hostVocabulary,
   isAclRefusal,
+  readClosePreflightSupport,
   resetHostVocabularyForTests,
 } from "./nativeVocabulary";
 
@@ -74,6 +76,63 @@ describe("hostVocabulary", () => {
 
     asDesktop(async () => ({ version: "0.86.0", build: "x", commands: "nope" }));
     expect(await hostVocabulary()).toBeNull();
+  });
+});
+
+// An app with the close preflight stops trusting a page whose vocabulary read
+// omits the declaration after the page declared, so no read may omit it.
+describe("every vocabulary read declares the close preflight", () => {
+  test("the first read and each retry after a failure", async () => {
+    let answers = 0;
+    const invoke = vi.fn(async () => {
+      answers += 1;
+      if (answers === 1) throw new Error("not yet granted");
+      return { version: "0.140.0", build: "x", commands: ["close_preflight_register"] };
+    });
+    asDesktop(invoke);
+
+    expect(await hostVocabulary()).toBeNull();
+    expect(await hostVocabulary()).not.toBeNull();
+    expect(await hostVocabulary(), "a read that succeeded is kept").not.toBeNull();
+
+    expect(invoke.mock.calls).toEqual([
+      ["native_vocabulary", { preflightProtocol: 1 }],
+      ["native_vocabulary", { preflightProtocol: 1 }],
+    ]);
+  });
+});
+
+// Only a vocabulary that was read and lacks the registration lets a page take
+// an older app's path; one that could not be read assumes neither app.
+describe("closePreflightSupport", () => {
+  test("a read vocabulary with the registration supports the preflight, one without it is legacy", async () => {
+    asDesktop(async () => ({ version: "0.140.0", build: "x", commands: ["close_preflight_register", "reload_window"] }));
+    expect(await readClosePreflightSupport()).toBe("supported");
+    expect(closePreflightSupport()).toBe("supported");
+
+    resetHostVocabularyForTests();
+    asDesktop(async () => ({ version: "0.139.0", build: "x", commands: ["reload_window", "mobile_back_to_computers"] }));
+    expect(await readClosePreflightSupport()).toBe("legacy");
+    expect(closePreflightSupport()).toBe("legacy");
+  });
+
+  test("a browser has no app to ask, whatever vocabulary it is handed", async () => {
+    expect(closePreflightSupport()).toBe("none");
+    expect(closePreflightSupport(new Set(["reload_window"])), "a vocabulary without the registration").toBe("none");
+    expect(await readClosePreflightSupport()).toBe("none");
+  });
+
+  test("an app whose vocabulary was not read, was refused or is unreadable is unknown", async () => {
+    asDesktop(async () => {
+      throw new Error("Command native_vocabulary not allowed by ACL");
+    });
+    expect(closePreflightSupport(), "nothing read yet").toBe("unknown");
+    expect(closePreflightSupport(null)).toBe("unknown");
+    expect(await readClosePreflightSupport()).toBe("unknown");
+
+    asDesktop(async () => ({ version: "0.140.0", build: "x", commands: "close_preflight_register" }));
+    expect(await readClosePreflightSupport()).toBe("unknown");
+    expect(closePreflightSupport()).toBe("unknown");
   });
 });
 

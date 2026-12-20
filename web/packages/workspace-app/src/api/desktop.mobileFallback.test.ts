@@ -174,3 +174,74 @@ describe("requestCloseWindow older-shell mobile fallback (real library discard)"
     },
   );
 });
+
+// A phone app that has the close preflight asks the page itself and deletes
+// the window's record after the page has gone, so a page it keeps stays live
+// and nothing here deletes a record. Only an app known to predate that
+// question gets the older fallback.
+describe("requestCloseWindow on a phone app with the close preflight", () => {
+  const MODERN = { version: "0.140.0", build: "test", commands: ["close_preflight_register", "mobile_back_to_computers"] };
+
+  function phone(close: () => unknown, vocabulary: () => unknown = () => MODERN): string[] {
+    const order: string[] = [];
+    setTauriInternals(async (cmd: string) => {
+      order.push(cmd);
+      if (cmd === "request_close_window") return close();
+      if (cmd === "native_vocabulary") return vocabulary();
+      return undefined;
+    });
+    setFetchImpl(async (url) => {
+      order.push(`library_fetch:${url}`);
+      return new Response("{}", { status: 500 });
+    });
+    return order;
+  }
+
+  test("a page the app kept stays, with its reason and nothing else tried", async () => {
+    const order = phone(() => ({ outcome: "stayed_on_page", reason: "user_cancelled" }));
+    await expect(requestCloseWindow()).resolves.toEqual({ ok: false, reason: "user_cancelled", stayed: true });
+    expect(order).toEqual(["request_close_window"]);
+  });
+
+  test("an answer it cannot read keeps the page", async () => {
+    const order = phone(() => ({ outcome: "elsewhere" }));
+    await expect(requestCloseWindow()).resolves.toEqual({ ok: false, reason: "unreadable answer", stayed: true });
+    expect(order).toEqual(["request_close_window"]);
+  });
+
+  test("a page that went is closed, as is the desktop's unit answer", async () => {
+    phone(() => ({ outcome: "navigated" }));
+    await expect(requestCloseWindow()).resolves.toEqual({ ok: true });
+    phone(() => undefined);
+    await expect(requestCloseWindow()).resolves.toEqual({ ok: true });
+  });
+
+  test("a withheld close on an app with the preflight deletes no record", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const order = phone(() => {
+      throw "Command request_close_window not allowed by ACL";
+    });
+    await expect(requestCloseWindow()).resolves.toEqual({
+      ok: false,
+      reason: "Command request_close_window not allowed by ACL",
+    });
+    expect(order).toEqual(["request_close_window", "native_vocabulary"]);
+  });
+
+  test("a withheld close on an app whose vocabulary cannot be read deletes no record", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const order = phone(
+      () => {
+        throw "Command request_close_window not allowed by ACL";
+      },
+      () => {
+        throw "Command native_vocabulary not allowed by ACL";
+      },
+    );
+    await expect(requestCloseWindow()).resolves.toEqual({
+      ok: false,
+      reason: "Command request_close_window not allowed by ACL",
+    });
+    expect(order).toEqual(["request_close_window", "native_vocabulary"]);
+  });
+});
