@@ -307,6 +307,25 @@ describe("a forced close whose target changed while it waited", () => {
     });
   });
 
+  test("a forced close keeps a file changed before admission and freezes the pane before closing its shell", async () => {
+    started();
+    panes([terminalTab({ id: "sh", title: "build" }), file("t1", "notes/a.md")]);
+    editor("t1", { send: () => {}, hold: () => true });
+    const sink = deferred<boolean>();
+    const sinking = vi.fn(() => sink.promise);
+    stops.push(registerTerminalCloseSink("sh", sinking));
+    exec({ kind: "close_pane", pane_id: "pane-0", force: true });
+    setTabContentByPerson(readTab("t1")!, "after receipt\n");
+    await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
+    const frozen = isLifetimeFrozen(readTab("t1")!.tabLifetimeId);
+    sink.resolve(true);
+    const answer = await reply();
+
+    expect(frozen).toBe(true);
+    expect(answer.blocked).toEqual([{ tab: "a.md", reason: "changed during close" }]);
+    expect(readTab("t1")?.content).toBe("after receipt\n");
+  });
+
   test("a forced close over unread input checks the file revision before closing the next shell", async () => {
     started();
     panes([terminalTab({ id: "sh", title: "build" }), file("t1", "notes/a.md"), terminalTab({ id: "sh2", title: "logs" })]);

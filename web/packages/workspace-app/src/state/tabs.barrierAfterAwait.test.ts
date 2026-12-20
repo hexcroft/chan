@@ -584,6 +584,54 @@ describe("an outstanding session resolution", () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
+  test.each(["Reload from disk", "Overwrite disk"] as const)("cancelling %s keeps only the last confirmed answer", async (action) => {
+    const older = deferred<FileResponse>();
+    const latest = deferred<FileResponse>();
+    const resolve = vi.spyOn(api, "resolveSessionConflict")
+      .mockImplementationOnce(() => older.promise)
+      .mockImplementationOnce(() => latest.promise);
+    const read = vi.spyOn(api, "read").mockResolvedValue(answer);
+    const first = choose("Overwrite disk");
+    await turns();
+    const second = choose(action);
+    await turns();
+    expect(resolve).toHaveBeenCalledTimes(2);
+
+    const asking = action === "Reload from disk" ? forceReloadFromDisk(TAB) : overwriteDiskConflict(TAB);
+    expect(confirmState.open).toBe(true);
+    resolveConfirm(false);
+    await asking;
+
+    latest.resolve(answer);
+    await second;
+    older.reject(stale());
+    await first;
+
+    expect(tab()).toMatchObject({ content: answer.content, savedMtimeNs: "50", diskConflicted: false });
+    expect(read).not.toHaveBeenCalled();
+    expect(resolve).toHaveBeenCalledTimes(2);
+  });
+
+  test.each(["Reload from disk", "Overwrite disk"] as const)("a retry of %s cannot take over a later question", async (action) => {
+    const read = deferred<FileResponse>();
+    vi.spyOn(api, "resolveSessionConflict").mockRejectedValueOnce(stale());
+    vi.spyOn(api, "read").mockImplementationOnce(() => read.promise);
+    const first = choose(action);
+    await turns();
+    expect(api.read).toHaveBeenCalledOnce();
+    const later = action === "Reload from disk" ? overwriteDiskConflict(TAB) : forceReloadFromDisk(TAB);
+    const question = confirmState.message;
+    expect(confirmState.open).toBe(true);
+    read.resolve({ ...answer, disk_conflicted: true });
+    await turns();
+    const message = confirmState.message;
+    resolveConfirm(false);
+    await Promise.all([first, later]);
+
+    expect(message).toBe(question);
+    expect(api.resolveSessionConflict).toHaveBeenCalledOnce();
+  });
+
   test("the response to an older Overwrite cannot replace the later Reload", async () => {
     const reply = deferred<FileResponse>();
     vi.spyOn(api, "resolveSessionConflict").mockImplementationOnce(() => reply.promise).mockResolvedValue(answer);

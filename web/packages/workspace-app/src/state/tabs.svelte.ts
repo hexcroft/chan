@@ -36,7 +36,7 @@ import { parseSlidesSpec } from "../editor/slides";
 import { forgetLinkKinds } from "../editor/widgets/wikilink";
 import { dirsAbove } from "../graph/indexingSpine";
 import { openedForPath, selectionOfScope } from "../graph/selectionView";
-import { uiConfirm } from "./confirm.svelte";
+import { confirmState, uiConfirm } from "./confirm.svelte";
 import { windowCaps } from "./windowCaps";
 import { filesContext } from "./fileContext.svelte";
 import { editorToolsPrefs } from "./editorTools.svelte";
@@ -9177,9 +9177,18 @@ function stillChosenFor(chosen: FileTab, path: string, byOp?: string, firstLoad 
 const diskChoices = new Map<string, symbol>();
 type DiskChoice = { path: string; byOp?: string; current(): FileTab | null };
 
+/// A question leaves the previous choice current. Until the person
+/// confirms, a reply to that choice still belongs to the tab.
+function diskQuestion(tab: FileTab, byOp?: string): DiskChoice {
+  return trackDiskChoice(tab, diskChoices.get(tab.id) ?? Symbol(), byOp);
+}
+
 function beginDiskChoice(tab: FileTab, byOp?: string, firstLoad = false): DiskChoice {
+  return trackDiskChoice(tab, Symbol(), byOp, firstLoad);
+}
+
+function trackDiskChoice(tab: FileTab, token: symbol, byOp?: string, firstLoad = false): DiskChoice {
   const path = tab.path;
-  const token = Symbol();
   diskChoices.set(tab.id, token);
   return {
     path, byOp,
@@ -13167,8 +13176,8 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
   const found = findFileTabById(tabId);
   if (!found) return;
   let t = found.tab;
-  const choice = beginDiskChoice(t, byOp);
   if (holdsOnlyCopyText(t) || t.diskConflicted || isDocUnflushed(t.id)) {
+    const choice = diskQuestion(t, byOp);
     const throughSession = sessionReloads(t);
     const ok = await uiConfirm({
       title: "Reload from disk?",
@@ -13188,7 +13197,7 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
     if (!asked) return;
     t = asked;
   }
-  await takeDiskText(t, choice);
+  await takeDiskText(t, byOp);
 }
 
 /// Whether a Reload from disk of `t` goes through the resolve route: a live
@@ -13249,7 +13258,7 @@ async function sendResolution(
 /// The Reload itself, the person having chosen the file's text: through the
 /// resolve route where a session holds the tab, by a load otherwise. The
 /// request names what the tab shows as the person answers (`chosenOnTab`).
-async function takeDiskText(t: FileTab, choice: DiskChoice): Promise<void> {
+async function takeDiskText(t: FileTab, byOp?: string): Promise<void> {
   if (sessionReloads(t)) {
     const path = t.path;
     let over = t.content;
@@ -13259,6 +13268,7 @@ async function takeDiskText(t: FileTab, choice: DiskChoice): Promise<void> {
       notify(notShownSentence("Reload from disk", path));
       return;
     }
+    const choice = beginDiskChoice(t, byOp);
     try {
       await sendResolution(choice, "reload", chosen, (live, response) => {
         adoptDiskResolution(live, response, over, editsAt);
@@ -13285,7 +13295,7 @@ async function takeDiskText(t: FileTab, choice: DiskChoice): Promise<void> {
   }
   // The person chose the file's text, asked first where the tab's may be its
   // only copy.
-  await loadTabContent(t.id, t.path, undefined, undefined, true, choice.byOp);
+  await loadTabContent(t.id, t.path, undefined, undefined, true, byOp);
 }
 
 /// The resolve route refused a Reload from disk: the session had taken an
@@ -13304,6 +13314,8 @@ async function takeDiskText(t: FileTab, choice: DiskChoice): Promise<void> {
 async function askReloadAgain(choice: DiskChoice): Promise<void> {
   const { path } = choice;
   const read = await readToAskAgain(path);
+  // Opening another confirmation would cancel the person's newer question.
+  if (confirmState.open) return;
   if (!read || !takeConflictRead(choice, read)) return;
   const ok = await uiConfirm({
     title: "Reload from disk?",
@@ -13313,7 +13325,7 @@ async function askReloadAgain(choice: DiskChoice): Promise<void> {
   });
   const asked = choice.current();
   if (!ok || !asked) return;
-  await takeDiskText(asked, choice);
+  await takeDiskText(asked, choice.byOp);
 }
 
 /// A Reload whose resolve route found no session to resolve (404): the
@@ -13334,7 +13346,7 @@ export async function overwriteDiskConflict(tabId: string, byOp?: string): Promi
   if (barrierRefusesTab(tabId, byOp)) return;
   const found = findFileTabById(tabId);
   if (!found || !found.tab.diskConflicted || found.tab.doc?.firstAttachChoice) return;
-  await askOverwriteDisk(found.tab, DOC_DISK_CONFLICT_BODY, beginDiskChoice(found.tab, byOp));
+  await askOverwriteDisk(found.tab, DOC_DISK_CONFLICT_BODY, diskQuestion(found.tab, byOp));
 }
 
 /// Ask Overwrite disk's question with `message` and, on yes, send it, naming
@@ -13373,6 +13385,7 @@ async function askOverwriteDisk(shown: FileTab, message: string, choice: DiskCho
     notify(notShownSentence("Overwrite disk", path));
     return;
   }
+  choice = beginDiskChoice(asked, choice.byOp);
   try {
     // The disk side the conflict held as the question was asked is the file
     // this Overwrite decides over: the server refuses it where its conflict
@@ -13410,6 +13423,7 @@ async function askOverwriteDisk(shown: FileTab, message: string, choice: DiskCho
     // up with, and the conflict takes the file in. The sessions at the path
     // took the read's side (`takeConflictRead`), and the tab takes it here.
     takeConflictDisk(live, read);
+    if (confirmState.open) return;
     await askOverwriteDisk(live, `${path} changed after Overwrite disk was chosen, and nothing was written. ${DOC_DISK_CONFLICT_BODY}`, choice);
   }
 }
