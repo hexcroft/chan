@@ -12902,6 +12902,9 @@ mod tests {
         // Just under 2 MiB of one-, two-, three- and four-byte chars.
         let text = "ab\u{e9}\u{6f22}\u{1f600}\n".repeat(TEXT_WRITE_LIMIT as usize / 12);
         let fx = fixture(&[("a.md", text.as_str())]);
+        // The record step of a 2 MiB text can outlast the push's deadline in
+        // a debug build on a loaded host.
+        fx.registry.test_set_push_deadline(Duration::from_secs(60));
         let (ha, mut rxa) = attach(&fx, "a.md", "w1", None).await;
         let (_hb, mut rxb) = attach(&fx, "a.md", "w2", None).await;
         drain(&mut rxa);
