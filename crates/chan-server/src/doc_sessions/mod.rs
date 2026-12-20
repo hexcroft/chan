@@ -4967,6 +4967,11 @@ impl DocSession {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(HttpReplaceOutcome::Closed);
         }
+        if Instant::now() >= deadline {
+            let fault = held.slot.fault.clone();
+            let missed = NotRecorded::new("the deadline passed before the write's step", fault);
+            return Err(self.unrecorded(missed));
+        }
         let held = self
             .repaired_by(held, workspace, deadline)
             .await
@@ -40689,6 +40694,42 @@ mod tests {
                 "(the push during the write, the flush, the file, the record's publications \
                  from the flush's start to its return, what a copy cut then serves)"
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_whole_text_write_past_its_deadline_at_the_slot_begins_no_repair() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _rx) = attach(&fx, "a.md", "w1", None).await;
+            let session = handle.session();
+            let (failing, failed) = fail_stage(&fx, Stage::PublishEnd, RECORD);
+            let refused = append(&handle, &fx, 0, "X").await;
+            drop(failing);
+            assert!(refused.starts_with("Err(NotRecorded"), "{refused}");
+            assert_eq!(
+                failed.load(Ordering::SeqCst),
+                1,
+                "fixture: publication failed"
+            );
+            assert!(seen(session).starts_with("unsettled"));
+
+            let (counting, reached) = store_reaches(&fx, Duration::ZERO);
+            let answer = session
+                .apply_http_replace(
+                    &fx.workspace,
+                    "$http",
+                    "helloY",
+                    current_preconditions(session),
+                    fx.registry.freezes(),
+                    Duration::ZERO,
+                )
+                .await;
+            // A repair abandoned at the deadline still owns the slot until
+            // its job returns. Count its store operations too.
+            let settled = settled_text(session).await;
+            drop(counting);
+            assert!(matches!(answer, Err(HttpWriteError::Unrecorded)));
+            assert_eq!(settled, ("hello".to_string(), 0));
+            assert_eq!(reached.load(Ordering::SeqCst), 0, "store stages reached");
         }
     }
 
