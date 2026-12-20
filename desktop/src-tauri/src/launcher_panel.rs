@@ -3996,4 +3996,122 @@ mod tests {
             assert!(!super::panel_is_visible(&show.host));
         }
     }
+
+    /// A hide keeps the launcher's webview, and with it a document that has
+    /// loaded, while the launcher no longer shows. A hand-over then finds no
+    /// shown launcher, so nobody sees the notice there: it stays latched, and
+    /// the launcher takes it once it shows again.
+    #[tokio::test]
+    async fn a_hidden_launcher_whose_document_loaded_is_not_handed_the_notice() {
+        use super::{HostSteps, TauriHost};
+
+        let MockNoticeDesk {
+            app,
+            state,
+            handed,
+            _dir,
+        } = mock_notice_desk();
+        let host = "local::hand-over-hidden-loaded";
+        let steps = TauriHost {
+            app: app.handle().clone(),
+            host: host.to_string(),
+        };
+        settle_launcher(host);
+        let visible = super::set(&super::VISIBLE);
+        visible.lock().unwrap().remove(host);
+
+        assert!(
+            !steps.hand_over().await,
+            "a hidden launcher with its document loaded read settled"
+        );
+        assert_eq!(
+            update_ready_events(&handed),
+            0,
+            "a hidden launcher was handed the notice"
+        );
+        assert!(state.has_pending_update_ui_replay());
+
+        visible.lock().unwrap().insert(host.to_string());
+        assert!(steps.hand_over().await, "the shown launcher read unsettled");
+        assert_eq!(update_ready_events(&handed), 1);
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    /// A transition can take the host between a holder letting it go and that
+    /// holder's hand-over reaching the main thread. The hand-over then finds a
+    /// launcher another transition is moving and leaves the notice latched;
+    /// the transition hands it over once it lets the host go.
+    #[tokio::test]
+    async fn a_hand_over_leaves_the_notice_to_a_transition_that_holds_the_host() {
+        use super::{HostSteps, TauriHost, TransitionGuard};
+
+        let MockNoticeDesk {
+            app,
+            state,
+            handed,
+            _dir,
+        } = mock_notice_desk();
+        let host = "local::hand-over-moving";
+        let steps = TauriHost {
+            app: app.handle().clone(),
+            host: host.to_string(),
+        };
+        settle_launcher(host);
+        let moving = TransitionGuard::take(host).expect("the host is idle");
+
+        assert!(
+            !steps.hand_over().await,
+            "a launcher another transition moves read settled"
+        );
+        assert_eq!(
+            update_ready_events(&handed),
+            0,
+            "a launcher another transition moves was handed the notice"
+        );
+        assert!(state.has_pending_update_ui_replay());
+
+        drop(moving);
+        assert!(
+            steps.hand_over().await,
+            "the launcher read unsettled once the transition let the host go"
+        );
+        assert_eq!(update_ready_events(&handed), 1);
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    /// A first load that finishes while the show waits for the page's answer
+    /// to its shown stage counts for that show: the show reads the document
+    /// once the page has answered, so a show for attention reports a
+    /// listening launcher, and its hand-over delivers the notice.
+    #[tokio::test]
+    async fn a_launcher_load_that_finishes_before_the_page_answers_counts_for_its_show() {
+        use crate::LauncherPresentation;
+
+        let host = "lib-attention-load-before-answer::w-1";
+        let (driver, state, _dir) = notice_desk();
+        let mut show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+        show.load_during_show = true;
+        let show = Arc::new(show);
+
+        let presentation = super::attend(super::claim_attention_host(host), &*show).await;
+
+        assert_eq!(
+            show.handed_over(),
+            Some(false),
+            "fixture: the load did not finish under the running show"
+        );
+        assert_eq!(
+            presentation,
+            LauncherPresentation::Listening,
+            "a load that finished before the page answered did not count for the show"
+        );
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()]
+        );
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
 }

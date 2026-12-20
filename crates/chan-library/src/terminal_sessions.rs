@@ -15506,6 +15506,104 @@ mod tests {
         }
     }
 
+    /// The graceful-shutdown sweep detaches a control for a restart by closing
+    /// it without ending its tmux connection. A mint in flight when the detach
+    /// lands is rolled back like one a close won: neither its pending
+    /// reservation nor its row outlives the detached control.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_mint_in_flight_when_its_control_detaches_for_a_restart_is_rolled_back() {
+        struct DetachDuringMintHook {
+            inner: Arc<dyn TmuxWindowHook>,
+            control: Arc<Session>,
+            minted: Mutex<Option<String>>,
+        }
+
+        impl TmuxWindowHook for DetachDuringMintHook {
+            fn mint(&self, connection: &str, name: &str) -> Option<String> {
+                let minted = self.inner.mint(connection, name);
+                if let Some(id) = minted.as_ref() {
+                    *self.minted.lock().unwrap() = Some(id.clone());
+                    self.control.detach_for_fdstore_restart();
+                }
+                minted
+            }
+            fn label(&self, window_id: &str, label: &str) {
+                self.inner.label(window_id, label);
+            }
+            fn control(
+                &self,
+                connection: &str,
+                title: &str,
+                existing: Option<&str>,
+            ) -> Option<String> {
+                self.inner.control(connection, title, existing)
+            }
+            fn remove(&self, window_id: &str) {
+                self.inner.remove(window_id);
+            }
+            fn attach(&self, window_id: &str, session_id: &str) {
+                self.inner.attach(window_id, session_id);
+            }
+            fn release(&self, window_id: &str, session_id: &str, to: &str) {
+                self.inner.release(window_id, session_id, to);
+            }
+            fn layout(&self, window_id: &str, layout: &serde_json::Value) {
+                self.inner.layout(window_id, layout);
+            }
+            fn status(
+                &self,
+                connection: &str,
+                control_window: &str,
+                status: TmuxConnectionStatus,
+                control: TmuxControl,
+            ) {
+                self.inner
+                    .status(connection, control_window, status, control);
+            }
+            fn ended(&self, connection: &str, control_window: Option<&str>) {
+                self.inner.ended(connection, control_window);
+            }
+        }
+
+        let (host, registry, control, commands, _cfg, _store) = setup_host_tmux_rig().await;
+        control.record_output(b"%begin 2 9 1\r\n%end 2 9 1\r\n");
+        registry.perform_tmux_work(&control);
+        while commands.try_recv().is_ok() {}
+        let inner = registry.tmux_window_hook().expect("host tmux window hook");
+        let probe = Arc::new(DetachDuringMintHook {
+            inner,
+            control: Arc::clone(&control),
+            minted: Mutex::new(None),
+        });
+        registry.install_tmux_windows(Arc::clone(&probe) as Arc<dyn TmuxWindowHook>);
+
+        control.record_output(b"%window-add @1\r\n");
+        registry.perform_tmux_work(&control);
+
+        let minted = probe
+            .minted
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the tmux window was minted");
+        assert!(
+            control.tmux_connection_id().is_some(),
+            "fixture: the detach ended the tmux connection"
+        );
+        assert!(
+            registry.pending_tmux_windows.lock().unwrap().is_empty(),
+            "the detached control kept the pending reservation for {minted}"
+        );
+        assert!(
+            host.assemble_window_records()
+                .into_iter()
+                .all(|row| row.window_id != minted),
+            "the detached control kept the minted row {minted}"
+        );
+        registry.close_all(CloseReason::Shutdown);
+    }
+
     #[tokio::test]
     async fn tmux_saturated_open_window_mints_and_defers_list_panes_while_detach_fails() {
         let (host, registry, control, commands, _cfg, _store) = setup_host_tmux_rig().await;

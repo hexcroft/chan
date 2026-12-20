@@ -5388,4 +5388,51 @@ mod tests {
             .expect("finalize channel must deliver explicit abort");
         assert_eq!(fin, Err(WaiterAbort::NavigationChanged));
     }
+
+    /// A stopped load can still report a main-frame error after its departure
+    /// expired. The expiry fences that load, so its late terminal error does
+    /// not fail the next departure to the same page.
+    #[tokio::test]
+    async fn a_late_terminal_error_from_an_expired_load_does_not_fail_the_next_departure_to_its_page(
+    ) {
+        let (_dir, state) = test_state();
+        let page: url::Url = "https://box.example/app?w=1".parse().unwrap();
+        let target: url::Url = "https://box.example/app?w=2".parse().unwrap();
+        state.devservers.set(
+            "dev-1".into(),
+            crate::devserver::direct_conn("https://box.example", "tok").unwrap(),
+        );
+        state.set_committed_url_for_test(Some(page.clone()));
+        let meta = || StagedNavigationMeta {
+            target_last_remote_origin: Some(("https://box.example".into(), "dev-1".into())),
+            ..Default::default()
+        };
+        let app = crate::runtime_capability::tests::mock_mobile_app();
+        app.manage(Arc::clone(&state));
+
+        let expired =
+            stage_pending_navigation_core(&state, target.clone(), NavigationClaim::Force, meta())
+                .unwrap();
+        apply_android_page_started_core(&state, 5, target.clone());
+        assert!(
+            apply_fail_pending_navigation_core(app.handle(), &state, expired.dispatch_id, true)
+                .matched,
+            "fixture: the departure did not expire"
+        );
+
+        let next =
+            stage_pending_navigation_core(&state, target.clone(), NavigationClaim::Force, meta())
+                .unwrap();
+        on_android_main_frame_error(app.handle(), 5, Some(target.as_str()), -6, false);
+
+        assert_eq!(
+            lock_or_recover(&state.navigation_lock)
+                .pending
+                .as_ref()
+                .map(|pending| pending.dispatch_id),
+            Some(next.dispatch_id),
+            "the expired load's late error failed the next departure"
+        );
+        assert_eq!(state.committed_url(), Some(page));
+    }
 }
