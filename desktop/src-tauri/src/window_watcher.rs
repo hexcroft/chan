@@ -1812,19 +1812,25 @@ mod tests {
                 let state = crate::AppState::with_store(Arc::new(Mutex::new(
                     crate::config::ConfigStore::at_path(dir.path().join("config.json")),
                 )));
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let port = listener.local_addr().unwrap().port();
-                let server = if case == "failed answer" {
+                let (port, server, _refusing) = if case == "failed answer" {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = listener.local_addr().unwrap().port();
                     let router = axum::Router::new().fallback(axum::routing::any(|| async {
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR
                     }));
-                    Some(tokio::spawn(async move {
-                        axum::serve(listener, router).await.unwrap()
-                    }))
+                    let server =
+                        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+                    (port, Some(server), None)
                 } else {
-                    // Nothing listens on the port any more.
-                    drop(listener);
-                    None
+                    // A port that is bound and never listened on refuses
+                    // every connection, and stays taken until the socket
+                    // drops, so nothing else can come to answer on it.
+                    let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+                    refusing
+                        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+                        .unwrap();
+                    let port = refusing.local_addr().unwrap().port();
+                    (port, None, Some(refusing))
                 };
                 if case != "no connection" {
                     state.devservers.set(

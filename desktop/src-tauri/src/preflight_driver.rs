@@ -210,14 +210,12 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
     ) -> impl Future<Output = ()> + Send;
 
     /// Show the launcher where the user is looking for a latched update
-    /// notice and report what the show established.
+    /// notice and report what the show established. The presentation hands
+    /// the notice over itself, on the main thread, to a launcher it finds
+    /// settled there; only then does it report a listening launcher.
     fn present_launcher_for_attention(
         &self,
     ) -> impl Future<Output = crate::LauncherPresentation> + Send;
-
-    /// Hand a latched update notice to the launcher a presentation found
-    /// listening.
-    fn emit_update_ui_replay(&self, state: &AppState, replay: crate::PendingUpdateUiReplay);
 
     fn notify_host_event(&self, state: &AppState, event: HostNotice);
 
@@ -576,10 +574,6 @@ impl DesktopActionHost for tauri::AppHandle {
                 crate::LauncherPresentation::NoHost
             }
         }
-    }
-
-    fn emit_update_ui_replay(&self, _state: &AppState, replay: crate::PendingUpdateUiReplay) {
-        crate::emit_update_ui_replay(self, replay);
     }
 
     fn notify_host_event(&self, _state: &AppState, event: HostNotice) {
@@ -1069,7 +1063,9 @@ pub(crate) mod test_driver {
 
     pub(crate) type RecordedTmuxDetach = (String, String, Option<(String, u64)>);
 
-    /// The outcome a scripted launcher presentation reports.
+    /// The outcome a scripted launcher presentation reports. One that ends
+    /// listening stands for a launcher its hand-over found settled, so the
+    /// driver hands the latched notice over in a main-thread turn first.
     pub(crate) enum ScriptedPresentation {
         /// Reported at once.
         Now(crate::LauncherPresentation),
@@ -1391,6 +1387,37 @@ pub(crate) mod test_driver {
             F: Fn(&ScriptedDesktopDriver) + Send + Sync + 'static,
         {
             *self.inner.update_ui_emit_hook.lock().unwrap() = Some(Arc::new(hook));
+        }
+
+        /// Record a latched update notice as handed to the launchers: the
+        /// update-ready event, then the postponed warning.
+        pub(crate) fn emit_update_ui_replay(
+            &self,
+            state: &AppState,
+            replay: crate::PendingUpdateUiReplay,
+        ) {
+            self.notify_host_event(
+                state,
+                HostNotice::UpdateReady {
+                    version: replay.version,
+                    installed: replay.installed,
+                },
+            );
+            self.notify_host_event(
+                state,
+                HostNotice::Gateway {
+                    level: "warning".to_string(),
+                    scope: "desktop".to_string(),
+                    source_id: "desktop".to_string(),
+                    source_label: "chan-desktop".to_string(),
+                    title: replay.notice_title,
+                    body: replay.notice_body,
+                },
+            );
+            let hook = self.inner.update_ui_emit_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(self);
+            }
         }
 
         /// The versions of the update notices handed to the launchers, in
@@ -2358,38 +2385,22 @@ pub(crate) mod test_driver {
                     return attention().await;
                 }
                 let scripted = driver.inner.presentations.lock().unwrap().pop_front();
-                match scripted {
+                let presentation = match scripted {
                     None => crate::LauncherPresentation::Listening,
                     Some(ScriptedPresentation::Now(presentation)) => presentation,
                     Some(ScriptedPresentation::Held(outcome)) => outcome
                         .await
                         .unwrap_or(crate::LauncherPresentation::ShowFailed),
+                };
+                if presentation == crate::LauncherPresentation::Listening {
+                    run_on_scripted_main(|| {
+                        let state = driver.state();
+                        crate::replay_pending_update_ui_on_launcher_shown(state, |replay| {
+                            driver.emit_update_ui_replay(state, replay)
+                        });
+                    });
                 }
-            }
-        }
-
-        fn emit_update_ui_replay(&self, state: &AppState, replay: crate::PendingUpdateUiReplay) {
-            self.notify_host_event(
-                state,
-                HostNotice::UpdateReady {
-                    version: replay.version,
-                    installed: replay.installed,
-                },
-            );
-            self.notify_host_event(
-                state,
-                HostNotice::Gateway {
-                    level: "warning".to_string(),
-                    scope: "desktop".to_string(),
-                    source_id: "desktop".to_string(),
-                    source_label: "chan-desktop".to_string(),
-                    title: replay.notice_title,
-                    body: replay.notice_body,
-                },
-            );
-            let hook = self.inner.update_ui_emit_hook.lock().unwrap().clone();
-            if let Some(hook) = hook {
-                hook(self);
+                presentation
             }
         }
 

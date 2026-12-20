@@ -3128,6 +3128,9 @@ mod tests {
         /// Start a reload of the launcher's document on the main thread just
         /// ahead of a hand-over.
         reload_before_hand_over: bool,
+        /// The version of a second notice latched, with a reload starting,
+        /// right after the first hand-over's turn.
+        notice_and_reload_after_hand_over: Mutex<Option<String>>,
         notice: Option<(
             crate::preflight_driver::test_driver::ScriptedDesktopDriver,
             Arc<crate::AppState>,
@@ -3151,6 +3154,7 @@ mod tests {
                 load_during_card: false,
                 attend_during_card: false,
                 reload_before_hand_over: false,
+                notice_and_reload_after_hand_over: Mutex::new(None),
                 notice: None,
                 steps: Mutex::new(Vec::new()),
                 handed_over: Mutex::new(None),
@@ -3269,12 +3273,27 @@ mod tests {
             if self.reload_before_hand_over {
                 super::launcher_load_event(self, false);
             }
-            super::hand_over_update_ui(self)
+            let settled = super::hand_over_update_ui(self);
+            // Both land after the hand-over's turn and before its answer
+            // reaches the presenter's thread.
+            let second = self
+                .notice_and_reload_after_hand_over
+                .lock()
+                .unwrap()
+                .take();
+            if let (Some(version), Some((_, state))) = (second, &self.notice) {
+                state.latch_pending_update_ui_replay(crate::PendingUpdateUiReplay {
+                    version,
+                    installed: false,
+                    notice_title: "Update postponed".to_string(),
+                    notice_body: "The update was postponed.".to_string(),
+                });
+                super::launcher_load_event(self, false);
+            }
+            settled
         }
 
         fn replay_update_ui(&self) -> bool {
-            use crate::preflight_driver::DesktopActionHost;
-
             self.notice.as_ref().is_some_and(|(driver, state)| {
                 crate::replay_pending_update_ui_on_launcher_shown(state, |replay| {
                     driver.emit_update_ui_replay(state, replay)
@@ -3438,9 +3457,9 @@ mod tests {
 
     /// A claim reads a shown, loaded launcher as listening, and the launcher
     /// starts a reload on the main thread before the claim's hand-over runs
-    /// there. Nobody listens in a document still loading, so the presenter
-    /// leaves the notice latched and the reload's finished load delivers it,
-    /// once.
+    /// there. Nobody listens in a document still loading, so the hand-over
+    /// leaves the notice latched, the presentation reports no listening
+    /// launcher, and the reload's finished load delivers it, once.
     #[tokio::test]
     async fn a_launcher_that_starts_reloading_ahead_of_the_hand_over_keeps_the_notice_for_its_load()
     {
@@ -3467,7 +3486,7 @@ mod tests {
 
         assert!(
             !crate::deliver_pending_update_ui(&driver, &state, false).await,
-            "the presenter took the notice for a launcher that had started reloading"
+            "a launcher that had started reloading read as listening"
         );
         assert!(state.has_pending_update_ui_replay());
         assert!(driver.emitted_update_versions().is_empty());
@@ -3483,6 +3502,63 @@ mod tests {
         assert!(!state.has_pending_update_ui_replay());
         show.finish_load();
         assert_eq!(driver.emitted_update_versions().len(), 1);
+        forget_launcher(host);
+    }
+
+    /// A hand-over gives a settled launcher the latched notice. Before its
+    /// answer reaches the presenter's thread, a second notice is latched and
+    /// the launcher starts reloading. The presenter takes nothing, so nothing
+    /// is sent into the document still loading: the second notice stays
+    /// latched and the reload's finished load delivers it, once.
+    #[tokio::test]
+    async fn a_notice_latched_as_a_handed_over_launcher_reloads_waits_for_the_reloaded_document() {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+
+        const SECOND_VERSION: &str = "0.161.0";
+        let host = "lib-attention-second-notice::w-1";
+        let (driver, state, _dir) = notice_desk();
+        driver.add_window(ScriptedWindow::new(host, "Host"));
+        let show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+        *show.notice_and_reload_after_hand_over.lock().unwrap() = Some(SECOND_VERSION.to_string());
+        let show = Arc::new(show);
+        attend_through(&driver, &show);
+        let visible = super::set(&super::VISIBLE);
+        visible.lock().unwrap().insert(host.to_string());
+        super::launcher_page_load(host, true);
+
+        assert!(
+            crate::deliver_pending_update_ui(&driver, &state, false).await,
+            "fixture: the hand-over did not find a settled launcher"
+        );
+        assert!(
+            !super::document_ready(host),
+            "fixture: the launcher did not start reloading"
+        );
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "the hand-over gives the first notice, and nothing follows it into the loading document"
+        );
+        assert!(
+            state.has_pending_update_ui_replay(),
+            "the presenter took the second notice while its launcher was reloading"
+        );
+        assert!(show.steps().is_empty(), "a shown launcher was shown again");
+
+        show.finish_load();
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string(), SECOND_VERSION.to_string()],
+            "the reloaded document's load did not hand the second notice over"
+        );
+        assert_eq!(show.handed_over(), Some(true));
+        assert!(!state.has_pending_update_ui_replay());
+        show.finish_load();
+        assert_eq!(
+            driver.emitted_update_versions().len(),
+            2,
+            "the second notice goes once"
+        );
         forget_launcher(host);
     }
 

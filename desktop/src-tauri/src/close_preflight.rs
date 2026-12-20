@@ -4699,6 +4699,12 @@ impl ClosePreflightState {
         lock_or_recover(&self.unprevented_closes).remove(label)
     }
 
+    /// Whether `label` holds an unprevented-close bypass marker.
+    #[cfg(test)]
+    pub(crate) fn has_unprevented_close(&self, label: &str) -> bool {
+        lock_or_recover(&self.unprevented_closes).contains(label)
+    }
+
     /// Whether whole-app shutdown has sealed window, reload, and launcher
     /// admission on the main thread.
     pub(crate) fn is_shutdown_admission_sealed(&self) -> bool {

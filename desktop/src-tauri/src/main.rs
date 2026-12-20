@@ -475,8 +475,9 @@ pub(crate) struct PendingUpdateUiReplay {
 /// What showing a launcher for a latched update notice established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LauncherPresentation {
-    /// A launcher shows on a visible host and its loaded page answered after
-    /// the show, so an event sent now reaches a subscribed page.
+    /// A launcher shows on a visible host with its document loaded, and the
+    /// main-thread hand-over that followed found it so: a notice latched by
+    /// then went to its page in that turn.
     Listening,
     /// Another launcher transition was moving the host.
     Contended,
@@ -487,23 +488,6 @@ pub(crate) enum LauncherPresentation {
     /// The show ran, but no launcher took the keyboard or its page did not
     /// answer.
     NotShown,
-}
-
-/// The latched update notice, taken only for a presentation that left a
-/// visible launcher listening. Every other outcome keeps it latched for the
-/// next trigger: a contended host, a failed show, or a launcher that never
-/// listened could not have received it.
-pub(crate) fn take_pending_update_ui_for(
-    state: &AppState,
-    presentation: LauncherPresentation,
-) -> Option<PendingUpdateUiReplay> {
-    match presentation {
-        LauncherPresentation::Listening => state.take_pending_update_ui_replay(),
-        LauncherPresentation::Contended => None,
-        LauncherPresentation::NoHost => None,
-        LauncherPresentation::ShowFailed => None,
-        LauncherPresentation::NotShown => None,
-    }
 }
 
 #[derive(Debug, Default)]
@@ -5338,11 +5322,14 @@ fn spawn_launch_update_check(_app: tauri::AppHandle) {
 /// Hand any latched update-abort replay, through `emit`, to a launcher that
 /// shows settled on its host with its document loaded, consuming the latch
 /// atomically so it fires at most once. Answers whether one was latched.
+/// Main thread, in the turn that read the launcher settled: this is the only
+/// place the latch is taken, so no page load lands between that reading and
+/// the emit, and a notice is never sent into a document still loading.
 pub(crate) fn replay_pending_update_ui_on_launcher_shown(
     state: &AppState,
     emit: impl FnOnce(PendingUpdateUiReplay),
 ) -> bool {
-    let Some(replay) = take_pending_update_ui_for(state, LauncherPresentation::Listening) else {
+    let Some(replay) = state.take_pending_update_ui_replay() else {
         return false;
     };
     emit(replay);
@@ -5404,13 +5391,18 @@ async fn visible_launcher_hosts<D: preflight_driver::PreflightPageHost>(host: &D
     .unwrap_or(0)
 }
 
-/// Deliver a latched update-abort replay to a visible, listening launcher,
-/// keeping the latch for a later trigger on any other presentation outcome.
-/// With `wait_for_host`, first wait briefly for an asynchronously restored host
-/// window to become visible. One presenter runs at a time: a trigger arriving
-/// while one presents has it present once more rather than presenting beside
-/// it, including after it delivered one. Answers whether this call delivered
-/// a replay.
+/// Present a launcher for a latched update-abort replay. The presenter never
+/// takes the latch itself: it runs off the main thread, where a reload can
+/// start between a presentation's answer and an emit. The presentation's own
+/// main-thread hand-over gives the notice to a launcher it finds settled;
+/// any other outcome leaves it latched for a finished page load, a holder of
+/// the host letting go, or the next trigger. With `wait_for_host`, first wait
+/// briefly for an asynchronously restored host window to become visible. One
+/// presenter runs at a time: a trigger arriving while one presents has it
+/// present once more rather than presenting beside it, including after a
+/// presentation that listened. Answers whether a presentation of this call
+/// left a launcher listening, which had the notice latched by then handed
+/// over.
 pub(crate) async fn deliver_pending_update_ui<D: preflight_driver::DesktopActionHost>(
     host: &D,
     state: &Arc<AppState>,
@@ -5428,15 +5420,11 @@ pub(crate) async fn deliver_pending_update_ui<D: preflight_driver::DesktopAction
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
-    let mut delivered = false;
+    let mut listened = false;
     loop {
-        let presentation = host.present_launcher_for_attention().await;
-        if let Some(replay) = take_pending_update_ui_for(state, presentation) {
-            host.emit_update_ui_replay(state, replay);
-            delivered = true;
-        }
+        listened |= host.present_launcher_for_attention().await == LauncherPresentation::Listening;
         if !presenting.present_again() {
-            return delivered;
+            return listened;
         }
     }
 }
@@ -7418,9 +7406,17 @@ fn close_devserver_window<R: tauri::Runtime>(
         // Another page: the close discards the window's record.
         serve::PageReading::Other => {}
     }
+    let mut asked = None;
     if let Some((devserver_id, record)) = state.devserver_feed.record_for_native_label(&label) {
         committed = true;
         state.pending_window_deletes.queue(&devserver_id, &record);
+        // The bury below wakes the watcher, whose reconcile destroys the
+        // surface from its own thread. A close that kept copies asks the
+        // surface to close first, so the ask is queued ahead of that destroy
+        // and the webview flushes the copies on its way out.
+        if surface == native_close::SurfaceClose::Graceful {
+            asked = Some(close_surface_gracefully(&state, window));
+        }
         if let Some(view) = state
             .devserver_watcher_views
             .lock()
@@ -7442,10 +7438,13 @@ fn close_devserver_window<R: tauri::Runtime>(
         committed = false;
         tracing::warn!(window = %label, "closed devserver window is absent from the feed");
     }
-    WindowCloseStep {
-        committed,
-        surface: take_down_surface(&state, window, surface),
-    }
+    let surface = match asked {
+        Some(Ok(())) => Ok(()),
+        // A surface that could not be asked is destroyed, as any other.
+        Some(Err(_)) => window.destroy().map_err(err),
+        None => take_down_surface(&state, window, surface),
+    };
+    WindowCloseStep { committed, surface }
 }
 
 /// Take `window`'s surface down once its close recorded what it had to.
@@ -20587,6 +20586,69 @@ mod tests {
         }
     }
 
+    /// A live close that kept copies asks its surface to close before it
+    /// buries the window. The bury wakes the watcher, whose destroy would
+    /// otherwise reach the surface ahead of the ask; a close that kept
+    /// nothing leaves the surface to the destroy.
+    #[tokio::test]
+    async fn a_kept_live_close_asks_its_surface_to_close_before_it_buries_the_window() {
+        for surface in [
+            native_close::SurfaceClose::Graceful,
+            native_close::SurfaceClose::Destroy,
+        ] {
+            let devserver = ClosingDevserver::start().await;
+            let window = devserver.window_at(WebviewUrl::App("index.html".into()));
+            // What each wake of the watcher finds: whether the window is
+            // buried, and whether its surface was already asked to close.
+            let woken = Arc::new(Mutex::new(Vec::new()));
+            devserver.view.set_on_wake_for_tests({
+                let woken = Arc::clone(&woken);
+                // Weak, so the view's own callback keeps neither alive.
+                let state = Arc::downgrade(&devserver.state);
+                let view = Arc::downgrade(&devserver.view);
+                move || {
+                    let buried = view
+                        .upgrade()
+                        .is_some_and(|view| view.is_buried(CLOSED_LABEL));
+                    let asked = state.upgrade().is_some_and(|state| {
+                        state.close_preflight.has_unprevented_close(CLOSED_LABEL)
+                    });
+                    woken.lock().unwrap().push((buried, asked));
+                }
+            });
+
+            let step = close_devserver_window(
+                devserver.app.handle(),
+                &window,
+                Some(serve::PageReading::Other),
+                surface,
+            );
+
+            let kept = surface == native_close::SurfaceClose::Graceful;
+            assert!(step.committed, "{surface:?}");
+            step.surface.expect("the mock surface goes");
+            let at_the_bury = woken
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .find(|(buried, _)| *buried);
+            assert_eq!(
+                at_the_bury,
+                Some((true, kept)),
+                "{surface:?}: (buried, asked to close) as the bury woke the watcher"
+            );
+            assert_eq!(
+                devserver
+                    .state
+                    .close_preflight
+                    .has_unprevented_close(CLOSED_LABEL),
+                kept,
+                "{surface:?}: asked to close"
+            );
+        }
+    }
+
     /// A close that reads no page of the window keeps its record. A second
     /// close sent while the first is in flight reads none once the first
     /// close's destroy is handled: the native window is gone from the
@@ -29665,6 +29727,190 @@ mod tests {
                 );
             }
 
+            /// Whether `label` is held by the claim its freeze named and
+            /// by a last-window reservation, read half way through the wait
+            /// for its surface: asked to close, still open, the answer not
+            /// yet given.
+            async fn held_while_the_surface_goes<T>(
+                state: &AppState,
+                driver: &ScriptedDesktopDriver,
+                label: &str,
+                answering: &tokio::task::JoinHandle<T>,
+            ) -> (bool, bool) {
+                tokio::time::sleep(close_preflight::DESTROY_BARRIER_CLOSE_TIMEOUT / 2).await;
+                assert_eq!(
+                    driver.graceful_closes(),
+                    vec![label.to_string()],
+                    "fixture: the surface was not asked to close yet"
+                );
+                assert!(
+                    driver.destroyed_windows().is_empty() && driver.has_window(label),
+                    "fixture: the surface is already gone"
+                );
+                assert!(
+                    !answering.is_finished(),
+                    "fixture: the answer did not wait for the surface"
+                );
+                let operation_id = sent_to(driver, label)[0].operation_id.clone();
+                let op = uuid::Uuid::parse_str(&operation_id).expect("operation id");
+                let snap = state
+                    .close_preflight
+                    .registry
+                    .snapshot_window(label)
+                    .expect("registered window");
+                let claimed = state
+                    .close_preflight
+                    .claims
+                    .verify_claims(
+                        op,
+                        &[(label.to_string(), snap.native_incarnation, snap.started_gen)],
+                    )
+                    .is_ok();
+                (claimed, reserved_labels(state).contains(label))
+            }
+
+            // Paused time: the test reads half way through the wait for the
+            // surface, with the answer parked on that wait.
+            #[tokio::test(start_paused = true)]
+            async fn a_kept_close_holds_its_claim_and_reservation_while_its_surface_goes() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let (state, driver, decision) = desk_with_a_window_that_stays(dir.path());
+                let label = "local::w-a";
+                let answering = tokio::spawn({
+                    let driver = driver.clone();
+                    let state = Arc::clone(&state);
+                    async move {
+                        crate::native_close::answer_on(
+                            &driver,
+                            &state,
+                            label,
+                            close_answer(&decision, "occ", 5, Some(keep_proof("doc-a", 5))),
+                        )
+                        .await
+                    }
+                });
+
+                let (claimed, reserved) =
+                    held_while_the_surface_goes(&state, &driver, label, &answering).await;
+                assert!(
+                    claimed,
+                    "the close let its claim go while its surface was still flushing"
+                );
+                assert!(
+                    reserved,
+                    "the close let its reservation go while its surface was still flushing"
+                );
+
+                assert_eq!(
+                    answering.await.expect("the close joins"),
+                    Ok(Answer::Closed)
+                );
+                assert_eq!(driver.destroyed_windows(), vec![label.to_string()]);
+                assert_eq!(
+                    state.close_preflight.claims.first_non_quit_claim_label(),
+                    None,
+                    "the answered close kept its claim"
+                );
+                assert!(reserved_labels(&state).is_empty());
+            }
+
+            #[tokio::test(start_paused = true)]
+            async fn a_kept_burial_holds_its_claim_and_reservation_while_its_surface_goes() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let (state, driver, decision) = desk_with_a_window_that_stays(dir.path());
+                let label = "local::w-a";
+                let answering = tokio::spawn({
+                    let driver = driver.clone();
+                    let state = Arc::clone(&state);
+                    async move {
+                        hide_from_close_confirm(
+                            &driver,
+                            &state,
+                            label,
+                            gated_hide(&decision, "occ", 5, Some(keep_proof("doc-a", 5))),
+                        )
+                        .await
+                    }
+                });
+
+                let (claimed, reserved) =
+                    held_while_the_surface_goes(&state, &driver, label, &answering).await;
+                assert!(
+                    claimed,
+                    "the burial let its claim go while its surface was still flushing"
+                );
+                assert!(
+                    reserved,
+                    "the burial let its reservation go while its surface was still flushing"
+                );
+
+                assert_eq!(
+                    answering.await.expect("the burial joins"),
+                    Ok(HideConfirmOutcome::Departing)
+                );
+                assert_eq!(driver.destroyed_windows(), vec![label.to_string()]);
+                assert_eq!(
+                    state.close_preflight.claims.first_non_quit_claim_label(),
+                    None,
+                    "the answered burial kept its claim"
+                );
+                assert!(reserved_labels(&state).is_empty());
+            }
+
+            /// The promise is latched in the commit turn, so it is already
+            /// set as the owning remote close leaves: a quit that crosses the
+            /// request waits for the webview's storage. A clean close latches
+            /// nothing at any point.
+            #[tokio::test]
+            async fn a_kept_remote_close_latches_its_promise_before_its_owning_close_leaves() {
+                for kept in [true, false] {
+                    let dir = tempfile::tempdir().expect("tempdir");
+                    let state = remote_window_state(dir.path(), "ds-r", "lib-r");
+                    let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                    let label = "lib-r::w-1";
+                    // The last shown window's owning close is sent before
+                    // the answer.
+                    driver.add_registered_window(label, "Window A", "doc-a");
+                    install_proving_page(&driver);
+                    let decision = prepare_scripted(&driver, label, "occ", 6);
+                    assert!(decision.last_shown, "fixture: kept: {kept}");
+                    let latched_as_it_left = Arc::new(Mutex::new(Vec::new()));
+                    driver.set_remote_close_hook({
+                        let state = Arc::clone(&state);
+                        let latched = Arc::clone(&latched_as_it_left);
+                        move |_, _, _| {
+                            latched.lock().unwrap().push(
+                                state
+                                    .close_preflight
+                                    .webview2
+                                    .keep_promised_since_verified_exit(),
+                            );
+                            crate::native_close::RemoteClose::Committed
+                        }
+                    });
+                    let proof = if kept {
+                        keep_proof("doc-a", 6)
+                    } else {
+                        clean_proof("doc-a", 6)
+                    };
+
+                    let answer = crate::native_close::answer_on(
+                        &driver,
+                        &state,
+                        label,
+                        close_answer(&decision, "occ", 6, Some(proof)),
+                    )
+                    .await;
+
+                    assert_eq!(answer, Ok(Answer::Closed), "kept: {kept}");
+                    assert_eq!(
+                        *latched_as_it_left.lock().unwrap(),
+                        vec![kept],
+                        "kept: {kept}: the keep promise latch as the owning close left"
+                    );
+                }
+            }
+
             #[tokio::test]
             async fn a_window_close_refused_after_the_commit_point_restores_the_page() {
                 for case in ["not committed", "failed"] {
@@ -37930,10 +38176,10 @@ mod tests {
             }
         }
 
-        /// A second notice latched and triggered while the presenter hands
-        /// the first one over finds that presenter running, so its trigger
+        /// A second notice latched and triggered while a presentation hands
+        /// the first one over finds its presenter running, so its trigger
         /// asks it to present again and stands aside. The presenter keeps that
-        /// request past its delivery and presents the second notice too.
+        /// request past that hand-over and presents the second notice too.
         #[tokio::test]
         async fn a_notice_triggered_while_the_presenter_delivers_another_is_presented_by_it_too() {
             use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
@@ -37965,7 +38211,7 @@ mod tests {
             assert_eq!(
                 driver.emitted_update_versions(),
                 vec!["0.152.0".to_string(), "0.153.0".to_string()],
-                "the presenter dropped the second trigger's request with its delivery"
+                "the presenter dropped the second trigger's request with the first hand-over"
             );
             assert!(!state.has_pending_update_ui_replay());
             assert_eq!(driver.presentation_calls(), 2);
