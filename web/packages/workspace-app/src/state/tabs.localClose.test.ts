@@ -259,6 +259,24 @@ describe("a tab's close", () => {
     });
   });
 
+  test("a save still running at the drain's deadline is waited on no longer: the question shows at 2000 ms", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "typed\n", SAVED, { savedMtimeNs: "100" })]);
+    vi.useFakeTimers();
+    const write = deferred<Awaited<ReturnType<typeof b.api.write>>>();
+    vi.spyOn(b.api, "write").mockImplementation(() => write.promise);
+    const saving = b.p.tabs.saveTab(tab(b.p, "t1"));
+    b.p.tabs.setTabContent(tab(b.p, "t1"), "typed more\n");
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await turns();
+
+    expect(b.p.confirm.confirmState.open).toBe(true);
+    b.p.confirm.resolveConfirm(false);
+    write.resolve(WRITTEN);
+    await saving;
+    await closing;
+  });
+
   test("an autosave due while the close asks writes nothing, and Keep editing arms it again", async () => {
     const b = await boot([fileTabOf("t1", "notes/a.md", "unsaved one")]);
     vi.useFakeTimers();
@@ -474,6 +492,27 @@ describe("what a close does without asking", () => {
     expect({ discards: discard.mock.calls.length, text: b.p.harness.readTab("t1")?.content ?? null }).toEqual({
       discards: 0,
       text: "# Draft\n\ntyped meanwhile\n",
+    });
+  });
+
+  test("a draft its close discarded is removed even when the draft's removal reaches the tab before the discard's answer", async () => {
+    const { draftPath } = await import("../__tests__/drafts");
+    const path = draftPath("untitled-7");
+    const b = await boot([fileTabOf("t1", path, "# Kept\n\nits own text\n", "# Kept\n\nits own text\n")]);
+    vi.spyOn(b.api, "inspectDraft").mockResolvedValue({ name: "untitled-7", has_attachments: false } as never);
+    vi.spyOn(b.api, "discardDraft").mockImplementation(async () => {
+      // The server's removal of the draft's file is heard first.
+      tab(b.p, "t1").fileMissing = { path, fragment: null };
+      return undefined as never;
+    });
+    const closing = b.p.tabs.closeTab(b.paneA, "t1");
+    await vi.waitFor(() => expect(b.p.tabs.draftCloseState.open).toBe(true));
+    b.p.tabs.resolveDraftClose("discard");
+    await closing;
+
+    expect({ open: b.p.harness.readTab("t1") !== undefined, stopped: b.notices.filter((n) => n.includes("stayed open")) }).toEqual({
+      open: false,
+      stopped: [],
     });
   });
 });

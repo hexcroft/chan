@@ -49,6 +49,7 @@ import {
   reattachTerminalInPane,
   reconcileLayout,
   registerLiveSessionKind,
+  registerPendingEditFlush,
   registerTerminalInputSink,
   reloadChangedOnDisk,
   reloadConflictedTab,
@@ -280,6 +281,27 @@ const entryPoints: EntryPoint[] = [
     acted: () => readTab("tab-a") === undefined,
   },
   {
+    name: "closeTab forced",
+    nothing: undefined,
+    covering: () => targets([lifetime("tab-a")]),
+    call: (byOp) => closeTab(PANE_A, "tab-a", { force: true, byOp }),
+    acted: () => readTab("tab-a") === undefined,
+  },
+  {
+    name: "closeTabsInPane forced",
+    nothing: false,
+    covering: () => targets([], [PANE_A]),
+    call: (byOp) => closeTabsInPane(PANE_A, { force: true, byOp }),
+    acted: () => readTab("tab-a") === undefined,
+  },
+  {
+    name: "closePane forced",
+    nothing: false,
+    covering: () => targets([lifetime("tab-sibling")]),
+    call: (byOp) => closePane(PANE_A, { force: true, byOp }),
+    acted: () => readTab("tab-a") === undefined,
+  },
+  {
     name: "reorderTab",
     nothing: undefined,
     covering: () => targets([lifetime("tab-a")]),
@@ -494,6 +516,21 @@ describe("a cs pane exec", () => {
       open: [true, true, true],
     });
   });
+
+  test.each([
+    ["a tab it closes", { kind: "close_tab", pane_id: PANE_A, tab_id: "tab-a" }, () => targets([lifetime("tab-a")])],
+    ["a tab of the pane it closes", { kind: "close_pane", pane_id: PANE_A }, () => targets([lifetime("tab-sibling")])],
+    ["any one tab, for a close of every pane", { kind: "close_all" }, outside],
+  ] as const)("unforced, reads no editor's input and says nothing while a close holds the barrier over %s", async (_name, op, covering) => {
+    raiseCloseBarrier(OP, covering());
+    ui.status = null;
+    const holds: string[] = [];
+    const stop = registerPendingEditFlush("tab-a", { send: () => {}, hold: () => (holds.push("tab-a"), false) });
+    const answer = await exec({ ...op });
+    stop();
+
+    expect({ ok: answer.ok, holds, status: ui.status }).toEqual({ ok: false, holds: [], status: null });
+  });
 });
 
 describe("a close of a tab whose close is still running", () => {
@@ -519,6 +556,21 @@ describe("a close of a tab whose close is still running", () => {
     await first.catch(() => {});
 
     expect({ running, second }).toEqual({ running: true, second: "returned" });
+  });
+});
+
+describe("a tab's close the person starts while another close holds the barrier", () => {
+  test("starts nothing, even for a tab outside that close: no save of its own runs and the tab stays as it was", async () => {
+    threePanes({ a: { content: "edited" } });
+    raiseCloseBarrier(OP, outside());
+    const closing = closeTab(PANE_A, "tab-a").catch((e: unknown) => e);
+    for (let i = 0; i < 10; i++) await turn();
+    const seen = { writes: write.mock.calls.length, saved: readTab("tab-a")?.saved, asked: confirmState.open };
+    if (confirmState.open) resolveConfirm(false);
+    lowerCloseBarrier(OP);
+    await closing;
+
+    expect(seen).toEqual({ writes: 0, saved: "hello", asked: false });
   });
 });
 

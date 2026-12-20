@@ -729,6 +729,24 @@ describe("what a close reads of a drawing session", () => {
     releaseSceneSession(tab.id);
   });
 
+  test("a wait on a drawing whose signal already aborted or whose deadline already passed answers before any timer runs, and arms none", async () => {
+    const { tab, session } = openAttachedBoundScene("scene-wait-passed.excalidraw");
+    expect(session.pushScene([elem("stroke-1", 2)])).toBe(true);
+    expect(session.settledNow()).toBeNull();
+    const abort = new AbortController();
+    abort.abort();
+    const timers = vi.getTimerCount();
+    const answers: string[] = [];
+    void session.whenSettled(Date.now() + 1_000, abort.signal).then((v) => answers.push(v));
+    void session.whenSettled(Date.now() - 1).then((v) => answers.push(v));
+    const armed = vi.getTimerCount() - timers;
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect({ answers, armed }).toEqual({ answers: ["aborted", "deadline"], armed: 0 });
+    releaseSceneSession(tab.id);
+  });
+
   test("a wait on a drawing ends settled at the clean flush after its ack, and a lost socket answers down", async () => {
     const { tab, session, s0 } = openAttachedBoundScene("scene-wait.excalidraw");
     expect(session.pushScene([elem("stroke-1", 2)])).toBe(true);
@@ -748,6 +766,31 @@ describe("what a close reads of a drawing session", () => {
     const down = session.whenSettled(Date.now() + 2_000);
     s0.drop();
     await expect(down).resolves.toBe("down");
+    releaseSceneSession(tab.id);
+  });
+
+  test("a wait on a drawing whose socket is lost answers down at once, before any timer runs", async () => {
+    const { tab, session, s0 } = openAttachedBoundScene("scene-wait-lost.excalidraw");
+    expect(session.pushScene([elem("stroke-1", 2)])).toBe(true);
+    let outcome: string | null = null;
+    void session.whenSettled(Date.now() + 2_000).then((o) => (outcome = o));
+    s0.drop();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+
+    expect({ outcome, now: session.settledNow() }).toEqual({ outcome: "down", now: "down" });
+    releaseSceneSession(tab.id);
+  });
+
+  test("a pending wait on a drawing ends when its signal aborts, before any timer runs", async () => {
+    const { tab, session } = openAttachedBoundScene("scene-wait-abort.excalidraw");
+    expect(session.pushScene([elem("stroke-1", 2)])).toBe(true);
+    const abort = new AbortController();
+    let outcome: string | null = null;
+    void session.whenSettled(Date.now() + 1_000, abort.signal).then((o) => (outcome = o));
+    abort.abort();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+
+    expect(outcome).toBe("aborted");
     releaseSceneSession(tab.id);
   });
 
@@ -791,5 +834,17 @@ describe("what a close reads of a drawing session", () => {
     s0.frame({ type: "push-ok", version: 2, changed: true });
     expect(readTab(tab.id)!.authorityVersion).toBe(versionAtRelease);
     expect(readTab(tab.id)!.unresolvedLivePush).toBe(true);
+  });
+
+  test("a released drawing's wait on its socket ends at a replacement before any timer runs", async () => {
+    const { tab, session, s0 } = openAttachedBoundScene("released-replaced-now.excalidraw", { type: "hello" }, true);
+    expect(session.pushScene([elem("stroke-1", 2)])).toBe(true);
+    releaseSceneSession(tab.id, { immediate: true, untilAnswered: true });
+    let outcome: string | null = null;
+    void session.whenSettled(Date.now() + 2_000).then((v) => (outcome = v));
+    emitReplaced();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+
+    expect({ outcome, closed: s0.closedByClient }).toEqual({ outcome: "down", closed: true });
   });
 });

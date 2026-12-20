@@ -1418,4 +1418,24 @@ describe("what a close reads of a document session", () => {
     cleanup();
     releaseDocSession(tab.id);
   });
+
+  test("a signal already aborted or a deadline already passed answers before any timer runs, and arms none", async () => {
+    const { tab, session, view, cleanup } = await openAttachedBoundDoc("wait-passed.md");
+    typeAtEnd(view, "A");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(session.settledNow()).toBeNull();
+    const abort = new AbortController();
+    abort.abort();
+    const timers = vi.getTimerCount();
+    const answers: string[] = [];
+    void session.whenSettled(Date.now() + 1_000, abort.signal).then((v) => answers.push(v));
+    void session.whenSettled(Date.now() - 1).then((v) => answers.push(v));
+    const armed = vi.getTimerCount() - timers;
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect({ answers, armed }).toEqual({ answers: ["aborted", "deadline"], armed: 0 });
+    cleanup();
+    releaseDocSession(tab.id);
+  });
 });
