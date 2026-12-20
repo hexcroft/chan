@@ -581,6 +581,10 @@ enum IntentNote {
 enum Over {
     /// A plain flush's: the session's baseline, as its normalised text.
     Baseline(String),
+    /// Nothing a look at the file can be classed against as the intent's
+    /// disk side: an intent a load built over a conflicted record, whose
+    /// overwrite's look found bytes no record holds.
+    Nothing,
 }
 
 impl RecordSlot {
@@ -606,6 +610,8 @@ impl RecordSlot {
     /// load's own removal of it (a void journal, a damaged one it preserved,
     /// the one a merge's record voids) may have failed, so its removal is
     /// owed; a foreign journal is the pair's, and nothing is owed for it.
+    /// The intent on record is `record`'s `intent`, which a load's replay
+    /// sets to the pair's outstanding intent ([`replayed_over`]).
     fn loaded(record: &RecoveryRecord, foreign: bool) -> Self {
         let on_record = OnRecord::of_record(record);
         let recorded_version =
@@ -674,6 +680,40 @@ impl RecordSlot {
         self.holds = Holds::Unsettled;
         self.recorded_version = None;
         self.removal_issued = true;
+        self
+    }
+
+    /// This slot once its load found the file to be the target of the
+    /// pair's outstanding intent ([`IntentAtLoad::Target`]), `bytes` being
+    /// the file's: it holds that intent as maybe published, since a
+    /// publication of those bytes reached the file and is not known to be
+    /// whole. The intent is an overwrite's where `record` is conflicted, and
+    /// is held as captured over the record's baseline for an unwritten
+    /// record and over nothing for a conflicted one, what an overwrite's
+    /// look found being in no record. `record`'s `intent` is the pair's
+    /// outstanding intent ([`replayed_over`]); with none the slot is as it
+    /// was.
+    fn over_target(mut self, record: &RecoveryRecord, bytes: Arc<str>) -> Self {
+        let Some(intent) = record.intent.clone() else {
+            return self;
+        };
+        // The limit a publication of these bytes sets for the next write,
+        // `semantic_write_budget(Some(intent.len))`, is the sticky cap a
+        // maybe-published intent latches; none is latched here, and the
+        // session's budget is the record's.
+        let overwrite = matches!(record.lifecycle, RecoveryState::Conflicted { .. });
+        let over = if overwrite {
+            Over::Nothing
+        } else {
+            Over::Baseline(normalize_lf(record.baseline.content.clone()))
+        };
+        self.intent = Some(Box::new(SlotIntent {
+            intent,
+            bytes,
+            overwrite,
+            over,
+            note: IntentNote::MaybePublished,
+        }));
         self
     }
 
@@ -3123,16 +3163,19 @@ impl DocSession {
     /// current for the settled state (a conflict the record does not hold,
     /// a record that names no journal) is rebased, a record the load left
     /// under a session that settled clean is removed, and a pair that is
-    /// current is left as it is.
+    /// current is left as it is. `at` is what the file is to the pair's
+    /// outstanding intent ([`intent_at_load`]).
     fn from_recovery(
         path: &str,
         disk: Option<(String, FileStat)>,
         unreadable_disk: Option<(u64, Option<i64>)>,
         record: RecoveryRecord,
+        at: IntentAtLoad,
     ) -> Result<(Self, Settled), String> {
         #[cfg(test)]
         crate::collab_sessions::worked_on::note(path);
-        let (mut session, settled) = Self::settle_recovery(path, disk, unreadable_disk, record)?;
+        let (mut session, settled) =
+            Self::settle_recovery(path, disk, unreadable_disk, record, at)?;
         session
             .state
             .get_mut()
@@ -3144,12 +3187,16 @@ impl DocSession {
     /// Settle `record`, whose authority is the text and version the pair
     /// replays to, against the disk: the file read (`disk`), the marker of
     /// one present but unreadable as text, or neither for a file that is
-    /// gone.
+    /// gone. `at` is what the file is to the pair's outstanding intent: over
+    /// its target the session is the pair's as it is and nothing is
+    /// compared with the file ([`Self::pair_over_target`]), and over any
+    /// other file an outside edit enters the conflict where it would merge.
     fn settle_recovery(
         path: &str,
         disk: Option<(String, FileStat)>,
         unreadable_disk: Option<(u64, Option<i64>)>,
         record: RecoveryRecord,
+        at: IntentAtLoad,
     ) -> Result<(Self, Settled), String> {
         // `normalize_lf` rewrites nothing exactly when the raw bytes hold no
         // `\r`, so that one predicate also answers whether the normalized text
@@ -3198,6 +3245,17 @@ impl DocSession {
             // A restored record does not carry the raw disk bytes.
             verbatim: false,
         };
+        if at == IntentAtLoad::Target {
+            return Self::pair_over_target(
+                path,
+                record.lifecycle,
+                authority,
+                version,
+                write_budget,
+                baseline,
+                record.authority.flushed_mtime_ns,
+            );
+        }
         let disk_budget = disk_stat
             .as_ref()
             .map(|stat| semantic_write_budget(Some(stat.size)));
@@ -3207,10 +3265,15 @@ impl DocSession {
         // merged, and a result within the file's write budget. The merged
         // text and the disk it takes as its baseline are admitted besides,
         // since the session will hold them: a merge either would not fit a
-        // record of is not taken, and the record enters the conflict.
+        // record of is not taken, and the record enters the conflict. Nor is
+        // one over a pair that carries an intent whose publication is not
+        // known, its file not the target: the outside writer may have started
+        // from the old file or from the published one, so the merge has no
+        // known base, and the record enters the conflict.
         let merged = match &record.lifecycle {
             RecoveryState::Dirty
-                if disk_present
+                if at != IntentAtLoad::Other
+                    && disk_present
                     && disk_text != authority
                     && disk_text != baseline.content
                     && !disk_text.is_empty() =>
@@ -3376,6 +3439,68 @@ impl DocSession {
             disk_stat.as_ref().map(|stat| stat.size),
         );
         Ok((session, if clean { Settled::Clean } else { Settled::Held }))
+    }
+
+    /// The session a pair settles on whose file is the target of its
+    /// outstanding intent ([`IntentAtLoad::Target`]): the pair's as it is,
+    /// nothing of the file taken in, since the publication of those bytes is
+    /// not known to be whole. The head is unwritten at its version over the
+    /// record's baseline, in the record's lifecycle: a dirty record's is
+    /// dirty, and a conflicted record's stays in its conflict over the side
+    /// the record holds. The budget and the file's token are the record's,
+    /// and the disk the session knows of is the pair's: the baseline, or the
+    /// conflict's side. A record with nothing unwritten carries no intent a
+    /// load settles over, and is the error.
+    fn pair_over_target(
+        path: &str,
+        lifecycle: RecoveryState,
+        authority: String,
+        version: u64,
+        write_budget: u64,
+        baseline: DurableBaseline,
+        flushed_mtime_ns: Option<i64>,
+    ) -> Result<(Self, Settled), String> {
+        let session_state = match lifecycle {
+            RecoveryState::Dirty => SessionState::Dirty {
+                since: Instant::now(),
+            },
+            RecoveryState::Conflicted { conflict } => {
+                if conflict.baseline_version != baseline.content_hash
+                    || conflict.authority_version != version
+                {
+                    return Err("document recovery conflict version mismatch".into());
+                }
+                SessionState::Conflicted(SessionConflict {
+                    id: conflict.id,
+                    baseline_version: baseline.content_hash,
+                    disk_version: conflict.disk_version,
+                    authority_version: version,
+                    disk_mtime_ns: conflict.disk_mtime_ns,
+                    pending: None,
+                })
+            }
+            RecoveryState::Clean | RecoveryState::Removed => {
+                return Err(
+                    "document recovery holds no unwritten text over its intent's target".into(),
+                );
+            }
+        };
+        let disk_hash = match &session_state {
+            SessionState::Conflicted(conflict) => conflict.disk_version,
+            _ => baseline.content_hash,
+        };
+        let session = Self::recovered(
+            path,
+            authority,
+            version,
+            write_budget,
+            session_state,
+            baseline,
+            disk_hash,
+            flushed_mtime_ns,
+            None,
+        );
+        Ok((session, Settled::Held))
     }
 
     /// The object `from_recovery` settled on.
@@ -6883,9 +7008,10 @@ enum PairFile {
     /// There, but not read as text: the hash a conflict holds of it as its
     /// disk side, and the file's time where it has one.
     Unreadable(u64, Option<i64>),
-    /// Read whole by one look: its text, and the look, which holds the stat
-    /// that text was read under and is what a pair that settles clean on the
-    /// text syncs before it goes ([`remove_settled_pair`]).
+    /// Read whole by one look: its bytes as text, their line ends as the
+    /// file holds them, and the look, which holds the stat that text was
+    /// read under and is what a pair that settles clean on the text syncs
+    /// before it goes ([`remove_settled_pair`]).
     Read(String, Box<chan_workspace::LookedFile>),
 }
 
@@ -7146,7 +7272,11 @@ fn admitted_within(path: &str, write_budget: u64, text: &str) -> bool {
 
 /// `record` with its journal's replayed `head` as its authority: the head's
 /// text, where a batch changed it, and its version, which a conflict's
-/// version follows as a push into the conflict moves it.
+/// version follows as a push into the conflict moves it; and with the
+/// pair's outstanding intent as its `intent`: the journal's last `intent` or
+/// `cancel` frame where it has one, a `cancel` meaning none, else the
+/// record's own field ([`journal::Replayed::intent`]). With no journal of
+/// the record's to replay, the record's own field is that intent.
 fn replayed_over(mut record: RecoveryRecord, head: Option<journal::Replayed>) -> RecoveryRecord {
     let Some(head) = head else {
         return record;
@@ -7160,7 +7290,60 @@ fn replayed_over(mut record: RecoveryRecord, head: Option<journal::Replayed>) ->
     {
         conflict.authority_version = version;
     }
+    record.intent = head.intent;
     record
+}
+
+/// What a load's file is to the outstanding intent of the pair it settles
+/// against it ([`intent_at_load`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntentAtLoad {
+    /// The pair carries no outstanding intent: the load settles as for any
+    /// pair.
+    NoIntent,
+    /// The file holds exactly the intent's bytes: chan's own flush may have
+    /// published them, and whether that publication is whole is not known.
+    /// The session is built from the pair as it is, holding the intent
+    /// maybe published, and the file is neither compared with the head nor
+    /// adopted, so the pair is not touched.
+    Target,
+    /// Any other file, or no file a look read as text: the load settles as
+    /// for any pair, but that an outside edit enters the conflict where it
+    /// would merge, and the session holds no intent. A file that is the
+    /// record's baseline, which the intent's flush never wrote, needs no
+    /// class of its own: the settle finds nothing changed there and merges
+    /// nothing, and there too the session holds no intent.
+    Other,
+}
+
+/// What `file`, the one look that read `record`'s file as text (none where
+/// no look read it so: a file that is gone or cannot be read), is to
+/// `record`'s `intent`, the pair's outstanding intent ([`replayed_over`]):
+/// its target where the look's bytes are exactly the bytes the intent's
+/// flush handed the writer, by their length and the SHA-256 the look took
+/// of them as read, before any line end is folded, so a file that only
+/// folds to the same text is not the target; any other file otherwise.
+fn intent_at_load(
+    record: &RecoveryRecord,
+    file: Option<&chan_workspace::LookedFile>,
+) -> IntentAtLoad {
+    let Some(intent) = &record.intent else {
+        return IntentAtLoad::NoIntent;
+    };
+    match file {
+        Some(file)
+            if file.bytes().len() as u64 == intent.len
+                && lower_hex(&file.sha256()) == intent.sha256 =>
+        {
+            IntentAtLoad::Target
+        }
+        _ => IntentAtLoad::Other,
+    }
+}
+
+/// `bytes` in lowercase hex, the form an intent names its SHA-256 in.
+fn lower_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Load `path`'s pair for `loader`: the one load both loaders' jobs run,
@@ -7190,7 +7373,13 @@ fn replayed_over(mut record: RecoveryRecord, head: Option<journal::Replayed>) ->
 ///    made again, a bounded number of times, and the pair settles on the
 ///    first stable one. A file that changes during every look, or a look
 ///    that finds gone a file its path was classified as holding, settles
-///    nothing and refuses the load, the pair kept.
+///    nothing and refuses the load, the pair kept. A pair that carries an
+///    outstanding intent is first told what its file is by that look's raw
+///    bytes ([`intent_at_load`]): over the intent's target the session is
+///    the pair's as it is, its slot holding the intent maybe published,
+///    nothing compared with the file and the pair not touched; over any
+///    other file it settles as any pair does, holding no intent, but that an
+///    outside edit enters the conflict where it would merge.
 /// 6. A merge whose text neither the pair nor the file holds has its record
 ///    published before the session is served ([`record_merge`]).
 /// 7. A pair that settled clean is removed once the file that look read is
@@ -7319,6 +7508,9 @@ fn load_pair(
             return Loaded::Refused(error.into());
         }
     };
+    // What the file is to the pair's outstanding intent is decided on the
+    // bytes the look read, raw, before the settle folds their line ends.
+    let at = intent_at_load(&record, looked.as_deref());
     let slot = RecordSlot::loaded(&record, foreign);
     // A keep that answered an error may have removed the record.
     let slot = if draft_not_kept {
@@ -7326,7 +7518,15 @@ fn load_pair(
     } else {
         slot
     };
-    match DocSession::from_recovery(path, disk, unreadable_disk, record) {
+    // Over its intent's target the slot holds the intent with the file's
+    // bytes as its own, and the settle compares nothing with the file.
+    let (slot, disk) = match (at, disk) {
+        (IntentAtLoad::Target, Some((bytes, _))) => {
+            (slot.over_target(&record, Arc::from(bytes)), None)
+        }
+        (_, disk) => (slot, disk),
+    };
+    match DocSession::from_recovery(path, disk, unreadable_disk, record, at) {
         Ok((mut session, Settled::Merged)) => match record_merge(workspace, &mut session) {
             Ok(()) => Loaded::Built(Box::new(session), Settled::Merged),
             Err(error) => {
@@ -14751,6 +14951,7 @@ mod tests {
                 )),
                 None,
                 record,
+                IntentAtLoad::NoIntent,
             )
             .is_ok()
         });
@@ -20306,6 +20507,955 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    // ---- a load over a flush's outstanding intent -------------------------
+
+    mod intent_load {
+        use super::flush_intent::{append, bounded, flushing, pushed};
+        #[cfg(unix)]
+        use super::pair_load::watch_syncs_and_removals;
+        use super::pair_load::{
+            conflicted, fail_stage, journal_file, journal_of, put_pair, record_of, ID,
+        };
+        use super::*;
+        use chan_workspace::sidecar_store::stages::Stage;
+
+        /// What a loaded session serves and holds: its text and version,
+        /// whether it is dirty and whether it is conflicted, its baseline,
+        /// the merges with an outside edit its load made and the `$disk`
+        /// updates its log holds.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Served {
+            text: String,
+            version: u64,
+            dirty: bool,
+            conflicted: bool,
+            baseline: String,
+            merges: usize,
+            disk_updates: usize,
+        }
+
+        /// The intent a session's slot holds: the intent, its bytes, whether
+        /// it is an overwrite's, the baseline it was captured over (none
+        /// where it was captured over nothing) and its note.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Held {
+            intent: journal::Intent,
+            bytes: String,
+            overwrite: bool,
+            over: Option<String>,
+            note: IntentNote,
+        }
+
+        /// A session a load built, the merges with an outside edit the load
+        /// made, and the attach's handle, kept so the session stays attached.
+        struct Load {
+            session: Arc<DocSession>,
+            merges: usize,
+            _handle: Option<DocAttachHandle>,
+        }
+
+        /// The load of `path` over `fx` by its registry: an attach, or with
+        /// `open` the open of the workspace, within the test's bound. None
+        /// where it built no session.
+        async fn load(fx: &Fixture, path: &str, open: bool) -> Option<Load> {
+            let merges = load_merges::watch(path);
+            let (session, handle) = if open {
+                bounded(fx.registry.load_recoveries(&fx.workspace)).await;
+                (fx.registry.get(path)?, None)
+            } else {
+                let handle = bounded(fx.registry.attach(&fx.workspace, path, "w-after", None))
+                    .await
+                    .ok()?;
+                (Arc::clone(handle.session()), Some(handle))
+            };
+            Some(Load {
+                session,
+                merges: merges.try_iter().count(),
+                _handle: handle,
+            })
+        }
+
+        fn served(load: &Load) -> Served {
+            let st = load.session.lock_state();
+            Served {
+                text: st.text.clone(),
+                version: st.version,
+                dirty: st.session_state.is_dirty(),
+                conflicted: matches!(st.session_state, SessionState::Conflicted(_)),
+                baseline: st.baseline.content.clone(),
+                merges: load.merges,
+                disk_updates: st
+                    .log
+                    .iter()
+                    .filter(|update| update.client_id == DISK_CLIENT)
+                    .count(),
+            }
+        }
+
+        /// The intent `session`'s slot holds, and whether its state says an
+        /// intent is outstanding, which makes the flusher's pass settle it.
+        fn held(session: &DocSession) -> (Option<Held>, bool) {
+            let slot = session
+                .record_slot
+                .try_lock()
+                .expect("no step holds the slot");
+            let held = slot.intent.as_ref().map(|held| Held {
+                intent: held.intent.clone(),
+                bytes: held.bytes.to_string(),
+                overwrite: held.overwrite,
+                over: match &held.over {
+                    Over::Baseline(baseline) => Some(baseline.clone()),
+                    Over::Nothing => None,
+                },
+                note: held.note,
+            });
+            (held, session.lock_state().intent_outstanding)
+        }
+
+        /// The bytes of `path`'s record and of its journal in `fx`'s store;
+        /// none for a file that is not there.
+        fn pair_files(fx: &Fixture, path: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+            (
+                std::fs::read(sidecar_record(fx, path)).ok(),
+                std::fs::read(journal_file(fx, path)).ok(),
+            )
+        }
+
+        /// The intent `path`'s pair in `fx`'s store answers as outstanding
+        /// at a load, read on a copy, since a load sets the store right.
+        fn outstanding(fx: &Fixture, path: &str) -> Option<journal::Intent> {
+            let copy = crashed_copy(fx);
+            let loaded = recovery::load(&copy.workspace, RecoveryKind::Document, path)
+                .expect("the pair loads");
+            match loaded.head {
+                Some(head) => head.intent,
+                None => loaded.record.and_then(|record| record.intent),
+            }
+        }
+
+        /// The text `path`'s record in `fx`'s store holds, and its
+        /// lifecycle's name.
+        fn on_record(fx: &Fixture, path: &str) -> Option<(String, &'static str)> {
+            match recovery::read(&fx.workspace, RecoveryKind::Document, path) {
+                Ok(recovery::Stored::Record(record)) => Some((
+                    record.authority.content,
+                    match record.lifecycle {
+                        RecoveryState::Clean => "clean",
+                        RecoveryState::Dirty => "dirty",
+                        RecoveryState::Conflicted { .. } => "conflicted",
+                        RecoveryState::Removed => "removed",
+                    },
+                )),
+                _ => None,
+            }
+        }
+
+        /// The hashes the batches of `path`'s journal in `fx`'s store carry,
+        /// in order; none where no journal is there.
+        fn batch_hashes(fx: &Fixture, path: &str) -> Vec<String> {
+            let Ok(bytes) = std::fs::read(journal_file(fx, path)) else {
+                return Vec::new();
+            };
+            chan_workspace::journal_frames::walk(&bytes)
+                .payloads
+                .iter()
+                .filter_map(|payload| {
+                    let frame: Value = serde_json::from_slice(payload).ok()?;
+                    if frame["k"] != "batch" {
+                        return None;
+                    }
+                    frame["sha256"].as_str().map(str::to_string)
+                })
+                .collect()
+        }
+
+        /// One flusher pass over `fx`'s registry.
+        async fn pass(fx: &Fixture) {
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+        }
+
+        /// The name of `path`'s journal in a store, for a store seam.
+        fn journal_name(path: &str) -> &'static str {
+            Box::leak(format!("v1/documents/{path}.journal").into_boxed_str())
+        }
+
+        /// `handle`'s push at `base` that turns the head `from` into `to`.
+        async fn replace(
+            handle: &DocAttachHandle,
+            fx: &Fixture,
+            base: u64,
+            from: &str,
+            to: &str,
+        ) -> String {
+            let pushed = handle
+                .push(
+                    Ok(&fx.workspace),
+                    base,
+                    None,
+                    vec![UpdateJson {
+                        client_id: "c1".to_string(),
+                        changes: changes::replace_diff(from, to),
+                    }],
+                )
+                .await;
+            format!("{:?}", pushed.map(|_| ()))
+        }
+
+        /// What a plain flush's write meets while it is held once its file
+        /// holds the published bytes and before the session takes them in.
+        #[derive(Clone, Copy, Debug)]
+        enum During {
+            /// Nothing: the head is still the written version.
+            Nothing,
+            /// A push of `Y`, appended to the intent's journal after its
+            /// frame.
+            Push,
+            /// A push of `Y`, then a rebase of the session's state, which
+            /// carries the intent in the record's field.
+            PushThenRebase,
+            /// The intent written by a rebase, its journal's creation having
+            /// failed, then a push of `Y` whose journal's creation fails too,
+            /// so its record step writes the record.
+            PushRecordStep,
+            /// The intent written by a rebase, its journal's creation having
+            /// failed, then a push of `Y` that creates the record's journal.
+            PushNewJournal,
+        }
+
+        /// A copy of a workspace and its store taken while a flush of
+        /// `helloX` (version 1) over `hello` is held once its file is
+        /// published, `during` having happened meanwhile.
+        async fn published_copy(name: &str, during: During) -> Fixture {
+            let fx = fixture(&[(name, "hello")]);
+            let (handle, _frames, session) = pushed(&fx, name, false).await;
+            let by_rebase = matches!(during, During::PushRecordStep | During::PushNewJournal);
+            let creation = by_rebase.then(|| fail_stage(&fx, Stage::Create, journal_name(name)));
+            let (held, gate) = HeldWrite::new();
+            session.test_hold_in_next_write(gate);
+            let flush = flushing(&session, &fx);
+            assert!(
+                held.entered(),
+                "{during:?}: the write is published and held"
+            );
+            if let Some((failing, failed)) = creation {
+                drop(failing);
+                assert_eq!(
+                    failed.load(Ordering::SeqCst),
+                    1,
+                    "{during:?}: the intent's journal was not created"
+                );
+            }
+            match during {
+                During::Nothing => {}
+                During::Push | During::PushNewJournal => {
+                    assert_eq!(append(&handle, &fx, 1, "Y").await, "Ok(())", "{during:?}");
+                }
+                During::PushThenRebase => {
+                    assert_eq!(append(&handle, &fx, 1, "Y").await, "Ok(())", "{during:?}");
+                    bounded(session.persist_record(&fx.workspace))
+                        .await
+                        .expect("the rebase is done");
+                }
+                During::PushRecordStep => {
+                    let (failing, failed) = fail_stage(&fx, Stage::Create, journal_name(name));
+                    assert_eq!(append(&handle, &fx, 1, "Y").await, "Ok(())", "{during:?}");
+                    drop(failing);
+                    assert_eq!(
+                        failed.load(Ordering::SeqCst),
+                        1,
+                        "{during:?}: the push's journal was not created"
+                    );
+                }
+            }
+            let copy = crashed_copy(&fx);
+            assert!(held.release_and_end(), "{during:?}: the write's job ended");
+            assert!(
+                bounded(flush).await.unwrap(),
+                "{during:?}: the flush wrote the file"
+            );
+            copy
+        }
+
+        /// A kill once a plain flush's file is published and before the
+        /// session took it in, with the head still at the written version,
+        /// moved by a push since, and moved with the intent carried in the
+        /// record's field (a rebase, a push's record step, a push's new
+        /// journal): at an attach and at an open, the copy serves the head
+        /// at its version, unwritten over the record's baseline, merges
+        /// nothing and is not conflicted, and its slot holds the intent,
+        /// maybe published. The file holding the head's bytes is not taken
+        /// as clean. The pair is as the copy held it, byte for byte, after
+        /// the load and after a flusher pass that finds the session due,
+        /// which captures nothing and writes no file, and its intent is still
+        /// the store's.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_kill_after_a_flushs_publication_loads_the_pair_over_the_published_file() {
+            let intent = journal::Intent::of(1, "helloX");
+            for (n, during) in [
+                During::Nothing,
+                During::Push,
+                During::PushThenRebase,
+                During::PushRecordStep,
+                During::PushNewJournal,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let name = format!("published-{n}.md");
+                let copy = published_copy(&name, during).await;
+                let (text, version) = match during {
+                    During::Nothing => ("helloX", 1),
+                    _ => ("helloXY", 2),
+                };
+                for open in [false, true] {
+                    let label = format!("{during:?}, open: {open}");
+                    let copy = crashed_copy(&copy);
+                    let before = pair_files(&copy, &name);
+                    let file_time = copy.workspace.stat(&name).unwrap().mtime_ns;
+                    let loaded = load(&copy, &name, open).await;
+                    let Some(loaded) = loaded else {
+                        panic!("{label}: the load built no session");
+                    };
+                    let at_load = (
+                        served(&loaded),
+                        held(&loaded.session),
+                        pair_files(&copy, &name) == before,
+                    );
+                    // Due: a pass over a session that held no intent would
+                    // capture its head and write the file.
+                    backdate_dirty(&loaded.session);
+                    pass(&copy).await;
+                    let after_pass = (
+                        pair_files(&copy, &name) == before,
+                        outstanding(&copy, &name),
+                        copy.workspace.read_text(&name).unwrap(),
+                        copy.workspace.stat(&name).unwrap().mtime_ns == file_time,
+                        served(&loaded).text,
+                        served(&loaded).dirty,
+                        held(&loaded.session).0.map(|held| held.note),
+                    );
+                    assert_eq!(
+                        (at_load, after_pass),
+                        (
+                            (
+                                Served {
+                                    text: text.to_string(),
+                                    version,
+                                    dirty: true,
+                                    conflicted: false,
+                                    baseline: "hello".to_string(),
+                                    merges: 0,
+                                    disk_updates: 0,
+                                },
+                                (
+                                    Some(Held {
+                                        intent: intent.clone(),
+                                        bytes: "helloX".to_string(),
+                                        overwrite: false,
+                                        over: Some("hello".to_string()),
+                                        note: IntentNote::MaybePublished,
+                                    }),
+                                    true
+                                ),
+                                true
+                            ),
+                            (
+                                true,
+                                Some(intent.clone()),
+                                "helloX".to_string(),
+                                true,
+                                text.to_string(),
+                                true,
+                                Some(IntentNote::MaybePublished)
+                            )
+                        ),
+                        "{label}: ((what the session serves, the intent its slot holds, the \
+                         pair as the copy held it) at the load, (the pair as the copy held it, \
+                         the store's intent, the file, its time kept, the text, dirty, the \
+                         note) after a pass that finds the session due)"
+                    );
+                }
+            }
+        }
+
+        /// From `a\nb\n`, a push to `a\nb\nc\n` (the record's own text),
+        /// then to `A\nb\n` and to `a\nB\n` (two batches of its journal,
+        /// each carrying the hash of its text), no flush: another program's
+        /// `A\nb\n` at the path merges to `A\nB\n`, as an outside edit,
+        /// though a batch of the journal names its hash. A file is chan's own
+        /// write by the pair's outstanding intent alone: the same bytes
+        /// published by chan's own flush of a push to `A\nb\n`, interrupted,
+        /// load `a\nB\n` unwritten at its version over `a\nb\n`, merging
+        /// nothing, the slot holding that flush's intent.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_outside_save_merges_where_chans_own_interrupted_flush_of_those_bytes_does_not()
+        {
+            let outside = "outside-save.md";
+            let fx = fixture(&[(outside, "a\nb\n")]);
+            let (handle, mut frames) = attach(&fx, outside, "w1", None).await;
+            assert_eq!(
+                replace(&handle, &fx, 0, "a\nb\n", "a\nb\nc\n").await,
+                "Ok(())"
+            );
+            assert_eq!(
+                replace(&handle, &fx, 1, "a\nb\nc\n", "A\nb\n").await,
+                "Ok(())"
+            );
+            assert_eq!(replace(&handle, &fx, 2, "A\nb\n", "a\nB\n").await, "Ok(())");
+            drain(&mut frames);
+            let copy = crashed_copy(&fx);
+            assert_eq!(
+                batch_hashes(&copy, outside),
+                vec![
+                    journal::Intent::of(2, "A\nb\n").sha256,
+                    journal::Intent::of(3, "a\nB\n").sha256
+                ],
+                "fixture: the journal's batches carry the hashes of the two later pushes"
+            );
+            std::fs::write(copy.root.path().join(outside), "A\nb\n").unwrap();
+            let loaded = load(&copy, outside, false)
+                .await
+                .expect("the pair attaches");
+            assert_eq!(
+                (served(&loaded), held(&loaded.session)),
+                (
+                    Served {
+                        text: "A\nB\n".to_string(),
+                        version: 4,
+                        dirty: true,
+                        conflicted: false,
+                        baseline: "A\nb\n".to_string(),
+                        merges: 1,
+                        disk_updates: 0,
+                    },
+                    (None, false)
+                ),
+                "another program's save: (what the session serves, the intent its slot holds)"
+            );
+
+            let own = "own-flush.md";
+            let fx = fixture(&[(own, "a\nb\n")]);
+            let (handle, mut frames) = attach(&fx, own, "w1", None).await;
+            assert_eq!(replace(&handle, &fx, 0, "a\nb\n", "A\nb\n").await, "Ok(())");
+            drain(&mut frames);
+            let session = Arc::clone(handle.session());
+            let (held_write, gate) = HeldWrite::new();
+            session.test_hold_in_next_write(gate);
+            let flush = flushing(&session, &fx);
+            assert!(held_write.entered(), "the write is published and held");
+            assert_eq!(replace(&handle, &fx, 1, "A\nb\n", "a\nB\n").await, "Ok(())");
+            let copy = crashed_copy(&fx);
+            assert!(held_write.release_and_end(), "the write's job ended");
+            assert!(bounded(flush).await.unwrap(), "the flush wrote the file");
+            let loaded = load(&copy, own, false).await.expect("the pair attaches");
+            assert_eq!(
+                (
+                    copy.workspace.read_text(own).unwrap(),
+                    served(&loaded),
+                    held(&loaded.session)
+                ),
+                (
+                    "A\nb\n".to_string(),
+                    Served {
+                        text: "a\nB\n".to_string(),
+                        version: 2,
+                        dirty: true,
+                        conflicted: false,
+                        baseline: "a\nb\n".to_string(),
+                        merges: 0,
+                        disk_updates: 0,
+                    },
+                    (
+                        Some(Held {
+                            intent: journal::Intent::of(1, "A\nb\n"),
+                            bytes: "A\nb\n".to_string(),
+                            overwrite: false,
+                            over: Some("a\nb\n".to_string()),
+                            note: IntentNote::MaybePublished,
+                        }),
+                        true
+                    )
+                ),
+                "chan's own interrupted flush: (the file, what the session serves, the intent \
+                 its slot holds)"
+            );
+        }
+
+        /// The same over a document past the length a batch carries the
+        /// hash of: a pair whose journal's batch names no hash, with its
+        /// record's intent for the published text, loads the head unwritten
+        /// over the baseline and merges nothing; with no intent, the same
+        /// file merges as an outside edit.
+        #[tokio::test]
+        async fn an_interrupted_flush_of_a_document_past_the_hashed_limit_is_known_by_its_intent() {
+            let filler = "x".repeat(journal::HASHED_TEXT_LIMIT + 10);
+            let base = format!("a\nb\n{filler}\n");
+            let published = format!("A\nb\n{filler}\n");
+            let head = format!("a\nB\n{filler}\n");
+            let merged = format!("A\nB\n{filler}\n");
+            for (name, intent) in [
+                ("past-the-limit-own.md", true),
+                ("past-the-limit-outside.md", false),
+            ] {
+                let fx = fixture(&[]);
+                std::fs::write(fx.root.path().join(name), &published).unwrap();
+                let budget = semantic_write_budget(Some(base.len() as u64));
+                let mut record = record_of(name, &published, &base, budget, RecoveryState::Dirty);
+                record.intent = intent.then(|| journal::Intent::of(1, &published));
+                let (journal, _) = journal_of(&record, &[head.as_str()]);
+                put_pair(&fx, &record, Some(&journal));
+                let loaded = load(&fx, name, false).await.expect("the pair attaches");
+                let served = served(&loaded);
+                let expected = if intent {
+                    (true, false, 2, true, false, true, 0, true)
+                } else {
+                    (false, true, 3, true, false, false, 1, false)
+                };
+                assert_eq!(
+                    (
+                        served.text == head,
+                        served.text == merged,
+                        served.version,
+                        served.dirty,
+                        served.conflicted,
+                        served.baseline == base,
+                        served.merges,
+                        held(&loaded.session).1,
+                    ),
+                    expected,
+                    "intent: {intent}: (the head, the merge, version, dirty, conflicted, over the \
+                     record's baseline, merges, an intent outstanding)"
+                );
+            }
+        }
+
+        /// A frame of a journal a test writes by hand.
+        #[derive(Clone, Copy, Debug)]
+        enum Frame {
+            Intent,
+            Cancel,
+        }
+
+        /// The pair's outstanding intent is the journal's last `intent` or
+        /// `cancel` frame, a `cancel` meaning none, else the record's field.
+        /// A record at version 1 holding `A\nb\n` over `a\nb\n`, a batch to
+        /// `a\nB\n` in its journal, and the file `A\nb\n`: where the intent
+        /// for `A\nb\n` stands (the record's field alone; an `intent` frame
+        /// alone) each loader serves `a\nB\n` unwritten at version 2 and
+        /// merges nothing; where a `cancel` withdraws it (after an `intent`
+        /// frame; after the record's field) the file merges as an outside
+        /// edit.
+        #[tokio::test]
+        async fn a_load_takes_the_journals_last_intent_or_cancel_else_the_records_field_as_outstanding(
+        ) {
+            let intent = journal::Intent::of(1, "A\nb\n");
+            for (shape, field, frames, stands) in [
+                ("field", true, &[][..], true),
+                ("frame", false, &[Frame::Intent][..], true),
+                (
+                    "frame-cancelled",
+                    false,
+                    &[Frame::Intent, Frame::Cancel][..],
+                    false,
+                ),
+                ("field-cancelled", true, &[Frame::Cancel][..], false),
+            ] {
+                for open in [false, true] {
+                    let name = format!("intent-{shape}-{open}.md");
+                    let label = format!("{shape}, open: {open}");
+                    let fx = fixture(&[(name.as_str(), "A\nb\n")]);
+                    let mut record = record_of(
+                        &name,
+                        "A\nb\n",
+                        "a\nb\n",
+                        TEXT_WRITE_LIMIT,
+                        RecoveryState::Dirty,
+                    );
+                    record.intent = field.then(|| intent.clone());
+                    let mut journal = journal::start(ID, 1).unwrap();
+                    for frame in frames {
+                        journal.extend(match frame {
+                            Frame::Intent => journal::intent_frame(&intent).unwrap(),
+                            Frame::Cancel => journal::cancel_frame(1).unwrap(),
+                        });
+                    }
+                    let update = UpdateJson {
+                        client_id: "c0".to_string(),
+                        changes: changes::replace_diff("A\nb\n", "a\nB\n"),
+                    };
+                    journal.extend(journal::batch_frame(1, &[update], "a\nB\n").unwrap());
+                    put_pair(&fx, &record, Some(&journal));
+                    let loaded = load(&fx, &name, open).await;
+                    let Some(loaded) = loaded else {
+                        panic!("{label}: the load built no session");
+                    };
+                    let expected = if stands {
+                        (
+                            Served {
+                                text: "a\nB\n".to_string(),
+                                version: 2,
+                                dirty: true,
+                                conflicted: false,
+                                baseline: "a\nb\n".to_string(),
+                                merges: 0,
+                                disk_updates: 0,
+                            },
+                            Some(intent.clone()),
+                        )
+                    } else {
+                        (
+                            Served {
+                                text: "A\nB\n".to_string(),
+                                version: 3,
+                                dirty: true,
+                                conflicted: false,
+                                baseline: "A\nb\n".to_string(),
+                                merges: 1,
+                                disk_updates: 0,
+                            },
+                            None,
+                        )
+                    };
+                    assert_eq!(
+                        (
+                            served(&loaded),
+                            held(&loaded.session).0.map(|held| held.intent)
+                        ),
+                        expected,
+                        "{label}: (what the session serves, the intent its slot holds)"
+                    );
+                }
+            }
+        }
+
+        /// A conflicted record over the target of its overwrite's intent,
+        /// the file holding the head's bytes: each loader builds the session
+        /// still conflicted over the side its record holds, at the head's
+        /// version, and its slot holds the intent as an overwrite's, maybe
+        /// published, captured over nothing. The pair is not touched by the
+        /// load or by a flusher pass that finds the session due, which writes
+        /// no file.
+        #[tokio::test]
+        async fn a_conflicted_record_over_its_target_loads_conflicted_over_its_recorded_side() {
+            let intent = journal::Intent::of(1, "one local\n");
+            for open in [false, true] {
+                let name = format!("conflict-over-target-{open}.md");
+                let fx = fixture(&[(name.as_str(), "one local\n")]);
+                let mut record = record_of(
+                    &name,
+                    "one local\n",
+                    "one\n",
+                    TEXT_WRITE_LIMIT,
+                    conflicted("one\n", "one disk\n", 1),
+                );
+                record.intent = Some(intent.clone());
+                put_pair(&fx, &record, None);
+                let before = pair_files(&fx, &name);
+                let loaded = load(&fx, &name, open).await;
+                let Some(loaded) = loaded else {
+                    panic!("open: {open}: the load built no session");
+                };
+                let conflict = match &loaded.session.lock_state().session_state {
+                    SessionState::Conflicted(conflict) => Some((
+                        conflict.id.clone(),
+                        conflict.disk_version,
+                        conflict.baseline_version,
+                        conflict.authority_version,
+                    )),
+                    _ => None,
+                };
+                assert_eq!(
+                    (served(&loaded), conflict, held(&loaded.session)),
+                    (
+                        Served {
+                            text: "one local\n".to_string(),
+                            version: 1,
+                            dirty: true,
+                            conflicted: true,
+                            baseline: "one\n".to_string(),
+                            merges: 0,
+                            disk_updates: 0,
+                        },
+                        Some((
+                            "doc-7".to_string(),
+                            content_hash("one disk\n"),
+                            content_hash("one\n"),
+                            1
+                        )),
+                        (
+                            Some(Held {
+                                intent: intent.clone(),
+                                bytes: "one local\n".to_string(),
+                                overwrite: true,
+                                over: None,
+                                note: IntentNote::MaybePublished,
+                            }),
+                            true
+                        )
+                    ),
+                    "open: {open}: (what the session serves, its conflict, the intent its slot \
+                     holds)"
+                );
+                let file_time = fx.workspace.stat(&name).unwrap().mtime_ns;
+                // Due at once, as a session whose flush is asked for.
+                loaded.session.lock_state().flush_now = true;
+                pass(&fx).await;
+                assert_eq!(
+                    (
+                        pair_files(&fx, &name) == before,
+                        outstanding(&fx, &name),
+                        fx.workspace.read_text(&name).unwrap(),
+                        fx.workspace.stat(&name).unwrap().mtime_ns == file_time,
+                        served(&loaded).conflicted,
+                    ),
+                    (
+                        true,
+                        Some(intent.clone()),
+                        "one local\n".to_string(),
+                        true,
+                        true
+                    ),
+                    "open: {open}: after a pass that finds the session due (the pair as it \
+                     was, the store's intent, the file, its time kept, conflicted)"
+                );
+            }
+        }
+
+        /// A file that is the record's baseline was never written by the
+        /// intent's flush: each loader serves the record's text unwritten
+        /// over it, as with no intent, the session holds no intent, and the
+        /// first record step drops the intent from the store, whether it
+        /// stood in the record's field or in a frame of its journal.
+        #[tokio::test]
+        async fn a_file_that_is_the_records_baseline_drops_the_intent() {
+            let intent = journal::Intent::of(1, "A\nb\n");
+            for in_frame in [false, true] {
+                for open in [false, true] {
+                    let name = format!("over-the-baseline-{in_frame}-{open}.md");
+                    let label = format!("in a frame: {in_frame}, open: {open}");
+                    let fx = fixture(&[(name.as_str(), "a\nb\n")]);
+                    let mut record = record_of(
+                        &name,
+                        "A\nb\n",
+                        "a\nb\n",
+                        TEXT_WRITE_LIMIT,
+                        RecoveryState::Dirty,
+                    );
+                    let journal = if in_frame {
+                        let mut journal = journal::start(ID, 1).unwrap();
+                        journal.extend(journal::intent_frame(&intent).unwrap());
+                        Some(journal)
+                    } else {
+                        record.intent = Some(intent.clone());
+                        None
+                    };
+                    put_pair(&fx, &record, journal.as_deref());
+                    let loaded = load(&fx, &name, open).await;
+                    let Some(loaded) = loaded else {
+                        panic!("{label}: the load built no session");
+                    };
+                    assert_eq!(
+                        (served(&loaded), held(&loaded.session)),
+                        (
+                            Served {
+                                text: "A\nb\n".to_string(),
+                                version: 1,
+                                dirty: true,
+                                conflicted: false,
+                                baseline: "a\nb\n".to_string(),
+                                merges: 0,
+                                disk_updates: 0,
+                            },
+                            (None, false)
+                        ),
+                        "{label}: (what the session serves, the intent its slot holds)"
+                    );
+                    bounded(loaded.session.persist_pending_recovery(&fx.workspace)).await;
+                    assert_eq!(
+                        (outstanding(&fx, &name), on_record(&fx, &name)),
+                        (None, Some(("A\nb\n".to_string(), "dirty"))),
+                        "{label}: after the first record step (the store's intent, its record)"
+                    );
+                }
+            }
+        }
+
+        /// A file that is neither the intent's target nor the record's
+        /// baseline is an outside edit: with an intent each loader enters
+        /// the conflict over it where the same pair with no intent merges,
+        /// the session holds no intent, and the first record step writes the
+        /// conflict's record with no intent.
+        #[tokio::test]
+        async fn a_file_that_is_neither_enters_the_conflict_where_it_would_merge() {
+            const BASE: &str = "alpha\nbeta\ngamma\n";
+            const HEAD: &str = "alpha local\nbeta\ngamma\n";
+            const DISK: &str = "alpha\nbeta\ngamma disk\n";
+            for with_intent in [true, false] {
+                for open in [false, true] {
+                    let name = format!("neither-{with_intent}-{open}.md");
+                    let label = format!("intent: {with_intent}, open: {open}");
+                    let fx = fixture(&[(name.as_str(), DISK)]);
+                    let mut record =
+                        record_of(&name, HEAD, BASE, TEXT_WRITE_LIMIT, RecoveryState::Dirty);
+                    record.intent = with_intent.then(|| journal::Intent::of(1, HEAD));
+                    put_pair(&fx, &record, None);
+                    let loaded = load(&fx, &name, open).await;
+                    let Some(loaded) = loaded else {
+                        panic!("{label}: the load built no session");
+                    };
+                    let disk_side = match &loaded.session.lock_state().session_state {
+                        SessionState::Conflicted(conflict) => Some(conflict.disk_version),
+                        _ => None,
+                    };
+                    let expected = if with_intent {
+                        Served {
+                            text: HEAD.to_string(),
+                            version: 1,
+                            dirty: true,
+                            conflicted: true,
+                            baseline: BASE.to_string(),
+                            merges: 0,
+                            disk_updates: 0,
+                        }
+                    } else {
+                        Served {
+                            text: "alpha local\nbeta\ngamma disk\n".to_string(),
+                            version: 2,
+                            dirty: true,
+                            conflicted: false,
+                            baseline: DISK.to_string(),
+                            merges: 1,
+                            disk_updates: 0,
+                        }
+                    };
+                    assert_eq!(
+                        (served(&loaded), held(&loaded.session), disk_side),
+                        (
+                            expected,
+                            (None, false),
+                            with_intent.then(|| content_hash(DISK))
+                        ),
+                        "{label}: (what the session serves, the intent its slot holds, the \
+                         conflict's disk side)"
+                    );
+                    if with_intent {
+                        bounded(loaded.session.persist_pending_recovery(&fx.workspace)).await;
+                        assert_eq!(
+                            (outstanding(&fx, &name), on_record(&fx, &name),),
+                            (None, Some((HEAD.to_string(), "conflicted"))),
+                            "{label}: after the first record step (the store's intent, its \
+                             record's text and its lifecycle)"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// A file whose text, its line ends folded, is the head's but whose
+        /// bytes are not the intent's is not the target: it settles as any
+        /// file holding the head's text does, clean, its pair removed, and
+        /// the session holds no intent.
+        #[tokio::test]
+        async fn a_file_that_folds_to_the_head_but_is_not_the_targets_bytes_is_not_the_target() {
+            let name = "other-line-ends.md";
+            let fx = fixture(&[]);
+            std::fs::write(fx.root.path().join(name), "a\r\nb\r\n").unwrap();
+            let mut record = record_of(
+                name,
+                "a\nb\n",
+                "a\n",
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            record.intent = Some(journal::Intent::of(1, "a\nb\n"));
+            put_pair(&fx, &record, None);
+            let loaded = load(&fx, name, false).await.expect("the pair attaches");
+            assert_eq!(
+                (
+                    served(&loaded),
+                    held(&loaded.session),
+                    pair_files(&fx, name)
+                ),
+                (
+                    Served {
+                        text: "a\nb\n".to_string(),
+                        version: 1,
+                        dirty: false,
+                        conflicted: false,
+                        baseline: "a\nb\n".to_string(),
+                        merges: 0,
+                        disk_updates: 0,
+                    },
+                    (None, false),
+                    (None, None)
+                ),
+                "(what the session serves, the intent its slot holds, the pair)"
+            );
+        }
+
+        /// A load never hands its session a slot that both holds an intent
+        /// and owes a look before its pair goes, which would never settle.
+        /// With the load's sync of the file failing, at an attach: over the
+        /// intent's target, the file holding the head's bytes, nothing is
+        /// synced or settled clean, and the slot holds the intent and owes
+        /// nothing; over the record's baseline the head stays unwritten and
+        /// nothing is owed; a file holding the head's text that is not the
+        /// intent's bytes, and the same file under a pair with no intent,
+        /// settle clean, and the failed sync leaves the removal owed with no
+        /// intent in the slot.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_load_hands_its_slot_an_intent_or_a_look_owed_never_both() {
+            const PATH: &str = "sub/a.md";
+            let mut met = Vec::new();
+            for (case, file, intent) in [
+                ("target", "a\nB\n", Some("a\nB\n")),
+                ("baseline", "a\nb\n", Some("A\nB\n")),
+                ("neither", "a\nB\n", Some("A\nb\n")),
+                ("no intent", "a\nB\n", None),
+            ] {
+                let fx = fixture(&[(PATH, file)]);
+                let mut record = record_of(
+                    PATH,
+                    "a\nB\n",
+                    "a\nb\n",
+                    TEXT_WRITE_LIMIT,
+                    RecoveryState::Dirty,
+                );
+                record.intent = intent.map(|bytes| journal::Intent::of(1, bytes));
+                put_pair(&fx, &record, None);
+                let (watching, events) = watch_syncs_and_removals(&fx, true);
+                let handle = bounded(fx.registry.attach(&fx.workspace, PATH, "w1", None))
+                    .await
+                    .expect("the pair attaches");
+                drop(watching);
+                let session = Arc::clone(handle.session());
+                let slot = session
+                    .record_slot
+                    .try_lock()
+                    .expect("no step holds the slot");
+                met.push((
+                    case,
+                    events.lock().unwrap().clone(),
+                    slot.intent.is_some(),
+                    (slot.look_owed, session.lock_state().look_owed),
+                ));
+            }
+            let synced = vec!["sync file".to_string()];
+            assert_eq!(
+                met,
+                vec![
+                    ("target", Vec::new(), true, (false, false)),
+                    ("baseline", Vec::new(), false, (false, false)),
+                    ("neither", synced.clone(), false, (true, true)),
+                    ("no intent", synced, false, (true, true)),
+                ],
+                "(the case, the load's syncs and removals, the slot holds an intent, the look \
+                 owed (slot, mirror))"
+            );
         }
     }
 
@@ -25931,7 +27081,12 @@ mod tests {
 
         /// What `handle`'s push of `text` at the end of its session's text,
         /// at `base`, answers, as its Debug form.
-        async fn append(handle: &DocAttachHandle, fx: &Fixture, base: u64, text: &str) -> String {
+        pub(super) async fn append(
+            handle: &DocAttachHandle,
+            fx: &Fixture,
+            base: u64,
+            text: &str,
+        ) -> String {
             let end = handle
                 .session()
                 .http_read_view()
@@ -25954,7 +27109,7 @@ mod tests {
         /// record step, and, with `journal`, a push of `Y` too, `helloXY` at
         /// version 2 in a journal of the slot's own. With the handle, its
         /// frames, drained.
-        async fn pushed(
+        pub(super) async fn pushed(
             fx: &Fixture,
             path: &str,
             journal: bool,
@@ -26048,7 +27203,10 @@ mod tests {
 
         /// `session`'s flush under its io lock, with no record step after
         /// it, on a task of the test's runtime.
-        fn flushing(session: &Arc<DocSession>, fx: &Fixture) -> tokio::task::JoinHandle<bool> {
+        pub(super) fn flushing(
+            session: &Arc<DocSession>,
+            fx: &Fixture,
+        ) -> tokio::task::JoinHandle<bool> {
             let (session, workspace) = (Arc::clone(session), Arc::clone(&fx.workspace));
             tokio::spawn(async move {
                 let io = session.lock_io().await;
