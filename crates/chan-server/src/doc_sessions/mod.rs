@@ -5415,7 +5415,10 @@ impl DocSession {
     ///   text the file now holds (an adoption of equal content, a dirty
     ///   session's merge equal to the disk) that invalidation rests on bytes
     ///   chan may not have written, so the read's look, the look that read
-    ///   them, is synced first ([`sync_read`]). An invalidation `NotDone`, or a
+    ///   them, is synced first ([`sync_read`]). So it is over a slot that owes
+    ///   a look ([`RecordSlot::look_owed`]), whatever the fold: the pair may
+    ///   be the only proven copy of the session's text, and goes only behind a
+    ///   synced look of its remover's own. An invalidation `NotDone`, or a
     ///   sync that fails, takes no change: the read is kept as a pending
     ///   observation ([`Self::observe_untaken`]) and the next reconcile plans
     ///   again.
@@ -5589,10 +5592,13 @@ impl DocSession {
         };
         if !held.slot.found_absent() {
             // The invalidation rests on the file's bytes where the session
-            // held text the file now holds: an adoption of equal content, a
-            // dirty session's merge equal to the disk. A clean session's fold
-            // lets go of nothing the file lacks.
-            let synced = if changes.is_none() || key.dirty {
+            // held text the file now holds (an adoption of equal content, a
+            // dirty session's merge equal to the disk), and wherever the slot
+            // owes a look: its pair may be the only proven copy of the
+            // session's text, and goes only behind a synced look of its
+            // remover's own. Any other clean session's fold lets go of
+            // nothing the file lacks.
+            let synced = if changes.is_none() || key.dirty || held.slot.look_owed {
                 sync_read(looked).await
             } else {
                 Ok(())
@@ -25060,6 +25066,59 @@ mod tests {
                          owed)"
                     );
                 }
+            }
+        }
+
+        /// A clean session's fold of a changed file over a pair owed a look
+        /// removes that pair only behind its own look, synced as read: the
+        /// tick hands the read it cannot take to the reconcile of the same
+        /// pass, and where the changed file's sync fails there the fold takes
+        /// nothing, the pair stays and its look is still owed. Where the sync
+        /// succeeds the file, its folder and the root are synced before the
+        /// record's removal is issued, and the session takes the file's text.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_clean_fold_over_a_pair_owed_a_look_syncs_the_file_it_read_first() {
+            for fails in [true, false] {
+                let fx = fixture(&[(PATH, "hello!")]);
+                let (_handle, session) = owed(&fx).await;
+                fx.external_write(PATH, "hello?");
+                let (watching, events) = watch_syncs_and_removals(&fx, fails);
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                let ticked = (pair_on_disk(&fx, PATH), state_of(&session));
+                bounded(fx.registry.reconcile_pending(&fx.workspace)).await;
+                drop(watching);
+                let after = (
+                    events.lock().unwrap().clone(),
+                    pair_on_disk(&fx, PATH),
+                    owes_a_look(&session),
+                    state_of(&session),
+                );
+                let expected = if fails {
+                    (
+                        vec!["sync file".to_string()],
+                        left_pair(),
+                        (true, true),
+                        ("hello!".to_string(), "clean, observing"),
+                    )
+                } else {
+                    (
+                        synced_then_removed(),
+                        (None, false),
+                        (false, false),
+                        ("hello?".to_string(), "clean"),
+                    )
+                };
+                assert_eq!(
+                    ticked,
+                    (left_pair(), ("hello!".to_string(), "clean, observing")),
+                    "fails {fails}: fixture: the tick kept the pair and the read pending"
+                );
+                assert_eq!(
+                    after, expected,
+                    "fails {fails}: (the pass's syncs and removals, the pair, the look owed, \
+                     the session)"
+                );
             }
         }
 
