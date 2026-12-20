@@ -22,8 +22,16 @@
 /// check settles it; a copy id the page lost while asleep is replaced, and
 /// the copy is written again under the new one.
 ///
-/// The tabs module registers itself as the host (`registerRecoveryHost`), so
-/// this module reads tabs without importing them.
+/// A close that goes without a tab's edits removes that lifetime's copies
+/// through `commitDiscard`, all of them or none, only while the close's
+/// controller holds the page frozen for it. The lifetimes it removed are
+/// fenced: no writer stores their copies again until the controller lifts
+/// the fence, since a write then would bring back text the person chose to
+/// lose.
+///
+/// The tabs module registers itself as the host (`registerRecoveryHost`),
+/// and the close controller its freeze (`registerCloseBarrier`), so this
+/// module reads both without importing them.
 
 import { flushSync, untrack } from "svelte";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
@@ -127,6 +135,47 @@ let host: RecoveryHost | null = null;
 
 export function registerRecoveryHost(next: RecoveryHost): void {
   host = next;
+}
+
+/// What the close controller answers for this one.
+export interface CloseBarrier {
+  /// The close operation the page is frozen for now, with the document it
+  /// names, or null while the page is not frozen.
+  frozenFor(): { operationId: string; documentId: string } | null;
+  /// Whether the close barrier covers the editors of `lifetime` now: every
+  /// lifetime for a window's or the host's close, the targets of a tab's or
+  /// a pane's.
+  covers(lifetime: string): boolean;
+}
+
+let closeBarrier: CloseBarrier | null = null;
+
+/// The close controller registers itself here (null: none). Without one the
+/// page is never frozen, so no discard commits.
+export function registerCloseBarrier(next: CloseBarrier | null): void {
+  closeBarrier = next;
+}
+
+// ---------------------------------------------------------------------------
+// The discard fence.
+
+/// The operation whose discard removed each lifetime's copies, by lifetime:
+/// a tab reopened under the same id is not fenced, and a copy id or
+/// generation the lifetime moves to leaves it fenced.
+const discardFence = new Map<string, string>();
+
+/// Whether `lifetime`'s copies were discarded by a close the page has not
+/// left: no writer stores them.
+export function isWriteFenced(lifetime: string): boolean {
+  return discardFence.has(lifetime);
+}
+
+/// Lifts the fences `operationId` set on `ids`; a fence another operation
+/// set stays. The caller stores every copy next (`storeAllCopiesNow`).
+export function clearDiscardFences(operationId: string, ids: readonly string[]): void {
+  for (const id of ids) {
+    if (discardFence.get(id) === operationId) discardFence.delete(id);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -528,11 +577,12 @@ function pruneSeenPreds(l: Lifetime): void {
 
 /// Removes every key `l` owns but its proved one and its last good one:
 /// protected keys of its held id under that hold, unprotected keys by their
-/// exact key. Nothing is removed while a doubt is armed. A removal that
+/// exact key. Nothing is removed while a doubt is armed, or while a discard
+/// fences the lifetime (its discard removed what it owned). A removal that
 /// fails stays owned and is tried again at the next write, a clean settle
 /// and the close.
 function removeSuperseded(l: Lifetime): void {
-  if (doubtArmed()) return;
+  if (doubtArmed() || isWriteFenced(l.id)) return;
   for (const [key, entry] of [...l.owned]) {
     if (key === l.proof?.key || key === l.lastGoodKey) continue;
     if (removeOwned(l, key, entry.value)) {
@@ -557,7 +607,7 @@ function removeOwned(l: Lifetime, key: string, value: string): boolean {
 
 /// The tab no longer needs a copy: its own keys go, never another's.
 function removeOwnCopy(l: Lifetime): void {
-  if (doubtArmed()) return;
+  if (doubtArmed() || isWriteFenced(l.id)) return;
   const proved = l.proof?.key;
   for (const [key, entry] of [...l.owned]) {
     if (removeOwned(l, key, entry.value)) {
@@ -614,11 +664,12 @@ export function noteInputHold(tabId: string, stillUncaptured: boolean): void {
   tick(tab.tabLifetimeId);
 }
 
-/// A write trigger (the debounce, a wake, a grant): a tab with uncaptured
-/// input is held again first. With `verify`, a proof counts only while
-/// storage still holds its bytes.
+/// A write trigger (the debounce, a wake, a grant, a re-key, the doubt's
+/// end, a storage event): a tab with uncaptured input is held again first.
+/// With `verify`, a proof counts only while storage still holds its bytes.
+/// A fenced lifetime is left alone.
 function writeTrigger(l: Lifetime, verify = false): void {
-  if (l.ended) return;
+  if (l.ended || isWriteFenced(l.id)) return;
   if (uncaptured.has(l.id)) holdLifetime(l);
   const tab = tabOf(l);
   if (!tab) return;
@@ -907,11 +958,13 @@ function startUntracked(): void {
 }
 
 /// Store the copy of `lifetime` now if it needs one and the stored one does
-/// not match, verifying the stored bytes; synchronous, no network.
+/// not match, verifying the stored bytes; synchronous, no network. A fenced
+/// lifetime stores nothing and answers its status as it stands.
 export function storeCopyNow(lifetime: string): CopyStatus {
   if (!lifetimes.has(lifetime)) startUntracked();
   const l = lifetimes.get(lifetime);
   if (!l) return NO_STATUS;
+  if (isWriteFenced(l.id)) return untrack(() => copyStatus(lifetime));
   if (uncaptured.has(l.id)) holdLifetime(l);
   const tab = tabOf(l);
   if (!tab) return NO_STATUS;
@@ -934,11 +987,13 @@ export interface StoreAllResult {
 }
 
 /// Stores every needed copy whose stored bytes do not prove the tab's text,
-/// and reports what is not kept.
+/// and reports what is not kept. A fenced lifetime is skipped: its copies
+/// were discarded on purpose, so none is missing.
 export function storeAllCopiesNow(): StoreAllResult {
   const failures: StoreAllResult["failures"] = [];
   startUntracked();
   for (const l of [...lifetimes.values()]) {
+    if (isWriteFenced(l.id)) continue;
     if (uncaptured.has(l.id)) holdLifetime(l);
     const tab = tabOf(l);
     if (!tab || !needsCopy(tab)) continue;
@@ -954,10 +1009,15 @@ export function storeAllCopiesNow(): StoreAllResult {
 
 /// The flush before a page may go: each mounted editor's hold (input read,
 /// nothing sent), Svelte's pending updates, then every copy stored. No
-/// await and no network.
+/// await and no network. A fenced lifetime's editor is not held: no copy
+/// of it is stored.
 export function flushEditsToRecovery(): StoreAllResult {
   const tabIds = host?.flushTabIds() ?? [];
-  for (const tabId of tabIds) noteInputHold(tabId, host!.holdEdits(tabId));
+  for (const tabId of tabIds) {
+    const tab = host!.tabById(tabId);
+    if (tab && isWriteFenced(tab.tabLifetimeId)) continue;
+    noteInputHold(tabId, host!.holdEdits(tabId));
+  }
   try {
     flushSync();
   } catch (error) {
@@ -967,16 +1027,156 @@ export function flushEditsToRecovery(): StoreAllResult {
 }
 
 /// The flush before a deliberate leave or a real unload: the hide flush,
-/// then each tab's last push, a throw caught per tab.
+/// then each tab's last push, a throw caught per tab. A tab whose edits a
+/// close discarded, or whose editors the close barrier covers, pushes
+/// nothing: the close decides what of it leaves.
 export function flushEditsBeforeLeave(): void {
   flushEditsToRecovery();
   for (const tabId of host?.flushTabIds() ?? []) {
+    const lifetime = host!.tabById(tabId)?.tabLifetimeId;
+    if (lifetime !== undefined && (isWriteFenced(lifetime) || closeBarrier?.covers(lifetime))) continue;
     try {
       host!.sendEdits(tabId);
     } catch (error) {
       console.error("[chan] recovery copies: a tab's last push before leaving failed", error);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// A close's discard.
+
+/// One lifetime a close may discard, read when the page freezes for it.
+export interface VerifiedTarget {
+  tabId: string;
+  tabLifetimeId: string;
+  localEditRevision: number;
+  /// The lifetime's copy id, or null while its lifetime has not started
+  /// here.
+  copyId: string | null;
+  /// The key its proof names now, or null.
+  storageKey: string | null;
+  /// The generation of its latest write.
+  revision: number;
+}
+
+export interface DiscardResult {
+  tabLifetimeId: string;
+  status: "success" | "failure";
+  error?: string;
+}
+
+export interface DiscardCommit {
+  aborted: "stale" | "in-doubt" | "not-frozen" | null;
+  results: DiscardResult[];
+}
+
+/// The file tab the layout holds for `lifetime` now, whether or not its
+/// lifetime has started here.
+function openTabOf(lifetime: string): FileTab | null {
+  return untrack(() => host?.openFileTabs() ?? []).find((t) => t.tabLifetimeId === lifetime) ?? null;
+}
+
+/// The lifetimes the latest `prepareDiscard` returned, with the operation it
+/// read them for. A commit removes no lifetime its own operation did not
+/// read, so targets read for an older close, or a lifetime a later read
+/// dropped, never go under this one's freeze.
+let preparedRead: { operationId: string; lifetimes: ReadonlySet<string> } | null = null;
+
+/// The targets of those `ids` whose tabs are open, read for `operationId`:
+/// only these can be committed under it, until the next read replaces them.
+/// It writes, removes and fences nothing.
+export function prepareDiscard(operationId: string, ids: readonly string[]): VerifiedTarget[] {
+  const out: VerifiedTarget[] = [];
+  for (const id of ids) {
+    const tab = openTabOf(id);
+    if (!tab) continue;
+    const l = lifetimes.get(id);
+    const proved = l !== undefined && untrack(() => provedCurrent(l, tab, false));
+    out.push({
+      tabId: tab.id,
+      tabLifetimeId: id,
+      localEditRevision: localEditRevision(id),
+      copyId: l?.copyId ?? null,
+      storageKey: proved ? l!.proof!.key : null,
+      revision: l?.gen ?? 0,
+    });
+  }
+  preparedRead = { operationId, lifetimes: new Set(out.map((t) => t.tabLifetimeId)) };
+  return out;
+}
+
+/// Removes every key `l` owns (its proved key, superseded keys left to
+/// remove, doubt keys), each read back gone, and forgets what it proved. A
+/// protected key of an id `l` no longer holds is not among them: it belongs
+/// to that id's holder. Returns why a key stayed, or null.
+function discardOwned(l: Lifetime): string | null {
+  try {
+    for (const [key, entry] of [...l.owned]) {
+      if (!removeOwned(l, key, entry.value)) return "not-removed";
+      l.owned.delete(key);
+      l.preds.delete(key);
+      if (l.proof?.key === key) l.proof = null;
+      if (l.lastGoodKey === key) l.lastGoodKey = null;
+    }
+    return null;
+  } finally {
+    tick(l.id);
+  }
+}
+
+/// Removes the copies of a close's targets, all of them or none. Nothing is
+/// touched unless the page is frozen for this operation and document
+/// (`"not-frozen"`), no doubt is armed (`"in-doubt"`), every target is one
+/// this operation's latest `prepareDiscard` returned, and since that read no
+/// person's edit landed on the page and every target's tab is still open
+/// (`"stale"`). A copy id or generation that moved without the person (a
+/// store, a re-key, a doubt copy) is no change: what goes is what each
+/// lifetime owns now. Every target is fenced before the first removal; a
+/// removal storage refuses lifts the fences and stores every copy again
+/// before returning, so the page leaves the call unfenced and protected.
+export function commitDiscard(
+  operationId: string,
+  documentId: string,
+  expectedDocumentEditRevision: number,
+  targets: readonly VerifiedTarget[],
+): DiscardCommit {
+  const frozen = closeBarrier?.frozenFor() ?? null;
+  if (frozen === null || frozen.operationId !== operationId || frozen.documentId !== documentId) {
+    return { aborted: "not-frozen", results: [] };
+  }
+  if (doubtArmed()) return { aborted: "in-doubt", results: [] };
+  if (pageEditRevision !== expectedDocumentEditRevision) return { aborted: "stale", results: [] };
+  const read = preparedRead?.operationId === operationId ? preparedRead.lifetimes : null;
+  if (targets.some((t) => !read?.has(t.tabLifetimeId))) return { aborted: "stale", results: [] };
+  for (const t of targets) {
+    if (!openTabOf(t.tabLifetimeId) || localEditRevision(t.tabLifetimeId) !== t.localEditRevision) {
+      return { aborted: "stale", results: [] };
+    }
+  }
+  for (const t of targets) discardFence.set(t.tabLifetimeId, operationId);
+  const results: DiscardResult[] = [];
+  let failed = false;
+  for (const t of targets) {
+    // Past a failure nothing more is removed: every copy is stored again.
+    if (failed) {
+      results.push({ tabLifetimeId: t.tabLifetimeId, status: "failure", error: "not-attempted" });
+      continue;
+    }
+    const l = lifetimes.get(t.tabLifetimeId);
+    const error = l ? discardOwned(l) : null;
+    if (error === null) {
+      results.push({ tabLifetimeId: t.tabLifetimeId, status: "success" });
+    } else {
+      failed = true;
+      results.push({ tabLifetimeId: t.tabLifetimeId, status: "failure", error });
+    }
+  }
+  if (failed) {
+    clearDiscardFences(operationId, targets.map((t) => t.tabLifetimeId));
+    storeAllCopiesNow();
+  }
+  return { aborted: null, results };
 }
 
 // ---------------------------------------------------------------------------
