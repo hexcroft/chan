@@ -32,6 +32,7 @@ import {
 } from "./find";
 import {
   cmDrainInput,
+  cmInputDeferred,
   cmInputPending,
   fallbackCounting,
   newInputWatch,
@@ -292,7 +293,7 @@ export function frozenEditFilter(frozen: () => boolean, blocked: () => void): Ex
 /// ends it saw, and the frames counted since, which close the timed window
 /// that stands in for a CodeMirror internal the reading cannot find.
 export interface ViewInputWatch {
-  /// Watch the view's own flushes until this editor unmounts.
+  /// Watch the view consume input until this editor unmounts.
   bind(view: EditorView, frozen: () => boolean): void;
   /// An edit refused since the close captured this view.
   readonly blocked: boolean;
@@ -346,13 +347,15 @@ export function createViewInputWatch(): ViewInputWatch {
     },
     note,
     drain(view, frozen) {
-      // A read-only view can consume DOM mutations before they reach the
-      // filter. Remember them across reconfigures until the close lets go.
+      // The observer classifies DOM records during the drain. Keep the
+      // deferred signals it can clear and any input it could not read.
       if (!frozen) blocked = false;
-      else if (cmInputPending(view, watch, Date.now())) blocked = true;
+      else if (cmInputDeferred(view, watch, Date.now())) blocked = true;
       cmDrainInput(view);
       note(view);
-      return blocked || cmInputPending(view, watch, Date.now());
+      const pending = blocked || cmInputPending(view, watch, Date.now());
+      if (frozen && pending) blocked = true;
+      return pending;
     },
     stop() {
       unbind?.();

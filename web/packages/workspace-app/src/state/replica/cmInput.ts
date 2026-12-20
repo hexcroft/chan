@@ -72,27 +72,28 @@ export function fallbackCounting(view: EditorView, watch: InputWatch): boolean {
 /// the last end is open: until `noteFrame` has counted two frames and 50 ms
 /// have passed. It reads the watch and never changes it.
 export function cmInputPending(view: EditorView, watch: InputWatch, now: number): boolean {
-  return pendingInput(view, watch, now, false);
+  const cm = internals(view);
+  return deferred(cm, watch, now) || unreadRecords(view, cm.observer, cm.input);
 }
 
-function pendingInput(view: EditorView, watch: InputWatch, now: number, flushing: boolean): boolean {
-  const { observer, input, found } = internals(view);
-  const windowOpen = Object.values(found).includes(false) && fallbackOpen(watch, now);
-  if (
+/// The signals a drain can clear without reading any mutation records.
+export function cmInputDeferred(view: EditorView, watch: InputWatch, now: number): boolean {
+  return deferred(internals(view), watch, now);
+}
+
+function deferred({ observer, input, found }: ReturnType<typeof internals>, watch: InputWatch, now: number): boolean {
+  return (
     (typeof observer.delayedFlush === "number" && observer.delayedFlush >= 0) ||
     Boolean(observer.delayedAndroidKey) ||
     (typeof observer.flushingAndroidKey === "number" && observer.flushingAndroidKey >= 0) ||
-    Boolean(input.pendingIOSKey)
-  ) {
-    return true;
-  }
-  if (unreadRecords(view, observer, input, flushing)) return true;
-  return windowOpen;
+    Boolean(input.pendingIOSKey) ||
+    (Object.values(found).includes(false) && fallbackOpen(watch, now))
+  );
 }
 
-/// A read-only view can consume a DOM change without dispatching a
-/// transaction. Catch it before CodeMirror reads the records, even when
-/// the browser itself triggers the flush. A selection alone is harmless.
+/// Both a browser flush and a view update consume records, even when
+/// read-only mode prevents a transaction. Only CodeMirror's content range
+/// counts as input: rendering a widget or changing attributes has none.
 export function watchFrozenInput(
   view: EditorView,
   watch: InputWatch,
@@ -100,19 +101,41 @@ export function watchFrozenInput(
   block: () => void,
 ): () => void {
   const { observer } = internals(view);
-  const flush = observer.flush;
-  if (typeof flush !== "function") return () => {};
-  const own = Object.hasOwn(observer, "flush");
-  const wrapped = function (this: unknown, ...args: unknown[]) {
-    if (frozen() && pendingInput(view, watch, Date.now(), true)) block();
+  const undo: (() => void)[] = [];
+  type Method = (this: unknown, ...args: unknown[]) => unknown;
+  function wrap(name: string, build: (original: Method) => Method): boolean {
+    const original = observer[name];
+    if (typeof original !== "function") return false;
+    const own = Object.hasOwn(observer, name);
+    const wrapped = build(original as Method);
+    if (!Reflect.set(observer, name, wrapped)) return false;
+    undo.push(() => {
+      if (observer[name] !== wrapped) return;
+      if (own) observer[name] = original;
+      else delete observer[name];
+    });
+    return true;
+  }
+  const watchingRecords = wrap("processRecords", (process) => function (...args) {
+    const result = process.apply(this, args);
+    const from = fields(result).from;
+    if (typeof from === "number" && from > -1 && frozen()) block();
+    return result;
+  });
+  wrap("clearDelayedAndroidKey", (clear) => function (...args) {
+    if (observer.delayedAndroidKey && frozen()) block();
+    return clear.apply(this, args);
+  });
+  wrap("flush", (flush) => function (...args) {
+    if (frozen()) {
+      // Never schedule a frame from inside flush: that defers this very read.
+      const take = observer.pendingRecords;
+      if (cmInputDeferred(view, watch, Date.now()) ||
+        (!watchingRecords && typeof take === "function" && take.call(observer)?.length)) block();
+    }
     return flush.apply(this, args);
-  };
-  if (!Reflect.set(observer, "flush", wrapped)) return () => {};
-  return () => {
-    if (observer.flush !== wrapped) return;
-    if (own) observer.flush = flush;
-    else delete observer.flush;
-  };
+  });
+  return () => { for (const restore of undo) restore(); };
 }
 
 /// Makes the view read, now, every DOM mutation it has not read and any
@@ -127,7 +150,8 @@ export function watchFrozenInput(
 /// is one CodeMirror would force, the key is dispatched to the content DOM.
 export function cmDrainInput(view: EditorView): void {
   const { observer, input, found, drain } = internals(view);
-  const ready = found.delayedFlush && found.delayedAndroidKey && found.pendingRecords && !Object.values(drain).includes(false);
+  const ready = found.delayedFlush && found.delayedAndroidKey && found.pendingRecords &&
+    found.processRecords && found.readMutation && found.clearDelayedAndroidKey && !Object.values(drain).includes(false);
   if (!ready) return;
   const loose = view as unknown as Fields;
   if (loose.destroyed !== false || loose.updateState !== 0) return;
@@ -166,6 +190,9 @@ function internals(view: EditorView): { observer: Fields; input: Fields; found: 
       delayedAndroidKey: typeof observer.delayedAndroidKey === "object",
       flushingAndroidKey: typeof observer.flushingAndroidKey === "number",
       pendingRecords: typeof observer.pendingRecords === "function",
+      processRecords: typeof observer.processRecords === "function",
+      readMutation: typeof observer.readMutation === "function",
+      clearDelayedAndroidKey: typeof observer.clearDelayedAndroidKey === "function",
       flushSoon: typeof observer.flushSoon === "function",
       // undefined at rest, so only its presence tells it exists.
       pendingIOSKey: "pendingIOSKey" in input,
@@ -174,7 +201,6 @@ function internals(view: EditorView): { observer: Fields; input: Fields; found: 
     drain: {
       flush: typeof observer.flush === "function",
       forceFlush: typeof observer.forceFlush === "function",
-      clearDelayedAndroidKey: typeof observer.clearDelayedAndroidKey === "function",
       lastKeyCode: typeof input.lastKeyCode === "number",
       lastKeyTime: typeof input.lastKeyTime === "number",
       destroyed: typeof loose.destroyed === "boolean",
@@ -214,14 +240,21 @@ function dispatchKey(target: HTMLElement, key: string, keyCode: number): void {
 /// are checked again in a microtask queued after the end's, and a frame
 /// flush is scheduled then if they still wait and nothing else will read
 /// them.
-function unreadRecords(view: EditorView, observer: Fields, input: Fields, flushing: boolean): boolean {
+function unreadRecords(view: EditorView, observer: Fields, input: Fields): boolean {
   const take = observer.pendingRecords;
   if (typeof take !== "function") return false;
   const records: unknown = take.call(observer);
   if (!Array.isArray(records) || records.length === 0) return false;
-  // Scheduling a frame inside flush would make that very flush defer
-  // the same records again, indefinitely.
-  if (flushing) return true;
+  // A close can check before the observer callback. readMutation marks
+  // affected tiles dirty but leaves the queue intact. Let CodeMirror retire
+  // a purely decorative batch now, without scheduling a frame that would
+  // itself count as deferred input. Leave every actual edit in the queue.
+  const { readMutation, processRecords } = observer;
+  if (typeof readMutation === "function" && typeof processRecords === "function" &&
+    records.every((record) => readMutation.call(observer, record) === null)) {
+    processRecords.call(observer);
+    return false;
+  }
   const flushSoon = observer.flushSoon;
   if (typeof flushSoon !== "function") return true;
   if (!input.compositionPendingChange) {

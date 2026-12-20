@@ -11,6 +11,7 @@ import {
   newInputWatch,
   noteComposing,
   noteFrame,
+  watchFrozenInput,
   type InputWatch,
 } from "./cmInput";
 
@@ -90,6 +91,8 @@ const ALL_FOUND = {
   delayedAndroidKey: true,
   flushingAndroidKey: true,
   pendingRecords: true,
+  processRecords: true,
+  readMutation: true,
   flushSoon: true,
   pendingIOSKey: true,
   compositionPendingChange: true,
@@ -113,6 +116,8 @@ describe("CodeMirror internals on the locked package", () => {
     expect(observer.delayedAndroidKey).toBeNull();
     expect(observer.flushingAndroidKey).toBe(-1);
     expect(typeof observer.pendingRecords).toBe("function");
+    expect(typeof observer.processRecords).toBe("function");
+    expect(typeof observer.readMutation).toBe("function");
     expect(typeof observer.flushSoon).toBe("function");
     expect("pendingIOSKey" in input).toBe(true);
     expect(input.pendingIOSKey).toBeUndefined();
@@ -127,6 +132,75 @@ describe("CodeMirror internals on the locked package", () => {
     expect(loose.destroyed).toBe(false);
     expect(loose.updateState).toBe(0);
   });
+});
+
+describe("watchFrozenInput", () => {
+  test("restores inherited and own methods and leaves a later replacement in place", () => {
+    const view = mount();
+    const observer = observerOf(view);
+    const process = observer.processRecords;
+    const clear = observer.clearDelayedAndroidKey;
+    observer.clearDelayedAndroidKey = clear;
+    const stop = watchFrozenInput(view, newInputWatch(), () => true, vi.fn());
+    expect(observer.processRecords).not.toBe(process);
+    expect(observer.clearDelayedAndroidKey).not.toBe(clear);
+    const replacement = vi.fn();
+    observer.flush = replacement;
+    stop();
+    expect(observer.processRecords).toBe(process);
+    expect(Object.hasOwn(observer, "processRecords")).toBe(false);
+    expect(observer.clearDelayedAndroidKey).toBe(clear);
+    expect(Object.hasOwn(observer, "clearDelayedAndroidKey")).toBe(true);
+    expect(observer.flush).toBe(replacement);
+    delete observer.flush;
+  });
+
+  test("a frozen flush remembers a pending iOS key even without a content range", () => {
+    const view = mount();
+    const block = vi.fn();
+    const stop = watchFrozenInput(view, newInputWatch(), () => true, block);
+    inputOf(view).pendingIOSKey = { key: "Enter", keyCode: 13, mods: 0 };
+    (observerOf(view) as unknown as { flush(): void }).flush();
+    stop();
+    expect(block).toHaveBeenCalled();
+  });
+
+  test("a frozen flush falls back to unread records when the record processor is missing", () => {
+    const view = mount();
+    const observer = observerOf(view);
+    const block = vi.fn();
+    // An observer with its own flush implementation and no processRecords.
+    observer.processRecords = undefined;
+    observer.flush = vi.fn(() => false);
+    const stop = watchFrozenInput(view, newInputWatch(), () => true, block);
+    try {
+      typeIntoDom(view, "X");
+      expect((observer as unknown as { flush(): boolean }).flush()).toBe(false);
+      expect(block).toHaveBeenCalled();
+      expect(observer.delayedFlush).toBe(-1);
+    } finally {
+      stop();
+      delete observer.flush;
+      delete observer.processRecords;
+    }
+  });
+
+  test.each(["processRecords", "clearDelayedAndroidKey", "readMutation"])(
+    "a missing %s opens the composition fallback window",
+    (name) => {
+      const view = mount();
+      const observer = observerOf(view);
+      observer[name] = undefined;
+      try {
+        const watch = newInputWatch();
+        endComposition(view, watch, 1000);
+        expect(cmInputPending(view, watch, 1001)).toBe(true);
+        expect(fallbackCounting(view, watch)).toBe(true);
+      } finally {
+        delete observer[name];
+      }
+    },
+  );
 });
 
 describe("noteComposing", () => {
@@ -156,6 +230,17 @@ describe("noteComposing", () => {
 });
 
 describe("cmInputPending", () => {
+  test("an attribute and text in the same batch leave the edit unread until the next frame", async () => {
+    const view = mount();
+    const line = view.contentDOM.querySelector(".cm-line")!;
+    line.setAttribute("data-loading", "1");
+    typeIntoDom(view, "X");
+    expect(cmInputPending(view, newInputWatch(), 0)).toBe(true);
+    expect({ shown: line.textContent, doc: view.state.doc.toString() }).toEqual({ shown: "abcX", doc: "abc" });
+    await nextFrame();
+    expect(view.state.doc.toString()).toBe("abcX");
+  });
+
   test("a fresh idle view holds nothing, and a composition end opens no timed window", () => {
     const view = mount();
     const watch = newInputWatch();
@@ -265,6 +350,25 @@ describe("cmInputPending", () => {
 });
 
 describe("cmDrainInput", () => {
+  test.each(["processRecords", "readMutation"])("leaves unread edits alone without %s", (name) => {
+    const view = mount();
+    const observer = observerOf(view);
+    const flush = vi.fn();
+    observer.forceFlush = flush;
+    typeIntoDom(view, "X");
+    observer[name] = undefined;
+    try {
+      cmDrainInput(view);
+      expect(flush).not.toHaveBeenCalled();
+      expect(view.state.doc.toString()).toBe("abc");
+    } finally {
+      delete observer[name];
+      delete observer.forceFlush;
+    }
+    cmDrainInput(view);
+    expect(view.state.doc.toString()).toBe("abcX");
+  });
+
   test("reads unread DOM input into the state at once", () => {
     const view = mount("abc");
     typeIntoDom(view, "X");
@@ -380,6 +484,8 @@ describe("cmInputPending with internals missing", () => {
         delayedAndroidKey: false,
         flushingAndroidKey: false,
         pendingRecords: false,
+        processRecords: false,
+        readMutation: false,
         flushSoon: false,
         flush: false,
         forceFlush: false,

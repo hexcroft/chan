@@ -498,6 +498,7 @@
   }
   export function toggleCodeBlocksInEditor(): boolean {
     if (!view) return false;
+    drainInput();
     return toggleCodeBlocks(view);
   }
   export function isActive(name: string): boolean {
@@ -594,8 +595,8 @@
   /// of what came back.
   export function focusEnd(): void {
     if (!view) return;
-    const end = view.state.doc.length;
-    focusAt(end);
+    dispatchAfterInput(view, drainInput, (doc) => ({ selection: { anchor: doc.length } }));
+    view.focus();
   }
 
   /// Place caret at a specific document offset and focus.

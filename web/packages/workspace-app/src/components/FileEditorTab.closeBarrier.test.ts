@@ -13,6 +13,7 @@
 // barrier leaves the close's later check standing; where the editor cannot
 // tell whether it holds input, it counts as not read.
 
+import { ChangeSet } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { flushSync, mount, tick, unmount } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -54,8 +55,13 @@ import FileEditorTab from "./FileEditorTab.svelte";
 import { fileTab } from "../__tests__/tabs";
 import { boardPropsFromRender, excalidrawBoard } from "../__tests__/excalidrawLibrary";
 import { installRecovery } from "../__tests__/recoveryStorage";
+import { setSocketFactory } from "../api/transport";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
+import { demoSocketFactory } from "../demo/socket";
 import { trackTimers, type TimerTrack } from "../demo/timers";
+import { peersIn } from "../editor/collab/remoteCursors";
+import { pointerHold } from "../editor/decorations/selection";
+import { forgetLinkKinds, kindResolvedEffect } from "../editor/widgets/wikilink";
 import { closeBarrierOp, isLifetimeFrozen, lowerCloseBarrier, raiseCloseBarrier } from "../state/closeBarrier.svelte";
 import {
   beginLocalClose,
@@ -65,6 +71,7 @@ import {
   recordLocalConsent,
   resetClosePreflightForTests,
 } from "../state/closePreflight.svelte";
+import { resetDocSyncForTests } from "../state/docSync.svelte";
 import { bufferKey } from "../state/editorBuffer";
 import { copyStatus, flushEditsToRecovery, inputUncaptured, storeCopyNow } from "../state/recoveryCopies.svelte";
 import { refreshWorkspace } from "../state/store.svelte";
@@ -106,6 +113,7 @@ afterEach(async () => {
   stopRecovery();
   stopRecovery = () => {};
   clearRecentlyClosedTabsForTest();
+  resetDocSyncForTests();
   uninstallDemoWorkspace();
   timers.release();
   localStorage.clear();
@@ -311,17 +319,166 @@ describe.each(["source", "wysiwyg"] as const)("a %s tab a close holds frozen who
   });
 });
 
-describe.each(["source", "wysiwyg"] as const)("a close's later check of a frozen %s tab with no intervening recovery flush", (mode) => {
-  async function checkedEditor() {
-    stopRecovery = installRecovery();
-    const [{ tab, target, pane }] = await host(fileTab({ id: "checked-tab", path: PATH, mode, content: "hello", saved: "hello" }));
-    const close = beginLocalClose([tab.tabLifetimeId], [pane])!;
-    recordLocalConsent(close, (await drainLocalClose(close))!);
-    expect(checkLocalClose(close, { needStored: false }).kind).toBe("ok");
-    await settle(1);
-    expect(isLifetimeFrozen(tab.tabLifetimeId)).toBe(true);
-    return { tab, view: editorView(target), close };
+const textModes = ["source", "wysiwyg"] as const;
+type TextMode = (typeof textModes)[number];
+
+async function frozenEditor(mode: TextMode, content = "hello", attach?: () => void) {
+  stopRecovery = installRecovery();
+  const [{ tab, target, pane }] = await host(fileTab({ id: "checked-tab", path: PATH, mode, content, saved: content }));
+  if (attach) {
+    attach();
+    await settle(2);
+    expect(tab.doc?.state).toBe("attached");
   }
+  const close = beginLocalClose([tab.tabLifetimeId], [pane])!;
+  recordLocalConsent(close, (await drainLocalClose(close))!);
+  expect(checkLocalClose(close, { needStored: false }).kind).toBe("ok");
+  await settle(1);
+  expect(isLifetimeFrozen(tab.tabLifetimeId)).toBe(true);
+  const view = editorView(target);
+  expect(view.state.readOnly).toBe(true);
+  expect(tabInputPending(tab.id)).toBe(false);
+  function recheck() {
+    const pending = tabInputPending(tab.id);
+    const held = holdTabEdits(tab.id);
+    const later = checkLocalClose(close, { needStored: false }).kind;
+    finishLocalClose(close, "restored");
+    return { pending, held, later };
+  }
+  return { tab, view, close, recheck };
+}
+
+/// The demo socket opens on its own. Deliver the attach and peer frames to
+/// the session so the editor takes the same transactions as a live tab.
+async function frozenWithPeer(mode: TextMode) {
+  localStorage.setItem("chan.docsync", "1");
+  let doc!: WebSocket;
+  setSocketFactory((url) => {
+    const socket = demoSocketFactory(url);
+    if (url.includes("/api/doc/ws")) doc = socket;
+    return socket;
+  });
+  const frame = (data: unknown) => doc.onmessage!(new MessageEvent("message", { data: JSON.stringify(data) }));
+  const editor = await frozenEditor(mode, "hello", () => {
+    frame({ type: "hello" });
+    frame({ type: "snapshot", path: PATH, version: 0, doc: "hello", dirty: false, mtime_ns: "1000000000", size: 5, cursors: [] });
+  });
+  function edit() {
+    const changes = ChangeSet.of({ from: 5, insert: "!" }, 5).toJSON();
+    frame({ type: "updates", version: 0, updates: [{ clientID: "peer", changes }] });
+  }
+  return { ...editor, frame, edit };
+}
+
+describe("a close's later check after a frozen editor update", () => {
+  test.each(textModes)("stops after blur updates a %s view with unread DOM input", async (mode) => {
+    const { view, recheck } = await frozenEditor(mode);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      view.focus();
+      vi.advanceTimersByTime(15);
+      expect(view.hasFocus).toBe(true);
+      const update = vi.spyOn(view, "update");
+      view.contentDOM.blur();
+      typeIntoDom(view, "X");
+      // Run the blur timer before the browser delivers the mutation.
+      vi.advanceTimersByTime(15);
+      expect(update).toHaveBeenCalledWith([]);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(view.state.doc.toString()).toBe("hello");
+    expect(recheck()).toEqual({ pending: true, held: true, later: "input" });
+  });
+
+  test("stops after a primary mousedown starts a Wysiwyg pointer hold over unread DOM input", async () => {
+    const { view, recheck } = await frozenEditor("wysiwyg");
+    // jsdom has no layout. A click past the line ends at its last character.
+    vi.spyOn(view, "posAtCoords").mockImplementation(((_coords: unknown, precise = true) =>
+      precise ? null : 5) as EditorView["posAtCoords"]);
+    typeIntoDom(view, "X");
+    view.contentDOM.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+    expect(view.state.field(pointerHold)).not.toBeNull();
+    expect(view.state.doc.toString()).toBe("hello");
+    expect(recheck()).toEqual({ pending: true, held: true, later: "input" });
+  });
+
+  test.each(textModes)("stops after a peer cursor reaches a %s view with unread DOM input", async (mode) => {
+    const { view, frame, recheck } = await frozenWithPeer(mode);
+    typeIntoDom(view, "X");
+    frame({ type: "cursor", id: 7, w: "peer", anchor: 1, head: 3, version: 0 });
+    expect(peersIn(view.state).get(7)).toMatchObject({ anchor: 1, head: 3 });
+    expect(view.state.doc.toString()).toBe("hello");
+    expect(recheck()).toEqual({ pending: true, held: true, later: "input" });
+  });
+
+  test.each(textModes)("stops after a peer edit reaches a %s view with unread DOM input", async (mode) => {
+    const { view, edit, recheck } = await frozenWithPeer(mode);
+    typeIntoDom(view, "X");
+    edit();
+    expect(view.state.doc.toString()).toBe("hello!");
+    expect(recheck()).toEqual({ pending: true, held: true, later: "input" });
+  });
+
+  test("stops after a wikilink repaint clears a delayed Android key in Wysiwyg", async () => {
+    const { view, recheck } = await frozenEditor("wysiwyg");
+    const observer = (view as unknown as { observer: { delayAndroidKey(key: string, code: number): void; delayedAndroidKey: unknown } }).observer;
+    const update = vi.spyOn(view, "update");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      observer.delayAndroidKey("Enter", 13);
+      expect(observer.delayedAndroidKey).toMatchObject({ key: "Enter" });
+      forgetLinkKinds();
+      vi.advanceTimersByTime(0);
+      expect(update.mock.calls[0]?.[0].some((tr) => tr.effects.some((e) => e.is(kindResolvedEffect)))).toBe(true);
+      expect(observer.delayedAndroidKey).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(recheck()).toEqual({ pending: true, held: true, later: "input" });
+  });
+
+  test("stays clear after a mounted Wysiwyg wikilink pill changes class", async () => {
+    const { view, recheck } = await frozenEditor("wysiwyg", "hello [[target]]");
+    const pill = view.contentDOM.querySelector(".cm-md-wiki-pill")!;
+    pill.classList.add("cm-md-loaded");
+    await settle(2);
+    expect(recheck()).toEqual({ pending: false, held: false, later: "ok" });
+  });
+
+  test.each(textModes)("stays clear after a %s line attribute changes", async (mode) => {
+    const { view, recheck } = await frozenEditor(mode);
+    view.contentDOM.querySelector(".cm-line")!.setAttribute("data-loaded", "true");
+    await settle(2);
+    expect(recheck()).toEqual({ pending: false, held: false, later: "ok" });
+  });
+
+  test.each(textModes)("stays clear before the observer reads a %s line attribute change", async (mode) => {
+    const { view, recheck } = await frozenEditor(mode);
+    view.contentDOM.querySelector(".cm-line")!.setAttribute("data-loaded", "true");
+    expect(recheck()).toEqual({ pending: false, held: false, later: "ok" });
+  });
+
+  test.each(textModes)("stays clear after a peer edit reaches a clean %s view", async (mode) => {
+    const { tab, view, edit, recheck } = await frozenWithPeer(mode);
+    edit();
+    await settle(2);
+    expect({ doc: view.state.doc.toString(), text: tab.content, saved: tab.saved }).toEqual({ doc: "hello!", text: "hello!", saved: "hello!" });
+    expect(recheck()).toEqual({ pending: false, held: false, later: "ok" });
+  });
+
+  test.each(textModes)("stays clear when a peer edit repaints a clean %s line", async (mode) => {
+    const { view, edit, recheck } = await frozenWithPeer(mode);
+    edit();
+    expect(view.state.doc.toString()).toBe("hello!");
+    view.contentDOM.querySelector(".cm-line")!.setAttribute("data-loaded", "true");
+    await settle(2);
+    expect(recheck()).toEqual({ pending: false, held: false, later: "ok" });
+  });
+});
+
+describe.each(textModes)("a close's later check of a frozen %s tab with no intervening recovery flush", (mode) => {
+  const checkedEditor = () => frozenEditor(mode);
 
   test("stops on newly pending DOM input without reading it", async () => {
     const { tab, view, close } = await checkedEditor();

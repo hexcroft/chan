@@ -234,7 +234,8 @@
   /// Place the caret at the end of the document and focus.
   export function focusEnd(): void {
     if (!view) return;
-    focusAt(view.state.doc.length);
+    dispatchAfterInput(view, drainInput, (doc) => ({ selection: { anchor: doc.length } }));
+    view.focus();
   }
 
   /// Imperatively re-place the caret at a doc-offset range, scrolling it
@@ -299,6 +300,7 @@
 
   export function toggleCodeBlocksInEditor(): boolean {
     if (!view) return false;
+    drainInput();
     return toggleCodeBlocks(view);
   }
 
