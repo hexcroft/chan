@@ -2454,6 +2454,23 @@ impl DocState {
     fn write_limit(&self) -> u64 {
         self.write_budget.limit()
     }
+
+    /// Take the time of a read of the file, under `stat`, as the session's
+    /// token, the baseline left where it is. `read` is that read's text, its
+    /// line ends folded, and whether none was folded. The session vouches
+    /// on for its baseline's bytes only where that read was byte for byte
+    /// the baseline: the conditional writer is handed those bytes while the
+    /// baseline's time is the token, and a file whose time stood still over
+    /// a change within one tick of its clock would have every flush refused
+    /// for bytes it no longer holds. The vouch comes back with the next
+    /// publication or adoption of the file, which set it from what they
+    /// know.
+    fn adopt_token(&mut self, stat: &FileStat, read: (&str, bool)) {
+        let (text, verbatim) = read;
+        self.flushed_mtime_ns = stat.mtime_ns;
+        self.flushed_size = stat.mtime_ns.map(|_| stat.size);
+        self.baseline.verbatim &= verbatim && text == self.baseline.content;
+    }
 }
 
 /// A session's write budget and the two caps a flush sets over it, in
@@ -3090,16 +3107,24 @@ impl DocState {
 }
 
 impl DocSession {
-    fn new(path: &str, text: String, stat: &FileStat) -> Self {
+    /// A clean session over its file: `text` is what the file held, its line
+    /// ends folded, read under `stat`, and `verbatim` says whether it is byte
+    /// for byte what the file held, no line end having been folded. A session
+    /// vouches for its file's bytes wherever it knows them: from its first
+    /// flush the conditional writer is handed those bytes with the file's
+    /// time, and refuses where the file no longer holds them, so another
+    /// program's write that left the file's time as it was is not replaced.
+    fn new(path: &str, text: String, stat: &FileStat, verbatim: bool) -> Self {
         let len16 = changes::utf16_len(&text);
         let baseline = DurableBaseline {
             content_hash: content_hash(&text),
             content: text.clone(),
             mtime_ns: stat.mtime_ns,
             authority_version: 0,
-            // The seed is newline normalised; a CRLF file does not
-            // match it byte for byte.
-            verbatim: false,
+            // Byte for byte the file where no line end was folded; a CRLF
+            // file's folded text is not, and its flush goes by the file's
+            // time alone.
+            verbatim,
         };
         // The seed is disk-adopted content: a stale read serving it
         // back later must count as an echo, not an external edit.
@@ -3352,7 +3377,10 @@ impl DocSession {
         let session_state = match record.lifecycle {
             RecoveryState::Clean if disk_present => {
                 let stat = disk_stat.as_ref().expect("present disk has stat");
-                return Ok((Self::new(path, disk_text, stat), Settled::Clean));
+                return Ok((
+                    Self::new(path, disk_text, stat, disk_verbatim),
+                    Settled::Clean,
+                ));
             }
             RecoveryState::Clean => {
                 return Err("document recovery is clean but the source file is missing".into())
@@ -3409,7 +3437,10 @@ impl DocSession {
             }
             RecoveryState::Removed if disk_present => {
                 let stat = disk_stat.as_ref().expect("present disk has stat");
-                return Ok((Self::new(path, disk_text, stat), Settled::Clean));
+                return Ok((
+                    Self::new(path, disk_text, stat, disk_verbatim),
+                    Settled::Clean,
+                ));
             }
             RecoveryState::Removed => {
                 return Err("document recovery source file is still missing".into());
@@ -3417,6 +3448,13 @@ impl DocSession {
         };
 
         let clean = matches!(session_state, SessionState::Clean);
+        // Unwritten text over a file the look found to be the record's
+        // baseline (a dirty record's, or a conflict's that collapsed to dirty
+        // there): the session vouches for the bytes the look read, under the
+        // look's time, as a session built from the file does.
+        let over_baseline = disk_present
+            && disk_text == baseline.content
+            && matches!(session_state, SessionState::Dirty { .. });
         let baseline = if clean {
             // The file holds the text, so the session's write budget is the
             // file's, as one built from the file has: the record's may be
@@ -3429,6 +3467,12 @@ impl DocSession {
                 mtime_ns: disk_mtime_ns,
                 authority_version: version,
                 verbatim: disk_verbatim,
+            }
+        } else if over_baseline {
+            DurableBaseline {
+                mtime_ns: disk_mtime_ns,
+                verbatim: disk_verbatim,
+                ..baseline
             }
         } else {
             baseline
@@ -6442,11 +6486,13 @@ impl DocSession {
         st.flush_epoch_version = st.version;
         // The baseline names the bytes last committed to or adopted
         // from disk, and is what makes a matching mtime verifiable.
-        // Only offer it while it is byte-for-byte the file and its
-        // token still agrees with the session's: the reconcile echo
-        // path adopts a fresh token without moving the baseline, and
-        // claiming stale bytes are on disk would manufacture a
-        // conflict out of nothing.
+        // It is offered only while the session vouches for it and its
+        // time is the session's token. A reconcile that adopts a token
+        // and leaves the baseline where it is keeps the vouch only for
+        // a read that was the baseline byte for byte
+        // ([`DocState::adopt_token`]), so a file whose time stood still
+        // over another program's change is never offered bytes it no
+        // longer holds, which would refuse every flush.
         let expected_disk = overwrite_over.or_else(|| {
             (st.baseline.verbatim && st.baseline.mtime_ns == st.flushed_mtime_ns)
                 .then(|| st.baseline.content.clone())
@@ -7798,7 +7844,9 @@ fn build_from_file(path: &str, seed: Seed, slot: RecordSlot) -> Result<DocSessio
             "not found: {path}"
         ))));
     };
-    let mut session = DocSession::new(path, normalize_lf(text), &stat);
+    // Folding its line ends is the one change made to the text read.
+    let verbatim = !text.contains('\r');
+    let mut session = DocSession::new(path, normalize_lf(text), &stat, verbatim);
     if !session.record_fits() {
         return Err(AttachError::RecordTooLarge);
     }
@@ -9916,11 +9964,12 @@ async fn reconcile_session_locked(
             // Our own bytes under a re-stamped mtime (async-committing
             // fs) or a stale read serving a recent flush back: adopt
             // the token so the next CAS write succeeds and keep the
-            // authority text. Divergent bytes stay scheduled: if they
-            // are still on disk after the ring entry expires, they are
-            // durable external state and must fold normally.
-            st.flushed_mtime_ns = disk_stat.mtime_ns;
-            st.flushed_size = disk_stat.mtime_ns.map(|_| disk_stat.size);
+            // authority text, vouching on for the baseline's bytes only
+            // where this read is them byte for byte. Divergent bytes stay
+            // scheduled: if they are still on disk after the ring entry
+            // expires, they are durable external state and must fold
+            // normally.
+            st.adopt_token(&disk_stat, (&disk_text, disk_verbatim));
             if disk_text == st.text {
                 st.session_state.clear_observation();
             } else if !matches!(
@@ -9949,14 +9998,15 @@ async fn reconcile_session_locked(
             // in-flight-upload placeholder; folding it in blanks every
             // client and the next flush persists the blank. Refuse the
             // merge while the session is dirty or the ring is fresh,
-            // but ADOPT the token: the next CAS flush then restores
-            // the authority content over the suspect empty file (the
-            // live session wins). The observation stays pending so the
-            // flusher tick re-checks; an honest truncation folds in
-            // through the corroboration below once the ring TTL lapses
-            // on an idle session.
-            st.flushed_mtime_ns = disk_stat.mtime_ns;
-            st.flushed_size = disk_stat.mtime_ns.map(|_| disk_stat.size);
+            // but ADOPT the token, with no vouch for a baseline the file
+            // does not hold: the next CAS flush then restores the
+            // authority content over the suspect empty file (the live
+            // session wins), also where the emptying kept the file's
+            // time. The observation stays pending so the flusher tick
+            // re-checks; an honest truncation folds in through the
+            // corroboration below once the ring TTL lapses on an idle
+            // session.
+            st.adopt_token(&disk_stat, (&disk_text, disk_verbatim));
             if !matches!(
                 st.session_state.content_observation(),
                 Some((pending_hash, pending_mtime, _))
@@ -10144,7 +10194,7 @@ async fn reconcile_conflicted(
         match conflicted_read(&mut st, text, disk_stat, hash) {
             ConflictedRead::Kept => return,
             ConflictedRead::Restored => {
-                restored_locked(&mut st, hash, disk_stat);
+                restored_locked(&mut st, disk.as_ref(), hash, disk_stat);
                 None
             }
             ConflictedRead::Moved => {
@@ -10234,11 +10284,19 @@ fn converged_locked(
 
 /// The end of a conflict whose file is back at the baseline: the external
 /// edit was undone, and the session is an ordinary dirty one again; the
-/// flusher resumes writing the authority under the observed token.
-fn restored_locked(st: &mut DocState, hash: u64, disk_stat: &FileStat) {
+/// flusher resumes writing the authority under the observed token, which
+/// is adopted with the baseline left where it is ([`DocState::adopt_token`]),
+/// `disk` being the read's text, its line ends folded, and whether none
+/// was folded.
+fn restored_locked(
+    st: &mut DocState,
+    disk: Option<&(String, bool)>,
+    hash: u64,
+    disk_stat: &FileStat,
+) {
     st.disk_echo.note_adopted(hash);
-    st.flushed_mtime_ns = disk_stat.mtime_ns;
-    st.flushed_size = disk_stat.mtime_ns.map(|_| disk_stat.size);
+    let (text, verbatim) = disk.map_or(("", false), |(text, verbatim)| (text.as_str(), *verbatim));
+    st.adopt_token(disk_stat, (text, verbatim));
     st.set_session_state(SessionState::Dirty {
         since: Instant::now(),
     });
@@ -10503,7 +10561,7 @@ pub(crate) async fn characterization_http_trace(
     let workspace = library.open_workspace(root.path()).expect("workspace");
     workspace.write_text("a.md", "base").expect("seed");
     let stat = workspace.stat("a.md").expect("seed stat");
-    let session = Arc::new(DocSession::new("a.md", "base".into(), &stat));
+    let session = Arc::new(DocSession::new("a.md", "base".into(), &stat, true));
     let initial_token = session.http_write_view().disk_mtime_ns;
 
     let precondition_required = outcome(
@@ -16804,7 +16862,7 @@ mod tests {
         };
         let fx = fixture(&[("a.md", "x")]);
         let stat = fx.workspace.stat("a.md").unwrap();
-        let session = DocSession::new("a.md", String::new(), &stat);
+        let session = DocSession::new("a.md", String::new(), &stat, false);
         let write_budget = 8 * 1024 * 1024;
         let limit = recovery::record_budget(write_budget);
         assert_eq!(limit, recovery::record_budget(2 * write_budget), "flat");
@@ -20703,7 +20761,7 @@ mod tests {
         }
 
         /// `handle`'s push at `base` that turns the head `from` into `to`.
-        async fn replace(
+        pub(super) async fn replace(
             handle: &DocAttachHandle,
             fx: &Fixture,
             base: u64,
@@ -21639,6 +21697,453 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    // ---- a session vouches for its file's bytes ---------------------------
+
+    mod vouched_bytes {
+        use super::flush_intent::bounded;
+        use super::intent_load::replace;
+        use super::pair_load::{conflicted, put_pair, record_of};
+        use super::*;
+
+        /// Rewrite `path` in `fx`'s workspace with `text` and put its
+        /// modification time back as it was: another program's write within
+        /// the same tick of the file system's clock as the file's last
+        /// change. The file's time after it is `session`'s token to the
+        /// nanosecond, so a flush that meets the file meets it under the
+        /// time the session holds, and not an ordinary change of time.
+        fn rewrite_within_the_same_tick(
+            fx: &Fixture,
+            session: &DocSession,
+            path: &str,
+            text: &str,
+        ) {
+            let file = fx.root.path().join(path);
+            let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+            std::fs::write(&file, text).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+            let (time, token) = (
+                fx.workspace.stat(path).unwrap().mtime_ns,
+                session.lock_state().flushed_mtime_ns,
+            );
+            assert!(
+                time.is_some() && time == token,
+                "fixture: the rewritten file's time {time:?} is the session's token {token:?}"
+            );
+        }
+
+        /// What `path`'s file in `fx`'s workspace holds.
+        fn on_disk(fx: &Fixture, path: &str) -> String {
+            std::fs::read_to_string(fx.root.path().join(path)).unwrap()
+        }
+
+        /// What a session's flushes and reconcile make of a write by
+        /// another program it has not read.
+        #[derive(Debug, PartialEq, Eq)]
+        struct Met {
+            first_flush: bool,
+            file_after_it: String,
+            read_pending: bool,
+            folded: String,
+            file_after_the_fold: String,
+            last_flush: bool,
+            file_at_the_end: String,
+        }
+
+        /// `session` flushes, then the read its conflict made, aged past the
+        /// corroboration, is reconciled, then it flushes again, with the
+        /// file read after each step.
+        async fn flush_then_fold(fx: &Fixture, session: &Arc<DocSession>, path: &str) -> Met {
+            let first_flush = bounded(flush_session(session, &fx.workspace, &fx.self_writes)).await;
+            let file_after_it = on_disk(fx, path);
+            let read_pending = session.lock_state().session_state.has_observation();
+            if read_pending {
+                backdate_pending_fold(session);
+            }
+            bounded(reconcile_session(session, &fx.workspace)).await;
+            let folded = session.lock_state().text.clone();
+            let file_after_the_fold = on_disk(fx, path);
+            let last_flush = bounded(flush_session(session, &fx.workspace, &fx.self_writes)).await;
+            Met {
+                first_flush,
+                file_after_it,
+                read_pending,
+                folded,
+                file_after_the_fold,
+                last_flush,
+                file_at_the_end: on_disk(fx, path),
+            }
+        }
+
+        /// A session attached over a file, the file rewritten by another
+        /// program within the same tick as its last change, an edit pushed:
+        /// the first flush meets a write conflict and leaves the other
+        /// program's text, the reconcile reads it, and once the read has held
+        /// the session holds the merge, which the next flush writes. At no
+        /// step does the file hold the session's text alone.
+        #[tokio::test]
+        async fn a_write_in_the_same_tick_is_not_replaced_by_a_session_built_from_the_file() {
+            let name = "same-tick-built.md";
+            let fx = fixture(&[(name, "alpha\nbeta\n")]);
+            let (handle, mut frames) = attach(&fx, name, "w1", None).await;
+            rewrite_within_the_same_tick(&fx, handle.session(), name, "alpha\nbeta other\n");
+            assert_eq!(
+                replace(&handle, &fx, 0, "alpha\nbeta\n", "alpha local\nbeta\n").await,
+                "Ok(())"
+            );
+            drain(&mut frames);
+            let session = Arc::clone(handle.session());
+            assert_eq!(
+                flush_then_fold(&fx, &session, name).await,
+                Met {
+                    first_flush: false,
+                    file_after_it: "alpha\nbeta other\n".to_string(),
+                    read_pending: true,
+                    folded: "alpha local\nbeta other\n".to_string(),
+                    file_after_the_fold: "alpha\nbeta other\n".to_string(),
+                    last_flush: true,
+                    file_at_the_end: "alpha local\nbeta other\n".to_string(),
+                }
+            );
+        }
+
+        /// A store and workspace whose pair holds `alpha local\nbeta\n`
+        /// unwritten over the baseline `alpha\nbeta\n`, which the file holds
+        /// byte for byte: a copy taken after a push (`dirty`), or a
+        /// conflicted record by hand whose file is its baseline, which
+        /// collapses to dirty at its load (`collapsed`).
+        async fn pair_over_its_baseline(name: &str, pair: &str) -> Fixture {
+            let fx = fixture(&[(name, "alpha\nbeta\n")]);
+            if pair == "collapsed" {
+                let record = record_of(
+                    name,
+                    "alpha local\nbeta\n",
+                    "alpha\nbeta\n",
+                    TEXT_WRITE_LIMIT,
+                    conflicted("alpha\nbeta\n", "alpha disk\nbeta\n", 1),
+                );
+                put_pair(&fx, &record, None);
+                return fx;
+            }
+            let (handle, mut frames) = attach(&fx, name, "w1", None).await;
+            assert_eq!(
+                replace(&handle, &fx, 0, "alpha\nbeta\n", "alpha local\nbeta\n").await,
+                "Ok(())"
+            );
+            drain(&mut frames);
+            crashed_copy(&fx)
+        }
+
+        /// The same for a session a load builds with unwritten text over a
+        /// file that is its record's baseline: from a copy of a store and a
+        /// workspace taken after a push, and from a conflicted record whose
+        /// file is its baseline, by a fresh registry. Each arm is judged on
+        /// its own, and every arm that fails is named with what it met.
+        #[tokio::test]
+        async fn a_write_in_the_same_tick_is_not_replaced_by_a_session_loaded_over_its_baseline() {
+            let expected = (
+                (
+                    "alpha local\nbeta\n".to_string(),
+                    1,
+                    true,
+                    "alpha\nbeta\n".to_string(),
+                ),
+                "Ok(())".to_string(),
+                Met {
+                    first_flush: false,
+                    file_after_it: "alpha\nbeta other\n".to_string(),
+                    read_pending: true,
+                    folded: "alpha local!\nbeta other\n".to_string(),
+                    file_after_the_fold: "alpha\nbeta other\n".to_string(),
+                    last_flush: true,
+                    file_at_the_end: "alpha local!\nbeta other\n".to_string(),
+                },
+            );
+            let mut failed = Vec::new();
+            for pair in ["dirty", "collapsed"] {
+                let name = format!("same-tick-loaded-{pair}.md");
+                let fx = pair_over_its_baseline(&name, pair).await;
+                let (handle, mut frames) = attach(&fx, &name, "w-after", None).await;
+                let session = Arc::clone(handle.session());
+                let loaded = {
+                    let st = session.lock_state();
+                    (
+                        st.text.clone(),
+                        st.version,
+                        st.session_state.dirty_since().is_some(),
+                        st.baseline.content.clone(),
+                    )
+                };
+                rewrite_within_the_same_tick(&fx, &session, &name, "alpha\nbeta other\n");
+                let pushed = replace(
+                    &handle,
+                    &fx,
+                    1,
+                    "alpha local\nbeta\n",
+                    "alpha local!\nbeta\n",
+                )
+                .await;
+                drain(&mut frames);
+                let met = (loaded, pushed, flush_then_fold(&fx, &session, &name).await);
+                if met != expected {
+                    failed.push(format!("{pair}: {met:?}"));
+                }
+            }
+            assert!(
+                failed.is_empty(),
+                "arms whose ((text, version, dirty, baseline) at the load, the push, what the \
+                 flushes and the reconcile met) are not {expected:?}:\n{}",
+                failed.join("\n")
+            );
+        }
+
+        /// What the rule does not reach: a session over a file with CRLF line
+        /// ends holds its folded text and cannot vouch for the raw bytes, so
+        /// another program's write within the same tick is replaced at the
+        /// first flush, by the file's time alone.
+        #[tokio::test]
+        async fn a_crlf_files_write_in_the_same_tick_is_replaced_by_the_time_alone() {
+            let name = "same-tick-crlf.md";
+            let fx = fixture(&[]);
+            std::fs::write(fx.root.path().join(name), "alpha\r\nbeta\r\n").unwrap();
+            let (handle, mut frames) = attach(&fx, name, "w1", None).await;
+            rewrite_within_the_same_tick(&fx, handle.session(), name, "alpha\r\nbeta other\r\n");
+            assert_eq!(
+                replace(&handle, &fx, 0, "alpha\nbeta\n", "alpha local\nbeta\n").await,
+                "Ok(())"
+            );
+            drain(&mut frames);
+            let session = Arc::clone(handle.session());
+            let flushed = bounded(flush_session(&session, &fx.workspace, &fx.self_writes)).await;
+            assert_eq!(
+                (flushed, on_disk(&fx, name)),
+                (true, "alpha local\nbeta\n".to_string()),
+                "(flushed, the file)"
+            );
+        }
+
+        /// No conflict where nothing happened: over a file no other program
+        /// touched, the first flush writes, for a session built from the file
+        /// and for one a load built over its baseline, each over a file with
+        /// LF line ends and over one with CRLF line ends.
+        #[tokio::test]
+        async fn the_first_flush_over_an_untouched_file_writes() {
+            for (arm, file) in [
+                ("built", "alpha\nbeta\n"),
+                ("built-crlf", "alpha\r\nbeta\r\n"),
+                ("loaded", "alpha\nbeta\n"),
+                ("loaded-crlf", "alpha\r\nbeta\r\n"),
+            ] {
+                let name = format!("untouched-{arm}.md");
+                let (fx, base, from) = if arm.starts_with("built") {
+                    let fx = fixture(&[]);
+                    std::fs::write(fx.root.path().join(&name), file).unwrap();
+                    (fx, 0, "alpha\nbeta\n")
+                } else {
+                    let fx = pair_over_its_baseline(&name, "dirty").await;
+                    std::fs::write(fx.root.path().join(&name), file).unwrap();
+                    (fx, 1, "alpha local\nbeta\n")
+                };
+                let (handle, mut frames) = attach(&fx, &name, "w1", None).await;
+                assert_eq!(
+                    replace(&handle, &fx, base, from, "alpha local!\nbeta\n").await,
+                    "Ok(())",
+                    "{arm}"
+                );
+                drain(&mut frames);
+                let session = Arc::clone(handle.session());
+                let flushed =
+                    bounded(flush_session(&session, &fx.workspace, &fx.self_writes)).await;
+                assert_eq!(
+                    (flushed, on_disk(&fx, &name)),
+                    (true, "alpha local!\nbeta\n".to_string()),
+                    "{arm}: (flushed, the file)"
+                );
+            }
+        }
+
+        /// A session that vouches for its file's bytes, and an edit pushed
+        /// after another program changed the file within the same tick as
+        /// its last change: a session built from the file (`built`) or one a
+        /// load built over its baseline (`loaded`), with its handle, its
+        /// frames, and what the push answered.
+        async fn edited_after_a_same_tick_change(
+            name: &str,
+            arm: &str,
+            change: &str,
+        ) -> (
+            Fixture,
+            DocAttachHandle,
+            mpsc::UnboundedReceiver<String>,
+            String,
+        ) {
+            let (fx, base, from) = if arm == "built" {
+                (fixture(&[(name, "alpha\nbeta\n")]), 0, "alpha\nbeta\n")
+            } else {
+                (
+                    pair_over_its_baseline(name, "dirty").await,
+                    1,
+                    "alpha local\nbeta\n",
+                )
+            };
+            let (handle, mut frames) = attach(&fx, name, "w1", None).await;
+            rewrite_within_the_same_tick(&fx, handle.session(), name, change);
+            let pushed = replace(&handle, &fx, base, from, "alpha local!\nbeta\n").await;
+            drain(&mut frames);
+            (fx, handle, frames, pushed)
+        }
+
+        /// The number of flusher passes within which a flush that can write
+        /// does.
+        const PASSES: usize = 4;
+
+        /// Another program empties the file within the same tick as its
+        /// last change, and an edit is pushed: the first flush is refused
+        /// for the bytes the session vouched for and enters no conflict; the
+        /// read that follows shows the file does not hold them, so a later
+        /// flush, within [`PASSES`] flusher passes, writes the session's
+        /// text over the empty file and the session ends clean. For a
+        /// session built from the file and for one loaded over its baseline.
+        #[tokio::test]
+        async fn an_emptying_in_the_same_tick_is_written_over_within_a_bounded_number_of_passes() {
+            let expected = (
+                "Ok(())".to_string(),
+                Some((String::new(), false)),
+                true,
+                "alpha local!\nbeta\n".to_string(),
+                false,
+            );
+            let mut failed = Vec::new();
+            for arm in ["built", "loaded"] {
+                let name = format!("emptied-{arm}.md");
+                let (fx, handle, _frames, pushed) =
+                    edited_after_a_same_tick_change(&name, arm, "").await;
+                let session = Arc::clone(handle.session());
+                backdate_dirty(&session);
+                let mut first = None;
+                let mut written = false;
+                for pass in 1..=PASSES {
+                    bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                    let file = on_disk(&fx, &name);
+                    if pass == 1 {
+                        let conflicted = matches!(
+                            session.lock_state().session_state,
+                            SessionState::Conflicted(_)
+                        );
+                        first = Some((file.clone(), conflicted));
+                    }
+                    if file == "alpha local!\nbeta\n" {
+                        written = true;
+                        break;
+                    }
+                }
+                let met = (
+                    pushed,
+                    first,
+                    written,
+                    on_disk(&fx, &name),
+                    session.lock_state().session_state.is_dirty(),
+                );
+                if met != expected {
+                    failed.push(format!("{arm}: {met:?}"));
+                }
+            }
+            assert!(
+                failed.is_empty(),
+                "arms whose (the push, (the file, conflicted) after the first pass, written \
+                 within {PASSES} passes, the file at the end, dirty at the end) are not \
+                 {expected:?}:\n{}",
+                failed.join("\n")
+            );
+        }
+
+        /// Another program rewrites the file within the same tick as its
+        /// last change with the same text under CRLF line ends, and an edit
+        /// is pushed: the first flush is refused for the bytes the session
+        /// vouched for; the read that follows is the baseline's text but
+        /// not its bytes, so the job the next flush builds offers no bytes,
+        /// and that flush writes by the file's time, the echo ring's entry
+        /// for the baseline still standing. For a session built from the
+        /// file and for one loaded over its baseline.
+        #[tokio::test]
+        async fn a_change_of_line_ends_in_the_same_tick_is_written_over_at_the_next_flush() {
+            let expected = (
+                "Ok(())".to_string(),
+                false,
+                Some(false),
+                true,
+                "alpha local!\nbeta\n".to_string(),
+            );
+            let mut failed = Vec::new();
+            for arm in ["built", "loaded"] {
+                let name = format!("line-ends-{arm}.md");
+                let (fx, handle, _frames, pushed) =
+                    edited_after_a_same_tick_change(&name, arm, "alpha\r\nbeta\r\n").await;
+                let session = Arc::clone(handle.session());
+                // The ring's entry for the baseline stands for the whole test,
+                // as it does over the moments one flush and its read take, so
+                // the read is the echo it is meant to be however slow the run.
+                session.test_set_disk_echo_ttl(Duration::from_secs(600));
+                let baseline = session.lock_state().baseline.content_hash;
+                session.lock_state().disk_echo.note_adopted(baseline);
+                let first = bounded(flush_session(&session, &fx.workspace, &fx.self_writes)).await;
+                let offers = session.begin_flush().map(|job| job.expected_disk.is_some());
+                let next = bounded(flush_session(&session, &fx.workspace, &fx.self_writes)).await;
+                let met = (pushed, first, offers, next, on_disk(&fx, &name));
+                if met != expected {
+                    failed.push(format!("{arm}: {met:?}"));
+                }
+            }
+            assert!(
+                failed.is_empty(),
+                "arms whose (the push, the first flush, whether the next job offers bytes, the \
+                 next flush, the file) are not {expected:?}:\n{}",
+                failed.join("\n")
+            );
+        }
+
+        /// A read of the file the session vouches for, untouched, under the
+        /// token it holds keeps the vouch: a session loaded over its
+        /// baseline reads its file again, then another program rewrites the
+        /// file within the same tick and an edit is pushed, and the flush
+        /// still meets the write conflict, as with no read between.
+        #[tokio::test]
+        async fn a_read_of_the_untouched_file_keeps_the_vouch() {
+            let name = "reread.md";
+            let fx = pair_over_its_baseline(name, "dirty").await;
+            let (handle, mut frames) = attach(&fx, name, "w-after", None).await;
+            let session = Arc::clone(handle.session());
+            let io = session.lock_io().await;
+            drop(bounded(reconcile_session_locked(&session, &fx.workspace, true, io)).await);
+            let vouched = session.lock_state().baseline.verbatim;
+            rewrite_within_the_same_tick(&fx, &session, name, "alpha\nbeta other\n");
+            let pushed = replace(
+                &handle,
+                &fx,
+                1,
+                "alpha local\nbeta\n",
+                "alpha local!\nbeta\n",
+            )
+            .await;
+            drain(&mut frames);
+            let met = flush_then_fold(&fx, &session, name).await;
+            assert_eq!(
+                (vouched, pushed, met.first_flush, met.file_after_it),
+                (
+                    true,
+                    "Ok(())".to_string(),
+                    false,
+                    "alpha\nbeta other\n".to_string()
+                ),
+                "(vouched after the read, the push, the first flush, the file after it)"
+            );
         }
     }
 
@@ -28300,7 +28805,7 @@ mod tests {
             let name = "installed.md";
             let fx = fixture(&[(name, "hello")]);
             let stat = fx.workspace.stat(name).unwrap();
-            let mut session = DocSession::new(name, "hello".to_string(), &stat);
+            let mut session = DocSession::new(name, "hello".to_string(), &stat, true);
             let before = session.lock_state().intent_outstanding;
             session.set_record_slot(RecordSlot {
                 intent: Some(Box::new(SlotIntent {
