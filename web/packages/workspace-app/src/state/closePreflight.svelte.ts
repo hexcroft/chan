@@ -1246,8 +1246,16 @@ function hasOtherContent(): boolean {
 /// Prepare the desktop's decision for the page as it reads now and record
 /// the consent: shown as a question, or taken without one. A decision
 /// `prepared` for the same occupancy and edit revision is the desktop's
-/// answer for the page as it reads now, and is taken as it is.
-async function prepareAndAsk(op: LocalOp, sentence: string | null, prepared: Prepared | null = null): Promise<void> {
+/// answer for the page as it reads now, and is taken as it is. With
+/// `mustAsk` the question is always shown: the close is prepared a second
+/// time, after an answer the person gave or a page that moved, and nothing
+/// taken without asking stands in for the person's answer.
+async function prepareAndAsk(
+  op: LocalOp,
+  sentence: string | null,
+  prepared: Prepared | null = null,
+  mustAsk = false,
+): Promise<void> {
   holdPageWrites(op);
   const request = op.window!;
   const reading = readClose({ kind: "page" });
@@ -1285,7 +1293,7 @@ async function prepareAndAsk(op: LocalOp, sentence: string | null, prepared: Pre
     endLocal(op, null);
     return;
   }
-  const asks = request.source === "red-dot" || decision.last_shown || reading.unconfirmedCount > 0;
+  const asks = mustAsk || request.source === "red-dot" || decision.last_shown || reading.unconfirmedCount > 0;
   if (!asks) {
     void admit(op, consent, "keep_on_device", "close");
     return;
@@ -1361,7 +1369,8 @@ export function answerWindowQuestion(choice: CloseButtonId): void {
 /// receipt keyed by the decision, then the desktop drives the finish on this
 /// page and answers. Five outcomes: refused before admission, no proof in
 /// time, a proven abort (each restores), a committed departure, and an
-/// outcome nobody knows after the final proof (both inert).
+/// outcome nobody knows after the final proof (both inert). A burial refused
+/// as stale before admission restores and is then prepared again.
 async function admit(op: LocalOp, consent: Consent, intent: ClosePreflightIntent, kind: "close" | "burial"): Promise<void> {
   const keeps = intent === "keep_on_device" && consent.reading.unconfirmedCount > 0;
   const check = checkLocal(op, consent, keeps);
@@ -1370,9 +1379,11 @@ async function admit(op: LocalOp, consent: Consent, intent: ClosePreflightIntent
     return;
   }
   if (check.kind === "moved") {
+    // The page is not the one the consent read: it is prepared again and
+    // asked about, whatever the new decision would take without asking.
     op.phase = "draining";
     clearQuestion(op);
-    await prepareAndAsk(op, null);
+    await prepareAndAsk(op, null, null, true);
     return;
   }
   if (check.kind === "storage") {
@@ -1425,7 +1436,7 @@ async function admit(op: LocalOp, consent: Consent, intent: ClosePreflightIntent
   } catch (err) {
     outcome = { error: errorText(err) };
   }
-  settleAdmission(op, outcome);
+  settleAdmission(op, outcome, kind);
 }
 
 type Outcome = NativeCloseAnswer | "departing" | "kept_open" | "hidden_live" | "cancelled" | { error: string };
@@ -1447,7 +1458,7 @@ function targetOf(token: VerifiedTargetInput): VerifiedTargetInput {
   };
 }
 
-function settleAdmission(op: LocalOp, outcome: Outcome): void {
+function settleAdmission(op: LocalOp, outcome: Outcome, kind: "close" | "burial"): void {
   if (!isCurrent(op)) return;
   if (outcome === "closed" || outcome === "departing") {
     if (outcome === "closed") forgetClosedWindow();
@@ -1465,6 +1476,12 @@ function settleAdmission(op: LocalOp, outcome: Outcome): void {
     else restoreLocal(op, outcome.error);
     return;
   }
+  // No freeze bound a burial the desktop answers as stale: what a hide does
+  // changed since the decision.
+  if (kind === "burial" && outcome === "stale" && op.bound === null) {
+    void askAgainAfterStaleBurial(op);
+    return;
+  }
   // kept, stale, cancelled, or a live answer: the desktop restored or never
   // admitted, so the page restores.
   restoreLocal(op, outcome === "stale" ? STALE_WINDOW_SENTENCE : null);
@@ -1473,6 +1490,20 @@ function settleAdmission(op: LocalOp, outcome: Outcome): void {
 function restoreLocal(op: LocalOp, notice: string | null): void {
   if (frozen !== null && frozen.op === op) restore(frozen, notice);
   else endLocal(op, notice);
+}
+
+/// A burial refused as stale before any freeze named it: nothing is fenced,
+/// so the page restores, with its wait for a freeze ended, its gate retired
+/// and its barrier down. The close keeps the slot, prepares again and follows
+/// the new decision, always with a question: the person chose Hide, so no
+/// close goes ahead unasked. The answer given is spent: the question shown
+/// again takes its own.
+async function askAgainAfterStaleBurial(op: LocalOp): Promise<void> {
+  clearTimers(op);
+  op.gate = null;
+  lowerCloseBarrier(op.id);
+  op.phase = "draining";
+  await prepareAndAsk(op, null, null, true);
 }
 
 /// The window closed (a burial keeps it, hidden): its moved-out terminal is
@@ -1541,9 +1572,10 @@ async function liveHide(op: LocalOp, consent: Consent): Promise<void> {
   }
   if (result.answer === "stale") {
     // What a hide does changed since the decision: prepare again and follow
-    // the new one.
+    // the new one, always with a question. The person chose Hide, so no
+    // close goes ahead unasked.
     op.phase = "draining";
-    await prepareAndAsk(op, null);
+    await prepareAndAsk(op, null, null, true);
     return;
   }
   if (result.answer === "departing") depart(op);
@@ -1651,7 +1683,9 @@ async function handOff(op: LocalOp, kind: HandoffKind): Promise<void> {
 }
 
 /// After a handoff that did not depart: ask again only if the slot is free
-/// and the page still reads as it did at the gesture; otherwise drop it.
+/// and the page still reads as it did at the gesture; otherwise drop it. The
+/// question is always shown: the person never chose Close, so no close goes
+/// ahead unasked.
 function resumeHandoff(h: Handoff): void {
   if (handoff !== h) return;
   handoff = null;
@@ -1662,7 +1696,7 @@ function resumeHandoff(h: Handoff): void {
   const op = newLocalOp(PAGE, h.request);
   slot = op;
   closeView.phase = "busy";
-  void prepareAndAsk(op, null);
+  void prepareAndAsk(op, null, null, true);
 }
 
 // ---------------------------------------------------------------------------

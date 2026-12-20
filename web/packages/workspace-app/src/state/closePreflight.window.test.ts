@@ -618,6 +618,38 @@ describe("the capture check at the answer", () => {
     });
   });
 
+  test("a pane split before a Hide on a clean window no longer the last shown asks again: the drift never becomes a close taken without asking", async () => {
+    const b = await boot([{}], { decision: { last_shown: true } });
+    expect(b.cp.beginWindowClose({ source: "explicit" })).toBe("started");
+    await settled(b);
+    const first = b.cp.closeView.question?.serial;
+    expect(b.p.tabs.splitPane(b.p.tabs.layout.activePaneId, "row")).not.toBeNull();
+    b.p.flush();
+    host.answer("prepare_window_close", () => decision({ last_shown: false }));
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+
+    expect({
+      asked: first !== undefined,
+      asksAgain: (b.cp.closeView.question?.serial ?? 0) > (first ?? 0),
+      buttons: buttons(b),
+      prepares: host.sent("prepare_window_close").length,
+      hides: host.sent("hide_window_from_close_confirm"),
+      closes: host.sent("answer_window_close"),
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+    }).toEqual({
+      asked: true,
+      asksAgain: true,
+      buttons: ["cancel", "hide", "close"],
+      prepares: 2,
+      hides: [],
+      closes: [],
+      frozen: false,
+      phase: "asking",
+    });
+  });
+
   test("a transport replacement during the question that only moved the watch's outage epoch is no change: the answer goes", async () => {
     const b = await boot();
     await asked(b);
@@ -725,16 +757,85 @@ describe.each([
     return { b, gate };
   }
 
-  test("(a) stale before any freeze restores at once with the status line", async () => {
+  const burial = choice === "hide";
+  /// What the desktop answers when it refuses before admitting anything.
+  const refused = burial ? "cancelled" : "kept";
+
+  test.runIf(!burial)("(a) stale before any freeze restores at once with the status line and prepares nothing again", async () => {
     const { b, gate } = await admitted();
     gate.answer.resolve("stale");
     await settled(b);
 
-    expect({ frozen: b.barrier.isPageFrozen(), status: b.cp.closeView.status, phase: b.cp.closeView.phase }).toEqual({
+    expect({
+      frozen: b.barrier.isPageFrozen(),
+      status: b.cp.closeView.status,
+      phase: b.cp.closeView.phase,
+      question: b.cp.closeView.question,
+      prepares: host.sent("prepare_window_close").length,
+    }).toEqual({
       frozen: false,
       status: "Window changed; close it again to confirm.",
       phase: "idle",
+      question: null,
+      prepares: 1,
     });
+  });
+
+  test.runIf(burial)("(a) stale before any freeze restores, prepares again and asks with the new decision, nothing frozen or fenced", async () => {
+    const { b, gate } = await admitted();
+    const during = b.barrier.isPageFrozen();
+    gate.answer.resolve("stale");
+    await settled(b);
+
+    expect({
+      during,
+      frozen: b.barrier.isPageFrozen(),
+      holder: b.barrier.closeBarrierOp(),
+      fenced: b.p.copies.isWriteFenced(life(b.p)),
+      finalized: host.replies(),
+      status: b.cp.closeView.status,
+      phase: b.cp.closeView.phase,
+      buttons: buttons(b),
+      prepares: host.sent("prepare_window_close").length,
+    }).toEqual({
+      during: true,
+      frozen: false,
+      holder: null,
+      fenced: false,
+      finalized: [],
+      status: null,
+      phase: "asking",
+      buttons: ["keep-editing", "keep", "hide", "discard"],
+      prepares: 2,
+    });
+  });
+
+  test(`(a) ${refused} before any freeze restores with no status line and prepares nothing again`, async () => {
+    const { b, gate } = await admitted();
+    gate.answer.resolve(refused);
+    await settled(b);
+
+    expect({
+      frozen: b.barrier.isPageFrozen(),
+      status: b.cp.closeView.status,
+      phase: b.cp.closeView.phase,
+      question: b.cp.closeView.question,
+      prepares: host.sent("prepare_window_close").length,
+    }).toEqual({ frozen: false, status: null, phase: "idle", question: null, prepares: 1 });
+  });
+
+  test("(a) an error before any freeze restores with the error on the status line and prepares nothing again", async () => {
+    const { b, gate } = await admitted();
+    gate.answer.reject(new Error("the desktop refused"));
+    await settled(b);
+
+    expect({
+      frozen: b.barrier.isPageFrozen(),
+      status: b.cp.closeView.status,
+      phase: b.cp.closeView.phase,
+      question: b.cp.closeView.question,
+      prepares: host.sent("prepare_window_close").length,
+    }).toEqual({ frozen: false, status: "the desktop refused", phase: "idle", question: null, prepares: 1 });
   });
 
   test("(a) an error before any freeze restores", async () => {
@@ -767,6 +868,31 @@ describe.each([
     await settled(b);
 
     expect({ proof, frozen: b.barrier.isPageFrozen() }).toEqual({ proof: ["frozen_ok", true], frozen: false });
+  });
+
+  test("(c) after the freeze, an outer stale restores with the status line and prepares nothing again", async () => {
+    const { b, gate } = await admitted();
+    gateFreeze(b, gate.calls[0]!);
+    await settled(b);
+    const frozenBefore = b.barrier.isPageFrozen();
+    gate.answer.resolve("stale");
+    await settled(b);
+
+    expect({
+      frozenBefore,
+      frozen: b.barrier.isPageFrozen(),
+      status: b.cp.closeView.status,
+      phase: b.cp.closeView.phase,
+      question: b.cp.closeView.question,
+      prepares: host.sent("prepare_window_close").length,
+    }).toEqual({
+      frozenBefore: true,
+      frozen: false,
+      status: "Window changed; close it again to confirm.",
+      phase: "idle",
+      question: null,
+      prepares: 1,
+    });
   });
 
   test("(c) after an outer stale nothing of the frozen close is left: a new close starts", async () => {
@@ -1045,6 +1171,223 @@ describe("Hide", () => {
     });
   });
 
+  test("the question a stale burial asks again outlasts the first answer's wait for a freeze, and a late freeze naming the first decision is stale", async () => {
+    const b = await boot();
+    await asked(b);
+    const gate = holdAnswer("hide_window_from_close_confirm");
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+    gate.answer.resolve("stale");
+    await settled(b);
+    const again = b.cp.closeView.question?.serial;
+    vi.advanceTimersByTime(6_000);
+    await settled(b);
+    const later = { serial: b.cp.closeView.question?.serial, phase: b.cp.closeView.phase };
+    gateFreeze(b, gate.calls[0]!);
+    await settled(b);
+
+    expect({
+      asked: again !== undefined,
+      later,
+      late: host.replies().map((r) => r.status),
+      frozen: b.barrier.isPageFrozen(),
+      fenced: b.p.copies.isWriteFenced(life(b.p)),
+      stillAsking: b.cp.closeView.question?.serial === again,
+    }).toEqual({
+      asked: true,
+      later: { serial: again, phase: "asking" },
+      late: ["stale"],
+      frozen: false,
+      fenced: false,
+      stillAsking: true,
+    });
+  });
+
+  test("the question a stale burial asks again takes its own answer: its Hide buries under the new decision, and only a freeze naming that decision binds", async () => {
+    const b = await boot();
+    await asked(b);
+    const first = b.cp.closeView.question!.serial;
+    const hides: Answer[] = [];
+    const second = deferred<unknown>();
+    host.answer("hide_window_from_close_confirm", (args) => {
+      hides.push(args as Answer);
+      return hides.length === 1 ? "stale" : second.promise;
+    });
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+    const prepared = host.sent("prepare_window_close").length;
+    const afterStale = { hides: hides.length, asksAgain: (b.cp.closeView.question?.serial ?? 0) > first, frozen: b.barrier.isPageFrozen() };
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+    expect({ prepared, afterStale, hides: hides.length }).toEqual({
+      prepared: 2,
+      afterStale: { hides: 1, asksAgain: true, frozen: false },
+      hides: 2,
+    });
+    gateFreeze(b, hides[0]!);
+    await settled(b);
+    const old = lastReply().status;
+    gateFreeze(b, hides[1]!);
+    await settled(b);
+    const proof = [lastReply().status, lastReply().shortLeaseDisarmed];
+    second.resolve("departing");
+    await settled(b);
+
+    expect({
+      decisions: hides.map((h) => h.decision),
+      calls: hides.map((h) => [h.expectedConsequence, h.finalize?.intent]),
+      old,
+      proof,
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+    }).toEqual({
+      decisions: [`dec-${nextDecision - 2}`, `dec-${nextDecision - 1}`],
+      calls: [
+        ["departing", "keep_on_device"],
+        ["departing", "keep_on_device"],
+      ],
+      old: "stale",
+      proof: ["frozen_ok", true],
+      frozen: true,
+      phase: "departed",
+    });
+  });
+
+  test("a burial answered stale whose new decision is detach_tmux asks again, and the new question's Hide hands off with nothing frozen", async () => {
+    const b = await boot();
+    await asked(b);
+    const first = b.cp.closeView.question!.serial;
+    const hides: Answer[] = [];
+    host.answer("hide_window_from_close_confirm", (args) => {
+      hides.push(args as Answer);
+      return hides.length === 1 ? "stale" : deferred<unknown>().promise;
+    });
+    host.answer("prepare_window_close", () => decision({ hide_consequence: "detach_tmux" }));
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+    const afterStale = {
+      hides: hides.length,
+      asksAgain: (b.cp.closeView.question?.serial ?? 0) > first,
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+    };
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+
+    expect({
+      afterStale,
+      hides: hides.map((h) => [h.expectedConsequence, h.finalize === undefined]),
+      frozen: b.barrier.isPageFrozen(),
+      fenced: b.p.copies.isWriteFenced(life(b.p)),
+      finalized: host.replies(),
+      phase: b.cp.closeView.phase,
+    }).toEqual({
+      afterStale: { hides: 1, asksAgain: true, frozen: false, phase: "asking" },
+      hides: [
+        ["departing", false],
+        ["detach_tmux", true],
+      ],
+      frozen: false,
+      fenced: false,
+      finalized: [],
+      phase: "handoff",
+    });
+  });
+
+  test.each([
+    ["no decision", () => null, "close unavailable: the app did not prepare this window's close"],
+    [
+      "an error",
+      () => {
+        throw new Error("the desktop is busy");
+      },
+      "close unavailable: the desktop is busy",
+    ],
+  ])("a burial answered stale whose new prepare gives %s ends with that on the status line, nothing frozen and no question", async (_name, prepare, status) => {
+    const b = await boot();
+    await asked(b);
+    host.answer("hide_window_from_close_confirm", () => "stale");
+    host.answer("prepare_window_close", prepare);
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+
+    expect({
+      prepares: host.sent("prepare_window_close").length,
+      hides: host.sent("hide_window_from_close_confirm").length,
+      frozen: b.barrier.isPageFrozen(),
+      fenced: b.p.copies.isWriteFenced(life(b.p)),
+      status: b.cp.closeView.status,
+      phase: b.cp.closeView.phase,
+      question: b.cp.closeView.question,
+    }).toEqual({ prepares: 2, hides: 1, frozen: false, fenced: false, status, phase: "idle", question: null });
+    expect(b.cp.beginWindowClose({ source: "red-dot" })).toBe("started");
+    await settled(b);
+  });
+
+  test.each([
+    ["a live hide", "hidden_live"],
+    ["a burial", "departing"],
+  ])("%s answered stale on a clean window no longer the last shown asks again: its Hide never becomes a close taken without asking", async (_name, consequence) => {
+    const b = await boot([{}], { decision: { last_shown: true, hide_consequence: consequence } });
+    expect(b.cp.beginWindowClose({ source: "explicit" })).toBe("started");
+    await settled(b);
+    const first = b.cp.closeView.question?.serial;
+    host.answer("hide_window_from_close_confirm", () => "stale");
+    host.answer("prepare_window_close", () => decision({ last_shown: false, hide_consequence: consequence }));
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+
+    expect({
+      asked: first !== undefined,
+      asksAgain: (b.cp.closeView.question?.serial ?? 0) > (first ?? 0),
+      buttons: buttons(b),
+      prepares: host.sent("prepare_window_close").length,
+      hides: host.sent("hide_window_from_close_confirm").length,
+      closes: host.sent("answer_window_close"),
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+    }).toEqual({
+      asked: true,
+      asksAgain: true,
+      buttons: ["cancel", "hide", "close"],
+      prepares: 2,
+      hides: 1,
+      closes: [],
+      frozen: false,
+      phase: "asking",
+    });
+  });
+
+  test("a host request while a stale burial is prepared again finds the page restored: the close gives way and the host's own question is asked", async () => {
+    const b = await boot();
+    await asked(b);
+    host.answer("hide_window_from_close_confirm", () => "stale");
+    const again = deferred<unknown>();
+    host.answer("prepare_window_close", () => again.promise);
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+    const preparing = {
+      prepares: host.sent("prepare_window_close").length,
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+      question: b.cp.closeView.question,
+    };
+    host.request({ requestId: "quit-1", documentId: b.docId, action: "quit", mode: "interactive", drainMs: 2000, activeTransfer: "none" });
+    await settled(b);
+    const reports = host.reports().map((r) => [r.phase, r.decision]);
+    const owner = b.cp.closeView.question?.owner;
+    again.resolve(decision());
+    await settled(b);
+
+    expect({ preparing, reports, owner, after: b.cp.closeView.question?.owner, frozen: b.barrier.isPageFrozen() }).toEqual({
+      preparing: { prepares: 2, frozen: false, phase: "busy", question: null },
+      reports: [["asking", null]],
+      owner: "host",
+      after: "host",
+      frozen: false,
+    });
+  });
+
   test.each([["kept_open"], ["hidden_live"]])("a live hide (%s) leaves the editor taking edits that are kept and saved when the window shows again", async (consequence) => {
     const b = await boot(undefined, { decision: { hide_consequence: consequence } });
     await asked(b);
@@ -1222,6 +1565,39 @@ describe("handoffs to the host's own question", () => {
     expect({ prepares: host.sent("prepare_window_close").length, question: b.cp.closeView.question?.owner }).toEqual({
       prepares: 2,
       question: "local",
+    });
+  });
+
+  test("a Detach cancelled on a clean window no longer the last shown asks again: the cancel never becomes a close taken without asking", async () => {
+    const b = await boot([{}], { decision: { last_shown: true } });
+    expect(b.cp.beginWindowClose({ source: "explicit", tmuxSessionId: "sess-1" })).toBe("started");
+    await settled(b);
+    const first = b.cp.closeView.question?.serial;
+    host.answer("request_tmux_detach", () => ({ outcome: "cancelled" }));
+    host.answer("prepare_window_close", () => decision({ last_shown: false }));
+    b.cp.answerWindowQuestion("detach");
+    await settled(b);
+
+    expect({
+      asked: first !== undefined,
+      asksAgain: (b.cp.closeView.question?.serial ?? 0) > (first ?? 0),
+      owner: b.cp.closeView.question?.owner,
+      buttons: buttons(b),
+      prepares: host.sent("prepare_window_close").length,
+      detaches: host.sent("request_tmux_detach").length,
+      closes: host.sent("answer_window_close"),
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+    }).toEqual({
+      asked: true,
+      asksAgain: true,
+      owner: "local",
+      buttons: ["cancel", "hide", "close", "detach"],
+      prepares: 2,
+      detaches: 1,
+      closes: [],
+      frozen: false,
+      phase: "asking",
     });
   });
 
