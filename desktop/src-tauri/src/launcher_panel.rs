@@ -160,6 +160,11 @@ static SYNC_HOOKED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 /// One transition per host at a time: a second toggle while one runs is
 /// dropped, so the stages can never interleave on a page.
 static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// The hosts whose launcher document has finished loading since its last load
+/// started. The transition stages answer in any document, the one still
+/// loading too, so only a finished load says the launcher page's own event
+/// listeners exist.
+static READY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn set(cell: &'static OnceLock<Mutex<HashSet<String>>>) -> &'static Mutex<HashSet<String>> {
     cell.get_or_init(Default::default)
@@ -174,6 +179,28 @@ pub(crate) fn can_host_panel(label: &str) -> bool {
 
 pub(crate) fn panel_is_visible(host: &str) -> bool {
     set(&VISIBLE).lock().unwrap().contains(host)
+}
+
+/// Whether `host`'s launcher document has finished loading. Any thread.
+fn document_ready(host: &str) -> bool {
+    set(&READY).lock().unwrap().contains(host)
+}
+
+/// Record that `host`'s launcher page started loading a document, or finished
+/// loading it. Answers, for a finished load, whether its launcher shows with
+/// no transition running, so the load itself hands a latched update notice to
+/// the page now listening; a running show reads the finished load at its end
+/// instead. Any thread.
+fn launcher_page_load(host: &str, finished: bool) -> bool {
+    {
+        let mut ready = set(&READY).lock().unwrap();
+        if !finished {
+            ready.remove(host);
+            return false;
+        }
+        ready.insert(host.to_string());
+    }
+    panel_is_visible(host) && !set(&IN_FLIGHT).lock().unwrap().contains(host)
 }
 
 /// What the toggle does for the focused window.
@@ -296,10 +323,24 @@ pub(crate) async fn show_for_attention(app: &AppHandle) -> crate::LauncherPresen
         .find(|w| w.is_focused().unwrap_or(false))
         .or_else(|| hosts.first())
         .map(|w| w.label().to_string());
+    attend(host, |host| async move { show_async(app, &host).await }).await
+}
+
+/// Show a launcher for attention on `host` through `show`, under the host's
+/// transition guard, and answer what that established.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+async fn attend<Show, Shown>(host: Option<String>, show: Show) -> crate::LauncherPresentation
+where
+    Show: FnOnce(String) -> Shown,
+    Shown: std::future::Future<Output = Result<ShowEnd, String>>,
+{
     match claim_attention_host(host) {
         AttentionStart::Settled(presentation) => presentation,
         AttentionStart::Show(host, _guard) => {
-            let shown = show_async(app, &host).await;
+            let shown = show(host.clone()).await;
             if let Err(e) = &shown {
                 tracing::warn!(host = %host, error = %e, "showing the launcher for attention failed");
             }
@@ -321,8 +362,10 @@ enum AttentionStart {
 }
 
 /// Claim `host` for a show for attention. Another transition on it is
-/// contention, whatever the launcher's visibility mid-move; a launcher shown
-/// with no transition running has settled and listens.
+/// contention, whatever the launcher's visibility mid-move. A launcher shown
+/// with no transition running has settled, and listens once its document has
+/// loaded; until then it is shown with no listener, and the load hands the
+/// notice over when it finishes.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "linux", windows)),
     allow(dead_code)
@@ -335,7 +378,11 @@ fn claim_attention_host(host: Option<String>) -> AttentionStart {
         return AttentionStart::Settled(crate::LauncherPresentation::Contended);
     };
     if panel_is_visible(&host) {
-        return AttentionStart::Settled(crate::LauncherPresentation::Listening);
+        return AttentionStart::Settled(if document_ready(&host) {
+            crate::LauncherPresentation::Listening
+        } else {
+            crate::LauncherPresentation::NotShown
+        });
     }
     AttentionStart::Show(host, guard)
 }
@@ -343,8 +390,8 @@ fn claim_attention_host(host: Option<String>) -> AttentionStart {
 /// How a show ended on a host that could take the launcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ShowEnd {
-    /// The launcher took the keyboard, and its loaded page answered the shown
-    /// stage.
+    /// The launcher took the keyboard, its page answered the shown stage, and
+    /// its document had finished loading.
     Answered,
     /// The launcher took the keyboard, but its page had not finished loading
     /// or did not answer.
@@ -451,6 +498,7 @@ pub(crate) fn hide_for_host(app: &AppHandle, host: &str) {
 /// where the host is hidden in place, so a host shown again shows itself.
 pub(crate) fn close_for_host<R: tauri::Runtime>(app: &AppHandle<R>, host: &str) {
     let was_visible = set(&VISIBLE).lock().unwrap().remove(host);
+    set(&READY).lock().unwrap().remove(host);
     let host = host.to_string();
     let app_for_main = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -700,43 +748,118 @@ async fn show_async(app: &AppHandle, host: &str) -> Result<ShowEnd, String> {
     let host_window = app
         .get_webview_window(host)
         .ok_or_else(|| format!("{host} isn't open"))?;
-    let loaded = ensure_panel(app, &host_window).await?;
-    sync_focus_color(app, &host_window).await;
-    eval_launcher(app, host, "launcherSuspended", 0).await;
-    let motion = eval_launcher(app, host, "motionEnabled", 0)
-        .await
-        .as_deref()
-        == Some("true");
+    show_with(&TauriShow { app, host_window }).await
+}
+
+/// The platform's share of one launcher show on its host: the webviews'
+/// stages and the main-thread show. [`show_with`] owns their order and what
+/// the show answers, so a test stands in for the webviews.
+trait ShowSteps {
+    /// The host's label.
+    fn host(&self) -> &str;
+    /// Build the host's launcher if it has none, waiting a bounded while on
+    /// a first build's page load.
+    async fn ensure_panel(&self) -> Result<(), String>;
+    /// Give the launcher the host page's focus colour.
+    async fn sync_focus_color(&self);
+    /// Run a transition stage in the launcher page and wait, bounded, for its
+    /// answer.
+    async fn launcher_stage(&self, stage: &str) -> Option<String>;
+    /// Run a transition stage in the host page and wait, bounded, for its
+    /// answer.
+    async fn host_stage(&self, stage: &str) -> Option<String>;
+    /// Show the launcher over the host and give it the keyboard; `false` when
+    /// the host has no launcher to show.
+    async fn show_now(&self) -> Result<bool, String>;
+    /// Slide the host out and the launcher in together.
+    async fn slide_in(&self);
+    /// Hand a latched update notice to the launcher now listening.
+    fn replay_update_ui(&self);
+}
+
+/// [`ShowSteps`] on a Tauri host window and its launcher webview.
+struct TauriShow<'a> {
+    app: &'a AppHandle,
+    host_window: WebviewWindow,
+}
+
+impl ShowSteps for TauriShow<'_> {
+    fn host(&self) -> &str {
+        self.host_window.label()
+    }
+
+    async fn ensure_panel(&self) -> Result<(), String> {
+        ensure_panel(self.app, &self.host_window).await
+    }
+
+    async fn sync_focus_color(&self) {
+        sync_focus_color(self.app, &self.host_window).await;
+    }
+
+    async fn launcher_stage(&self, stage: &str) -> Option<String> {
+        eval_launcher(self.app, self.host(), stage, 0).await
+    }
+
+    async fn host_stage(&self, stage: &str) -> Option<String> {
+        eval_host(&self.host_window, stage, 0).await
+    }
+
+    async fn show_now(&self) -> Result<bool, String> {
+        let app = self.app.clone();
+        let host_window = self.host_window.clone();
+        window_ops::on_main(self.app, move || show_now(&app, &host_window)).await
+    }
+
+    async fn slide_in(&self) {
+        slide_together(self.app, &self.host_window, true).await;
+    }
+
+    fn replay_update_ui(&self) {
+        if let Some(state) = self.app.try_state::<Arc<AppState>>() {
+            crate::replay_pending_update_ui_on_launcher_shown(self.app, state.inner());
+        }
+    }
+}
+
+/// One launcher show on its host through `steps`, and how it ended.
+async fn show_with(steps: &impl ShowSteps) -> Result<ShowEnd, String> {
+    steps.ensure_panel().await?;
+    steps.sync_focus_color().await;
+    steps.launcher_stage("launcherSuspended").await;
+    let motion = steps.launcher_stage("motionEnabled").await.as_deref() == Some("true");
     if motion {
         tokio::join!(
-            eval_host(&host_window, "hostPrimeOut", 0),
-            eval_launcher(app, host, "launcherPrimeIn", 0),
+            steps.host_stage("hostPrimeOut"),
+            steps.launcher_stage("launcherPrimeIn"),
         );
     }
     // Marked before the launcher takes the keyboard, so a host resume between
     // the two cannot hand it back.
-    eval_host(&host_window, "hostCovered", 0).await;
-    let app_for_main = app.clone();
-    let host_for_main = host_window.clone();
-    let shown = window_ops::on_main(app, move || show_now(&app_for_main, &host_for_main)).await;
+    steps.host_stage("hostCovered").await;
+    let shown = steps.show_now().await;
     if !matches!(shown, Ok(true)) {
-        // No launcher took the keyboard, so nothing covers the host.
-        eval_host(&host_window, "hostUncovered", 0).await;
+        // No launcher took the keyboard, so nothing covers the host. Priming
+        // took the host's pointer, which only the resets give back.
+        steps.host_stage("hostUncovered").await;
+        if motion {
+            steps.launcher_stage("launcherReset").await;
+            steps.host_stage("hostReset").await;
+        }
         return shown.map(|_| ShowEnd::NotTaken);
     }
     if motion {
-        slide_together(app, &host_window, true).await;
+        steps.slide_in().await;
         // Make the launcher opaque before restoring the covered host.
-        eval_launcher(app, host, "launcherReset", 0).await;
-        eval_host(&host_window, "hostReset", 0).await;
+        steps.launcher_stage("launcherReset").await;
+        steps.host_stage("hostReset").await;
     }
-    let answered = eval_launcher(app, host, "launcherShown", 0).await.is_some();
-    if !(loaded && answered) {
+    let answered = steps.launcher_stage("launcherShown").await.is_some();
+    // Read after the answer: a load that finished while this show held the
+    // host's transition guard left its hand-over to this show.
+    if !(answered && document_ready(steps.host())) {
         return Ok(ShowEnd::Unanswered);
     }
-    if let Some(state) = app.try_state::<Arc<AppState>>() {
-        crate::replay_pending_update_ui_on_launcher_shown(app, state.inner());
-    }
+    steps.replay_update_ui();
     Ok(ShowEnd::Answered)
 }
 
@@ -1108,9 +1231,9 @@ fn launcher_target(app: &AppHandle) -> Result<(String, String), String> {
 
 /// Build the host's launcher if it has none, waiting on the first build for
 /// the page to finish loading (bounded by `FIRST_LOAD_TIMEOUT`) so the show
-/// never paints an empty webview. Answers whether the page had loaded: `false`
-/// only for a first build that timed out and shows anyway.
-async fn ensure_panel(app: &AppHandle, host: &WebviewWindow) -> Result<bool, String> {
+/// never paints an empty webview. A build that times out shows anyway; whether
+/// a document has loaded is [`document_ready`]'s answer, not this wait's.
+async fn ensure_panel(app: &AppHandle, host: &WebviewWindow) -> Result<(), String> {
     let (url, origin) = launcher_target(app)?;
     let (loaded_tx, loaded_rx) = tokio::sync::oneshot::channel::<()>();
     let loaded_tx = Arc::new(Mutex::new(Some(loaded_tx)));
@@ -1129,9 +1252,8 @@ async fn ensure_panel(app: &AppHandle, host: &WebviewWindow) -> Result<bool, Str
             host = host.label(),
             "launcher page load timed out; showing it anyway"
         );
-        return Ok(false);
     }
-    Ok(true)
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -1178,6 +1300,8 @@ fn build_panel(
     if exists {
         return Ok(false);
     }
+    // A label reused by a new host starts with no loaded launcher document.
+    set(&READY).lock().unwrap().remove(&label);
     let page_origin = format!("{origin}/");
     let app_for_ipc = app.clone();
     let host_for_ipc = label.clone();
@@ -1224,15 +1348,15 @@ fn build_panel(
             wry::NewWindowResponse::Deny
         })
         .with_on_page_load_handler(move |event, _url| {
-            if matches!(event, wry::PageLoadEvent::Finished) {
+            let finished = matches!(event, wry::PageLoadEvent::Finished);
+            let settled = launcher_page_load(&host_for_load, finished);
+            if finished {
                 if let Some(tx) = loaded_tx.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
                 // A reload of an already settled panel must resume its wave.
                 // During a toggle, show_async owns that handoff instead.
-                if panel_is_visible(&host_for_load)
-                    && !set(&IN_FLIGHT).lock().unwrap().contains(&host_for_load)
-                {
+                if settled {
                     let app = app_for_load.clone();
                     let host = host_for_load.clone();
                     tauri::async_runtime::spawn(async move {
@@ -1824,7 +1948,7 @@ mod tests {
         assert!(hide.contains("eval_host(host_window, \"hostUncovered\", 0)"));
         let close = body("\npub(crate) fn close_for_host<");
         assert!(close.contains("stage_js(\"hostUncovered\", 0)"));
-        let show = body("\nasync fn show_async(");
+        let show = body("\nasync fn show_with(");
         let covered = show
             .find("\"hostCovered\"")
             .expect("the show marks the host");
@@ -2703,7 +2827,10 @@ mod tests {
 
     #[test]
     fn a_show_for_attention_leaves_a_moving_launcher_alone_and_takes_a_settled_one_as_listening() {
-        use super::{claim_attention_host, set, AttentionStart, TransitionGuard, VISIBLE};
+        use super::{
+            claim_attention_host, launcher_page_load, set, AttentionStart, TransitionGuard, READY,
+            VISIBLE,
+        };
         use crate::LauncherPresentation;
 
         assert!(matches!(
@@ -2727,12 +2854,21 @@ mod tests {
         ));
         drop(moving);
 
-        // Settled and shown: it listens, and no show runs.
+        // Settled and shown, with its document still loading: nobody
+        // listens yet, and no show runs.
+        assert!(matches!(
+            claim_attention_host(Some(host.to_string())),
+            AttentionStart::Settled(LauncherPresentation::NotShown)
+        ));
+        // Settled and shown, with its document loaded: it listens, and no
+        // show runs.
+        launcher_page_load(host, true);
         assert!(matches!(
             claim_attention_host(Some(host.to_string())),
             AttentionStart::Settled(LauncherPresentation::Listening)
         ));
         visible.lock().unwrap().remove(host);
+        set(&READY).lock().unwrap().remove(host);
 
         // Idle and hidden: the show runs under the host's guard.
         match claim_attention_host(Some(host.to_string())) {
@@ -2751,5 +2887,321 @@ mod tests {
             TransitionGuard::take(host).is_some(),
             "the guard ends with the show"
         );
+    }
+
+    /// [`super::ShowSteps`] scripted for one host: what each step answers,
+    /// and the steps a show ran, in order. The launcher's first load runs
+    /// past its bound, so a build leaves its document still loading.
+    struct ScriptedShow {
+        host: String,
+        motion: bool,
+        takes: bool,
+        /// Finish the launcher's document load while the show runs its shown
+        /// stage, the transition guard still held.
+        load_during_show: bool,
+        notice: Option<(
+            crate::preflight_driver::test_driver::ScriptedDesktopDriver,
+            Arc<crate::AppState>,
+        )>,
+        steps: Mutex<Vec<String>>,
+        /// What the load's own hand-over answered when it finished mid-show.
+        handed_over: Mutex<Option<bool>>,
+    }
+
+    impl ScriptedShow {
+        fn new(host: &str, motion: bool, takes: bool) -> Self {
+            Self {
+                host: host.to_string(),
+                motion,
+                takes,
+                load_during_show: false,
+                notice: None,
+                steps: Mutex::new(Vec::new()),
+                handed_over: Mutex::new(None),
+            }
+        }
+
+        fn delivering_to(
+            mut self,
+            driver: &crate::preflight_driver::test_driver::ScriptedDesktopDriver,
+            state: &Arc<crate::AppState>,
+        ) -> Self {
+            self.notice = Some((driver.clone(), Arc::clone(state)));
+            self
+        }
+
+        fn step(&self, step: &str) {
+            self.steps.lock().unwrap().push(step.to_string());
+        }
+
+        fn steps(&self) -> Vec<String> {
+            self.steps.lock().unwrap().clone()
+        }
+    }
+
+    impl super::ShowSteps for ScriptedShow {
+        fn host(&self) -> &str {
+            &self.host
+        }
+
+        async fn ensure_panel(&self) -> Result<(), String> {
+            self.step("ensure_panel");
+            Ok(())
+        }
+
+        async fn sync_focus_color(&self) {
+            self.step("sync_focus_color");
+        }
+
+        async fn launcher_stage(&self, stage: &str) -> Option<String> {
+            self.step(stage);
+            match stage {
+                "motionEnabled" => Some(self.motion.to_string()),
+                "launcherShown" => {
+                    if self.load_during_show {
+                        let handed = super::launcher_page_load(&self.host, true);
+                        *self.handed_over.lock().unwrap() = Some(handed);
+                    }
+                    // The stage script answers in any document.
+                    Some("true".to_string())
+                }
+                _ => Some("null".to_string()),
+            }
+        }
+
+        async fn host_stage(&self, stage: &str) -> Option<String> {
+            self.step(stage);
+            Some("null".to_string())
+        }
+
+        async fn show_now(&self) -> Result<bool, String> {
+            self.step("show_now");
+            if self.takes {
+                let visible = super::set(&super::VISIBLE);
+                visible.lock().unwrap().insert(self.host.clone());
+            }
+            Ok(self.takes)
+        }
+
+        async fn slide_in(&self) {
+            self.step("slide_in");
+        }
+
+        fn replay_update_ui(&self) {
+            self.step("replay_update_ui");
+            if let Some((driver, state)) = &self.notice {
+                crate::replay_pending_update_ui_on_launcher_shown(driver, state);
+            }
+        }
+    }
+
+    const NOTICE_VERSION: &str = "0.160.0";
+
+    /// A desktop with an update notice latched and its launcher presented
+    /// for attention through `show`, with no window open.
+    fn notice_desk() -> (
+        crate::preflight_driver::test_driver::ScriptedDesktopDriver,
+        Arc<crate::AppState>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("config dir");
+        let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(crate::AppState::with_store(store));
+        state.latch_pending_update_ui_replay(crate::PendingUpdateUiReplay {
+            version: NOTICE_VERSION.to_string(),
+            installed: false,
+            notice_title: "Update postponed".to_string(),
+            notice_body: "The update was postponed.".to_string(),
+        });
+        let driver =
+            crate::preflight_driver::test_driver::ScriptedDesktopDriver::new(Arc::clone(&state));
+        (driver, state, dir)
+    }
+
+    fn attend_through(
+        driver: &crate::preflight_driver::test_driver::ScriptedDesktopDriver,
+        show: &Arc<ScriptedShow>,
+    ) {
+        let show = Arc::clone(show);
+        driver.set_attention(move || {
+            let show = Arc::clone(&show);
+            Box::pin(async move {
+                let host = show.host.clone();
+                super::attend(Some(host), |_| async { super::show_with(&*show).await }).await
+            })
+        });
+    }
+
+    /// Drop what the statics hold for `host`.
+    fn forget_launcher(host: &str) {
+        use super::{set, READY, VISIBLE};
+        let visible = set(&VISIBLE);
+        visible.lock().unwrap().remove(host);
+        set(&READY).lock().unwrap().remove(host);
+    }
+
+    /// The update notice's restore schedule: no host is visible as its
+    /// presenter starts, the boot window's page load triggers while the
+    /// presenter waits for it, and the launcher's first load runs past its
+    /// bound. Neither the first show nor the trigger's rerun finds the
+    /// launcher's document loaded, so the notice stays latched; the load's
+    /// own hand-over delivers it when it finishes, and only then, once.
+    #[tokio::test]
+    async fn an_update_notice_waits_for_the_launcher_document_and_is_delivered_once_it_loads() {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+
+        let host = "lib-attention-slow::w-1";
+        let (driver, state, _dir) = notice_desk();
+        let show = Arc::new(ScriptedShow::new(host, false, true).delivering_to(&driver, &state));
+        attend_through(&driver, &show);
+
+        let presenter = tokio::spawn({
+            let driver = driver.clone();
+            let state = Arc::clone(&state);
+            async move { crate::deliver_pending_update_ui(&driver, &state, true).await }
+        });
+        tokio::task::yield_now().await;
+        driver.add_window(ScriptedWindow::new(host, "Boot"));
+        assert!(
+            !crate::deliver_pending_update_ui(&driver, &state, false).await,
+            "the boot window's trigger presented beside the running presenter"
+        );
+        let delivered = tokio::time::timeout(Duration::from_secs(10), presenter)
+            .await
+            .expect("the presenter ends")
+            .expect("the presenter joins");
+
+        assert!(
+            !delivered,
+            "a launcher whose document had not loaded took the notice"
+        );
+        assert!(
+            state.has_pending_update_ui_replay(),
+            "the notice was consumed before the launcher's document loaded"
+        );
+        assert!(driver.emitted_update_versions().is_empty());
+        assert_eq!(
+            driver.presentation_calls(),
+            2,
+            "fixture: the trigger's rerun pass did not run"
+        );
+        assert!(
+            super::panel_is_visible(host),
+            "fixture: the launcher was not shown"
+        );
+
+        // The document finishes loading under the settled launcher.
+        assert!(
+            super::launcher_page_load(host, true),
+            "the finished load of a settled launcher did not hand the notice over"
+        );
+        assert!(crate::replay_pending_update_ui_on_launcher_shown(
+            &driver, &state
+        ));
+        assert!(!crate::deliver_pending_update_ui(&driver, &state, false).await);
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "the notice goes once, when the document has loaded"
+        );
+        forget_launcher(host);
+    }
+
+    /// A trigger that lands while a shown launcher reloads finds its new
+    /// document still loading: the notice stays latched until the reload
+    /// finishes, and that load hands it over once.
+    #[tokio::test]
+    async fn an_update_notice_triggered_during_a_launcher_reload_waits_for_the_reloaded_document() {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+
+        let host = "lib-attention-reload::w-1";
+        let (driver, state, _dir) = notice_desk();
+        driver.add_window(ScriptedWindow::new(host, "Host"));
+        let show = Arc::new(ScriptedShow::new(host, false, true).delivering_to(&driver, &state));
+        attend_through(&driver, &show);
+        // Shown and loaded, then reloading.
+        let visible = super::set(&super::VISIBLE);
+        visible.lock().unwrap().insert(host.to_string());
+        super::launcher_page_load(host, true);
+        assert!(!super::launcher_page_load(host, false));
+
+        assert!(
+            !crate::deliver_pending_update_ui(&driver, &state, false).await,
+            "a launcher in the middle of a reload took the notice"
+        );
+        assert!(state.has_pending_update_ui_replay());
+        assert!(driver.emitted_update_versions().is_empty());
+        assert!(show.steps().is_empty(), "a shown launcher was shown again");
+
+        assert!(super::launcher_page_load(host, true));
+        assert!(crate::replay_pending_update_ui_on_launcher_shown(
+            &driver, &state
+        ));
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()]
+        );
+        forget_launcher(host);
+    }
+
+    /// A first load that runs past its bound and finishes while the show
+    /// still holds the host's transition guard leaves its hand-over to the
+    /// show, which reads the finished load at its end and delivers the
+    /// notice once.
+    #[tokio::test]
+    async fn a_launcher_load_that_finishes_during_its_show_is_handed_the_notice_by_that_show() {
+        use crate::preflight_driver::test_driver::ScriptedWindow;
+
+        let host = "lib-attention-late::w-1";
+        let (driver, state, _dir) = notice_desk();
+        driver.add_window(ScriptedWindow::new(host, "Host"));
+        let mut show = ScriptedShow::new(host, false, true).delivering_to(&driver, &state);
+        show.load_during_show = true;
+        let show = Arc::new(show);
+        attend_through(&driver, &show);
+
+        crate::deliver_pending_update_ui(&driver, &state, false).await;
+
+        assert_eq!(
+            *show.handed_over.lock().unwrap(),
+            Some(false),
+            "fixture: the load did not finish under the running show"
+        );
+        assert_eq!(
+            driver.emitted_update_versions(),
+            vec![NOTICE_VERSION.to_string()],
+            "the show did not hand over the notice its load left to it"
+        );
+        assert!(!state.has_pending_update_ui_replay());
+        forget_launcher(host);
+    }
+
+    /// A show that no launcher takes uncovers the host. A host primed for the
+    /// slide gets its pointer back through both resets; with no motion
+    /// nothing was primed.
+    #[tokio::test]
+    async fn a_show_no_launcher_takes_resets_a_primed_host() {
+        for motion in [true, false] {
+            let show = ScriptedShow::new(
+                &format!("lib-attention-untaken-{motion}::w-1"),
+                motion,
+                false,
+            );
+            assert_eq!(super::show_with(&show).await, Ok(super::ShowEnd::NotTaken));
+            let steps = show.steps();
+            let shown = steps
+                .iter()
+                .position(|step| step == "show_now")
+                .expect("the show tried to show the launcher");
+            let expected: &[&str] = if motion {
+                &["hostUncovered", "launcherReset", "hostReset"]
+            } else {
+                &["hostUncovered"]
+            };
+            assert_eq!(&steps[shown + 1..], expected, "motion={motion}");
+            assert!(!super::panel_is_visible(&show.host));
+        }
     }
 }

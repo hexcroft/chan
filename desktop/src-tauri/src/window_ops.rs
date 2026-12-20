@@ -2023,8 +2023,8 @@ async fn request_remote_tmux(
 
 /// Run `f` on the Tauri main thread and await its result. Tauri window
 /// ops must run there; this bridges the async consumer task to it.
-pub(crate) async fn on_main<T: Send + 'static>(
-    app: &AppHandle,
+pub(crate) async fn on_main<R: tauri::Runtime, T: Send + 'static>(
+    app: &AppHandle<R>,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();

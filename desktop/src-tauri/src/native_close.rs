@@ -466,8 +466,8 @@ pub(crate) fn prepare_with_revision(
     )
 }
 
-fn prepare_with_page(
-    app: &AppHandle,
+fn prepare_with_page<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     label: &str,
     occupancy: String,
     terminal_exit: bool,
@@ -518,9 +518,9 @@ fn prepare_inner<R: tauri::Runtime>(
     )))
 }
 
-pub(crate) async fn answer(
-    app: AppHandle,
-    window: WebviewWindow,
+pub(crate) async fn answer<R: NativeCloseRuntime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
     id: &str,
     occupancy: &str,
     close: bool,
@@ -529,9 +529,9 @@ pub(crate) async fn answer(
     answer_with_revision(app, window, id, occupancy, close, moved, None).await
 }
 
-pub(crate) async fn answer_with_revision(
-    app: AppHandle,
-    window: WebviewWindow,
+pub(crate) async fn answer_with_revision<R: NativeCloseRuntime>(
+    app: AppHandle<R>,
+    window: WebviewWindow<R>,
     id: &str,
     occupancy: &str,
     close: bool,
@@ -645,7 +645,7 @@ pub(crate) async fn answer_with_revision(
                 if let Some(hold) = closing.take() {
                     hold.release_for_quit();
                 }
-                quit_after_close(&app);
+                R::quit_after_close(&app);
             }
             return Ok(Answer::Closed);
         }
@@ -691,7 +691,7 @@ pub(crate) async fn answer_with_revision(
         if let Some(hold) = closing.take() {
             hold.release_for_quit();
         }
-        quit_after_close(&app);
+        R::quit_after_close(&app);
         return Ok(Answer::Closed);
     }
     if let (Some(devserver_id), Some(guard)) =
@@ -706,8 +706,9 @@ pub(crate) async fn answer_with_revision(
         let reservation = reservation
             .take()
             .ok_or("the control window close holds no reservation")?;
+        let desktop = R::desktop(&app).ok_or("this runtime tears down no devserver")?;
         crate::close_control_window_natively(
-            &app,
+            &desktop,
             &state,
             devserver_id.to_string(),
             reservation,
@@ -724,7 +725,7 @@ pub(crate) async fn answer_with_revision(
     }
     drop(window_claim.take());
     if pending.decision.last_shown {
-        quit_after_close(&app);
+        R::quit_after_close(&app);
     }
     Ok(Answer::Closed)
 }
@@ -763,13 +764,13 @@ pub(super) async fn close_remote_window(
     Ok(true)
 }
 
-fn quit_after_close(app: &AppHandle) {
-    crate::request_last_window_quit_after_close(app);
-}
-
 /// A connecting/control/unread page has no SPA modal. The same native decision
 /// is answered through a safe native dialog, with navigation checked again too.
-pub(crate) fn request_without_page(app: &AppHandle, label: &str, page: crate::serve::PageReading) {
+pub(crate) fn request_without_page<R: NativeCloseRuntime>(
+    app: &AppHandle<R>,
+    label: &str,
+    page: crate::serve::PageReading,
+) {
     request_without_page_preserving(app, label, page, page);
 }
 
@@ -778,8 +779,8 @@ pub(crate) fn request_without_page(app: &AppHandle, label: &str, page: crate::se
 /// page read when the question was raised: a window that leaves it before the
 /// answer closes nothing. A remote window whose SPA could not be asked closes
 /// on a reading that keeps its record.
-pub(crate) fn request_without_page_preserving(
-    app: &AppHandle,
+pub(crate) fn request_without_page_preserving<R: NativeCloseRuntime>(
+    app: &AppHandle<R>,
     label: &str,
     observed_page: crate::serve::PageReading,
     effective_page: crate::serve::PageReading,
@@ -791,7 +792,7 @@ pub(crate) fn request_without_page_preserving(
             Ok(None) => return,
             Err(error) => {
                 tracing::warn!(%error, "native close preparation failed");
-                show_close_error(app, &error);
+                R::show_close_error(app, &error);
                 return;
             }
         };
@@ -831,12 +832,12 @@ pub(crate) fn request_without_page_preserving(
             .await
             {
                 tracing::warn!(%error, "native close answer failed");
-                show_close_error(&app_answer, &error);
+                R::show_close_error(&app_answer, &error);
             }
         });
     };
     if last {
-        crate::native_dialog::close_window(app, &format!(
+        R::confirm_last_window_close(app, &format!(
             "This is chan's last shown window. Closing it quits chan and ends {other_sessions} other live terminal sessions owned by this app."
         ), finish);
     } else {
@@ -844,14 +845,87 @@ pub(crate) fn request_without_page_preserving(
     }
 }
 
-fn show_close_error(app: &AppHandle, error: &str) {
-    use tauri_plugin_dialog::DialogExt;
-    app.dialog()
-        .message(format!(
-            "Window could not be closed: {error}. Try again when its owner is available."
-        ))
-        .title("Close Window")
-        .show(|_| {});
+/// What a native close needs from its runtime beyond Tauri's own surface: the
+/// desktop host that tears a control window's devserver down, the native
+/// dialogs, and the quit after chan's last shown window closes. The rest of a
+/// close is generic over the runtime, so tests run it on the mock runtime.
+pub(crate) trait NativeCloseRuntime: tauri::Runtime {
+    /// The host a control window's close tears its devserver down through.
+    type Desktop: crate::preflight_driver::DesktopActionHost;
+
+    /// `app`'s desktop host, or `None` on a runtime that has none.
+    fn desktop(app: &AppHandle<Self>) -> Option<Self::Desktop>;
+
+    /// Ask whether to close chan's last shown window, which quits chan, and
+    /// hand the answer to `on_result`.
+    fn confirm_last_window_close(
+        app: &AppHandle<Self>,
+        message: &str,
+        on_result: impl FnOnce(bool) + Send + 'static,
+    );
+
+    /// Tell the user that a native close failed.
+    fn show_close_error(app: &AppHandle<Self>, error: &str);
+
+    /// Quit once chan's last shown window has closed.
+    fn quit_after_close(app: &AppHandle<Self>);
+}
+
+impl NativeCloseRuntime for tauri::Wry {
+    type Desktop = AppHandle;
+
+    fn desktop(app: &AppHandle) -> Option<AppHandle> {
+        Some(app.clone())
+    }
+
+    fn confirm_last_window_close(
+        app: &AppHandle,
+        message: &str,
+        on_result: impl FnOnce(bool) + Send + 'static,
+    ) {
+        crate::native_dialog::close_window(app, message, on_result);
+    }
+
+    fn show_close_error(app: &AppHandle, error: &str) {
+        use tauri_plugin_dialog::DialogExt;
+        app.dialog()
+            .message(format!(
+                "Window could not be closed: {error}. Try again when its owner is available."
+            ))
+            .title("Close Window")
+            .show(|_| {});
+    }
+
+    fn quit_after_close(app: &AppHandle) {
+        crate::request_last_window_quit_after_close(app);
+    }
+}
+
+/// The mock runtime has no dialogs, no desktop host and no process to quit,
+/// so a test whose close would need one fails loudly instead of passing.
+#[cfg(test)]
+impl NativeCloseRuntime for tauri::test::MockRuntime {
+    type Desktop = crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+    fn desktop(_app: &AppHandle<Self>) -> Option<Self::Desktop> {
+        None
+    }
+
+    fn confirm_last_window_close(
+        _app: &AppHandle<Self>,
+        message: &str,
+        _on_result: impl FnOnce(bool) + Send + 'static,
+    ) {
+        panic!("the mock runtime has no dialog to ask: {message}");
+    }
+
+    fn show_close_error(_app: &AppHandle<Self>, error: &str) {
+        panic!("a native close failed: {error}");
+    }
+
+    fn quit_after_close(_app: &AppHandle<Self>) {
+        panic!("the mock runtime has no process to quit");
+    }
 }
 
 #[cfg(test)]

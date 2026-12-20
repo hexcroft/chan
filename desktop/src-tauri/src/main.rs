@@ -536,16 +536,18 @@ impl<'a> UpdateUiPresenting<'a> {
         Some(Self { state, held: true })
     }
 
-    /// Whether a trigger arrived during the last presentation, consuming its
-    /// request; otherwise give up the role. Both under the lock a new trigger
-    /// takes, so a trigger either reaches this presenter or becomes the next.
+    /// Whether a trigger arrived during the last presentation while a notice
+    /// is still latched, consuming its request; otherwise give up the role.
+    /// Decided under the lock a new trigger takes, after any delivery, so a
+    /// trigger for a notice latched at any point either reaches this
+    /// presenter or becomes the next.
     fn present_again(&mut self) -> bool {
         let mut presenter = self
             .state
             .update_ui_presenter
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if std::mem::take(&mut presenter.rerun) {
+        if std::mem::take(&mut presenter.rerun) && self.state.has_pending_update_ui_replay() {
             return true;
         }
         presenter.running = false;
@@ -1512,7 +1514,8 @@ fn wire_devserver_watcher(
         &conn,
         seed,
         |conn_gen| {
-            let activated = window_watcher_wiring::activate_devserver_window_watcher(prepared);
+            let activated =
+                window_watcher_wiring::activate_devserver_window_watcher(prepared, conn_gen);
             let cancel = activated.cancel_tx;
             let snapshot = activated.snapshot;
             let view = activated.view;
@@ -1541,6 +1544,7 @@ fn wire_devserver_watcher(
                 Arc::clone(state),
                 id.to_string(),
                 conn.clone(),
+                conn_gen,
                 cancel.subscribe(),
             );
             state
@@ -1880,16 +1884,46 @@ async fn reap_devserver_control_terminal_of_run<D: preflight_driver::PreflightPa
     if let Some(incarnation) = incarnation {
         destroy_window_if_incarnation_host(host, state, &label, incarnation).await;
     }
-    if let Some(embedded) = state.embedded() {
-        let _ = embedded
-            .reap_control_window_with_policy(
-                &label,
-                chan_server::ExpectedControlTenant::Exact(prefix.to_string()),
-                chan_server::DiscardPolicy::AllowLiveTerminals,
-            )
-            .await;
-    }
+    reap_expected_control_tenant(
+        state,
+        &label,
+        chan_server::ExpectedControlTenant::Exact(prefix.to_string()),
+    )
+    .await;
     Some(removed_buried)
+}
+
+/// Reap the control tenant `expected` names for the window `label`, leaving
+/// any other tenant mapped. The caller already took the run that owned the
+/// tenant, so a tenant that stays (another one mapped since, or a reap that
+/// failed) has nothing left to reap it, and is logged.
+async fn reap_expected_control_tenant(
+    state: &AppState,
+    label: &str,
+    expected: chan_server::ExpectedControlTenant,
+) {
+    let Some(embedded) = state.embedded() else {
+        return;
+    };
+    match embedded
+        .reap_control_window_with_policy(
+            label,
+            expected,
+            chan_server::DiscardPolicy::AllowLiveTerminals,
+        )
+        .await
+    {
+        Ok(chan_server::ReapControlWindowOutcome::Replaced) => tracing::warn!(
+            window = %label,
+            "another control tenant took the window before its reap; it stays mapped"
+        ),
+        Err(error) => tracing::warn!(
+            window = %label,
+            %error,
+            "reaping a control tenant failed; it stays mapped"
+        ),
+        Ok(_) => {}
+    }
 }
 
 /// Atomically take ONLY the retiring control-terminal resources for `id` while
@@ -1938,15 +1972,7 @@ async fn reap_devserver_control_terminal_fenced<D: preflight_driver::PreflightPa
     if let Some(inc) = retiring_incarnation {
         destroy_window_if_incarnation_host(host, state, &label, inc).await;
     }
-    if let Some(embedded) = state.embedded() {
-        let _ = embedded
-            .reap_control_window_with_policy(
-                &label,
-                expected_tenant,
-                chan_server::DiscardPolicy::AllowLiveTerminals,
-            )
-            .await;
-    }
+    reap_expected_control_tenant(state, &label, expected_tenant).await;
     Ok(removed_buried)
 }
 
@@ -2330,15 +2356,7 @@ async fn finish_devserver_retirement<D: preflight_driver::DesktopActionHost>(
     if let Some(incarnation) = retired.control_incarnation {
         destroy_window_if_incarnation_host(host, state, &label, incarnation).await;
     }
-    if let Some(embedded) = state.embedded() {
-        let _ = embedded
-            .reap_control_window_with_policy(
-                &label,
-                retired.control_tenant,
-                chan_server::DiscardPolicy::AllowLiveTerminals,
-            )
-            .await;
-    }
+    reap_expected_control_tenant(state, &label, retired.control_tenant).await;
     if let Some(task) = retired.watcher_task {
         let _ = task.await;
     }
@@ -3220,15 +3238,12 @@ async fn cleanup_failed_devserver_connect<D: preflight_driver::PreflightPageHost
             removed_buried,
         } => {
             destroy_window_if_incarnation_host(host, state, &label, own.incarnation).await;
-            if let Some(embedded) = state.embedded() {
-                let _ = embedded
-                    .reap_control_window_with_policy(
-                        &label,
-                        chan_server::ExpectedControlTenant::Exact(own.prefix),
-                        chan_server::DiscardPolicy::AllowLiveTerminals,
-                    )
-                    .await;
-            }
+            reap_expected_control_tenant(
+                state,
+                &label,
+                chan_server::ExpectedControlTenant::Exact(own.prefix),
+            )
+            .await;
             FailedConnectCleanupOutcome {
                 removed_buried,
                 emit_control_attention: false,
@@ -3243,15 +3258,12 @@ async fn cleanup_failed_devserver_connect<D: preflight_driver::PreflightPageHost
             clear_devserver_active_transfers(state, id);
             if let Some(own) = own {
                 destroy_window_if_incarnation_host(host, state, &label, own.incarnation).await;
-                if let Some(embedded) = state.embedded() {
-                    let _ = embedded
-                        .reap_control_window_with_policy(
-                            &label,
-                            chan_server::ExpectedControlTenant::Exact(own.prefix),
-                            chan_server::DiscardPolicy::AllowLiveTerminals,
-                        )
-                        .await;
-                }
+                reap_expected_control_tenant(
+                    state,
+                    &label,
+                    chan_server::ExpectedControlTenant::Exact(own.prefix),
+                )
+                .await;
             }
             if let Some(task) = watcher_task {
                 let _ = task.await;
@@ -5300,14 +5312,14 @@ fn spawn_launch_update_check(_app: tauri::AppHandle) {
 /// Emit any latched update-abort replay into a launcher that has just become
 /// visible and answered on its host, consuming the latch atomically so it
 /// fires at most once.
-pub(crate) fn replay_pending_update_ui_on_launcher_shown(
-    app: &tauri::AppHandle,
+pub(crate) fn replay_pending_update_ui_on_launcher_shown<D: preflight_driver::DesktopActionHost>(
+    host: &D,
     state: &Arc<AppState>,
 ) -> bool {
     let Some(replay) = take_pending_update_ui_for(state, LauncherPresentation::Listening) else {
         return false;
     };
-    emit_update_ui_replay(app, replay);
+    host.emit_update_ui_replay(state, replay);
     true
 }
 
@@ -5368,7 +5380,8 @@ async fn visible_launcher_hosts<D: preflight_driver::PreflightPageHost>(host: &D
 /// With `wait_for_host`, first wait briefly for an asynchronously restored host
 /// window to become visible. One presenter runs at a time: a trigger arriving
 /// while one presents has it present once more rather than presenting beside
-/// it. Answers whether this call delivered the replay.
+/// it, including after it delivered one. Answers whether this call delivered
+/// a replay.
 pub(crate) async fn deliver_pending_update_ui<D: preflight_driver::DesktopActionHost>(
     host: &D,
     state: &Arc<AppState>,
@@ -5386,14 +5399,15 @@ pub(crate) async fn deliver_pending_update_ui<D: preflight_driver::DesktopAction
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
+    let mut delivered = false;
     loop {
         let presentation = host.present_launcher_for_attention().await;
         if let Some(replay) = take_pending_update_ui_for(state, presentation) {
             host.emit_update_ui_replay(state, replay);
-            return true;
+            delivered = true;
         }
-        if !state.has_pending_update_ui_replay() || !presenting.present_again() {
-            return false;
+        if !presenting.present_again() {
+            return delivered;
         }
     }
 }
@@ -6727,7 +6741,6 @@ fn commit_and_dispatch_reload_on_main<D: preflight_driver::PreflightPageHost>(
             Navigated,
             WatcherQueued {
                 ack_rx: tokio::sync::oneshot::Receiver<window_watcher::ReloadDispatchOutcome>,
-                prepared: Option<close_preflight::PreparedTarget>,
             },
             Aborted(&'static str),
             DispatchFailed(String),
@@ -6811,23 +6824,23 @@ fn commit_and_dispatch_reload_on_main<D: preflight_driver::PreflightPageHost>(
                     started_gen,
                     commit_deadline: Some(handoff_deadline),
                 });
+                // Sent from the turn that commits, before the page is
+                // navigated here or its Reload leaves for a watcher. A restore
+                // that follows, when the dispatch fails or the watcher never
+                // navigates, is a transition the page takes after a commit
+                // point too.
+                if let Some(p) = prepared_owned.as_ref() {
+                    emit_commit_point_on_main(&host_commit, std::slice::from_ref(p));
+                }
                 match route_window_reload_tracked(
                     &state_commit,
                     &label_commit,
                     token_stored,
                     expected_reload,
                 ) {
-                    Ok(Some(ack_rx)) => ReloadCommitStep::WatcherQueued {
-                        ack_rx,
-                        prepared: prepared_owned,
-                    },
+                    Ok(Some(ack_rx)) => ReloadCommitStep::WatcherQueued { ack_rx },
                     Ok(None) => match host_commit.reload_in_page(&label_commit) {
-                        Ok(()) => {
-                            if let Some(p) = prepared_owned.as_ref() {
-                                emit_commit_point_on_main(&host_commit, std::slice::from_ref(p));
-                            }
-                            ReloadCommitStep::Navigated
-                        }
+                        Ok(()) => ReloadCommitStep::Navigated,
                         Err(err) => ReloadCommitStep::DispatchFailed(err),
                     },
                     Err(err) => ReloadCommitStep::DispatchFailed(err),
@@ -6840,41 +6853,29 @@ fn commit_and_dispatch_reload_on_main<D: preflight_driver::PreflightPageHost>(
                 restore_guard.disarm();
                 Ok(LeaveOutcome::Navigated)
             }
-            Ok(ReloadCommitStep::WatcherQueued {
-                mut ack_rx,
-                prepared,
-            }) => {
-                let dispatched = loop {
-                    let remaining =
-                        handoff_deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        // A watcher checks the deadline, navigates and
-                        // acknowledges under the retarget lock, so once this
-                        // side holds it past the deadline the dispatch has
-                        // either been acknowledged or can no longer happen.
-                        break reload_state.retarget_tickets.with_lock(|_| {
-                            matches!(
-                                ack_rx.try_recv(),
-                                Ok(window_watcher::ReloadDispatchOutcome::Navigated)
-                            )
-                        });
-                    }
-                    if let Ok(outcome) = tokio::time::timeout(remaining, &mut ack_rx).await {
-                        break matches!(
-                            outcome,
+            Ok(ReloadCommitStep::WatcherQueued { mut ack_rx }) => {
+                // The wait runs on tokio's clock, so it ends under a paused
+                // test clock too; unpaused, it reads the same instant the
+                // watcher checks against.
+                let wait_until = tokio::time::Instant::now()
+                    + handoff_deadline.saturating_duration_since(std::time::Instant::now());
+                let dispatched = match tokio::time::timeout_at(wait_until, &mut ack_rx).await {
+                    Ok(outcome) => matches!(
+                        outcome,
+                        Ok(window_watcher::ReloadDispatchOutcome::Navigated)
+                    ),
+                    // A watcher checks the deadline, navigates and
+                    // acknowledges under the retarget lock, so once this side
+                    // holds it past the deadline the dispatch has either been
+                    // acknowledged or can no longer happen.
+                    Err(_) => reload_state.retarget_tickets.with_lock(|_| {
+                        matches!(
+                            ack_rx.try_recv(),
                             Ok(window_watcher::ReloadDispatchOutcome::Navigated)
-                        );
-                    }
+                        )
+                    }),
                 };
                 if dispatched {
-                    if let Some(p) = prepared {
-                        let host_cp = host.clone();
-                        let _ = host
-                            .on_main(move || {
-                                emit_commit_point_on_main(&host_cp, std::slice::from_ref(&p));
-                            })
-                            .await;
-                    }
                     restore_guard.disarm();
                     Ok(LeaveOutcome::Navigated)
                 } else {
@@ -7011,9 +7012,11 @@ fn reload_local_window_with_request(
 }
 
 /// Ask the connection's watcher to retarget this existing native window from
-/// its fresh feed snapshot. A not-ready attempt keeps the page and waits for
-/// the watcher's next try. Missing connections or absent/stopped watchers leave
-/// Reload to the in-page `location.reload()` through `Ok(false)`.
+/// its fresh feed snapshot. An untracked attempt the watcher finds not ready
+/// keeps the page and waits for the watcher's next try; a tracked one is
+/// rejected at once, and the preflight waiting on it restores the page.
+/// Missing connections or absent/stopped watchers leave Reload to the in-page
+/// `location.reload()` through `Ok(false)`.
 fn reload_devserver_window_from_feed(
     state: &Arc<AppState>,
     label: &str,
@@ -7198,9 +7201,9 @@ async fn request_close_window(
 /// route read from the window's webview on the main thread before it runs
 /// this close: the command, the close button and the macOS menu for a devserver
 /// window. A route without a reading lets `close_devserver_window` read once.
-async fn close_window_with_page(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
+async fn close_window_with_page<R: native_close::NativeCloseRuntime>(
+    app: tauri::AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
     page: Option<serve::PageReading>,
 ) -> Result<(), String> {
     let closing = window.label();
@@ -7211,8 +7214,9 @@ async fn close_window_with_page(
     if let Some(id) = closing.strip_prefix("control-terminal-") {
         let state = Arc::clone(app.state::<Arc<AppState>>().inner());
         let id = id.to_string();
+        let desktop = R::desktop(&app).ok_or("this runtime tears down no devserver")?;
         run_sealed_connection_teardown(
-            &app,
+            &desktop,
             &state,
             SealedTeardownOptions::interactive_devserver(id, false),
         )
@@ -7246,8 +7250,9 @@ async fn close_window_with_page(
 }
 
 /// Close a watcher-managed DEVSERVER window (`lib-<library_id>::<window_id>`).
-/// On its connecting page the close hides it and keeps its record. Anywhere
-/// else it closes immediately while its registry DELETE runs asynchronously.
+/// On its connecting page, or with no page read from a window still open, the
+/// close hides it and keeps its record. On its live page it closes
+/// immediately while its registry DELETE runs asynchronously.
 /// Record the close intent before destroying the native surface. A stale feed
 /// snapshot must keep treating this label as suppressed when the DELETE cannot
 /// reach the server; reconnect retries the same intent without reopening it.
@@ -7278,11 +7283,16 @@ fn close_devserver_window<R: tauri::Runtime>(
         }
         // No page was read: the window is gone, as it is for a second close
         // that runs after the first one destroyed it, or its URL cannot be
-        // read. Nothing says it left the connecting page, so its record
-        // stays. A bury would store the label over the title that the first
-        // close kept, so the close changes no list either and destroys what
-        // is left of the native window.
+        // read, or its page could not be asked. Nothing says it left the
+        // connecting page, so its record stays. A window still open under
+        // the label is hidden as the connecting page's close hides it, so the
+        // watcher does not build it again from the record the user closed.
+        // A window already gone changes no list: a bury would store the label
+        // over the title that the first close kept.
         serve::PageReading::Unread => {
+            if app.get_webview_window(&label).is_some() {
+                serve::bury_window_now(app, &state, &label);
+            }
             tracing::info!(window = %label, "closed devserver window shows no page; its record stays");
             return window.destroy().map_err(err);
         }
@@ -11486,8 +11496,9 @@ impl<D: preflight_driver::PreflightPageHost> Drop for PreparedRestoreGuard<D> {
     }
 }
 
-/// Dispatch informational one-way `commit_point` to all prepared windows on the
-/// main thread immediately before dispatching unprevented close or discard.
+/// Dispatch informational one-way `commit_point` to all prepared windows from
+/// the main-thread turn that commits their close or Reload, before that turn
+/// closes or navigates them or hands the Reload to a window watcher.
 pub(crate) fn emit_commit_point_on_main<D: preflight_driver::PreflightPageHost>(
     host: &D,
     prepared: &[close_preflight::PreparedTarget],
@@ -11718,6 +11729,8 @@ async fn dispatch_single_finalize<D: preflight_driver::PreflightPageHost>(
 
 /// Renew a frozen page's commit lease when headroom before `host_commit_deadline`
 /// is below the finalize timeout + safety margin, restoring the page on failure.
+/// Answers the lease's deadline after this call: `host_commit_deadline`, or the
+/// renewed one.
 #[allow(clippy::too_many_arguments)]
 async fn renew_single_lease_if_needed<D: preflight_driver::PreflightPageHost>(
     host: &D,
@@ -11728,11 +11741,11 @@ async fn renew_single_lease_if_needed<D: preflight_driver::PreflightPageHost>(
     earliest_disarm_sent: Option<std::time::Instant>,
     cli_deadline: Option<std::time::Instant>,
     caller_retired: &mut Option<chan_server::handoff::CallerRetired>,
-) -> Result<(), String> {
+) -> Result<std::time::Instant, String> {
     use close_preflight::{
         backstop_commit_deadline_from, can_fit_phase_in_cli_deadline, clamp_timeout_to_deadline,
         effective_commit_deadline, needs_lease_renewal, ClosePreflightFinalizeDetail,
-        FinalizeStatus,
+        FinalizeStatus, HOST_COMMIT_LEASE_MS,
     };
 
     if caller_retired.as_ref().is_some_and(|r| r.is_retired()) {
@@ -11745,6 +11758,7 @@ async fn renew_single_lease_if_needed<D: preflight_driver::PreflightPageHost>(
         cli_deadline,
         earliest_disarm_sent.map(backstop_commit_deadline_from),
     );
+    let mut lease_deadline = host_commit_deadline;
     if needs_lease_renewal(host_commit_deadline, finalize_timeout, now) {
         if !can_fit_phase_in_cli_deadline(active_deadline, finalize_timeout, now) {
             dispatch_resume_and_restore_on_main(host, std::slice::from_ref(target)).await;
@@ -11788,6 +11802,7 @@ async fn renew_single_lease_if_needed<D: preflight_driver::PreflightPageHost>(
                 "lease renewal failed before discard".to_string()
             });
         }
+        lease_deadline = renew_sent + std::time::Duration::from_millis(HOST_COMMIT_LEASE_MS);
     }
 
     if caller_retired.as_ref().is_some_and(|r| r.is_retired()) {
@@ -11795,7 +11810,7 @@ async fn renew_single_lease_if_needed<D: preflight_driver::PreflightPageHost>(
         return Err("cancelled".to_string());
     }
 
-    Ok(())
+    Ok(lease_deadline)
 }
 
 /// Shared single-target discard finalize step with short-lease headroom check,
@@ -12350,7 +12365,7 @@ pub(crate) async fn run_single_window_preflight<D: preflight_driver::DesktopActi
                 // Run any needed non-destructive lease renewal FIRST so the
                 // main-thread consequence re-evaluation and reservation happen
                 // immediately before the actual CommitDiscard dispatch.
-                if let Err(err) = renew_single_lease_if_needed(
+                let lease_deadline = match renew_single_lease_if_needed(
                     host,
                     state,
                     &target,
@@ -12362,11 +12377,14 @@ pub(crate) async fn run_single_window_preflight<D: preflight_driver::DesktopActi
                 )
                 .await
                 {
-                    // Every error the renewal returns has already sent the
-                    // page its restore; a second one would be redundant.
-                    restore_guard.disarm();
-                    return Err(err);
-                }
+                    Ok(lease_deadline) => lease_deadline,
+                    Err(err) => {
+                        // Every error the renewal returns has already sent the
+                        // page its restore; a second one would be redundant.
+                        restore_guard.disarm();
+                        return Err(err);
+                    }
+                };
 
                 enum PreDiscardDispatch {
                     Dispatched {
@@ -12461,6 +12479,20 @@ pub(crate) async fn run_single_window_preflight<D: preflight_driver::DesktopActi
                             None
                         };
                         let discard_sent = std::time::Instant::now();
+                        // The renewal ran before this turn was queued, and a
+                        // late turn can find the page's short lease too close
+                        // to its end for the discard round trip: no copy is
+                        // deleted then.
+                        if close_preflight::needs_lease_renewal(
+                            lease_deadline,
+                            finalize_timeout,
+                            discard_sent,
+                        ) {
+                            drop(reservation);
+                            return PreDiscardDispatch::Abort(
+                                "commit lease ran short before discard".to_string(),
+                            );
+                        }
                         let active_deadline = close_preflight::effective_commit_deadline(
                             None,
                             earliest_for_gate.map(backstop_commit_deadline_from),
@@ -14300,8 +14332,9 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
 
         // Single final commit UI turn: revalidate effective commit deadline,
         // caller retirement, claims, control run identity, gateway membership,
-        // and native target incarnations immediately before synchronous guarded
-        // control-window detachment and unprevented graceful close dispatch.
+        // and every target's native incarnation and page generation before
+        // synchronous guarded control-window detachment and unprevented
+        // graceful close dispatch.
         // Slow async runtime shutdown stays outside the UI turn.
         let host_commit = host.clone();
         let state_commit = Arc::clone(state);
@@ -14360,12 +14393,12 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
                 }
                 let live_set: std::collections::HashSet<&str> =
                     current_live.iter().map(String::as_str).collect();
-                // A control close detaches its tenant in this turn, which
-                // cannot be undone, so every approved page must still be the
-                // one the preflight saw before anything is detached or closed.
-                let reaps_control = control_reap_commit.is_some();
+                // The claims prove only that no destroy ended them: a
+                // replacement can take a label before the old window's destroy
+                // arrives. Every approved page must still be the one the
+                // preflight saw before anything is detached or closed.
                 for entry @ (label, exp_inc, exp_gen) in &expected_commit {
-                    if !reaps_control || !live_set.contains(label.as_str()) {
+                    if !live_set.contains(label.as_str()) {
                         continue;
                     }
                     if verify_native_target_on_main(
@@ -19955,6 +19988,62 @@ mod tests {
         );
     }
 
+    /// The same red-dot, through the native question its delivery raises and
+    /// that question's answer: the remote window closes with its record kept
+    /// and is hidden as a connecting page's close hides it, so the watcher's
+    /// next pass does not build the window the user closed again.
+    #[tokio::test]
+    async fn an_undelivered_close_prompt_answered_natively_hides_the_remote_window() {
+        let devserver = ClosingDevserver::start().await;
+        devserver.window_at(WebviewUrl::External(LIVE_PAGE.parse().unwrap()));
+        // Another shown window, so the close is not chan's last and the
+        // native question answers itself without a dialog.
+        WebviewWindowBuilder::new(
+            &devserver.app,
+            "local::w-stays",
+            WebviewUrl::App("index.html".into()),
+        )
+        .build()
+        .expect("a second mock window");
+        let app = devserver.app.handle();
+
+        let delivery = serve::deliver_confirm_close_or_fallback(
+            CLOSED_LABEL,
+            || Err("the webview did not take the script".to_string()),
+            || serve::read_page(app, CLOSED_LABEL),
+            |observed_page, effective_page| {
+                crate::native_close::request_without_page_preserving(
+                    app,
+                    CLOSED_LABEL,
+                    observed_page,
+                    effective_page,
+                );
+            },
+        );
+
+        assert_eq!(
+            delivery,
+            serve::ConfirmCloseDelivery::FallbackNativeClose {
+                observed_page: serve::PageReading::Other,
+                effective_page: serve::PageReading::Unread,
+            }
+        );
+        // The answer runs as its own task; the hide it sends marks its end.
+        devserver
+            .requests_through("POST /api/library/windows/w-1/visibility")
+            .await;
+        devserver.assert_hidden().await;
+        let (_, record) = devserver
+            .state
+            .devserver_feed
+            .record_for_native_label(CLOSED_LABEL)
+            .expect("the closed window's record stays");
+        assert!(
+            !window_watcher::should_show(&record, &devserver.view.suppressed_snapshot()),
+            "the watcher's next pass would build the closed window again"
+        );
+    }
+
     /// A close that reads no page of the window keeps its record. A second
     /// close sent while the first is in flight reads none once the first
     /// close's destroy is handled: the native window is gone from the
@@ -20114,7 +20203,7 @@ mod tests {
         let command = source_region(
             MAIN_RS,
             "\nasync fn request_close_window(",
-            "\nasync fn close_window_with_page(",
+            "\nasync fn close_window_with_page<",
         );
         assert!(
             command.contains("if window.label().starts_with(\"lib-\")"),
@@ -20218,7 +20307,7 @@ mod tests {
         let command = source_region(
             MAIN_RS,
             "\nasync fn request_close_window(",
-            "\nasync fn close_window_with_page(",
+            "\nasync fn close_window_with_page<",
         );
         assert!(
             command.contains("close_window_with_page(app, window, Some(page)).await")
@@ -20227,7 +20316,7 @@ mod tests {
         );
         let close = source_region(
             MAIN_RS,
-            "\nasync fn close_window_with_page(",
+            "\nasync fn close_window_with_page<",
             "\nfn close_devserver_window<",
         );
         let devserver_arm = close
@@ -30164,6 +30253,93 @@ mod tests {
             }
         }
 
+        /// A plain Disconnect, with no control window to reap, whose final
+        /// turn finds a same-label replacement that took the label before the
+        /// old window's destroy arrived, so the old window's claim still
+        /// reads active: the close aborts with nothing closed, the devserver
+        /// stays connected, and the approved pages are restored.
+        #[tokio::test]
+        async fn plain_disconnect_closes_nothing_when_its_final_turn_finds_a_replacement_before_its_destroy(
+        ) {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let ds_id = "ds-plain-rep";
+            let label_a = "lib-plain-rep::w-a";
+            let label_b = "lib-plain-rep::w-b";
+            state
+                .devservers
+                .set(ds_id.into(), mock_devserver_conn(9983, "box-plain-rep"));
+            state.devserver_feed.register_windows(
+                ds_id.into(),
+                Arc::new(Mutex::new(
+                    window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                        sample_remote_record("lib-plain-rep", "w-a", None),
+                        sample_remote_record("lib-plain-rep", "w-b", None),
+                    ]),
+                )),
+            );
+
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.install_clean_page_responders();
+            let inc_a = driver.add_registered_window(label_a, "Win A", "doc-a");
+            driver.add_registered_window(label_b, "Win B", "doc-b");
+
+            // Turn 1: probe w-a; Turn 2: probe w-b; Turn 3: seal barrier;
+            // Turn 4: final commit UI turn.
+            let replacement = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let replacement_hook = Arc::clone(&replacement);
+            driver.set_on_main_hook(move |drv, turn| {
+                if turn == 4 {
+                    let inc = drv.add_registered_window(label_a, "Fresh A", "doc-fresh-a");
+                    replacement_hook.store(inc, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+
+            let options = SealedTeardownOptions::interactive_devserver(ds_id.into(), false);
+            assert!(
+                options.control_reap.is_none(),
+                "fixture: a plain Disconnect"
+            );
+            let res = run_sealed_connection_teardown(&driver, &state, options).await;
+
+            let inc_fresh = replacement.load(std::sync::atomic::Ordering::SeqCst);
+            assert_ne!(inc_fresh, 0, "fixture: the final turn saw no replacement");
+            assert_ne!(inc_fresh, inc_a);
+            assert_eq!(
+                res,
+                Err("window changed during disconnect".to_string()),
+                "a replacement seen by the final turn aborts a plain Disconnect"
+            );
+            assert!(state.devservers.is_connected(ds_id));
+            assert!(driver.has_window(label_a), "the replacement stays open");
+            assert!(driver.has_window(label_b));
+            assert!(driver.graceful_closes().is_empty(), "nothing is closed");
+            assert!(
+                driver.destroyed_windows().is_empty(),
+                "nothing is destroyed"
+            );
+            assert!(
+                !driver.dispatched_finalize().iter().any(|(_, detail)| {
+                    detail.action == close_preflight::FinalizeAction::CommitPoint
+                }),
+                "no page is told its close committed"
+            );
+            let mut restored = driver.restored_labels();
+            restored.sort();
+            assert_eq!(
+                restored,
+                vec![label_a.to_string(), label_b.to_string()],
+                "the approved pages are restored"
+            );
+            assert!(!state.close_preflight.claims.has_non_quit_claim());
+            assert!(!state
+                .close_preflight
+                .connection_admission
+                .is_entity_sealed(Some(ds_id), None));
+        }
+
         #[tokio::test]
         async fn reload_commit_gate_rejects_invalidated_claim_or_shutdown_seal_and_restores() {
             use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
@@ -31637,6 +31813,130 @@ mod tests {
             assert!(driver.terminal_shutdown_actions().is_empty());
         }
 
+        /// A Discard whose CommitDiscard turn lands after the page's short
+        /// lease has less headroom left than the discard round trip needs,
+        /// though well before the commit backstop, restores the page and
+        /// sends no CommitDiscard, so no recovery copy is deleted.
+        #[tokio::test]
+        async fn a_discard_turn_that_lands_past_the_lease_headroom_restores_the_page_without_discarding(
+        ) {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+            use close_preflight::{ClosePreflightFinalized, FinalizeAction, FinalizeStatus};
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let label = "local::w-late-discard";
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            // A focused window, whose discard round trip takes
+            // FINALIZE_TIMEOUT_VISIBLE plus the renewal margin.
+            driver.add_registered_window(label, "Late Discard", "doc-late-discard");
+            driver.set_preflight_handler(|drv, lbl, detail| {
+                let doc_id = detail
+                    .document_id
+                    .clone()
+                    .unwrap_or_else(|| format!("doc-{lbl}"));
+                let reg = &drv.state().close_preflight.registry;
+                reg.handle_ack(lbl, &detail.request_id, &doc_id)?;
+                reg.handle_report(
+                    lbl,
+                    dirty_report(&detail.request_id, &doc_id, lbl, Some("discard")),
+                )
+            });
+            // When the page's current short lease started: its freeze, or
+            // its last renewal.
+            let lease_started: Arc<Mutex<Option<std::time::Instant>>> = Arc::default();
+            let lease_started_page = Arc::clone(&lease_started);
+            driver.set_finalize_handler(move |drv, lbl, detail| {
+                let reply = |status, short_lease_disarmed| ClosePreflightFinalized {
+                    operation_id: detail.operation_id.clone(),
+                    request_id: detail.request_id.clone(),
+                    document_id: detail.document_id.clone(),
+                    status,
+                    short_lease_disarmed,
+                    verified_targets: detail.targets.clone().unwrap_or_default(),
+                    updated_report: None,
+                    reasons: Vec::new(),
+                };
+                let registry = &drv.state().close_preflight.registry;
+                match detail.action {
+                    FinalizeAction::FreezeAndVerify => {
+                        *lease_started_page.lock().unwrap() = Some(std::time::Instant::now());
+                        registry.handle_finalized(lbl, reply(FinalizeStatus::FrozenOk, false))
+                    }
+                    FinalizeAction::RenewLease => {
+                        *lease_started_page.lock().unwrap() = Some(std::time::Instant::now());
+                        registry.handle_finalized(lbl, reply(FinalizeStatus::LeaseRenewed, false))
+                    }
+                    FinalizeAction::CommitDiscard => {
+                        registry.handle_finalized(lbl, reply(FinalizeStatus::DiscardedOk, true))
+                    }
+                    _ => Ok(()),
+                }
+            });
+            // The first main turn after the page froze is the CommitDiscard
+            // turn: it runs once the lease has less than the headroom left.
+            let headroom = close_preflight::FINALIZE_TIMEOUT_VISIBLE
+                + std::time::Duration::from_millis(close_preflight::LEASE_RENEW_HEADROOM_MARGIN_MS);
+            let late_by = std::time::Duration::from_millis(close_preflight::HOST_COMMIT_LEASE_MS)
+                .saturating_sub(headroom)
+                + std::time::Duration::from_millis(300);
+            let delayed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let delayed_turn = Arc::clone(&delayed);
+            let lease_started_turn = Arc::clone(&lease_started);
+            driver.set_on_main_hook(move |_, _| {
+                let Some(started) = *lease_started_turn.lock().unwrap() else {
+                    return;
+                };
+                if !delayed_turn.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(
+                        (started + late_by).saturating_duration_since(std::time::Instant::now()),
+                    );
+                }
+            });
+
+            let (claim, _) =
+                try_claim_single_window(&state, label, close_preflight::ClaimKind::SingleClose)
+                    .expect("claim");
+            let began = std::time::Instant::now();
+            let res = run_single_window_preflight(
+                &driver,
+                &state,
+                label,
+                close_preflight::ClosePreflightAction::Close,
+                close_preflight::ClosePreflightMode::Interactive,
+                close_preflight::NORMAL_DRAIN_MS,
+                close_preflight::ActiveTransferKind::None,
+                "Close without these edits",
+                claim.op_id(),
+                None,
+                None,
+            )
+            .await;
+
+            assert!(
+                delayed.load(std::sync::atomic::Ordering::SeqCst),
+                "fixture: no main turn ran after the page froze"
+            );
+            assert!(
+                began.elapsed()
+                    < std::time::Duration::from_millis(close_preflight::BACKSTOP_COMMIT_WINDOW_MS),
+                "fixture: the late turn ran past the commit backstop"
+            );
+            match res {
+                Err(error) => assert_eq!(error, "commit lease ran short before discard"),
+                Ok(_) => panic!("a discard past the lease headroom went ahead"),
+            }
+            assert_eq!(
+                finalize_actions_for(&driver, label),
+                vec![
+                    FinalizeAction::FreezeAndVerify,
+                    FinalizeAction::ResumeAndRestore,
+                ],
+                "a late turn sends no CommitDiscard"
+            );
+            assert_eq!(driver.restored_labels(), vec![label.to_string()]);
+        }
+
         #[tokio::test]
         async fn single_window_and_reload_delayed_freeze_renews_lease_before_discard_and_restores_on_failure(
         ) {
@@ -32654,6 +32954,18 @@ mod tests {
                 expected.commit_deadline.is_some(),
                 "a frozen page's reload handoff must carry its commit deadline"
             );
+            assert_eq!(
+                driver
+                    .dispatched_finalize()
+                    .into_iter()
+                    .map(|(_, detail)| detail.action)
+                    .collect::<Vec<_>>(),
+                vec![
+                    close_preflight::FinalizeAction::FreezeAndVerify,
+                    close_preflight::FinalizeAction::CommitPoint,
+                ],
+                "the commit turn tells the page before it hands the Reload to the watcher"
+            );
             request
                 .ack
                 .expect("preflight reload handoff must carry a dispatch acknowledgment")
@@ -32756,13 +33068,108 @@ mod tests {
                 vec![label.to_string()],
                 "the frozen page is restored"
             );
-            assert!(
-                !driver.dispatched_finalize().iter().any(|(_, detail)| {
-                    detail.action == close_preflight::FinalizeAction::CommitPoint
-                }),
-                "a Reload that never navigated commits nothing"
+            assert_eq!(
+                driver
+                    .dispatched_finalize()
+                    .into_iter()
+                    .map(|(_, detail)| detail.action)
+                    .collect::<Vec<_>>(),
+                vec![
+                    close_preflight::FinalizeAction::FreezeAndVerify,
+                    close_preflight::FinalizeAction::CommitPoint,
+                    close_preflight::FinalizeAction::ResumeAndRestore,
+                ],
+                "the commit turn's commit point is followed by the restore of a Reload that never navigated"
             );
             assert!(driver.reloaded_in_page().is_empty());
+            assert!(!state.close_preflight.claims.has_non_quit_claim());
+        }
+
+        /// A watcher that holds the retarget lock as a preflight's wait for
+        /// its queued Reload runs out, and acknowledges the navigation before
+        /// it lets go, has navigated the page: the preflight reads the
+        /// acknowledgment under that lock once its wait ends, so the page
+        /// counts as navigated and is not restored. The wait runs on tokio's
+        /// clock, which this test pauses and runs past the deadline.
+        #[tokio::test(start_paused = true)]
+        async fn a_reload_acknowledged_under_the_retarget_lock_as_its_wait_ends_counts_as_navigated(
+        ) {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let label = "lib-late-ack::w-1";
+            state.devservers.set(
+                "ds-late-ack".into(),
+                mock_devserver_conn(9990, "box-late-ack"),
+            );
+            state.devserver_feed.register_windows(
+                "ds-late-ack".into(),
+                Arc::new(Mutex::new(
+                    window_watcher_wiring::DevserverWindowSnapshot::from(vec![
+                        sample_remote_record("lib-late-ack", "w-1", None),
+                    ]),
+                )),
+            );
+            let view = Arc::new(window_watcher::WatcherViewState::default());
+            state
+                .devserver_watcher_views
+                .lock()
+                .unwrap()
+                .insert("ds-late-ack".into(), Arc::clone(&view));
+
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.install_clean_page_responders();
+            driver.add_registered_window(label, "Late Ack", "doc-late-ack");
+
+            let preflight = tokio::spawn({
+                let driver = driver.clone();
+                let state = Arc::clone(&state);
+                async move { run_reload_preflight(&driver, &state, label, None).await }
+            });
+            let mut queued = view.take_reload_requests_with_targets();
+            while !queued.contains_key(label) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                queued = view.take_reload_requests_with_targets();
+            }
+            let ack = queued
+                .remove(label)
+                .and_then(|request| request.ack)
+                .expect("a tracked Reload request");
+
+            // The watcher takes the retarget lock before the wait runs out
+            // and acknowledges only well after it has run out.
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let watcher_state = Arc::clone(&state);
+            let watcher = std::thread::spawn(move || {
+                watcher_state.retarget_tickets.with_lock(|_| {
+                    locked_tx.send(()).expect("the test waits for the lock");
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    ack.ack_navigated();
+                });
+            });
+            locked_rx
+                .recv()
+                .expect("the watcher holds the retarget lock");
+            tokio::time::advance(std::time::Duration::from_millis(
+                close_preflight::BACKSTOP_COMMIT_WINDOW_MS + 1_000,
+            ))
+            .await;
+            let outcome = preflight
+                .await
+                .expect("preflight task")
+                .expect("the preflight settles");
+            watcher.join().expect("the watcher thread");
+
+            assert_eq!(
+                outcome,
+                close_preflight::LeaveOutcome::Navigated,
+                "a Reload acknowledged under the lock as the wait ended was navigated"
+            );
+            assert!(
+                driver.restored_labels().is_empty(),
+                "a navigated page is not restored"
+            );
             assert!(!state.close_preflight.claims.has_non_quit_claim());
         }
 
@@ -34323,6 +34730,18 @@ mod tests {
                 Some(2),
                 "the published connection keeps its control run"
             );
+            // A Connect while a teardown holds the seal changes nothing on a
+            // devserver connected already, so it answers as it does unsealed.
+            let seal = state
+                .close_preflight
+                .connection_admission
+                .seal_entities(vec![id.to_string()], Vec::new());
+            assert_eq!(
+                admit_devserver_connect(&driver, &state, id, None),
+                Ok(close_preflight::ConnectAdmission::Connected),
+                "a Connect of a connected devserver during a sealed teardown was refused"
+            );
+            drop(seal);
 
             // The exit watcher kept a failed script's terminal after an older
             // request last read no reconnect block.
@@ -34519,15 +34938,40 @@ mod tests {
             );
         }
 
+        /// How a workspace poll's connection ended while its fetch was in
+        /// flight.
+        #[derive(Clone, Copy, Debug)]
+        enum PollOutlived {
+            /// Retired, stopping the poll and dropping its generation, and
+            /// replaced by a reconnect.
+            Retired,
+            /// Stopped, with its generation still the published one.
+            Stopped,
+            /// Replaced by a newer generation, with its stop not sent.
+            Replaced,
+        }
+
+        /// A workspace poll writes only while it is running and its
+        /// generation is the published one: each half of that check alone
+        /// keeps a late fetch out of the feed.
         #[tokio::test]
         async fn a_workspace_poll_that_outlives_its_connection_writes_nothing_into_the_replacement()
         {
             use axum::response::IntoResponse;
 
-            for answer in [
+            for (answer, outlived) in [
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 axum::http::StatusCode::OK,
-            ] {
+            ]
+            .into_iter()
+            .flat_map(|answer| {
+                [
+                    PollOutlived::Retired,
+                    PollOutlived::Stopped,
+                    PollOutlived::Replaced,
+                ]
+                .map(|outlived| (answer, outlived))
+            }) {
                 let dir = tempfile::tempdir().expect("tempdir");
                 let state = test_state(dir.path());
                 let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
@@ -34587,27 +35031,44 @@ mod tests {
                 );
                 arrived.recv().await.expect("A's poll is fetching");
 
-                // A retires with its fetch in flight, and a reconnect publishes
-                // B, up and with no workspaces yet.
-                assert!(retire_devserver_generation(&state, id, None).is_some());
-                let gen_b = state
-                    .devservers
-                    .set_returning_gen(id.to_string(), mock_devserver_conn(port, "box-b"));
+                // A's connection ends with its fetch in flight, and the feed
+                // reads up with no workspaces.
+                let published = match outlived {
+                    PollOutlived::Retired => {
+                        assert!(retire_devserver_generation(&state, id, None).is_some());
+                        state
+                            .devservers
+                            .set_returning_gen(id.to_string(), mock_devserver_conn(port, "box-b"))
+                    }
+                    PollOutlived::Stopped => {
+                        let _ = stop_devserver_watcher(&state, id, DevserverWatcherStop::StopOnly);
+                        gen_a
+                    }
+                    PollOutlived::Replaced => state
+                        .close_preflight
+                        .connection_admission
+                        .with_admission_locked(|| {
+                            state.devservers.remove(id);
+                            state.devservers.set_returning_gen(
+                                id.to_string(),
+                                mock_devserver_conn(port, "box-b"),
+                            )
+                        }),
+                };
                 state.devserver_feed.set_down(id, false);
                 state
                     .devserver_feed
                     .set_workspaces(id.to_string(), Vec::new());
 
                 release.notify_one();
-                tokio::time::timeout(std::time::Duration::from_secs(10), poll)
-                    .await
-                    .expect("A's poll ends")
-                    .expect("A's poll task joins");
+                // The feed is read whether or not the poll ended: one that
+                // wrote for a connection that is gone polls on, too.
+                let ended = tokio::time::timeout(std::time::Duration::from_secs(10), poll).await;
 
-                assert!(state.devservers.is_generation(id, gen_b));
+                assert!(state.devservers.is_generation(id, published));
                 assert!(
                     !state.devserver_feed.is_down(id),
-                    "{answer}: A's late fetch marked B down"
+                    "{answer} {outlived:?}: A's late fetch marked the devserver down"
                 );
                 assert_eq!(
                     state
@@ -34618,8 +35079,11 @@ mod tests {
                         .get(id)
                         .map(Vec::len),
                     Some(0),
-                    "{answer}: A's late rows landed in B's feed"
+                    "{answer} {outlived:?}: A's late rows landed in the feed"
                 );
+                ended
+                    .unwrap_or_else(|_| panic!("{answer} {outlived:?}: A's poll did not end"))
+                    .expect("A's poll task joins");
                 server.abort();
             }
         }
@@ -34970,6 +35434,47 @@ mod tests {
                     "{first:?}: the joined trigger presents again only when the first show did not listen"
                 );
             }
+        }
+
+        /// A second notice latched and triggered while the presenter hands
+        /// the first one over finds that presenter running, so its trigger
+        /// asks it to present again and stands aside. The presenter keeps that
+        /// request past its delivery and presents the second notice too.
+        #[tokio::test]
+        async fn a_notice_triggered_while_the_presenter_delivers_another_is_presented_by_it_too() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+            use futures::FutureExt;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            driver.add_registered_window("local::w-host", "Host", "doc-host");
+            latch_update_notice(&state, "0.152.0");
+            let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let triggered_hook = Arc::clone(&triggered);
+            driver.set_update_ui_emit_hook(move |drv| {
+                if triggered_hook.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let state = Arc::clone(drv.state());
+                latch_update_notice(&state, "0.153.0");
+                assert_eq!(
+                    deliver_pending_update_ui(drv, &state, false).now_or_never(),
+                    Some(false),
+                    "the second trigger finds the presenter running and stands aside"
+                );
+            });
+
+            assert!(deliver_pending_update_ui(&driver, &state, false).await);
+
+            assert!(triggered.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(
+                driver.emitted_update_versions(),
+                vec!["0.152.0".to_string(), "0.153.0".to_string()],
+                "the presenter dropped the second trigger's request with its delivery"
+            );
+            assert!(!state.has_pending_update_ui_replay());
+            assert_eq!(driver.presentation_calls(), 2);
         }
     }
 }

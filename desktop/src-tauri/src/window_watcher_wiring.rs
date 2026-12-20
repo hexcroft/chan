@@ -303,9 +303,10 @@ struct RemoteLaunch {
     /// Monotonic token minted by `WindowBuilds::begin` to scope cancellation
     /// and sealed-build cleanup to one build attempt.
     build_token: u64,
-    /// Approved reload target identity retained across `InFlight` and `Waiting`
-    /// retries so a `NotReady` -> `Retry` never loses `(deadline,
-    /// native_incarnation, started_gen)`.
+    /// Approved reload target identity of an untracked Reload, retained across
+    /// `InFlight` and `Waiting` retries so a `NotReady` -> `Retry` keeps its
+    /// `(deadline, native_incarnation, started_gen)` and retires once stale. A
+    /// tracked Reload refused as `NotReady` retires at once instead.
     approved_reload: Option<ReloadTargetIdentity>,
     /// Optional preflight handoff acknowledgment carried until actual UI
     /// navigation dispatch succeeds or the attempt aborts/retires.
@@ -2507,6 +2508,29 @@ impl FeedRounds {
     }
 }
 
+/// Run `write`, a background task's write into `id`'s launcher state, only
+/// while the task still belongs to the connection it was started for: its
+/// `stop` not sent and `conn_gen` still `id`'s published generation.
+/// Retirement sends the stop and drops the generation under the admission
+/// lock, so the check and the write share that lock. `None`, writing nothing,
+/// once that connection is gone, whatever replaced it.
+fn write_for_generation<T>(
+    state: &AppState,
+    id: &str,
+    conn_gen: u64,
+    stop: &watch::Receiver<DevserverWatcherStop>,
+    write: impl FnOnce() -> T,
+) -> Option<T> {
+    state
+        .close_preflight
+        .connection_admission
+        .with_admission_locked(|| {
+            let current =
+                !(*stop.borrow()).is_stopped() && state.devservers.is_generation(id, conn_gen);
+            current.then(write)
+        })
+}
+
 /// Stream a devserver's window-set feed into `snapshot` + wake `change` on every
 /// push, reconnecting on a dropped socket until `cancel` fires. The server
 /// pushes a full snapshot on connect, so a drop self-heals on the next reconcile.
@@ -2524,6 +2548,7 @@ async fn run_devserver_window_feed(
     id: String,
     app: AppHandle,
     conn: DevserverConn,
+    conn_gen: u64,
     feed: DevserverWindowFeed,
     state: Arc<AppState>,
     mut cancel: watch::Receiver<DevserverWatcherStop>,
@@ -2536,6 +2561,7 @@ async fn run_devserver_window_feed(
     const WARN_EVERY: Duration = Duration::from_secs(5 * 60);
     let mut last_warn: Option<std::time::Instant> = None;
     let mut rounds = FeedRounds::default();
+    let stop = cancel.clone();
     loop {
         // A `watch` (not a `Notify`) so the cancel PERSISTS: a disconnect that
         // flips it while we are between selects is still seen here, not missed.
@@ -2552,13 +2578,18 @@ async fn run_devserver_window_feed(
                 // on fresh TCP). Mark Unreachable + raise attention on the
                 // real flip; entry_from_devserver renders the red icon off the
                 // flag, and it clears on the next frame inside the stream, or
-                // here on a round the devserver declined.
-                let flipped = rounds.settle(
-                    round,
-                    std::time::Instant::now(),
-                    state.devservers.is_connected(&id),
-                    |unreachable| state.devserver_feed.set_unreachable(&id, unreachable),
-                );
+                // here on a round the devserver declined. The flag is keyed by
+                // id, so a round that outlived this connection writes nothing
+                // over a replacement's, and the feed ends; a current
+                // generation is a connection record that exists.
+                let now = std::time::Instant::now();
+                let Some(flipped) = write_for_generation(&state, &id, conn_gen, &stop, || {
+                    rounds.settle(round, now, true, |unreachable| {
+                        state.devserver_feed.set_unreachable(&id, unreachable)
+                    })
+                }) else {
+                    return;
+                };
                 if let Some(event) = flipped {
                     let _ = crate::launcher_panel::emit_event(&app, event, &id);
                     if let Some(embedded) = state.embedded() {
@@ -3100,9 +3131,11 @@ pub(crate) fn spawn_devserver_color_watch(
     state: Arc<AppState>,
     id: String,
     conn: DevserverConn,
+    conn_gen: u64,
     mut cancel: watch::Receiver<DevserverWatcherStop>,
-) {
+) -> tauri::async_runtime::JoinHandle<()> {
     const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
+    let stop = cancel.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             if (*cancel.borrow_and_update()).is_stopped() {
@@ -3110,7 +3143,7 @@ pub(crate) fn spawn_devserver_color_watch(
             }
             tokio::select! {
                 _ = cancel.changed() => return,
-                result = stream_color_feed(&state, &id, &conn) => {
+                result = stream_color_feed(&state, &id, &conn, conn_gen, &stop) => {
                     if let Err(e) = result {
                         tracing::debug!(
                             devserver = %id,
@@ -3128,7 +3161,7 @@ pub(crate) fn spawn_devserver_color_watch(
                 _ = tokio::time::sleep(RECONNECT_BACKOFF) => {}
             }
         }
-    });
+    })
 }
 
 /// One `{ color }` frame of the devserver colour watch.
@@ -3140,11 +3173,15 @@ struct LocalColorFrame {
 /// One connection's lifetime on the devserver colour watch: raw devservers auth
 /// with bearer; gateway devservers auth with the devserver-gate cookie. Each
 /// `{ color }` frame refreshes the per-devserver colour cache, re-pushing the
-/// launcher feed only on a real change.
+/// launcher feed only on a real change. The cache is keyed by id, so a frame
+/// that outlived the connection `conn_gen` writes nothing over a
+/// replacement's colour.
 async fn stream_color_feed(
     state: &Arc<AppState>,
     id: &str,
     conn: &DevserverConn,
+    conn_gen: u64,
+    stop: &watch::Receiver<DevserverWatcherStop>,
 ) -> Result<(), String> {
     let mut ws = if conn.gateway.is_some() {
         connect_gateway_ws(conn, "/api/library/local-color/watch").await?
@@ -3163,7 +3200,10 @@ async fn stream_color_feed(
     // NOT drive the Unreachable flag (the window feed owns it -- one writer).
     keepalive_pump(&mut ws, FEED_PING_INTERVAL, FEED_MAX_MISSED, |text| {
         if let Ok(frame) = serde_json::from_str::<LocalColorFrame>(text) {
-            if state.devserver_feed.set_color(id.to_string(), frame.color) {
+            let changed = write_for_generation(state, id, conn_gen, stop, || {
+                state.devserver_feed.set_color(id.to_string(), frame.color)
+            });
+            if changed == Some(true) {
                 if let Some(embedded) = state.embedded() {
                     embedded.signal_library_change();
                 }
@@ -3233,6 +3273,7 @@ pub(crate) async fn prepare_devserver_window_watcher(
 /// teardown after windows are already closing.
 pub(crate) fn activate_devserver_window_watcher(
     prepared: PreparedDevserverWatcher,
+    conn_gen: u64,
 ) -> ActivatedDevserverWatcher {
     let PreparedDevserverWatcher {
         id,
@@ -3268,6 +3309,7 @@ pub(crate) fn activate_devserver_window_watcher(
         id,
         app.clone(),
         conn.clone(),
+        conn_gen,
         feed.clone(),
         state,
         cancel_rx.clone(),
@@ -3428,6 +3470,68 @@ mod tests {
             in_page.get(),
             0,
             "a navigated Reload is not reloaded in page too"
+        );
+    }
+
+    /// A local Reload's deadline check, navigation and acknowledgment share
+    /// the retarget lock with the preflight waiting on it. While a preflight
+    /// whose wait has run out holds that lock, the watcher's pass neither
+    /// navigates nor acknowledges; once the lock is free, past the deadline,
+    /// it navigates nothing and its Reload reports rejected, as the
+    /// preflight read it.
+    #[test]
+    fn a_local_reload_waits_for_a_preflight_holding_the_retarget_lock_and_then_navigates_nothing() {
+        let dir = tempfile::tempdir().expect("config dir");
+        let record = local_record();
+        let loaded: tauri::Url = LOADED.parse().expect("the loaded URL");
+        let app = local_window_app(&dir.path().join("config.json"), &record, &loaded);
+        let addr: SocketAddr = LOCAL_ADDR.parse().expect("address");
+        let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let (request, ack_rx) = ReloadRequest::tracked(Some(ReloadTargetIdentity {
+            native_incarnation: 0,
+            started_gen: 0,
+            commit_deadline: Some(deadline),
+        }));
+
+        // The preflight takes the lock before the deadline and reads the
+        // acknowledgment, still holding it, once the deadline has passed.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let preflight_state = Arc::clone(&state);
+        let preflight = std::thread::spawn(move || {
+            let mut ack_rx = ack_rx;
+            let read = preflight_state.retarget_tickets.with_lock(|_| {
+                locked_tx.send(()).expect("the test waits for the lock");
+                std::thread::sleep(
+                    deadline.saturating_duration_since(std::time::Instant::now())
+                        + Duration::from_millis(100),
+                );
+                ack_rx.try_recv()
+            });
+            (read, ack_rx)
+        });
+        locked_rx
+            .recv()
+            .expect("the preflight holds the retarget lock");
+        refresh_local_window_for_target(app.handle(), addr, &record, Some(request), |_| true);
+        let (read, mut ack_rx) = preflight.join().expect("the preflight thread");
+
+        assert_eq!(
+            read,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+            "the watcher acknowledged a Reload while the preflight held the retarget lock"
+        );
+        let window = app
+            .get_webview_window(&native_label(&record))
+            .expect("the window");
+        assert_eq!(
+            window.url().expect("url"),
+            loaded,
+            "a Reload past its deadline navigated"
+        );
+        assert_eq!(
+            ack_rx.try_recv(),
+            Ok(crate::window_watcher::ReloadDispatchOutcome::Rejected)
         );
     }
 
@@ -6695,6 +6799,107 @@ mod tests {
             !err.declined,
             "a dropped connection read as a declined upgrade"
         );
+    }
+
+    /// A colour frame that arrives on a connection after it was retired and a
+    /// reconnect published a replacement writes nothing over the
+    /// replacement's colour, though the retired watch has not yet seen its
+    /// stop; a frame on the live connection does write.
+    #[tokio::test]
+    async fn a_colour_frame_that_outlives_its_connection_leaves_the_replacements_colour() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (colour_tx, mut colour_rx) = tokio::sync::mpsc::unbounded_channel::<&str>();
+        let (read_tx, mut read_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let devserver = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while let Some(colour) = colour_rx.recv().await {
+                let frame = serde_json::json!({ "color": colour }).to_string();
+                ws.send(Message::Text(frame.into())).await.unwrap();
+                // The watch reads frames in order, so its pong to a ping sent
+                // after the frame says it has handled the frame.
+                ws.send(Message::Ping(Vec::new().into())).await.unwrap();
+                loop {
+                    match ws.next().await {
+                        Some(Ok(Message::Pong(_))) => break,
+                        Some(Ok(_)) => continue,
+                        other => panic!("the colour watch went away: {other:?}"),
+                    }
+                }
+                let _ = read_tx.send(());
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("config dir");
+        let store = Arc::new(Mutex::new(crate::config::ConfigStore::at_path(
+            dir.path().join("config.json"),
+        )));
+        let state = Arc::new(AppState::with_store(store));
+        let id = "dev-colour";
+        let conn = |name: &str| DevserverConn {
+            host: "127.0.0.1".into(),
+            port,
+            token: "tok".into(),
+            name: name.into(),
+            gateway: None,
+            devserver_version: None,
+        };
+        let colour =
+            |state: &AppState| state.devserver_feed.colors.lock().unwrap().get(id).cloned();
+        let gen_a = state
+            .devservers
+            .set_returning_gen(id.to_string(), conn("box-a"));
+        let (stop_a, watch_a) = watch::channel(DevserverWatcherStop::Running);
+        let watch = spawn_devserver_color_watch(
+            Arc::clone(&state),
+            id.to_string(),
+            conn("box-a"),
+            gen_a,
+            watch_a,
+        );
+
+        colour_tx.send("#111111").unwrap();
+        read_rx
+            .recv()
+            .await
+            .expect("the watch read the first frame");
+        assert_eq!(
+            colour(&state).as_deref(),
+            Some("#111111"),
+            "fixture: a frame on the live connection set no colour"
+        );
+
+        // A retires and a reconnect publishes B with its own colour; A's stop
+        // has not reached its watch.
+        let gen_b = state
+            .close_preflight
+            .connection_admission
+            .with_admission_locked(|| {
+                state.devservers.remove(id);
+                state
+                    .devservers
+                    .set_returning_gen(id.to_string(), conn("box-b"))
+            });
+        assert_ne!(gen_a, gen_b);
+        state
+            .devserver_feed
+            .set_color(id.to_string(), Some("#222222".into()));
+
+        colour_tx.send("#333333").unwrap();
+        read_rx.recv().await.expect("the watch read the late frame");
+        assert_eq!(
+            colour(&state).as_deref(),
+            Some("#222222"),
+            "a frame from the retired connection overwrote the replacement's colour"
+        );
+
+        drop(stop_a);
+        watch.abort();
+        devserver.abort();
     }
 
     /// A mock feed endpoint that takes `answers.len()` connections in turn:

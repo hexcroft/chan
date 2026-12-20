@@ -5454,7 +5454,7 @@ mod tests {
         // reconnect block instead of stranding it on a destroyed window.
         assert!(arm.contains("control_terminal_dead"));
         let close_owner = include_str!("main.rs")
-            .split("async fn close_window_with_page(")
+            .split("async fn close_window_with_page<")
             .nth(1)
             .unwrap()
             .split("fn close_devserver_window")

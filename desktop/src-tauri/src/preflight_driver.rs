@@ -969,6 +969,12 @@ pub(crate) mod test_driver {
     >;
     type ConfirmHandler = Arc<dyn Fn(&ScriptedDesktopDriver, &str, &str) -> bool + Send + Sync>;
     type OnMainHook = Arc<dyn Fn(&ScriptedDesktopDriver, usize) + Send + Sync>;
+    type AttentionHandler = Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = crate::LauncherPresentation> + Send>>
+            + Send
+            + Sync,
+    >;
+    type UpdateUiEmitHook = Arc<dyn Fn(&ScriptedDesktopDriver) + Send + Sync>;
     type TmuxDetachHook =
         Arc<dyn Fn(&AppState, &str, &str, Option<(&str, u64)>) -> Result<(), String> + Send + Sync>;
     type RemoteDiscardHook = Arc<
@@ -1026,6 +1032,8 @@ pub(crate) mod test_driver {
         launchers_closed: AtomicUsize,
         presentations: Mutex<VecDeque<ScriptedPresentation>>,
         presentation_calls: AtomicUsize,
+        attention: Mutex<Option<AttentionHandler>>,
+        update_ui_emit_hook: Mutex<Option<UpdateUiEmitHook>>,
         webview2_subscriptions: Mutex<HashMap<(close_preflight::WebView2Udf, u64), u32>>,
         embedded_stopped: AtomicUsize,
         terminal_shutdown_actions: Mutex<Vec<ShutdownTargetAction>>,
@@ -1100,6 +1108,8 @@ pub(crate) mod test_driver {
                     launchers_closed: AtomicUsize::new(0),
                     presentations: Mutex::new(VecDeque::new()),
                     presentation_calls: AtomicUsize::new(0),
+                    attention: Mutex::new(None),
+                    update_ui_emit_hook: Mutex::new(None),
                     webview2_subscriptions: Mutex::new(HashMap::new()),
                     embedded_stopped: AtomicUsize::new(0),
                     terminal_shutdown_actions: Mutex::new(Vec::new()),
@@ -1324,6 +1334,43 @@ pub(crate) mod test_driver {
 
         pub(crate) fn presentation_calls(&self) -> usize {
             self.inner.presentation_calls.load(Ordering::SeqCst)
+        }
+
+        /// Present the launcher on a visible host through `attention`, the
+        /// launcher's own presentation over scripted webview steps, in place
+        /// of the scripted outcomes.
+        pub(crate) fn set_attention<F>(&self, attention: F)
+        where
+            F: Fn() -> std::pin::Pin<Box<dyn Future<Output = crate::LauncherPresentation> + Send>>
+                + Send
+                + Sync
+                + 'static,
+        {
+            *self.inner.attention.lock().unwrap() = Some(Arc::new(attention));
+        }
+
+        /// Run `hook` each time a latched update notice is handed to the
+        /// launchers, after it is recorded.
+        pub(crate) fn set_update_ui_emit_hook<F>(&self, hook: F)
+        where
+            F: Fn(&ScriptedDesktopDriver) + Send + Sync + 'static,
+        {
+            *self.inner.update_ui_emit_hook.lock().unwrap() = Some(Arc::new(hook));
+        }
+
+        /// The versions of the update notices handed to the launchers, in
+        /// order.
+        pub(crate) fn emitted_update_versions(&self) -> Vec<String> {
+            self.inner
+                .notices
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|notice| match notice {
+                    HostNotice::UpdateReady { version, .. } => Some(version.clone()),
+                    _ => None,
+                })
+                .collect()
         }
 
         pub(crate) fn subscribe_webview2_process(
@@ -2119,6 +2166,10 @@ pub(crate) mod test_driver {
                 if !has_visible_host {
                     return crate::LauncherPresentation::NoHost;
                 }
+                let attention = driver.inner.attention.lock().unwrap().clone();
+                if let Some(attention) = attention {
+                    return attention().await;
+                }
                 let scripted = driver.inner.presentations.lock().unwrap().pop_front();
                 match scripted {
                     None => crate::LauncherPresentation::Listening,
@@ -2149,6 +2200,10 @@ pub(crate) mod test_driver {
                     body: replay.notice_body,
                 },
             );
+            let hook = self.inner.update_ui_emit_hook.lock().unwrap().clone();
+            if let Some(hook) = hook {
+                hook(self);
+            }
         }
 
         fn notify_host_event(&self, _state: &AppState, event: HostNotice) {

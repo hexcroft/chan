@@ -2807,7 +2807,9 @@ impl ConnectionAdmission {
     /// answers whether the devserver is connected already (`Ok(true)`) or why a
     /// connect is refused (`Err`). Connection publication and teardown change
     /// that state under the same lock, so a request that read it earlier cannot
-    /// be admitted over a connection published since.
+    /// be admitted over a connection published since. It runs before the seal
+    /// check: a Connect of a devserver connected already changes nothing, so it
+    /// answers `Connected` while a teardown holds the seal too.
     pub(crate) fn admit_devserver_connect(
         &self,
         devserver_id: &str,
@@ -2816,13 +2818,13 @@ impl ConnectionAdmission {
         connected: impl FnOnce() -> Result<bool, String>,
     ) -> Result<ConnectAdmission, String> {
         let mut inner = lock_or_recover(&self.inner);
+        if connected()? {
+            return Ok(ConnectAdmission::Connected);
+        }
         if inner.is_sealed(Some(devserver_id), gateway_id) {
             return Err(format!(
                 "devserver {devserver_id} is closing or disconnecting"
             ));
-        }
-        if connected()? {
-            return Ok(ConnectAdmission::Connected);
         }
         let mut connecting = lock_or_recover(connecting_set);
         if !connecting.insert(devserver_id.to_string()) {

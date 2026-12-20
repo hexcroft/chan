@@ -1055,6 +1055,10 @@ pub async fn watch_loop<F, S, C>(
                 open_missing || view_reconcile,
                 &surface,
             );
+        } else {
+            // No window of an unknown library can take a Reload, so each
+            // request reports now rather than at the next wake.
+            drop(reloads);
         }
 
         // Ask after the whole pass so record order cannot round a later
