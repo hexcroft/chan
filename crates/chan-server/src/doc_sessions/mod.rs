@@ -1817,11 +1817,10 @@ impl PushJob {
         }))
     }
 
-    /// Run the job on the blocking pool and wait for it until its deadline
-    /// (step 6 of a push), then abandon it; a caller dropped meanwhile
-    /// abandons it too. A job that landed as the deadline came is awaited,
-    /// and the commit's clock refuses its step. `Err` where nothing came back
-    /// in time.
+    /// Run the job on the blocking pool and wait for it until its deadline.
+    /// Abandon it then, or when the caller drops. A job that landed as the
+    /// deadline came is awaited, and the commit's clock refuses its step.
+    /// `Err` where nothing came back in time.
     async fn landed(self) -> Result<JobEnd, NotRecorded> {
         let (word, deadline) = (Arc::clone(&self.word), self.deadline);
         // The job holds the guard: a refusal here tells the fault's copy.
@@ -1860,11 +1859,10 @@ impl PushJob {
     }
 }
 
-/// The step a push takes over `slot` (step 5d): a delta where the pair is
-/// current, the journal is the slot's own or none exists yet, and the
-/// batch's frame fits the journal's bounds ([`journal::fits`]), appended or
-/// in a new journal of the record's id; else the record step. Builds the
-/// frame, which hashes `next_text` within [`journal::HASHED_TEXT_LIMIT`].
+/// Choose the record step unless the pair is current and a batch frame
+/// fits ([`journal::fits`]) in the slot's own journal or a new journal
+/// of the record's id. Building that frame hashes `next_text` within
+/// [`journal::HASHED_TEXT_LIMIT`]. A foreign journal is never extended.
 fn choose_step(
     slot: &RecordSlot,
     current: bool,
@@ -15231,9 +15229,8 @@ mod tests {
         assert_eq!(drain(&mut rxa).len(), 0, "first observation only parks");
 
         // Relative to the intermediate durable ancestor, the disk side
-        // deletes the typed prefix while the authority extends that
-        // prefix. This is a real overlap, unlike the existing V1-based
-        // control, so retaining all three sides is the correct result.
+        // deletes the typed prefix while the authority extends it. These
+        // edits overlap, so all three sides must be retained.
         backdate_pending_fold(ha.session());
         fx.registry.reconcile_pending(&fx.workspace).await;
         {
@@ -36598,15 +36595,14 @@ mod tests {
             );
         }
 
-        /// A kill after an overwrite's publication, its settlement not run:
-        /// with the head still at the written version (row 3), after a push
-        /// during the held publication (row 4), and after that push's rebase
-        /// as well (row 5). Each copy loads the conflict still held, the
-        /// acknowledged text over the side the person chose against with no
-        /// merge and the intent maybe published; its first pass publishes the
-        /// intent's bytes again, which ends the conflict: clean with no pair
-        /// at row 3, the head unwritten over the published text at rows 4 and
-        /// 5, no intent in the store and no merge at any point.
+        /// A kill after an overwrite's publication and before its settlement,
+        /// with the head still at the written version, after a push during
+        /// the held publication, or after that push's rebase. Each copy loads
+        /// the conflict over the retained side and the intent maybe published.
+        /// Its first pass publishes the intent's bytes again and ends the
+        /// conflict. An unchanged head is clean with no pair. A pushed head
+        /// stays unwritten over the published text with or without a rebase.
+        /// No intent remains in the store and no merge occurs.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_kill_after_an_overwrites_publication_loads_its_conflict_and_the_pass_ends_it() {
             let mut seen = Vec::new();
