@@ -507,7 +507,9 @@ describe("host events", () => {
     ["a target whose copy id is no string", { ...FREEZE, targets: [{ ...TOKEN, copyId: 4 }] }],
     ["a report id that is empty", { ...FREEZE, reportRequestId: "" }],
   ])("a finalize step with %s is not read", (_name, detail) => {
-    expect(parseClosePreflightFinalize(detail)).toBeNull();
+    let parsed: unknown = undefined;
+    expect(() => (parsed = parseClosePreflightFinalize(detail))).not.toThrow();
+    expect(parsed).toBeNull();
   });
 });
 
@@ -859,7 +861,9 @@ describe("host event listeners", () => {
   test("the best-effort subscribe warns on a refusal and resolves a no-op", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     eventBridge(() => Promise.reject(new Error("event.listen not allowed")));
-    const off = await onTauriEvent("terminal-background-opacity", () => {});
+    const subscribed = onTauriEvent("terminal-background-opacity", () => {});
+    await expect(subscribed).resolves.toBeTypeOf("function");
+    const off = await subscribed;
     expect(off).toBeTypeOf("function");
     off();
     expect(warn).toHaveBeenCalledTimes(1);

@@ -185,7 +185,7 @@ describe("reload from a page that never registered", () => {
       throw "reload_window failed";
     }, OLDER_PHONE);
 
-    await reloadWindow();
+    await expect(reloadWindow()).resolves.toBeUndefined();
 
     expect(order).toEqual([
       "pre-recovery flush",
@@ -242,7 +242,7 @@ describe("reload from a page that never registered", () => {
     expect(reloadSpy).not.toHaveBeenCalled();
 
     readable = true;
-    await reloadWindow();
+    await expect(reloadWindow()).resolves.toBeUndefined();
     expect(order).toEqual(["pre-recovery flush", "mobile_recover_connection", "departure hooks", "reload_window"]);
     expect(invoke.mock.calls.filter(([cmd]) => cmd === "native_vocabulary")).toHaveLength(2);
   });

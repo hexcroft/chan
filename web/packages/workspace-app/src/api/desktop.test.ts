@@ -404,7 +404,7 @@ describe("reloadWindow dispatch", () => {
 
   test("invokes reload_window IPC on chan-desktop", async () => {
     const invokeSpy = olderDesktop(async () => undefined);
-    await reloadWindow();
+    await expect(reloadWindow()).resolves.toBeUndefined();
     expect(invokeSpy).toHaveBeenCalledWith("reload_window", { tokenStored: false });
     expect(reloadSpy).not.toHaveBeenCalled();
   });
