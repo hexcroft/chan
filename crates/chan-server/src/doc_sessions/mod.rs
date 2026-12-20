@@ -35545,6 +35545,84 @@ mod tests {
             );
         }
 
+        /// A reload asked while an overwrite's intent may have been published,
+        /// naming what its page was shown: over the side the conflict holds,
+        /// the file still that side, it makes no writer call, takes the file
+        /// and ends the conflict, the intent forgotten with its commit, and
+        /// three passes after it publish nothing; over the intent's own bytes
+        /// it completes that publication, which ends the conflict, and then
+        /// takes that file. Neither leaves a record or an intent in the store.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_over_an_overwrites_intent_takes_the_file_it_finds() {
+            let mut seen = Vec::new();
+            for (row, name) in [
+                ("the side", "reload-over-the-side.md"),
+                ("the intent's bytes", "reload-over-the-target.md"),
+            ] {
+                let fx = Arc::new(fixture(&[(name, BASE)]));
+                let (_handle, _frames, session) = conflicted(&fx, name).await;
+                let chosen = shown(&session);
+                let side = row == "the side";
+                let at_the_call = side.then(|| WriterSeam::new(&fx, name, At::Publish, false));
+                let after_rename = (!side).then(|| AfterRename::new(&fx, name));
+                let publishes = || match (&at_the_call, &after_rename) {
+                    (Some(seam), _) => seam.publishes(),
+                    (_, Some(seam)) => seam.seen().0,
+                    _ => 0,
+                };
+                let first = bounded(overwriting(&session, &fx)).await.unwrap();
+                let reloaded = bounded(session.reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    fx.registry.freezes(),
+                    &chosen,
+                ))
+                .await;
+                let at_reload = publishes();
+                for _ in 0..3 {
+                    passed(&fx).await;
+                }
+                seen.push((
+                    row,
+                    first,
+                    reloaded,
+                    at_reload,
+                    publishes(),
+                    state_word(&session),
+                    session.lock_state().text.clone(),
+                    note(&session),
+                    intent_in_store(&fx, name),
+                    record_on_disk(&fx, name),
+                    fx.workspace.read_text(name).unwrap(),
+                ));
+            }
+            let took = |row, publications, text: &str| {
+                (
+                    row,
+                    Resolution::Failed,
+                    Resolution::Resolved,
+                    publications,
+                    publications,
+                    "clean",
+                    text.to_string(),
+                    None,
+                    None,
+                    "missing".to_string(),
+                    text.to_string(),
+                )
+            };
+            assert_eq!(
+                seen,
+                vec![
+                    took("the side", 1, DISK),
+                    took("the intent's bytes", 2, HEAD)
+                ],
+                "(the file at the reload, the overwrite's answer, the reload's, publications \
+                 at the reload and after three passes, the session, its text, note, intent in \
+                 the store, record, file)"
+            );
+        }
+
         /// An overwrite answered `Unknown`, its request answered `Failed`,
         /// settled by what the pass finds at the name where it is not the
         /// intent's bytes:
