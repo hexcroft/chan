@@ -1424,10 +1424,26 @@ impl SlotHeld {
     /// the version the slot held before it. Known `NotDone`, the step is
     /// settled and the slot holds that version again; `Unknown`, the slot is
     /// unsettled and the step's mark stays armed. Either is why the step is
-    /// not recorded.
+    /// not recorded. A record published `Done` clears the path's void mark:
+    /// the record's name holds this step's record, and any journal beside it
+    /// is void, so nothing of a step this session refused is left to load;
+    /// where this step is not committed, its own mark, still armed, marks the
+    /// path again.
     fn took_step(&mut self, ran: PushRan, before: Option<u64>) -> Result<(), NotRecorded> {
+        let published = matches!(
+            &ran,
+            PushRan::Recorded {
+                outcome: Outcome::Done(()),
+                ..
+            }
+        );
         match self.slot.took(ran) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let (true, Some(workspace)) = (published, &self._workspace) {
+                    recovery::unmark(workspace, &self.session.path);
+                }
+                Ok(())
+            }
             Err(Missed::NotDone(error)) => {
                 self.push_settled();
                 self.slot.recorded_version = before;
@@ -3952,13 +3968,25 @@ impl DocSession {
     /// step under the guard it holds ([`Self::step_held`]), within
     /// `deadline`: a step that carries new text starts only over a settled
     /// slot. `Err` where the repair is not `Done` by then.
+    ///
+    /// But for a slot that owes a look before its pair goes
+    /// ([`RecordSlot::look_owed`]) under a state with nothing unwritten: its
+    /// repair would be the very removal that waits for the look, so none is
+    /// required. A step left in flight is taken as unsettled, and the
+    /// caller's step, over a pair that is not current, is the record's
+    /// publication of the session's next state, which settles the slot and
+    /// ends the owed look where it is `Done` and committed.
     async fn repaired_by(
         self: &Arc<Self>,
-        held: SlotHeld,
+        mut held: SlotHeld,
         workspace: &Arc<Workspace>,
         deadline: Instant,
     ) -> Result<SlotHeld, NotRecorded> {
         if !held.slot.unsettled() {
+            return Ok(held);
+        }
+        if held.slot.look_owed && !self.lock_state().session_state.is_dirty() {
+            held.slot.take_unsettled_step();
             return Ok(held);
         }
         let repair = self.step_held(held, workspace, Recording::Owed);
@@ -24094,6 +24122,120 @@ mod tests {
                 (true, Vec::<String>::new(), true, 1),
                 "(the move took the session, the store's removals and syncs at its record \
                  passes, a removal after them done, seen)"
+            );
+        }
+
+        /// A slot that owes a look and is unsettled, its look failing, takes
+        /// a push and a whole-text write all the same: over a state with
+        /// nothing unwritten no repair is required, and the step each then
+        /// takes, the record's publication of the session's next state,
+        /// settles the slot. Each is acknowledged and recorded, a load over a
+        /// copy of the store serves its text, the look is no longer owed and
+        /// the path is not marked.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_unsettled_slot_owing_a_look_takes_a_push_and_a_whole_text_write() {
+            let mut after = Vec::new();
+            for writer in ["push", "whole-text write"] {
+                let fx = fixture(&[(PATH, "hello!")]);
+                let (handle, session) = owed(&fx).await;
+                let end = "hello!".encode_utf16().count();
+                let (failing, failed) =
+                    fail_stage(&fx, Stage::PublishEnd, "v1/documents/sub/a.md.json");
+                let refused = bounded(handle.push(
+                    Ok(&fx.workspace),
+                    2,
+                    None,
+                    vec![update("c1", json!([end, [0, "X"]]))],
+                ))
+                .await;
+                drop(failing);
+                let (watching, events) = watch_syncs_and_removals(&fx, true);
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                drop(watching);
+                let unsettled = session
+                    .record_slot
+                    .try_lock()
+                    .expect("no record step holds the slot")
+                    .unsettled();
+                assert_eq!(
+                    (
+                        refused.is_err(),
+                        failed.load(Ordering::SeqCst),
+                        events.lock().unwrap().clone(),
+                        owes_a_look(&session),
+                        unsettled,
+                        recovery::marked(&fx.workspace, PATH)
+                    ),
+                    (
+                        true,
+                        1,
+                        vec!["sync file".to_string()],
+                        (true, true),
+                        true,
+                        true
+                    ),
+                    "fixture: (a push refused, its failures, the tick's syncs and removals, the \
+                     look owed, the slot unsettled, the path marked)"
+                );
+                let token = session.lock_state().flushed_mtime_ns;
+                let written = match writer {
+                    "push" => format!(
+                        "{:?}",
+                        bounded(handle.push(
+                            Ok(&fx.workspace),
+                            2,
+                            None,
+                            vec![update("c1", json!([end, [0, "Y"]]))],
+                        ))
+                        .await
+                        .map(|_| true)
+                    ),
+                    _ => format!(
+                        "{:?}",
+                        bounded(session.apply_http_replace(
+                            &fx.workspace,
+                            "$http",
+                            "hello!Y",
+                            WritePreconditions {
+                                expected_mtime_ns: token,
+                                authority_version: Some(2),
+                                authority_epoch: Some(session.epoch().to_string()),
+                                ..WritePreconditions::default()
+                            },
+                            &Freezes::default(),
+                            fx.registry.write_deadline_length(),
+                        ))
+                        .await
+                        .map(|outcome| matches!(outcome, HttpReplaceOutcome::Applied { .. }))
+                    ),
+                };
+                let copy = crashed_copy(&fx);
+                let (_copied, served) = bounded(served(&copy, PATH)).await;
+                after.push((
+                    writer,
+                    written,
+                    owes_a_look(&session),
+                    recovery::marked(&fx.workspace, PATH),
+                    pair_on_disk(&fx, PATH).0.map(|(text, ..)| text),
+                    served,
+                ));
+            }
+            let taken = |writer| {
+                (
+                    writer,
+                    "Ok(true)".to_string(),
+                    (false, false),
+                    false,
+                    Some("hello!Y".to_string()),
+                    json!("hello!Y"),
+                )
+            };
+            assert_eq!(
+                after,
+                vec![taken("push"), taken("whole-text write")],
+                "(the writer, its answer (applied), the look owed, the path marked, the record, what a load \
+                 over a copy serves)"
             );
         }
 
