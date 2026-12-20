@@ -1029,7 +1029,7 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
             _ => None,
         };
 
-        if let Err(refusal) = close_refusal_host(&app, &state, &id) {
+        if let Err(refusal) = close_refusal_host(&app, &state, &id).await {
             return Some(Err(refusal));
         }
 
@@ -1111,17 +1111,27 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                     .unwrap_or_else(|e| e.into_inner())
                     .contains(&devserver_id);
             if is_connected_or_connecting {
-                let mut closing_set = crate::collect_live_labels_for_devservers(
-                    &app,
-                    &state,
-                    std::slice::from_ref(&devserver_id),
-                );
-                if !closing_set.contains(&target.label) {
-                    closing_set.push(target.label.clone());
-                }
-                if let Err(refusal) = app.last_window_check_set(&state, &closing_set, Gesture::Close)
+                let app_check = app.clone();
+                let state_check = Arc::clone(&state);
+                let ds_check = devserver_id.clone();
+                let label_check = target.label.clone();
+                match app
+                    .on_main(move || {
+                        let mut closing_set = crate::collect_live_labels_for_devservers(
+                            &app_check,
+                            &state_check,
+                            std::slice::from_ref(&ds_check),
+                        );
+                        if !closing_set.contains(&label_check) {
+                            closing_set.push(label_check);
+                        }
+                        app_check.last_window_check_set(&state_check, &closing_set, Gesture::Close)
+                    })
+                    .await
                 {
-                    return Some(Err(refusal));
+                    Ok(Ok(())) => {}
+                    Ok(Err(refusal)) => return Some(Err(refusal)),
+                    Err(err) => return Some(Err(err)),
                 }
                 let mut options = if policy == CloseOpPolicy::ForceDrainOnly {
                     crate::SealedTeardownOptions::force_drain_devserver(devserver_id.clone(), false)
@@ -1221,9 +1231,16 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                     CallerClosed,
                     Rerun,
                     Aborted(String),
-                    Reserved {
+                    DetachedCloseFailed {
+                        err: String,
+                        reservation: Option<last_window::CloseReservation>,
+                        runtime_shutdown: Option<crate::ControlRuntimeShutdown>,
+                    },
+                    Committed {
                         reservation: Option<last_window::CloseReservation>,
                         barrier: Option<crate::close_preflight::DestroyBarrierRegistration>,
+                        did_close: bool,
+                        runtime_shutdown: Option<crate::ControlRuntimeShutdown>,
                     },
                 }
 
@@ -1348,21 +1365,66 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                         } else {
                             None
                         };
+                        let (_, runtime_shutdown) =
+                            match crate::detach_control_window_guarded(&state_gate, &guard_gate) {
+                                Ok(detached) => detached,
+                                Err(err) => {
+                                    if let Some(p) = prepared_for_gate.as_ref() {
+                                        crate::dispatch_resume_and_restore_host(
+                                            &app_gate,
+                                            std::slice::from_ref(p),
+                                        );
+                                    }
+                                    drop(reservation);
+                                    return ControlMainGate::Aborted(err);
+                                }
+                            };
                         if keep_promised {
                             state_gate.close_preflight.webview2.note_keep_promised();
                         }
-                        let barrier = if expected_target != ExpectedNativeTarget::Absent {
-                            Some(
+                        if expected_target == ExpectedNativeTarget::Absent {
+                            return ControlMainGate::Committed {
+                                reservation,
+                                barrier: None,
+                                did_close: false,
+                                runtime_shutdown,
+                            };
+                        }
+                        let barrier = Some(
+                            state_gate
+                                .close_preflight
+                                .register_destroy_barrier(vec![label_gate.clone()]),
+                        );
+                        if let Some(p) = prepared_for_gate.as_ref() {
+                            crate::emit_commit_point_on_main(&app_gate, std::slice::from_ref(p));
+                        }
+                        let close_res = if keep_promised {
+                            state_gate
+                                .close_preflight
+                                .mark_unprevented_close(&label_gate);
+                            if app_gate.close_window_graceful(&label_gate).is_err() {
                                 state_gate
                                     .close_preflight
-                                    .register_destroy_barrier(vec![label_gate.clone()]),
-                            )
+                                    .take_unprevented_close(&label_gate);
+                                app_gate.destroy_window(&label_gate)
+                            } else {
+                                Ok(())
+                            }
                         } else {
-                            None
+                            app_gate.destroy_window(&label_gate)
                         };
-                        ControlMainGate::Reserved {
-                            reservation,
-                            barrier,
+                        match close_res {
+                            Ok(()) => ControlMainGate::Committed {
+                                reservation,
+                                barrier,
+                                did_close: true,
+                                runtime_shutdown,
+                            },
+                            Err(err) => ControlMainGate::DetachedCloseFailed {
+                                err,
+                                reservation,
+                                runtime_shutdown,
+                            },
                         }
                     })
                     .await
@@ -1396,20 +1458,42 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
                         drop(claim_guard);
                         return Some(Err(err));
                     }
-                    ControlMainGate::Reserved {
+                    ControlMainGate::DetachedCloseFailed {
+                        err,
+                        reservation,
+                        mut runtime_shutdown,
+                    } => {
+                        restore_guard.restore_now().await;
+                        if let Some(shutdown) = runtime_shutdown.take() {
+                            shutdown.await;
+                        }
+                        crate::close_devserver_control_terminal_guarded(
+                            &app,
+                            &state,
+                            &devserver_id,
+                            &reap_guard,
+                        )
+                        .await;
+                        drop(reservation);
+                        drop(seal_guard);
+                        drop(claim_guard);
+                        return Some(Err(err));
+                    }
+                    ControlMainGate::Committed {
                         reservation,
                         barrier,
+                        did_close,
+                        runtime_shutdown,
                     } => {
                         committed_control = Some((
                             claim_guard,
-                            preflight_outcome,
                             restore_guard,
                             seal_guard,
-                            expected_target,
-                            expected_claimed,
                             keep_promised,
                             reservation,
                             barrier,
+                            did_close,
+                            runtime_shutdown,
                         ));
                         break;
                     }
@@ -1418,131 +1502,50 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
 
             let Some((
                 claim_guard,
-                preflight_outcome,
                 mut restore_guard,
                 mut seal_guard,
-                expected_target,
-                expected_claimed,
                 keep_promised,
                 mut reservation,
                 barrier,
+                did_close,
+                mut runtime_shutdown,
             )) = committed_control
             else {
                 return Some(Err("close preflight could not settle".to_string()));
             };
 
-            let (_, mut runtime_shutdown) =
-                match crate::detach_control_window_guarded(&state, &reap_guard) {
-                    Ok(detached) => detached,
-                    Err(err) => {
-                        restore_guard.restore_now().await;
-                        drop(reservation);
-                        drop(seal_guard);
-                        drop(claim_guard);
-                        return Some(Err(err));
-                    }
-                };
-
-            // Keep `restore_guard` and `seal_guard` armed until the final UI
-            // close turn succeeds so a failed UI submission restores frozen
-            // pages, completes detached runtime shutdown, cleans up control
-            // state, and wakes watchers on unseal.
-            let app_close = app.clone();
-            let state_close = Arc::clone(&state);
-            let label_close = target.label.clone();
-            let prepared_close = preflight_outcome.as_ref().and_then(|o| o.prepared.clone());
-            let op_id_close = claim_guard.as_ref().map(|c| c.op_id());
-            let close_submit = app
-                .on_main(move || {
-                    if expected_target == ExpectedNativeTarget::Absent {
-                        return Ok(false);
-                    }
-                    if crate::verify_native_target_on_main(
-                        &app_close,
-                        &state_close,
-                        &label_close,
-                        op_id_close,
-                        expected_target,
-                        &expected_claimed,
-                    )
-                    .is_err()
-                    {
-                        return Ok(false);
-                    }
-                    if let Some(p) = prepared_close.as_ref() {
-                        crate::emit_commit_point_on_main(&app_close, std::slice::from_ref(p));
-                    }
-                    if keep_promised {
-                        state_close
-                            .close_preflight
-                            .mark_unprevented_close(&label_close);
-                        if app_close.close_window_graceful(&label_close).is_err() {
-                            state_close
-                                .close_preflight
-                                .take_unprevented_close(&label_close);
-                            app_close.destroy_window(&label_close).map(|()| true)
-                        } else {
-                            Ok(true)
-                        }
-                    } else {
-                        app_close.destroy_window(&label_close).map(|()| true)
-                    }
-                })
-                .await;
-
-            match close_submit {
-                Ok(Ok(did_close)) => {
-                    restore_guard.disarm();
-                    if did_close {
-                        seal_guard.suppress_unseal_callback();
-                        if let Some(res) = reservation.as_mut() {
-                            res.commit_awaiting_destroy();
-                        }
-                        if let Some(barrier) = barrier.as_ref() {
-                            if keep_promised {
-                                crate::await_destroy_barrier_with_fallback(
-                                    &app,
-                                    &state,
-                                    barrier,
-                                    std::slice::from_ref(&target.label),
-                                )
-                                .await;
-                            }
-                        }
-                    }
-                    if let Some(shutdown) = runtime_shutdown.take() {
-                        shutdown.await;
-                    }
-                    crate::close_devserver_control_terminal_guarded(
-                        &app,
-                        &state,
-                        &devserver_id,
-                        &reap_guard,
-                    )
-                    .await;
-                    drop(reservation);
-                    drop(seal_guard);
-                    drop(claim_guard);
-                    return Some(Ok(CloseOutcome::Removed));
+            restore_guard.disarm();
+            if did_close {
+                seal_guard.suppress_unseal_callback();
+                if let Some(res) = reservation.as_mut() {
+                    res.commit_awaiting_destroy();
                 }
-                Ok(Err(err)) | Err(err) => {
-                    restore_guard.restore_now().await;
-                    if let Some(shutdown) = runtime_shutdown.take() {
-                        shutdown.await;
+                if let Some(barrier) = barrier.as_ref() {
+                    if keep_promised {
+                        crate::await_destroy_barrier_with_fallback(
+                            &app,
+                            &state,
+                            barrier,
+                            std::slice::from_ref(&target.label),
+                        )
+                        .await;
                     }
-                    crate::close_devserver_control_terminal_guarded(
-                        &app,
-                        &state,
-                        &devserver_id,
-                        &reap_guard,
-                    )
-                    .await;
-                    drop(reservation);
-                    drop(seal_guard);
-                    drop(claim_guard);
-                    return Some(Err(err));
                 }
             }
+            if let Some(shutdown) = runtime_shutdown.take() {
+                shutdown.await;
+            }
+            crate::close_devserver_control_terminal_guarded(
+                &app,
+                &state,
+                &devserver_id,
+                &reap_guard,
+            )
+            .await;
+            drop(reservation);
+            drop(seal_guard);
+            drop(claim_guard);
+            return Some(Ok(CloseOutcome::Removed));
         }
 
         let remote_target: Option<RemoteCloseTarget> = match &target.owner {
@@ -1967,15 +1970,26 @@ pub(crate) async fn close_window_with_expected_tenant<D: DesktopActionHost>(
 }
 
 /// The last shown window guard for a removal of window `id` (`cs window rm`,
-/// the launcher's Close): its native label resolves as the hide's does, and a
-/// control terminal's id is its label.
-fn close_refusal_host<D: DesktopActionHost>(
+/// the launcher's Close): runs strictly on the main thread so visibility and
+/// macOS app-hidden reads never block an async worker.
+async fn close_refusal_host<D: DesktopActionHost>(
     app: &D,
-    state: &AppState,
+    state: &Arc<AppState>,
     id: &str,
 ) -> Result<(), String> {
-    let label = app.resolve_window_label(id);
-    app.last_window_check(state, &label, Gesture::Close)
+    let app_main = app.clone();
+    let state_main = Arc::clone(state);
+    let id_main = id.to_string();
+    match app
+        .on_main(move || {
+            let label = app_main.resolve_window_label(&id_main);
+            app_main.last_window_check(&state_main, &label, Gesture::Close)
+        })
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => Err(err),
+    }
 }
 
 async fn set_remote_window_label(

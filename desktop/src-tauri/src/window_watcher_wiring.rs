@@ -26,7 +26,8 @@ use tokio::sync::{watch, Notify};
 use crate::devserver::{ConnectionRows, DevserverConn};
 use crate::window_watcher::{
     native_label, watch_loop, NativeSurface, PendingDeleteAttempt, PendingDeleteState, PendingHide,
-    PendingHideState, ReloadTargetIdentity, WatchLoopStop, WatcherViewState, WindowFeed,
+    PendingHideState, ReloadDispatchHandle, ReloadRequest, ReloadTargetIdentity, WatchLoopStop,
+    WatcherViewState, WindowFeed,
 };
 use crate::{serve, AppState};
 
@@ -48,28 +49,70 @@ pub(crate) fn request_devserver_reload_for_target(
     view: Option<&WatcherViewState>,
     expected: Option<ReloadTargetIdentity>,
 ) -> bool {
-    connected && view.is_some_and(|view| view.request_reload_for_target(label, expected))
+    request_devserver_reload_with_request(
+        label,
+        connected,
+        view,
+        ReloadRequest::untracked(expected),
+    )
+}
+
+pub(crate) fn request_devserver_reload_with_request(
+    label: &str,
+    connected: bool,
+    view: Option<&WatcherViewState>,
+    request: ReloadRequest,
+) -> bool {
+    connected && view.is_some_and(|view| view.request_reload_with_request(label, request))
 }
 
 /// Verify that `label` still holds the `(native_incarnation, started_gen)`
-/// captured at reload approval time, rejecting stale watcher handoffs after a
-/// replacement or intervening navigation.
+/// captured at reload approval time and has not passed `commit_deadline`,
+/// rejecting stale or expired watcher handoffs after a replacement,
+/// intervening navigation, or backstop lease expiry.
 pub(crate) fn reload_target_matches(
     state: &AppState,
     label: &str,
     expected: Option<ReloadTargetIdentity>,
 ) -> bool {
+    reload_target_matches_at(state, label, expected, std::time::Instant::now())
+}
+
+pub(crate) fn reload_target_matches_at(
+    state: &AppState,
+    label: &str,
+    expected: Option<ReloadTargetIdentity>,
+    now: std::time::Instant,
+) -> bool {
+    if expected.is_none() {
+        return true;
+    }
+    let current = state
+        .close_preflight
+        .registry
+        .snapshot_window(label)
+        .map(|snap| (snap.native_incarnation, snap.started_gen));
+    reload_identity_matches(expected, current, now)
+}
+
+/// Whether a window whose current `(native_incarnation, started_gen)` is
+/// `current` may still take a Reload approved for `expected` at `now`. An
+/// expected incarnation of zero approved a window with no registered page.
+fn reload_identity_matches(
+    expected: Option<ReloadTargetIdentity>,
+    current: Option<(u64, u64)>,
+    now: std::time::Instant,
+) -> bool {
     let Some(expected) = expected else {
         return true;
     };
-    let snap = state.close_preflight.registry.snapshot_window(label);
+    if expected.commit_deadline.is_some_and(|limit| now >= limit) {
+        return false;
+    }
     if expected.native_incarnation > 0 {
-        snap.is_some_and(|s| {
-            s.native_incarnation == expected.native_incarnation
-                && s.started_gen == expected.started_gen
-        })
+        current == Some((expected.native_incarnation, expected.started_gen))
     } else {
-        snap.is_none()
+        current.is_none()
     }
 }
 
@@ -260,6 +303,13 @@ struct RemoteLaunch {
     /// Monotonic token minted by `WindowBuilds::begin` to scope cancellation
     /// and sealed-build cleanup to one build attempt.
     build_token: u64,
+    /// Approved reload target identity retained across `InFlight` and `Waiting`
+    /// retries so a `NotReady` -> `Retry` never loses `(deadline,
+    /// native_incarnation, started_gen)`.
+    approved_reload: Option<ReloadTargetIdentity>,
+    /// Optional preflight handoff acknowledgment carried until actual UI
+    /// navigation dispatch succeeds or the attempt aborts/retires.
+    reload_ack: Option<ReloadDispatchHandle>,
 }
 
 impl RemoteLaunch {
@@ -322,6 +372,60 @@ impl Launches {
         }
         self.entries.clear();
     }
+
+    /// Settle an in-flight attempt whose dispatch was canceled or sealed.
+    fn settle_aborted(&mut self, label: &str) {
+        let Some(entry) = self.entries.get_mut(label) else {
+            return;
+        };
+        entry.ticket = None;
+        if entry.dispatched {
+            entry.loaded = Some(entry.key.clone());
+            entry.phase = LaunchPhase::Applied;
+            entry.retry_now = false;
+            entry.dispatched = false;
+            entry.approved_reload = None;
+        } else if entry.reload_ack.is_some() {
+            // A later unsealed retry would navigate with no preflight holding
+            // the page, so a canceled preflight Reload ends here.
+            self.retire_reload_attempt(label);
+        } else if entry.prior_phase == LaunchPhase::Waiting {
+            entry.phase = LaunchPhase::Waiting;
+            entry.retry_now = true;
+        } else if let Some(loaded_key) = entry.loaded.clone() {
+            entry.key = loaded_key;
+            entry.phase = LaunchPhase::Applied;
+            entry.retry_now = false;
+            entry.approved_reload = None;
+        } else {
+            entry.phase = LaunchPhase::Waiting;
+            entry.retry_now = true;
+        }
+    }
+
+    /// Drop a reload attempt back to what the webview last loaded. Its
+    /// dispatch handle drops here, which reports the reload as rejected. With
+    /// no known loaded key the entry goes, and the watcher treats the window
+    /// as it would one it never retargeted.
+    fn retire_reload_attempt(&mut self, label: &str) {
+        let Some(entry) = self.entries.get_mut(label) else {
+            return;
+        };
+        drop(entry.reload_ack.take());
+        entry.ticket = None;
+        entry.dispatched = false;
+        entry.retry_now = false;
+        entry.approved_reload = None;
+        match entry.loaded.clone() {
+            Some(loaded_key) => {
+                entry.key = loaded_key;
+                entry.phase = LaunchPhase::Applied;
+            }
+            None => {
+                self.entries.remove(label);
+            }
+        }
+    }
 }
 
 /// Tracks native builds and retains failed attempts until their retry deadline.
@@ -368,6 +472,8 @@ impl WindowBuilds {
                 dispatched: false,
                 prior_phase: LaunchPhase::InFlight,
                 build_token,
+                approved_reload: None,
+                reload_ack: None,
             },
         );
         Some(build_token)
@@ -585,6 +691,15 @@ fn prior_launch_snapshot(prior: Option<&RemoteLaunch>) -> (Option<RemoteLaunchKe
     }
 }
 
+/// A refresh the launch table admitted for dispatch: why it navigates, the
+/// Reload identity the navigation must still match, and the handle that
+/// reports the dispatch to a waiting preflight.
+struct AdmittedRefresh {
+    retarget: Retarget,
+    expected_reload_target: Option<ReloadTargetIdentity>,
+    reload_ack: Option<ReloadDispatchHandle>,
+}
+
 impl RemoteLaunches {
     fn retarget(&self, record: &WindowRecord, gateway: bool, reload: bool) -> Option<Retarget> {
         let label = native_label(record);
@@ -612,6 +727,7 @@ impl RemoteLaunches {
     /// loaded with the attempt's key and its tag is among the record's live
     /// holders. A feed without a list or a desktop without a tag falls back
     /// to `connected`. Another client's socket alone cannot end this retry.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn admit(
         &self,
         record: &WindowRecord,
@@ -619,6 +735,19 @@ impl RemoteLaunches {
         reload: bool,
         present: bool,
     ) -> Option<Retarget> {
+        self.admit_for_target(record, gateway, reload, present, None, |_| true)
+            .map(|(retarget, _)| retarget)
+    }
+
+    fn admit_for_target(
+        &self,
+        record: &WindowRecord,
+        gateway: bool,
+        reload: bool,
+        present: bool,
+        incoming_reload_target: Option<ReloadTargetIdentity>,
+        mut reload_matches: impl FnMut(ReloadTargetIdentity) -> bool,
+    ) -> Option<(Retarget, Option<ReloadTargetIdentity>)> {
         if !present {
             return None;
         }
@@ -629,7 +758,98 @@ impl RemoteLaunches {
         {
             return None;
         }
-        Some(retarget)
+        match retarget {
+            Retarget::Requested => Some((Retarget::Requested, incoming_reload_target)),
+            Retarget::Changed => Some((
+                Retarget::Changed,
+                if reload { incoming_reload_target } else { None },
+            )),
+            Retarget::Retry => {
+                let label = native_label(record);
+                // Read any stored reload identity before checking `reload_matches`
+                // so `RemoteLaunches.0` never nests with the preflight registry.
+                let stored = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .get(&label)
+                    .and_then(|entry| entry.approved_reload);
+                if let Some(expected) = stored {
+                    if !reload_matches(expected) {
+                        self.retire_stale_reload(&label, expected);
+                        return None;
+                    }
+                    Some((Retarget::Retry, Some(expected)))
+                } else {
+                    Some((Retarget::Retry, None))
+                }
+            }
+        }
+    }
+
+    /// Admit one refresh of a live window together with the user Reload it
+    /// may carry. `reload_matches` says whether a window may still take a
+    /// Reload approved for an identity. A Reload that no longer matches is
+    /// dropped here, and its dispatch handle with it, so a preflight waiting
+    /// on it restores its page.
+    fn admit_refresh(
+        &self,
+        record: &WindowRecord,
+        gateway: bool,
+        present: bool,
+        reload: Option<ReloadRequest>,
+        mut reload_matches: impl FnMut(Option<ReloadTargetIdentity>) -> bool,
+    ) -> Option<AdmittedRefresh> {
+        let (reload_admitted, incoming_target, reload_ack) = match reload {
+            Some(ReloadRequest { target, ack }) if reload_matches(target) => (true, target, ack),
+            Some(_) => {
+                tracing::debug!(
+                    window = %native_label(record),
+                    "window watcher: ignoring stale remote Reload handoff"
+                );
+                (false, None, None)
+            }
+            None => (false, None, None),
+        };
+        let (retarget, expected_reload_target) = self.admit_for_target(
+            record,
+            gateway,
+            reload_admitted,
+            present,
+            incoming_target,
+            |expected| reload_matches(Some(expected)),
+        )?;
+        Some(AdmittedRefresh {
+            retarget,
+            expected_reload_target,
+            reload_ack,
+        })
+    }
+
+    /// Retire a waiting reload attempt whose approved target identity or
+    /// commit deadline no longer matches so it never navigates a replacement
+    /// document or runs past its deadline.
+    fn retire_stale_reload(&self, label: &str, stale: ReloadTargetIdentity) {
+        let mut state = self.0.lock().unwrap();
+        if state.entries.get(label).is_some_and(|entry| {
+            entry.phase == LaunchPhase::Waiting && entry.approved_reload == Some(stale)
+        }) {
+            state.retire_reload_attempt(label);
+        }
+    }
+
+    /// Retire an in-flight attempt whose dispatch was refused as stale or
+    /// expired while its ticket remained current.
+    fn retire_rejected_reload(&self, label: &str) {
+        let mut state = self.0.lock().unwrap();
+        if state
+            .entries
+            .get(label)
+            .is_some_and(|entry| entry.phase == LaunchPhase::InFlight)
+        {
+            state.retire_reload_attempt(label);
+        }
     }
 
     /// End a waiting attempt only if this webview was loaded with its key.
@@ -641,6 +861,8 @@ impl RemoteLaunches {
                 && attempt.phase == LaunchPhase::Waiting
                 && attempt.loaded.as_ref() == Some(&next)
             {
+                drop(attempt.reload_ack.take());
+                attempt.approved_reload = None;
                 attempt.phase = LaunchPhase::Applied;
                 attempt.retry_now = false;
                 return true;
@@ -666,44 +888,33 @@ impl RemoteLaunches {
     /// `RetargetTickets.0 -> RemoteLaunches.0` lock order holds and a later
     /// cancellation settles the attempt to `loaded = Some(key), Applied`.
     fn mark_dispatched(&self, label: &str, ticket: serve::RetargetTicket) {
-        let mut state = self.0.lock().unwrap();
-        let Some(attempt) = state.entries.get_mut(label) else {
-            return;
+        let ack = {
+            let mut state = self.0.lock().unwrap();
+            let Some(attempt) = state.entries.get_mut(label) else {
+                return;
+            };
+            if attempt.phase == LaunchPhase::InFlight && attempt.ticket.as_ref() == Some(&ticket) {
+                attempt.dispatched = true;
+                attempt.approved_reload = None;
+                attempt.reload_ack.take()
+            } else {
+                None
+            }
         };
-        if attempt.phase == LaunchPhase::InFlight && attempt.ticket.as_ref() == Some(&ticket) {
-            attempt.dispatched = true;
-        }
-    }
-
-    fn settle_aborted_entry(entry: &mut RemoteLaunch) {
-        entry.ticket = None;
-        if entry.dispatched {
-            entry.loaded = Some(entry.key.clone());
-            entry.phase = LaunchPhase::Applied;
-            entry.retry_now = false;
-            entry.dispatched = false;
-        } else if entry.prior_phase == LaunchPhase::Waiting {
-            entry.phase = LaunchPhase::Waiting;
-            entry.retry_now = true;
-        } else if let Some(loaded_key) = entry.loaded.clone() {
-            entry.key = loaded_key;
-            entry.phase = LaunchPhase::Applied;
-            entry.retry_now = false;
-        } else {
-            entry.phase = LaunchPhase::Waiting;
-            entry.retry_now = true;
+        if let Some(ack) = ack {
+            ack.ack_navigated();
         }
     }
 
     fn settle_sealed(&self, label: &str) {
         let mut state = self.0.lock().unwrap();
-        let Some(entry) = state.entries.get_mut(label) else {
-            return;
-        };
-        if entry.phase != LaunchPhase::InFlight {
-            return;
+        if state
+            .entries
+            .get(label)
+            .is_some_and(|entry| entry.phase == LaunchPhase::InFlight)
+        {
+            state.settle_aborted(label);
         }
-        Self::settle_aborted_entry(entry);
     }
 
     /// Settle every `InFlight` attempt whose ticket is no longer current.
@@ -712,22 +923,26 @@ impl RemoteLaunches {
     fn settle_canceled(&self, tickets: &serve::RetargetTickets) {
         tickets.with_lock(|is_current| {
             let mut state = self.0.lock().unwrap();
-            for entry in state.entries.values_mut() {
-                if entry.phase != LaunchPhase::InFlight {
-                    continue;
-                }
-                let Some(ticket) = entry.ticket.as_ref() else {
-                    continue;
-                };
-                if is_current(ticket) {
-                    continue;
-                }
-                Self::settle_aborted_entry(entry);
+            let canceled: Vec<String> = state
+                .entries
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.phase == LaunchPhase::InFlight
+                        && entry
+                            .ticket
+                            .as_ref()
+                            .is_some_and(|ticket| !is_current(ticket))
+                })
+                .map(|(label, _)| label.clone())
+                .collect();
+            for label in canceled {
+                state.settle_aborted(&label);
             }
         });
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn begin_remote(
         &self,
         record: &WindowRecord,
@@ -738,6 +953,34 @@ impl RemoteLaunches {
         live_incarnation: impl Fn() -> Option<u64>,
         build_token: Option<u64>,
         builds: &WindowBuilds,
+    ) -> Option<Option<serve::RetargetTicket>> {
+        self.begin_remote_with_reload(
+            record,
+            gateway,
+            retarget,
+            tickets,
+            is_sealed,
+            live_incarnation,
+            build_token,
+            builds,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_remote_with_reload(
+        &self,
+        record: &WindowRecord,
+        gateway: bool,
+        retarget: bool,
+        tickets: &serve::RetargetTickets,
+        is_sealed: impl Fn() -> bool,
+        live_incarnation: impl Fn() -> Option<u64>,
+        build_token: Option<u64>,
+        builds: &WindowBuilds,
+        approved_reload: Option<ReloadTargetIdentity>,
+        reload_ack: Option<ReloadDispatchHandle>,
     ) -> Option<Option<serve::RetargetTicket>> {
         let label = native_label(record);
         let ticket = retarget.then(|| tickets.begin(&label));
@@ -777,6 +1020,8 @@ impl RemoteLaunches {
                     dispatched: false,
                     prior_phase,
                     build_token: build_token.unwrap_or(0),
+                    approved_reload: if retarget { approved_reload } else { None },
+                    reload_ack: if retarget { reload_ack } else { None },
                 },
             );
             true
@@ -814,6 +1059,25 @@ impl RemoteLaunches {
         builds.retry();
     }
 
+    /// Settle a refused attempt. A user Reload that a preflight is waiting on
+    /// retires at once so the frozen page is restored now: the next timer try
+    /// would come at or after its commit deadline. Any other attempt waits
+    /// for that try and keeps its approved reload identity for it.
+    fn wait_or_retire_tracked_reload(&self, label: &str, builds: &WindowBuilds) {
+        {
+            let mut state = self.0.lock().unwrap();
+            if state
+                .entries
+                .get(label)
+                .is_some_and(|entry| entry.reload_ack.is_some())
+            {
+                state.retire_reload_attempt(label);
+                return;
+            }
+        }
+        self.wait(label, builds);
+    }
+
     fn fail(
         &self,
         label: &str,
@@ -827,7 +1091,7 @@ impl RemoteLaunches {
             if retarget {
                 // A retarget does not own a concurrent open's marker.
                 tracing::warn!(window = %label, %error, "window watcher: retargeting a window failed");
-                self.wait(label, builds);
+                self.wait_or_retire_tracked_reload(label, builds);
             } else {
                 self.forget(label);
                 builds.complete(label, BuildOutcome::Failed(error));
@@ -858,6 +1122,7 @@ impl RemoteLaunches {
                 });
             }
             Ok(serve::RetargetOutcome::Navigated) => {
+                let mut navigated_ack = None;
                 tickets.with_current(ticket, || {
                     let mut state = self.0.lock().unwrap();
                     let Some(attempt) = state.entries.get_mut(label) else {
@@ -868,17 +1133,26 @@ impl RemoteLaunches {
                     attempt.ticket = None;
                     attempt.retry_now = false;
                     attempt.dispatched = false;
+                    attempt.approved_reload = None;
+                    navigated_ack = attempt.reload_ack.take();
                     drop(state);
                     builds.retry();
                 });
+                if let Some(ack) = navigated_ack {
+                    ack.ack_navigated();
+                }
             }
             Ok(serve::RetargetOutcome::NotReady) => {
                 tickets.with_current(ticket, || {
                     tracing::debug!(window = %label, "window watcher: target is not ready");
-                    self.wait(label, builds);
+                    self.wait_or_retire_tracked_reload(label, builds);
                 });
             }
-            Ok(serve::RetargetOutcome::Superseded) => {}
+            Ok(serve::RetargetOutcome::Superseded) => {
+                tickets.with_current(ticket, || {
+                    self.retire_rejected_reload(label);
+                });
+            }
             Ok(serve::RetargetOutcome::Sealed) => {
                 tickets.with_current(ticket, || {
                     self.settle_sealed(label);
@@ -1056,6 +1330,7 @@ impl TauriNativeSurface {
         record: &WindowRecord,
         retarget: Option<Retarget>,
         expected_reload_target: Option<ReloadTargetIdentity>,
+        reload_ack: Option<ReloadDispatchHandle>,
     ) {
         let WindowOpener::Remote { conn } = &self.opener else {
             return;
@@ -1073,7 +1348,7 @@ impl TauriNativeSurface {
         let devserver_id = self.devserver_id.clone();
         let gateway_id = self.gateway_id.clone();
         let state = Arc::clone(self.app.state::<Arc<AppState>>().inner());
-        let Some(ticket) = remote_launches.begin_remote(
+        let Some(ticket) = remote_launches.begin_remote_with_reload(
             &record,
             gateway,
             retarget,
@@ -1082,6 +1357,8 @@ impl TauriNativeSurface {
             || state.close_preflight.registry.current_incarnation(&label),
             build_token,
             &builds,
+            expected_reload_target,
+            reload_ack,
         ) else {
             return;
         };
@@ -1449,19 +1726,15 @@ impl NativeSurface for TauriNativeSurface {
             // Remote builds resolve their navigation URL asynchronously
             // first (a gateway mint is an HTTP round trip); the in-flight
             // marker covers the whole gap.
-            WindowOpener::Remote { .. } => self.navigate_remote(&record, None, None),
+            WindowOpener::Remote { .. } => self.navigate_remote(&record, None, None, None),
         }
     }
 
     fn refresh(&self, record: &WindowRecord, reload: bool) {
-        self.refresh_with_reload_target(record, reload.then_some(None));
+        self.refresh_with_reload_target(record, reload.then(|| ReloadRequest::untracked(None)));
     }
 
-    fn refresh_with_reload_target(
-        &self,
-        record: &WindowRecord,
-        reload: Option<Option<ReloadTargetIdentity>>,
-    ) {
+    fn refresh_with_reload_target(&self, record: &WindowRecord, reload: Option<ReloadRequest>) {
         if self.is_sealed() {
             return;
         }
@@ -1496,30 +1769,26 @@ impl NativeSurface for TauriNativeSurface {
                 &self.app,
                 *addr,
                 record,
-                reload.is_some(),
-                reload.flatten(),
+                reload,
                 reload_in_page_or_log,
             );
             return;
         }
         let label = native_label(record);
-        let (reload_admitted, expected_reload_target) = match reload {
-            Some(expected) if reload_target_matches(&state, &label, expected) => (true, expected),
-            Some(_) => {
-                tracing::debug!(
-                    window = %label,
-                    "window watcher: ignoring stale remote Reload handoff"
-                );
-                (false, None)
-            }
-            None => (false, None),
-        };
         let present = self.app.get_webview_window(&label).is_some();
-        if let Some(retarget) =
-            self.remote_launches
-                .admit(record, self.opener.is_gateway(), reload_admitted, present)
-        {
-            self.navigate_remote(record, Some(retarget), expected_reload_target);
+        if let Some(admitted) = self.remote_launches.admit_refresh(
+            record,
+            self.opener.is_gateway(),
+            present,
+            reload,
+            |expected| reload_target_matches(&state, &label, expected),
+        ) {
+            self.navigate_remote(
+                record,
+                Some(admitted.retarget),
+                admitted.expected_reload_target,
+                admitted.reload_ack,
+            );
         }
     }
 
@@ -1697,20 +1966,32 @@ fn refresh_local_window<R: Runtime>(
     reload: bool,
     in_page: impl FnOnce(&WebviewWindow<R>),
 ) {
-    refresh_local_window_for_target(app, addr, record, reload, None, in_page);
+    refresh_local_window_for_target(
+        app,
+        addr,
+        record,
+        reload.then(|| ReloadRequest::untracked(None)),
+        |window| {
+            in_page(window);
+            true
+        },
+    );
 }
 
 fn refresh_local_window_for_target<R: Runtime>(
     app: &AppHandle<R>,
     addr: SocketAddr,
     record: &WindowRecord,
-    reload: bool,
-    expected_target: Option<ReloadTargetIdentity>,
-    in_page: impl FnOnce(&WebviewWindow<R>),
+    reload: Option<ReloadRequest>,
+    in_page: impl FnOnce(&WebviewWindow<R>) -> bool,
 ) {
-    if !reload {
+    let Some(ReloadRequest {
+        target: expected_target,
+        ack,
+    }) = reload
+    else {
         return;
-    }
+    };
     let label = native_label(record);
     let state = app.state::<Arc<AppState>>();
     if !reload_target_matches(&state, &label, expected_target) {
@@ -1720,37 +2001,57 @@ fn refresh_local_window_for_target<R: Runtime>(
         );
         return;
     }
-    match serve::reload_watched_local_window(app, addr, record, expected_target) {
-        Ok(serve::RetargetOutcome::Navigated) => {}
-        Ok(outcome) => tracing::debug!(
-            window = %label,
-            ?outcome,
-            "window watcher: a local Reload navigated nothing"
-        ),
-        Err(error) => {
-            if !reload_target_matches(&state, &label, expected_target) {
-                return;
+    // The deadline check, the navigation and its acknowledgment share the
+    // retarget lock, which a preflight takes once it stops waiting, so a
+    // navigation it no longer waits for cannot start.
+    state.retarget_tickets.with_lock(|_| {
+        match serve::reload_watched_local_window(app, addr, record, expected_target) {
+            Ok(serve::RetargetOutcome::Navigated) => {
+                if let Some(ack) = ack {
+                    ack.ack_navigated();
+                }
             }
-            tracing::warn!(
+            Ok(outcome) => tracing::debug!(
                 window = %label,
-                %error,
-                "window watcher: navigating a local window for its Reload failed; reloading it in page"
-            );
-            if let Some(window) = app.get_webview_window(&label) {
-                in_page(&window);
+                ?outcome,
+                "window watcher: a local Reload navigated nothing"
+            ),
+            Err(error) => {
+                if state.is_shutdown_admission_sealed()
+                    || state.close_preflight.is_draining_or_exiting()
+                    || !reload_target_matches(&state, &label, expected_target)
+                {
+                    return;
+                }
+                tracing::warn!(
+                    window = %label,
+                    %error,
+                    "window watcher: navigating a local window for its Reload failed; reloading it in page"
+                );
+                if let Some(window) = app.get_webview_window(&label) {
+                    if in_page(&window) {
+                        if let Some(ack) = ack {
+                            ack.ack_navigated();
+                        }
+                    }
+                }
             }
         }
-    }
+    });
 }
 
 /// The in-page reload a local window's Reload falls back to.
-fn reload_in_page_or_log<R: Runtime>(window: &WebviewWindow<R>) {
-    if let Err(error) = crate::reload_in_page(window) {
-        tracing::warn!(
-            window = %window.label(),
-            %error,
-            "window watcher: reloading a local window in page failed"
-        );
+fn reload_in_page_or_log<R: Runtime>(window: &WebviewWindow<R>) -> bool {
+    match crate::reload_in_page(window) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                window = %window.label(),
+                %error,
+                "window watcher: reloading a local window in page failed"
+            );
+            false
+        }
     }
 }
 
@@ -3430,6 +3731,8 @@ mod tests {
         tickets: serve::RetargetTickets,
         live: Mutex<HashSet<String>>,
         incarnations: Mutex<HashMap<String, u64>>,
+        // Page loads started in each window, for Reload identity checks.
+        started_gens: Mutex<HashMap<String, u64>>,
         next_incarnation: std::sync::atomic::AtomicU64,
         sealed: std::sync::atomic::AtomicBool,
         // When true, live-window closes enqueue into `pending_closes` instead
@@ -3438,6 +3741,8 @@ mod tests {
         pending_closes: Mutex<Vec<(String, u64, Option<u64>)>>,
         applied_titles: Mutex<HashMap<String, String>>,
         attempts: Mutex<Vec<(String, tokio::time::Instant)>>,
+        // The Reload identity each retarget dispatch must still match.
+        reload_targets: Mutex<Vec<(String, Option<ReloadTargetIdentity>)>>,
         held: Mutex<Vec<(String, serve::RetargetTicket)>>,
         hold: std::sync::atomic::AtomicBool,
         // Opens held by the test: first while their URL resolves, then as
@@ -3454,6 +3759,20 @@ mod tests {
     impl RetrySurface {
         fn current_incarnation(&self, label: &str) -> Option<u64> {
             self.incarnations.lock().unwrap().get(label).copied()
+        }
+
+        /// The `(native_incarnation, started_gen)` a Reload identity is
+        /// checked against.
+        fn identity(&self, label: &str) -> Option<(u64, u64)> {
+            let started_gen = self
+                .started_gens
+                .lock()
+                .unwrap()
+                .get(label)
+                .copied()
+                .unwrap_or(0);
+            self.current_incarnation(label)
+                .map(|incarnation| (incarnation, started_gen))
         }
 
         fn reserve_incarnation(&self, label: &str) -> u64 {
@@ -3641,20 +3960,33 @@ mod tests {
             );
         }
         fn refresh(&self, record: &WindowRecord, reload: bool) {
+            self.refresh_with_reload_target(record, reload.then(|| ReloadRequest::untracked(None)));
+        }
+        fn refresh_with_reload_target(&self, record: &WindowRecord, reload: Option<ReloadRequest>) {
             if self.sealed.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
             self.launches.settle_canceled(&self.tickets);
             let label = native_label(record);
             let present = self.live.lock().unwrap().contains(&label);
-            let Some(retarget) = self.launches.admit(record, self.gateway, reload, present) else {
+            let Some(admitted) =
+                self.launches
+                    .admit_refresh(record, self.gateway, present, reload, |expected| {
+                        reload_identity_matches(
+                            expected,
+                            self.identity(&label),
+                            std::time::Instant::now(),
+                        )
+                    })
+            else {
                 return;
             };
             self.raises
                 .lock()
                 .unwrap()
-                .push((label.clone(), retarget.raises()));
-            let Some(Some(ticket)) = self.launches.begin_remote(
+                .push((label.clone(), admitted.retarget.raises()));
+            let expected_reload_target = admitted.expected_reload_target;
+            let Some(Some(ticket)) = self.launches.begin_remote_with_reload(
                 record,
                 self.gateway,
                 true,
@@ -3663,6 +3995,8 @@ mod tests {
                 || self.current_incarnation(&label),
                 None,
                 &self.builds,
+                admitted.expected_reload_target,
+                admitted.reload_ack,
             ) else {
                 return;
             };
@@ -3670,6 +4004,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((label.clone(), tokio::time::Instant::now()));
+            self.reload_targets
+                .lock()
+                .unwrap()
+                .push((label.clone(), expected_reload_target));
             if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
                 self.held.lock().unwrap().push((label, ticket));
             } else {
@@ -3806,12 +4144,14 @@ mod tests {
                 tickets: serve::RetargetTickets::default(),
                 live: Mutex::new(live_labels),
                 incarnations: Mutex::new(initial_incarnations),
+                started_gens: Mutex::new(HashMap::new()),
                 next_incarnation: std::sync::atomic::AtomicU64::new(initial_count),
                 sealed: std::sync::atomic::AtomicBool::new(false),
                 defer_live_closes: std::sync::atomic::AtomicBool::new(false),
                 pending_closes: Mutex::new(Vec::new()),
                 applied_titles: Mutex::new(HashMap::new()),
                 attempts: Mutex::new(Vec::new()),
+                reload_targets: Mutex::new(Vec::new()),
                 held: Mutex::new(Vec::new()),
                 hold: std::sync::atomic::AtomicBool::new(hold),
                 hold_opens,
@@ -4098,6 +4438,170 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn reload_before_feed_new_completion_first() {
         reload_race(true, true).await;
+    }
+
+    impl RetryHarness {
+        /// The record's live window settles its first retarget as navigated
+        /// at t=0, and a Reload carrying `request` arrives at t=5.
+        async fn reload_at_five(&self, record: &WindowRecord, request: ReloadRequest) {
+            let (_, initial) = self.surface.held.lock().unwrap().pop().unwrap();
+            self.finish_requested(record, &initial, Ok(serve::RetargetOutcome::Navigated));
+            self.drain().await;
+            tokio::time::advance(Duration::from_secs(5)).await;
+            assert!(request_devserver_reload_with_request(
+                &native_label(record),
+                true,
+                Some(&self.view),
+                request,
+            ));
+            self.drain().await;
+        }
+
+        /// The Reload identity the record's window carries now, valid for a
+        /// minute of wall time.
+        fn approved_identity(&self, record: &WindowRecord) -> ReloadTargetIdentity {
+            let (native_incarnation, started_gen) = self
+                .surface
+                .identity(&native_label(record))
+                .expect("a live window");
+            ReloadTargetIdentity {
+                native_incarnation,
+                started_gen,
+                commit_deadline: Some(std::time::Instant::now() + Duration::from_secs(60)),
+            }
+        }
+
+        fn reload_targets(&self, record: &WindowRecord) -> Vec<Option<ReloadTargetIdentity>> {
+            let label = native_label(record);
+            self.surface
+                .reload_targets
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(window, _)| *window == label)
+                .map(|(_, target)| *target)
+                .collect()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waited_on_reload_refused_as_not_ready_or_sealed_is_rejected_at_once_and_not_retried()
+    {
+        for outcome in [
+            serve::RetargetOutcome::NotReady,
+            serve::RetargetOutcome::Sealed,
+        ] {
+            let record = retry_record(&format!("tracked-{outcome:?}").to_lowercase(), 0);
+            let harness = RetryHarness::start(vec![record.clone()], false, true).await;
+            let approved = harness.approved_identity(&record);
+            let (request, mut ack) = ReloadRequest::tracked(Some(approved));
+            harness.reload_at_five(&record, request).await;
+            let (_, ticket) = harness
+                .surface
+                .held
+                .lock()
+                .unwrap()
+                .pop()
+                .expect("the Reload dispatched");
+            assert_eq!(
+                harness.reload_targets(&record).last().copied().flatten(),
+                Some(approved),
+                "the Reload dispatches under its approved identity"
+            );
+            assert_eq!(
+                ack.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty),
+                "a dispatching Reload keeps its acknowledgment ({outcome:?})"
+            );
+
+            harness.finish_requested(&record, &ticket, Ok(outcome));
+            assert_eq!(
+                ack.try_recv(),
+                Ok(crate::window_watcher::ReloadDispatchOutcome::Rejected),
+                "the waiting preflight learns of the refusal at once ({outcome:?})"
+            );
+            tokio::time::advance(RETRY_NUDGE).await;
+            harness.drain().await;
+            assert_eq!(
+                harness.times(&record),
+                vec![0, 5],
+                "a refused Reload a preflight waited on is not retried ({outcome:?})"
+            );
+            assert!(harness.applied(&record));
+            harness.stop(WatchLoopStop::KeepWindows).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_past_its_commit_deadline_is_rejected_without_a_dispatch() {
+        let record = retry_record("expired-reload", 0);
+        let harness = RetryHarness::start(vec![record.clone()], false, true).await;
+        let expired = ReloadTargetIdentity {
+            commit_deadline: Some(std::time::Instant::now()),
+            ..harness.approved_identity(&record)
+        };
+        let (request, mut ack) = ReloadRequest::tracked(Some(expired));
+        harness.reload_at_five(&record, request).await;
+        assert_eq!(
+            ack.try_recv(),
+            Ok(crate::window_watcher::ReloadDispatchOutcome::Rejected),
+            "a Reload past its commit deadline is refused"
+        );
+        assert_eq!(harness.times(&record), vec![0], "and never dispatched");
+        harness.stop(WatchLoopStop::KeepWindows).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reload_retry_after_not_ready_carries_its_approved_identity_and_retires_once_stale() {
+        for stale in [false, true] {
+            let record = retry_record(
+                if stale {
+                    "approved-retry-stale"
+                } else {
+                    "approved-retry"
+                },
+                0,
+            );
+            let harness = RetryHarness::start(vec![record.clone()], false, true).await;
+            let approved = ReloadTargetIdentity {
+                commit_deadline: None,
+                ..harness.approved_identity(&record)
+            };
+            harness
+                .reload_at_five(&record, ReloadRequest::untracked(Some(approved)))
+                .await;
+            let (_, ticket) = harness.surface.held.lock().unwrap().pop().unwrap();
+            harness.finish_requested(&record, &ticket, Ok(serve::RetargetOutcome::NotReady));
+            harness.drain().await;
+            harness.waiting_since(&record, 5);
+            if stale {
+                // The window starts loading another page before the retry.
+                harness
+                    .surface
+                    .started_gens
+                    .lock()
+                    .unwrap()
+                    .insert(native_label(&record), approved.started_gen + 1);
+            }
+            tokio::time::advance(RETRY_NUDGE).await;
+            harness.drain().await;
+            if stale {
+                assert_eq!(
+                    harness.times(&record),
+                    vec![0, 5],
+                    "a retry whose window changed page does not navigate"
+                );
+                assert!(harness.applied(&record), "the stale retry retires");
+            } else {
+                assert_eq!(harness.times(&record), vec![0, 5, 20]);
+                assert_eq!(
+                    harness.reload_targets(&record)[1..],
+                    [Some(approved), Some(approved)],
+                    "the retry navigates under the Reload's approved identity"
+                );
+            }
+            harness.stop(WatchLoopStop::KeepWindows).await;
+        }
     }
 
     #[tokio::test(start_paused = true)]

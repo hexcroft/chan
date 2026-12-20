@@ -1863,6 +1863,15 @@ pub(crate) async fn run_window_finalize(
     if let Err(err) = dispatch(&detail) {
         return Err(FinalizeTransportError::EvalError(err));
     }
+    await_finalize_reply(&mut waiter, timeout).await
+}
+
+/// Wait up to `timeout` for the reply to a finalize request dispatched under
+/// `waiter`.
+pub(crate) async fn await_finalize_reply(
+    waiter: &mut FinalizeWaiterHandle,
+    timeout: Duration,
+) -> Result<ClosePreflightFinalized, FinalizeTransportError> {
     match tokio::time::timeout(timeout, &mut waiter.rx).await {
         Ok(Ok(Ok(reply))) => Ok(reply),
         Ok(Ok(Err(_))) | Ok(Err(_)) => Err(FinalizeTransportError::NavigationChanged),

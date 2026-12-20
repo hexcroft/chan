@@ -1691,7 +1691,14 @@ pub(crate) fn decide_close_request<D: crate::preflight_driver::PreflightPageHost
         return CloseRequestDisposition::SilentHideBury;
     }
     let page = read_page_fn();
-    let has_spa = page != PageReading::Connecting
+    // A remote window whose page cannot be read may have no SPA to ask, and
+    // without one only the native close keeps the window's record.
+    let page_has_spa = if label.starts_with("lib-") {
+        page == PageReading::Other
+    } else {
+        page != PageReading::Connecting
+    };
+    let has_spa = page_has_spa
         && if let Some(id) = label.strip_prefix("control-terminal-") {
             state.devservers.is_connected(id)
                 && !state.control_terminal_dead.lock().unwrap().contains(id)
@@ -1702,6 +1709,57 @@ pub(crate) fn decide_close_request<D: crate::preflight_driver::PreflightPageHost
         return CloseRequestDisposition::NativeCloseWithoutPage(page);
     }
     CloseRequestDisposition::ConfirmCloseSpa
+}
+
+/// Outcome of delivering `CONFIRM_CLOSE_DISPATCH_JS` to a workspace webview
+/// on `CloseRequested`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ConfirmCloseDelivery {
+    Dispatched,
+    /// A remote window's SPA could not be asked, so it closes natively on a
+    /// page reading that keeps its record.
+    FallbackNativeClose {
+        observed_page: PageReading,
+        effective_page: PageReading,
+    },
+    /// The SPA could not be asked and the window stays as it is: a native
+    /// close of anything but a remote window discards what it holds.
+    Undelivered,
+}
+
+/// Deliver `CONFIRM_CLOSE_DISPATCH_JS` with `eval_dispatch`. When a remote
+/// window's delivery fails, `fallback` runs the native close with the page
+/// observed after the failure and the record-preserving reading it closes on:
+/// the connecting page hides the window, and any other reading destroys it
+/// with its record kept, as for a page that was never read.
+pub(crate) fn deliver_confirm_close_or_fallback(
+    label: &str,
+    eval_dispatch: impl FnOnce() -> Result<(), String>,
+    read_page_after_error: impl FnOnce() -> PageReading,
+    fallback: impl FnOnce(PageReading, PageReading),
+) -> ConfirmCloseDelivery {
+    let Err(error) = eval_dispatch() else {
+        return ConfirmCloseDelivery::Dispatched;
+    };
+    if !label.starts_with("lib-") {
+        tracing::warn!(label = %label, %error, "dispatching close-confirm to webview failed");
+        return ConfirmCloseDelivery::Undelivered;
+    }
+    tracing::warn!(
+        label = %label,
+        %error,
+        "dispatching close-confirm to webview failed; closing it natively with its record kept"
+    );
+    let observed_page = read_page_after_error();
+    let effective_page = match observed_page {
+        PageReading::Connecting => PageReading::Connecting,
+        PageReading::Unread | PageReading::Other => PageReading::Unread,
+    };
+    fallback(observed_page, effective_page);
+    ConfirmCloseDelivery::FallbackNativeClose {
+        observed_page,
+        effective_page,
+    }
 }
 
 fn on_close_requested(
@@ -1787,7 +1845,20 @@ fn on_close_requested(
             if let Err(e) = crate::raise::raise_window(&window) {
                 tracing::warn!(label = %label, error = %e, "raising close-confirm window failed");
             }
-            let _ = window.eval(CONFIRM_CLOSE_DISPATCH_JS);
+            let ask = || window.eval(CONFIRM_CLOSE_DISPATCH_JS);
+            deliver_confirm_close_or_fallback(
+                label,
+                || ask().map_err(|e| e.to_string()),
+                || read_page(app, label),
+                |observed_page, effective_page| {
+                    crate::native_close::request_without_page_preserving(
+                        app,
+                        label,
+                        observed_page,
+                        effective_page,
+                    );
+                },
+            );
         }
     }
 }
@@ -2124,132 +2195,262 @@ pub(crate) fn bury_window_now(app: &AppHandle<impl Runtime>, state: &Arc<AppStat
 /// is hold vs hide, never "cancel": "Keep open" (default/Escape) stays visible to
 /// watch it; "Hide" buries the window in place (the webview stays ALIVE and
 /// hidden, so the transfer keeps running, reopenable from the Window menu). To
-/// actually cancel, the user uses the SPA's transfer bar. The result callback
-/// runs on the main thread and re-checks tmux, watcher, and transfer state
-/// before committing so a window whose transfer ended or became last-tmux while
-/// the dialog was open routes through destructive preflight or tmux detach.
+/// actually cancel, the user uses the SPA's transfer bar.
+///
+/// Acquires an exclusive `SingleHide` bridge claim synchronously on the main
+/// thread before spawning the prompt task so concurrent red-dot clicks, Hide,
+/// Close, Disconnect, or Quit cannot interleave while the dialog is open.
 fn prompt_devserver_transfer_close(app: &AppHandle, state: &Arc<AppState>, label: &str) {
-    let title = window_title_or_label(app, label);
-    let expected_identity = state
-        .close_preflight
-        .registry
-        .snapshot_window(label)
-        .map(|snap| (snap.native_incarnation, snap.started_gen));
-    let app_cb = app.clone();
-    let state_cb = Arc::clone(state);
-    let label_cb = label.to_string();
-    crate::native_dialog::confirm(
-        app,
-        "Transfer in progress",
-        &format!(
-            "\"{title}\" has a file transfer in progress. Keep the window open to \
-             watch it finish, or hide it; the transfer keeps running in the \
-             background (cancel it from the transfer bar if you need to)."
-        ),
-        "Hide window",
-        "Keep open",
-        move |hide| {
-            if !hide {
-                // Keep open: `prevent_close` already kept it open + visible.
-                return;
+    let prompt = begin_remote_transfer_close_prompt(app, state, label);
+    let label_task = label.to_string();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = prompt.await {
+            if error != "cancelled" {
+                tracing::warn!(
+                    label = %label_task,
+                    %error,
+                    "remote transfer close prompt refused"
+                );
             }
-            let current_identity = state_cb
-                .close_preflight
-                .registry
-                .snapshot_window(&label_cb)
-                .map(|snap| (snap.native_incarnation, snap.started_gen));
-            if current_identity != expected_identity {
+        }
+    });
+}
+
+/// Take `label`'s bridge claim for its transfer prompt now, in the turn that
+/// received the red-dot, and return the prompt to run under it. A window that
+/// another close, hide, disconnect or quit already claimed gets no prompt.
+pub(crate) fn begin_remote_transfer_close_prompt<D: crate::preflight_driver::DesktopActionHost>(
+    host: &D,
+    state: &Arc<AppState>,
+    label: &str,
+) -> impl std::future::Future<Output = Result<(), String>> + 'static {
+    let claimed =
+        crate::try_claim_single_window(state, label, crate::close_preflight::ClaimKind::SingleHide);
+    let host = host.clone();
+    let state = Arc::clone(state);
+    let label = label.to_string();
+    async move {
+        match claimed {
+            Ok((claim, expected_target)) => {
+                run_remote_transfer_close_prompt_with_claim(
+                    &host,
+                    &state,
+                    &label,
+                    claim,
+                    expected_target,
+                )
+                .await
+            }
+            Err(error) => {
+                notify_remote_transfer_claim_refusal(&host, &state, &label, &error).await;
+                Err(error)
+            }
+        }
+    }
+}
+
+async fn notify_remote_transfer_claim_refusal<D: crate::preflight_driver::DesktopActionHost>(
+    host: &D,
+    state: &Arc<AppState>,
+    label: &str,
+    error: &str,
+) {
+    host.hide_launcher_and_focus(label);
+    if error.contains("already has a close or hide in progress") {
+        host.notify_host_event(
+            state,
+            crate::preflight_driver::HostNotice::System {
+                level: "warning".to_string(),
+                message: error.to_string(),
+            },
+        );
+    } else {
+        host.show_warning("Close Window", error).await;
+    }
+}
+
+async fn run_remote_transfer_close_prompt_with_claim<
+    D: crate::preflight_driver::DesktopActionHost,
+>(
+    host: &D,
+    state: &Arc<AppState>,
+    label: &str,
+    claim: crate::close_preflight::WindowClaimGuard,
+    expected_target: crate::close_preflight::ExpectedNativeTarget,
+) -> Result<(), String> {
+    use crate::close_preflight::{ActiveTransferKind, ExpectedNativeTarget, TmuxDetachOutcome};
+
+    let (exp_inc, exp_gen) = match expected_target {
+        ExpectedNativeTarget::Present {
+            native_incarnation,
+            started_gen,
+        } => (native_incarnation, started_gen),
+        ExpectedNativeTarget::Absent => (0, 0),
+    };
+    let expected_claimed = vec![(label.to_string(), exp_inc, exp_gen)];
+    let op_id = claim.op_id();
+
+    let host_probe = host.clone();
+    let state_probe = Arc::clone(state);
+    let label_probe = label.to_string();
+    let expected_claimed_probe = expected_claimed.clone();
+    let title = match host
+        .on_main(move || {
+            if crate::verify_native_target_on_main(
+                &host_probe,
+                &state_probe,
+                &label_probe,
+                Some(op_id),
+                expected_target,
+                &expected_claimed_probe,
+            )
+            .is_err()
+            {
+                return Err("window changed during close preflight".to_string());
+            }
+            Ok(host_probe
+                .probe_window(&label_probe)
+                .map(|p| p.title)
+                .unwrap_or(label_probe))
+        })
+        .await
+    {
+        Ok(Ok(title)) => title,
+        Ok(Err(err)) | Err(err) => {
+            drop(claim);
+            return Err(err);
+        }
+    };
+
+    let message = format!(
+        "\"{title}\" has a file transfer in progress. Keep the window open to \
+         watch it finish, or hide it; the transfer keeps running in the \
+         background (cancel it from the transfer bar if you need to)."
+    );
+    let hide = host
+        .prompt_confirm("Transfer in progress", &message, "Hide window", "Keep open")
+        .await;
+    if !hide {
+        drop(claim);
+        return Err("cancelled".to_string());
+    }
+
+    enum RemoteTransferCommit {
+        Done(Result<(), String>),
+        Refused(String),
+        DetachLastTmux {
+            library_id: String,
+            connection: String,
+        },
+        EscalateDestructiveHide,
+    }
+
+    let host_commit = host.clone();
+    let state_commit = Arc::clone(state);
+    let label_commit = label.to_string();
+    let commit = match host
+        .on_main(move || {
+            if crate::verify_native_target_on_main(
+                &host_commit,
+                &state_commit,
+                &label_commit,
+                Some(op_id),
+                expected_target,
+                &expected_claimed,
+            )
+            .is_err()
+            {
                 tracing::debug!(
-                    label = %label_cb,
+                    label = %label_commit,
                     "skipping remote transfer hide-in-place: window identity changed during prompt"
                 );
-                return;
+                return RemoteTransferCommit::Done(Err(
+                    "window changed during close preflight".to_string()
+                ));
             }
             if let Some((library_id, connection)) =
-                crate::last_shown_tmux_connection_for_window(&app_cb, &state_cb, &label_cb)
+                host_commit.last_shown_tmux_connection(&state_commit, &label_commit)
             {
-                let app_detach = app_cb.clone();
-                let state_detach = Arc::clone(&state_cb);
-                tauri::async_runtime::spawn(async move {
-                    if let Err(error) = crate::detach_tmux_connection(
-                        &app_detach,
-                        &state_detach,
-                        &library_id,
-                        &connection,
-                        None,
-                        None,
-                    )
-                    .await
-                    {
-                        tracing::warn!(%error, "remote transfer hide tmux detach failed");
-                    }
-                });
-                return;
+                return RemoteTransferCommit::DetachLastTmux {
+                    library_id,
+                    connection,
+                };
             }
-            if !has_live_watcher_view_for_lib(&state_cb, &label_cb) {
-                return;
+            if !has_live_watcher_view_for_lib(&state_commit, &label_commit) {
+                return RemoteTransferCommit::Done(Ok(()));
             }
-            if crate::active_transfer_kind_for_window(&state_cb, &label_cb)
-                != crate::close_preflight::ActiveTransferKind::Remote
+            if crate::active_transfer_kind_for_window(&state_commit, &label_commit)
+                != ActiveTransferKind::Remote
             {
-                // Transfer ended while the dialog was open; hiding now tears
-                // down the webview, so escalate to destructive hide preflight.
-                let app_hide = app_cb.clone();
-                let state_hide = Arc::clone(&state_cb);
-                let label_hide = label_cb.clone();
-                tauri::async_runtime::spawn(async move {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    crate::window_ops::hide_window_async(
-                        app_hide.clone(),
-                        state_hide,
-                        label_hide,
-                        tx,
-                    )
-                    .await;
-                    if let Ok(Err(error)) = rx.await {
-                        if error != "cancelled" {
-                            tracing::warn!(%error, "escalated remote hide refused");
-                            use tauri_plugin_dialog::DialogExt;
-                            app_hide
-                                .dialog()
-                                .message(error)
-                                .title("Close Window")
-                                .show(|_| {});
-                        }
-                    }
-                });
-                return;
+                return RemoteTransferCommit::EscalateDestructiveHide;
             }
-            let _reservation = match crate::last_window::reserve_window(
-                &app_cb,
-                &state_cb,
-                &state_cb.last_window_gate,
-                &label_cb,
+            let _reservation = match host_commit.last_window_reserve(
+                &state_commit,
+                &label_commit,
                 crate::last_window::Gesture::Hide,
             ) {
                 Ok((_, reservation)) => reservation,
-                Err(error) => {
-                    tracing::warn!(%error, "remote transfer hide refused");
-                    use tauri_plugin_dialog::DialogExt;
-                    app_cb
-                        .dialog()
-                        .message(error)
-                        .title("Close Window")
-                        .show(|_| {});
-                    return;
-                }
+                Err(error) => return RemoteTransferCommit::Refused(error),
             };
-            // Hide the normal devserver way: the webview stays alive (so the
-            // transfer continues), buried into the Window menu for reopen.
-            if let Some(w) = app_cb.get_webview_window(&label_cb) {
-                let t = w.title().unwrap_or_else(|_| label_cb.clone());
-                crate::launcher_panel::close_for_host(&app_cb, &label_cb);
-                let _ = w.hide();
-                state_cb.bury_window(&label_cb, &t);
-                crate::rebuild_window_menu(&app_cb);
+            host_commit.hide_window_in_place(&state_commit, &label_commit);
+            RemoteTransferCommit::Done(Ok(()))
+        })
+        .await
+    {
+        Ok(action) => action,
+        Err(err) => {
+            drop(claim);
+            return Err(err);
+        }
+    };
+
+    drop(claim);
+
+    match commit {
+        RemoteTransferCommit::Done(res) => res,
+        RemoteTransferCommit::Refused(error) => {
+            tracing::warn!(%error, "remote transfer hide refused");
+            host.show_warning("Close Window", &error).await;
+            Err(error)
+        }
+        RemoteTransferCommit::DetachLastTmux {
+            library_id,
+            connection,
+        } => match crate::detach_tmux_connection(host, state, &library_id, &connection, None, None)
+            .await
+        {
+            Ok(TmuxDetachOutcome::Detached) => Ok(()),
+            Ok(TmuxDetachOutcome::Cancelled) => Err("cancelled".to_string()),
+            Err(error) => {
+                tracing::warn!(%error, "remote transfer hide tmux detach failed");
+                host.show_warning("Close Window", &error).await;
+                Err(error)
             }
         },
-    );
+        RemoteTransferCommit::EscalateDestructiveHide => {
+            // Transfer ended while the dialog was open; hiding now tears down
+            // the webview, so escalate to destructive hide preflight.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            crate::window_ops::hide_window_async(
+                host.clone(),
+                Arc::clone(state),
+                label.to_string(),
+                tx,
+            )
+            .await;
+            match rx.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => {
+                    if error != "cancelled" {
+                        tracing::warn!(%error, "escalated remote hide refused");
+                        host.show_warning("Close Window", &error).await;
+                    }
+                    Err(error)
+                }
+                Err(_) => Err("cancelled".to_string()),
+            }
+        }
+    }
 }
 
 /// Map the live monitors to plain [`config::MonitorDesc`]s (full bounds + scale
@@ -3373,7 +3574,7 @@ mod tests {
         assert_eq!(
             code,
             concat!(
-                "&self, record: &WindowRecord, reload: Option<Option<ReloadTargetIdentity>>, ) { ",
+                "&self, record: &WindowRecord, reload: Option<ReloadRequest>) { ",
                 "if self.is_sealed() { return; } ",
                 "let state = self.app.state::<Arc<AppState>>(); ",
                 "self.remote_launches .settle_canceled(&state.retarget_tickets); ",
@@ -3391,14 +3592,9 @@ mod tests {
                 "let _ = window.eval(\"window.dispatchEvent(new Event('chan:terminal-exit'))\"); ",
                 "} }); } ",
                 "if let WindowOpener::Local { addr } = &self.opener { ",
-                "refresh_local_window_for_target( &self.app, *addr, record, reload.is_some(), ",
-                "reload.flatten(), reload_in_page_or_log, ); return; } ",
-                "let label = native_label(record); ",
-                "let (reload_admitted, expected_reload_target) = match reload { ",
-                "Some(expected) if reload_target_matches(&state, &label, expected) => ",
-                "(true, expected), Some(_) => { tracing::debug!( window = %label, ",
-                "\"window watcher: ignoring stale remote Reload handoff\" ); (false, None) } ",
-                "None => (false, None), };",
+                "refresh_local_window_for_target( &self.app, *addr, record, reload, ",
+                "reload_in_page_or_log, ); return; } ",
+                "let label = native_label(record);",
             ),
             "a local refresh syncs the title, hands its Reload flag on and never reaches the remote admission"
         );
@@ -3751,17 +3947,17 @@ mod tests {
             "fn navigate_remote",
             "/// Reconcile one live window",
         );
-        assert!(reload.contains("request_devserver_reload_for_target("));
+        assert!(reload.contains("request_devserver_reload_with_request("));
         assert!(reload.contains("devserver_watcher_views.lock()"));
         assert!(reload.contains("views.get(&devserver_id)"));
         assert!(reload.contains("state.devservers.get(&devserver_id).is_some()"));
         assert!(!reload.contains("async_runtime::spawn"));
         let route = source_section(
             wiring,
-            "pub(crate) fn request_devserver_reload_for_target",
+            "pub(crate) fn request_devserver_reload_with_request",
             "async fn prepare_remote_navigation",
         );
-        assert!(route.contains("view.request_reload_for_target(label, expected)"));
+        assert!(route.contains("view.request_reload_with_request(label, request)"));
         let watcher = include_str!("window_watcher.rs");
         let reconcile = source_section(
             watcher,
@@ -3769,23 +3965,21 @@ mod tests {
             "/// A library's window-set feed",
         );
         assert!(reconcile
-            .contains("surface.refresh_with_reload_target(record, reloads.get(&label).copied())"));
+            .contains("surface.refresh_with_reload_target(record, reloads.remove(&label))"));
         let refresh = source_section(wiring, "fn refresh(&self, record", "fn close(&self, label");
-        assert!(
-            refresh.contains(".admit(record, self.opener.is_gateway(), reload_admitted, present)")
-        );
+        assert!(refresh.contains(".admit_refresh("));
         assert!(refresh.contains("let present = self.app.get_webview_window(&label).is_some();"));
         assert!(
             !refresh.contains("webview_url"),
             "a watcher pass makes no main-thread call for a window's URL"
         );
-        assert!(refresh.contains("navigate_remote(record, Some(retarget), expected_reload_target)"));
+        assert!(refresh.contains("Some(admitted.retarget),"));
         assert!(dispatch.contains("prepare_remote_navigation("));
         assert!(dispatch.contains("window_navigation_url(&conn, &record)"));
         assert!(dispatch.contains("install_gateway_webview_session("));
         assert!(dispatch.contains("Err(e) => return fail(e)"));
         let before_spawn = dispatch.split("async_runtime::spawn").next().unwrap();
-        assert!(before_spawn.contains("remote_launches.begin_remote("));
+        assert!(before_spawn.contains("remote_launches.begin_remote_with_reload("));
         assert!(dispatch.contains("retarget_watched_remote_window("));
         assert!(dispatch.contains("ticket.as_ref().expect(\"retarget ticket\")"));
         let retarget = source_section(
@@ -3831,7 +4025,7 @@ mod tests {
         );
         let rollback = source_section(failure, "let rollback = || {", "};");
         assert!(
-            rollback.contains("self.wait(label, builds)"),
+            rollback.contains("self.wait_or_retire_tracked_reload(label, builds)"),
             "failure settlement must be inside the guarded rollback"
         );
         let waiting = source_section(navigator, "fn wait(", "fn fail(");
@@ -3855,14 +4049,23 @@ mod tests {
         );
         let forgetting = source_section(navigator, "fn forget(", "fn wait(");
         assert!(forgetting.contains(".entries.remove(label)"));
-        assert!(navigator.contains("Ok(serve::RetargetOutcome::Superseded) => {}"));
+        let superseded = source_section(
+            navigator,
+            "Ok(serve::RetargetOutcome::Superseded) => {",
+            "Ok(serve::RetargetOutcome::Sealed)",
+        );
+        assert!(
+            superseded.contains("tickets.with_current(ticket, || {")
+                && superseded.contains("self.retire_rejected_reload(label);"),
+            "a refused stale reload retires only under the current ticket"
+        );
     }
 
     #[test]
     fn retarget_dispatch_remembers_only_with_a_current_ticket() {
         let navigator = source_section(
             include_str!("window_watcher_wiring.rs"),
-            "fn begin_remote",
+            "fn begin_remote_with_reload(",
             "fn forget",
         );
         let remember = navigator;
@@ -3900,7 +4103,7 @@ mod tests {
         );
         let guarded = source_section(not_ready, "|| {", "});");
         assert!(
-            guarded.contains("self.wait(label, builds)"),
+            guarded.contains("self.wait_or_retire_tracked_reload(label, builds)"),
             "readiness refusal settles inside the currency guard"
         );
         let waiting = source_section(navigator, "fn wait(", "fn fail(");
@@ -4080,7 +4283,7 @@ mod tests {
             .split("fn close(&self, label")
             .next()
             .expect("refresh section ends before close");
-        assert!(refresh.contains("navigate_remote(record, Some(retarget), expected_reload_target)"));
+        assert!(refresh.contains("Some(admitted.retarget),"));
         let navigator = WIRING_RS
             .split("fn navigate_remote(")
             .nth(1)
@@ -4095,7 +4298,7 @@ mod tests {
             .split("async_runtime::spawn")
             .next()
             .expect("navigator has a pre-spawn section");
-        assert!(pre_spawn.contains("remote_launches.begin_remote("));
+        assert!(pre_spawn.contains("remote_launches.begin_remote_with_reload("));
         // Open-path cancellation: a close() during the mint removes the
         // in-flight marker and the task must bail instead of building.
         assert!(navigator.contains("remote_launches.build_resolved("));
@@ -5857,6 +6060,80 @@ mod tests {
             workspace_set.iter().all(|p| p != "allow-read-dropped-paths"),
             "workspace-window permission set must not carry the drag-pasteboard grant: {workspace_set:?}",
         );
+    }
+
+    #[test]
+    fn a_remote_window_without_a_readable_page_or_a_delivered_prompt_closes_natively() {
+        use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+        let state = empty_state();
+        let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+        let remote = "lib-unread::w-1";
+        let local = "local::w-unread";
+        driver.add_registered_window(remote, "Remote", "doc-remote");
+        driver.add_registered_window(local, "Local", "doc-local");
+
+        // An unread remote page has no SPA to ask; a local one keeps its SPA
+        // question, whose failure leaves it open.
+        assert_eq!(
+            decide_close_request(&driver, &state, remote, "w-1", || PageReading::Unread),
+            CloseRequestDisposition::NativeCloseWithoutPage(PageReading::Unread)
+        );
+        assert_eq!(
+            decide_close_request(&driver, &state, remote, "w-1", || PageReading::Other),
+            CloseRequestDisposition::ConfirmCloseSpa
+        );
+        assert_eq!(
+            decide_close_request(&driver, &state, local, "w-unread", || PageReading::Unread),
+            CloseRequestDisposition::ConfirmCloseSpa
+        );
+
+        // A remote prompt that cannot be delivered closes on a reading that
+        // keeps the record: the connecting page still hides, anything else
+        // closes as an unread page does.
+        for (observed, effective) in [
+            (PageReading::Other, PageReading::Unread),
+            (PageReading::Unread, PageReading::Unread),
+            (PageReading::Connecting, PageReading::Connecting),
+        ] {
+            let mut closed = None;
+            let delivery = deliver_confirm_close_or_fallback(
+                remote,
+                || Err("eval failed".to_string()),
+                || observed,
+                |observed, effective| closed = Some((observed, effective)),
+            );
+            assert_eq!(
+                delivery,
+                ConfirmCloseDelivery::FallbackNativeClose {
+                    observed_page: observed,
+                    effective_page: effective,
+                }
+            );
+            assert_eq!(closed, Some((observed, effective)));
+        }
+
+        // A delivered prompt and an undeliverable local one close nothing.
+        let mut closed = false;
+        assert_eq!(
+            deliver_confirm_close_or_fallback(
+                remote,
+                || Ok(()),
+                || PageReading::Other,
+                |_, _| closed = true,
+            ),
+            ConfirmCloseDelivery::Dispatched
+        );
+        assert_eq!(
+            deliver_confirm_close_or_fallback(
+                local,
+                || Err("eval failed".to_string()),
+                || PageReading::Other,
+                |_, _| closed = true,
+            ),
+            ConfirmCloseDelivery::Undelivered
+        );
+        assert!(!closed);
     }
 
     #[test]

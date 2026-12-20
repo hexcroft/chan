@@ -555,13 +555,90 @@ fn begin_pending_delete(entry: &mut PendingDelete) -> Option<PendingDeleteAttemp
     })
 }
 
-/// Expected native window identity bound to a user-requested Reload handoff so
-/// the watcher ignores a stale handoff if the window was replaced or navigated
-/// before the watcher pass runs.
+/// Expected native window identity and commit deadline bound to a
+/// user-requested Reload handoff so the watcher ignores a stale or expired
+/// handoff if the window was replaced, navigated, or outlived its lease
+/// before the watcher dispatches navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReloadTargetIdentity {
     pub native_incarnation: u64,
     pub started_gen: u64,
+    pub commit_deadline: Option<std::time::Instant>,
+}
+
+/// Terminal disposition of a tracked watcher Reload handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReloadDispatchOutcome {
+    /// Actual navigation or in-page reload was dispatched on the verified target.
+    Navigated,
+    /// The reload did not dispatch (stopped, sealed, rejected, stale, expired, or failed).
+    Rejected,
+}
+
+/// Single-use acknowledgment handle carried by a queued Reload request until
+/// actual UI navigation dispatch succeeds.
+///
+/// Dropping this handle without calling [`Self::ack_navigated`] automatically
+/// signals [`ReloadDispatchOutcome::Rejected`] so awaiting preflight restores
+/// any frozen page and releases its claim.
+pub(crate) struct ReloadDispatchHandle {
+    tx: Option<tokio::sync::oneshot::Sender<ReloadDispatchOutcome>>,
+}
+
+impl std::fmt::Debug for ReloadDispatchHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadDispatchHandle")
+            .field("armed", &self.tx.is_some())
+            .finish()
+    }
+}
+
+impl ReloadDispatchHandle {
+    pub(crate) fn channel() -> (Self, tokio::sync::oneshot::Receiver<ReloadDispatchOutcome>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Self { tx: Some(tx) }, rx)
+    }
+
+    pub(crate) fn ack_navigated(mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(ReloadDispatchOutcome::Navigated);
+        }
+    }
+}
+
+impl Drop for ReloadDispatchHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(ReloadDispatchOutcome::Rejected);
+        }
+    }
+}
+
+/// Queued Reload handoff pairing optional target identity with optional
+/// dispatch acknowledgment ownership.
+#[derive(Debug)]
+pub(crate) struct ReloadRequest {
+    pub target: Option<ReloadTargetIdentity>,
+    pub ack: Option<ReloadDispatchHandle>,
+}
+
+impl ReloadRequest {
+    pub(crate) fn untracked(target: Option<ReloadTargetIdentity>) -> Self {
+        Self { target, ack: None }
+    }
+
+    pub(crate) fn tracked(
+        target: Option<ReloadTargetIdentity>,
+    ) -> (Self, tokio::sync::oneshot::Receiver<ReloadDispatchOutcome>) {
+        let (handle, rx) = ReloadDispatchHandle::channel();
+        (
+            Self {
+                target,
+                ack: Some(handle),
+            },
+            rx,
+        )
+    }
 }
 
 /// The native window surface a reconcile drives. Abstracted behind a trait so the
@@ -579,16 +656,10 @@ pub trait NativeSurface {
     /// retarget when the authoritative record's launch data changes. `reload`
     /// requests immediate admission even for an unchanged target.
     fn refresh(&self, _record: &WindowRecord, _reload: bool) {}
-    /// Synchronize a native window that already exists for `record`, carrying
-    /// any expected target identity from a user-requested Reload handoff.
-    /// `reload` is `None` for normal feed refreshes, `Some(None)` for an
-    /// unconstrained Reload, and `Some(Some(expected))` for an identity-bound
-    /// Reload handoff.
-    fn refresh_with_reload_target(
-        &self,
-        record: &WindowRecord,
-        reload: Option<Option<ReloadTargetIdentity>>,
-    ) {
+    /// Synchronize a native window that already exists for `record`, taking
+    /// ownership of any queued Reload handoff. Dropping `reload` without
+    /// acknowledging its handle rejects any awaiting reload preflight.
+    fn refresh_with_reload_target(&self, record: &WindowRecord, reload: Option<ReloadRequest>) {
         self.refresh(record, reload.is_some());
     }
     /// Close the native window labelled `label`.
@@ -655,14 +726,14 @@ pub fn reconcile(
     buried: &HashSet<String>,
     surface: &impl NativeSurface,
 ) {
-    reconcile_with_reloads(library_id, snapshot, buried, &HashMap::new(), true, surface);
+    reconcile_with_reloads(library_id, snapshot, buried, HashMap::new(), true, surface);
 }
 
 fn reconcile_with_reloads(
     library_id: &str,
     snapshot: &[WindowRecord],
     buried: &HashSet<String>,
-    reloads: &HashMap<String, Option<ReloadTargetIdentity>>,
+    mut reloads: HashMap<String, ReloadRequest>,
     open_missing: bool,
     surface: &impl NativeSurface,
 ) {
@@ -686,7 +757,7 @@ fn reconcile_with_reloads(
     for record in snapshot.iter().filter(|r| should_show(r, buried)) {
         let label = native_label(record);
         if actual.contains(&label) {
-            surface.refresh_with_reload_target(record, reloads.get(&label).copied());
+            surface.refresh_with_reload_target(record, reloads.remove(&label));
         } else if open_missing && !reloads.contains_key(&label) {
             // A Reload only addresses the existing native window. A later
             // authoritative reconcile may still open this desired record.
@@ -697,6 +768,9 @@ fn reconcile_with_reloads(
     for label in actual.difference(&desired) {
         surface.close(label);
     }
+    // Any remaining unconsumed reload requests drop here, rejecting their
+    // dispatch handles so awaiting preflight restores and releases claims.
+    drop(reloads);
 }
 
 /// A library's window-set feed: the current snapshot plus the change signal the
@@ -735,7 +809,7 @@ pub struct WatcherViewState {
 
 #[derive(Default)]
 struct ViewRequests {
-    labels: HashMap<String, Option<ReloadTargetIdentity>>,
+    labels: HashMap<String, ReloadRequest>,
     stopped: bool,
     reconcile: bool,
     #[cfg(test)]
@@ -819,19 +893,28 @@ impl WatcherViewState {
         label: &str,
         expected: Option<ReloadTargetIdentity>,
     ) -> bool {
+        self.request_reload_with_request(label, ReloadRequest::untracked(expected))
+    }
+
+    /// Queue a user-requested retarget carrying both target identity and an
+    /// optional dispatch acknowledgment handle.
+    pub(crate) fn request_reload_with_request(&self, label: &str, request: ReloadRequest) -> bool {
         let mut requests = self.requests.lock().unwrap();
         if requests.stopped {
             return false;
         }
-        requests.labels.insert(label.to_string(), expected);
+        requests.labels.insert(label.to_string(), request);
         self.changed.notify_one();
         true
     }
 
-    pub(crate) fn take_reload_requests_with_targets(
-        &self,
-    ) -> HashMap<String, Option<ReloadTargetIdentity>> {
+    pub(crate) fn take_reload_requests_with_targets(&self) -> HashMap<String, ReloadRequest> {
         std::mem::take(&mut self.requests.lock().unwrap().labels)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_reload_request(&self, label: &str) -> bool {
+        self.requests.lock().unwrap().labels.contains_key(label)
     }
 
     #[cfg(test)]
@@ -841,11 +924,15 @@ impl WatcherViewState {
             .collect()
     }
 
-    /// Refuse every later Reload and drop the queued ones.
+    /// Refuse every later Reload and drop the queued ones, which rejects any
+    /// preflight waiting on their dispatch.
     pub(crate) fn stop(&self) {
-        let mut requests = self.requests.lock().unwrap();
-        requests.stopped = true;
-        requests.labels.clear();
+        let dropped = {
+            let mut requests = self.requests.lock().unwrap();
+            requests.stopped = true;
+            std::mem::take(&mut requests.labels)
+        };
+        drop(dropped);
     }
 
     /// Bury a native window (the standalone-terminal close button): the next
@@ -964,7 +1051,7 @@ pub async fn watch_loop<F, S, C>(
                 library_id,
                 &snapshot,
                 &view.suppressed_snapshot(),
-                &reloads,
+                reloads,
                 open_missing || view_reconcile,
                 &surface,
             );

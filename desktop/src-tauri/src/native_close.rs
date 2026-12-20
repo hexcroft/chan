@@ -696,19 +696,34 @@ fn quit_after_close(app: &AppHandle) {
     crate::request_last_window_quit_after_close(app);
 }
 
-/// A connecting/control page has no SPA modal. The same native decision is
-/// answered through a safe native dialog, with navigation checked again too.
+/// A connecting/control/unread page has no SPA modal. The same native decision
+/// is answered through a safe native dialog, with navigation checked again too.
 pub(crate) fn request_without_page(app: &AppHandle, label: &str, page: crate::serve::PageReading) {
-    let occupancy = format!("page:{page:?}");
-    let decision = match prepare_with_page(app, label, occupancy.clone(), false, Some(page)) {
-        Ok(Some(decision)) => decision,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(%error, "native close preparation failed");
-            show_close_error(app, &error);
-            return;
-        }
-    };
+    request_without_page_preserving(app, label, page, page);
+}
+
+/// Ask the native close question for `label` and close on `effective_page`,
+/// the page reading that decides what the close keeps. `observed_page` is the
+/// page read when the question was raised: a window that leaves it before the
+/// answer closes nothing. A remote window whose SPA could not be asked closes
+/// on a reading that keeps its record.
+pub(crate) fn request_without_page_preserving(
+    app: &AppHandle,
+    label: &str,
+    observed_page: crate::serve::PageReading,
+    effective_page: crate::serve::PageReading,
+) {
+    let occupancy = format!("page:{effective_page:?}");
+    let decision =
+        match prepare_with_page(app, label, occupancy.clone(), false, Some(effective_page)) {
+            Ok(Some(decision)) => decision,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "native close preparation failed");
+                show_close_error(app, &error);
+                return;
+            }
+        };
     let app_answer = app.clone();
     let label = label.to_owned();
     let last = decision.last_shown;
@@ -727,7 +742,7 @@ pub(crate) fn request_without_page(app: &AppHandle, label: &str, page: crate::se
     };
     let finish = move |close| {
         drop(dialog_claim);
-        if crate::serve::read_page(&app_answer, &label) != page {
+        if crate::serve::read_page(&app_answer, &label) != observed_page {
             return;
         }
         let Some(window) = app_answer.get_webview_window(&label) else {
@@ -840,8 +855,10 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .unwrap();
-        assert!(source
-            .contains("match prepare_with_page(app, label, occupancy.clone(), false, Some(page))"));
+        assert!(source.contains(
+            "match prepare_with_page(app, label, occupancy.clone(), false, Some(effective_page))"
+        ));
+        assert!(source.contains("request_without_page_preserving(app, label, page, page);"));
         assert!(source.contains("crate::close_window_with_page(app.clone(), window, Some(page))"));
         assert!(
             source.contains("&& page == crate::serve::PageReading::Other"),

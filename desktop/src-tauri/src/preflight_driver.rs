@@ -141,6 +141,9 @@ pub(crate) trait PreflightPageHost: Send + Sync + Clone + 'static {
 pub(crate) trait DesktopActionHost: PreflightPageHost {
     fn resolve_window_label(&self, id: &str) -> String;
 
+    /// Main-thread-only contract: last-window checks read native window
+    /// visibility and macOS app-hidden state, which must execute on the UI
+    /// thread (`on_main`) rather than blocking an async worker.
     fn last_window_check(
         &self,
         state: &AppState,
@@ -148,6 +151,7 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
         gesture: last_window::Gesture,
     ) -> Result<(), String>;
 
+    /// Main-thread-only contract: see [`Self::last_window_check`].
     fn last_window_reserve(
         &self,
         state: &AppState,
@@ -155,6 +159,7 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
         gesture: last_window::Gesture,
     ) -> Result<(Option<last_window::Reading>, last_window::CloseReservation), String>;
 
+    /// Main-thread-only contract: see [`Self::last_window_check`].
     fn last_window_check_set(
         &self,
         state: &AppState,
@@ -162,6 +167,7 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
         gesture: last_window::Gesture,
     ) -> Result<(), String>;
 
+    /// Main-thread-only contract: see [`Self::last_window_check`].
     fn last_window_reserve_set(
         &self,
         state: &AppState,
@@ -175,6 +181,8 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
         String,
     >;
 
+    /// Main-thread-only contract: reads live visibility across sibling tmux
+    /// windows via [`PreflightPageHost::probe_window`].
     fn last_shown_tmux_connection(&self, state: &AppState, label: &str)
         -> Option<(String, String)>;
 
@@ -981,6 +989,8 @@ pub(crate) mod test_driver {
         on_main_calls: AtomicUsize,
         on_main_probe_calls: AtomicUsize,
         off_main_probe_calls: AtomicUsize,
+        on_main_visibility_calls: AtomicUsize,
+        off_main_visibility_calls: AtomicUsize,
         panic_on_off_main_probe: AtomicBool,
         dispatched_preflight: Mutex<Vec<(String, ClosePreflightEventDetail)>>,
         dispatched_finalize: Mutex<Vec<(String, ClosePreflightFinalizeDetail)>>,
@@ -1044,6 +1054,8 @@ pub(crate) mod test_driver {
                     on_main_calls: AtomicUsize::new(0),
                     on_main_probe_calls: AtomicUsize::new(0),
                     off_main_probe_calls: AtomicUsize::new(0),
+                    on_main_visibility_calls: AtomicUsize::new(0),
+                    off_main_visibility_calls: AtomicUsize::new(0),
                     panic_on_off_main_probe: AtomicBool::new(true),
                     dispatched_preflight: Mutex::new(Vec::new()),
                     dispatched_finalize: Mutex::new(Vec::new()),
@@ -1499,10 +1511,39 @@ pub(crate) mod test_driver {
             self.inner.off_main_probe_calls.load(Ordering::SeqCst)
         }
 
+        pub(crate) fn on_main_visibility_calls(&self) -> usize {
+            self.inner.on_main_visibility_calls.load(Ordering::SeqCst)
+        }
+
+        pub(crate) fn off_main_visibility_calls(&self) -> usize {
+            self.inner.off_main_visibility_calls.load(Ordering::SeqCst)
+        }
+
         pub(crate) fn set_panic_on_off_main_probe(&self, should_panic: bool) {
             self.inner
                 .panic_on_off_main_probe
                 .store(should_panic, Ordering::SeqCst);
+        }
+
+        /// Run `f` as a scripted main-thread turn runs it, for a test that
+        /// calls a main-thread-only host method directly.
+        pub(crate) fn run_as_main<T>(&self, f: impl FnOnce() -> T) -> T {
+            run_on_scripted_main(f)
+        }
+
+        fn assert_on_main(&self, method: &str) {
+            if is_on_scripted_main() {
+                self.inner
+                    .on_main_visibility_calls
+                    .fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.inner
+                    .off_main_visibility_calls
+                    .fetch_add(1, Ordering::SeqCst);
+                if self.inner.panic_on_off_main_probe.load(Ordering::SeqCst) {
+                    panic!("{method} called off the main thread");
+                }
+            }
         }
 
         fn remove_window_and_notify_destroyed(&self, label: &str) {
@@ -1819,6 +1860,7 @@ pub(crate) mod test_driver {
             label: &str,
             gesture: last_window::Gesture,
         ) -> Result<(), String> {
+            self.assert_on_main("DesktopActionHost::last_window_check");
             let gone = {
                 let gate = state
                     .last_window_gate
@@ -1836,6 +1878,7 @@ pub(crate) mod test_driver {
             label: &str,
             gesture: last_window::Gesture,
         ) -> Result<(Option<last_window::Reading>, last_window::CloseReservation), String> {
+            self.assert_on_main("DesktopActionHost::last_window_reserve");
             let buried = last_window::put_away(state);
             let shown = self.shown_labels_excluding(&buried);
             last_window::reserve_with_shown(
@@ -1854,6 +1897,7 @@ pub(crate) mod test_driver {
             labels: &[String],
             gesture: last_window::Gesture,
         ) -> Result<(), String> {
+            self.assert_on_main("DesktopActionHost::last_window_check_set");
             let buried = last_window::put_away(state);
             let shown = self.shown_labels_excluding(&buried);
             last_window::check_set_with_shown(&shown, state, labels, gesture)
@@ -1871,6 +1915,7 @@ pub(crate) mod test_driver {
             ),
             String,
         > {
+            self.assert_on_main("DesktopActionHost::last_window_reserve_set");
             let buried = last_window::put_away(state);
             let shown = self.shown_labels_excluding(&buried);
             last_window::reserve_set_with_shown(
@@ -1888,6 +1933,7 @@ pub(crate) mod test_driver {
             state: &AppState,
             label: &str,
         ) -> Option<(String, String)> {
+            self.assert_on_main("DesktopActionHost::last_shown_tmux_connection");
             crate::last_shown_tmux_connection_for_window(self, state, label)
         }
 

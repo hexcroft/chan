@@ -374,6 +374,10 @@ pub(crate) fn refusal(gesture: Gesture, reading: &Reading) -> Option<String> {
 /// ones the desktop put away ([`put_away`]). The About window is not one:
 /// closing it as the last window ends chan with no guard, so it cannot stand
 /// in for a shown window.
+///
+/// Async-worker callers must invoke this through `on_main` so `is_visible`,
+/// `is_minimized`, and macOS `app_is_hidden` execute on the main UI thread
+/// without blocking a runtime worker.
 pub(crate) fn shown_windows<R: Runtime>(app: &AppHandle<R>, state: &AppState) -> Vec<String> {
     shown_windows_excluding(app, &put_away(state))
 }
