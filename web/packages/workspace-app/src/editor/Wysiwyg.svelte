@@ -13,6 +13,7 @@
   import {
     createValueSync,
     createViewInputWatch,
+    dispatchAfterInput,
     findField,
     frozenEditFilter,
     isLocalEdit,
@@ -217,7 +218,7 @@
     if (!ran) focusFrames.add(handle);
   }
 
-  const sync = createValueSync();
+  const sync = createValueSync(drainFrozenInput);
   // Seed the theme with the surface's current light/dark; the $effect below
   // keeps it in sync on theme flips, and `surface` itself is fixed per mount.
   // svelte-ignore state_referenced_locally
@@ -438,7 +439,7 @@
 
   /// Find-on-page adapter (same shape as Source.svelte's; FileEditorTab
   /// passes whichever editor is mounted to FindBar).
-  export const findAdapter: FindAdapter = makeFindAdapter(() => view);
+  export const findAdapter: FindAdapter = makeFindAdapter(() => view, drainFrozenInput);
 
   /// Style-toolbar contract. Each method routes to the corresponding
   /// commands/format function with the live view ref.
@@ -475,6 +476,12 @@
     if (!v) return false;
     return untrack(() => inputWatch.drain(v, frozen()));
   }
+  // A search or external fill can update a read-only view without a
+  // caret move. Preserve the close's record of unread input there too.
+  function drainFrozenInput(): void {
+    if (untrack(() => frozen())) drainInput();
+  }
+
   /// Whether input waits in the DOM or was blocked while the view was
   /// frozen. The watch it reads by is one whose timed window is open:
   /// where an internal the reading needs is missing nothing here can tell,
@@ -486,13 +493,8 @@
     const now = Date.now();
     return cmInputPending(v, { ...newInputWatch(), endedAt: now }, now);
   }
-  /// Every view update throws away the DOM input CodeMirror has not read
-  /// yet, so a reconfigure, which nothing typed asked for, has the view read
-  /// it first.
   function reconfigure(effects: StateEffect<unknown> | readonly StateEffect<unknown>[]): void {
-    if (!view) return;
-    drainInput();
-    view.dispatch({ effects });
+    if (view) dispatchAfterInput(view, drainInput, () => ({ effects }));
   }
   export function toggleCodeBlocksInEditor(): boolean {
     if (!view) return false;
@@ -599,9 +601,9 @@
   /// Place caret at a specific document offset and focus.
   export function focusAt(pos: number): void {
     if (!view) return;
-    const lim = view.state.doc.length;
-    const anchor = Math.min(Math.max(0, pos), lim);
-    view.dispatch({ selection: { anchor } });
+    dispatchAfterInput(view, drainInput, (doc) => ({
+      selection: { anchor: Math.min(Math.max(0, pos), doc.length) },
+    }));
     view.focus();
   }
 
@@ -615,12 +617,10 @@
   /// still comes from `maybeRestoreCaret` once content lands.
   export function resetCaret(from: number, to: number): void {
     if (!view) return;
-    const lim = view.state.doc.length;
-    const f = Math.min(Math.max(0, from), lim);
-    const t = Math.min(Math.max(0, to), lim);
-    view.dispatch({
-      selection: { anchor: f, head: t },
-      effects: EditorView.scrollIntoView(f, { y: "nearest" }),
+    dispatchAfterInput(view, drainInput, (doc) => {
+      const anchor = Math.min(Math.max(0, from), doc.length);
+      const head = Math.min(Math.max(0, to), doc.length);
+      return { selection: { anchor, head }, effects: EditorView.scrollIntoView(anchor, { y: "nearest" }) };
     });
     if (autoFocus) {
       focusNextFrame();
@@ -853,8 +853,9 @@
       // A seeded state already holds its caret, so the view opens on it.
       scrollTo: valueSync ? undefined : EditorView.scrollIntoView(state.selection.main.head, { y: "center" }),
     });
+    inputWatch.bind(view, () => untrack(() => frozen()));
     overlayLifetime = new EditorOverlayLifetime(view.dom, () => shown);
-    if (valueSync) view.dispatch({ selection: { anchor: 0 } });
+    if (valueSync) dispatchAfterInput(view, drainInput, () => ({ selection: { anchor: 0 } }));
     if (autoFocus) view.focus();
     // Force a viewport re-measure after mount. The editor frequently
     // mounts while the pane is still animating in (Hybrid Nav exit,
@@ -889,23 +890,21 @@
   /// offset.
   function maybeRestoreCaret(): void {
     if (caretRestored || !view) return;
-    const lim = view.state.doc.length;
-    if (lim === 0) return;
+    if (view.state.doc.length === 0) return;
     // No persisted caret (a plain open via the File Browser / `cs open`):
     // default to document start so the editor still places a caret AND
     // re-claims focus once content lands, mirroring the Draft path that
     // passes initialSelection. Without this an opener that omits a caret
     // leaves the note unfocused (caret unusable until the user clicks in).
     const target = caretPending ?? { from: 0, to: 0 };
-    const from = Math.min(Math.max(0, target.from), lim);
-    const to = Math.min(Math.max(0, target.to), lim);
     // A mount's first caret goes to the middle of the view, as a seeded
     // mount's does. The least scroll that shows it would put a caret below
     // the first screen on the bottom edge, where a line above that grows
     // once the text has drawn pushes it out of view.
-    view.dispatch({
-      selection: { anchor: from, head: to },
-      effects: EditorView.scrollIntoView(from, { y: "center" }),
+    dispatchAfterInput(view, drainInput, (doc) => {
+      const anchor = Math.min(Math.max(0, target.from), doc.length);
+      const head = Math.min(Math.max(0, target.to), doc.length);
+      return { selection: { anchor, head }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) };
     });
     caretRestored = true;
     caretPending = null;
@@ -1056,12 +1055,9 @@
   /// Scroll to a zero-based source line selected in the outline.
   export function scrollToLine(line: number): void {
     if (!view) return;
-    const total = view.state.doc.lines;
-    const target = Math.min(Math.max(0, line), Math.max(0, total - 1));
-    const pos = view.state.doc.line(target + 1).from;
-    view.dispatch({
-      selection: { anchor: pos },
-      effects: EditorView.scrollIntoView(pos, { y: "start" }),
+    dispatchAfterInput(view, drainInput, (doc) => {
+      const pos = doc.line(Math.min(Math.max(0, line), doc.lines - 1) + 1).from;
+      return { selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: "start" }) };
     });
     view.focus();
   }

@@ -68,7 +68,7 @@ import {
 import { bufferKey } from "../state/editorBuffer";
 import { copyStatus, flushEditsToRecovery, inputUncaptured, storeCopyNow } from "../state/recoveryCopies.svelte";
 import { refreshWorkspace } from "../state/store.svelte";
-import { clearRecentlyClosedTabsForTest, holdTabEdits, layout, sendTabEdits, type FileTab, type LeafNode } from "../state/tabs.svelte";
+import { clearRecentlyClosedTabsForTest, holdTabEdits, layout, sendTabEdits, tabInputPending, type FileTab, type LeafNode } from "../state/tabs.svelte";
 import { installEditorDom } from "../__tests__/wysiwyg";
 
 installEditorDom();
@@ -215,6 +215,22 @@ describe.each(["source", "wysiwyg"] as const)("a %s tab", (mode) => {
   });
 });
 
+test("a source tab in read mode forgets a blocked key on thaw without an input drain", async () => {
+  const [{ tab, target }] = await host(fileTab({ id: "read-tab", path: PATH, mode: "source", content: "hello", saved: "hello", readMode: true }));
+  const view = editorView(target);
+  freeze("op-1", [tab.tabLifetimeId]);
+  await settle(1);
+  typeAtEnd(view, "X");
+  expect(tabInputPending(tab.id)).toBe(true);
+  lowerCloseBarrier("op-1");
+  await settle(1);
+
+  // A hold would itself drain the unfrozen editor and clear the blocked key.
+  expect({ pending: tabInputPending(tab.id), readMode: tab.readMode, readOnly: view.state.readOnly, text: tab.content }).toEqual({
+    pending: false, readMode: true, readOnly: true, text: "hello",
+  });
+});
+
 describe.each(["source", "wysiwyg"] as const)("a %s tab's input its editor has not read, while a close holds the tab frozen", (mode) => {
   test("is not read by a recovery flush: it stays in the editor, the tab's text is as it was, and it counts as not read", async () => {
     stopRecovery = installRecovery();
@@ -329,6 +345,49 @@ describe.each(["source", "wysiwyg"] as const)("a close's later check of a frozen
     finishLocalClose(close, "restored");
 
     expect(later).toBe("input");
+  });
+
+  test("still stops after the read-only editor's observer consumed the DOM change on its own", async () => {
+    const { tab, view, close } = await checkedEditor();
+    expect(view.state.readOnly).toBe(true);
+    typeIntoDom(view, "X");
+    expect(shownLine(view)).toBe("helloX");
+    await settle(1);
+    const shown = shownLine(view);
+    const pending = tabInputPending(tab.id);
+    const held = holdTabEdits(tab.id);
+    const later = checkLocalClose(close, { needStored: false }).kind;
+    finishLocalClose(close, "restored");
+
+    expect({ shown, pending, held, later, text: tab.content, doc: view.state.doc.toString() }).toEqual({
+      shown: "hello", pending: true, held: true, later: "input", text: "hello", doc: "hello",
+    });
+  });
+
+  test.each(["scroll", "selectionchange"])("stays clear after a %s with no DOM input", async (event) => {
+    const { tab, view, close } = await checkedEditor();
+    const observer = (view as unknown as { observer: { intersecting: boolean; flush(): boolean } }).observer;
+    const flush = vi.spyOn(observer, "flush");
+    if (event === "scroll") {
+      // jsdom has no layout. CodeMirror flushes on scroll only for a visible view.
+      observer.intersecting = true;
+      view.scrollDOM.dispatchEvent(new Event(event));
+    } else {
+      const from = view.domAtPos(1);
+      const to = view.domAtPos(3);
+      document.getSelection()!.setBaseAndExtent(from.node, from.offset, to.node, to.offset);
+      document.dispatchEvent(new Event(event));
+      expect(view.state.selection.main).toMatchObject({ anchor: 1, head: 3 });
+    }
+    expect(flush).toHaveBeenCalled();
+    flush.mockRestore();
+    await settle(1);
+    const pending = tabInputPending(tab.id);
+    const held = holdTabEdits(tab.id);
+    const later = checkLocalClose(close, { needStored: false }).kind;
+    finishLocalClose(close, "restored");
+
+    expect({ pending, held, later, text: tab.content }).toEqual({ pending: false, held: false, later: "ok", text: "hello" });
   });
 
   test("still stops after a read-only reconfigure consumed the DOM change", async () => {

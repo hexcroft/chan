@@ -72,6 +72,10 @@ export function fallbackCounting(view: EditorView, watch: InputWatch): boolean {
 /// the last end is open: until `noteFrame` has counted two frames and 50 ms
 /// have passed. It reads the watch and never changes it.
 export function cmInputPending(view: EditorView, watch: InputWatch, now: number): boolean {
+  return pendingInput(view, watch, now, false);
+}
+
+function pendingInput(view: EditorView, watch: InputWatch, now: number, flushing: boolean): boolean {
   const { observer, input, found } = internals(view);
   const windowOpen = Object.values(found).includes(false) && fallbackOpen(watch, now);
   if (
@@ -82,8 +86,33 @@ export function cmInputPending(view: EditorView, watch: InputWatch, now: number)
   ) {
     return true;
   }
-  if (unreadRecords(view, observer, input)) return true;
+  if (unreadRecords(view, observer, input, flushing)) return true;
   return windowOpen;
+}
+
+/// A read-only view can consume a DOM change without dispatching a
+/// transaction. Catch it before CodeMirror reads the records, even when
+/// the browser itself triggers the flush. A selection alone is harmless.
+export function watchFrozenInput(
+  view: EditorView,
+  watch: InputWatch,
+  frozen: () => boolean,
+  block: () => void,
+): () => void {
+  const { observer } = internals(view);
+  const flush = observer.flush;
+  if (typeof flush !== "function") return () => {};
+  const own = Object.hasOwn(observer, "flush");
+  const wrapped = function (this: unknown, ...args: unknown[]) {
+    if (frozen() && pendingInput(view, watch, Date.now(), true)) block();
+    return flush.apply(this, args);
+  };
+  if (!Reflect.set(observer, "flush", wrapped)) return () => {};
+  return () => {
+    if (observer.flush !== wrapped) return;
+    if (own) observer.flush = flush;
+    else delete observer.flush;
+  };
 }
 
 /// Makes the view read, now, every DOM mutation it has not read and any
@@ -185,11 +214,14 @@ function dispatchKey(target: HTMLElement, key: string, keyCode: number): void {
 /// are checked again in a microtask queued after the end's, and a frame
 /// flush is scheduled then if they still wait and nothing else will read
 /// them.
-function unreadRecords(view: EditorView, observer: Fields, input: Fields): boolean {
+function unreadRecords(view: EditorView, observer: Fields, input: Fields, flushing: boolean): boolean {
   const take = observer.pendingRecords;
   if (typeof take !== "function") return false;
   const records: unknown = take.call(observer);
   if (!Array.isArray(records) || records.length === 0) return false;
+  // Scheduling a frame inside flush would make that very flush defer
+  // the same records again, indefinitely.
+  if (flushing) return true;
   const flushSoon = observer.flushSoon;
   if (typeof flushSoon !== "function") return true;
   if (!input.compositionPendingChange) {
