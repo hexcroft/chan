@@ -787,6 +787,25 @@ describe("finalize precedence", () => {
     return { b, report: lastReport() };
   }
 
+  test("a freeze matched under a foreign barrier is stale before any editor is read", async () => {
+    const { b, report } = await reported();
+    const hold = vi.fn(() => true);
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold });
+    b.barrier.raiseCloseBarrier("other", { kind: "page" });
+    try {
+      freeze(b, report);
+      await settled(b);
+      expect({
+        replies: host.replies().map((r) => r.status),
+        holds: hold.mock.calls.length,
+        holder: b.barrier.closeBarrierOp(),
+      }).toEqual({ replies: ["stale"], holds: 0, holder: "other" });
+    } finally {
+      b.barrier.lowerCloseBarrier("other");
+      stop();
+    }
+  });
+
   test("a step naming another document is ignored with no reply", async () => {
     const { b, report } = await reported();
     freeze(b, report, { documentId: "another-doc" });

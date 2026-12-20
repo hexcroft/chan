@@ -1882,6 +1882,31 @@ describe("a board whose tab a close holds frozen", () => {
     return { ...bound, freeze, onSceneChange };
   }
 
+  test("a change that arrives frozen gets the full publish delay after a quick thaw", async () => {
+    const { api, session, freeze, onSceneChange } = await frozenBoard();
+    vi.useFakeTimers();
+    try {
+      freeze.on = true;
+      flushSync();
+      api.setElements([wireEl("peer", 1)]);
+      libraryChange();
+      vi.advanceTimersByTime(120);
+      freeze.on = false;
+      flushSync();
+      vi.advanceTimersByTime(199);
+      const early = { mirrored: mirroredIds(onSceneChange), sent: sent(session) };
+      vi.advanceTimersByTime(1);
+
+      expect({ early, mirrored: mirroredIds(onSceneChange), sent: sent(session) }).toEqual({
+        early: { mirrored: [], sent: [] },
+        mirrored: [["peer"]],
+        sent: [["peer"]],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("renders in view mode while frozen, and editable again once let go", async () => {
     const { freeze } = await frozenBoard();
     const before = renderedBoard().viewModeEnabled;

@@ -371,3 +371,21 @@ describe("a tab's own close", () => {
     });
   });
 });
+
+test("a save asked under a barrier returns without joining or queuing behind a write already out", async () => {
+  const b = await boot();
+  const first = deferred<WriteAnswer>();
+  const write = vi.spyOn(b.api, "write").mockImplementationOnce(() => first.promise).mockResolvedValue(WRITTEN);
+  const saving = b.p.tabs.saveTab(tab(b));
+  b.p.tabs.setTabContent(tab(b), "typed again");
+  b.barrier.raiseCloseBarrier(OP, { kind: "page" });
+  let returned = false;
+  const second = b.p.tabs.saveTab(tab(b)).then(() => { returned = true; });
+  await turns();
+  const returnedBeforeReply = returned;
+  b.barrier.lowerCloseBarrier(OP);
+  first.resolve(WRITTEN);
+  await Promise.all([saving, second]);
+
+  expect({ returnedBeforeReply, writes: write.mock.calls.length }).toEqual({ returnedBeforeReply: true, writes: 1 });
+});

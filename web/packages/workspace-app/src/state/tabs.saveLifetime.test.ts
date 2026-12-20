@@ -500,3 +500,31 @@ describe("an Overwrite's choice whose write is answered after its tab closed", (
     expect({ writes: writes.mock.calls.length, base: namedBase(writes) }).toEqual({ writes: 3, base: null });
   });
 });
+
+test("a pass queued by an old tab never asks the live session of the replacement", async () => {
+  const b = await boot({ doc: { state: "degraded", peers: 0 } });
+  const first = deferred<Awaited<ReturnType<LiveSessionKind["save"]>>>();
+  const asked: string[] = [];
+  b.p.tabs.registerLiveSessionKind({
+    save: (t) => {
+      asked.push(t.tabLifetimeId);
+      return first.promise;
+    },
+    release: () => {},
+    savePaused: (id) => id === "t1",
+    unflushed: () => false,
+    fallbackSaved: () => {},
+    tookDisk: () => {},
+    tookResolution: () => false,
+  });
+  const old = tab(b).tabLifetimeId;
+  const saving = b.p.tabs.saveTab(tab(b));
+  await vi.waitFor(() => expect(asked).toEqual([old]));
+  const queued = b.p.tabs.saveTab(tab(b));
+  const reopened = await closeAndReopen(b);
+  b.p.tabs.setTabContent(reopened, "typed in the new tab");
+  first.resolve("held");
+  await Promise.all([saving, queued]);
+
+  expect(asked).toEqual([old]);
+});
