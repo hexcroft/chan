@@ -34,6 +34,7 @@ use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
 use crate::{Report, ReportScope};
 
 pub use crate::fs_ops::{AtomicWriteKind, AtomicWriteSink, Published, WriteFailure};
+pub use crate::rooted_fs::RenameDestination;
 
 #[path = "workspace_listed_files.rs"]
 mod listed_files;
@@ -3608,6 +3609,12 @@ impl Workspace {
         self.fs.rename(from, to)
     }
 
+    /// Validate a rename and distinguish a free destination from another
+    /// name for the source. An unrelated entry refuses the rename.
+    pub fn preflight_rename(&self, from: &str, to: &str) -> Result<RenameDestination> {
+        self.fs.preflight_rename(from, to)
+    }
+
     /// Copy a regular file or a directory subtree from `from` to `to`,
     /// both workspace-rooted POSIX paths. Unlike `rename` this DUPLICATES:
     /// the source is left untouched and no inbound links are rewritten
@@ -3656,6 +3663,18 @@ impl Workspace {
         self.fs.resolve_free_name(dest_dir, name)
     }
 
+    /// Like [`Self::resolve_free_name`], treating workspace-relative paths
+    /// already assigned in the same batch as occupied before publication.
+    pub fn resolve_free_name_excluding(
+        &self,
+        dest_dir: &str,
+        name: &str,
+        reserved: &HashSet<String>,
+    ) -> Result<String> {
+        self.fs
+            .resolve_free_name_excluding(dest_dir, name, reserved)
+    }
+
     /// Rename a file or directory and rewrite every inbound link
     /// affected by the move. Atomicity is per-file: the rename is one
     /// filesystem op, then each affected source is rewritten via a
@@ -3691,6 +3710,25 @@ impl Workspace {
         self.rename_with_link_rewrite_with(from, to, &crate::progress::NoProgress)
     }
 
+    /// As [`Self::rename_with_link_rewrite`], requiring the destination
+    /// class from [`Self::preflight_rename`] at the rename. A successful
+    /// move to [`RenameDestination::Absent`] vacated the source name even
+    /// if another writer recreated it during link rewriting.
+    pub fn rename_with_link_rewrite_checked(
+        &self,
+        from: &str,
+        to: &str,
+        destination: RenameDestination,
+    ) -> Result<RenameOutcome> {
+        self.rename_with_link_rewrite_with_limit(
+            from,
+            to,
+            &crate::progress::NoProgress,
+            fs_ops::LIST_TREE_LIMIT,
+            Some(destination),
+        )
+    }
+
     /// `rename_with_link_rewrite` plus a `ProgressCallback`. One
     /// `ProgressStage::RenameRewrite` event fires per source file
     /// the rewriter visits, with `current` / `total` counting
@@ -3703,7 +3741,7 @@ impl Workspace {
         to: &str,
         progress: &dyn crate::progress::ProgressCallback,
     ) -> Result<RenameOutcome> {
-        self.rename_with_link_rewrite_with_limit(from, to, progress, fs_ops::LIST_TREE_LIMIT)
+        self.rename_with_link_rewrite_with_limit(from, to, progress, fs_ops::LIST_TREE_LIMIT, None)
     }
 
     fn rename_with_link_rewrite_with_limit(
@@ -3712,6 +3750,7 @@ impl Workspace {
         to: &str,
         progress: &dyn crate::progress::ProgressCallback,
         limit: usize,
+        expected: Option<RenameDestination>,
     ) -> Result<RenameOutcome> {
         use crate::progress::{ProgressEvent, ProgressStage};
         self.fs.preflight_rename(from, to)?;
@@ -3726,7 +3765,7 @@ impl Workspace {
         // Single rename op. From here on the on-disk tree reflects the
         // new layout; the graph is intentionally still stale (rebuilt
         // by the indexer later) and we use that staleness on purpose.
-        self.rename(from, to)?;
+        self.fs.rename_checked(from, to, expected)?;
 
         if mapping.is_empty() {
             self.rename_log_append(&from_canon, &to_canon);
@@ -11831,12 +11870,14 @@ mod tests {
             "moved",
             &crate::progress::NoProgress,
             limit,
+            None,
         );
         let oversized = workspace.rename_with_link_rewrite_with_limit(
             "large",
             "oversized",
             &crate::progress::NoProgress,
             limit,
+            None,
         );
         assert!(
             matches!(oversized, Err(ChanError::ListingTooLarge { limit: 4, .. })),
@@ -11900,6 +11941,7 @@ mod tests {
             "link/x/y",
             &crate::progress::NoProgress,
             0,
+            None,
         );
         assert!(
             matches!(result, Err(ChanError::DestinationInsideSource(_))),
@@ -13595,7 +13637,7 @@ mod tests {
         workspace.write_text("proj/sub/g.md", "g").unwrap();
 
         // The File Browser's own paste-into-itself: copy `proj`, enter it,
-        // paste. `fs_transfer_batch_sync` reaches `Workspace::copy` with
+        // paste. The transfer plan reaches `Workspace::copy` with
         // exactly this pair and no containment check of its own. Without
         // the guard the destination is created first, then read back as one
         // of the source's entries, and the walk never ends.
@@ -13701,6 +13743,19 @@ mod tests {
         assert_eq!(
             workspace.resolve_free_name("notes", "a.md").unwrap(),
             "notes/a copy 2.md"
+        );
+    }
+
+    #[test]
+    fn resolve_free_name_skips_reserved_and_existing_destinations() {
+        let (_cfg, _root, workspace) = fixture();
+        workspace.write_text("notes/a copy.md", "occupied").unwrap();
+        let reserved = HashSet::from(["notes/a.md".into(), "notes/a copy 2.md".into()]);
+        assert_eq!(
+            workspace
+                .resolve_free_name_excluding("notes", "a.md", &reserved)
+                .unwrap(),
+            "notes/a copy 3.md"
         );
     }
 

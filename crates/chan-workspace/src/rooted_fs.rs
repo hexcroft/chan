@@ -2547,7 +2547,21 @@ impl RootedFs {
     /// is `PathAlreadyExists`: of two moves to one free name, one lands and
     /// the other keeps its source.
     pub(crate) fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.rename_checked(from, to, None)
+    }
+
+    pub(crate) fn rename_checked(
+        &self,
+        from: &str,
+        to: &str,
+        expected: Option<RenameDestination>,
+    ) -> Result<()> {
         let destination = self.preflight_rename(from, to)?;
+        if expected.is_some_and(|expected| expected != destination) {
+            return Err(ChanError::WriteConflict {
+                current_mtime_ns: None,
+            });
+        }
         let from_rel = self.rel(from)?;
         let to_rel = self.rel(to)?;
         // A directory renamed onto itself, by the same path or another
@@ -2987,6 +3001,15 @@ impl RootedFs {
     /// Finder-style collision-free destination name for pasting `name`
     /// into `dest_dir`.
     pub(crate) fn resolve_free_name(&self, dest_dir: &str, name: &str) -> Result<String> {
+        self.resolve_free_name_excluding(dest_dir, name, &Default::default())
+    }
+
+    pub(crate) fn resolve_free_name_excluding(
+        &self,
+        dest_dir: &str,
+        name: &str,
+        reserved: &std::collections::HashSet<String>,
+    ) -> Result<String> {
         let base_dir = canonical_posix(dest_dir);
         let prefix = if base_dir.is_empty() {
             String::new()
@@ -2995,13 +3018,13 @@ impl RootedFs {
         };
         let (stem, ext) = split_name_ext(name);
         let mut candidate = format!("{prefix}{name}");
-        if !self.path_exists_any(&candidate) {
+        if !reserved.contains(&candidate) && !self.path_exists_any(&candidate) {
             return Ok(candidate);
         }
         let mut n = 1u32;
         loop {
             candidate = format!("{prefix}{}", beside_name(&stem, &ext, n));
-            if !self.path_exists_any(&candidate) {
+            if !reserved.contains(&candidate) && !self.path_exists_any(&candidate) {
                 return Ok(candidate);
             }
             n += 1;
@@ -3097,9 +3120,9 @@ impl MoveRefused {
     }
 }
 
-/// What `RootedFs::preflight_rename` found at a rename's destination.
+/// What the workspace found at a rename's destination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RenameDestination {
+pub enum RenameDestination {
     /// Nothing: the commit must refuse whatever appears there meanwhile.
     Absent,
     /// The source itself: the same path, a case-only spelling of it, or on
