@@ -11,7 +11,7 @@
 // through its invoke answers and dispatched host events, and runs the
 // 2000, 6000 and 180000 ms budgets on fake timers.
 
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 
 import { deferred, fakeHost, microtasks, type FakeHost } from "../__tests__/closePreflightHost";
 import { FakeLockManager } from "../__tests__/fakeLocks";
@@ -189,6 +189,40 @@ describe("a host request", () => {
       phase: "done",
       decision: null,
     });
+  });
+
+  test.each([
+    ["interactive", [["asking", null, 1]], "host"],
+    ["report_only", [["done", null, 1]], undefined],
+    ["drain_only", [["done", null, 1]], undefined],
+  ])("clean at receipt and edited before its report, %s reports the page as it is then", async (mode, reports, question) => {
+    const b = await boot();
+    const ack = deferred<undefined>();
+    host.answer("close_preflight_ack", () => ack.promise);
+    request(b, { mode });
+    await settled(b);
+    type(b.p, "typed before the report");
+    ack.resolve(undefined);
+    await settled(b);
+
+    expect({ reports: host.reports().map((r) => [r.phase, r.decision, r.unconfirmedCount]), question: b.cp.closeView.question?.owner }).toEqual({
+      reports,
+      question,
+    });
+  });
+
+  test("clean at receipt, edited and put back before its report, still reports clean", async () => {
+    const b = await boot();
+    const ack = deferred<undefined>();
+    host.answer("close_preflight_ack", () => ack.promise);
+    request(b);
+    await settled(b);
+    type(b.p, "typed before the report");
+    type(b.p, SAVED);
+    ack.resolve(undefined);
+    await settled(b);
+
+    expect(host.reports().map((r) => [r.phase, r.decision, r.unconfirmedCount])).toEqual([["done", "clean", 0]]);
   });
 
   test("whose ACK fails ends with no report", async () => {
@@ -391,6 +425,17 @@ describe("the action and mode matrix", () => {
     },
   );
 
+  test("drain_only asks nothing even with an edit at risk: one done report and no question", async () => {
+    const b = await boot([{ content: "unsaved one" }]);
+    request(b, { action: "close", mode: "drain_only" });
+    await settled(b);
+
+    expect({ reports: host.reports().map((r) => [r.phase, r.decision]), question: b.cp.closeView.question }).toEqual({
+      reports: [["done", null]],
+      question: null,
+    });
+  });
+
   test("drain_only reports with a null decision and keeps every copy", async () => {
     const b = await boot([{ content: "unsaved one" }]);
     request(b, { action: "close", mode: "drain_only" });
@@ -531,6 +576,52 @@ describe("receipts", () => {
   });
 });
 
+describe("a quit over two live windows", () => {
+  test("each window reports its own counts with no decision, and both stay writable with no barrier or fence", async () => {
+    const a = await boot([{ content: "unsaved one" }]);
+    onTestFinished(() => a.cp.resetClosePreflightForTests());
+    const pb = await openPage(manager, "b");
+    pb.harness.resetLayout([pb.harness.fileTab({ id: "t1", path: "notes/b.md", content: SAVED, saved: SAVED })]);
+    pb.flush();
+    const cpB = (await import("./closePreflight.svelte")) as Controller;
+    const barrierB = (await import("./closeBarrier.svelte")) as Barrier;
+    cpB.startClosePreflight();
+    await settle(pb);
+    await microtasks();
+    const docB = cpB.closeDocumentId()!;
+    for (const [requestId, documentId] of [
+      ["quit-a", a.docId],
+      ["quit-b", docB],
+    ]) {
+      host.request({ requestId, documentId, action: "quit", mode: "report_only", drainMs: 2000, activeTransfer: "none" });
+    }
+    await settled(a);
+    await settle(pb);
+    await microtasks();
+    type(a.p, "typed after the quit");
+    type(pb, "typed after the quit");
+
+    expect({
+      distinct: docB !== a.docId,
+      reports: host.reports().map((r) => [r.requestId, r.documentId === (r.requestId === "quit-a" ? a.docId : docB), r.phase, r.decision, r.unconfirmedCount]),
+      frozen: [a.barrier.isPageFrozen(), barrierB.isPageFrozen()],
+      fenced: [a.p.copies.isWriteFenced(life(a.p)), pb.copies.isWriteFenced(life(pb))],
+      text: [a.p.harness.readTab("t1")!.content, pb.harness.readTab("t1")!.content],
+      replies: host.replies(),
+    }).toEqual({
+      distinct: true,
+      reports: [
+        ["quit-a", true, "done", null, 1],
+        ["quit-b", true, "done", null, 0],
+      ],
+      frozen: [false, false],
+      fenced: [false, false],
+      text: ["typed after the quit", "typed after the quit"],
+      replies: [],
+    });
+  });
+});
+
 describe("waiters", () => {
   test("a second request while the first's asking is unanswered proceeds; the first ends with cancel once accepted late", async () => {
     const b = await boot([{ content: "unsaved one" }]);
@@ -574,6 +665,22 @@ describe("waiters", () => {
       ["asking", null],
       ["done", "cancel"],
     ]);
+  });
+
+  test("an accepted asking waits on the person with no deadline: no done however long the question stays up", async () => {
+    const b = await boot([{ content: "unsaved one" }]);
+    request(b, { action: "close" });
+    await settled(b);
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settled(b);
+    const waited = { reports: host.reports().map((r) => r.phase), question: b.cp.closeView.question?.owner };
+    b.cp.answerHostQuestion("keep");
+    await settled(b);
+
+    expect({ waited, last: [lastReport().phase, lastReport().decision] }).toEqual({
+      waited: { reports: ["asking"], question: "host" },
+      last: ["done", "keep_on_device"],
+    });
   });
 
   test("a refused asking needs nothing more: no done for it and no question", async () => {
@@ -723,6 +830,7 @@ describe("finalize precedence", () => {
     freeze(b, report);
     await settled(b);
     const reply = lastReply();
+    expect(reply.status).toBe("newly_protected");
 
     expect({
       status: reply.status,
@@ -794,6 +902,7 @@ describe("finalize precedence", () => {
     freeze(b, report);
     await settled(b);
     const reply = lastReply();
+    expect(reply.status).toBe("newly_protected");
 
     expect({
       status: reply.status,
@@ -863,6 +972,31 @@ describe("a discard", () => {
     });
   });
 
+  test("binds the operation before its frozen_ok leaves: a commit the desktop sends from inside that reply's invoke is answered discarded_ok", async () => {
+    const b = await boot([{ content: "unsaved one" }]);
+    request(b, { action: "hide" });
+    await settled(b);
+    b.cp.answerHostQuestion("discard");
+    await settled(b);
+    const report = lastReport();
+    let commits = 0;
+    host.answer("close_preflight_finalized", (args) => {
+      const sent = (args as { reply: Record<string, unknown> }).reply;
+      if (sent.status === "frozen_ok" && commits++ === 0) commit(b, sent.operationId as string, sent.verifiedTargets as Token[], report.documentEditRevision as number);
+      return undefined;
+    });
+    freeze(b, report, { intent: "discard" });
+    await settled(b);
+
+    expect({ replies: host.replies().map((r) => [r.status, r.shortLeaseDisarmed]), keys: recoveryKeys() }).toEqual({
+      replies: [
+        ["frozen_ok", false],
+        ["discarded_ok", true],
+      ],
+      keys: [],
+    });
+  });
+
   test("dropped commit_point with the page's JavaScript late past 6 s: removed keys stay removed and the page frozen until resume_and_restore", async () => {
     const { b, op, targets } = await discardFrozen();
     commit(b, op, targets);
@@ -879,6 +1013,42 @@ describe("a discard", () => {
     }).toEqual({ late: { keys: 0, fenced: true, frozen: true }, after: { fenced: false, frozen: false, keys: 1 } });
   });
 
+  test("after discarded_ok, a stray commit naming another operation leaves the freeze and the fence as they are", async () => {
+    const { b, op, targets } = await discardFrozen();
+    commit(b, op, targets);
+    await settled(b);
+    commit(b, "another-op", targets);
+    await settled(b);
+
+    expect({ reply: [lastReply().status, lastReply().reasons], frozen: b.barrier.isPageFrozen(), fenced: b.p.copies.isWriteFenced(life(b.p)) }).toEqual({
+      reply: ["error", ["not-frozen"]],
+      frozen: true,
+      fenced: true,
+    });
+  });
+
+  test.each([
+    ["resume", (b: Booted, op: string) => step(b, "resume", op)],
+    ["the backstop", () => void vi.advanceTimersByTime(180_000)],
+    ["a persisted pageshow", () => void window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }))],
+  ])("after discarded_ok, %s lifts the freeze, clears every fence and stores every copy again, with no reply", async (_end, end) => {
+    const { b, op, targets } = await discardFrozen();
+    commit(b, op, targets);
+    await settled(b);
+    const removed = recoveryKeys().length;
+    const replies = host.replies().length;
+    end(b, op);
+    await settled(b);
+
+    expect({
+      removed,
+      keys: recoveryKeys().length,
+      fenced: b.p.copies.isWriteFenced(life(b.p)),
+      frozen: b.barrier.isPageFrozen(),
+      replies: host.replies().length - replies,
+    }).toEqual({ removed: 0, keys: 1, fenced: false, frozen: false, replies: 0 });
+  });
+
   test("the short lease's expiry restores with the notice; a commit after it is not-frozen and removes nothing", async () => {
     const { b, op, targets } = await discardFrozen();
     vi.advanceTimersByTime(6_000);
@@ -892,6 +1062,33 @@ describe("a discard", () => {
       reply: ["error", ["not-frozen"]],
       keys: 1,
     });
+  });
+
+  test("a renew_lease after the short lease expired is not-frozen and re-arms nothing", async () => {
+    const { b, op } = await discardFrozen();
+    vi.advanceTimersByTime(6_000);
+    await settled(b);
+    step(b, "renew_lease", op, { leaseMs: 6000 });
+    await settled(b);
+
+    expect({ reply: [lastReply().status, lastReply().reasons], frozen: b.barrier.isPageFrozen() }).toEqual({
+      reply: ["error", ["not-frozen"]],
+      frozen: false,
+    });
+  });
+
+  test("a commit naming another document is ignored with no reply: nothing removed or fenced, the freeze as it was", async () => {
+    const { b, op, targets } = await discardFrozen();
+    const replies = host.replies().length;
+    step(b, "commit_discard", op, { documentId: "another-doc", disarmShortLease: true, deadHostBackstopMs: 180000, expectedDocumentEditRevision: 0, targets });
+    await settled(b);
+
+    expect({
+      replies: host.replies().length - replies,
+      keys: recoveryKeys().length,
+      fenced: b.p.copies.isWriteFenced(life(b.p)),
+      frozen: b.barrier.isPageFrozen(),
+    }).toEqual({ replies: 0, keys: 1, fenced: false, frozen: true });
   });
 
   test("lease expiry is read from the clock before storage is touched, even when its timer has not fired", async () => {
@@ -916,6 +1113,18 @@ describe("a discard", () => {
     await settled(b);
 
     expect([lastReply().status, b.barrier.isPageFrozen()]).toEqual(["lease_renewed", true]);
+  });
+
+  test("renew_lease naming another operation is not-frozen and leaves the frozen one's lease as it was", async () => {
+    const { b } = await discardFrozen();
+    vi.advanceTimersByTime(5_000);
+    step(b, "renew_lease", "some-other-op", { leaseMs: 6000 });
+    await settled(b);
+    const reply = [lastReply().status, lastReply().reasons];
+    vi.advanceTimersByTime(1_000);
+    await settled(b);
+
+    expect({ reply, frozen: b.barrier.isPageFrozen() }).toEqual({ reply: ["error", ["not-frozen"]], frozen: false });
   });
 
   test("with exhausted quota and readable input still goes through to the verified targets and the commit", async () => {
@@ -1149,5 +1358,16 @@ describe("a reload freeze", () => {
     stop();
 
     expect({ order, sends, reply: lastReply().status }).toEqual({ order: ["session", "reply"], sends: [], reply: "frozen_ok" });
+  });
+
+  test("a freeze for a report that is not a reload runs no departure step", async () => {
+    const b = await boot([{ content: "unsaved one" }]);
+    request(b, { action: "quit", mode: "report_only" });
+    await settled(b);
+    reloadMarks = [];
+    freeze(b, lastReport());
+    await settled(b);
+
+    expect({ marks: reloadMarks, reply: lastReply().status }).toEqual({ marks: [], reply: "frozen_ok" });
   });
 });

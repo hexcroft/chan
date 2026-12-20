@@ -207,6 +207,22 @@ describe("starting a window close", () => {
     expect(buttons(b)).toEqual(["cancel", "hide", "close", "detach"]);
   });
 
+  test("the question has no budget: it stays up however long the person takes, and its answer still goes", async () => {
+    const b = await boot();
+    await asked(b);
+    const serial = b.cp.closeView.question!.serial;
+    await vi.advanceTimersByTimeAsync(120_000);
+    await settled(b);
+    const waited = { serial: b.cp.closeView.question?.serial, answers: host.sent("answer_window_close").length, frozen: b.barrier.isPageFrozen() };
+    const close = holdAnswer("answer_window_close");
+    b.cp.answerWindowQuestion("keep");
+    await settled(b);
+
+    expect({ waited, intent: close.calls[0]?.finalize?.intent }).toEqual({ waited: { serial, answers: 0, frozen: false }, intent: "keep_on_device" });
+    close.answer.resolve("kept");
+    await settled(b);
+  });
+
   test("a second red dot while the question is up starts nothing", async () => {
     const b = await boot();
     await asked(b);
@@ -383,6 +399,35 @@ describe("starting a window close", () => {
       phase: b.cp.closeView.phase,
     }).toEqual({ events: order, revisionMoved: lands, answers: [[false, true]], phase: "idle" });
   });
+
+  test("a terminal exit whose page moved while it drained, asked again with no exit pending any more, ends with nothing said", async () => {
+    const b = await boot();
+    let landed = false;
+    const stop = b.p.tabs.registerPendingEditFlush("t1", {
+      send: () => {},
+      hold: () => {
+        // A key the editor held lands as the drain reads it.
+        if (!landed) {
+          landed = true;
+          b.p.tabs.setTabContentByPerson(b.p.harness.readTab("t1")!, "landed while draining");
+        }
+        return false;
+      },
+    });
+    let prepares = 0;
+    host.answer("prepare_window_close", () => (++prepares === 1 ? decision({ terminal_exit: true }) : null));
+    expect(b.cp.beginWindowClose({ source: "terminal-exit", twoChoice: true })).toBe("started");
+    await settled(b);
+    stop();
+
+    expect({
+      prepares,
+      status: b.cp.closeView.status,
+      question: b.cp.closeView.question,
+      answers: host.sent("answer_window_close"),
+      phase: b.cp.closeView.phase,
+    }).toEqual({ prepares: 2, status: null, question: null, answers: [], phase: "idle" });
+  });
 });
 
 describe("a continuation of a close no longer current", () => {
@@ -459,6 +504,29 @@ describe("the capture check at the answer", () => {
     }).toEqual({ holds: 0, question: null, closes: [false], frozen: false });
   });
 
+  test("an answer is taken once: another given from inside its capture check, or a second click after it, starts nothing", async () => {
+    const b = await boot();
+    await asked(b);
+    const close = holdAnswer("answer_window_close");
+    let holds = 0;
+    const stop = b.p.tabs.registerPendingEditFlush("t1", {
+      send: () => {},
+      hold: () => {
+        holds += 1;
+        b.cp.answerWindowQuestion("keep");
+        return false;
+      },
+    });
+    b.cp.answerWindowQuestion("discard");
+    b.cp.answerWindowQuestion("keep");
+    await settled(b);
+    stop();
+
+    expect({ holds, intents: close.calls.map((c) => c.finalize?.intent) }).toEqual({ holds: 1, intents: ["discard"] });
+    close.answer.resolve("kept");
+    await settled(b);
+  });
+
   test("input an editor cannot read returns the question with the input sentence, before any barrier", async () => {
     const b = await boot();
     await asked(b);
@@ -498,6 +566,81 @@ describe("the capture check at the answer", () => {
       answers: host.sent("answer_window_close"),
       frozen: b.barrier.isPageFrozen(),
     }).toEqual({ prepares: 2, newQuestion: true, answers: [], frozen: false });
+  });
+
+  test("Close on a question with nothing at risk finalizes as a keep", async () => {
+    const b = await boot([{}]);
+    await asked(b);
+    const close = holdAnswer("answer_window_close");
+    b.cp.answerWindowQuestion("close");
+    await settled(b);
+
+    expect([close.calls[0]?.finalize?.intent, close.calls[0]?.finalize?.expectedProtectedTabLifetimeIds]).toEqual(["keep_on_device", []]);
+    close.answer.resolve("kept");
+    await settled(b);
+  });
+
+  test("an answer given while the capture check runs is ignored: the desktop hears one answer", async () => {
+    const b = await boot();
+    await asked(b);
+    let reentered = false;
+    const stop = b.p.tabs.registerPendingEditFlush("t1", {
+      send: () => {},
+      hold: () => {
+        if (!reentered) {
+          reentered = true;
+          b.cp.answerWindowQuestion("discard");
+        }
+        return false;
+      },
+    });
+    const close = holdAnswer("answer_window_close");
+    b.cp.answerWindowQuestion("discard");
+    await settled(b);
+    stop();
+
+    expect({ reentered, answers: close.calls.length }).toEqual({ reentered: true, answers: 1 });
+    close.answer.resolve("kept");
+    await settled(b);
+  });
+
+  test("a pane split while the question is up is a changed window: it asks again with a new decision", async () => {
+    const b = await boot();
+    await asked(b);
+    expect(b.p.tabs.splitPane(b.p.tabs.layout.activePaneId, "row")).not.toBeNull();
+    b.p.flush();
+    b.cp.answerWindowQuestion("discard");
+    await settled(b);
+
+    expect({ prepares: host.sent("prepare_window_close").length, answers: host.sent("answer_window_close") }).toEqual({
+      prepares: 2,
+      answers: [],
+    });
+  });
+
+  test("a transport replacement during the question that only moved the watch's outage epoch is no change: the answer goes", async () => {
+    const b = await boot();
+    await asked(b);
+    const recovery = await import("../api/mobileRecovery");
+    const health = await import("./connectionHealth.svelte");
+    try {
+      expect(recovery.deliverTransportReplacement(recovery.consumedReplacementGeneration() + 1)).toBe(true);
+      // The replacement's watch socket was in outage until its first pong.
+      health.connectionHealth.outageEpoch += 2;
+      const close = holdAnswer("answer_window_close");
+      b.cp.answerWindowQuestion("discard");
+      await settled(b);
+
+      expect({ prepares: host.sent("prepare_window_close").length, answers: close.calls.map((c) => c.close) }).toEqual({
+        prepares: 1,
+        answers: [true],
+      });
+      close.answer.resolve("kept");
+      await settled(b);
+    } finally {
+      recovery.resetMobileRecoveryForTests();
+      health.resetConnectionHealthForTests();
+    }
   });
 
   test("Keep whose copy can no longer be stored returns the question with the storage reason and no Keep", async () => {
@@ -626,6 +769,30 @@ describe.each([
     expect({ proof, frozen: b.barrier.isPageFrozen() }).toEqual({ proof: ["frozen_ok", true], frozen: false });
   });
 
+  test("(c) after an outer stale nothing of the frozen close is left: a new close starts", async () => {
+    const { b, gate } = await admitted();
+    gateFreeze(b, gate.calls[0]!);
+    await settled(b);
+    gate.answer.resolve("stale");
+    await settled(b);
+
+    expect(b.cp.beginWindowClose({ source: "red-dot" })).toBe("started");
+    await settled(b);
+  });
+
+  test("a second freeze naming the gate once a freeze bound it is stale, and the bound operation stays the frozen one", async () => {
+    const { b, gate } = await admitted();
+    const op = gateFreeze(b, gate.calls[0]!);
+    await settled(b);
+    gateFreeze(b, gate.calls[0]!, "op-second");
+    await settled(b);
+    const second = lastReply().status;
+    step(b, "resume_and_restore", op);
+    await settled(b);
+
+    expect({ second, frozenAfterResume: b.barrier.isPageFrozen() }).toEqual({ second: "stale", frozenAfterResume: false });
+  });
+
   test("(c) a resume_and_restore naming the bound operation restores, even after the final proof", async () => {
     const { b, gate } = await admitted();
     const op = gateFreeze(b, gate.calls[0]!);
@@ -686,6 +853,21 @@ describe.each([
     expect([b.barrier.isPageFrozen(), b.cp.closeView.phase]).toEqual([true, "inert"]);
   });
 
+  test("(e) a final proof whose reply the desktop refused is inert before any outer answer", async () => {
+    const { b, gate } = await admitted();
+    host.answer("close_preflight_finalized", () => {
+      throw new Error("the reply was refused");
+    });
+    gateFreeze(b, gate.calls[0]!);
+    await settled(b);
+
+    expect({
+      proof: host.replies().map((r) => [r.status, r.shortLeaseDisarmed]),
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+    }).toEqual({ proof: [["frozen_ok", true]], frozen: true, phase: "inert" });
+  });
+
   test("(e) an outer answer that never comes after the final proof turns inert at the commit window", async () => {
     const { b, gate } = await admitted();
     gateFreeze(b, gate.calls[0]!);
@@ -710,6 +892,34 @@ describe.each([
 
     expect({ decision: report.decision }).toEqual({ decision: "cancel" });
     gate.answer.resolve("kept");
+    await settled(b);
+  });
+});
+
+describe("a close's freeze", () => {
+  test("holds the editors behind the barrier its answer raised, never lowered to read them", async () => {
+    const b = await boot();
+    await asked(b);
+    const gate = holdAnswer("answer_window_close");
+    b.cp.answerWindowQuestion("keep");
+    await settled(b);
+    const raisedBy = b.barrier.closeBarrierOp();
+    const seen: Array<[boolean, string | null]> = [];
+    const stop = b.p.tabs.registerPendingEditFlush("t1", {
+      send: () => {},
+      hold: () => (seen.push([b.barrier.isPageFrozen(), b.barrier.closeBarrierOp()]), false),
+    });
+    gateFreeze(b, gate.calls[0]!);
+    await settled(b);
+    stop();
+
+    expect({ raised: raisedBy !== null, seen, reply: [lastReply().status, lastReply().shortLeaseDisarmed], still: b.barrier.closeBarrierOp() === raisedBy }).toEqual({
+      raised: true,
+      seen: [[true, raisedBy]],
+      reply: ["frozen_ok", true],
+      still: true,
+    });
+    gate.answer.resolve("closed");
     await settled(b);
   });
 });
@@ -803,6 +1013,60 @@ describe("Hide", () => {
     });
   });
 
+  test("a live hide answered stale asks again, and the new question's Hide follows the new decision's detach_tmux", async () => {
+    const b = await boot(undefined, { decision: { hide_consequence: "hidden_live" } });
+    await asked(b);
+    const first = b.cp.closeView.question!.serial;
+    const hides: Answer[] = [];
+    host.answer("hide_window_from_close_confirm", (args) => {
+      hides.push(args as Answer);
+      return hides.length === 1 ? "stale" : deferred<unknown>().promise;
+    });
+    host.answer("prepare_window_close", () => decision({ hide_consequence: "detach_tmux" }));
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+    const asksAgain = b.cp.closeView.question !== null && b.cp.closeView.question.serial > first;
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+
+    expect({
+      asksAgain,
+      hides: hides.map((h) => [h.expectedConsequence, h.finalize === undefined]),
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+    }).toEqual({
+      asksAgain: true,
+      hides: [
+        ["hidden_live", true],
+        ["detach_tmux", true],
+      ],
+      frozen: false,
+      phase: "handoff",
+    });
+  });
+
+  test.each([["kept_open"], ["hidden_live"]])("a live hide (%s) leaves the editor taking edits that are kept and saved when the window shows again", async (consequence) => {
+    const b = await boot(undefined, { decision: { hide_consequence: consequence } });
+    await asked(b);
+    host.answer("hide_window_from_close_confirm", (args) => (args as Answer).expectedConsequence);
+    b.cp.answerWindowQuestion("hide");
+    await settled(b);
+    const { api } = (await import("../api/client")) as typeof import("../api/client");
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 200, mtime_ns: "200000000000" } as Awaited<ReturnType<typeof api.write>>);
+    type(b.p, "typed once shown again");
+    b.p.copies.storeCopyNow(life(b.p));
+    const kept = b.p.copies.copyStatus(life(b.p)).stored;
+    await b.p.tabs.saveTab(b.p.harness.readTab("t1")!);
+    await settled(b);
+
+    expect({ kept, writes: write.mock.calls.length, finalized: host.replies(), phase: b.cp.closeView.phase }).toEqual({
+      kept: true,
+      writes: 1,
+      finalized: [],
+      phase: "idle",
+    });
+  });
+
   test("a burial with edits at risk is offered only when every copy is kept", async () => {
     const b = await boot();
     writeFault = (k) => (k.startsWith("chan:recovery:") ? quota() : undefined);
@@ -886,6 +1150,38 @@ describe("handoffs to the host's own question", () => {
     }).toEqual({ frozenSeen: [false], sent: [{ terminalSessionId: "sess-1" }], phase: "departed", keys: 1 });
   });
 
+  test("after a Detach that detached, a freeze matched to a later report is stale and the page stays frozen", async () => {
+    const b = await boot();
+    await asked(b, { tmuxSessionId: "sess-1" });
+    host.answer("request_tmux_detach", () => ({ outcome: "detached" }));
+    b.cp.answerWindowQuestion("detach");
+    await settled(b);
+    host.request({ requestId: "quit-1", documentId: b.docId, action: "quit", mode: "report_only", drainMs: 2000, activeTransfer: "none" });
+    await settled(b);
+    const report = host.reports().at(-1)!;
+    host.finalize({
+      operationId: "agg-1",
+      requestId: "fin-agg",
+      documentId: b.docId,
+      action: "freeze_and_verify",
+      reportRequestId: "quit-1",
+      intent: "keep_on_device",
+      disarmShortLease: true,
+      leaseMs: 6000,
+      deadHostBackstopMs: 180000,
+      expectedDocumentEditRevision: report.documentEditRevision,
+      expectedProtectedTabLifetimeIds: [life(b.p)],
+      targets: (report.tabs as Array<Record<string, unknown>>).map(({ needsCopy: _n, ...t }) => t),
+    });
+    await settled(b);
+
+    expect({
+      replies: host.replies().map((r) => r.status),
+      frozen: b.barrier.isPageFrozen(),
+      phase: b.cp.closeView.phase,
+    }).toEqual({ replies: ["stale"], frozen: true, phase: "departed" });
+  });
+
   test("a host request during the handoff is answered as any other, with its receipt", async () => {
     const b = await boot();
     await asked(b, { tmuxSessionId: "sess-1" });
@@ -926,6 +1222,37 @@ describe("handoffs to the host's own question", () => {
     expect({ prepares: host.sent("prepare_window_close").length, question: b.cp.closeView.question?.owner }).toEqual({
       prepares: 2,
       question: "local",
+    });
+  });
+
+  test("a detach a tmux sibling cancels after this page reported to the desktop asks again, with nothing frozen or fenced", async () => {
+    const b = await boot();
+    await asked(b, { tmuxSessionId: "sess-1" });
+    const detach = holdAnswer("request_tmux_detach");
+    b.cp.answerWindowQuestion("detach");
+    await settled(b);
+    host.request({ requestId: "detach-sibling", documentId: b.docId, action: "detach", mode: "report_only", drainMs: 2000, activeTransfer: "none" });
+    await settled(b);
+    const reported = host.reports().map((r) => [r.requestId, r.phase, r.decision]);
+    detach.answer.resolve({ outcome: "cancelled" });
+    await settled(b);
+
+    expect({
+      reported,
+      prepares: host.sent("prepare_window_close").length,
+      question: b.cp.closeView.question?.owner,
+      frozen: b.barrier.isPageFrozen(),
+      fenced: b.p.copies.isWriteFenced(life(b.p)),
+      keys: recoveryKeys().length,
+      replies: host.replies(),
+    }).toEqual({
+      reported: [["detach-sibling", "done", null]],
+      prepares: 2,
+      question: "local",
+      frozen: false,
+      fenced: false,
+      keys: 1,
+      replies: [],
     });
   });
 
@@ -1045,5 +1372,34 @@ describe("handoffs to the host's own question", () => {
     });
     close.answer.resolve("closed");
     await settled(b);
+  });
+});
+
+describe("a leave an app older than the preflight answers on the same page", () => {
+  test.each([
+    ["a focus of another window", "focus_library_window"],
+    ["a new window for a tmux session", "open_new_window"],
+  ])("%s leaves the editor writable, unfenced and with its copy", async (_leave, cmd) => {
+    const b = await boot(undefined, { commands: OLDER_COMMANDS });
+    const desktop = (await import("../api/desktop")) as typeof import("../api/desktop");
+    const { api } = (await import("../api/client")) as typeof import("../api/client");
+    const write = vi.spyOn(api, "write").mockResolvedValue({ mtime: 200, mtime_ns: "200000000000" } as Awaited<ReturnType<typeof api.write>>);
+    const before = host.commands().length;
+    if (cmd === "focus_library_window") await desktop.focusNativeLibraryWindow("w-2");
+    else await desktop.openNewWindow();
+    await settled(b);
+    type(b.p, "typed after the leave");
+    b.p.copies.storeCopyNow(life(b.p));
+    const copy = b.p.copies.copyStatus(life(b.p)).stored;
+    const keys = recoveryKeys().length;
+    await b.p.tabs.saveTab(b.p.harness.readTab("t1")!);
+    await settled(b);
+
+    expect({ sent: host.commands().slice(before), copy, keys, writes: write.mock.calls.length }).toEqual({
+      sent: [cmd],
+      copy: true,
+      keys: 1,
+      writes: 1,
+    });
   });
 });
