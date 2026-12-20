@@ -186,6 +186,15 @@ const CORROBORATE_AFTER: Duration = Duration::from_millis(300);
 /// `dirty_since`, the tick only bounds how late a flush can start.
 const FLUSH_TICK: Duration = Duration::from_millis(200);
 
+/// How long the flusher's tick waits, after a look at the file of a pair that
+/// owes one was not had or its sync failed, before it looks again
+/// ([`DocSession::settle_owed_removal`]). A look reads the whole file and its
+/// sync runs through every directory up to the workspace's root, in the
+/// flusher's pass, which holds every other session's flush and record step
+/// back meanwhile; a file that kept changing, or a disk that refused a sync,
+/// is no likelier to answer one tick later, and the pair waits in the store.
+const OWED_LOOK_AGAIN_AFTER: Duration = Duration::from_secs(5);
+
 /// How long a push may take to be settled from the moment the route hands it
 /// over: committed with its answer queued, or refused. A step of the push is
 /// never taken as landed after it.
@@ -411,6 +420,16 @@ struct RecordSlot {
     /// flush captures again while one is outstanding: each further target
     /// would be one more past text an outside writer could match.
     intent: Option<Box<SlotIntent>>,
+    /// Whether the pair a load settled clean on its file is owed its removal
+    /// with no proof yet that the file holds the session's text on stable
+    /// storage: the load's sync of the look it settled on failed, so the
+    /// pair is the only proven copy of that text. No record step plans its
+    /// removal ([`DocSession::record_plan`]); only
+    /// [`DocSession::remove_owed_pair`] removes it, handed an
+    /// [`owed_proof::FileProof`]. A publication or a removal that is `Done`
+    /// in a record step, a flush's frame step that is `Done` and a push's
+    /// commit end it: the store then holds the session's own state, or none.
+    look_owed: bool,
 }
 
 /// What the store holds at a session's record name, as its slot knows it.
@@ -576,6 +595,7 @@ impl RecordSlot {
             fault_logged: None,
             removal_issued: false,
             intent: None,
+            look_owed: false,
         }
     }
 
@@ -654,6 +674,14 @@ impl RecordSlot {
         self.holds = Holds::Unsettled;
         self.recorded_version = None;
         self.removal_issued = true;
+        self
+    }
+
+    /// This slot once a load settled its pair clean on a look it could not
+    /// sync: the pair stays, and its removal is owed only behind a look of
+    /// its remover's own ([`Self::look_owed`]).
+    fn file_unproven(mut self) -> Self {
+        self.look_owed = true;
         self
     }
 
@@ -778,8 +806,10 @@ impl RecordSlot {
             }
         };
         if landed.is_ok() {
-            // The store answered the frame step `Done`.
+            // The store answered the frame step `Done`: the pair is the
+            // session's own state's.
             self.fault = None;
+            self.look_owed = false;
             if let Holds::Recorded(recorded) = &mut self.holds {
                 recorded.intent = carries;
             }
@@ -959,6 +989,11 @@ impl RecordSlot {
     /// last operation is not `Done`.
     fn settle(&mut self, ran: Ran, before: Option<u64>) -> Result<(), String> {
         self.in_flight = false;
+        if matches!(ran.first(), Outcome::Done(())) {
+            // The record's name holds the record of the session's own state,
+            // the empty record or none: no pair a load left unproven.
+            self.look_owed = false;
+        }
         match ran {
             Ran::Rebase { wrote, outcome } => match outcome {
                 Outcome::Done(()) => {
@@ -1031,8 +1066,8 @@ enum Recording {
     Owed,
     /// The record of the committed state whatever the slot holds: a rebase
     /// of unwritten text, a compaction where its pair is current, and an
-    /// invalidation of a state with nothing unwritten over any slot. Every
-    /// record step but the tick's.
+    /// invalidation of a state with nothing unwritten over a slot that is not
+    /// absent. Every record step but the tick's.
     Always,
 }
 
@@ -1174,6 +1209,22 @@ impl StepEnd {
     }
 }
 
+/// What the settling of a pair's removal that its slot owes behind a look
+/// came to ([`DocSession::settle_owed_removal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwedRemoval {
+    /// None is owed now: the slot owes no look, the session holds unwritten
+    /// text, whose record step is a rebase, or an intent is outstanding.
+    NotOwed,
+    /// The pair is gone: its removal is `Done`.
+    Removed,
+    /// The pair is not known gone, and the look is still owed: no look was
+    /// had, the file is not the session's text (its read handed to the
+    /// reconcile), a sync or a check failed, the state moved, or the removal
+    /// is not `Done`.
+    Kept,
+}
+
 /// The record `st`, the state of `path`'s session, calls for, naming no
 /// journal yet: `None` when the state holds nothing unwritten (clean or
 /// removed), since the file then holds everything the session does and a
@@ -1296,7 +1347,7 @@ fn empty_record(path: &str) -> RecoveryRecord {
 /// Dropped, it leaves the session's record due (`recovery_pending`) while
 /// the slot owes anything, so a guard dropped with its step in flight is met
 /// by the flusher's next tick, and tells the state whether the slot holds an
-/// intent (`intent_outstanding`).
+/// intent (`intent_outstanding`) and whether it owes a look (`look_owed`).
 struct SlotHeld {
     /// The mark of a push's step from before its first I/O until the step is
     /// known `NotDone` or committed. Declared first, so a mark dropped armed
@@ -1817,6 +1868,7 @@ impl Drop for SlotHeld {
         }
         st.intent_outstanding = self.slot.intent.is_some();
         st.slot_fault.clone_from(&self.slot.fault);
+        st.look_owed = self.slot.look_owed;
         drop(st);
         if let Some(fault) = self.slot.fault_to_tell() {
             tell_fault(&self.session.path, &fault);
@@ -2234,6 +2286,44 @@ struct DocState {
     /// session again all the same (`reconcile_pending`). Cleared when a
     /// reconcile of the session runs.
     fold_owed: bool,
+    /// Whether the record slot owes a look before its pair's removal
+    /// ([`RecordSlot::look_owed`]), as the slot's last holder left it:
+    /// written as `intent_outstanding` is, and read without the slot by the
+    /// flusher's tick, which takes the io lock for that removal, and by the
+    /// holders of the io lock that settle it.
+    look_owed: bool,
+    /// The tick's tries at that look, after one not had or whose sync failed.
+    owed_look: OwedLookTries,
+}
+
+/// The tick's tries at the look a pair owes ([`RecordSlot::look_owed`]), after
+/// one not had or whose sync failed ([`DocState::owed_look`]).
+#[derive(Default)]
+struct OwedLookTries {
+    /// Not before this does the tick look again.
+    again_at: Option<Instant>,
+    /// The failure last logged at warn: met again in the same words, it is
+    /// logged at debug, as the record slot's fault is logged once.
+    warned: Option<String>,
+}
+
+impl OwedLookTries {
+    /// A look not had, or its sync failed, with `error`: the tick waits
+    /// [`OWED_LOOK_AGAIN_AFTER`] before the next. Answers whether `error` is
+    /// logged at warn: it is not the failure last so logged.
+    fn failed(&mut self, error: &str) -> bool {
+        self.again_at = Some(Instant::now() + OWED_LOOK_AGAIN_AFTER);
+        if self.warned.as_deref() == Some(error) {
+            return false;
+        }
+        self.warned = Some(error.to_string());
+        true
+    }
+
+    /// Whether the tick may look now.
+    fn due(&self) -> bool {
+        self.again_at.is_none_or(|at| Instant::now() >= at)
+    }
 }
 
 impl DocState {
@@ -2923,6 +3013,8 @@ impl DocSession {
                 intent_outstanding: false,
                 slot_fault: None,
                 fold_owed: false,
+                look_owed: false,
+                owed_look: OwedLookTries::default(),
             }),
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
@@ -3258,6 +3350,8 @@ impl DocSession {
                 intent_outstanding: false,
                 slot_fault: None,
                 fold_owed: false,
+                look_owed: false,
+                owed_look: OwedLookTries::default(),
             }),
             attach_count: AtomicUsize::new(0),
             detached_at: AtomicI64::new(0),
@@ -3334,7 +3428,8 @@ impl DocSession {
     ///
     /// Unwritten text is rebased: its record is published under a new
     /// journal id, and the journal it replaces is removed only once that is
-    /// `Done`. A state with nothing unwritten is invalidated: the record is
+    /// `Done`. A state with nothing unwritten is invalidated where the slot is
+    /// not absent and owes no look ([`Self::record_plan`]): the record is
     /// removed, or, after a removal that was issued and not seen `Done`, the
     /// empty record ([`empty_record`]) is published and then removed, each a
     /// new attempt. A step that is not `Done` leaves the slot owing it, and
@@ -3750,6 +3845,13 @@ impl DocSession {
     /// The tick asks whether the pair is current before it builds a record,
     /// which copies the text and the baseline under the state lock: a pair
     /// that is current owes nothing, and only unwritten text can be current.
+    ///
+    /// A state with nothing unwritten plans no step over an absent slot,
+    /// whoever asks: the store holds no record of the session to remove. Nor
+    /// over a slot that owes a look ([`RecordSlot::look_owed`]): the pair may
+    /// be the only proven copy of the session's text, and only
+    /// [`Self::remove_owed_pair`], handed the proof of a look of its caller's
+    /// own, removes it.
     fn record_plan(&self, slot: &RecordSlot, recording: Recording) -> Option<Plan> {
         let mut st = self.lock_state();
         st.recovery_pending = false;
@@ -3761,7 +3863,7 @@ impl DocSession {
             record.intent = slot.intent_due().cloned();
             return Some(Plan::Rebase(Box::new(record)));
         }
-        if recording == Recording::Owed && matches!(slot.holds, Holds::Absent) {
+        if matches!(slot.holds, Holds::Absent) || slot.look_owed {
             return None;
         }
         Some(if slot.removal_issued {
@@ -3861,7 +3963,7 @@ impl DocSession {
     /// (`text`), each update's version and log entry, one that changes
     /// nothing included, the dirty mark and the updates fanned to every
     /// attachment; then the step settled with its mark disarmed, and the
-    /// slot at the new head.
+    /// slot at the new head, owing no look ([`RecordSlot::look_owed`]).
     fn commit_stepped(
         &self,
         st: &mut DocState,
@@ -3893,6 +3995,7 @@ impl DocSession {
         st.fan(&frame);
         held.push_settled();
         held.slot.recorded_version = Some(st.version);
+        held.slot.look_owed = false;
     }
 
     #[cfg(test)]
@@ -4059,12 +4162,34 @@ impl DocSession {
 
     /// The flusher tick's record step: what the committed state owes at
     /// this try ([`Recording::Owed`]), under the record slot alone, so it
-    /// never waits behind a slow disk write. Unwritten text owes a rebase
+    /// never waits behind a slow write of the file, but for a session whose
+    /// slot owes a look (below), whose look and sync run in the flusher's
+    /// pass. Unwritten text owes a rebase
     /// where its pair is not current; nothing unwritten owes an
     /// invalidation where the slot is not absent.
+    ///
+    /// A slot that owes a look before its pair goes ([`RecordSlot::look_owed`],
+    /// read from the state's mirror) has it settled first
+    /// ([`Self::settle_owed_removal`]), which needs the io lock, taken before
+    /// the slot: the tick takes it only where it is free, so it never waits
+    /// behind a flush, and a tick that finds it held leaves the removal owed
+    /// for a later tick, the session's record still due. After a look not had
+    /// or a sync that failed, the tick looks again only once
+    /// [`OWED_LOOK_AGAIN_AFTER`] has passed ([`OwedLookTries`]).
     async fn persist_pending_recovery(self: &Arc<Self>, workspace: &Arc<Workspace>) {
         if !self.lock_state().recovery_pending {
             return;
+        }
+        let look_owed = {
+            let st = self.lock_state();
+            st.look_owed && st.owed_look.due()
+        };
+        if look_owed {
+            if let Ok(io) = Arc::clone(&self.io_lock).try_lock_owned() {
+                let settled = self.settle_owed_removal(workspace, &io).await;
+                drop(io);
+                tracing::debug!(path = self.path, ?settled, "a pair owed a look was settled");
+            }
         }
         if let Err(error) = self.record_step(workspace, Recording::Owed).await {
             tracing::warn!(
@@ -4072,6 +4197,153 @@ impl DocSession {
                 %error,
                 "document recovery persistence degraded"
             );
+        }
+    }
+
+    /// Settle the removal of this session's pair that its load left
+    /// unproven ([`RecordSlot::look_owed`]), with the session's io lock held
+    /// by the caller (`io`): the tick, the record pass of a close or a stop,
+    /// a move before it marks the session.
+    ///
+    /// In this order: a look at the file ([`owed_proof::look`]), kept; the
+    /// decision under the state lock; the sync of that same look; the slot;
+    /// the decision again under it and the removal ([`Self::remove_owed_pair`]).
+    /// Over a file that is gone the removal needs no read and no sync. Where
+    /// the file holds the clean session's text, that look is synced as read
+    /// first. Where it holds anything else (another text, no text, a file
+    /// back at a removed session's path), the read is the reconcile's, kept
+    /// as the session's pending observation ([`DocSession::observe_untaken`]),
+    /// and nothing is removed. A look not had, a sync or a check that fails,
+    /// and a removal not `Done` remove nothing and leave the look owed.
+    /// A session that holds unwritten text owes no removal: its record step
+    /// is a rebase, which ends what is owed. Nor is one taken while the state
+    /// says the slot holds an outstanding intent: a file that differs may then
+    /// hold chan's own bytes, and nothing is looked at or observed.
+    async fn settle_owed_removal(
+        self: &Arc<Self>,
+        workspace: &Arc<Workspace>,
+        io: &IoGuard,
+    ) -> OwedRemoval {
+        debug_assert!(
+            Arc::ptr_eq(tokio::sync::OwnedMutexGuard::mutex(io), &self.io_lock),
+            "the io lock held is this session's"
+        );
+        {
+            let st = self.lock_state();
+            if !st.look_owed || st.intent_outstanding || st.session_state.is_dirty() {
+                return OwedRemoval::NotOwed;
+            }
+        }
+        let (ws, path) = (Arc::clone(workspace), self.path.clone());
+        let Ok(looked) = tokio::task::spawn_blocking(move || owed_proof::look(&ws, &path)).await
+        else {
+            return OwedRemoval::Kept;
+        };
+        let proof = match looked {
+            owed_proof::Looked::Gone(proof) => proof,
+            owed_proof::Looked::NoLook(error) => {
+                return self.owed_look_failed(&error.to_string());
+            }
+            owed_proof::Looked::NotText { hash, mtime_ns } => {
+                Self::observe_untaken(&mut self.lock_state(), hash, mtime_ns);
+                return OwedRemoval::Kept;
+            }
+            owed_proof::Looked::Read(read) => {
+                {
+                    let mut st = self.lock_state();
+                    let holds = !st.session_state.is_dirty()
+                        && !matches!(st.session_state, SessionState::Removed)
+                        && st.text == read.text();
+                    if !holds {
+                        let (hash, mtime_ns) = read.observed();
+                        Self::observe_untaken(&mut st, hash, mtime_ns);
+                        return OwedRemoval::Kept;
+                    }
+                }
+                match tokio::task::spawn_blocking(move || owed_proof::Read::synced(*read)).await {
+                    Ok(Ok(proof)) => proof,
+                    Ok(Err(error)) => return self.owed_look_failed(&error.to_string()),
+                    Err(error) => return self.owed_look_failed(&error.to_string()),
+                }
+            }
+        };
+        let held = self.hold_slot().await;
+        let removal = self.remove_owed_pair(held, workspace, proof).await;
+        if removal == OwedRemoval::Removed {
+            self.lock_state().owed_look = OwedLookTries::default();
+        }
+        removal
+    }
+
+    /// The look at the file of this session's pair that owes one was not
+    /// had, or its sync failed, with `error`: the tick waits before it looks
+    /// again ([`OwedLookTries::failed`]), and `error` is logged at warn once,
+    /// at debug after. The pair stays.
+    fn owed_look_failed(&self, error: &str) -> OwedRemoval {
+        let first = self.lock_state().owed_look.failed(error);
+        if first {
+            tracing::warn!(
+                path = self.path,
+                error,
+                "the file of a pair owed a look is not proven to hold its text; the pair stays"
+            );
+        } else {
+            tracing::debug!(path = self.path, error, "a pair owed a look stays");
+        }
+        OwedRemoval::Kept
+    }
+
+    /// Remove this session's pair, whose slot owes a look, under `held`, on
+    /// `proof`: decided again from the slot and the state found there. The
+    /// slot must still owe the look and hold no outstanding intent, the
+    /// session must be open and hold nothing unwritten, and the proof must
+    /// stand for it: the file is gone, or it holds the text of a session that
+    /// is not removed. Then the record's removal, or, after a removal that was
+    /// issued and not seen `Done`, the empty record published then removed
+    /// ([`empty_record`]), and the journal's cleanup. The only removal of
+    /// such a pair: [`Self::record_plan`] plans none.
+    async fn remove_owed_pair(
+        self: &Arc<Self>,
+        mut held: SlotHeld,
+        workspace: &Arc<Workspace>,
+        proof: owed_proof::FileProof,
+    ) -> OwedRemoval {
+        if !held.slot.look_owed {
+            return OwedRemoval::NotOwed;
+        }
+        let stands = {
+            let st = self.lock_state();
+            !self.closed.load(Ordering::SeqCst)
+                && held.slot.intent.is_none()
+                && !st.session_state.is_dirty()
+                && match proof.holds() {
+                    None => true,
+                    Some(text) => {
+                        !matches!(st.session_state, SessionState::Removed) && st.text == text
+                    }
+                }
+        };
+        if !stands {
+            return OwedRemoval::Kept;
+        }
+        if held.slot.found_absent() {
+            held.slot.look_owed = false;
+            return OwedRemoval::Removed;
+        }
+        let plan = if held.slot.removal_issued {
+            Plan::Empty(Box::new(empty_record(&self.path)))
+        } else {
+            Plan::Remove
+        };
+        #[cfg(test)]
+        self.wait_at_record_gate().await;
+        let (held, end) = self.run_plan(held, workspace, plan).await;
+        if let Some(held) = held {
+            self.finish_held(held, workspace).await;
+        }
+        match end {
+            StepEnd::Done { .. } => OwedRemoval::Removed,
+            StepEnd::NotDone(_) | StepEnd::Unknown(_) => OwedRemoval::Kept,
         }
     }
 
@@ -4090,13 +4362,15 @@ impl DocSession {
     /// Start this session's record slot as `slot`: a load hands a session it
     /// builds what it knows of the pair before anyone else holds it. The
     /// state's mirror of an outstanding intent follows it, so the flusher's
-    /// pass settles a session built over a slot that holds one.
+    /// pass settles a session built over a slot that holds one, and so does
+    /// its mirror of a look owed, so the tick looks before it removes.
     fn set_record_slot(&mut self, mut slot: RecordSlot) {
         let st = self
             .state
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
         st.intent_outstanding = slot.intent.is_some();
+        st.look_owed = slot.look_owed;
         st.slot_fault.clone_from(&slot.fault);
         if let Some(fault) = slot.fault_to_tell() {
             tell_fault(&self.path, &fault);
@@ -6560,7 +6834,9 @@ fn replayed_over(mut record: RecoveryRecord, head: Option<journal::Replayed>) ->
 ///    published before the session is served ([`record_merge`]).
 /// 7. A pair that settled clean is removed once the file that look read is
 ///    proven on stable storage, with no second read of it
-///    ([`remove_settled_pair`]); where it is not, the pair stays.
+///    ([`remove_settled_pair`]); where it is not, the pair stays, and a
+///    session an attach builds over it owes its removal behind a look of
+///    the remover's own ([`RecordSlot::file_unproven`]).
 ///
 /// Each draft it keeps is told of in `notices` as soon as it is proven,
 /// whatever its pair's removal then answers, and the files it sets aside
@@ -6711,13 +6987,14 @@ fn load_pair(
             };
             let slot = match removed {
                 Ok(removed) => slot.removed_at_load(removed),
+                // Its removal is owed, behind a look of its remover's own.
                 Err(error) => {
                     tracing::warn!(
                         path,
                         %error,
                         "a pair that settled clean stays: its file is not proven to hold its text"
                     );
-                    slot
+                    slot.file_unproven()
                 }
             };
             session.set_record_slot(slot);
@@ -7851,7 +8128,11 @@ impl DocRegistry {
     /// move settles it, and one read before it is in the file the move
     /// takes. The answer's [`Leaving`] keeps the io lock, so no reconcile
     /// reads the disk into the session until the move settles it. A session
-    /// in a conflict is not asked to write, as [`Self::flush_path`] says.
+    /// in a conflict is not asked to write, as [`Self::flush_path`] says. A
+    /// pair the session's load left unproven is removed in each round before
+    /// the mark, behind a look of the move's own
+    /// ([`DocSession::settle_owed_removal`]); one not proven gone answers
+    /// [`MoveWrite::Unwritten`].
     pub(crate) async fn write_for_move(
         &self,
         path: &str,
@@ -7871,11 +8152,21 @@ impl DocRegistry {
             session.lock_state().flush_now = true;
             let durable;
             (durable, io) = flush_session_locked(&session, workspace, self_writes, io).await;
+            // A pair the load left unproven is settled before the mark, by a
+            // look of the move's own under the io lock it holds: once marked,
+            // the session's removed state says nothing of the file. A pair
+            // not proven gone keeps the session from leaving.
+            let removed = matches!(session.lock_state().session_state, SessionState::Removed);
+            let unproven =
+                !removed && session.settle_owed_removal(workspace, &io).await == OwedRemoval::Kept;
             let mut st = session.lock_state();
             if session.closed.load(Ordering::SeqCst)
                 || matches!(st.session_state, SessionState::Removed)
             {
                 break MoveWrite::Nothing;
+            }
+            if unproven {
+                break MoveWrite::Unwritten;
             }
             if durable && !st.session_state.is_dirty() {
                 let left = st.set_session_state(SessionState::Removed);
@@ -8090,6 +8381,10 @@ const CLOSE_WRITE_ROUNDS: usize = 3;
 /// again, flush and record, up to [`CLOSE_WRITE_ROUNDS`] times: a close calls
 /// a session's text unkept only when a write failed or the text never stopped
 /// changing, not because one change landed between its writes.
+///
+/// Last, a pair the session's load left unproven is removed behind a look
+/// of this pass's own ([`DocSession::settle_owed_removal`]), or left for the
+/// next load.
 async fn flush_and_record(
     session: &Arc<DocSession>,
     workspace: Option<&Arc<Workspace>>,
@@ -8112,6 +8407,15 @@ async fn flush_and_record(
         if !slot.unrecorded(&session.lock_state()) {
             break;
         }
+    }
+    // A pair the load left unproven goes only behind this pass's own look,
+    // under the io lock it holds: no tick follows a close.
+    let settled = session.settle_owed_removal(workspace, &io).await;
+    if settled == OwedRemoval::Kept {
+        tracing::warn!(
+            path = %session.path,
+            "a pair whose file is not proven to hold its text stays for the next load"
+        );
     }
     io
 }
@@ -8693,6 +8997,117 @@ async fn sync_read(looked: Option<Box<chan_workspace::LookedFile>>) -> Result<()
     tokio::task::spawn_blocking(move || looked.sync_as_read().map_err(|error| error.to_string()))
         .await
         .unwrap_or_else(|error| Err(format!("the sync of a document's read failed: {error}")))
+}
+
+/// The look at a session's file that the removal of a pair a load left
+/// unproven rests on (`RecordSlot::look_owed`), and the proof it makes
+/// (`FileProof`). The proof has no constructor outside this module: `look`
+/// makes it where nothing has the file's name, and `Read::synced` where the
+/// look read the file and that same look is synced as read, holding the
+/// text that look read.
+mod owed_proof {
+    use chan_workspace::{ChanError, Look, LookedFile, Workspace};
+
+    use crate::collab_sessions::unreadable_disk_hash;
+    use crate::disk_echo::content_hash;
+
+    /// What lets [`super::DocSession::remove_owed_pair`] remove a pair that
+    /// owes a look: the file is gone, or it holds a text on stable storage.
+    pub(super) struct FileProof(Proven);
+
+    enum Proven {
+        Gone,
+        Holds(String),
+    }
+
+    impl FileProof {
+        /// The text the file holds on stable storage under its path, its
+        /// line ends folded; none where nothing has the file's name.
+        pub(super) fn holds(&self) -> Option<&str> {
+            match &self.0 {
+                Proven::Gone => None,
+                Proven::Holds(text) => Some(text),
+            }
+        }
+    }
+
+    /// What a look at a session's file found ([`look`]).
+    pub(super) enum Looked {
+        /// Nothing has the name: the proof, with no read and no sync.
+        Gone(FileProof),
+        /// A regular file read whole as text.
+        Read(Box<Read>),
+        /// Something has the name that holds no text: bytes that are not
+        /// UTF-8, or what the look could not read. `hash` is what the
+        /// session takes it in as, and `mtime_ns` its time where the look had
+        /// one.
+        NotText { hash: u64, mtime_ns: Option<i64> },
+        /// No look was had: the file changed under it, or the mount did not
+        /// answer, with the look's error. A later look decides.
+        NoLook(ChanError),
+    }
+
+    /// A look's read of a session's file: its text, line ends folded, with
+    /// that text's hash and the file's time, and the look, kept for its sync.
+    pub(super) struct Read {
+        text: String,
+        hash: u64,
+        mtime_ns: Option<i64>,
+        looked: LookedFile,
+    }
+
+    impl Read {
+        /// The text read, its line ends folded.
+        pub(super) fn text(&self) -> &str {
+            &self.text
+        }
+
+        /// The hash of [`Self::text`] and the file's time, as a reconcile's
+        /// observation holds them.
+        pub(super) fn observed(&self) -> (u64, Option<i64>) {
+            (self.hash, self.mtime_ns)
+        }
+
+        /// Sync the file as the look read it ([`LookedFile::sync_as_read`])
+        /// and answer the proof that it holds this read's text. A sync or a
+        /// check that fails is the error, and proves nothing. Off Unix the
+        /// sync does nothing and proves nothing. Blocking.
+        pub(super) fn synced(self) -> Result<FileProof, ChanError> {
+            self.looked.sync_as_read()?;
+            Ok(FileProof(Proven::Holds(self.text)))
+        }
+    }
+
+    /// Look at `path`'s file in `ws` ([`Workspace::look`]) for the removal of
+    /// its session's pair. Blocking.
+    pub(super) fn look(ws: &Workspace, path: &str) -> Looked {
+        match ws.look(path) {
+            Look::Absent(_) => Looked::Gone(FileProof(Proven::Gone)),
+            Look::NoLook(error) => Looked::NoLook(error),
+            Look::Present(looked) => match std::str::from_utf8(looked.bytes()) {
+                Ok(text) => {
+                    let text = super::normalize_lf(text.to_string());
+                    Looked::Read(Box::new(Read {
+                        hash: content_hash(&text),
+                        mtime_ns: looked.stat().mtime_ns,
+                        text,
+                        looked,
+                    }))
+                }
+                Err(error) => Looked::NotText {
+                    hash: unreadable_disk_hash(looked.stat(), &error),
+                    mtime_ns: looked.stat().mtime_ns,
+                },
+            },
+            Look::CannotBeRead { error, stat } => Looked::NotText {
+                hash: match &stat {
+                    Some(stat) => unreadable_disk_hash(stat, &error),
+                    None => content_hash(&error.to_string()),
+                },
+                mtime_ns: stat.and_then(|stat| stat.mtime_ns),
+            },
+        }
+    }
 }
 
 /// Bring one session in line with the disk: an unchanged token or a
@@ -13261,8 +13676,9 @@ mod tests {
     /// session's record lock until that IO has landed: the reaper leaves the
     /// session meanwhile, so the write, captured from the session's older
     /// state, cannot land after the record of a session that took its path
-    /// since. Here the dropped write removes a clean session's record; the
-    /// edit typed into the session that holds the path next keeps its own.
+    /// since. Here the dropped write removes the record a clean session's
+    /// slot is unsettled over; the edit typed into the session that holds the
+    /// path next keeps its own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_record_write_whose_caller_is_dropped_keeps_its_lock_until_it_lands() {
         let fx = fixture(&[("a.md", "base")]);
@@ -13270,6 +13686,7 @@ mod tests {
         let session = Arc::clone(handle.session());
         drop(handle);
         backdate_detach(&session);
+        session.test_mark_record_pending();
         let (gate, entered, release, landed) = store_gate();
         session.test_hold_next_store(gate);
         let writing = {
@@ -18945,7 +19362,7 @@ mod tests {
         /// which makes `hello!`, the text the file holds: a pair that
         /// settles clean.
         #[cfg(unix)]
-        fn put_clean_pair(fx: &Fixture) {
+        pub(super) fn put_clean_pair(fx: &Fixture) {
             let record = record_of(
                 "sub/a.md",
                 "hello",
@@ -18969,7 +19386,7 @@ mod tests {
         /// the workspace's root, failing the file's where `fail` says so, and
         /// every removal in `fx`'s record store.
         #[cfg(unix)]
-        fn watch_syncs_and_removals(
+        pub(super) fn watch_syncs_and_removals(
             fx: &Fixture,
             fail: bool,
         ) -> (Watching, Arc<Mutex<Vec<String>>>) {
@@ -19008,7 +19425,7 @@ mod tests {
         /// the syncs of the file, its folder and the root, then the record's
         /// removal and the journal's.
         #[cfg(unix)]
-        fn synced_then_removed() -> Vec<String> {
+        pub(super) fn synced_then_removed() -> Vec<String> {
             [
                 "sync file",
                 "sync folder",
@@ -19323,7 +19740,7 @@ mod tests {
         /// stat of every look at `path` in `fx`, which comes once the look
         /// has read the file, while the guards live; answers how many looks
         /// read the file.
-        fn at_every_look(
+        pub(super) fn at_every_look(
             fx: &Fixture,
             path: &str,
             act: impl Fn(usize) -> std::io::Result<()> + Send + Sync + 'static,
@@ -19995,10 +20412,11 @@ mod tests {
         }
 
         /// A session of `a.md`, a file of over 2 MiB of [`KEPT`] lines, whose
-        /// edit was recorded and written and whose invalidation then was
-        /// `Unknown`, and whose file is then gone: removed, keeping its text,
-        /// the removal's own invalidation `Unknown` too, its slot unsettled
-        /// with no version and a removal issued.
+        /// edit was recorded and written, whose slot is then taken as
+        /// unsettled, as a step not known leaves it, and whose invalidation
+        /// then was `Unknown`, and whose file is then gone: removed, keeping
+        /// its text, the removal's own invalidation `Unknown` too, its slot
+        /// unsettled with no version and a removal issued.
         async fn removed_after_an_unknown_invalidation(
             fx: &Fixture,
         ) -> (DocAttachHandle, Arc<DocSession>) {
@@ -20021,6 +20439,7 @@ mod tests {
                 flush_session(&session, &fx.workspace, &fx.self_writes).await,
                 "fixture: the flush wrote the file"
             );
+            session.test_mark_record_pending();
             let (failing, fired) = fail_stage(fx, Stage::UnlinkDirSync, "v1/documents");
             let _ = session.persist_record(&fx.workspace).await;
             drop(failing);
@@ -20747,7 +21166,7 @@ mod tests {
         const BOUND: Duration = Duration::from_secs(10);
 
         /// Await `what` under [`BOUND`].
-        async fn bounded<T>(what: impl std::future::Future<Output = T>) -> T {
+        pub(super) async fn bounded<T>(what: impl std::future::Future<Output = T>) -> T {
             tokio::time::timeout(BOUND, what)
                 .await
                 .expect("the step ends within the bound")
@@ -20765,7 +21184,10 @@ mod tests {
         /// holds `hello`: the record's `hello?` over the baseline `hello` at
         /// version 1, and a journal of one batch that makes `hello!`, version
         /// 2. Its slot is recorded at the head over a foreign journal.
-        async fn over_a_pair(fx: &Fixture, path: &str) -> (DocAttachHandle, Arc<DocSession>) {
+        pub(super) async fn over_a_pair(
+            fx: &Fixture,
+            path: &str,
+        ) -> (DocAttachHandle, Arc<DocSession>) {
             let record = record_of(
                 path,
                 "hello?",
@@ -20796,7 +21218,7 @@ mod tests {
         }
 
         /// What `session` holds: its text and the name of its state.
-        fn state_of(session: &DocSession) -> (String, &'static str) {
+        pub(super) fn state_of(session: &DocSession) -> (String, &'static str) {
             let st = session.lock_state();
             let state = match &st.session_state {
                 SessionState::Clean => "clean",
@@ -22296,7 +22718,7 @@ mod tests {
         }
 
         /// Whether `a.md` is marked in `fx`'s store.
-        fn marked(fx: &Fixture) -> bool {
+        pub(super) fn marked(fx: &Fixture) -> bool {
             recovery::marked(&fx.workspace, "a.md")
         }
 
@@ -22420,7 +22842,7 @@ mod tests {
 
         /// What a new registry of this process serves for `a.md` in `fx`,
         /// then the drafts, the pair and whether the path is marked.
-        async fn served_by_a_later_session(fx: &Fixture) -> Later {
+        pub(super) async fn served_by_a_later_session(fx: &Fixture) -> Later {
             let later = Arc::new(DocRegistry::new());
             let served = tokio::time::timeout(GATE_BOUND, attach_doc(&later, &fx.workspace))
                 .await
@@ -23163,6 +23585,554 @@ mod tests {
                 (Ok((true, true)), 0),
                 "((the workspace open, the path marked) at the slot's release, the handles \
                  left after)"
+            );
+        }
+    }
+
+    // ---- a pair a load left unproven goes behind a look of its own ---------
+
+    mod owed_removal {
+        use super::census::bounded;
+        #[cfg(unix)]
+        use super::census::state_of;
+        #[cfg(unix)]
+        use super::pair_load::at_every_look;
+        #[cfg(unix)]
+        use super::pair_load::{put_clean_pair, synced_then_removed, watch_syncs_and_removals, ID};
+        #[cfg(unix)]
+        use super::record_slot::pair_on_disk;
+        use super::*;
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+
+        /// The file of the pair [`owed`] loads.
+        #[cfg(unix)]
+        const PATH: &str = "sub/a.md";
+
+        /// The journal's name of another path beside it, in a store.
+        #[cfg(unix)]
+        const OTHER_JOURNAL: &str = "v1/documents/sub/b.md.journal";
+
+        /// Whether `session`'s slot owes a look before its pair goes, and
+        /// whether the state's mirror of it says so.
+        #[cfg(unix)]
+        fn owes_a_look(session: &DocSession) -> (bool, bool) {
+            let slot = session
+                .record_slot
+                .try_lock()
+                .expect("no record step holds the slot")
+                .look_owed;
+            (slot, session.lock_state().look_owed)
+        }
+
+        /// The pair [`owed`] leaves in the store, as [`pair_on_disk`] reads it.
+        #[cfg(unix)]
+        fn left_pair() -> (Option<(String, u64, Option<String>)>, bool) {
+            (Some(("hello".to_string(), 1, Some(ID.to_string()))), true)
+        }
+
+        /// A session an attach built clean from a pair that settles on its
+        /// file, [`PATH`], holding the head's `hello!`, the load's sync of
+        /// that file failing: the pair stays, and its removal is owed behind
+        /// a look.
+        #[cfg(unix)]
+        async fn owed(fx: &Fixture) -> (DocAttachHandle, Arc<DocSession>) {
+            put_clean_pair(fx);
+            let (watching, events) = watch_syncs_and_removals(fx, true);
+            let handle = bounded(fx.registry.attach(&fx.workspace, PATH, "w1", None))
+                .await
+                .expect("the pair attaches");
+            drop(watching);
+            let session = Arc::clone(handle.session());
+            let events = events.lock().unwrap().clone();
+            assert_eq!(
+                (
+                    events,
+                    owes_a_look(&session),
+                    state_of(&session),
+                    pair_on_disk(fx, PATH)
+                ),
+                (
+                    vec!["sync file".to_string()],
+                    (true, true),
+                    ("hello!".to_string(), "clean"),
+                    left_pair()
+                ),
+                "fixture: (the load's syncs and removals, the look owed (slot, mirror), the \
+                 session, the pair)"
+            );
+            (handle, session)
+        }
+
+        /// The flusher's tick removes a pair an attach left owed only behind
+        /// a look of its own: where the file holds the session's text, the
+        /// file, its folder and the root are synced before the record's
+        /// removal is issued, then the journal's. With the file changed since,
+        /// it removes nothing and keeps the read as the session's pending
+        /// observation, for the reconcile. With the sync failing again, it
+        /// removes nothing, the look stays owed and the record due, and the
+        /// next tick past the interval it then waits takes it.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn the_tick_removes_an_owed_pair_only_behind_a_synced_look_of_its_own() {
+            for arm in ["holds its text", "changed", "sync fails"] {
+                let fx = fixture(&[(PATH, "hello!")]);
+                let (_handle, session) = owed(&fx).await;
+                if arm == "changed" {
+                    fx.external_write(PATH, "hello?");
+                }
+                let (watching, events) = watch_syncs_and_removals(&fx, arm == "sync fails");
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                drop(watching);
+                let after = (
+                    events.lock().unwrap().clone(),
+                    pair_on_disk(&fx, PATH),
+                    owes_a_look(&session),
+                    state_of(&session),
+                    session.lock_state().recovery_pending,
+                );
+                let expected = match arm {
+                    "holds its text" => (
+                        synced_then_removed(),
+                        (None, false),
+                        (false, false),
+                        ("hello!".to_string(), "clean"),
+                        false,
+                    ),
+                    "changed" => (
+                        Vec::new(),
+                        left_pair(),
+                        (true, true),
+                        ("hello!".to_string(), "clean, observing"),
+                        true,
+                    ),
+                    _ => (
+                        vec!["sync file".to_string()],
+                        left_pair(),
+                        (true, true),
+                        ("hello!".to_string(), "clean"),
+                        true,
+                    ),
+                };
+                assert_eq!(
+                    after, expected,
+                    "{arm}: (the tick's syncs and removals, the pair, the look owed, the \
+                     session, its record due)"
+                );
+                if arm == "sync fails" {
+                    session.lock_state().owed_look.again_at = Some(Instant::now());
+                    let (watching, events) = watch_syncs_and_removals(&fx, false);
+                    bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+                    drop(watching);
+                    assert_eq!(
+                        (
+                            events.lock().unwrap().clone(),
+                            pair_on_disk(&fx, PATH),
+                            owes_a_look(&session)
+                        ),
+                        (synced_then_removed(), (None, false), (false, false)),
+                        "sync fails: the next tick's (syncs and removals, the pair, the look \
+                         owed)"
+                    );
+                }
+            }
+        }
+
+        /// Over a file that is gone the owed removal needs no read: the tick
+        /// removes the pair, record then journal, with no sync.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn the_owed_removal_over_a_file_that_is_gone_needs_no_read() {
+            let fx = fixture(&[(PATH, "hello!")]);
+            let (_handle, session) = owed(&fx).await;
+            let (watching, events) = watch_syncs_and_removals(&fx, false);
+            std::fs::remove_file(fx.root.path().join(PATH)).unwrap();
+            bounded(session.persist_pending_recovery(&fx.workspace)).await;
+            drop(watching);
+            assert_eq!(
+                (
+                    events.lock().unwrap().clone(),
+                    pair_on_disk(&fx, PATH),
+                    owes_a_look(&session)
+                ),
+                (
+                    synced_then_removed()[3..].to_vec(),
+                    (None, false),
+                    (false, false)
+                ),
+                "(the syncs and removals, the pair, the look owed)"
+            );
+        }
+
+        /// A close, a close for good and a stop at the process's exit each
+        /// remove a pair an attach left owed, with no tick and no watcher
+        /// event, only behind a look of their own: where the file holds the
+        /// session's text, the file, its folder and the root are synced
+        /// before the record's removal is issued. With the file changed
+        /// since, each removes nothing, and the pair stays for the next load.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_close_or_a_stop_removes_an_owed_pair_only_behind_a_synced_look_of_its_own() {
+            for end in ["close", "close for good", "exit"] {
+                for changed in [false, true] {
+                    let fx = fixture(&[(PATH, "hello!")]);
+                    let (handle, _session) = owed(&fx).await;
+                    if changed {
+                        fx.external_write(PATH, "hello?");
+                    }
+                    let (watching, events) = watch_syncs_and_removals(&fx, false);
+                    let closed = match end {
+                        "close" => {
+                            bounded(fx.registry.close_all(
+                                "test",
+                                Some(&fx.workspace),
+                                &fx.self_writes,
+                            ))
+                            .await
+                        }
+                        _ => {
+                            let stop = if end == "exit" {
+                                StopKind::Exit
+                            } else {
+                                StopKind::Close
+                            };
+                            bounded(fx.registry.record_all(&fx.workspace)).await;
+                            bounded(fx.registry.close_all_at_shutdown(
+                                Some(&fx.workspace),
+                                &fx.self_writes,
+                                stop,
+                            ))
+                            .await
+                        }
+                    };
+                    drop(watching);
+                    drop(handle);
+                    let expected = if changed {
+                        (Vec::new(), left_pair())
+                    } else {
+                        (synced_then_removed(), (None, false))
+                    };
+                    assert_eq!(
+                        (
+                            (events.lock().unwrap().clone(), pair_on_disk(&fx, PATH)),
+                            (closed.kept, closed.lost),
+                            fx.registry.get(PATH).is_none()
+                        ),
+                        (expected, (vec![], vec![]), true),
+                        "{end}, changed: {changed}: ((the syncs and removals, the pair), \
+                         (kept, lost), closed)"
+                    );
+                }
+            }
+        }
+
+        /// No record pass removes an owed pair without a synced look of its
+        /// own. With the file's sync failing, a flush and its record step, a
+        /// flush of every session, the record pass taken before any file is
+        /// written, a reconcile and its record step, and a flush and record
+        /// of every session each remove nothing and leave the look owed: the
+        /// last alone looks, and its sync fails. Each arm then shows its watch
+        /// is live.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn no_record_pass_removes_an_owed_pair_without_a_synced_look_of_its_own() {
+            for caller in [
+                "flush",
+                "flush all",
+                "record all",
+                "reconcile",
+                "flush and record all",
+            ] {
+                let fx = fixture(&[(PATH, "hello!")]);
+                let (_handle, session) = owed(&fx).await;
+                let (watching, events) = watch_syncs_and_removals(&fx, true);
+                match caller {
+                    "flush" => {
+                        bounded(flush_session(&session, &fx.workspace, &fx.self_writes)).await;
+                    }
+                    "flush all" => {
+                        bounded(fx.registry.flush_all(&fx.workspace, &fx.self_writes)).await;
+                    }
+                    "record all" => bounded(fx.registry.record_all(&fx.workspace)).await,
+                    "reconcile" => bounded(reconcile_session(&session, &fx.workspace)).await,
+                    _ => {
+                        bounded(
+                            fx.registry
+                                .flush_and_record_all(Some(&fx.workspace), &fx.self_writes),
+                        )
+                        .await;
+                    }
+                }
+                // The watch is live in this arm: a sync of a look at the file,
+                // which fails, and a removal in the store are seen.
+                if let Look::Present(file) = fx.workspace.look(PATH) {
+                    assert!(file.sync_as_read().is_err(), "{caller}: the sync fails");
+                }
+                let other = fx.workspace.paths().editor_sessions.join(OTHER_JOURNAL);
+                std::fs::write(other, b"void").unwrap();
+                let _ = recovery::remove_document_journal(&fx.workspace, "sub/b.md");
+                drop(watching);
+                let mut looked = if caller == "flush and record all" {
+                    vec!["sync file".to_string()]
+                } else {
+                    Vec::new()
+                };
+                looked.push("sync file".to_string());
+                looked.push(format!("removed {OTHER_JOURNAL}"));
+                assert_eq!(
+                    (
+                        events.lock().unwrap().clone(),
+                        pair_on_disk(&fx, PATH),
+                        owes_a_look(&session)
+                    ),
+                    (looked, left_pair(), (true, true)),
+                    "{caller}: (the syncs and removals, the pair, the look owed)"
+                );
+            }
+        }
+
+        /// A push recorded after the attach ends the owed removal: its step,
+        /// `Done`, publishes the record of the head it commits, so the slot
+        /// owes no look, the tick's record step removes no record (only the
+        /// journal the new record voids), and a load over a copy taken then
+        /// serves the acknowledged push.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_push_recorded_after_the_attach_ends_the_owed_removal() {
+            let fx = fixture(&[(PATH, "hello!")]);
+            let (handle, session) = owed(&fx).await;
+            let end = "hello!".encode_utf16().count();
+            let pushed = bounded(handle.push(
+                Ok(&fx.workspace),
+                2,
+                None,
+                vec![update("c1", json!([end, [0, "X"]]))],
+            ))
+            .await;
+            let owes = owes_a_look(&session);
+            let (watching, events) = watch_syncs_and_removals(&fx, false);
+            bounded(session.persist_pending_recovery(&fx.workspace)).await;
+            drop(watching);
+            let copy = crashed_copy(&fx);
+            let (_copied, served) = bounded(served(&copy, PATH)).await;
+            assert_eq!(
+                (
+                    pushed.is_ok(),
+                    owes,
+                    events.lock().unwrap().clone(),
+                    pair_on_disk(&fx, PATH).0.map(|(text, ..)| text),
+                    served
+                ),
+                (
+                    true,
+                    (false, false),
+                    vec!["removed v1/documents/sub/a.md.journal".to_string()],
+                    Some("hello!X".to_string()),
+                    json!("hello!X")
+                ),
+                "(the push acknowledged, the look owed after it, the tick's syncs and \
+                 removals, the record, what a load over a copy serves)"
+            );
+        }
+
+        /// A move over a pair an attach left owed settles it before it marks
+        /// the session: with the look, the sync and the removal succeeding,
+        /// the file, its folder and the root are synced before the record's
+        /// removal and the session leaves with the move; with the sync
+        /// failing, and with the file changed, the pair is retained and the
+        /// move is refused, the session unmarked.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_move_settles_an_owed_pair_before_it_marks_its_session() {
+            for arm in ["proven", "sync fails", "changed"] {
+                let fx = fixture(&[(PATH, "hello!")]);
+                let (_handle, session) = owed(&fx).await;
+                if arm == "changed" {
+                    fx.external_write(PATH, "hello?");
+                }
+                let (watching, events) = watch_syncs_and_removals(&fx, arm == "sync fails");
+                let moved = bounded(fx.registry.write_for_move(
+                    PATH,
+                    &fx.workspace,
+                    &fx.self_writes,
+                ))
+                .await;
+                drop(watching);
+                let answer = match &moved {
+                    MoveWrite::Nothing => "nothing",
+                    MoveWrite::Unwritten => "unwritten",
+                    MoveWrite::Leaving(_) => "leaving",
+                };
+                let after = (
+                    answer,
+                    events.lock().unwrap().clone(),
+                    pair_on_disk(&fx, PATH),
+                    owes_a_look(&session),
+                    state_of(&session).1,
+                );
+                drop(moved);
+                let expected = match arm {
+                    "proven" => (
+                        "leaving",
+                        synced_then_removed(),
+                        (None, false),
+                        (false, false),
+                        "removed",
+                    ),
+                    "sync fails" => (
+                        "unwritten",
+                        vec!["sync file".to_string()],
+                        left_pair(),
+                        (true, true),
+                        "clean",
+                    ),
+                    _ => (
+                        "unwritten",
+                        Vec::new(),
+                        left_pair(),
+                        (true, true),
+                        "clean, observing",
+                    ),
+                };
+                assert_eq!(
+                    after, expected,
+                    "{arm}: (the move's answer, the syncs and removals, the pair, the look \
+                     owed, the session's state)"
+                );
+            }
+        }
+
+        /// A session never recorded and clean takes no step at any record
+        /// pass: a flush and its record step, the record pass before any file
+        /// is written, a reconcile and its record step, the tick, a flush and
+        /// record of every session, a move and a close issue no removal and
+        /// sync no directory of the store. A removal issued after them is
+        /// seen.
+        #[tokio::test]
+        async fn a_clean_session_never_recorded_takes_no_step_at_any_record_pass() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, _frames) = bounded(attach(&fx, "a.md", "w1", None)).await;
+            let session = Arc::clone(handle.session());
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let reached = Arc::new(Mutex::new(Vec::new()));
+            let noting = Arc::clone(&reached);
+            let watching = stages::observe(move |at, rel, stage| {
+                if at == root.as_path() && matches!(stage, Stage::Unlink | Stage::UnlinkDirSync) {
+                    noting.lock().unwrap().push(format!("{stage:?} {rel}"));
+                }
+                Ok(())
+            });
+            assert!(bounded(flush_session(&session, &fx.workspace, &fx.self_writes)).await);
+            bounded(fx.registry.record_all(&fx.workspace)).await;
+            bounded(reconcile_session(&session, &fx.workspace)).await;
+            session.lock_state().recovery_pending = true;
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            bounded(
+                fx.registry
+                    .flush_and_record_all(Some(&fx.workspace), &fx.self_writes),
+            )
+            .await;
+            let moved = bounded(
+                fx.registry
+                    .write_for_move("a.md", &fx.workspace, &fx.self_writes),
+            )
+            .await;
+            let leaving = matches!(moved, MoveWrite::Leaving(_));
+            drop(moved);
+            drop(handle);
+            bounded(
+                fx.registry
+                    .close_all("test", Some(&fx.workspace), &fx.self_writes),
+            )
+            .await;
+            let before = reached.lock().unwrap().clone();
+            let removed = recovery::remove_document_record(&fx.workspace, "a.md");
+            drop(watching);
+            assert_eq!(
+                (
+                    leaving,
+                    before,
+                    matches!(removed, Outcome::Done(())),
+                    reached.lock().unwrap().len()
+                ),
+                (true, Vec::<String>::new(), true, 1),
+                "(the move took the session, the store's removals and syncs at its record \
+                 passes, a removal after them done, seen)"
+            );
+        }
+
+        /// A look that keeps failing is not tried at every tick: with the
+        /// file's sync failing, five ticks within the interval after the
+        /// first failed look issue that one look and one sync chain, and the
+        /// first tick past the interval one more; a close within the interval
+        /// that follows looks at once.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_failed_look_is_tried_again_by_the_tick_only_after_its_interval() {
+            let fx = fixture(&[(PATH, "hello!")]);
+            let (_handle, session) = owed(&fx).await;
+            let (looks, _looking) = at_every_look(&fx, PATH, |_| Ok(()));
+            let (watching, events) = watch_syncs_and_removals(&fx, true);
+            let tried = || (looks.load(Ordering::SeqCst), events.lock().unwrap().len());
+            for _ in 0..5 {
+                bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            }
+            let within = tried();
+            session.lock_state().owed_look.again_at = Some(Instant::now());
+            bounded(fx.registry.flush_pass(&fx.workspace, &fx.self_writes)).await;
+            let past = tried();
+            let waits = session
+                .lock_state()
+                .owed_look
+                .again_at
+                .is_some_and(|at| at > Instant::now());
+            bounded(
+                fx.registry
+                    .close_all("test", Some(&fx.workspace), &fx.self_writes),
+            )
+            .await;
+            let closed = tried();
+            drop(watching);
+            assert_eq!(
+                (within, past, waits, closed, pair_on_disk(&fx, PATH)),
+                ((1, 1), (2, 2), true, (3, 3), left_pair()),
+                "(looks and syncs after five ticks, after one past the interval, the tick \
+                 waiting again, after a close within it, the pair)"
+            );
+        }
+
+        /// While the state says an intent is outstanding, the owed removal is
+        /// not taken: nothing is looked at, nothing observed, nothing removed.
+        /// No path of the server builds that state over a slot that owes a
+        /// look (an intent `Done` ends the look owed); the test builds it by
+        /// hand.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn an_owed_removal_is_not_taken_while_an_intent_is_outstanding() {
+            let fx = fixture(&[(PATH, "hello!")]);
+            let (_handle, session) = owed(&fx).await;
+            session.lock_state().intent_outstanding = true;
+            let (looks, _looking) = at_every_look(&fx, PATH, |_| Ok(()));
+            let (watching, events) = watch_syncs_and_removals(&fx, false);
+            let io = bounded(session.lock_io()).await;
+            let settled = bounded(session.settle_owed_removal(&fx.workspace, &io)).await;
+            drop(io);
+            drop(watching);
+            assert_eq!(
+                (
+                    settled,
+                    looks.load(Ordering::SeqCst),
+                    events.lock().unwrap().clone(),
+                    state_of(&session),
+                    pair_on_disk(&fx, PATH)
+                ),
+                (
+                    OwedRemoval::NotOwed,
+                    0,
+                    Vec::<String>::new(),
+                    ("hello!".to_string(), "clean"),
+                    left_pair()
+                ),
+                "(the answer, the looks, the syncs and removals, the session, the pair)"
             );
         }
     }
@@ -29345,6 +30315,9 @@ mod tests {
                         flush_session(&session, &fx.workspace, &fx.self_writes).await,
                         "fixture: the flush wrote the file"
                     );
+                    // A slot taken as unsettled, as a step not known leaves
+                    // it: a clean session over an absent slot takes no step.
+                    session.test_mark_record_pending();
                     let (once, fired) = failing(fx, Stage::UnlinkDirSync, "v1/documents", false);
                     let _ = session.persist_record(&fx.workspace).await;
                     drop(once);
