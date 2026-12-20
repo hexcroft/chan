@@ -6092,6 +6092,17 @@ impl DocSession {
     /// commits all the same.
     ///
     /// A reload asked while a flush's intent is outstanding settles it first,
+    /// under the same hold of `io_lock` and before it reads the file
+    /// ([`settle_for_reload`]): a published intent's settlement runs again;
+    /// a maybe-published one is looked at and classed as the pass does. Over
+    /// its own bytes the intent is published again (its self-write
+    /// reservation taken from `self_writes`) and the reload goes on; over
+    /// what it was captured over nothing of chan's reached the name, so no
+    /// writer call is made, the reload takes the file as it finds it, and
+    /// the slot forgets the intent under the guard that commits the reload;
+    /// over anything else the reconcile decides. While an intent is still
+    /// outstanding, or with no look, the reload is refused as a failed flush
+    /// is, its pair and intent kept.
     ///
     /// A file whose text the session does not admit under the write budget
     /// the file's size leaves ([`admitted_within`]) refuses the reload with
@@ -6154,15 +6165,20 @@ impl DocSession {
         // intent: a reload with none takes the slot after its read and its
         // decision, so it waits behind a push's step only to commit.
         let intent = self.lock_state().intent_outstanding;
+        let mut superseding = None;
         if intent {
             let settled;
-            (settled, io) = settle_first(self, workspace, self_writes, io).await;
-            if settled == Settle::Outstanding {
-                tracing::warn!(
-                    path = %self.path,
-                    "a reload met a flush's intent it could not settle; the reload is refused"
-                );
-                return (Resolution::Failed, io);
+            (settled, io) = settle_for_reload(self, workspace, self_writes, io).await;
+            match settled {
+                ReloadSettle::Gone => {}
+                ReloadSettle::DiskSide(intent) => superseding = Some(intent),
+                ReloadSettle::Outstanding => {
+                    tracing::warn!(
+                        path = %self.path,
+                        "a reload met a flush's intent it could not settle; the reload is refused"
+                    );
+                    return (Resolution::Failed, io);
+                }
             }
         }
         let ws = Arc::clone(workspace);
@@ -6187,7 +6203,10 @@ impl DocSession {
                     // nothing safe to adopt.
                     return (Resolution::Failed, io);
                 }
-                return (self.reload_gone(workspace, editors, chosen).await, io);
+                let gone = self
+                    .reload_gone(workspace, editors, chosen, superseding.as_ref())
+                    .await;
+                return (gone, io);
             }
         };
         let disk_verbatim = !disk_text.contains('\r');
@@ -6317,6 +6336,11 @@ impl DocSession {
             }
             self.commit_reload_locked(&mut st, disk_text, &disk_stat, disk_verbatim, changes);
             st.recovery_pending = false;
+            // An intent whose file held what it was captured over goes with
+            // the reload's commit, under the guard that took its step.
+            if let Some(superseded) = &superseding {
+                held.slot.supersede(superseded);
+            }
         }
         if let StepEnd::Unknown(error) = &end {
             tracing::warn!(
@@ -6332,12 +6356,14 @@ impl DocSession {
     /// A reload over a file that is gone: the session turns removed, with no
     /// conflict and no record. The invalidation needs no read of the file.
     /// Decided before the slot and again under it, then the invalidation,
-    /// then the commit, as [`Self::reload_from_disk`] says.
+    /// then the commit, as [`Self::reload_from_disk`] says. A maybe-published
+    /// intent captured over absence (`superseding`) goes with the commit.
     async fn reload_gone(
         self: &Arc<Self>,
         workspace: &Arc<Workspace>,
         editors: &Freezes,
         chosen: &ChosenOver,
+        superseding: Option<&journal::Intent>,
     ) -> Resolution {
         if let Some(refused) = self.reload_refusal(&self.lock_state(), editors, chosen) {
             return refused;
@@ -6396,6 +6422,9 @@ impl DocSession {
             }
             st.fan(&serialize(&ServerFrame::Removed));
             st.recovery_pending = false;
+            if let Some(superseded) = superseding {
+                held.slot.supersede(superseded);
+            }
         }
         self.finish_held(held, workspace).await;
         Resolution::Resolved
@@ -9937,6 +9966,64 @@ async fn republish(
         }
     }
     io
+}
+
+/// What a reload's first step left of the intent its session's slot held
+/// ([`settle_for_reload`]).
+#[derive(Debug, PartialEq, Eq)]
+enum ReloadSettle {
+    /// None stands: the reload goes on.
+    Gone,
+    /// One still stands: the reload is refused.
+    Outstanding,
+    /// A maybe-published intent over a file that holds what it was captured
+    /// over: nothing of chan's reached the name, nothing was written, and the
+    /// reload goes on and supersedes it with its commit.
+    DiskSide(journal::Intent),
+}
+
+/// A reload's first step, under `io`: settle the intent `session`'s slot
+/// holds as a flush's first step does ([`settle_first`]), except over the
+/// disk side. A maybe-published intent is looked at and classed
+/// ([`looked_and_classed`]): over its own bytes they are published again
+/// ([`republish`]); over what it was captured over no writer call is made and
+/// the intent is answered for the reload's commit to supersede, since the
+/// reload holds the io lock, so no attempt is in flight, and the look read
+/// the name's raw bytes; over anything else the reconcile decides
+/// ([`reconcile_under_intent`]); with no look it stands.
+async fn settle_for_reload(
+    session: &Arc<DocSession>,
+    workspace: &Arc<Workspace>,
+    self_writes: &SelfWrites,
+    io: IoGuard,
+) -> (ReloadSettle, IoGuard) {
+    let left = |settled| match settled {
+        Settle::Gone => ReloadSettle::Gone,
+        Settle::Outstanding => ReloadSettle::Outstanding,
+    };
+    let Some(standing) = standing_intent(session).await else {
+        let (settled, io) = settle_first(session, workspace, self_writes, io).await;
+        return (left(settled), io);
+    };
+    let Some(classed) = looked_and_classed(session, workspace, standing).await else {
+        return (ReloadSettle::Outstanding, io);
+    };
+    let Classed {
+        standing,
+        look,
+        class,
+        over,
+    } = classed;
+    let io = match (class, over) {
+        (None, _) => return (ReloadSettle::Outstanding, io),
+        (Some(FileClass::DiskSide), _) => return (ReloadSettle::DiskSide(standing.intent), io),
+        (Some(FileClass::Target), Some(over)) => {
+            drop(look);
+            republish(session, workspace, self_writes, standing, over, io).await
+        }
+        (Some(_), _) => reconcile_under_intent(session, workspace, standing, Some(look), io).await,
+    };
+    (left(intent_left(session).await), io)
 }
 
 /// The flusher pass's settle of the intent `session`'s slot holds, under its
@@ -25417,13 +25504,11 @@ mod tests {
         /// own bytes (a flush whose writer answered `Unknown`) changes
         /// nothing: no adoption, the session unwritten and its pair kept, the
         /// intent in the slot, the file untouched. A reload asked over the
-        /// file the intent was captured over settles the intent first: it
-        /// publishes the intent's bytes again, which leaves the session clean
-        /// over them and its pair gone, and then takes the file, which holds
-        /// those bytes.
+        /// file the intent was captured over settles the intent first, with
+        /// no writer call: it takes the file, untouched, and its commit takes
+        /// the intent and the pair with it.
         #[tokio::test]
-        async fn an_adoption_and_a_reload_over_a_maybe_published_intent_keep_it_and_write_nothing()
-        {
+        async fn a_reconcile_over_an_intents_bytes_changes_nothing_and_a_reload_settles_it_first() {
             for site in ["adoption", "reload"] {
                 let fx = fixture(&[("a.md", "hello")]);
                 let (_handle, session) = over_a_pair(&fx, "a.md").await;
@@ -25455,14 +25540,15 @@ mod tests {
                     ),
                     (
                         (!adoption).then_some(Resolution::Resolved),
-                        (
-                            "hello!".to_string(),
-                            if adoption { "dirty" } else { "clean" }
-                        ),
+                        if adoption {
+                            ("hello!".to_string(), "dirty")
+                        } else {
+                            ("hello".to_string(), "clean")
+                        },
                         adoption,
                         held,
-                        adoption,
-                        "hello!".to_string()
+                        true,
+                        if adoption { "hello!" } else { "hello" }.to_string()
                     ),
                     "{site}: (the reload, the session, the record kept, the slot's intent \
                      and the state's mark, the file and its time unchanged, the file's text)"
@@ -31304,6 +31390,51 @@ mod tests {
             }
         }
 
+        /// A reload asked while a flush's intent may have been published,
+        /// its file still what the intent was captured over, settles it
+        /// before it reads the file with no writer call, so a seam that would
+        /// refuse a republication is never reached: the reload takes the file,
+        /// and its commit leaves no intent in the slot or the store.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_settles_a_maybe_published_intent_before_it_reads() {
+            for (name, refused) in [("reload-publishes.md", false), ("reload-refused.md", true)] {
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, session, seam) = unknown_before_the_name(&fx, name).await;
+                let second = refused.then(|| WriterSeam::new(&fx, name, At::TempSync, false));
+                let reloaded = bounded(session.reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED,
+                ))
+                .await;
+                let expected = (
+                    Resolution::Resolved,
+                    ("hello".to_string(), false),
+                    "hello".to_string(),
+                    None,
+                    None,
+                    1,
+                );
+                assert_eq!(
+                    (
+                        (
+                            reloaded,
+                            state_of(&session),
+                            file_of(&fx, name),
+                            intent_in_store(&fx, name),
+                            note(&session),
+                            seam.publishes()
+                        ),
+                        second.as_ref().map_or(0, |second| second.fired())
+                    ),
+                    (expected, 0),
+                    "{name}: ((the reload, (text, unwritten), file, intent in the store, note, \
+                     publications), the refusing seam fired)"
+                );
+            }
+        }
+
         /// A session a close took, its intent maybe published: the pass's
         /// settle writes nothing to its file and the intent stands; the same
         /// settle of a session still open publishes the intent's bytes again.
@@ -31613,6 +31744,109 @@ mod tests {
                 "(an absence pending once the file is back, then once it is gone again, the \\
                  conflict, note)"
             );
+        }
+
+        /// A reload over a flush's intent whose answer was not known, the file
+        /// still the baseline the intent was captured over: nothing of chan's
+        /// reached the name, so the reload issues no writer call, takes the
+        /// file, and its commit supersedes the intent: the slot holds none,
+        /// the pair is gone, and passes after it publish nothing. With no
+        /// look, and with the reload's own step not done, it is refused and
+        /// nothing changes. (Over the target, and over a target whose
+        /// republication fails, see the test after this one.)
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_over_the_disk_side_takes_the_file_and_publishes_nothing() {
+            for row in ["disk side", "no look", "step not done"] {
+                let name: &'static str = match row {
+                    "disk side" => "reload-disk-side.md",
+                    "no look" => "reload-no-look.md",
+                    _ => "reload-step-not-done.md",
+                };
+                let fx = fixture(&[(name, "hello")]);
+                let (_handle, session, seam) = unknown_before_the_name(&fx, name).await;
+                let at = fx.workspace.root().join(name);
+                let ran = Arc::new(AtomicBool::new(false));
+                let _hook = (row == "no look").then(|| {
+                    let (ran, file) = (Arc::clone(&ran), at.clone());
+                    chan_workspace::look_hooks::before_second_stat(&at, move || {
+                        ran.store(true, Ordering::SeqCst);
+                        let open = std::fs::OpenOptions::new().write(true).open(&file)?;
+                        let later = open.metadata()?.modified()? + Duration::from_secs(5);
+                        open.set_times(std::fs::FileTimes::new().set_modified(later))
+                    })
+                });
+                let failing = (row == "step not done").then(|| {
+                    super::pair_load::fail_stage(
+                        &fx,
+                        chan_workspace::sidecar_store::stages::Stage::Unlink,
+                        super::flush_intent::store_name(name, "json"),
+                    )
+                });
+                let reloaded = bounded(session.reload_from_disk(
+                    &fx.workspace,
+                    &fx.self_writes,
+                    &Freezes::default(),
+                    &ChosenOver::UNNAMED,
+                ))
+                .await;
+                let fired = failing
+                    .as_ref()
+                    .map_or(0, |(_, fired)| fired.load(Ordering::SeqCst));
+                drop(failing);
+                let reload = (
+                    reloaded,
+                    state_of(&session),
+                    note(&session),
+                    file_of(&fx, name),
+                    seam.publishes(),
+                );
+                if row != "disk side" {
+                    assert_eq!(
+                        (
+                            reload,
+                            intent_in_store(&fx, name),
+                            ran.load(Ordering::SeqCst) || fired > 0
+                        ),
+                        (
+                            (
+                                Resolution::Failed,
+                                ("helloX".to_string(), true),
+                                Some(IntentNote::MaybePublished),
+                                "hello".to_string(),
+                                1
+                            ),
+                            Some(journal::Intent::of(1, "helloX")),
+                            true
+                        ),
+                        "{row}: ((the reload, (text, unwritten), note, file, publication calls), \
+                         intent in the store, the fault was met)"
+                    );
+                    continue;
+                }
+                for _ in 0..3 {
+                    pass(&fx).await;
+                }
+                assert_eq!(
+                    (
+                        reload,
+                        record_in_store(&fx, name),
+                        (note(&session), file_of(&fx, name), seam.publishes())
+                    ),
+                    (
+                        (
+                            Resolution::Resolved,
+                            ("hello".to_string(), false),
+                            None,
+                            "hello".to_string(),
+                            1
+                        ),
+                        None,
+                        (None, "hello".to_string(), 1)
+                    ),
+                    "{row}: ((the reload, (text, unwritten), note, file, publication calls), the \
+                     record, after three passes (note, file, publication calls))"
+                );
+            }
         }
 
         /// A reload over a flush's intent that may have been published, with
