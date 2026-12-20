@@ -6,13 +6,20 @@
 // runs its own write and settles on it, and a failure of the closed life's
 // save is not said on the new tab's save line, whichever way the save was
 // asked for. Each page here is a fresh load (`recoveryHarness`).
+//
+// What asked for the save goes on only for the life it asked for: a pane's
+// close consent, a save that reports whether the tab is saved and the close
+// that follows a move to another window do nothing to a tab opened under the
+// id while the save ran. An Overwrite's choice ends at the answer to the
+// write made under it, also where the tab closed while that write was out,
+// so the tab opened under the id since names its own base at its next save.
 
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { deferred } from "../__tests__/closePreflightHost";
 import { FakeLockManager } from "../__tests__/fakeLocks";
 import { closePages, openPage, type Page } from "../__tests__/recoveryHarness";
-import type { FileTab, LiveSessionKind } from "./tabs.svelte";
+import type { FileTab, LeafNode, LiveSessionKind } from "./tabs.svelte";
 
 type ClientModule = typeof import("../api/client");
 type NotifyModule = typeof import("./notify.svelte");
@@ -347,5 +354,149 @@ describe("the failure of a save of a life that closed", () => {
     await asking;
 
     expect(tab(b).saveError).toBe("the save request failed (disk full)");
+  });
+});
+
+describe("what asked for a save, once a tab opened under the id while the save ran", () => {
+  /// Put another tab under the id of `t1`, clean on the saved text: another
+  /// life, as a peer's layout or a close and a reopen leave one.
+  function openAnotherUnderTheId(b: Booted): FileTab {
+    const pane = b.p.tabs.layout.nodes[PANE] as LeafNode;
+    pane.tabs = [b.p.harness.fileTab({ id: "t1", path: "notes/a.md", mode: "source", content: SAVED, saved: SAVED, savedMtimeNs: "100" })];
+    b.p.flush();
+    return tab(b);
+  }
+
+  /// A page whose notices are read, with the write of `t1`'s save held.
+  async function saving(): Promise<{ b: Booted; write: ReturnType<typeof deferred<WriteAnswer>>; writes: ReturnType<typeof vi.spyOn>; notices: string[] }> {
+    const b = await boot();
+    const notices: string[] = [];
+    ((await import("./notify.svelte")) as NotifyModule).setNotifyHandler((message) => notices.push(message));
+    const write = deferred<WriteAnswer>();
+    const writes = vi.spyOn(b.api, "write").mockImplementation(() => write.promise);
+    return { b, write, writes, notices };
+  }
+
+  test("a pane's close consent is not given, and says the tab was opened again", async () => {
+    const { b, write, writes, notices } = await saving();
+    const consent = b.p.tabs.confirmPaneClose(PANE);
+    await vi.waitFor(() => expect(writes).toHaveBeenCalled());
+    const other = openAnotherUnderTheId(b);
+    write.resolve(WRITTEN);
+
+    expect({ given: await consent, stays: tab(b).tabLifetimeId === other.tabLifetimeId, said: notices.at(-1) }).toEqual({
+      given: false,
+      stays: true,
+      said: "a.md was closed and opened again while it was saved. Close again to decide about it.",
+    });
+  });
+
+  test("a pane's close consent is given once the tab that was saved closed: nothing of it is left to ask of", async () => {
+    const { b, write, writes } = await saving();
+    const consent = b.p.tabs.confirmPaneClose(PANE);
+    await vi.waitFor(() => expect(writes).toHaveBeenCalled());
+    await b.p.tabs.closeTab(PANE, "t1", { force: true });
+    write.resolve(WRITTEN);
+
+    expect(await consent).toBe(true);
+  });
+
+  test("a save that reports whether the tab is saved answers that it is not", async () => {
+    const { b, write, writes, notices } = await saving();
+    const asked = b.p.tabs.saveTabEdits(tab(b));
+    await vi.waitFor(() => expect(writes).toHaveBeenCalled());
+    openAnotherUnderTheId(b);
+    write.resolve(WRITTEN);
+
+    expect({ saved: await asked, said: notices.at(-1) }).toEqual({
+      saved: false,
+      said: "a.md was not saved because the tab closed while its save ran.",
+    });
+  });
+
+  test("a save that reports whether the tab is saved answers that it is, for the tab it was asked for", async () => {
+    const { b, write, writes } = await saving();
+    const asked = b.p.tabs.saveTabEdits(tab(b));
+    await vi.waitFor(() => expect(writes).toHaveBeenCalled());
+    write.resolve(WRITTEN);
+
+    expect({ saved: await asked, text: tab(b).saved }).toEqual({ saved: true, text: TYPED });
+  });
+
+  test("the close that follows a move to another window leaves the tab opened under the id where it is", async () => {
+    const { b, write, writes } = await saving();
+    const moved = b.p.tabs.closeFileTabAfterMove(PANE, "t1");
+    await vi.waitFor(() => expect(writes).toHaveBeenCalled());
+    const other = openAnotherUnderTheId(b);
+    write.resolve(WRITTEN);
+    await moved;
+
+    expect(b.p.harness.readTab("t1")?.tabLifetimeId ?? null).toBe(other.tabLifetimeId);
+  });
+
+  test("the close that follows a move to another window closes the tab that was saved", async () => {
+    const { b, write, writes } = await saving();
+    const moved = b.p.tabs.closeFileTabAfterMove(PANE, "t1");
+    await vi.waitFor(() => expect(writes).toHaveBeenCalled());
+    write.resolve(WRITTEN);
+    await moved;
+
+    expect(b.p.harness.readTab("t1")).toBeUndefined();
+  });
+});
+
+describe("an Overwrite's choice whose write is answered after its tab closed", () => {
+  /// `t1` refused by the file, Overwrite chosen, its write held, and the
+  /// tab closed and reopened under its id while that write is out.
+  async function chosenThenReopened(): Promise<{ b: Booted; write: ReturnType<typeof deferred<WriteAnswer>>; writes: ReturnType<typeof vi.spyOn> }> {
+    const b = await boot();
+    const writes = vi.spyOn(b.api, "write").mockRejectedValueOnce(
+      new b.errors.ApiError(409, "conflict", { code: "write_conflict", current_mtime: 5, current_mtime_ns: "500" }),
+    );
+    await b.p.tabs.saveTab(tab(b));
+    expect(b.p.tabs.conflictDialog.open).toBe(true);
+    const write = deferred<WriteAnswer>();
+    writes.mockImplementationOnce(() => write.promise);
+    const overwriting = b.p.tabs.overwriteConflictedTab();
+    await vi.waitFor(() => expect(writes).toHaveBeenCalledTimes(2));
+    await closeAndReopen(b);
+    void overwriting;
+    return { b, write, writes };
+  }
+
+  /// What the last write named of the file's text: the text it is based on,
+  /// or null for a write made under an Overwrite's choice, which names none.
+  function namedBase(writes: ReturnType<typeof vi.spyOn>): unknown {
+    return (writes.mock.calls.at(-1) as unknown[])[5] ?? null;
+  }
+
+  test("taken: the tab reopened under the id names its own base at its next save", async () => {
+    const { b, write, writes } = await chosenThenReopened();
+    write.resolve(WRITTEN);
+    await turns();
+    writes.mockResolvedValue(WRITTEN);
+    await b.p.tabs.saveTab(tab(b));
+
+    expect({ writes: writes.mock.calls.length, base: namedBase(writes) }).toEqual({ writes: 3, base: SAVED });
+  });
+
+  test("refused as a conflict: the tab reopened under the id names its own base at its next save", async () => {
+    const { b, write, writes } = await chosenThenReopened();
+    write.reject(new b.errors.ApiError(409, "conflict", { code: "write_conflict", current_mtime: 6, current_mtime_ns: "600" }));
+    await turns();
+    writes.mockResolvedValue(WRITTEN);
+    await b.p.tabs.saveTab(tab(b));
+
+    expect({ writes: writes.mock.calls.length, base: namedBase(writes) }).toEqual({ writes: 3, base: SAVED });
+  });
+
+  test("unanswered: the tab reopened under the id still writes under the choice", async () => {
+    const { b, write, writes } = await chosenThenReopened();
+    writes.mockResolvedValue(WRITTEN);
+    await b.p.tabs.saveTab(tab(b));
+    write.reject(new Error("network"));
+    await turns();
+
+    expect({ writes: writes.mock.calls.length, base: namedBase(writes) }).toEqual({ writes: 3, base: null });
   });
 });

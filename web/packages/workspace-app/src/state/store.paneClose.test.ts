@@ -12,18 +12,19 @@
 import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
-import { deferred } from "../__tests__/closePreflightHost";
+import { deferred, fakeHost } from "../__tests__/closePreflightHost";
 import { fileTab, readTab, resetLayout, terminalTab } from "../__tests__/tabs";
 import { api, sessionWindowId } from "../api/client";
 import { confirmState, resolveConfirm } from "./confirm.svelte";
-import { resetClosePreflightForTests, startClosePreflight } from "./closePreflight.svelte";
+import { closeDocumentId, resetClosePreflightForTests, startClosePreflight } from "./closePreflight.svelte";
 import { installRecoveryCopies, storeCopyNow } from "./recoveryCopies.svelte";
-import { onWatchEvent } from "./store.svelte";
+import { applyPaneExec, onWatchEvent } from "./store.svelte";
 import {
   closeTab,
   layout,
   registerPendingEditFlush,
   registerTerminalCloseSink,
+  saveTab,
   setTabContentByPerson,
   type LeafNode,
   type Tab,
@@ -266,5 +267,177 @@ describe("a forced close", () => {
       open: false,
       after: kept,
     });
+  });
+});
+
+describe("a forced close whose target changed while it waited", () => {
+  /// The registry and the controller started, as the app root starts them.
+  function started(): void {
+    const known = workspace.info;
+    workspace.info = { root: "/w", label: "w" } as never;
+    stops.push(() => (workspace.info = known));
+    stops.push(installRecoveryCopies(window));
+    startClosePreflight();
+  }
+
+  test("a tab typed into while the close waits on a shell stays, blocked as changed, and the shell is reported closed", async () => {
+    started();
+    panes([terminalTab({ id: "sh", title: "build" }), file("t1", "notes/a.md")]);
+    // The editor never gives up its input, so the close cannot freeze it.
+    editor("t1", { send: () => {}, hold: () => true });
+    const sink = deferred<boolean>();
+    const sinking = vi.fn(() => sink.promise);
+    stops.push(registerTerminalCloseSink("sh", sinking));
+    exec({ kind: "close_pane", pane_id: "pane-0", force: true });
+    await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
+    const typed = setTabContentByPerson(readTab("t1")!, "typed meanwhile\n");
+    sink.resolve(true);
+    const answer = await reply();
+
+    expect({ typed, answer, text: readTab("t1")?.content ?? null }).toEqual({
+      typed: "applied",
+      answer: {
+        ok: false,
+        summary: "closed 1 tab(s); blocked 1 tab(s); recovery copy not kept for a.md (input)",
+        blocked: [{ tab: "a.md", reason: "changed during close" }],
+        closed: ["build"],
+      },
+      text: "typed meanwhile\n",
+    });
+  });
+
+  test("a tab nobody touched while the close waits on a shell closes, its unread input said as a copy not kept", async () => {
+    started();
+    panes([terminalTab({ id: "sh", title: "build" }), file("t1", "notes/a.md")]);
+    editor("t1", { send: () => {}, hold: () => true });
+    const sink = deferred<boolean>();
+    const sinking = vi.fn(() => sink.promise);
+    stops.push(registerTerminalCloseSink("sh", sinking));
+    exec({ kind: "close_pane", pane_id: "pane-0", force: true });
+    await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
+    sink.resolve(true);
+    const answer = await reply();
+
+    expect({ answer, open: readTab("t1") !== undefined }).toEqual({
+      answer: { ok: true, summary: "closed pane pane-0; recovery copy not kept for a.md (input)", blocked: [] },
+      open: false,
+    });
+  });
+
+  test("a tab opened again under its id while the close waits on a shell stays, blocked as changed", async () => {
+    panes([terminalTab({ id: "sh", title: "build" }), file("t1", "notes/a.md")]);
+    const sink = deferred<boolean>();
+    const sinking = vi.fn(() => sink.promise);
+    stops.push(registerTerminalCloseSink("sh", sinking));
+    exec({ kind: "close_pane", pane_id: "pane-0", force: true });
+    await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
+    const pane = layout.nodes["pane-0"] as LeafNode;
+    const other = file("t1", "notes/a.md");
+    pane.tabs = pane.tabs.map((t) => (t.id === "t1" ? other : t));
+    sink.resolve(true);
+    const answer = await reply();
+
+    expect({ answer, stays: readTab("t1")?.tabLifetimeId === other.tabLifetimeId }).toEqual({
+      answer: {
+        ok: false,
+        summary: "closed 1 tab(s); blocked 1 tab(s)",
+        blocked: [{ tab: "a.md", reason: "changed during close" }],
+        closed: ["build"],
+      },
+      stays: true,
+    });
+  });
+
+  test("a close the host's own close took the page from closes nothing more, and the shell that closed is reported closed", async () => {
+    const host = fakeHost();
+    stops.push(() => host.remove());
+    started();
+    panes([terminalTab({ id: "sh", title: "build" }), file("t1", "notes/a.md")]);
+    // The editor never gives up its input, so the close cannot freeze the tab
+    // and still gives way to a close the host asks for.
+    editor("t1", { send: () => {}, hold: () => true });
+    const sink = deferred<boolean>();
+    const sinking = vi.fn(() => sink.promise);
+    stops.push(registerTerminalCloseSink("sh", sinking));
+    exec({ kind: "close_pane", pane_id: "pane-0", force: true });
+    await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
+    host.request({ requestId: "quit-1", documentId: closeDocumentId(), action: "quit", mode: "report_only", drainMs: 2000, activeTransfer: "none" });
+    sink.resolve(true);
+    const answer = await reply();
+
+    expect({ answer, open: readTab("t1") !== undefined }).toEqual({
+      answer: {
+        ok: false,
+        summary: "closed 1 tab(s); blocked 1 tab(s); recovery copy not kept for a.md (input)",
+        blocked: [{ tab: "a.md", reason: "changed during close" }],
+        closed: ["build"],
+      },
+      open: true,
+    });
+  });
+
+  test("a shell started under the id of one the close ended stays, and the reply says the tab changed", async () => {
+    panes([terminalTab({ id: "a", title: "sh-a", terminalSessionId: "s-a" }), terminalTab({ id: "b", title: "sh-b", terminalSessionId: "s-b" })]);
+    const second = deferred<boolean>();
+    const sinkB = vi.fn(() => second.promise);
+    stops.push(registerTerminalCloseSink("a", async () => true));
+    stops.push(registerTerminalCloseSink("b", sinkB));
+    exec({ kind: "close_pane", pane_id: "pane-0", force: true });
+    await vi.waitFor(() => expect(sinkB).toHaveBeenCalled());
+    const pane = layout.nodes["pane-0"] as LeafNode;
+    (pane.tabs[0] as { terminalSessionId?: string }).terminalSessionId = "s-new";
+    second.resolve(true);
+    const answer = await reply();
+
+    expect({ answer, open: (layout.nodes["pane-0"] as LeafNode).tabs.map((t) => t.id) }).toEqual({
+      answer: {
+        ok: false,
+        summary: "closed 2 tab(s); blocked 1 tab(s)",
+        blocked: [{ tab: "sh-a", reason: "changed during close" }],
+        closed: ["sh-a", "sh-b"],
+      },
+      open: ["a"],
+    });
+  });
+});
+
+describe("the drain's budget of a close the page took before it ran", () => {
+  test("a close taken 1,500 ms ago stops waiting on a running save 500 ms after it starts", async () => {
+    vi.useFakeTimers();
+    panes([file("t1", "notes/a.md", { content: "typed\n", saved: "saved\n", savedMtimeNs: "100" })]);
+    const write = deferred<Awaited<ReturnType<typeof api.write>>>();
+    vi.spyOn(api, "write").mockImplementation(() => write.promise);
+    const saving = saveTab(readTab("t1")!);
+    let answer: Reply | null = null;
+    void applyPaneExec({ kind: "close_tab", pane_id: "pane-0", tab_id: "t1" } as never, undefined, Date.now() - 1_500).then((r) => (answer = r as Reply));
+    await vi.advanceTimersByTimeAsync(499);
+    const early = answer;
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(0);
+    write.resolve({ mtime: 200, mtime_ns: "200000000000" });
+    await saving;
+
+    expect({ early, answer }).toEqual({
+      early: null,
+      answer: { ok: false, summary: "blocked 1 tab", blocked: [{ tab: "a.md", reason: "unsaved changes" }] },
+    });
+  });
+
+  test("a close taken now waits on a running save its whole 2,000 ms", async () => {
+    vi.useFakeTimers();
+    panes([file("t1", "notes/a.md", { content: "typed\n", saved: "saved\n", savedMtimeNs: "100" })]);
+    const write = deferred<Awaited<ReturnType<typeof api.write>>>();
+    vi.spyOn(api, "write").mockImplementation(() => write.promise);
+    const saving = saveTab(readTab("t1")!);
+    let answer: Reply | null = null;
+    void applyPaneExec({ kind: "close_tab", pane_id: "pane-0", tab_id: "t1" } as never).then((r) => (answer = r as Reply));
+    await vi.advanceTimersByTimeAsync(1_999);
+    const early = answer;
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(0);
+    write.resolve({ mtime: 200, mtime_ns: "200000000000" });
+    await saving;
+
+    expect({ early, answered: answer !== null }).toEqual({ early: null, answered: true });
   });
 });

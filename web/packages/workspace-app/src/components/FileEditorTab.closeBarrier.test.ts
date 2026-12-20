@@ -7,6 +7,8 @@
 // pane's tab writable. A drawing whose held change could not be counted
 // reports its hold as uncaptured, so a close's capture check stops before it
 // freezes anything, whether or not the drawing's copy was already kept.
+// A text editor a close holds frozen is not read: input it has not read stays
+// with it and counts as not read, at a recovery flush and at a send.
 
 import { EditorView } from "@codemirror/view";
 import { mount, tick, unmount } from "svelte";
@@ -53,9 +55,9 @@ import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import { trackTimers, type TimerTrack } from "../demo/timers";
 import { closeBarrierOp, lowerCloseBarrier, raiseCloseBarrier } from "../state/closeBarrier.svelte";
 import { bufferKey } from "../state/editorBuffer";
-import { copyStatus, storeCopyNow } from "../state/recoveryCopies.svelte";
+import { copyStatus, flushEditsToRecovery, inputUncaptured, storeCopyNow } from "../state/recoveryCopies.svelte";
 import { refreshWorkspace } from "../state/store.svelte";
-import { clearRecentlyClosedTabsForTest, holdTabEdits, layout, type FileTab, type LeafNode } from "../state/tabs.svelte";
+import { clearRecentlyClosedTabsForTest, holdTabEdits, layout, sendTabEdits, type FileTab, type LeafNode } from "../state/tabs.svelte";
 import { installEditorDom } from "../__tests__/wysiwyg";
 
 installEditorDom();
@@ -148,6 +150,17 @@ function typeAtEnd(view: EditorView, text: string): void {
 const freeze = (opId: string, lifetimes: string[], panes: string[] = []) =>
   raiseCloseBarrier(opId, { kind: "targets", lifetimes: new Set(lifetimes), panes: new Set(panes) });
 
+/// Writes into the editor's content behind CodeMirror's back, as input it
+/// has not read yet: its observer holds the change undelivered.
+function typeIntoDom(view: EditorView, text: string): void {
+  const line = view.contentDOM.querySelector(".cm-line");
+  if (!line) throw new Error("no line in the content DOM");
+  line.append(document.createTextNode(text));
+}
+
+/// What the editor's first line shows.
+const shownLine = (view: EditorView) => view.contentDOM.querySelector(".cm-line")?.textContent ?? null;
+
 describe.each(["source", "wysiwyg"] as const)("a %s tab", (mode) => {
   test("reads as read only while a close holds it frozen, and as writable once the close lets it go", async () => {
     const [{ tab, target }] = await host(fileTab({ id: "frozen-tab", path: PATH, mode, content: "hello", saved: "hello" }));
@@ -187,6 +200,56 @@ describe.each(["source", "wysiwyg"] as const)("a %s tab", (mode) => {
       staying: "other?",
       stayingWritable: true,
     });
+  });
+});
+
+describe.each(["source", "wysiwyg"] as const)("a %s tab's input its editor has not read, while a close holds the tab frozen", (mode) => {
+  test("is not read by a recovery flush: it stays in the editor, the tab's text is as it was, and it counts as not read", async () => {
+    stopRecovery = installRecovery();
+    const [{ tab, target }] = await host(fileTab({ id: "unread-tab", path: PATH, mode, content: "hello", saved: "hello" }));
+    const view = editorView(target);
+    freeze("op-1", [tab.tabLifetimeId]);
+    await settle(1);
+    typeIntoDom(view, "X");
+    flushEditsToRecovery();
+
+    expect({ notRead: inputUncaptured(tab.tabLifetimeId), shown: shownLine(view), text: tab.content, doc: view.state.doc.toString() }).toEqual({
+      notRead: true,
+      shown: "helloX",
+      text: "hello",
+      doc: "hello",
+    });
+  });
+
+  test("is answered as not read by the tab's hold, which reads nothing", async () => {
+    const [{ tab, target }] = await host(fileTab({ id: "unread-tab", path: PATH, mode, content: "hello", saved: "hello" }));
+    const view = editorView(target);
+    freeze("op-1", [tab.tabLifetimeId]);
+    await settle(1);
+    typeIntoDom(view, "X");
+
+    expect({ notRead: holdTabEdits(tab.id), shown: shownLine(view), text: tab.content }).toEqual({ notRead: true, shown: "helloX", text: "hello" });
+  });
+
+  test("is not read by a send either", async () => {
+    const [{ tab, target }] = await host(fileTab({ id: "unread-tab", path: PATH, mode, content: "hello", saved: "hello" }));
+    const view = editorView(target);
+    freeze("op-1", [tab.tabLifetimeId]);
+    await settle(1);
+    typeIntoDom(view, "X");
+    sendTabEdits(tab.id);
+
+    expect({ shown: shownLine(view), text: tab.content }).toEqual({ shown: "helloX", text: "hello" });
+  });
+
+  test("is read into the tab by its hold when no close holds the tab", async () => {
+    const [{ tab, target }] = await host(fileTab({ id: "unread-tab", path: PATH, mode, content: "hello", saved: "hello" }));
+    const view = editorView(target);
+    typeIntoDom(view, "X");
+    const notRead = holdTabEdits(tab.id);
+    await settle(1);
+
+    expect({ notRead, text: tab.content }).toEqual({ notRead: false, text: "helloX" });
   });
 });
 

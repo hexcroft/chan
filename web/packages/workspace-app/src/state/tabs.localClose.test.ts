@@ -546,3 +546,191 @@ function fileTabOf(id: string, path: string, content: string, saved = SAVED, mor
 function terminalOf(id: string, title = "Terminal"): Tab {
   return { kind: "terminal", id, title, createdAt: 1, broadcastEnabled: false, broadcastTargetIds: [] };
 }
+
+describe("a pane's close whose tab is another by the time it is answered", () => {
+  test("a tab closed and opened again under its id while the close asked stays with what was typed in it, and the close does not say it went", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "unsaved one")]);
+    vi.spyOn(b.api, "write").mockRejectedValue(new Error("disk full"));
+    const closing = b.p.tabs.closePane(b.paneA);
+    await asked(b.p);
+    const asking = life(b.p, "t1");
+    await b.p.tabs.closeTab(b.paneA, "t1", { force: true });
+    expect(b.p.tabs.reopenClosedTab()).toBe(true);
+    const reopened = life(b.p, "t1");
+    b.p.tabs.setTabContentByPerson(tab(b.p, "t1"), "typed after the question\n");
+    b.p.flush();
+    b.p.confirm.resolveConfirm(true);
+    const closed = await closing;
+
+    expect({ another: reopened !== asking, closed, stays: b.p.harness.readTab("t1")?.tabLifetimeId === reopened, text: b.p.harness.readTab("t1")?.content ?? null, line: b.notices.at(-1) }).toEqual({
+      another: true,
+      closed: false,
+      stays: true,
+      text: "typed after the question\n",
+      line: "Close stopped: a.md changed while the close decided and stayed open.",
+    });
+  });
+
+  test("of two tabs, the one opened again under its id while the close asked stays and the other goes", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "unsaved one"), fileTabOf("t3", "notes/c.md", SAVED, SAVED)]);
+    vi.spyOn(b.api, "write").mockRejectedValue(new Error("disk full"));
+    const closing = b.p.tabs.closePane(b.paneA);
+    await asked(b.p);
+    // Another window's layout puts a new life of the tab in its place.
+    const pane = b.p.tabs.layout.nodes[b.paneA] as LeafNode;
+    const reopened = fileTabOf("t1", "notes/a.md", "another life's text\n");
+    pane.tabs = pane.tabs.map((t) => (t.id === "t1" ? reopened : t));
+    b.p.flush();
+    b.p.confirm.resolveConfirm(true);
+    const closed = await closing;
+
+    expect({
+      closed,
+      open: ["t1", "t3"].filter((id) => b.p.harness.readTab(id) !== undefined),
+      stays: b.p.harness.readTab("t1")?.tabLifetimeId === reopened.tabLifetimeId,
+      text: b.p.harness.readTab("t1")?.content ?? null,
+      line: b.notices.at(-1),
+    }).toEqual({
+      closed: false,
+      open: ["t1"],
+      stays: true,
+      text: "another life's text\n",
+      line: "Close stopped: a.md changed while the close decided and stayed open.",
+    });
+  });
+
+  test("a terminal that runs another shell by the time the close is answered is sent no close and stays", async () => {
+    const shell: Tab = { ...terminalOf("sh1", "build"), terminalSessionId: "session-1" } as Tab;
+    const b = await boot([shell]);
+    const sinking = vi.fn(async () => true);
+    b.p.tabs.registerTerminalCloseSink("sh1", sinking);
+    const closing = b.p.tabs.closePane(b.paneA);
+    const message = await asked(b.p);
+    const pane = b.p.tabs.layout.nodes[b.paneA] as LeafNode;
+    (pane.tabs[0] as { terminalSessionId?: string }).terminalSessionId = "session-2";
+    b.p.confirm.resolveConfirm(true);
+    const closed = await closing;
+
+    expect({ message, closed, sunk: sinking.mock.calls.length, open: pane.tabs.map((t) => t.id), line: b.notices.at(-1) }).toEqual({
+      message: "build is still running. Close anyway?",
+      closed: false,
+      sunk: 0,
+      open: ["sh1"],
+      line: "Close stopped: build changed while the close decided and stayed open.",
+    });
+  });
+
+  test("a terminal whose shell was started again under its session while the close asked is sent no close and stays", async () => {
+    const shell: Tab = { ...terminalOf("sh1", "build"), terminalSessionId: "session-1", keyboardProtocolGeneration: 1 } as Tab;
+    const b = await boot([shell]);
+    const sinking = vi.fn(async () => true);
+    b.p.tabs.registerTerminalCloseSink("sh1", sinking);
+    const closing = b.p.tabs.closePane(b.paneA);
+    await asked(b.p);
+    const pane = b.p.tabs.layout.nodes[b.paneA] as LeafNode;
+    (pane.tabs[0] as { keyboardProtocolGeneration?: number }).keyboardProtocolGeneration = 2;
+    b.p.confirm.resolveConfirm(true);
+    const closed = await closing;
+
+    expect({ closed, sunk: sinking.mock.calls.length, open: pane.tabs.map((t) => t.id) }).toEqual({ closed: false, sunk: 0, open: ["sh1"] });
+  });
+
+  test("a terminal whose session's generation is first heard while the close asked is the shell asked about, and goes", async () => {
+    const shell: Tab = { ...terminalOf("sh1", "build"), terminalSessionId: "session-1" } as Tab;
+    const b = await boot([shell]);
+    const sinking = vi.fn(async () => true);
+    b.p.tabs.registerTerminalCloseSink("sh1", sinking);
+    const closing = b.p.tabs.closePane(b.paneA);
+    await asked(b.p);
+    const pane = b.p.tabs.layout.nodes[b.paneA] as LeafNode;
+    (pane.tabs[0] as { keyboardProtocolGeneration?: number }).keyboardProtocolGeneration = 1;
+    b.p.confirm.resolveConfirm(true);
+    const closed = await closing;
+
+    expect({ closed, sunk: sinking.mock.calls.length, open: (b.p.tabs.layout.nodes[b.paneA] as LeafNode | undefined)?.tabs.map((t) => t.id) ?? [] }).toEqual({ closed: true, sunk: 1, open: [] });
+  });
+
+  test("a terminal whose shell ended by itself while the close asked still goes", async () => {
+    const shell: Tab = { ...terminalOf("sh1", "build"), terminalSessionId: "session-1" } as Tab;
+    const b = await boot([shell]);
+    b.p.tabs.registerTerminalCloseSink("sh1", async () => true);
+    const closing = b.p.tabs.closePane(b.paneA);
+    await asked(b.p);
+    const pane = b.p.tabs.layout.nodes[b.paneA] as LeafNode;
+    (pane.tabs[0] as { terminalSessionId?: string }).terminalSessionId = undefined;
+    b.p.confirm.resolveConfirm(true);
+    const closed = await closing;
+
+    expect({ closed, open: (b.p.tabs.layout.nodes[b.paneA] as LeafNode | undefined)?.tabs.map((t) => t.id) ?? [] }).toEqual({ closed: true, open: [] });
+  });
+});
+
+describe("a later step of a pane's close, behind the barrier its first check raised", () => {
+  test("reads no editor again, and stops on input a hold since could not read", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", SAVED, SAVED), terminalOf("sh1", "build")]);
+    const barrier = await import("./closeBarrier.svelte");
+    // Each read of the editor, with whether the close held it frozen then.
+    const reads: boolean[] = [];
+    b.p.tabs.registerPendingEditFlush("t1", { send: () => {}, hold: () => (reads.push(barrier.isLifetimeFrozen(life(b.p, "t1"))), false) });
+    const sink = deferred<boolean>();
+    const sinking = vi.fn(() => sink.promise);
+    b.p.tabs.registerTerminalCloseSink("sh1", sinking);
+    const closing = b.p.tabs.closePane(b.paneA);
+    await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
+    const raised = barrier.isLifetimeFrozen(life(b.p, "t1"));
+    b.p.copies.noteInputHold("t1", true);
+    sink.resolve(true);
+    const closed = await closing;
+
+    expect({ raised, readFrozen: reads.filter((frozen) => frozen).length, closed, open: b.p.harness.readTab("t1") !== undefined, lowered: barrier.closeBarrierOp() === null, line: b.notices.at(-1) }).toEqual({
+      raised: true,
+      readFrozen: 0,
+      closed: false,
+      open: true,
+      lowered: true,
+      line: "build closed; the other tabs changed and stayed open.",
+    });
+  });
+});
+
+describe("a forced close of a pane, which asks nothing", () => {
+  test("leaves a tab opened under one of its tabs' ids while it waited on a shell", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", SAVED, SAVED), terminalOf("sh1", "build")]);
+    const sink = deferred<boolean>();
+    const sinking = vi.fn(() => sink.promise);
+    b.p.tabs.registerTerminalCloseSink("sh1", sinking);
+    const closing = b.p.tabs.closePane(b.paneA, { force: true });
+    await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
+    const pane = b.p.tabs.layout.nodes[b.paneA] as LeafNode;
+    const reopened = fileTabOf("t1", "notes/a.md", "another life's text\n");
+    pane.tabs = pane.tabs.map((t) => (t.id === "t1" ? reopened : t));
+    sink.resolve(true);
+    await closing;
+
+    expect((b.p.tabs.layout.nodes[b.paneA] as LeafNode | undefined)?.tabs.map((t) => (t.kind === "file" ? t.tabLifetimeId : t.id)) ?? []).toEqual([reopened.tabLifetimeId]);
+  });
+
+  test("of the pane's tabs alone leaves a tab opened under one of their ids while it waited on a shell", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", SAVED, SAVED), terminalOf("sh1", "build")]);
+    const sink = deferred<boolean>();
+    const sinking = vi.fn(() => sink.promise);
+    b.p.tabs.registerTerminalCloseSink("sh1", sinking);
+    const closing = b.p.tabs.closeTabsInPane(b.paneA, { force: true });
+    await vi.waitFor(() => expect(sinking).toHaveBeenCalled());
+    const pane = b.p.tabs.layout.nodes[b.paneA] as LeafNode;
+    const reopened = fileTabOf("t1", "notes/a.md", "another life's text\n");
+    pane.tabs = pane.tabs.map((t) => (t.id === "t1" ? reopened : t));
+    sink.resolve(true);
+    await closing;
+
+    expect((b.p.tabs.layout.nodes[b.paneA] as LeafNode).tabs.map((t) => (t.kind === "file" ? t.tabLifetimeId : t.id))).toEqual([reopened.tabLifetimeId]);
+  });
+
+  test("removes every tab of the pane when none changed", async () => {
+    const b = await boot([fileTabOf("t1", "notes/a.md", "unsaved one"), terminalOf("sh1", "build")]);
+    b.p.tabs.registerTerminalCloseSink("sh1", async () => true);
+    const closed = await b.p.tabs.closePane(b.paneA, { force: true });
+
+    expect({ closed, open: (b.p.tabs.layout.nodes[b.paneA] as LeafNode | undefined)?.tabs.map((t) => t.id) ?? [] }).toEqual({ closed: true, open: [] });
+  });
+});

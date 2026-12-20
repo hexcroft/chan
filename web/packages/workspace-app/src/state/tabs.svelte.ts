@@ -3859,7 +3859,15 @@ async function confirmCloseTabs(
       const live = tabOfLife(tab) ?? tab;
       live.saveError = classicSaveFailure(e);
     }
-    const live = liveFileTabById(tab.id) ?? tab;
+    const live = tabOfLife(tab);
+    if (live === null) {
+      // The tab closed while its save ran: nothing of it is left to ask of.
+      if (liveFileTabById(tab.id) === null) continue;
+      // Another tab opened under its id: this consent read and saved nothing
+      // of that one, so it is given for neither.
+      notify(`${tabLabel(tab)} was closed and opened again while it was saved. Close again to decide about it.`);
+      return false;
+    }
     // A load that began while the save waited holds the tab's text until its
     // install, as one that was reading before the close does, and reads as
     // not dirty meanwhile: the close asks of it the same way.
@@ -4352,15 +4360,22 @@ export async function openInPane(
   // decide -- matching `cs open`. Editable-by-extension files skip the peek.
   // A binary file is refused (it stays view-only in the browser/inspector); a
   // real read error falls through to a normal open so the tab shows the cause.
-  if (!isEditableText(path) && (await probeOpenableAsText(path)) === "binary") {
-    // Says what happened, not what the file failed to be. "is not a text file"
-    // reads as a complaint about the user's file; the editor simply cannot
-    // open it, and the browser and inspector still can.
-    notify(`'${path}' cannot be opened in the editor`);
-    return;
+  if (!isEditableText(path)) {
+    const probed = await probeOpenableAsText(path);
+    // The peek took a round trip, in which a close can have frozen the pane:
+    // it captured the pane as it was, and no tab is added to it.
+    if (closeBarrierRefuses({ panes: [paneId] }, opts.byOp)) return;
+    if (probed === "binary") {
+      // Says what happened, not what the file failed to be. "is not a text file"
+      // reads as a complaint about the user's file; the editor simply cannot
+      // open it, and the browser and inspector still can.
+      notify(`'${path}' cannot be opened in the editor`);
+      return;
+    }
   }
   const destination = resolveTabDestination(requestedDestination);
   if (!destination) return;
+  if (destination.paneId !== paneId && closeBarrierRefuses({ panes: [destination.paneId] }, opts.byOp)) return;
   const p = pane(destination.paneId);
   const side = destination.side;
   const tabs = mutablePaneTabs(p, side);
@@ -4387,11 +4402,15 @@ export async function openInPane(
     // question takes a turn, so the tab is looked up again, still missing.
     if (!consented && holdsOnlyCopyText(pendingReopen)) {
       const id = pendingReopen.id;
+      const asked = pendingReopen.tabLifetimeId;
       if (!(await askReopenOverText(id))) return;
+      // The answer is about the tab that was asked of: another opened under
+      // its id since is not replaced, nor is any tab a close froze meanwhile.
       pendingReopen = mutablePaneTabs(p, side).find(
-        (t): t is FileTab => t.kind === "file" && t.id === id && t.fileMissing !== null,
+        (t): t is FileTab => t.kind === "file" && t.id === id && t.tabLifetimeId === asked && t.fileMissing !== null,
       );
       if (!pendingReopen) return;
+      if (closeBarrierRefuses({ panes: [destination.paneId], lifetimes: [asked] }, opts.byOp)) return;
     }
     // The tab's buffer is the only copy of the missing file's text, and its
     // path is where that text belongs, so the re-open leaves both to the
@@ -4867,6 +4886,10 @@ interface OwnedClose {
   /// What it did that cannot be undone, as it happened, for the line that
   /// reports a close that stopped halfway.
   readonly done: string[];
+  /// The shell of each terminal it closes, by tab id, as its decision read
+  /// it (`terminalCloseIdentity`): a tab that runs another shell by the time
+  /// its step comes is not the one decided about.
+  readonly shells: Map<string, Shell>;
 }
 
 /// What the status line says of a close refused because another close holds
@@ -4890,18 +4913,21 @@ let closeModules: readonly [CloseController, CloseReadingModule] | null = null;
 
 /// Start a close of `tabs` in `panes`: the slot taken and the targets'
 /// classic writes held. Null, with the status line saying so, while another
-/// close holds the page (its slot, or a barrier it raised).
-async function takeClose(panes: readonly string[], tabs: readonly Tab[]): Promise<OwnedClose | null> {
+/// close holds the page (its slot, or a barrier it raised). `receivedAt` is
+/// when the page took the request for the close, the call itself unless the
+/// caller names an earlier time: the drain's budget runs from it, whatever
+/// loading the controller takes.
+async function takeClose(panes: readonly string[], tabs: readonly Tab[], receivedAt = Date.now()): Promise<OwnedClose | null> {
   closeModules ??= await Promise.all([import("./closePreflight.svelte"), import("./closeState.svelte")]);
   const [cp, state] = closeModules;
   const lifetimes = fileLifetimes(tabs);
-  const close = closeBarrierOp() === null ? cp.beginLocalClose(lifetimes, panes) : null;
+  const close = closeBarrierOp() === null ? cp.beginLocalClose(lifetimes, panes, receivedAt) : null;
   if (close === null) {
     notify(CLOSE_BUSY);
     return null;
   }
   holdClassicWrites(close.opId, lifetimes);
-  return { cp, state, close, lifetimes, deadline: Date.now() + cp.LOCAL_DRAIN_MS, done: [] };
+  return { cp, state, close, lifetimes, deadline: receivedAt + cp.LOCAL_DRAIN_MS, done: [], shells: new Map() };
 }
 
 /// End `owned`. `removed`: its tabs went, so the barrier lowers for every
@@ -4914,20 +4940,51 @@ function endClose(owned: OwnedClose, outcome: "removed" | "restored"): void {
   releaseClassicWrites(owned.close.opId);
 }
 
-/// The tab the layout holds for `tab`'s id, as long as it is the same life
-/// (a file tab reopened under the same id is a new one).
-function liveTarget(tab: Tab): Tab | null {
+/// The tab the layout holds for `tab`'s id, as long as it is the tab a close
+/// named: one of the same kind, a file tab of the same life (one reopened
+/// under the same id is another), and, where `shells` names the shell the
+/// close's decision read for a terminal, a terminal that runs no other. A
+/// shell that ended since, by itself or by this close, is no other shell:
+/// nothing of it is left that the decision did not cover.
+function liveTarget(tab: Tab, shells?: ReadonlyMap<string, Shell>): Tab | null {
   const found = locateTab(tab.id)?.tab ?? null;
-  if (found === null) return null;
-  if (tab.kind === "file" && (found.kind !== "file" || found.tabLifetimeId !== tab.tabLifetimeId)) return null;
+  if (found === null || found.kind !== tab.kind) return null;
+  if (found.kind === "file" && found.tabLifetimeId !== (tab as FileTab).tabLifetimeId) return null;
+  if (found.kind === "terminal" && isLiveTerminal(found)) {
+    const shell = shells?.get(tab.id);
+    if (shell !== undefined && !sameShell(shell, terminalCloseIdentity(found))) return null;
+  }
   return found;
+}
+
+/// A terminal tab's shell as a close names it: its session and that
+/// session's generation (`terminalCloseIdentity`).
+type Shell = readonly [string | undefined, number | undefined];
+
+/// Whether `now` is the shell a close read as `then`: the same session, at
+/// the same generation where the close read one. A generation first heard
+/// since, as a session's answer that comes while the close asks brings one,
+/// is that session's own and no other shell.
+function sameShell(then: Shell, now: Shell): boolean {
+  return then[0] === now[0] && (then[1] === undefined || then[1] === now[1]);
+}
+
+/// Note for `owned` the shell each terminal of `tabs` runs now, as its
+/// decision is taken.
+function noteShells(owned: OwnedClose, tabs: readonly Tab[]): void {
+  for (const tab of tabs) if (tab.kind === "terminal") owned.shells.set(tab.id, terminalCloseIdentity(tab));
+}
+
+/// What a close's line calls `tab`.
+function closeName(tab: Tab): string {
+  return tab.kind === "file" ? tabLabel(tab) : tab.kind === "terminal" ? terminalTabName(tab) : tab.title;
 }
 
 /// Whether a close's step taken without the person (the empty-file delete,
 /// a new draft's discard, a stale answer's retry) waits: a save of the tab
 /// runs, or its editor holds input it could not read.
 function automationHeld(t: FileTab): boolean {
-  return untrack(() => savingTabs.has(t.tabLifetimeId)) || inputUncaptured(t.tabLifetimeId);
+  return untrack(() => savingTabs.has(t.tabLifetimeId) || newDraftSaves.has(t.tabLifetimeId)) || inputUncaptured(t.tabLifetimeId);
 }
 
 /// Whether the close tries its one save of `t`: a tab holding unsaved text,
@@ -4973,9 +5030,11 @@ async function drainClose(owned: OwnedClose, tabs: readonly Tab[], save = true):
     if (tab.kind !== "file") continue;
     const live = liveFileTabById(tab.id);
     if (live === null) continue;
-    const running = untrack(() => savingTabs.get(live.tabLifetimeId));
-    if (running !== undefined) {
-      waits.push(running.catch(() => {}));
+    // A save still with the tab's live session is not waited on: the drain
+    // above sent to that session and waits on it.
+    const running = untrack(() => writesOut(live.tabLifetimeId));
+    if (running.length > 0) {
+      waits.push(...running);
     } else if (save && savesOnClose(live)) {
       waits.push(
         performSave(live, owned.close.opId).catch((e: unknown) => {
@@ -5064,7 +5123,7 @@ async function askBeforeClose(tabs: readonly Tab[], reading: CloseReading, extra
     if (tab.kind !== "file") continue;
     const live = liveFileTabById(tab.id) ?? tab;
     if (!atRisk.has(live.tabLifetimeId)) continue;
-    if (untrack(() => savingTabs.has(live.tabLifetimeId))) saveRunning = true;
+    if (untrack(() => writesOut(live.tabLifetimeId).length > 0)) saveRunning = true;
     if (holdsUnsavedText(live) && (live.loading || live.saveError || live.fileMissing)) refused.push(live);
     else if (holdsMissingFileText(live) || holdsGoneDraftText(live)) onlyCopy.push(live);
     else if (holdsUncheckedFileText(live)) unchecked.push(live);
@@ -5123,7 +5182,14 @@ function unconfirmedSentence(tabs: FileTab[]): string {
 /// the capture check, each live shell's close re-checked, and last the
 /// discard of the file tabs' copies with `remove` in one synchronous step.
 /// True once they went.
-async function closeTabsOwned(owned: OwnedClose, closing: readonly Tab[], remove: () => void): Promise<boolean> {
+///
+/// The decision is about the tabs as it read them. An id that names another
+/// tab by the time its step comes (a file closed and opened again under it,
+/// a terminal running another shell) was no part of it: that tab is asked
+/// nothing, loses nothing and stays, `remove` is handed only the ids that
+/// still name the tabs decided about, read in the step that removes them,
+/// and the close answers false with a line naming what stayed.
+async function closeTabsOwned(owned: OwnedClose, closing: readonly Tab[], remove: (ids: ReadonlySet<string>) => void): Promise<boolean> {
   if (closing.some(isDraftTab)) {
     notify("Close Drafts individually to save or discard them");
     return false;
@@ -5131,6 +5197,7 @@ async function closeTabsOwned(owned: OwnedClose, closing: readonly Tab[], remove
   if ((await drainClose(owned, closing)) === null) return false;
   const decide = async (extra: string | null): Promise<boolean> => {
     const targets = closing.flatMap((t) => liveTarget(t) ?? []);
+    noteShells(owned, targets);
     const reader = consentReader(owned);
     if (!(await askBeforeClose(targets, reader.read(), extra))) return false;
     return owned.cp.recordLocalConsent(owned.close, reader.consent()) !== null;
@@ -5139,7 +5206,7 @@ async function closeTabsOwned(owned: OwnedClose, closing: readonly Tab[], remove
   if (!(await admitClose(owned, decide))) return false;
   for (const tab of closing) {
     if (tab.kind !== "terminal") continue;
-    const live = liveTarget(tab);
+    const live = liveTarget(tab, owned.shells);
     if (live === null || live.kind !== "terminal") continue;
     if (!stepStands(owned)) {
       reportStopped(owned, "the other tabs changed and stayed open.");
@@ -5155,9 +5222,15 @@ async function closeTabsOwned(owned: OwnedClose, closing: readonly Tab[], remove
     reportStopped(owned, "the other tabs changed and stayed open.");
     return false;
   }
-  const departing = closing.flatMap((t) => liveTarget(t) ?? []);
-  if (!discardAndRemove(owned, departing, remove)) {
+  const departing = closing.flatMap((t) => liveTarget(t, owned.shells) ?? []);
+  if (!discardAndRemove(owned, departing, () => remove(new Set(departing.map((t) => t.id))))) {
     reportStopped(owned, "their recovery copies could not be removed, so the tabs stayed open.");
+    return false;
+  }
+  // What the ids still name once the tabs decided about went.
+  const others = closing.flatMap((t) => locateTab(t.id)?.tab ?? []);
+  if (others.length > 0) {
+    reportStopped(owned, `${others.map(closeName).join(", ")} changed while the close decided and stayed open.`);
     return false;
   }
   return true;
@@ -5337,6 +5410,7 @@ async function closeTabOwned(owned: OwnedClose, tab: Tab): Promise<boolean> {
   const decide = async (extra: string | null): Promise<boolean> => {
     const live = liveTarget(tab);
     if (live === null) return false;
+    noteShells(owned, [live]);
     const reader = consentReader(owned);
     plan = await planTabClose(live, reader.read, extra, keepsDraftFile);
     if (plan.kind === "keep") return false;
@@ -5344,7 +5418,7 @@ async function closeTabOwned(owned: OwnedClose, tab: Tab): Promise<boolean> {
   };
   if (!(await decide(null))) return false;
   if (!(await admitClose(owned, decide))) return false;
-  const live = liveTarget(tab);
+  const live = liveTarget(tab, owned.shells);
   if (live === null) return false;
   const departing = new Set(fileLifetimes([live]));
   let discarded = false;
@@ -5364,7 +5438,7 @@ async function closeTabOwned(owned: OwnedClose, tab: Tab): Promise<boolean> {
   // What this close did to the tab (its draft or its file gone) is its own
   // work: the check compares everything else.
   const projected = owned.done.length > 0 ? departing : undefined;
-  if (liveTarget(tab) === null || !stepStands(owned, projected)) {
+  if (liveTarget(tab, owned.shells) === null || !stepStands(owned, projected)) {
     reportStopped(owned, "the tab changed and stayed open.");
     return false;
   }
@@ -5706,7 +5780,13 @@ export async function saveTabEdits(tab: FileTab): Promise<boolean> {
     const live = tabOfLife(tab) ?? tab;
     live.saveError = classicSaveFailure(e);
   }
-  const live = liveFileTabById(tab.id) ?? tab;
+  // The answer is of the life the save was asked for: a tab that closed
+  // while it ran, or another opened under its id, is not known saved.
+  const live = tabOfLife(tab);
+  if (live === null) {
+    notify(`${tabLabel(tab)} was not saved because the tab closed while its save ran.`);
+    return false;
+  }
   if (!isDirty(live)) return true;
   if (live.saveError) notify(namedSaveError(live, live.saveError));
   else notify(`${tabLabel(live)} was not saved because ${unsavedReason(held)}.`);
@@ -5879,9 +5959,19 @@ export async function saveDraftTabToWorkspace(tab: FileTab): Promise<boolean> {
   }
 }
 
-/// The tabs whose Save as new draft is out: a second ask of one makes no
-/// second draft.
-const savingAsNewDraft = new Set<string>();
+/// The Save as new draft that is out for a tab, by the tab's lifetime, as a
+/// promise that ends where it does and never rejects: a second ask of that
+/// life makes no second draft, and a close of the tab reads it as a save
+/// that runs (`writesOut`). Reactive, for `saveInFlightOrFailed`.
+const newDraftSaves = new SvelteMap<string, Promise<void>>();
+
+/// What stops a Save as new draft between two of its requests: the tab's
+/// life ended (`closed`), or a close refuses the tab's writes (`held`).
+class NewDraftSaveStopped extends Error {
+  constructor(readonly why: "closed" | "held") {
+    super(why === "held" ? "a close holds the tab's writes while it decides" : "the tab closed");
+  }
+}
 
 /// A draft a Save as new draft made for a tab and did not move the tab onto,
 /// since its write failed or got no answer: `from` is the gone draft it was
@@ -5949,9 +6039,17 @@ async function readDraftMadeFor(made: DraftMadeForGoneTab): Promise<FileResponse
 /// an accepted save. It keeps its mode where the new draft's file has it. A
 /// load still reading the gone draft ends there: its answer would mark the
 /// tab missing on the draft the tab is on by then. A tab that left the gone
-/// draft while the requests were out (closed, or moved to the file its draft
+/// draft while the write was out (closed, or moved to the file its draft
 /// was saved as) is left as it is, and the new draft holds a copy of its
 /// text.
+///
+/// While it is out it reads as a save of the tab that runs, so a close of
+/// the tab waits on it within its drain. A close that holds the
+/// tab's writes, froze it or discarded its copies refuses it: asked for
+/// then, it does nothing, and between two of its requests it stops there
+/// with the reason said, as it stops, with nothing said, once the tab
+/// closed. A write that was already out when a close froze the tab lands in
+/// the new draft and the tab stays as the close captured it.
 ///
 /// A step that fails leaves the tab as it was, missing its file with its
 /// text, and the status line says why. So does a drawing's text that does
@@ -5972,7 +6070,11 @@ async function readDraftMadeFor(made: DraftMadeForGoneTab): Promise<FileResponse
 export async function saveGoneDraftAsNewDraft(tabId: string): Promise<boolean> {
   letGoOfDraftsMadeForClosedTabs();
   const tab = liveFileTabById(tabId);
-  if (!tab || !holdsGoneDraftText(tab) || savingAsNewDraft.has(tabId)) return false;
+  if (!tab || !holdsGoneDraftText(tab)) return false;
+  const lifetime = tab.tabLifetimeId;
+  // A close that holds the tab's writes, froze it or discarded its copies
+  // decides what becomes of its text: nothing is made or written meanwhile.
+  if (untrack(() => newDraftSaves.has(lifetime)) || closeRefusesWrite(tab)) return false;
   const from = tab.path;
   const content = tab.content;
   const drawing = isExcalidraw(from);
@@ -5981,79 +6083,84 @@ export async function saveGoneDraftAsNewDraft(tabId: string): Promise<boolean> {
     notify(`Save as new draft failed: ${DRAWING_PARSE_FAILURE_PREFIX}${unparsed})`);
     return false;
   }
-  savingAsNewDraft.add(tabId);
+  let ended: () => void = () => {};
+  const out = new Promise<void>((resolve) => (ended = resolve));
+  newDraftSaves.set(lifetime, out);
+  // Each request takes a round trip, in which the tab can close, a tab can
+  // open under its id, and a close can come to refuse its writes: the next
+  // request goes only for the life that asked, and only while none does.
+  const stopUnlessStillAsked = (): void => {
+    const now = liveFileTabById(tabId);
+    if (now === null || now.tabLifetimeId !== lifetime) throw new NewDraftSaveStopped("closed");
+    if (closeRefusesWrite(now)) throw new NewDraftSaveStopped("held");
+  };
   let made = takeDraftMadeFor(tabId, from);
-  let written: FileWriteResponse;
+  let stayed = false;
   try {
-    let base: FileResponse | null = null;
-    if (made !== null) {
-      base = await readDraftMadeFor(made);
-      if (base === null) made = null;
+    let written: FileWriteResponse;
+    try {
+      let base: FileResponse | null = null;
+      if (made !== null) {
+        base = await readDraftMadeFor(made);
+        if (base === null) made = null;
+        stopUnlessStillAsked();
+      }
+      if (made === null) {
+        const created = drawing ? await api.createDiagram() : await api.createDraft();
+        made = { from, path: created.path, name: created.name, sent: [] };
+        // This window knows of the draft from here: a list asked for before
+        // the draft existed does not have it, and is not read as saying it is
+        // gone once the tab is on it.
+        noteDraftBorn(made.path);
+        stopUnlessStillAsked();
+      }
+      // Noted before the write goes out, which can land with no answer heard.
+      if (!made.sent.includes(content)) made.sent.push(content);
+      written = base === null
+        ? await api.write(made.path, content)
+        : await api.write(made.path, content, base.mtime_ns ?? null, base.mtime ?? null,
+            base.authority_version ?? null, base.content, base.authority_epoch ?? null);
+    } catch (e) {
+      // The text is not known to be written, whatever became of the draft. One
+      // that was made is kept for the tab's next ask. A workspace's window
+      // lists its drafts again, which shows that draft, or one whose making
+      // got no answer in time if it is there. A standalone tenant serves no
+      // list: its window's tree shows a draft when it next lists the drafts
+      // directory.
+      const relist = isDraftClientPath(from) ? refreshDrafts : null;
+      if (made) {
+        draftsMadeForGoneTabs.set(tabId, made);
+        void relist?.();
+      }
+      // A tab that closed has nobody left to tell.
+      if (e instanceof NewDraftSaveStopped && e.why === "closed") return false;
+      const why = e instanceof NewDraftSaveStopped
+        ? e.message
+        : reportUncertainOutcome("making the new draft", e, relist) ?? (e as Error).message;
+      notify(`Save as new draft failed: ${why}`);
+      return false;
     }
-    if (made === null) {
-      const created = drawing ? await api.createDiagram() : await api.createDraft();
-      made = { from, path: created.path, name: created.name, sent: [] };
-      // This window knows of the draft from here: a list asked for before
-      // the draft existed does not have it, and is not read as saying it is
-      // gone once the tab is on it.
-      noteDraftBorn(made.path);
+    const live = liveFileTabById(tabId);
+    if (live && live.tabLifetimeId === lifetime && live.fileMissing !== null && live.path === from) {
+      // The text is in the new draft, and a close that froze the tab
+      // meanwhile keeps or discards the tab as it captured it: the tab stays
+      // on the gone draft, and the draft made is kept for its next ask.
+      if (closeBarrierRefuses({ lifetimes: [lifetime] })) {
+        draftsMadeForGoneTabs.set(tabId, made);
+        stayed = true;
+      } else {
+        moveOntoNewDraft(live, made, content, written);
+      }
     }
-    // Noted before the write goes out, which can land with no answer heard.
-    if (!made.sent.includes(content)) made.sent.push(content);
-    written = base === null
-      ? await api.write(made.path, content)
-      : await api.write(made.path, content, base.mtime_ns ?? null, base.mtime ?? null,
-          base.authority_version ?? null, base.content, base.authority_epoch ?? null);
-  } catch (e) {
-    // The text is not known to be written, whatever became of the draft. One
-    // that was made is kept for the tab's next ask. A workspace's window
-    // lists its drafts again, which shows that draft, or one whose making
-    // got no answer in time if it is there. A standalone tenant serves no
-    // list: its window's tree shows a draft when it next lists the drafts
-    // directory.
-    const relist = isDraftClientPath(from) ? refreshDrafts : null;
-    if (made) {
-      draftsMadeForGoneTabs.set(tabId, made);
-      void relist?.();
-    }
-    const why = reportUncertainOutcome("making the new draft", e, relist) ?? (e as Error).message;
-    notify(`Save as new draft failed: ${why}`);
-    return false;
   } finally {
-    savingAsNewDraft.delete(tabId);
+    if (untrack(() => newDraftSaves.get(lifetime)) === out) newDraftSaves.delete(lifetime);
+    ended();
   }
-  const live = liveFileTabById(tabId);
-  if (live && live.fileMissing !== null && live.path === from) {
-    if (live.loading) {
-      endLoadKeepingText(live, `Reload of ${tabLabel(live)} ended: its text was saved as the new draft ${made.name}.`);
-    }
-    const pathKind = classifyPath(made.path);
-    // A draft's text is never a hub's.
-    retireTabDoc(live.id);
-    live.path = made.path;
-    live.fileKind = pathKind === "document" || pathKind === "text" ? pathKind : "document";
-    if (!isModeValidForPath(live.mode, live.path, live.fileKind)) {
-      live.mode = defaultModeForPath(live.path, live.fileKind);
-    }
-    live.saved = content;
-    live.openedEmpty = false;
-    live.savedMtime = written.mtime ?? null;
-    live.savedMtimeNs = written.mtime_ns ?? null;
-    live.authorityVersion = written.authority_version ?? null;
-    live.authorityEpoch = written.authority_epoch ?? null;
-    live.diskConflicted = written.disk_conflicted ?? false;
-    live.error = null;
-    live.fileMissing = null;
-    live.fsWritable = true;
-    live.externalChange = false;
-    live.refusedUnwritten = false;
-    live.unresolvedLivePush = false;
-    endUnsavedMark(live, "classic-save");
-    overwritePending.delete(live.id);
-    // An answer that names the file's time gives the tab a token.
-    if (namesFileTime(written)) live.createOnly = false;
-  }
-  notify(`Saved as new draft ${made.name}`);
+  notify(
+    stayed
+      ? `The text is saved in the new draft ${made.name}. The tab stays as it is while a close holds it.`
+      : `Saved as new draft ${made.name}`,
+  );
   try {
     // Lazy import to break the eager cyclic dependency with store.svelte
     // (see the import-site comment at the top of this module).
@@ -6065,6 +6172,40 @@ export async function saveGoneDraftAsNewDraft(tabId: string): Promise<boolean> {
   return true;
 }
 
+/// Move `live`, a tab on a gone draft, onto the draft `made` for it, whose
+/// write of `content` answered `written`: the tab takes that draft's path
+/// and the write's answer as its base.
+function moveOntoNewDraft(live: FileTab, made: DraftMadeForGoneTab, content: string, written: FileWriteResponse): void {
+  if (live.loading) {
+    endLoadKeepingText(live, `Reload of ${tabLabel(live)} ended: its text was saved as the new draft ${made.name}.`);
+  }
+  const pathKind = classifyPath(made.path);
+  // A draft's text is never a hub's.
+  retireTabDoc(live.id);
+  live.path = made.path;
+  live.fileKind = pathKind === "document" || pathKind === "text" ? pathKind : "document";
+  if (!isModeValidForPath(live.mode, live.path, live.fileKind)) {
+    live.mode = defaultModeForPath(live.path, live.fileKind);
+  }
+  live.saved = content;
+  live.openedEmpty = false;
+  live.savedMtime = written.mtime ?? null;
+  live.savedMtimeNs = written.mtime_ns ?? null;
+  live.authorityVersion = written.authority_version ?? null;
+  live.authorityEpoch = written.authority_epoch ?? null;
+  live.diskConflicted = written.disk_conflicted ?? false;
+  live.error = null;
+  live.fileMissing = null;
+  live.fsWritable = true;
+  live.externalChange = false;
+  live.refusedUnwritten = false;
+  live.unresolvedLivePush = false;
+  endUnsavedMark(live, "classic-save");
+  overwritePending.delete(live.id);
+  // An answer that names the file's time gives the tab a token.
+  if (namesFileTime(written)) live.createOnly = false;
+}
+
 export async function closeTabsInPane(
   paneId: string,
   opts?: CloseTabsOptions,
@@ -6073,18 +6214,25 @@ export async function closeTabsInPane(
   const side = paneSide(p);
   const closing = [...mutablePaneTabs(p, side)];
   if (closeBarrierRefuses(paneTouch([p.id], closing), opts?.byOp)) return false;
-  const ids = new Set(closing.map((t) => t.id));
   if (opts?.force || opts?.byOp !== undefined) {
     if (!(await runTerminalCloseSinks(closing))) return false;
-    dropTabsById(ids);
+    dropTabsById(stillNamed(closing));
     return true;
   }
-  return closeTabsUnderSlot([p.id], closing, () => dropTabsById(ids));
+  return closeTabsUnderSlot([p.id], closing, (verified) => dropTabsById(verified));
+}
+
+/// The ids of `tabs` that still name them once a forced close's wait on its
+/// shells ended. A forced close asks nothing, so it has no decision to go
+/// back on, and still removes only the tabs it was called for: a file tab
+/// opened under one of their ids meanwhile is another tab, and stays.
+function stillNamed(tabs: readonly Tab[]): Set<string> {
+  return new Set(tabs.flatMap((t) => liveTarget(t)?.id ?? []));
 }
 
 /// The close of `closing` in `panes` under the close's slot, ended as it
 /// went (`closeTabsOwned`). False when another close holds the page.
-async function closeTabsUnderSlot(panes: readonly string[], closing: readonly Tab[], remove: () => void): Promise<boolean> {
+async function closeTabsUnderSlot(panes: readonly string[], closing: readonly Tab[], remove: (ids: ReadonlySet<string>) => void): Promise<boolean> {
   const owned = await takeClose(panes, closing);
   if (owned === null) return false;
   let outcome: "removed" | "restored" = "restored";
@@ -6121,11 +6269,10 @@ export async function closePane(
   const p = pane(paneId);
   const closing = [...paneTabs(p, "a"), ...paneTabs(p, "b")];
   if (closeBarrierRefuses(paneTouch([p.id], closing), opts?.byOp)) return false;
-  const ids = new Set(closing.map((tab) => tab.id));
   if (opts?.force || opts?.byOp !== undefined) {
     if (!(await runTerminalCloseSinks(closing))) return false;
-    dropTabsById(ids, opts?.force === true && opts.linger !== true);
-  } else if (!(await closeTabsUnderSlot([p.id], closing, () => dropTabsById(ids)))) {
+    dropTabsById(stillNamed(closing), opts?.force === true && opts.linger !== true);
+  } else if (!(await closeTabsUnderSlot([p.id], closing, (verified) => dropTabsById(verified)))) {
     return false;
   }
   collapseIfEmptied(paneId);
@@ -6182,6 +6329,11 @@ function cliTitle(tab: Tab): string {
 /// any block closes nothing; a tab edited since the receipt answers
 /// `changed during close` unless `blockReason` already blocked it then. With `force` every copy is stored as far as it can be and each
 /// one that could not be is reported, no copy is removed, and the tabs close.
+/// Force waives that proof and nothing else: a target that is no longer the
+/// tab the receipt read (another life under its id, another shell, an edit
+/// of the person's since) is left, blocked as `changed during close`, while
+/// what already closed is reported as closed; and a close that is no longer
+/// the page's closes nothing more.
 /// A shell whose close is sent with no answer by the end of the budget is
 /// listed as unconfirmed (its tab goes, as a sent close does), and nothing
 /// after it is tried. `tabIds` are the tabs it closes; `paneIds` the panes it
@@ -6198,38 +6350,54 @@ export async function closeFromCli(request: {
   const report: CliCloseReport = { closed: [], blocked: [], unconfirmed: [], copyFailures: [], busy: false };
   const targets = request.tabIds.flatMap((id) => locateTab(id)?.tab ?? []);
   const panes = [...new Set([...request.paneIds, ...request.tabIds.flatMap((id) => locateTab(id)?.paneId ?? [])])];
-  const atReceipt = request.force ? new Map<string, AtReceipt>() : readAtReceipt(targets, request.blockReason);
-  const owned = await takeClose(panes, targets);
+  const atReceipt = readAtReceipt(targets, request.blockReason);
+  const owned = await takeClose(panes, targets, request.receivedAt);
   if (owned === null) {
     report.busy = true;
     return report;
   }
-  const deadline = request.receivedAt + owned.cp.LOCAL_DRAIN_MS;
+  for (const [id, receipt] of atReceipt) if (receipt.shell !== null) owned.shells.set(id, receipt.shell);
   const removed = new Set<string>();
-  try {
-    await runCliClose(owned, targets, request, deadline, report, removed, atReceipt);
-  } finally {
-    const remove = () => {
-      for (const tab of targets) {
-        if (!removed.has(tab.id)) continue;
-        if (request.paneIds.length === 0) {
-          spliceClosedTab(tab.id, { movingOut: false, movedSession: null, discarded: false, keptDraft: draftFileStays(tab) });
-        } else {
-          dropTabsById(new Set([tab.id]), request.detach);
+  const spliced = new Set<string>();
+  let stayed = false;
+  // Runs in the step that checked the tabs it names, and once more at the
+  // end, for a shell whose close was sent before a later step threw. An id
+  // that names another tab by then (a shell started under the id of one
+  // this close ended) is left where it is, and the reply says so.
+  const remove = () => {
+    for (const tab of targets) {
+      if (!removed.has(tab.id) || spliced.has(tab.id)) continue;
+      spliced.add(tab.id);
+      const live = liveTarget(tab, owned.shells);
+      if (live === null) {
+        if (locateTab(tab.id) !== null) {
+          stayed = true;
+          report.blocked.push({ tab: cliTitle(tab), reason: CLI_CHANGED });
         }
+        continue;
       }
-    };
+      if (request.paneIds.length === 0) {
+        spliceClosedTab(live.id, { movingOut: false, movedSession: null, discarded: false, keptDraft: draftFileStays(live) });
+      } else {
+        dropTabsById(new Set([live.id]), request.detach);
+      }
+    }
+  };
+  try {
+    await runCliClose(owned, targets, request, owned.deadline, report, removed, atReceipt, remove);
+  } finally {
     remove();
     for (const paneId of request.paneIds) collapseIfEmptied(paneId);
-    endClose(owned, removed.size === targets.length ? "removed" : "restored");
+    endClose(owned, removed.size === targets.length && !stayed ? "removed" : "restored");
   }
   return report;
 }
 
 /// What a target of a `cs pane close` was at its receipt: its edit count,
-/// and whether the caller's own reason blocked it then.
+/// a terminal's shell, and whether the caller's own reason blocked it then.
 interface AtReceipt {
   readonly edits: number;
+  readonly shell: Shell | null;
   readonly blocked: boolean;
 }
 
@@ -6251,7 +6419,11 @@ function readAtReceipt(targets: readonly Tab[], blockReason: (tab: Tab) => strin
     }
   }
   return new Map(
-    targets.map((t) => [t.id, { edits: t.kind === "file" ? localEditRevision(t.tabLifetimeId) : 0, blocked: blockReason(t) !== null }]),
+    targets.map((t) => [t.id, {
+      edits: t.kind === "file" ? localEditRevision(t.tabLifetimeId) : 0,
+      shell: t.kind === "terminal" ? terminalCloseIdentity(t) : null,
+      blocked: blockReason(t) !== null,
+    }]),
   );
 }
 
@@ -6273,7 +6445,8 @@ function cliBlockReason(
 }
 
 /// The steps of a `cs pane close` (`closeFromCli`), filling `report` and
-/// naming in `removed` the tabs to remove at its end.
+/// naming in `removed` the tabs to remove; `remove` removes them, called in
+/// the step that last checked the file tabs among them.
 async function runCliClose(
   owned: OwnedClose,
   targets: readonly Tab[],
@@ -6282,6 +6455,7 @@ async function runCliClose(
   report: CliCloseReport,
   removed: Set<string>,
   atReceipt: ReadonlyMap<string, AtReceipt>,
+  remove: () => void,
 ): Promise<void> {
   // A forced close sends nothing an editor held: it stores every copy as far
   // as it can and closes. An unforced one drains as any close does.
@@ -6296,7 +6470,21 @@ async function runCliClose(
     for (const tab of targets) report.blocked.push({ tab: cliTitle(tab), reason: CLI_CHANGED });
     return;
   }
-  const standing = targets.filter((t) => liveTarget(t) !== null);
+  // The tab the layout holds for a target while it is what the receipt read:
+  // the same life or shell, and, for a forced close, with no edit of the
+  // person's since (an unforced one answers for edits by its own reasons and
+  // its checks against the consent).
+  const unchanged = (tab: Tab): Tab | null => {
+    const live = liveTarget(tab, owned.shells);
+    if (live === null) return null;
+    if (force && live.kind === "file" && localEditRevision(live.tabLifetimeId) !== atReceipt.get(tab.id)?.edits) return null;
+    return live;
+  };
+  // Whether the close is still the page's: a forced close is checked for
+  // this alone after a wait, since what its capture could not read or store
+  // is what force waives.
+  const current = (): boolean => owned.cp.checkLocalClose(owned.close, { needStored: false }).kind !== "gone";
+  const standing = targets.filter((t) => unchanged(t) !== null);
   for (const tab of targets) if (!standing.includes(tab)) report.blocked.push({ tab: cliTitle(tab), reason: CLI_CHANGED });
   const atRisk = new Set(reading.atRisk);
   if (!force) {
@@ -6314,14 +6502,17 @@ async function runCliClose(
     }
   }
   owned.cp.recordLocalConsent(owned.close, owned.state.readClose({ kind: "lifetimes", lifetimes: owned.lifetimes }));
-  if (owned.cp.checkLocalClose(owned.close, { needStored: false }).kind !== "ok" && !force) {
+  const check = owned.cp.checkLocalClose(owned.close, { needStored: false });
+  // Force goes on over input an editor could not give up, which it reports
+  // as a copy not kept, and over nothing else the check finds.
+  if (check.kind !== "ok" && !(force && check.kind === "input")) {
     for (const tab of standing) report.blocked.push({ tab: cliTitle(tab), reason: CLI_CHANGED });
     return;
   }
   let stopped: string | null = null;
   for (const tab of standing) {
     if (tab.kind !== "terminal") continue;
-    const live = liveTarget(tab);
+    const live = stopped === null ? unchanged(tab) : null;
     if (stopped !== null || live === null || live.kind !== "terminal") {
       report.blocked.push({ tab: cliTitle(tab), reason: stopped ?? CLI_CHANGED });
       continue;
@@ -6344,17 +6535,19 @@ async function runCliClose(
       report.closed.push(cliTitle(tab));
       removed.add(tab.id);
     }
+    if (stopped === null && force && !current()) stopped = CLI_CHANGED;
   }
   const others = standing.filter((t) => t.kind !== "terminal");
-  if (stopped === null && !force && !stepStands(owned)) stopped = CLI_CHANGED;
+  if (stopped === null && !(force ? current() : stepStands(owned))) stopped = CLI_CHANGED;
   for (const tab of others) {
-    if (stopped !== null || liveTarget(tab) === null) {
+    if (stopped !== null || unchanged(tab) === null) {
       report.blocked.push({ tab: cliTitle(tab), reason: stopped ?? CLI_CHANGED });
       continue;
     }
     report.closed.push(cliTitle(tab));
     removed.add(tab.id);
   }
+  remove();
 }
 
 /// `answer`'s value, or `late` when `deadline` passes first.
@@ -8123,26 +8316,55 @@ const autosaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
 /// write may still be out. Reactive, for `saveInFlightOrFailed`.
 const savingTabs = new SvelteMap<string, Promise<SaveHold>>();
 const savingTabActivity = $state<Record<string, boolean>>({});
+/// The lifetimes whose running save is with the tab's live session: the
+/// session was asked and has not answered. Such a save writes through no
+/// request of its own, and what it waits on is the session's to settle, so
+/// a close reads the session for it and not the save (`writesOut`).
+/// Reactive, for `saveInFlightOrFailed`.
+const savesWithSession = new SvelteSet<string>();
+/// How many classic writes are out for each path, whatever life sent them.
+/// A tab reopened while the write of the life that closed is still out reads
+/// it here: its own life has no save running. Reactive, for
+/// `isClassicSaveRunning`.
+const classicWritesOut = $state<Record<string, number>>({});
 
-/// The lifetime of the tab the layout holds under `tabId`. Read untracked,
-/// so a caller's effect follows the save state it reads and not the layout.
-function openLifetimeOf(tabId: string): string | undefined {
-  return untrack(() => liveFileTabById(tabId)?.tabLifetimeId);
+/// The tab the layout holds under `tabId`. Read untracked, so a caller's
+/// effect follows the save state it reads and not the layout.
+function openTabOf(tabId: string): FileTab | null {
+  return untrack(() => liveFileTabById(tabId));
 }
 
-/// Reactive membership for session acquisition. The editor observes this
-/// only while it has no session, so an attached save never releases one.
+/// Reactive membership for session acquisition: a classic save of the tab's
+/// life runs, or a classic write to the tab's path is out, also one a life
+/// that closed sent before the tab opened again. A live session taken then
+/// would meet that write as another writer's. The editor observes this only
+/// while it has no session, so an attached save never releases one.
 export function isClassicSaveRunning(tabId: string): boolean {
-  const lifetime = openLifetimeOf(tabId);
-  return lifetime !== undefined && savingTabActivity[lifetime] === true;
+  const open = openTabOf(tabId);
+  if (open === null) return false;
+  return savingTabActivity[open.tabLifetimeId] === true || (classicWritesOut[open.path] ?? 0) > 0;
 }
 
-/// The end of the save of `tabId` running now, queued passes included, as a
-/// promise that never rejects; null when none runs. Read untracked.
+/// The saves of the life `lifetime` that are out and can still write the
+/// tab's text by a request of their own, each as a promise that ends where
+/// the save does and never rejects: its classic save once it is past its
+/// live session's answer, queued passes included, and its Save as new draft.
+/// A save still with its session is not one of them. Reactive.
+function writesOut(lifetime: string): Promise<void>[] {
+  const out: Promise<void>[] = [];
+  const classic = savesWithSession.has(lifetime) ? undefined : savingTabs.get(lifetime);
+  if (classic !== undefined) out.push(classic.then(() => {}, () => {}));
+  const draft = newDraftSaves.get(lifetime);
+  if (draft !== undefined) out.push(draft);
+  return out;
+}
+
+/// The end of the saves of `tabId` that are out now (`writesOut`), as a
+/// promise that never rejects; null when none is. Read untracked.
 export function runningClassicSave(tabId: string): Promise<void> | null {
-  const lifetime = openLifetimeOf(tabId);
-  const running = lifetime === undefined ? undefined : untrack(() => savingTabs.get(lifetime));
-  return running === undefined ? null : running.then(() => {}, () => {});
+  const lifetime = openTabOf(tabId)?.tabLifetimeId;
+  const running = lifetime === undefined ? [] : untrack(() => writesOut(lifetime));
+  return running.length === 0 ? null : Promise.all(running).then(() => {});
 }
 /// The lifetimes whose running save is followed by another pass.
 const saveAgainAfterCurrent = new Set<string>();
@@ -8229,8 +8451,10 @@ export function releaseClassicWrites(opId: string): void {
 /// write leave it, or the next save would name the hash the user chose to
 /// write over and be refused for a file nobody changed since the click. It
 /// goes with the adopted token and so outlives a close: a reopened tab
-/// replays that token. It is kept by tab id: a move replaces the tab object
-/// between the click and the write.
+/// replays that token. An answer to a write built under it ends it also
+/// where the tab closed while the write was out, so a tab opened under the
+/// id since takes no choice that was answered. It is kept by tab id: a move
+/// replaces the tab object between the click and the write.
 const overwritePending = new Set<string>();
 /// A live session named a base with a file's time on the tab, through its
 /// one gate: the tab names the file by that token now, so a Save here's
@@ -8864,6 +9088,18 @@ function isStaleResolution(e: unknown): boolean {
   return e instanceof ApiError && e.status === 409 && apiErrorCode(e) === "stale_resolution";
 }
 
+/// Whether a choice the person made for the tab `chosen` at `path` still
+/// stands once a question or a read took a turn or more: the tab of that
+/// life is open at that path, and no close that froze it since refuses a
+/// change of its text (`byOp` is the caller's own close). A tab opened under
+/// the id meanwhile was never chosen for, and a close that captured the
+/// tab's text keeps or discards it as captured, so nothing is sent for
+/// either.
+function stillChosenFor(chosen: FileTab, path: string, byOp?: string): boolean {
+  const now = tabOfLife(chosen);
+  return now !== null && now.path === path && !closeBarrierRefuses({ lifetimes: [now.tabLifetimeId] }, byOp);
+}
+
 /// Resolve a live-session conflict explicitly, or adopt the
 /// server-reported on-disk mtime as the classic path's next CAS
 /// token. Another external edit still re-prompts.
@@ -8895,12 +9131,12 @@ export async function overwriteConflictedTab(byOp?: string): Promise<void> {
       let disk = asked.diskMtimeNs !== undefined ? { mtimeNs: asked.diskMtimeNs, side: asked.diskSide } : conflictDiskOf(found.tab);
       if (disk?.side === undefined) {
         const read = await readConflictSide(tabId, path);
-        if (read === "stop") return;
+        if (read === "stop" || !stillChosenFor(found.tab, path, byOp)) return;
         disk = read ?? disk;
       }
       const over = overDisk(chosenInDialog(asked), disk);
       await sendResolution(path, "overwrite", over, (response) => {
-        const live = liveFileTabById(tabId);
+        const live = tabOfLife(found.tab);
         if (live && live.path === path) adoptConflictResolution(live, response, "server");
       });
     } catch (e) {
@@ -9259,11 +9495,13 @@ export function isLocalUnflushed(tabId: string): boolean {
   return localUnflushedQueries.some((q) => q(tabId));
 }
 
-/// Whether a classic save of `t` is running, or a save error stands on it
-/// while its text is not its saved text. An error left on a tab whose text
-/// is its saved text guards nothing. Reactive.
+/// Whether a save of `t` is out that can still write its text by a request
+/// of its own (`writesOut`), or a save error stands on it while its text is
+/// not its saved text. An error left on a tab whose text is its saved text
+/// guards nothing. A save that waits on the tab's live session is neither:
+/// what the session has not settled is read from the session. Reactive.
 export function saveInFlightOrFailed(t: FileTab): boolean {
-  return savingTabs.has(t.tabLifetimeId) || (t.saveError != null && t.content !== t.saved);
+  return writesOut(t.tabLifetimeId).length > 0 || (t.saveError != null && t.content !== t.saved);
 }
 
 /// Release a tab's live session, if any. Every registered hook runs (a
@@ -9472,28 +9710,34 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
   // object a move has since replaced in the layout does. A tab with neither
   // a mirror nor a session that holds its save has no delegate to wait on.
   if (t.doc !== undefined || docSavePausedQueries.some((q) => q(t.id))) {
-    for (const delegate of docSaveDelegates) {
-      const r = await delegate(t);
-      if (r === "classic") continue;
-      // The delegate can wait for seconds. Its answer is the tab's only
-      // while the life it was asked for is open: a tab closed meanwhile, or
-      // reopened under the same id, takes none of it.
-      if (r === "saved") {
-        const live = tabOfLife(t);
-        if (live !== null) {
-          live.error = null;
-          clearUnresolvedLiveSave(live);
+    // Until the session answers, the save is the session's.
+    savesWithSession.add(t.tabLifetimeId);
+    try {
+      for (const delegate of docSaveDelegates) {
+        const r = await delegate(t);
+        if (r === "classic") continue;
+        // The delegate can wait for seconds. Its answer is the tab's only
+        // while the life it was asked for is open: a tab closed meanwhile, or
+        // reopened under the same id, takes none of it.
+        if (r === "saved") {
+          const live = tabOfLife(t);
+          if (live !== null) {
+            live.error = null;
+            clearUnresolvedLiveSave(live);
+          }
+          return null;
         }
-        return null;
+        if (r === "unresolved") {
+          const live = tabOfLife(t);
+          if (live !== null) withholdUnresolvedLiveSave(live);
+          return null;
+        }
+        if (r === "held") return null;
+        if (r === "refused") return "refused";
+        break;
       }
-      if (r === "unresolved") {
-        const live = tabOfLife(t);
-        if (live !== null) withholdUnresolvedLiveSave(live);
-        return null;
-      }
-      if (r === "held") return null;
-      if (r === "refused") return "refused";
-      break;
+    } finally {
+      savesWithSession.delete(t.tabLifetimeId);
     }
   }
   // Everything below reads and writes the tab the layout holds NOW. The
@@ -9625,6 +9869,18 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     loads: tabLoadVersions.get(live.id),
     replaced: tabBufferReplacements.get(live.id),
   };
+  // Out from here to its answer, for a tab that opens on the path meanwhile.
+  // The answer is noted in the turn that takes it, taken or refused, so the
+  // save's own steps come no later for it.
+  classicWritesOut[path] = (untrack(() => classicWritesOut[path]) ?? 0) + 1;
+  let out = true;
+  const writeAnswered = (): void => {
+    if (!out) return;
+    out = false;
+    const left = (untrack(() => classicWritesOut[path]) ?? 1) - 1;
+    if (left > 0) classicWritesOut[path] = left;
+    else delete classicWritesOut[path];
+  };
   try {
     // The loaded text is an argument only of a save that has one, and the
     // create only of one that asks for it, so every other save is the same
@@ -9649,11 +9905,16 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
         return now !== null && !isDocSavePaused(now) && !closeRefusesWrite(now, byOp);
       },
     );
+    writeAnswered();
     // Resolved again: the write is the second await a move can land in. A
     // tab closed meanwhile, or reopened under the same id as a new life,
     // takes nothing of an answer to its old life's write.
     const done = liveFileTabById(t.id) ?? live;
     if (done.tabLifetimeId !== live.tabLifetimeId || liveFileTabById(t.id) === null) {
+      // The answer is to the write an Overwrite's choice was made for: the
+      // choice ends with it, and a tab opened under the id since names its
+      // own base at its next save.
+      if (overwriting) overwritePending.delete(t.id);
       noteSavedStat(
         path,
         r.mtime_ns,
@@ -9747,14 +10008,19 @@ async function performSaveOnce(t: FileTab, byOp?: string): Promise<SaveHold> {
     for (const hook of docFallbackSavedHooks) hook(done.id);
     return null;
   } catch (e) {
+    writeAnswered();
     if (
       e instanceof ApiError &&
       (e.status === 409 || e.status === 428) &&
       apiErrorCode(e) === "write_conflict"
     ) {
       const current = liveFileTabById(t.id) ?? live;
-      // A tab closed or reopened as a new life meanwhile is asked nothing.
-      if (current.tabLifetimeId !== live.tabLifetimeId || liveFileTabById(t.id) === null) return null;
+      // A tab closed or reopened as a new life meanwhile is asked nothing,
+      // and takes no Overwrite's choice this refusal answered.
+      if (current.tabLifetimeId !== live.tabLifetimeId || liveFileTabById(t.id) === null) {
+        if (overwriting) overwritePending.delete(t.id);
+        return null;
+      }
       // The refusal is of the buffer the write was sent over. A tab that
       // holds another when it arrives is asked nothing and marked by nothing
       // of it: its next save names what it holds, and the file decides that
@@ -11186,7 +11452,11 @@ export async function closeFileTabAfterMove(
       notify(`${tabLabel(live)} was not saved and stays in this window.`);
       return;
     }
-    const live = liveFileTabById(tab.id) ?? tab;
+    // The close below is of the tab that moved. One that closed while its
+    // save ran is gone already, and another opened under its id since is not
+    // the tab the other window took: it stays.
+    const live = tabOfLife(tab);
+    if (live === null) return;
     // A load that began while the save waited holds the tab's text until its
     // install and reads as not dirty meanwhile: the tab stays, as it does
     // where the load was reading before the move.
@@ -12817,9 +13087,11 @@ export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise
       destructive: true,
     });
     if (!ok) return;
-    // The question took a turn or more: a move may have replaced the tab.
-    const asked = liveFileTabById(tabId);
-    if (!asked) return;
+    // The question took a turn or more: a move may have replaced the tab,
+    // and the answer is not carried out for another tab opened under its id
+    // or once a close froze it (`stillChosenFor`).
+    const asked = tabOfLife(t);
+    if (!asked || !stillChosenFor(t, asked.path, byOp)) return;
     t = asked;
   }
   await takeDiskText(t);
@@ -12932,15 +13204,17 @@ async function takeDiskText(t: FileTab): Promise<void> {
 /// editor has taken that text by the yes, the request names it; where it has
 /// not, the server refuses again and the page asks again.
 async function askReloadAgain(tabId: string, path: string): Promise<void> {
-  if (await readToAskAgain(path) === null || liveFileTabById(tabId)?.path !== path) return;
+  if (await readToAskAgain(path) === null) return;
+  const shown = liveFileTabById(tabId);
+  if (shown?.path !== path) return;
   const ok = await uiConfirm({
     title: "Reload from disk?",
     message: `${path} changed after Reload from disk was chosen, and nothing was reloaded. ${DOC_DISK_CONFLICT_BODY}`,
     confirmLabel: "Use disk text (replace everyone's live edits)",
     destructive: true,
   });
-  const asked = liveFileTabById(tabId);
-  if (!ok || !asked || asked.path !== path) return;
+  const asked = tabOfLife(shown);
+  if (!ok || !asked || !stillChosenFor(shown, path)) return;
   await takeDiskText(asked);
 }
 
@@ -12966,7 +13240,7 @@ export async function overwriteDiskConflict(tabId: string, byOp?: string): Promi
   if (barrierRefusesTab(tabId, byOp)) return;
   const found = findFileTabById(tabId);
   if (!found || !found.tab.diskConflicted || found.tab.doc?.firstAttachChoice) return;
-  await askOverwriteDisk(tabId, DOC_DISK_CONFLICT_BODY);
+  await askOverwriteDisk(tabId, DOC_DISK_CONFLICT_BODY, byOp);
 }
 
 /// Ask Overwrite disk's question with `message` and, on yes, send it, naming
@@ -12983,9 +13257,10 @@ export async function overwriteDiskConflict(tabId: string, byOp?: string): Promi
 /// server refuses, and the question is asked again over the new side, as the
 /// dialog's is. It sends nothing more where the conflict is over, the person
 /// says no, or the read fails.
-async function askOverwriteDisk(tabId: string, message: string): Promise<void> {
+async function askOverwriteDisk(tabId: string, message: string, byOp?: string): Promise<void> {
   const shown = liveFileTabById(tabId);
-  const shownDisk = shown ? conflictDiskOf(shown) : undefined;
+  if (!shown) return;
+  const shownDisk = conflictDiskOf(shown);
   const ok = await uiConfirm({
     title: "Choose the live document or the disk file",
     message,
@@ -12995,9 +13270,11 @@ async function askOverwriteDisk(tabId: string, message: string): Promise<void> {
   if (!ok) return;
   // Asked again of the tab the layout holds once the question is answered:
   // a move may have replaced it, and the conflict may have ended or turned
-  // into a choice meanwhile.
-  const asked = liveFileTabById(tabId);
-  if (!asked || !asked.diskConflicted || asked.doc?.firstAttachChoice) return;
+  // into a choice meanwhile. The answer is for the tab the question was
+  // about, and is not sent once a close froze that tab (`stillChosenFor`).
+  const asked = tabOfLife(shown);
+  if (!asked || !stillChosenFor(shown, asked.path, byOp)) return;
+  if (!asked.diskConflicted || asked.doc?.firstAttachChoice) return;
   const path = asked.path;
   const chosen = chosenOnTab(asked);
   if (chosen === null) {
@@ -13012,11 +13289,11 @@ async function askOverwriteDisk(tabId: string, message: string): Promise<void> {
     let disk = shownDisk;
     if (disk?.side === undefined) {
       const read = await readConflictSide(tabId, path);
-      if (read === "stop") return;
+      if (read === "stop" || !stillChosenFor(shown, path, byOp)) return;
       disk = read ?? disk;
     }
     await sendResolution(path, "overwrite", overDisk(chosen, disk), (response) => {
-      const live = liveFileTabById(tabId);
+      const live = tabOfLife(shown);
       if (live && live.path === path) adoptConflictResolution(live, response, "server");
     });
   } catch (e) {
@@ -13028,7 +13305,7 @@ async function askOverwriteDisk(tabId: string, message: string): Promise<void> {
       return;
     }
     const read = await readToAskAgain(path);
-    if (read === null || liveFileTabById(tabId)?.path !== path) return;
+    if (read === null || !stillChosenFor(shown, path, byOp)) return;
     if (read.disk_conflicted !== true) {
       notify(`Overwrite disk was not applied: ${path} changed after it was chosen, and its conflict with the disk is over.`);
       return;
@@ -13039,9 +13316,9 @@ async function askOverwriteDisk(tabId: string, message: string): Promise<void> {
     // side the Overwrite was refused over is a word the server has not caught
     // up with, and the conflict takes the file in. The sessions at the path
     // took the read's side (`readToAskAgain`), and the tab takes it here.
-    const live = liveFileTabById(tabId);
+    const live = tabOfLife(shown);
     if (live) takeConflictDisk(live, read);
-    await askOverwriteDisk(tabId, `${path} changed after Overwrite disk was chosen, and nothing was written. ${DOC_DISK_CONFLICT_BODY}`);
+    await askOverwriteDisk(tabId, `${path} changed after Overwrite disk was chosen, and nothing was written. ${DOC_DISK_CONFLICT_BODY}`, byOp);
   }
 }
 

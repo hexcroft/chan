@@ -50,7 +50,11 @@ export type RiskReason =
   | "gone-draft"
   /// A check of whether its file is there has not answered.
   | "unchecked-file"
-  /// A classic save of it runs, or one failed over text not its saved text.
+  /// A save of it is out that can still write its text by a request of its
+  /// own (a classic save past its live session's answer, a Save as new
+  /// draft), or one failed over text not its saved text. A save that waits
+  /// on the tab's live session is not one: the session's terms below say
+  /// what it has not settled.
   | "save"
   /// A first attach asks the person which text to keep.
   | "first-attach"

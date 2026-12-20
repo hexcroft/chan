@@ -20,6 +20,7 @@ import { api } from "../api/client";
 import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
 import type { MockWorkspaceStore } from "../demo/store";
 import { trackTimers, type TimerTrack } from "../demo/timers";
+import { closeBarrierOp, lowerCloseBarrier, raiseCloseBarrier } from "../state/closeBarrier.svelte";
 import { confirmState, resolveConfirm } from "../state/confirm.svelte";
 import { resetDraftsForTests } from "../state/drafts.svelte";
 import { bufferKey, readEditorBuffer } from "../state/editorBuffer";
@@ -29,9 +30,11 @@ import { installRecovery, plantCopy, storedCopies, storedCopyText } from "../__t
 import { dismissStatus, refreshWorkspace, ui } from "../state/store.svelte";
 import {
   closeTab,
+  holdClassicWrites,
   isDirty,
   layout,
   markTabFileMissing,
+  releaseClassicWrites,
   restoreLayout,
   serializeLayout,
   type FileTab,
@@ -86,6 +89,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  const op = closeBarrierOp();
+  if (op !== null) lowerCloseBarrier(op);
+  releaseClassicWrites("op-close");
   if (confirmState.open) resolveConfirm(false);
   for (const view of mounted.splice(0)) unmount(view);
   document.body.innerHTML = "";
@@ -369,5 +375,23 @@ describe("Save as new draft, from the missing state", () => {
     expect({ other: { path: tabs[1]!.path, missing: tabs[1]!.fileMissing !== null }, record: stored(GONE) }).toEqual({
       other: { path: GONE, missing: true }, record: TEXT,
     });
+  });
+});
+
+describe("Save as new draft, while a close decides about the tab", () => {
+  test.each([
+    ["has frozen the page", () => raiseCloseBarrier("op-close", { kind: "page" }), () => lowerCloseBarrier("op-close")],
+    ["has frozen the tab", (tab: FileTab) => raiseCloseBarrier("op-close", { kind: "targets", lifetimes: new Set([tab.tabLifetimeId]), panes: new Set<string>() }), () => lowerCloseBarrier("op-close")],
+    ["holds the tab's writes", (tab: FileTab) => holdClassicWrites("op-close", [tab.tabLifetimeId]), () => releaseClassicWrites("op-close")],
+  ] as const)("is not offered while the close %s, and is offered again once it lets the tab go", async (_what, hold, release) => {
+    const { target, tabs } = await host(goneTab(TEXT));
+    const before = button(target, "Save as new draft").disabled;
+    hold(tabs[0]!);
+    await settle(1);
+    const held = button(target, "Save as new draft").disabled;
+    release();
+    await settle(1);
+
+    expect({ before, held, after: button(target, "Save as new draft").disabled }).toEqual({ before: false, held: true, after: false });
   });
 });
