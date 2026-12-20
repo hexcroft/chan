@@ -38,6 +38,27 @@ fn temp_name(destination: AtomicWriteDestination, sequence: u64) -> String {
     format!("{PREFIX}{marker}{:x}-{sequence:016x}", std::process::id())
 }
 
+/// Whether `name` has the exact shape [`temp_name`] gives every name this
+/// writer makes: the prefix, the create marker or nothing, the process id
+/// in one to eight lowercase hex digits, a `-`, and the sequence in sixteen
+/// lowercase hex digits, with nothing after it. Narrower than the reserved
+/// namespace, which is the prefix alone: a name with anything else after
+/// the prefix, a `.` or a `~` included, is not one this writer made.
+pub(crate) fn is_made_temp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(PREFIX) else {
+        return false;
+    };
+    let rest = rest.strip_prefix(CREATE_MARKER).unwrap_or(rest);
+    let Some((pid, sequence)) = rest.split_once('-') else {
+        return false;
+    };
+    let hex = |part: &str| {
+        part.bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    (1..=8).contains(&pid.len()) && hex(pid) && sequence.len() == 16 && hex(sequence)
+}
+
 fn create_named<T>(
     destination: AtomicWriteDestination,
     counter: &AtomicU64,
@@ -175,6 +196,19 @@ impl<P: Deref<Target = Dir>> AtomicWriteTemp<P> {
         let stage = crate::no_replace::PrivateStage::created_as(Path::new(name), self.as_file())?;
         drop(self.file.take());
         crate::no_replace::publish(&self.parent, stage, Path::new(leaf))?;
+        self.name = None;
+        Ok(())
+    }
+
+    /// [`publish_new`](Self::publish_new) by an arm that shows the whole
+    /// file at once or nothing ([`crate::no_replace::publish_whole`]): where
+    /// the filesystem has neither the no-replace rename nor hard links
+    /// nothing is made at `leaf`, and the temporary is removed as it drops.
+    pub(super) fn publish_new_whole(mut self, leaf: &OsStr) -> io::Result<()> {
+        let name = self.name.as_ref().expect("temporary owns its name");
+        let stage = crate::no_replace::PrivateStage::created_as(Path::new(name), self.as_file())?;
+        drop(self.file.take());
+        crate::no_replace::publish_whole(&self.parent, stage, Path::new(leaf))?;
         self.name = None;
         Ok(())
     }
@@ -323,6 +357,43 @@ mod tests {
         let root = TempDir::new().unwrap();
         let dir = Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
         (root, dir)
+    }
+
+    /// Every name the writer makes has its exact shape, of either
+    /// destination, and no name that goes on after one, as a record's, a
+    /// journal's or a numbered copy's would, has it; nor does any other
+    /// name in the reserved namespace.
+    #[test]
+    fn made_names_have_the_writers_shape_and_no_record_name_does() {
+        for destination in [
+            AtomicWriteDestination::Create,
+            AtomicWriteDestination::Replace,
+        ] {
+            for sequence in [0, 1, 0xabc, u64::MAX] {
+                let name = temp_name(destination, sequence);
+                assert!(is_made_temp_name(&name), "{name}");
+                for tail in [".json", ".journal", ".json~2", ".journal~3", "-1"] {
+                    let longer = format!("{name}{tail}");
+                    assert!(!is_made_temp_name(&longer), "{longer}");
+                }
+            }
+        }
+        for name in [
+            ".chan-write-",
+            ".chan-write-leftover",
+            ".chan-write-notes.md.json",
+            ".chan-write-new-notes.md.journal",
+            ".chan-write-1-000000000000000",
+            ".chan-write-1-00000000000000000",
+            ".chan-write-123456789-0000000000000000",
+            ".chan-write--0000000000000000",
+            ".chan-write-A-0000000000000000",
+            ".chan-write-1-000000000000000G",
+            ".chan-write-new-new-1-0000000000000000",
+            "chan-write-1-0000000000000000",
+        ] {
+            assert!(!is_made_temp_name(name), "{name}");
+        }
     }
 
     #[test]
@@ -741,7 +812,8 @@ mod tests {
     fn sidecar_stream_uses_reserved_names_and_retains_its_failure_contract() {
         let (root, dir) = fixture();
         let store =
-            crate::sidecar_store::SidecarStore::open(root.path().to_path_buf(), 64).unwrap();
+            crate::sidecar_store::SidecarStore::open(root.path().to_path_buf(), root.path(), 64)
+                .unwrap();
         store
             .write_atomic_stream("record.json", AtomicWriteKind::Bytes, |sink| {
                 let names: Vec<_> = dir

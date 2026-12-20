@@ -6301,6 +6301,7 @@ mod tests {
         let _frames = attachment.take_frames();
         attachment
             .push(
+                Ok(&workspace),
                 0,
                 None,
                 vec![crate::doc_sessions::changes::UpdateJson {
@@ -6308,6 +6309,7 @@ mod tests {
                     changes: serde_json::from_value(serde_json::json!([5, [0, "Y"]])).unwrap(),
                 }],
             )
+            .await
             .expect("push");
         // A flusher pass records the text; its write waits out the debounce.
         state
@@ -6386,7 +6388,8 @@ mod tests {
                 .expect("attach document");
             let _frames = attachment.take_frames();
             attachment
-                .push(0, None, doc_edit(5, " edited"))
+                .push(Ok(&workspace), 0, None, doc_edit(5, " edited"))
+                .await
                 .expect("edit");
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
@@ -6482,7 +6485,8 @@ mod tests {
                 .expect("attach document");
             let _frames = attachment.take_frames();
             attachment
-                .push(0, None, doc_edit(5, " edited"))
+                .push(Ok(&workspace), 0, None, doc_edit(5, " edited"))
+                .await
                 .expect("edit");
             let (entered_tx, entered) = tokio::sync::oneshot::channel();
             let (release, release_rx) = tokio::sync::oneshot::channel();
@@ -6553,7 +6557,8 @@ mod tests {
     /// an earlier edit is recorded, the latest reaches neither (a read-only
     /// folder and a read-only record directory). The workspace stays
     /// mounted, the session holds the latest edit, its attachment hears no
-    /// `closed`, and it takes the next edit.
+    /// `closed`, and it stays open to the next edit, which the read-only
+    /// record directory refuses as not recorded.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mounted_removal_keeps_a_document_live_while_its_text_is_in_neither_file_nor_record()
@@ -6573,7 +6578,8 @@ mod tests {
             .expect("attach document");
         let mut frames = attachment.take_frames();
         attachment
-            .push(0, None, doc_edit(5, " first"))
+            .push(Ok(&workspace), 0, None, doc_edit(5, " first"))
+            .await
             .expect("first edit");
         attachment.session().persist_recovery(&workspace).await;
         assert!(
@@ -6588,7 +6594,8 @@ mod tests {
         let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
             || std::fs::write(records.join("probe"), b"").is_ok();
         attachment
-            .push(1, None, doc_edit(11, " latest"))
+            .session()
+            .apply_replace("c1", "hello first latest")
             .expect("latest edit");
         drop(workspace);
 
@@ -6599,7 +6606,21 @@ mod tests {
             .map(|session| session.http_read_view().content);
         let mounted = host.is_root_mounted(root.path());
         let closed = heard_closed(&mut frames);
-        let pushed = attachment.push(2, None, doc_edit(18, "!"));
+        let pushed = attachment
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                2,
+                None,
+                doc_edit(18, "!"),
+            )
+            .await;
+        let after = state
+            .doc_sessions
+            .get("note.md")
+            .map(|session| session.http_read_view().content);
         mode(root.path(), 0o755);
         mode(&records, 0o755);
         if privileged {
@@ -6611,9 +6632,22 @@ mod tests {
             "the removal answered {removed:?}"
         );
         assert_eq!(
-            (held.as_deref(), mounted, closed, pushed.is_ok()),
-            (Some("hello first latest"), true, false, true),
-            "(the held text, mounted, closed, the next edit taken) after {removed:?}"
+            (
+                held.as_deref(),
+                mounted,
+                closed,
+                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded)),
+                after.as_deref()
+            ),
+            (
+                Some("hello first latest"),
+                true,
+                false,
+                true,
+                Some("hello first latest")
+            ),
+            "(the held text, mounted, closed, the next edit refused not-recorded by the \
+             read-only store, the text after it) after {removed:?}"
         );
     }
 
@@ -6713,7 +6747,10 @@ mod tests {
             .await
             .expect("attach document");
         let _frames = attachment.take_frames();
-        attachment.push(0, None, doc_edit(5, "X")).expect("push");
+        attachment
+            .push(Ok(&workspace), 0, None, doc_edit(5, "X"))
+            .await
+            .expect("push");
         attachment.session().persist_recovery(&workspace).await;
         assert!(record.is_file(), "fixture: the text is recorded");
         let (entered, at_record) = tokio::sync::oneshot::channel();
@@ -6731,7 +6768,17 @@ mod tests {
             tokio::spawn(async move { host.remove_workspace_for_root(&root, false).await })
         };
         at_record.await.expect("the removal reached the record");
-        let pushed = attachment.push(1, None, doc_edit(6, "Y"));
+        let pushed = attachment
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                1,
+                None,
+                doc_edit(6, "Y"),
+            )
+            .await;
         release.send(()).expect("release the record");
         let removed = removing.await.expect("removal task");
         let on_disk = std::fs::read_to_string(root.path().join("note.md")).expect("read note");
@@ -6782,7 +6829,7 @@ mod tests {
     /// write the tenant's reconciler makes of the session after its close,
     /// a late reconcile of the close's own file write, as a push to a
     /// closed session. Either way nothing is taken.
-    fn refused_by_a_close(pushed: &Result<(), crate::doc_sessions::PushError>) -> bool {
+    fn refused_by_a_close(pushed: &Result<u64, crate::doc_sessions::PushError>) -> bool {
         matches!(
             pushed,
             Err(crate::doc_sessions::PushError::Resetting | crate::doc_sessions::PushError::Closed)
@@ -6790,14 +6837,26 @@ mod tests {
     }
 
     /// A push of `text` at the end of the session's text, on the version it
-    /// holds now, so a push that is taken is applied, not answered stale.
-    fn push_at_end(
+    /// holds now, so a push that is taken is applied, not answered stale. The
+    /// push is given what `state` answers for its workspace at that moment.
+    async fn push_at_end(
+        state: &crate::state::AppState,
         attachment: &crate::doc_sessions::DocAttachHandle,
         text: &str,
-    ) -> Result<(), crate::doc_sessions::PushError> {
+    ) -> Result<u64, crate::doc_sessions::PushError> {
         let view = attachment.session().http_read_view();
         let end = view.content.encode_utf16().count() as u64;
-        attachment.push(view.authority_version, None, doc_edit(end, text))
+        attachment
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                view.authority_version,
+                None,
+                doc_edit(end, text),
+            )
+            .await
     }
 
     /// The editors' freeze is held by each holder, not set by the last one:
@@ -6833,7 +6892,10 @@ mod tests {
             if write == 1 {
                 drop(earlier.take());
             } else {
-                pushes.push(push_at_end(&attachment, "Y"));
+                pushes.push(
+                    futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
+                        .expect("a push answers in one poll"),
+                );
             }
         })
         .await;
@@ -6865,7 +6927,10 @@ mod tests {
             .await
             .expect("attach document");
         let _frames = attachment.take_frames();
-        attachment.push(0, None, doc_edit(5, "X")).expect("push");
+        attachment
+            .push(Ok(&workspace), 0, None, doc_edit(5, "X"))
+            .await
+            .expect("push");
         attachment.session().persist_recovery(&workspace).await;
         drop(workspace);
         let session = Arc::clone(attachment.session());
@@ -6876,7 +6941,10 @@ mod tests {
         };
         let mut pushes = Vec::new();
         let removed = crate::doc_sessions::at_each_record_write(&session, removing, |_| {
-            pushes.push(push_at_end(&attachment, "Y"));
+            pushes.push(
+                futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
+                    .expect("a push answers in one poll"),
+            );
         })
         .await;
         assert!(pushes.len() >= 2, "fixture: the removal wrote {pushes:?}");
@@ -6922,7 +6990,10 @@ mod tests {
             .await
             .expect("attach other");
         let _other_frames = other.take_frames();
-        other.push(0, None, doc_edit(4, "Z")).expect("dirty other");
+        other
+            .push(Ok(&workspace), 0, None, doc_edit(4, "Z"))
+            .await
+            .expect("dirty other");
         drop(workspace);
         let mode = |dir: &Path, mode| {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("mode")
@@ -6988,7 +7059,7 @@ mod tests {
         let reset = within("the reset's answer", resetting)
             .await
             .expect("reset task");
-        let pushed = push_at_end(&attachment, "Y");
+        let pushed = push_at_end(&state, &attachment, "Y").await;
         release_record
             .send(())
             .expect("release the hold's record write");
@@ -7024,7 +7095,10 @@ mod tests {
             .await
             .expect("attach document");
         let _frames = attachment.take_frames();
-        attachment.push(0, None, doc_edit(5, "X")).expect("push");
+        attachment
+            .push(Ok(&workspace), 0, None, doc_edit(5, "X"))
+            .await
+            .expect("push");
         attachment.session().persist_recovery(&workspace).await;
         drop(workspace);
         let session = Arc::clone(attachment.session());
@@ -7035,7 +7109,10 @@ mod tests {
         };
         let mut pushes = Vec::new();
         let closed = crate::doc_sessions::at_each_record_write(&session, closing, |_| {
-            pushes.push(push_at_end(&attachment, "Y"));
+            pushes.push(
+                futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
+                    .expect("a push answers in one poll"),
+            );
         })
         .await;
         assert!(pushes.len() >= 2, "fixture: the close wrote {pushes:?}");
@@ -7169,7 +7246,8 @@ mod tests {
     /// A turn-off refuses before it closes anything while a document's text
     /// has reached neither its file nor its record, as a removal does: the
     /// workspace stays mounted, the session holds the latest edit, hears no
-    /// `closed`, and takes the next edit.
+    /// `closed`, and stays open to the next edit, which the read-only record
+    /// directory refuses as not recorded.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_turn_off_keeps_a_document_live_while_its_text_is_in_neither_file_nor_record() {
@@ -7188,7 +7266,8 @@ mod tests {
             .expect("attach document");
         let mut frames = attachment.take_frames();
         attachment
-            .push(0, None, doc_edit(5, " first"))
+            .push(Ok(&workspace), 0, None, doc_edit(5, " first"))
+            .await
             .expect("first edit");
         attachment.session().persist_recovery(&workspace).await;
         let mode = |dir: &Path, mode| {
@@ -7199,7 +7278,8 @@ mod tests {
         let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
             || std::fs::write(records.join("probe"), b"").is_ok();
         attachment
-            .push(1, None, doc_edit(11, " latest"))
+            .session()
+            .apply_replace("c1", "hello first latest")
             .expect("latest edit");
         drop(workspace);
 
@@ -7214,7 +7294,21 @@ mod tests {
             .map(|session| session.http_read_view().content);
         let mounted = host.is_root_mounted(root.path());
         let heard = heard_closed(&mut frames);
-        let pushed = attachment.push(2, None, doc_edit(18, "!"));
+        let pushed = attachment
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                2,
+                None,
+                doc_edit(18, "!"),
+            )
+            .await;
+        let after = state
+            .doc_sessions
+            .get("note.md")
+            .map(|session| session.http_read_view().content);
         mode(root.path(), 0o755);
         mode(&records, 0o755);
         if privileged {
@@ -7226,9 +7320,22 @@ mod tests {
             "the turn-off answered {closed:?}"
         );
         assert_eq!(
-            (held.as_deref(), mounted, heard, pushed.is_ok()),
-            (Some("hello first latest"), true, false, true),
-            "(the held text, mounted, closed, the next edit taken) after {closed:?}"
+            (
+                held.as_deref(),
+                mounted,
+                heard,
+                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded)),
+                after.as_deref()
+            ),
+            (
+                Some("hello first latest"),
+                true,
+                false,
+                true,
+                Some("hello first latest")
+            ),
+            "(the held text, mounted, closed, the next edit refused not-recorded by the \
+             read-only store, the text after it) after {closed:?}"
         );
     }
 
@@ -7361,7 +7468,8 @@ mod tests {
             let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
                 || std::fs::write(records.join("probe"), b"").is_ok();
             attachment
-                .push(0, None, doc_edit(5, " unkept"))
+                .session()
+                .apply_replace("c1", "hello unkept")
                 .expect("edit");
             drop(workspace);
             Self {
@@ -7447,7 +7555,10 @@ mod tests {
             .await
             .expect("attach drawing");
         let _canvas_frames = canvas.take_frames();
-        attachment.push(0, None, doc_edit(3, "Y")).expect("edit");
+        attachment
+            .push(Ok(&workspace), 0, None, doc_edit(3, "Y"))
+            .await
+            .expect("edit");
         canvas
             .push(
                 vec![serde_json::json!({
@@ -7507,7 +7618,10 @@ mod tests {
             .await
             .expect("attach drawing");
         let _canvas_frames = canvas.take_frames();
-        attachment.push(0, None, doc_edit(3, "Y")).expect("edit");
+        attachment
+            .push(Ok(&workspace), 0, None, doc_edit(3, "Y"))
+            .await
+            .expect("edit");
         canvas
             .push(
                 vec![serde_json::json!({
@@ -7604,7 +7718,7 @@ mod tests {
             }
             () = tokio::time::sleep(STEP_BOUND) => panic!("the removal did not answer"),
         };
-        let pushed = push_at_end(&attachment, "!");
+        let pushed = push_at_end(&state, &attachment, "!").await;
         assert_eq!(
             (held, removed.ok(), pushed.is_ok()),
             (
@@ -7657,14 +7771,14 @@ mod tests {
         let removed = within("the removal's answer at its bound", removing)
             .await
             .expect("removal task");
-        let pushed_while_held = push_at_end(&attachment, "!");
+        let pushed_while_held = push_at_end(&state, &attachment, "!").await;
         // By the keys the host stores: the stuck hold keeps the cell itself.
         let mounted =
             host.is_canonical_root_mounted(&root.path().canonicalize().expect("canonical root"));
         release.send(()).expect("release the hold");
         let resumed = tokio::time::timeout(STEP_BOUND, async {
             loop {
-                if push_at_end(&attachment, "!").is_ok() {
+                if push_at_end(&state, &attachment, "!").await.is_ok() {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -7865,8 +7979,26 @@ mod tests {
         mode(&records, 0o555);
         let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
             || std::fs::write(records.join("probe"), b"").is_ok();
+        let view = attachment.session().http_read_view();
+        let answered = attachment
+            .push(
+                match second.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                view.authority_version,
+                None,
+                Vec::new(),
+            )
+            .await;
+        assert!(
+            answered.is_ok(),
+            "an empty push at the head, answered with no step and no I/O, shows the second \
+             mount neither frozen nor closed while the first close is suspended: {answered:?}"
+        );
         attachment
-            .push(0, None, doc_edit(5, " new mount only copy"))
+            .session()
+            .apply_replace("c1", &format!("{} new mount only copy", view.content))
             .expect("the second mount takes the edit");
 
         let closed = within("the first close's answer", first_close).await;
@@ -7915,8 +8047,12 @@ mod tests {
         {
             let attachment = Arc::clone(&attachment);
             let pushed = Arc::clone(&pushed);
+            let state = Arc::clone(&state);
             host.test_on_next_detach(move || {
-                *pushed.lock().unwrap() = Some(push_at_end(&attachment, "Y"));
+                *pushed.lock().unwrap() = Some(
+                    futures::FutureExt::now_or_never(push_at_end(&state, &attachment, "Y"))
+                        .expect("a push answers in one poll"),
+                );
             });
         }
         let removed = within(
@@ -8209,14 +8345,12 @@ mod tests {
             }
             let privileged = std::fs::write(root.path().join("probe"), b"").is_ok()
                 || std::fs::write(records.join("probe"), b"").is_ok();
-            send_frame(
-                &mut socket,
-                serde_json::json!({
-                    "type": "push", "version": 0,
-                    "updates": [{"clientID": "c1", "changes": [5, [0, " unkept"]]}],
-                }),
-            )
-            .await;
+            state
+                .doc_sessions
+                .get("note.md")
+                .expect("the page's session")
+                .apply_replace("c1", "hello unkept")
+                .expect("edit");
             until("the pushed edit", || {
                 state
                     .doc_sessions
@@ -8813,7 +8947,9 @@ mod tests {
                 .await
                 .expect("attach");
             let _frames = page.take_frames();
-            page.push(0, None, doc_edit(5, " unwritten")).expect("push");
+            page.push(Ok(&workspace), 0, None, doc_edit(5, " unwritten"))
+                .await
+                .expect("push");
             drop(page);
             mounted.push((config, root, host, state));
         }

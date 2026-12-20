@@ -373,6 +373,21 @@ impl RootedFs {
         Ok(())
     }
 
+    /// The root a [`fs_ops::climb`] from a directory under it stops at: the
+    /// device and inode this root keeps and
+    /// [`ensure_root_available`](Self::ensure_root_available) compares, as
+    /// the root handle holds them now. Off Unix it carries nothing.
+    pub(crate) fn climb_top(&self) -> fs_ops::ClimbTop {
+        #[cfg(unix)]
+        let (dev, ino) = self.root.read().unwrap_or_else(|e| e.into_inner()).identity;
+        fs_ops::ClimbTop {
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        }
+    }
+
     /// Canonical root as the live handle resolved it. Owned rather than
     /// borrowed: a remount can replace it, so there is no stable reference
     /// to hand out.
@@ -757,34 +772,126 @@ impl RootedFs {
     where
         F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
     {
+        self.write_atomic_stream_reported(rel, kind, publication, fs_ops::Durability::Folder, feed)
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`write_atomic_stream_as`](Self::write_atomic_stream_as), answering
+    /// beside a failure whether the name may hold anything of the write:
+    /// the gates, the preflight and everything up to the publication call
+    /// are [`fs_ops::Published::No`]; the call answers for itself; the
+    /// root's check and the final stat after it are
+    /// [`fs_ops::Published::Unknown`]. `durability` says what is synced
+    /// after the file's folder.
+    pub(crate) fn write_atomic_stream_reported<F>(
+        &self,
+        rel: &str,
+        kind: AtomicWriteKind,
+        publication: fs_ops::Publication,
+        durability: fs_ops::Durability,
+        feed: F,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.write_reported_in(None, rel, kind, publication, durability, feed)
+    }
+
+    /// [`write_atomic_stream_reported`](Self::write_atomic_stream_reported),
+    /// replacing the file, into `folder`, the caller's handle of the folder
+    /// `rel` names, which the caller opened and holds: the temporary is made
+    /// in that very folder and takes the name there, never in a folder
+    /// opened again by the path, and only while the path from the root
+    /// still names `folder` once the body is synced. A path that names
+    /// another folder by then, or none, publishes nothing and is
+    /// [`ChanError::WriteConflict`], [`fs_ops::Published::No`]
+    /// ([`fs_ops::stream_and_publish_into`]).
+    pub(crate) fn write_atomic_stream_into<F>(
+        &self,
+        folder: &cap_std::fs::Dir,
+        rel: &str,
+        kind: AtomicWriteKind,
+        feed: F,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        self.write_reported_in(
+            Some(folder),
+            rel,
+            kind,
+            fs_ops::Publication::Replace,
+            fs_ops::Durability::Folder,
+            feed,
+        )
+    }
+
+    /// The write of both: into `folder` where the caller holds one, else
+    /// into the folder the path names when the write opens it.
+    fn write_reported_in<F>(
+        &self,
+        folder: Option<&cap_std::fs::Dir>,
+        rel: &str,
+        kind: AtomicWriteKind,
+        publication: fs_ops::Publication,
+        durability: fs_ops::Durability,
+        feed: F,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure>
+    where
+        F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+    {
+        use fs_ops::WriteFailure;
         if kind == AtomicWriteKind::Text && !self.editable_text_gate(rel) {
-            return Err(ChanError::NotEditableText(rel.to_string()));
+            return Err(WriteFailure::none(ChanError::NotEditableText(
+                rel.to_string(),
+            )));
         }
-        let writable = self.ensure_writable(rel)?;
+        let writable = self.ensure_writable(rel).map_err(WriteFailure::none)?;
         let destination = if writable.stat.is_some() {
             fs_ops::AtomicWriteDestination::Replace
         } else {
             fs_ops::AtomicWriteDestination::Create
         };
         let policy = self.write_policy(rel, kind, writable.stat.as_ref().map(|stat| stat.size));
-        let (dir, rel_path) = self.resolve_io(rel)?;
-        fs_ops::stream_and_publish_in(
-            &dir,
-            &rel_path,
-            destination,
-            kind,
-            policy.limit,
-            policy.validate_utf8,
-            publication,
-            &self.root_look(),
-            feed,
-        )
-        .map_err(|error| self.write_failed(rel, &policy, error))?;
+        let (dir, rel_path) = self.resolve_io(rel).map_err(WriteFailure::none)?;
+        let point = self.root_look();
+        let written = match folder {
+            None => fs_ops::stream_and_publish_as(
+                &dir,
+                &rel_path,
+                destination,
+                kind,
+                policy.limit,
+                policy.validate_utf8,
+                publication,
+                durability,
+                &point,
+                feed,
+            ),
+            Some(folder) => fs_ops::stream_and_publish_into(
+                &dir,
+                folder,
+                &rel_path,
+                destination,
+                kind,
+                policy.limit,
+                policy.validate_utf8,
+                publication,
+                durability,
+                &point,
+                feed,
+            ),
+        };
+        written.map_err(|failure| WriteFailure {
+            error: self.write_failed(rel, &policy, failure.error),
+            published: failure.published,
+        })?;
         // The write may have begun while the root still existed and completed
         // through the retained capability after its pathname was removed.
         // Do not report that unreachable commit as success.
-        self.ensure_root_available()?;
-        self.stat(rel)
+        self.ensure_root_available()
+            .map_err(WriteFailure::unknown)?;
+        self.stat(rel).map_err(WriteFailure::unknown)
     }
 
     /// Create the file `rel` from caller-fed chunks, only where nothing has
@@ -1188,10 +1295,14 @@ impl RootedFs {
     /// file a part of it, or a text spliced from two versions of it (a file
     /// truncated, appended to or written again in place while it was read,
     /// its modification time put back or not). The change time is the
-    /// inode's `ctime` on Unix and the handle's `ChangeTime` on Windows;
-    /// where the platform or the handle reports none, the size and the
-    /// modification time decide alone, and a rewrite in place that keeps the
-    /// size and puts the modification time back is not seen there. A file
+    /// inode's `ctime` on Unix and the handle's `ChangeTime` on Windows,
+    /// whose query failing fails the read as a stat of the handle that fails
+    /// does; where the platform reports none, the size and the modification
+    /// time decide alone, and a rewrite in place that keeps the size and puts
+    /// the modification time back is not seen there. On any platform, a write
+    /// in place that keeps the size and lands within the same tick of the
+    /// file system's clock as the file's last change moves neither time, so a
+    /// read it falls inside ends in `Done`. A file
     /// with no link left at the end (replaced by a rename or removed while
     /// it was read, which moves its change time as its last link goes) reads
     /// whole: the handle read one version of it to the end. What that leaves
@@ -1225,7 +1336,7 @@ impl RootedFs {
             mtime_ns: mtime_ns_cap(&meta),
             is_dir: false,
         };
-        let changed = change_time_cap(&f, &meta);
+        let changed = self.chunked_read_change_time(&f, &meta, rel, LookStat::First)?;
         if !on_event(TextReadEvent::Meta(&stat)) {
             return Ok(());
         }
@@ -1252,9 +1363,11 @@ impl RootedFs {
             )));
         }
         let end = f.metadata()?;
+        let changed_since =
+            self.chunked_read_change_time(&f, &end, rel, LookStat::Second)? != changed;
         if end.len() != stat.size
             || mtime_ns_cap(&end) != stat.mtime_ns
-            || (change_time_cap(&f, &end) != changed && still_linked(&f, &end))
+            || (changed_since && still_linked(&f, &end))
         {
             return Err(ChanError::Io(format!(
                 "{rel} was written while it was read: it held {} bytes when the read began and \
@@ -1270,6 +1383,243 @@ impl RootedFs {
         }
         let _ = on_event(TextReadEvent::Done);
         Ok(())
+    }
+
+    /// Look at the file `rel` names ([`Look`]): absent, no look, cannot be
+    /// read, or present and read whole through one handle between two
+    /// stats that agree. It never follows a final symlink and never blocks
+    /// on a FIFO: the name is classified by a look in its opened folder that
+    /// follows no link, before anything is opened, and then opened without
+    /// following a link and without blocking. The root is checked first, so
+    /// a lost root is never read as an absent file.
+    pub(crate) fn look(&self, rel: &str) -> Look {
+        use std::io::Read;
+
+        // The root's check comes first: a remount it adopts replaces the
+        // handle the look then reads through.
+        if let Err(error) = self.ensure_root_available() {
+            return root_unanswered(error);
+        }
+        let (dir, rel_path) = match self.resolve_io(rel) {
+            Ok(resolved) => resolved,
+            Err(error) => return Look::CannotBeRead { error, stat: None },
+        };
+        let Some(leaf) = rel_path.file_name() else {
+            return Look::CannotBeRead {
+                error: ChanError::PathEmpty,
+                stat: None,
+            };
+        };
+        let folder = match rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => dir.open_dir(parent),
+            None => dir.try_clone(),
+        };
+        let folder = match folder {
+            Ok(folder) => folder,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.absent(map_cap_err(error, &rel_path));
+            }
+            Err(error) => {
+                return Look::CannotBeRead {
+                    error: map_cap_err(error, &rel_path),
+                    stat: None,
+                }
+            }
+        };
+        #[cfg(unix)]
+        let way = way_to(&dir, &rel_path, &folder);
+        let named = match folder.symlink_metadata(leaf) {
+            Ok(named) => named,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.absent(map_cap_err(error, &rel_path));
+            }
+            Err(error) => return stat_failed(error, &rel_path, None),
+        };
+        if let Err(error) = regular_file(&named, rel, &rel_path) {
+            return Look::CannotBeRead {
+                error,
+                stat: Some(file_stat_from_cap(&named)),
+            };
+        }
+        let mut file = match open_to_look(&folder, leaf) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.absent(map_cap_err(error, &rel_path));
+            }
+            Err(error) => {
+                return Look::CannotBeRead {
+                    error: map_cap_err(error, &rel_path),
+                    stat: Some(file_stat_from_cap(&named)),
+                }
+            }
+        };
+        let first = match self.look_stat(&file, rel, LookStat::First) {
+            Ok(first) => first,
+            Err(error) => return stat_failed(error, &rel_path, Some(file_stat_from_cap(&named))),
+        };
+        // Taken now, before the first byte is read, as the chunked read takes
+        // it: on Windows the change time is the live handle's, not the
+        // stat's, so asked after the read it would already show a change
+        // made during the read.
+        let changed = match self.look_change_time(&file, &first, rel, LookStat::First) {
+            Ok(changed) => changed,
+            Err(error) => return stat_failed(error, &rel_path, Some(file_stat_from_cap(&first))),
+        };
+        let stat = file_stat_from_cap(&first);
+        if let Err(error) = regular_file(&first, rel, &rel_path) {
+            return Look::CannotBeRead {
+                error,
+                stat: Some(stat),
+            };
+        }
+        // Every text a document session can hold is within the record
+        // limit, whatever the transfer ceiling is.
+        let bound = crate::workspace::RECOVERY_RECORD_LIMIT;
+        if stat.size > bound {
+            return Look::CannotBeRead {
+                error: ChanError::Io(format!(
+                    "{rel} holds {} bytes, over the {bound} a look reads",
+                    stat.size
+                )),
+                stat: Some(stat),
+            };
+        }
+        let mut bytes = Vec::with_capacity(usize::try_from(stat.size).unwrap_or(0));
+        if let Err(error) = file.by_ref().take(bound + 1).read_to_end(&mut bytes) {
+            return Look::CannotBeRead {
+                error: map_cap_err(error, &rel_path),
+                stat: Some(stat),
+            };
+        }
+        let second = match self.look_stat(&file, rel, LookStat::Second) {
+            Ok(second) => second,
+            Err(error) => return stat_failed(error, &rel_path, Some(stat)),
+        };
+        let changed_since = match self.look_change_time(&file, &second, rel, LookStat::Second) {
+            Ok(now) => now != changed,
+            Err(error) => return stat_failed(error, &rel_path, Some(stat)),
+        };
+        if second.len() != first.len()
+            || mtime_ns_cap(&second) != mtime_ns_cap(&first)
+            || changed_since
+        {
+            return Look::NoLook(ChanError::Io(format!(
+                "{rel} changed while it was looked at: it held {} bytes at the first stat and {} \
+                 at the second; look again once it is quiet",
+                first.len(),
+                second.len()
+            )));
+        }
+        if bytes.len() as u64 != stat.size {
+            return Look::CannotBeRead {
+                error: ChanError::Io(format!(
+                    "{rel} gave {} bytes where its stat announced {}",
+                    bytes.len(),
+                    stat.size
+                )),
+                stat: Some(stat),
+            };
+        }
+        let sniffed = &bytes[..bytes.len().min(fs_ops::TEXT_SNIFF_BYTES)];
+        if !fs_ops::is_editable_text(rel) && !fs_ops::looks_like_text(sniffed) {
+            return Look::CannotBeRead {
+                error: ChanError::NotEditableText(rel.to_string()),
+                stat: Some(stat),
+            };
+        }
+        #[cfg(unix)]
+        let Some(id) = crate::file_identity::FileId::from_metadata(&first) else {
+            return Look::CannotBeRead {
+                error: ChanError::Io(format!("{rel} is not a regular file")),
+                stat: Some(stat),
+            };
+        };
+        let sha256 = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&bytes).into()
+        };
+        Look::Present(LookedFile {
+            rel: rel.to_string(),
+            bytes,
+            sha256,
+            stat,
+            file,
+            folder,
+            leaf: leaf.to_os_string(),
+            #[cfg(unix)]
+            id,
+            #[cfg(unix)]
+            root: dir,
+            #[cfg(unix)]
+            root_path: self.root_path.clone(),
+            #[cfg(unix)]
+            way,
+            top: self.climb_top(),
+        })
+    }
+
+    /// A look's answer for a name found absent: absent while the root still
+    /// answers, and the root's own answer otherwise.
+    fn absent(&self, error: ChanError) -> Look {
+        match self.ensure_root_available() {
+            Ok(()) => Look::Absent(error),
+            Err(lost) => root_unanswered(lost),
+        }
+    }
+
+    /// A stat of the handle a look reads through, met by the test hook set
+    /// for `rel` and `at` first ([`look_hooks`]).
+    fn look_stat(
+        &self,
+        file: &cap_std::fs::File,
+        rel: &str,
+        at: LookStat,
+    ) -> std::io::Result<cap_std::fs::Metadata> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        look_hooks::run(&self.root_path.join(rel), at)?;
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = (rel, at);
+        file.metadata()
+    }
+
+    /// The change time of the handle a look reads through, `meta` being the
+    /// stat the look just took ([`change_time_queried`]), met by the test
+    /// hook set for `rel` and `at` first ([`look_hooks`]). A query that
+    /// fails is the error, which the look answers as that stat's failure:
+    /// two failed queries would otherwise compare equal, as two samples of
+    /// a file nothing changed do.
+    fn look_change_time(
+        &self,
+        file: &cap_std::fs::File,
+        meta: &cap_std::fs::Metadata,
+        rel: &str,
+        at: LookStat,
+    ) -> std::io::Result<Option<(i64, i64)>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        look_hooks::run_change_time(&self.root_path.join(rel), at)?;
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = (rel, at);
+        change_time_queried(file, meta)
+    }
+
+    /// The change time of the handle the chunked read reads through, `meta`
+    /// being the stat it just took ([`change_time_queried`]), met by the test
+    /// hook set for `rel` and `at` first ([`look_hooks`]). A query that fails
+    /// is the error, which the read answers as that stat's failure: two
+    /// failed queries would otherwise compare equal, as two samples of a file
+    /// nothing changed do.
+    fn chunked_read_change_time(
+        &self,
+        file: &cap_std::fs::File,
+        meta: &cap_std::fs::Metadata,
+        rel: &str,
+        at: LookStat,
+    ) -> std::io::Result<Option<(i64, i64)>> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        look_hooks::run_chunked_read_change_time(&self.root_path.join(rel), at)?;
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        let _ = (rel, at);
+        change_time_queried(file, meta)
     }
 
     /// Atomically write UTF-8 text.
@@ -1292,10 +1642,66 @@ impl RootedFs {
         expected_disk: Option<&str>,
         content: &str,
     ) -> Result<()> {
+        self.write_text_if_unchanged_as(
+            rel,
+            expected_mtime_ns,
+            expected_disk,
+            content,
+            fs_ops::Durability::Folder,
+        )
+        .map(|_| ())
+        .map_err(|failure| failure.error)
+    }
+
+    /// [`write_text_if_unchanged`](Self::write_text_if_unchanged), answering
+    /// the file's stat taken after the write, and beside a failure whether
+    /// the name may hold anything of the write. The gates, the
+    /// compare-and-swap's refusal and every step up to the publication call
+    /// published nothing ([`fs_ops::Published::No`]), and so did a
+    /// create-only publication whose name was taken; any other failure of
+    /// that call, and every failure after it, may follow a published name
+    /// ([`fs_ops::Published::Unknown`]).
+    ///
+    /// After the file's folder it syncs every directory above it up to and
+    /// with the root ([`fs_ops::Durability::ToTop`], from the folder the
+    /// file was named in): a climb that does not meet the root, a sync of
+    /// one of them that fails, and a second climb after the last sync that
+    /// does not meet the directories synced, by identity and in order
+    /// ([`fs_ops::climb_still_meets`]), is a failure after the publication.
+    pub(crate) fn write_text_if_unchanged_reported(
+        &self,
+        rel: &str,
+        expected_mtime_ns: Option<i64>,
+        expected_disk: Option<&str>,
+        content: &str,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
+        self.write_text_if_unchanged_as(
+            rel,
+            expected_mtime_ns,
+            expected_disk,
+            content,
+            fs_ops::Durability::ToTop(self.climb_top()),
+        )
+    }
+
+    /// The conditional text write of
+    /// [`write_text_if_unchanged_reported`](Self::write_text_if_unchanged_reported),
+    /// with `durability` saying what is synced after the file's folder.
+    fn write_text_if_unchanged_as(
+        &self,
+        rel: &str,
+        expected_mtime_ns: Option<i64>,
+        expected_disk: Option<&str>,
+        content: &str,
+        durability: fs_ops::Durability,
+    ) -> std::result::Result<FileStat, fs_ops::WriteFailure> {
+        use fs_ops::WriteFailure;
         if !self.editable_text_gate(rel) {
-            return Err(ChanError::NotEditableText(rel.to_string()));
+            return Err(WriteFailure::none(ChanError::NotEditableText(
+                rel.to_string(),
+            )));
         }
-        let writable = self.ensure_writable(rel)?;
+        let writable = self.ensure_writable(rel).map_err(WriteFailure::none)?;
         let (current, exists) = match writable.stat.as_ref() {
             Some(stat) => (stat.mtime_ns, true),
             None => (None, false),
@@ -1306,20 +1712,25 @@ impl RootedFs {
             _ => true,
         };
         if conflict {
-            return Err(ChanError::WriteConflict {
+            return Err(WriteFailure::none(ChanError::WriteConflict {
                 current_mtime_ns: current,
-            });
+            }));
         }
         let publication = match expected_mtime_ns {
             None => fs_ops::Publication::CreateOnly,
             Some(_) => fs_ops::Publication::Replace,
         };
-        self.write_atomic_stream_as(rel, AtomicWriteKind::Text, publication, |sink| {
-            #[cfg(any(test, feature = "test-hooks"))]
-            crate::workspace::cas_write_hooks::run(&self.root_path.join(rel));
-            sink.write_chunk(content.as_bytes())
-        })
-        .map(|_| ())
+        self.write_atomic_stream_reported(
+            rel,
+            AtomicWriteKind::Text,
+            publication,
+            durability,
+            |sink| {
+                #[cfg(any(test, feature = "test-hooks"))]
+                crate::workspace::cas_write_hooks::run(&self.root_path.join(rel));
+                sink.write_chunk(content.as_bytes())
+            },
+        )
     }
 
     /// Whether the file still carries the bytes a CAS caller last
@@ -1376,16 +1787,10 @@ impl RootedFs {
         self.try_exists(rel).unwrap_or(false)
     }
 
-    /// [`exists`](Self::exists), but an unreachable mount is an error rather
-    /// than a `false`.
-    ///
-    /// The bool form has to answer something when the filesystem itself is
-    /// broken, and "absent" is the only choice it has -- which is a lie a
-    /// caller must not act on destructively. Anything that would TEAR DOWN
-    /// state on absence (the document reconciler's removal path) asks here
-    /// instead, so a stalled network mount cannot be mistaken for the user
-    /// deleting their file. Callers that only decorate a listing keep using
-    /// the lenient bool.
+    /// `Ok(false)` means the name is missing or its entry is not a regular
+    /// file, including a symlink. Keep other lookup errors distinct so a
+    /// caller does not discard session state on a failed lookup. Recognized
+    /// Unix transport errors become [`ChanError::RootUnavailable`].
     pub(crate) fn try_exists(&self, rel: &str) -> Result<bool> {
         let (dir, rel_path) = self.resolve_io(rel)?;
         match dir.symlink_metadata(&rel_path) {
@@ -1395,7 +1800,7 @@ impl RootedFs {
                 path: self.root_path.join(&rel_path),
                 reason: error.to_string(),
             }),
-            Err(_) => Ok(false),
+            Err(error) => Err(map_cap_err(error, &rel_path)),
         }
     }
 
@@ -1453,6 +1858,25 @@ impl RootedFs {
     /// because they could not be read: an entry error, or a type that could
     /// not be read. A name the policy skips is not counted.
     pub(crate) fn list_counted(&self, rel: &str, policy: ListPolicy) -> Result<Listed> {
+        self.list_entries(rel, policy, true)
+    }
+
+    /// [`list_counted`](Self::list_counted) that skips no name of the atomic
+    /// writer's reserved namespace, for a tree whose own names may begin with
+    /// its prefix and whose owner tells the writer's temporaries apart by
+    /// their exact shape ([`fs_ops::is_made_temp_name`]): the editor-session
+    /// store's.
+    pub(crate) fn list_counted_keeping_reserved(
+        &self,
+        rel: &str,
+        policy: ListPolicy,
+    ) -> Result<Listed> {
+        self.list_entries(rel, policy, false)
+    }
+
+    /// The listing of both, skipping every name of the reserved namespace
+    /// where `hide_reserved` says so.
+    fn list_entries(&self, rel: &str, policy: ListPolicy, hide_reserved: bool) -> Result<Listed> {
         let at_root = rel.is_empty() || rel == "." || rel == "/";
         // A `.Drafts/` in the user root is ordinary user content.
         let rel_path = if at_root { None } else { Some(self.rel(rel)?) };
@@ -1509,7 +1933,7 @@ impl RootedFs {
             // An atomic write's temporary sits beside its target until it is
             // renamed over it, so a listing taken mid-write (an upload in
             // progress) or after an interrupted one would otherwise show it.
-            if fs_ops::is_atomic_write_temp_name(&name) {
+            if hide_reserved && fs_ops::is_atomic_write_temp_name(&name) {
                 continue;
             }
             let ft = entry.file_type();
@@ -2535,6 +2959,344 @@ impl std::fmt::Debug for StagedWrite {
     }
 }
 
+/// What a look at a file found ([`crate::Workspace::look`]).
+#[derive(Debug)]
+pub enum Look {
+    /// Nothing has the name: its open, or its look by name, answered
+    /// not-found, with that error, while the root still answered.
+    Absent(ChanError),
+    /// No look was had: the file changed between the look's two stats, or
+    /// a stat failed because the mount or the root does not answer. The
+    /// caller changes nothing and looks again later.
+    NoLook(ChanError),
+    /// What has the name cannot be read as this file's text: a stat that
+    /// failed otherwise, a folder on the way that cannot be opened, an
+    /// entry that is not a regular file, an open or a read that failed, a
+    /// file over the look's bound, or a path the text gates refuse. `stat`
+    /// is the stat the look had, if any.
+    CannotBeRead {
+        error: ChanError,
+        stat: Option<FileStat>,
+    },
+    /// A regular file, read whole.
+    Present(LookedFile),
+}
+
+/// A regular file a look read whole through one handle, between two stats of
+/// that handle that agree in length, modification time and change time. It
+/// keeps that handle and the handle of the file's folder, for
+/// [`sync_as_read`](Self::sync_as_read).
+pub struct LookedFile {
+    rel: String,
+    bytes: Vec<u8>,
+    sha256: [u8; 32],
+    stat: FileStat,
+    file: cap_std::fs::File,
+    folder: cap_std::fs::Dir,
+    leaf: std::ffi::OsString,
+    /// The file's identity at the first stat: inode, length, modification
+    /// and change time.
+    #[cfg(unix)]
+    id: crate::file_identity::FileId,
+    /// The root handle the look resolved its path through.
+    #[cfg(unix)]
+    root: Arc<cap_std::fs::Dir>,
+    /// The path the workspace's root is registered at.
+    #[cfg(unix)]
+    root_path: std::path::PathBuf,
+    /// Each directory from the root to the file's folder, as a walk that
+    /// follows no link met them at the look, nearest the root first
+    /// ([`way_to`]); `None` where that walk did not end at the folder the
+    /// look read in, as where a link is on the way.
+    #[cfg(unix)]
+    way: Option<Vec<crate::file_identity::NodeId>>,
+    top: fs_ops::ClimbTop,
+}
+
+impl std::fmt::Debug for LookedFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LookedFile")
+            .field("rel", &self.rel)
+            .field("len", &self.bytes.len())
+            .field("stat", &self.stat)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LookedFile {
+    /// The file's bytes as read, unchanged: no UTF-8 check, no line-end
+    /// change. Their length is the stat's size.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The SHA-256 of [`bytes`](Self::bytes).
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    /// The stat of the handle the bytes were read through, as both of the
+    /// look's stats agreed it.
+    pub fn stat(&self) -> &FileStat {
+        &self.stat
+    }
+
+    /// Prove that what was read is on stable storage under its path, in
+    /// this order: the file is synced through the handle it was read
+    /// through (the name is never opened again); then the file's folder,
+    /// and each directory above it up to and with the root, found by a climb
+    /// through `..` from that folder and synced nearest first, a climb that
+    /// does not meet the root failing; then, after the last sync, a second
+    /// climb from the same folder must meet, by identity, the directories
+    /// synced, as many and in the same order, so a directory above the folder
+    /// replaced while the climb was synced by one that now holds the folder,
+    /// whose entries were never synced, fails; then the handle's
+    /// identity must still be the one the read took (the inode, the length,
+    /// and the modification and change times, so no write that moved one of
+    /// them reached the file since); then the look's own path is resolved
+    /// again from the workspace's root exactly as the look resolved it,
+    /// through the same
+    /// root handle and following a link inside the root where the look's
+    /// open followed one, and the folder it reaches must be the folder the
+    /// look read in, the name in it must hold the file that was read, and
+    /// the path the root is registered at must still lead to that root.
+    /// Where the look met no link on its path, each directory on the way,
+    /// looked at by its name, must also be the one the look met. Any
+    /// failure is the error, and the caller takes no change.
+    ///
+    /// For a file the look reached through a link inside the root, the
+    /// climb goes through the real parents of the folder that holds the
+    /// file, the directories whose entries name it, so those are synced;
+    /// the directory holding the link's own entry is synced only where it is
+    /// also one of them, and the resolution proves that the path still leads
+    /// to the folder, not that the link's entry is on stable storage.
+    ///
+    /// Off Unix this does nothing and answers `Ok(())`: no sync of a file
+    /// opened for reading is made there and no directory sync exists, so it
+    /// proves nothing.
+    pub fn sync_as_read(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            #[cfg(any(test, feature = "test-hooks"))]
+            fs_ops::durability_hooks::sync_file(&self.file)
+                .map_err(|error| ChanError::io_with_context(error, "fsync file"))?;
+            self.file
+                .sync_all()
+                .map_err(|error| ChanError::io_with_context(error, "fsync file"))?;
+            fs_ops::sync_dir_observed(&self.folder)?;
+            let rel = std::path::Path::new(&self.rel);
+            let synced = fs_ops::sync_climb_to(&self.folder, self.top, rel)?;
+            fs_ops::climb_still_meets(&self.folder, self.top, &synced, rel)?;
+            let now = self
+                .file
+                .metadata()
+                .map_err(|error| ChanError::io_with_context(error, "stat the file read"))?;
+            if crate::file_identity::FileId::from_metadata(&now) != Some(self.id) {
+                return Err(ChanError::Io(format!(
+                    "{} was written since it was read",
+                    self.rel
+                )));
+            }
+            self.still_on_its_path()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (&self.file, &self.folder, &self.leaf, self.top);
+            Ok(())
+        }
+    }
+
+    /// Whether the look's path, resolved again from the workspace's root as
+    /// the look resolved it, names the file that was read: the path the
+    /// root is registered at, looked at as opening the workspace looks at
+    /// it (links before its last component followed, a link at its last
+    /// refused), holds the root the look went through (its device and
+    /// inode); the path's folder, opened from the look's root handle as the
+    /// look opened it, is the folder the look read in; where the look's own
+    /// walk met no link, each directory on the way, looked at by its name
+    /// and passed through ([`folders_on_the_way`]), is the one that walk
+    /// met; and the name in the folder holds the file's inode.
+    ///
+    /// The directories in between are compared only where the look met no
+    /// link: there they also refuse a directory on the way replaced by
+    /// another into which the folder read was moved whole, which the climb
+    /// may not have synced, though the path leads to the same folder.
+    #[cfg(unix)]
+    fn still_on_its_path(&self) -> Result<()> {
+        use crate::file_identity::dir_node;
+        use std::os::unix::fs::MetadataExt as _;
+        let moved = |what: &str| {
+            ChanError::Io(format!(
+                "{} no longer names the file that was read: {what}",
+                self.rel
+            ))
+        };
+        let looked = |error: std::io::Error| {
+            ChanError::io_with_context(error, format!("look at the path of {}", self.rel))
+        };
+        let root = std::fs::symlink_metadata(&self.root_path).map_err(looked)?;
+        if !root.is_dir() || (root.dev(), root.ino()) != (self.top.dev, self.top.ino) {
+            return Err(moved("the workspace's root is another directory"));
+        }
+        let rel_path = fs_ops::validate_rel(&self.rel)?;
+        let folder = match rel_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => self.root.open_dir(parent),
+            None => self.root.try_clone(),
+        };
+        let folder = match folder {
+            Ok(folder) => folder,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Err(moved("its path no longer leads to a folder"))
+            }
+            Err(error) => return Err(looked(error)),
+        };
+        if dir_node(&folder).map_err(looked)? != dir_node(&self.folder).map_err(looked)? {
+            return Err(moved("its path leads to another folder"));
+        }
+        if let Some(way) = &self.way {
+            match folders_on_the_way(&self.root, &rel_path).map_err(looked)? {
+                Some((now, _)) if now == *way => {}
+                _ => return Err(moved("a folder on its path is another directory")),
+            }
+        }
+        let named = match crate::file_identity::file_at(&folder, &self.leaf) {
+            Ok(named) => named,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(looked(error)),
+        };
+        if named.map(|named| named.node()) != Some(self.id.node()) {
+            return Err(moved("its name holds another file"));
+        }
+        Ok(())
+    }
+}
+
+/// The directories from `root` to the folder `rel_path` names, as
+/// [`folders_on_the_way`] meets them, when that walk ends at `folder`, the
+/// folder a look opened: `None` otherwise, as where a link is on the way.
+#[cfg(unix)]
+fn way_to(
+    root: &cap_std::fs::Dir,
+    rel_path: &std::path::Path,
+    folder: &cap_std::fs::Dir,
+) -> Option<Vec<crate::file_identity::NodeId>> {
+    use crate::file_identity::dir_node;
+    let (way, last) = folders_on_the_way(root, rel_path).ok()??;
+    (dir_node(&last).ok()? == dir_node(folder).ok()?).then_some(way)
+}
+
+/// Walk from `root` through each folder of `rel_path`'s parent, each looked
+/// at by its name without following a link and passed through as the
+/// directory that look saw ([`crate::file_identity::pass_dir_at`]): their
+/// identities, nearest the root first, and the last one's handle, a clone of
+/// `root` for a file at the root. `Ok(None)` where a name on the way holds
+/// nothing, or anything but a directory, a link included, or another
+/// directory by the time it is passed through.
+#[cfg(unix)]
+fn folders_on_the_way(
+    root: &cap_std::fs::Dir,
+    rel_path: &std::path::Path,
+) -> std::io::Result<Option<(Vec<crate::file_identity::NodeId>, cap_std::fs::Dir)>> {
+    use crate::file_identity::{dir_at, pass_dir_at};
+    let mut way = Vec::new();
+    let mut at = root.try_clone()?;
+    for folder in rel_path
+        .parent()
+        .into_iter()
+        .flat_map(std::path::Path::components)
+    {
+        let name = folder.as_os_str();
+        let node = match dir_at(&at, name) {
+            Ok(Some(node)) => node,
+            Ok(None) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Some(next) = pass_dir_at(&at, name, node)? else {
+            return Ok(None);
+        };
+        way.push(node);
+        at = next;
+    }
+    Ok(Some((way, at)))
+}
+
+/// Which of a look's two stats of its handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LookStat {
+    /// Before the bytes are read.
+    First,
+    /// After the bytes are read.
+    Second,
+}
+
+/// A look's answer for a root that did not answer its check: no look where
+/// the mount is unreachable, cannot be read where the root is gone or
+/// replaced.
+fn root_unanswered(error: ChanError) -> Look {
+    match error {
+        ChanError::RootUnavailable { .. } => Look::NoLook(error),
+        error => Look::CannotBeRead { error, stat: None },
+    }
+}
+
+/// A look's answer for a stat that failed with `error`: no look where the
+/// mount does not answer ([`is_transport_error`]), cannot be read otherwise.
+fn stat_failed(error: std::io::Error, rel_path: &std::path::Path, stat: Option<FileStat>) -> Look {
+    if is_transport_error(&error) {
+        return Look::NoLook(map_cap_err(error, rel_path));
+    }
+    Look::CannotBeRead {
+        error: map_cap_err(error, rel_path),
+        stat,
+    }
+}
+
+/// `Ok` for a regular file, and for anything else the refusal a text read
+/// gives it: `not a file` for a directory, `SpecialFile` for the rest.
+fn regular_file(meta: &cap_std::fs::Metadata, rel: &str, rel_path: &std::path::Path) -> Result<()> {
+    let file_type = meta.file_type();
+    if file_type.is_file() && !file_type.is_symlink() {
+        return Ok(());
+    }
+    if file_type.is_dir() {
+        return Err(ChanError::Io(format!("not a file: {rel}")));
+    }
+    Err(ChanError::SpecialFile {
+        kind: describe_cap_file_kind(&file_type).to_string(),
+        path: rel_path.to_path_buf(),
+    })
+}
+
+/// Open `leaf` in `folder` to read it, without following a final symlink
+/// and without blocking on a FIFO put there since it was looked at. Off
+/// Unix the open follows what the capability handle allows.
+fn open_to_look(
+    folder: &cap_std::fs::Dir,
+    leaf: &std::ffi::OsStr,
+) -> std::io::Result<cap_std::fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags};
+        let fd = openat(
+            folder,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(cap_std::fs::File::from_std(std::fs::File::from(fd)))
+    }
+    #[cfg(not(unix))]
+    {
+        folder.open(leaf)
+    }
+}
+
 /// A write's budget and UTF-8 rule.
 struct WritePolicy {
     limit: u64,
@@ -2613,26 +3375,34 @@ fn mtime_ns_cap(meta: &cap_std::fs::Metadata) -> Option<i64> {
 
 /// The change time of an open file, `meta` being its handle's stat: the
 /// inode's `ctime` with its nanoseconds on Unix, the handle's `ChangeTime`
-/// on Windows. The system moves it on every change to the file's data or
-/// attributes, a modification time set back included; on Unix no call sets
-/// it back. Compared only for equality. `None` where the platform, or on
-/// Windows the handle, reports none.
-fn change_time_cap(file: &cap_std::fs::File, meta: &cap_std::fs::Metadata) -> Option<(i64, i64)> {
+/// on Windows, whose query failing is the error. The system sets it from the
+/// file system's clock on every change to the file's data or attributes, a
+/// modification time set back included, so it does not move over a change
+/// within the same tick of that clock as the change before; on Unix no call
+/// sets it back. Compared only for
+/// equality. `Ok(None)` where the platform reports none. On Windows it is
+/// what the handle answers when this is called, not what `meta` holds, so a
+/// caller that compares two change times around a read takes the first
+/// before the read.
+fn change_time_queried(
+    file: &cap_std::fs::File,
+    meta: &cap_std::fs::Metadata,
+) -> std::io::Result<Option<(i64, i64)>> {
     #[cfg(unix)]
     {
         use cap_std::fs::MetadataExt as _;
         let _ = file;
-        Some((meta.ctime(), meta.ctime_nsec()))
+        Ok(Some((meta.ctime(), meta.ctime_nsec())))
     }
     #[cfg(windows)]
     {
         let _ = meta;
-        windows_change_time(file).ok().map(|ticks| (ticks, 0))
+        windows_change_time(file).map(|ticks| Some((ticks, 0)))
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (file, meta);
-        None
+        Ok(None)
     }
 }
 
@@ -2833,6 +3603,150 @@ pub mod judged_publish_hooks {
             .remove(path);
         if let Some(hook) = hook {
             hook();
+        }
+    }
+}
+
+/// A test's step just before one of a look's two stats of its handle
+/// ([`crate::Workspace::look`]), or the change time query that follows
+/// either, or one of the chunked read's two change time queries: it acts as
+/// another program there (writes the file between the stats), or answers an
+/// error that becomes that stat's or that query's failure.
+///
+/// Compiled for this crate's tests and for downstream test builds that
+/// enable `test-hooks`. A hook is keyed by the file's path under the root
+/// the look goes through ([`crate::Workspace::root`]), the stat, and
+/// whether it comes before the stat or its change time query; it runs once,
+/// in the next look of that path, and the guard returned removes a hook no
+/// look ran.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub mod look_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    use super::LookStat;
+
+    type Hook = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
+    type Key = (PathBuf, LookStat, Query);
+    static HOOKS: LazyLock<Mutex<HashMap<Key, Hook>>> = LazyLock::new(Default::default);
+
+    /// What a hook comes before: the stat itself, the change time query
+    /// that follows it, or the chunked read's change time query after its
+    /// first or second stat.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Query {
+        Stat,
+        ChangeTime,
+        ChunkedReadChangeTime,
+    }
+
+    /// Removes its hook if no look ran it.
+    pub struct HookGuard(Key);
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.0);
+        }
+    }
+
+    fn set(
+        path: &Path,
+        at: LookStat,
+        query: Query,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        let key = (path.to_path_buf(), at, query);
+        HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), Box::new(hook));
+        HookGuard(key)
+    }
+
+    /// Run `hook` just before the first stat, which comes before the bytes
+    /// are read, of the next look at `path`.
+    pub fn before_first_stat(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::First, Query::Stat, hook)
+    }
+
+    /// Run `hook` just before the second stat, which comes after every byte
+    /// is read, of the next look at `path`.
+    pub fn before_second_stat(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::Second, Query::Stat, hook)
+    }
+
+    /// Run `hook` just before the change time query that follows the first
+    /// stat of the next look at `path`; an error it answers is that query's
+    /// failure.
+    pub fn before_first_change_time(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::First, Query::ChangeTime, hook)
+    }
+
+    /// Run `hook` just before the change time query that follows the second
+    /// stat of the next look at `path`; an error it answers is that query's
+    /// failure.
+    pub fn before_second_change_time(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::Second, Query::ChangeTime, hook)
+    }
+
+    /// Run `hook` just before the change time query that follows the stat
+    /// the chunked read ([`crate::Workspace::read_text_with_stat_chunked`])
+    /// takes before it reads, in its next read of `path`; an error it
+    /// answers is that query's failure.
+    pub fn before_chunked_read_first_change_time(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::First, Query::ChunkedReadChangeTime, hook)
+    }
+
+    /// Run `hook` just before the change time query that follows the stat
+    /// the chunked read takes once every byte is read, in its next read of
+    /// `path`; an error it answers is that query's failure.
+    pub fn before_chunked_read_second_change_time(
+        path: &Path,
+        hook: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> HookGuard {
+        set(path, LookStat::Second, Query::ChunkedReadChangeTime, hook)
+    }
+
+    pub(crate) fn run(path: &Path, at: LookStat) -> std::io::Result<()> {
+        take(path, at, Query::Stat)
+    }
+
+    pub(crate) fn run_chunked_read_change_time(path: &Path, at: LookStat) -> std::io::Result<()> {
+        take(path, at, Query::ChunkedReadChangeTime)
+    }
+
+    pub(crate) fn run_change_time(path: &Path, at: LookStat) -> std::io::Result<()> {
+        take(path, at, Query::ChangeTime)
+    }
+
+    fn take(path: &Path, at: LookStat, query: Query) -> std::io::Result<()> {
+        let hook = HOOKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(path.to_path_buf(), at, query));
+        match hook {
+            Some(hook) => hook(),
+            None => Ok(()),
         }
     }
 }
@@ -4477,6 +5391,80 @@ mod root_availability_tests {
         assert!(!fs.try_exists("gone.md").expect("absent is a value"));
     }
 
+    /// A name under a parent that is a regular file cannot be looked at:
+    /// the look fails with "not a directory", which is an error, not an
+    /// absence.
+    #[cfg(unix)]
+    #[test]
+    fn try_exists_answers_an_error_under_a_parent_that_is_not_a_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("sub"), "a file").expect("seed");
+        let fs = fs_at(dir.path());
+
+        let looked = fs.try_exists("sub/a.md");
+
+        assert!(matches!(looked, Err(ChanError::Io(_))), "{looked:?}");
+    }
+
+    /// A name under a directory the process may not search cannot be looked
+    /// at: the look fails with a permission error, which is an error, not
+    /// an absence.
+    #[cfg(unix)]
+    #[test]
+    fn try_exists_answers_an_error_under_a_parent_it_cannot_search() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// Gives the directory its permissions back, also when an assertion
+        /// fails, so the temporary tree can be removed.
+        struct Searchable(std::path::PathBuf);
+        impl Drop for Searchable {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).expect("create sub");
+        std::fs::write(sub.join("a.md"), "x").expect("seed");
+        let fs = fs_at(dir.path());
+        let _searchable = Searchable(sub.clone());
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000))
+            .expect("take the directory's permissions");
+        if std::fs::symlink_metadata(sub.join("a.md")).is_ok() {
+            eprintln!("SKIPPED: this process looks through a 0o000 directory");
+            return;
+        }
+
+        let looked = fs.try_exists("sub/a.md");
+
+        assert!(matches!(looked, Err(ChanError::Io(_))), "{looked:?}");
+    }
+
+    /// The look answers `false` for a name that is not there and for one
+    /// that is not a regular file, and `true` for a regular file.
+    #[test]
+    fn try_exists_answers_false_for_absence_and_for_what_is_not_a_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("file.md"), "x").expect("seed");
+        std::fs::create_dir(dir.path().join("folder.md")).expect("folder");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("file.md", dir.path().join("link.md")).expect("link");
+            std::os::unix::fs::symlink("nowhere.md", dir.path().join("dangling.md"))
+                .expect("dangling link");
+        }
+        let fs = fs_at(dir.path());
+        assert!(matches!(fs.try_exists("file.md"), Ok(true)));
+        assert!(matches!(fs.try_exists("gone.md"), Ok(false)));
+        assert!(matches!(fs.try_exists("folder.md"), Ok(false)));
+        #[cfg(unix)]
+        {
+            assert!(matches!(fs.try_exists("link.md"), Ok(false)));
+            assert!(matches!(fs.try_exists("dangling.md"), Ok(false)));
+        }
+    }
+
     #[test]
     fn revalidate_is_a_no_op_on_a_healthy_unchanged_root() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6020,5 +7008,365 @@ mod create_and_judged_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod sync_as_read_tests {
+    use super::*;
+    use crate::fs_ops::durability_hooks::{self, Node, ObserverGuard, Op};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn node(path: &Path) -> Node {
+        durability_hooks::node(path).expect("node")
+    }
+
+    fn present(look: Look) -> LookedFile {
+        match look {
+            Look::Present(looked) => looked,
+            other => panic!("not present: {other:?}"),
+        }
+    }
+
+    /// A root holding `real/sub/doc.md` and a link `link -> real/sub`, with
+    /// its file system.
+    fn linked_tree() -> (tempfile::TempDir, RootedFs) {
+        let root = tempfile::tempdir().expect("tempdir");
+        let sub = root.path().join("real/sub");
+        std::fs::create_dir_all(&sub).expect("make real/sub");
+        std::fs::write(sub.join("doc.md"), "mine").expect("write doc.md");
+        std::os::unix::fs::symlink("real/sub", root.path().join("link")).expect("make link");
+        let fs = RootedFs::open(root.path().to_path_buf(), 1 << 20).expect("open rooted fs");
+        (root, fs)
+    }
+
+    /// Move `root/real` aside, make a new `root/real` and move the same
+    /// `sub` into it: the link, `sub` and the file in it are unchanged.
+    fn rebuild_real_around_sub(root: &Path) {
+        let (real, aside) = (root.join("real"), root.join("real-aside"));
+        std::fs::rename(&real, &aside).expect("move real aside");
+        std::fs::create_dir(&real).expect("make a new real");
+        std::fs::rename(aside.join("sub"), real.join("sub")).expect("move sub into the new real");
+    }
+
+    /// Run `then` once, on this thread, where the sync of the directory `at`
+    /// is met, just before that sync; the flag says whether it ran.
+    fn at_sync_of(
+        at: Node,
+        then: impl Fn() + Send + Sync + 'static,
+    ) -> (ObserverGuard, Arc<AtomicBool>) {
+        let on = std::thread::current().id();
+        let fired = Arc::new(AtomicBool::new(false));
+        let guard = durability_hooks::observe({
+            let fired = Arc::clone(&fired);
+            move |op| {
+                if std::thread::current().id() == on
+                    && *op == Op::SyncDir(at)
+                    && !fired.swap(true, Ordering::SeqCst)
+                {
+                    then();
+                }
+                Ok(())
+            }
+        });
+        (guard, fired)
+    }
+
+    /// A file looked at through a link to `real/sub`: when `real` is moved
+    /// aside while it is synced and a new `real` holding the same `sub` is
+    /// made, the sync of what was read fails, since the new `real`, whose
+    /// entry now leads to the file, was never synced; with nothing moved the
+    /// same sync succeeds.
+    #[test]
+    fn syncing_what_was_read_through_a_link_fails_once_a_real_parent_is_replaced_while_it_is_synced(
+    ) {
+        for replaced in [false, true] {
+            let (root, fs) = linked_tree();
+            let looked = present(fs.look("link/doc.md"));
+            let held: PathBuf = root.path().to_path_buf();
+            let (guard, fired) = at_sync_of(node(&root.path().join("real")), move || {
+                if replaced {
+                    rebuild_real_around_sub(&held);
+                }
+            });
+
+            let synced = looked.sync_as_read();
+
+            drop(guard);
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "replaced {replaced}: the sync of real was met"
+            );
+            if replaced {
+                assert!(
+                    matches!(&synced, Err(error) if error.to_string().contains("changed while they were synced")),
+                    "replaced: the sync fails: {synced:?}"
+                );
+            } else {
+                assert!(
+                    synced.is_ok(),
+                    "not replaced: the sync succeeds: {synced:?}"
+                );
+            }
+        }
+    }
+
+    /// A reported write through a link to `real/sub`: when `real` is moved
+    /// aside while the climb above the published file syncs it and a new
+    /// `real` holding the same `sub` is made, the write is not known to be
+    /// published, since the new `real`, whose entry now leads to the file,
+    /// was never synced, and the name holds the new text; with nothing moved
+    /// the same write succeeds.
+    #[test]
+    fn a_reported_write_through_a_link_is_unknown_once_a_real_parent_is_replaced_while_it_is_synced(
+    ) {
+        for replaced in [false, true] {
+            let (root, fs) = linked_tree();
+            let token = fs.stat("link/doc.md").expect("stat").mtime_ns;
+            let held: PathBuf = root.path().to_path_buf();
+            let (guard, fired) = at_sync_of(node(&root.path().join("real")), move || {
+                if replaced {
+                    rebuild_real_around_sub(&held);
+                }
+            });
+
+            let written = fs.write_text_if_unchanged_reported("link/doc.md", token, None, "theirs");
+
+            drop(guard);
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "replaced {replaced}: the sync of real was met"
+            );
+            if replaced {
+                assert!(
+                    matches!(&written, Err(failure) if failure.published == fs_ops::Published::Unknown
+                        && failure.error.to_string().contains("changed while they were synced")),
+                    "replaced: the write is not known to be published: {written:?}"
+                );
+            } else {
+                assert!(
+                    written.is_ok(),
+                    "not replaced: the write succeeds: {written:?}"
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("real/sub/doc.md")).expect("read"),
+                "theirs",
+                "replaced {replaced}: the name holds the new text"
+            );
+        }
+    }
+
+    /// A file looked at by its direct path `real/sub/doc.md`: `real` moved
+    /// aside while it is synced and a new `real` holding the same `sub`
+    /// made, the sync of what was read fails.
+    #[test]
+    fn syncing_what_was_read_by_its_direct_path_fails_once_its_parent_is_replaced_while_it_is_synced(
+    ) {
+        let (root, fs) = linked_tree();
+        let looked = present(fs.look("real/sub/doc.md"));
+        let held: PathBuf = root.path().to_path_buf();
+        let (guard, fired) = at_sync_of(node(&root.path().join("real")), move || {
+            rebuild_real_around_sub(&held)
+        });
+
+        let synced = looked.sync_as_read();
+
+        drop(guard);
+        assert!(fired.load(Ordering::SeqCst), "the sync of real was met");
+        assert!(synced.is_err(), "the sync fails: {synced:?}");
+    }
+}
+
+#[cfg(test)]
+mod change_time_query_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A root holding `a.md`, with its file system and the path the hooks
+    /// of a look and of a chunked read are keyed by.
+    fn rooted() -> (tempfile::TempDir, RootedFs, std::path::PathBuf) {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(root.path().join("a.md"), "before").expect("write a.md");
+        let fs = RootedFs::open(root.path().to_path_buf(), 1 << 20).expect("open rooted fs");
+        let path = root.path().join("a.md");
+        (root, fs, path)
+    }
+
+    /// A hook that counts its runs in `ran` and answers `answer`.
+    fn counted(
+        ran: &Arc<AtomicUsize>,
+        answer: fn() -> std::io::Result<()>,
+    ) -> impl FnOnce() -> std::io::Result<()> + Send + 'static {
+        let ran = Arc::clone(ran);
+        move || {
+            ran.fetch_add(1, Ordering::SeqCst);
+            answer()
+        }
+    }
+
+    fn injected() -> std::io::Result<()> {
+        Err(std::io::Error::other("injected change time failure"))
+    }
+
+    /// A change time query of a look that fails, after the first stat, after
+    /// the second, or after both, is that stat failing: the look cannot be
+    /// read and nothing it read is trusted, never two equal samples.
+    #[test]
+    fn a_look_whose_change_time_query_fails_cannot_be_read() {
+        for (case, first, second) in [
+            ("both", true, true),
+            ("the first", true, false),
+            ("the second", false, true),
+        ] {
+            let (_root, fs, path) = rooted();
+            let ran = Arc::new(AtomicUsize::new(0));
+            let _first =
+                first.then(|| look_hooks::before_first_change_time(&path, counted(&ran, injected)));
+            let _second = second
+                .then(|| look_hooks::before_second_change_time(&path, counted(&ran, injected)));
+
+            let look = fs.look("a.md");
+
+            assert!(
+                matches!(&look, Look::CannotBeRead { error, .. } if error.to_string().contains("injected change time failure")),
+                "{case}: the look cannot be read: {look:?}"
+            );
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "{case}: one query failed");
+        }
+    }
+
+    /// Both change time queries of a look succeed and the file is rewritten
+    /// between them at its length, its modification time put back: the
+    /// sample changed, and the look is no look. The rewrite waits for the
+    /// file system's clock to pass the file's times, so it moves the change
+    /// time however coarse that clock.
+    #[test]
+    fn a_look_whose_change_time_moved_between_queries_that_succeed_is_no_look() {
+        let (_root, fs, path) = rooted();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let rewrote = Arc::new(AtomicUsize::new(0));
+        let _first = look_hooks::before_first_change_time(&path, counted(&ran, || Ok(())));
+        let _second = look_hooks::before_second_change_time(&path, counted(&ran, || Ok(())));
+        let _rewrite = look_hooks::before_second_stat(&path, {
+            let (path, rewrote) = (path.clone(), Arc::clone(&rewrote));
+            move || {
+                use std::io::Write as _;
+                crate::workspace::wait_until_writes_are_stamped_after(&path);
+                let mut same_length = std::fs::OpenOptions::new().write(true).open(&path)?;
+                same_length.write_all(b"BEFORE")?;
+                same_length.set_modified(modified)?;
+                rewrote.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+
+        let look = fs.look("a.md");
+
+        assert_eq!(rewrote.load(Ordering::SeqCst), 1, "the rewrite ran");
+        assert_eq!(ran.load(Ordering::SeqCst), 2, "both queries ran");
+        let now = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (now.len(), now.modified().unwrap()),
+            (6, modified),
+            "the length and the modification time are put back"
+        );
+        assert!(
+            matches!(&look, Look::NoLook(error) if error.to_string().contains("changed while it was looked at")),
+            "{look:?}"
+        );
+    }
+
+    /// What a chunked read of `a.md` answered, with every event it streamed:
+    /// `Meta`, the text of each chunk, and `Done`.
+    fn read_chunked(fs: &RootedFs, mut at_meta: impl FnMut()) -> (Result<()>, Vec<String>) {
+        let mut events = Vec::new();
+        let read = fs.read_text_with_stat_chunked("a.md", 2, |event| {
+            events.push(match event {
+                TextReadEvent::Meta(_) => {
+                    at_meta();
+                    "Meta".to_string()
+                }
+                TextReadEvent::Chunk(chunk) => chunk.to_string(),
+                TextReadEvent::Done => "Done".to_string(),
+            });
+            true
+        });
+        (read, events)
+    }
+
+    /// A change time query of a chunked read that fails, after its first
+    /// stat, after its second, or after both, is that stat failing: the read
+    /// fails, and it never reaches `Done`.
+    #[test]
+    fn a_chunked_read_whose_change_time_query_fails_fails() {
+        for (case, first, second) in [
+            ("both", true, true),
+            ("the first", true, false),
+            ("the second", false, true),
+        ] {
+            let (_root, fs, path) = rooted();
+            let ran = Arc::new(AtomicUsize::new(0));
+            let _first = first.then(|| {
+                look_hooks::before_chunked_read_first_change_time(&path, counted(&ran, injected))
+            });
+            let _second = second.then(|| {
+                look_hooks::before_chunked_read_second_change_time(&path, counted(&ran, injected))
+            });
+
+            let (read, events) = read_chunked(&fs, || {});
+
+            assert!(
+                matches!(&read, Err(error) if error.to_string().contains("injected change time failure")),
+                "{case}: the read fails: {read:?} after {events:?}"
+            );
+            assert!(
+                !events.iter().any(|event| event == "Done"),
+                "{case}: {events:?}"
+            );
+            assert_eq!(ran.load(Ordering::SeqCst), 1, "{case}: one query failed");
+        }
+    }
+
+    /// Both change time queries of a chunked read succeed and the file is
+    /// rewritten between them at its length, its modification time put
+    /// back: the sample changed, and the read fails as one the file was
+    /// written during. The rewrite waits for the file system's clock to pass
+    /// the file's times, so it moves the change time however coarse that
+    /// clock.
+    #[test]
+    fn a_chunked_read_whose_change_time_moved_between_queries_that_succeed_fails() {
+        let (_root, fs, path) = rooted();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let _first =
+            look_hooks::before_chunked_read_first_change_time(&path, counted(&ran, || Ok(())));
+        let _second =
+            look_hooks::before_chunked_read_second_change_time(&path, counted(&ran, || Ok(())));
+
+        let mut rewrote = 0;
+        let (read, events) = read_chunked(&fs, || {
+            use std::io::Write as _;
+            crate::workspace::wait_until_writes_are_stamped_after(&path);
+            let mut same_length = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            same_length.write_all(b"BEFORE").unwrap();
+            same_length.set_modified(modified).unwrap();
+            rewrote += 1;
+        });
+
+        assert_eq!(rewrote, 1, "the rewrite ran");
+        assert_eq!(ran.load(Ordering::SeqCst), 2, "both queries ran");
+        let now = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (now.len(), now.modified().unwrap()),
+            (6, modified),
+            "the length and the modification time are put back"
+        );
+        assert!(
+            matches!(&read, Err(error) if error.to_string().contains("was written while it was read")),
+            "{read:?} after {events:?}"
+        );
     }
 }

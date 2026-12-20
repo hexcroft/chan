@@ -4,7 +4,9 @@
 //! `Drafts/` by one rename, and a promotion retires its source into staging
 //! by rename before removing it. A reader of `Drafts/` must never see a draft
 //! between those steps, so tests hold an operation at a named [`Step`] and
-//! read the list while it is held, or make the step fail. Compiled for this
+//! read the list while it is held, or make the step fail. Each sync that
+//! makes a published draft durable is a step of its own, reached just before
+//! the sync, so a test can read their order and fail any one. Compiled for this
 //! crate's tests and for downstream builds that enable `test-hooks`, as
 //! [`crate::paths::root_stall`] is; a build without the feature has none of
 //! it.
@@ -22,9 +24,9 @@
 //!   too short to see. The hold is bounded: an unattended server fails the
 //!   held operation with an error naming the hold instead of wedging.
 //!
-//! [`SOURCE_REMOVING`] is reached inside the store's serial lock, which every
-//! other draft write waits on, so a hold there pauses the whole draft store
-//! until it ends.
+//! [`SOURCE_REMOVING`] and the sync steps are reached inside the store's
+//! serial lock, which every other draft write waits on, so a hold there
+//! pauses the whole draft store until it ends.
 
 use std::fmt;
 use std::io;
@@ -58,12 +60,35 @@ pub const PRIMARY_WRITTEN: Step = Step("primary-written");
 /// A promotion has written its target and is about to remove the directory
 /// the step names. Reached inside the store's serial lock.
 pub const SOURCE_REMOVING: Step = Step("source-removing");
+/// A kept recovery found the draft it published still holding its text, and
+/// is about to sync the primary file the step names through the handle it
+/// read the text by.
+pub const PRIMARY_SYNCING: Step = Step("primary-syncing");
+/// A kept recovery is about to sync the lifetime marker the step names
+/// through the handle it read the marker by.
+pub const MARKER_SYNCING: Step = Step("marker-syncing");
+/// A draft is in `Drafts/`, and its own directory, the step's, is about to be
+/// synced.
+pub const DRAFT_SYNCING: Step = Step("draft-syncing");
+/// The drafts directory, the step's, is about to be synced.
+pub const DRAFTS_SYNCING: Step = Step("drafts-syncing");
+/// The staging directory, the step's, is about to be synced.
+pub const STAGING_SYNCING: Step = Step("staging-syncing");
+/// The store's root, the step's, which holds the drafts and staging
+/// directories, is about to be synced.
+pub const ROOT_SYNCING: Step = Step("root-syncing");
 
-const STEPS: [Step; 4] = [
+const STEPS: [Step; 10] = [
     DIRECTORY_MADE,
     MARKER_WRITTEN,
     PRIMARY_WRITTEN,
     SOURCE_REMOVING,
+    PRIMARY_SYNCING,
+    MARKER_SYNCING,
+    DRAFT_SYNCING,
+    DRAFTS_SYNCING,
+    STAGING_SYNCING,
+    ROOT_SYNCING,
 ];
 
 type Action = Box<dyn FnOnce(&Path) -> io::Result<()> + Send>;
@@ -78,9 +103,9 @@ static ARMED: Mutex<Vec<Armed>> = Mutex::new(Vec::new());
 
 /// Run `action` once, the first time an operation of the store whose drafts
 /// directory is `drafts_dir` reaches `step`. The action receives the
-/// directory the step is about: the staging entry of a create, or the
-/// directory a promotion is about to remove. An error it returns fails the
-/// step.
+/// path the step is about: the staging entry of a create, the directory a
+/// promotion is about to remove, or what a sync step is about to sync. An
+/// error it returns fails the step, a sync step's as that sync's failure.
 pub fn on_step(
     drafts_dir: impl Into<PathBuf>,
     step: Step,

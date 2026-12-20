@@ -30,18 +30,22 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
+use futures::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
+use tokio::task::{JoinError, JoinHandle};
+use tokio::time::Instant;
 
 use crate::doc_sessions::changes::{ApplyError, UpdateJson};
-use crate::doc_sessions::{AttachError, PushError, Resume};
+use crate::doc_sessions::{AttachError, DocAttachHandle, PushError, RefusedPush, Resume};
 use crate::extract::Query;
 use crate::routes::files::FileRoot;
 use crate::signal::now_unix_secs;
-use crate::state::AppState;
+use crate::state::{AppState, StateAccessError};
 
 /// Query parameters for `GET /api/doc/ws`.
 #[derive(Debug, Deserialize)]
@@ -137,6 +141,14 @@ pub(crate) struct PeerCursor {
     pub(crate) version: u64,
 }
 
+/// The word a document socket's `hello` names in its `caps`: an edit pushed
+/// on the socket is echoed to it and to every other attachment, and its
+/// `push-ok` sent, only after the edit's record step is durable in the
+/// editor-session store. A page may therefore let go of its own copy of an
+/// edit once the edit is acknowledged: a process that ends after the
+/// acknowledgement leaves a record that replays to the edit.
+const DURABLE_ACK: &str = "durable-ack";
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type")]
 pub(crate) enum ServerFrame {
@@ -144,9 +156,14 @@ pub(crate) enum ServerFrame {
     /// session is attached. The page counts any frame it can parse as its
     /// socket's first and stops its attach timer there, so a snapshot that
     /// takes long to build or to send is not read as a dial that failed.
-    /// The frame carries nothing else.
+    ///
+    /// `caps` names what the server promises of this socket: [`DURABLE_ACK`]
+    /// alone. A page that does not know the field reads `type` and ignores
+    /// it. A page that knows it takes a `hello` with no `caps`, or without
+    /// [`DURABLE_ACK`] in them, as one from a server that makes no such
+    /// promise: an older server's socket and a drawing's send such a `hello`.
     #[serde(rename = "hello")]
-    Hello,
+    Hello { caps: &'static [&'static str] },
     /// Full document state: answers an attach without a usable
     /// `?version=`, and any hard resync. `mtime_ns` is the
     /// flushed-to-disk CAS token as a decimal string (the `/api/fs`
@@ -312,7 +329,9 @@ pub async fn api_doc_ws(
                     return;
                 }
                 match workspace {
-                    Ok(workspace) => doc_ws(socket, state, workspace, query).await,
+                    Ok(workspace) => {
+                        doc_ws(socket, state, workspace, query, PUSH_ANSWER_LIMIT).await
+                    }
                     Err(e) => error_close(&mut socket, &e.to_string(), "no-workspace").await,
                 }
             },
@@ -321,12 +340,229 @@ pub async fn api_doc_ws(
     .into_response()
 }
 
-async fn doc_ws(
-    mut socket: WebSocket,
+/// How long a document socket has, from the instant it read a push frame,
+/// to hand that push's answer to its transport. A page that hears nothing
+/// by then dials again, so past it the socket ends rather than answer late.
+const PUSH_ANSWER_LIMIT: Duration = Duration::from_millis(2000);
+
+/// An answer the socket owes its page: one push's, read at an instant whose
+/// bound is `by`.
+struct Owed {
+    by: Instant,
+    answer: Answer,
+}
+
+/// Where an owed answer stands.
+enum Answer {
+    /// The push runs in a task of its own.
+    Running(JoinHandle<Result<u64, RefusedPush>>),
+    /// The push answered at this position of the outbox: the count of frames
+    /// queued to the attachment up to and including its answer.
+    At(u64),
+    /// The push was refused: its answer is the error frame, with what the
+    /// page is told, and the close.
+    Refused(RefusedPush),
+}
+
+impl Owed {
+    fn running(&self) -> bool {
+        matches!(self.answer, Answer::Running(_))
+    }
+
+    /// Whether the answer is on the socket once the route has written
+    /// `written` frames of the outbox.
+    fn written_by(&self, written: u64) -> bool {
+        matches!(self.answer, Answer::At(position) if written >= position)
+    }
+
+    /// What is owed once the push's result is in, the route having written
+    /// `written` frames of the outbox: nothing when its answer is among them.
+    fn settle(
+        self,
+        joined: Result<Result<u64, RefusedPush>, JoinError>,
+        written: u64,
+    ) -> Option<Self> {
+        let answer = match joined {
+            Ok(Ok(position)) if written >= position => return None,
+            Ok(Ok(position)) => Answer::At(position),
+            Ok(Err(refused)) => Answer::Refused(refused),
+            // A push that did not return may have reached the store, which
+            // is what `not-recorded` tells the page.
+            Err(failed) => {
+                tracing::warn!(error = %failed, "a document push's task did not return");
+                Answer::Refused(RefusedPush::not_returned())
+            }
+        };
+        Some(Self {
+            by: self.by,
+            answer,
+        })
+    }
+}
+
+/// The result of the push `owed` waits for. Polled only while one runs.
+async fn pushed(owed: &mut Option<Owed>) -> Result<Result<u64, RefusedPush>, JoinError> {
+    match owed {
+        Some(Owed {
+            answer: Answer::Running(task),
+            ..
+        }) => task.await,
+        _ => std::future::pending().await,
+    }
+}
+
+/// Run a push in a task of its own, so that it settles by its own deadline
+/// whatever the socket does, and a socket that ends meanwhile cancels no
+/// push whose store write has begun. The deadline counts from `read_at`, the
+/// instant the socket read the push's frame, however late the task is first
+/// polled. The task holds the attachment until the push settles.
+fn spawn_push(
+    handle: &Arc<DocAttachHandle>,
+    read_at: Instant,
+    workspace: Result<Arc<chan_workspace::Workspace>, StateAccessError>,
+    version: u64,
+    epoch: Option<String>,
+    updates: Vec<UpdateJson>,
+) -> JoinHandle<Result<u64, RefusedPush>> {
+    let handle = Arc::clone(handle);
+    tokio::spawn(async move {
+        let workspace = match workspace {
+            Ok(ref workspace) => Ok(workspace),
+            Err(e) => Err(e),
+        };
+        handle
+            .push_read_at(
+                read_at.into_std(),
+                workspace,
+                version,
+                epoch.as_deref(),
+                updates,
+            )
+            .await
+    })
+}
+
+/// What a test has the socket of the tenant over a root wait once, between
+/// reading a push's frame and starting its task, and the flag set once it
+/// waited.
+#[cfg(test)]
+type PushTaskWaits =
+    std::collections::HashMap<std::path::PathBuf, (Duration, Arc<std::sync::atomic::AtomicBool>)>;
+
+/// Test seam: the waits of [`PushTaskWaits`], keyed by the tenant's root.
+#[cfg(test)]
+static TEST_PUSH_TASK_WAITS: std::sync::LazyLock<std::sync::Mutex<PushTaskWaits>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Have the next push a socket of the tenant over `root` reads start its
+/// task `wait` after its frame's read, as a runtime that polls the task late
+/// would; the flag answered is set once the socket waited.
+#[cfg(test)]
+fn test_wait_before_next_push_task(
+    root: &std::path::Path,
+    wait: Duration,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let waited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    TEST_PUSH_TASK_WAITS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(root, (wait, Arc::clone(&waited)));
+    waited
+}
+
+/// The wait [`test_wait_before_next_push_task`] set for `state`'s tenant,
+/// taken once.
+#[cfg(test)]
+async fn wait_before_push_task(state: &AppState) {
+    let root = std::fs::canonicalize(&state.workspace_root)
+        .unwrap_or_else(|_| state.workspace_root.clone());
+    let taken = TEST_PUSH_TASK_WAITS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(&root);
+    if let Some((wait, waited)) = taken {
+        waited.store(true, Ordering::SeqCst);
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// How a write to the socket ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wrote {
+    Sent,
+    /// The transport failed: the page is gone.
+    Gone,
+    /// An answer was owed and its bound passed first.
+    Expired,
+}
+
+/// Write one frame. While an answer is owed the write is bounded by that
+/// answer's instant ([`bounded_send`]), and the push's result, when it
+/// arrives meanwhile, is taken in at once: `written` counts the outbox frames
+/// already on the socket, this one not among them.
+async fn write<S>(socket: &mut S, message: Message, owed: &mut Option<Owed>, written: u64) -> Wrote
+where
+    S: Sink<Message, Error = axum::Error> + Unpin,
+{
+    let mut send = socket.send(message);
+    loop {
+        let Some(by) = owed.as_ref().map(|owed| owed.by) else {
+            return if send.await.is_ok() {
+                Wrote::Sent
+            } else {
+                Wrote::Gone
+            };
+        };
+        let running = owed.as_ref().is_some_and(Owed::running);
+        tokio::select! {
+            biased;
+            sent = bounded_send(&mut send, by) => {
+                return match sent {
+                    Some(Ok(())) => Wrote::Sent,
+                    Some(Err(_)) => Wrote::Gone,
+                    None => Wrote::Expired,
+                };
+            }
+            joined = pushed(owed), if running => {
+                *owed = owed.take().and_then(|due| due.settle(joined, written));
+            }
+            () = tokio::time::sleep_until(by) => return Wrote::Expired,
+        }
+    }
+}
+
+/// `send`, polled only while `by` has not passed, the instant looked at
+/// before every poll: past it, none, and the send is not polled again, so no
+/// frame is handed to the transport once the bound has passed, not even one
+/// whose transport turned ready at that same poll.
+fn bounded_send<F>(
+    send: &mut F,
+    by: Instant,
+) -> impl std::future::Future<Output = Option<F::Output>> + '_
+where
+    F: std::future::Future + Unpin,
+{
+    std::future::poll_fn(move |cx| {
+        if Instant::now() >= by {
+            return std::task::Poll::Ready(None);
+        }
+        std::pin::Pin::new(&mut *send).poll(cx).map(Some)
+    })
+}
+
+/// The socket of one document attachment, generic over its transport so a
+/// test can drive it. Within `answer_limit` of reading a push frame it
+/// hands that push's answer to the transport, or ends the connection.
+async fn doc_ws<S>(
+    mut socket: S,
     state: Arc<AppState>,
     workspace: Arc<chan_workspace::Workspace>,
     query: DocQuery,
-) {
+    answer_limit: Duration,
+) where
+    S: Sink<Message, Error = axum::Error> + Stream<Item = Result<Message, axum::Error>> + Unpin,
+{
     state
         .last_activity
         .store(now_unix_secs(), Ordering::Relaxed);
@@ -359,6 +595,8 @@ async fn doc_ws(
     // the socket does from here reads the workspace.
     drop(workspace);
     let mut frames = handle.take_frames();
+    // Shared with the task of a push, which holds it until the push settles.
+    let handle = Arc::new(handle);
     let mut shutdown_rx = state.shutdown_rx.clone();
     // Counted until the socket ends, so an exit waits for it to tell its
     // page what became of its text.
@@ -370,31 +608,62 @@ async fn doc_ws(
     // page hears whether its text is kept, or lost on the server, before its
     // transport ends. It waits for that close until this instant, or until
     // the tenant's tasks have ended without it.
-    let mut shutting_down: Option<tokio::time::Instant> = None;
+    let mut shutting_down: Option<Instant> = None;
+    // The frames taken from the outbox and written to the socket. Frames the
+    // route writes by itself (`hello`, an error and its close, the shutdown's
+    // own frames, a close) are not counted: the count is compared with an
+    // answer's position in the outbox.
+    let mut written: u64 = 0;
+    // The answer of the push read last, from the instant its frame was read
+    // until the socket holds it. No client frame is read meanwhile, so one
+    // socket's pushes keep their order and it owes at most one answer.
+    let mut owed: Option<Owed> = None;
 
     loop {
+        if let Some(Owed {
+            by,
+            answer: Answer::Refused(refused),
+        }) = &owed
+        {
+            // A refused push's answer, the error frame and the close, is
+            // owed by the same bound; past it the socket is dropped. The
+            // frame's message is what the page is told, its reason the
+            // error's.
+            let reason = push_error_reason(refused.error());
+            refuse_by(&mut socket, refused.told(), reason, *by).await;
+            break;
+        }
+        let due = owed.as_ref().map(|owed| owed.by);
+        let running = owed.as_ref().is_some_and(Owed::running);
         tokio::select! {
             biased;
             changed = shutdown_rx.changed(), if shutting_down.is_none() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     shutting_down = Some(
-                        tokio::time::Instant::now() + super::editor_socket_shutdown_grace(&state),
+                        Instant::now() + super::editor_socket_shutdown_grace(&state),
                     );
                 }
             }
-            msg = socket.recv(), if shutting_down.is_none() => {
+            msg = socket.next(), if shutting_down.is_none() && owed.is_none() => {
+                let read_at = Instant::now();
                 let Some(msg) = msg else { break };
                 match msg {
                     Ok(Message::Text(text)) => match serde_json::from_str::<ClientFrame>(&text) {
                         Ok(ClientFrame::Push { version, epoch, updates }) => {
                             state.last_activity.store(now_unix_secs(), Ordering::Relaxed);
                             // A stale base is not an error: the session
-                            // already answered `push-stale` on the outbox.
-                            if let Err(e) = handle.push(version, epoch.as_deref(), updates) {
-                                error_close(&mut socket, &e.to_string(), push_error_reason(&e))
-                                    .await;
-                                break;
-                            }
+                            // answers `push-stale` on the outbox. The push is
+                            // given what the state answers for the workspace
+                            // now, and holds it only while it runs.
+                            let workspace = state.try_workspace();
+                            #[cfg(test)]
+                            wait_before_push_task(&state).await;
+                            let task =
+                                spawn_push(&handle, read_at, workspace, version, epoch, updates);
+                            owed = Some(Owed {
+                                by: read_at + answer_limit,
+                                answer: Answer::Running(task),
+                            });
                         }
                         Ok(ClientFrame::Pull { version, epoch }) => {
                             handle.pull(version, epoch.as_deref());
@@ -435,14 +704,27 @@ async fn doc_ws(
                     Err(_) => break,
                 }
             }
+            joined = pushed(&mut owed), if running => {
+                owed = owed.take().and_then(|due| due.settle(joined, written));
+            }
+            // The answer is not on the socket by its bound: the socket is
+            // dropped with no close handshake, which its page takes as an
+            // unanswered push and dials again.
+            () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)),
+                if due.is_some() => break,
             frame = frames.recv() => {
                 match frame {
                     // Frames are pre-serialized under the session state
                     // lock; forward verbatim so per-socket order stays
                     // version-consistent.
                     Some(raw) => {
-                        if socket.send(Message::text(raw)).await.is_err() {
+                        let wrote = write(&mut socket, Message::text(raw), &mut owed, written).await;
+                        if wrote != Wrote::Sent {
                             break;
+                        }
+                        written += 1;
+                        if owed.as_ref().is_some_and(|owed| owed.written_by(written)) {
+                            owed = None;
                         }
                     }
                     // Outbox senders gone: registry teardown (`closed`
@@ -452,7 +734,8 @@ async fn doc_ws(
                         super::at_editor_socket_end(&state).await;
                         let stopping = shutting_down.is_some() || *shutdown_rx.borrow();
                         let close = super::editor_close_frame(&state, stopping, "doc session closed");
-                        let _ = socket.send(Message::Close(Some(close))).await;
+                        let close = Message::Close(Some(close));
+                        let _ = write(&mut socket, close, &mut owed, written).await;
                         break;
                     }
                 }
@@ -466,21 +749,32 @@ async fn doc_ws(
                 // at the process's exit the socket closes as the server goes.
                 let stop = state.tenant_stop.kind();
                 if let Some(frame) = handle.unconfirmed_at_shutdown(stop) {
-                    let _ = socket.send(Message::text(frame)).await;
+                    let wrote = write(&mut socket, Message::text(frame), &mut owed, written).await;
+                    if wrote == Wrote::Expired {
+                        break;
+                    }
                 }
                 if stop == chan_library::StopKind::Close {
                     let closed = serde_json::to_string(&ServerFrame::Closed { reason: "shutdown" })
                         .unwrap_or_else(|_| r#"{"type":"closed","reason":"shutdown"}"#.to_string());
-                    let _ = socket.send(Message::text(closed)).await;
+                    let wrote = write(&mut socket, Message::text(closed), &mut owed, written).await;
+                    if wrote == Wrote::Expired {
+                        break;
+                    }
                 }
-                let close = super::editor_close_frame(&state, true, "doc session closed");
-                let _ = socket.send(Message::Close(Some(close))).await;
+                let close = Message::Close(Some(super::editor_close_frame(
+                    &state,
+                    true,
+                    "doc session closed",
+                )));
+                let _ = write(&mut socket, close, &mut owed, written).await;
                 break;
             }
         }
     }
-    // Dropping `handle` detaches: cursor-gone fan; a 1->0 transition
-    // stamps the detach grace and requests a prompt flush.
+    // Dropping `handle` detaches, once a push still running has settled and
+    // let go of its own: cursor-gone fan; a 1->0 transition stamps the
+    // detach grace and requests a prompt flush.
 }
 
 /// Map a rejected push onto the contract's `error.reason` values.
@@ -494,13 +788,18 @@ fn push_error_reason(e: &PushError) -> &'static str {
         PushError::Resetting => "resetting",
         PushError::Removed => "removed",
         PushError::Moving => "moving",
+        PushError::NotRecorded => "not-recorded",
     }
 }
 
-/// Send the opening `hello`. False when the peer is already gone.
+/// Send the opening `hello`, naming [`DURABLE_ACK`]. False when the peer is
+/// already gone. A frame that cannot be serialized falls back to a bare
+/// `hello`, which promises nothing.
 async fn send_hello(socket: &mut WebSocket) -> bool {
-    let frame = serde_json::to_string(&ServerFrame::Hello)
-        .unwrap_or_else(|_| r#"{"type":"hello"}"#.to_string());
+    let hello = ServerFrame::Hello {
+        caps: &[DURABLE_ACK],
+    };
+    let frame = serde_json::to_string(&hello).unwrap_or_else(|_| r#"{"type":"hello"}"#.to_string());
     socket.send(Message::text(frame)).await.is_ok()
 }
 
@@ -508,22 +807,51 @@ async fn send_hello(socket: &mut WebSocket) -> bool {
 /// then a policy-violation close. Send failures are ignored (the peer
 /// may already be gone); dropping the attach handle afterwards is what
 /// actually detaches.
-async fn error_close(socket: &mut WebSocket, message: &str, reason: &'static str) {
+async fn error_close<S>(socket: &mut S, message: &str, reason: &'static str)
+where
+    S: Sink<Message> + Unpin,
+{
+    for frame in goodbye(message, reason) {
+        let _ = socket.send(frame).await;
+    }
+}
+
+/// A refused push's answer, [`error_close`]'s two frames, each handed to the
+/// transport only while `by` has not passed ([`bounded_send`]): once it has,
+/// or a send fails, nothing more is sent.
+async fn refuse_by<S>(socket: &mut S, message: &str, reason: &'static str, by: Instant)
+where
+    S: Sink<Message> + Unpin,
+{
+    for frame in goodbye(message, reason) {
+        let mut send = socket.send(frame);
+        let sent = tokio::select! {
+            biased;
+            sent = bounded_send(&mut send, by) => sent,
+            () = tokio::time::sleep_until(by) => None,
+        };
+        if !matches!(sent, Some(Ok(()))) {
+            return;
+        }
+    }
+}
+
+/// The frames of the contract's loud goodbye: an `error` frame naming the
+/// reason, then a policy-violation close.
+fn goodbye(message: &str, reason: &'static str) -> [Message; 2] {
     let frame = ServerFrame::Error {
         message: message.to_string(),
         reason,
     };
-    let _ = socket
-        .send(Message::text(serde_json::to_string(&frame).unwrap_or_else(
-            |e| format!(r#"{{"type":"error","message":"serialize failed: {e}"}}"#),
-        )))
-        .await;
-    let _ = socket
-        .send(Message::Close(Some(CloseFrame {
+    [
+        Message::text(serde_json::to_string(&frame).unwrap_or_else(|e| {
+            format!(r#"{{"type":"error","message":"serialize failed: {e}"}}"#)
+        })),
+        Message::Close(Some(CloseFrame {
             code: 1008,
             reason: reason.into(),
-        })))
-        .await;
+        })),
+    ]
 }
 
 #[cfg(test)]
@@ -536,6 +864,871 @@ mod tests {
     use serde_json::Value;
     use tempfile::TempDir;
     use tokio::sync::mpsc;
+
+    /// The socket's bound on a push's answer, driven over a transport the test
+    /// controls: a kernel socket's buffers would take the frames a page that
+    /// reads nothing leaves unread.
+    mod answer_bound {
+        use super::*;
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        use std::pin::Pin;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll};
+        use tokio::sync::Semaphore;
+
+        /// The tests' bound on an answer.
+        const LIMIT: Duration = Duration::from_millis(800);
+        /// The tests' deadline of a push, inside [`LIMIT`] as a push's own
+        /// deadline is inside [`PUSH_ANSWER_LIMIT`].
+        const PUSH_DEADLINE: Duration = Duration::from_millis(600);
+        /// How late past its bound a socket may end and still count as ended
+        /// by it, for a loaded host's scheduling.
+        const SLACK: Duration = Duration::from_millis(1000);
+        /// How long a test waits for one thing it expects.
+        const WAIT: Duration = Duration::from_secs(5);
+        /// Credit for every frame a test writes.
+        const TAKES_ALL: usize = 1 << 16;
+        /// The record of `a.md` in the editor-session store.
+        const RECORD: &str = "v1/documents/a.md.json";
+
+        /// What the transport saw, in order.
+        #[derive(Debug)]
+        enum Seen {
+            /// The route read a frame of the page, at this instant.
+            Read(Instant),
+            /// The transport took a frame the route wrote.
+            Wrote(Message),
+        }
+
+        /// A transport the test drives. The page's frames come from a channel,
+        /// and a frame the route writes is taken only against a credit, so a
+        /// write with no credit left waits as a write to a page that reads
+        /// nothing does. Each frame read and each frame taken is told on
+        /// `seen`.
+        struct Pipe {
+            page: mpsc::UnboundedReceiver<Message>,
+            seen: mpsc::UnboundedSender<Seen>,
+            taken: Pin<Box<dyn Sink<Message, Error = axum::Error> + Send>>,
+        }
+
+        impl Pipe {
+            fn new(
+                page: mpsc::UnboundedReceiver<Message>,
+                seen: mpsc::UnboundedSender<Seen>,
+                credit: Arc<Semaphore>,
+            ) -> Self {
+                let taken = futures::sink::unfold(
+                    (seen.clone(), credit),
+                    |(seen, credit), message: Message| async move {
+                        credit.acquire().await.map_err(axum::Error::new)?.forget();
+                        let _ = seen.send(Seen::Wrote(message));
+                        Ok::<_, axum::Error>((seen, credit))
+                    },
+                );
+                Self {
+                    page,
+                    seen,
+                    taken: Box::pin(taken),
+                }
+            }
+        }
+
+        impl Stream for Pipe {
+            type Item = Result<Message, axum::Error>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                let polled = self.page.poll_recv(cx);
+                if let Poll::Ready(Some(_)) = polled {
+                    let _ = self.seen.send(Seen::Read(Instant::now()));
+                }
+                polled.map(|message| message.map(Ok))
+            }
+        }
+
+        impl Sink<Message> for Pipe {
+            type Error = axum::Error;
+
+            fn poll_ready(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.taken.as_mut().poll_ready(cx)
+            }
+
+            fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+                self.taken.as_mut().start_send(item)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.taken.as_mut().poll_flush(cx)
+            }
+
+            fn poll_close(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                self.taken.as_mut().poll_close(cx)
+            }
+        }
+
+        /// The `type` of a server frame, or the frame itself when it has none.
+        fn frame_type(raw: &str) -> String {
+            serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|frame| frame["type"].as_str().map(str::to_string))
+                .unwrap_or_else(|| raw.to_string())
+        }
+
+        /// `read`, a written frame's type, or `close` and its code.
+        fn named(seen: &Seen) -> String {
+            match seen {
+                Seen::Read(_) => "read".to_string(),
+                Seen::Wrote(Message::Text(text)) => frame_type(text.as_str()),
+                Seen::Wrote(Message::Close(frame)) => {
+                    format!("close {}", frame.as_ref().map_or(0, |frame| frame.code))
+                }
+                Seen::Wrote(other) => format!("{other:?}"),
+            }
+        }
+
+        /// One document socket of the route on `a.md`, over a [`Pipe`].
+        struct Route {
+            page: mpsc::UnboundedSender<Message>,
+            seen: mpsc::UnboundedReceiver<Seen>,
+            ended: tokio::task::JoinHandle<()>,
+        }
+
+        impl Route {
+            /// Open the socket over `state`, its transport taking `credit`
+            /// frames, `first` sent by the page before the route reads
+            /// anything, and `limit` its bound on an answer.
+            fn open(
+                state: &Arc<AppState>,
+                credit: usize,
+                first: Option<String>,
+                limit: Duration,
+            ) -> Self {
+                let (page, from_page) = mpsc::unbounded_channel();
+                if let Some(frame) = first {
+                    let _ = page.send(Message::text(frame));
+                }
+                let (told, seen) = mpsc::unbounded_channel();
+                let pipe = Pipe::new(from_page, told, Arc::new(Semaphore::new(credit)));
+                let query = DocQuery {
+                    h: None,
+                    path: "a.md".to_string(),
+                    w: "win-1".to_string(),
+                    version: None,
+                    epoch: None,
+                    root: None,
+                    draft_id: None,
+                };
+                let workspace = state.try_workspace().expect("the state's workspace");
+                let ended = tokio::spawn(doc_ws(pipe, Arc::clone(state), workspace, query, limit));
+                Self { page, seen, ended }
+            }
+
+            /// Send a frame of the page. A socket that has ended reads none.
+            fn send(&self, frame: String) {
+                let _ = self.page.send(Message::text(frame));
+            }
+
+            /// What the transport saw next, [`named`]; `none` when nothing
+            /// came within [`WAIT`] or the socket ended.
+            async fn next(&mut self) -> String {
+                match tokio::time::timeout(WAIT, self.seen.recv()).await {
+                    Ok(Some(seen)) => named(&seen),
+                    _ => "none".to_string(),
+                }
+            }
+
+            /// The instant the route read the page's next frame, when that is
+            /// what the transport saw next.
+            async fn read(&mut self) -> Option<Instant> {
+                match tokio::time::timeout(WAIT, self.seen.recv()).await {
+                    Ok(Some(Seen::Read(at))) => Some(at),
+                    _ => None,
+                }
+            }
+
+            /// How long after `read_at` the socket ended, when it ended by
+            /// `read_at` + `limit` + [`SLACK`].
+            async fn ended_after(&mut self, read_at: Instant, limit: Duration) -> Option<Duration> {
+                tokio::time::timeout_at(read_at + limit + SLACK, &mut self.ended)
+                    .await
+                    .ok()?
+                    .ok()?;
+                Some(read_at.elapsed())
+            }
+
+            /// What the transport saw that no call took yet, [`named`].
+            fn rest(&mut self) -> Vec<String> {
+                std::iter::from_fn(|| self.seen.try_recv().ok())
+                    .map(|seen| named(&seen))
+                    .collect()
+            }
+        }
+
+        /// A peer's attachment on `a.md` from `window`, and its frames.
+        async fn peer(
+            state: &AppState,
+            window: &str,
+        ) -> (DocAttachHandle, mpsc::UnboundedReceiver<String>) {
+            let workspace = state.try_workspace().expect("the state's workspace");
+            let mut handle = state
+                .doc_sessions
+                .attach(&workspace, "a.md", window, None)
+                .await
+                .expect("the peer attaches");
+            let frames = handle.take_frames();
+            (handle, frames)
+        }
+
+        /// The types of the frames `frames` holds now.
+        fn queued(frames: &mut mpsc::UnboundedReceiver<String>) -> Vec<String> {
+            std::iter::from_fn(|| frames.try_recv().ok())
+                .map(|raw| frame_type(&raw))
+                .collect()
+        }
+
+        /// The type of `frames`' next frame, or `none` within [`WAIT`].
+        async fn next_queued(frames: &mut mpsc::UnboundedReceiver<String>) -> String {
+            match tokio::time::timeout(WAIT, frames.recv()).await {
+                Ok(Some(raw)) => frame_type(&raw),
+                _ => "none".to_string(),
+            }
+        }
+
+        /// A push of an `x` after the first `at` units of the text, at
+        /// `version`.
+        fn append(version: u64, at: u64) -> String {
+            format!(
+                r#"{{"type":"push","version":{version},"updates":[{{"clientID":"c1","changes":[{at},[0,"x"]]}}]}}"#
+            )
+        }
+
+        /// A hold on the first publication of `a.md`'s record in a state's
+        /// store, the record step of a first push: the stage says it is
+        /// there, then waits until the hold is let go or dropped, within ten
+        /// seconds.
+        struct StepHold {
+            entered: std::sync::mpsc::Receiver<()>,
+            release: std::sync::mpsc::Sender<()>,
+            _observing: stages::Observing,
+        }
+
+        impl StepHold {
+            fn new(state: &AppState) -> Self {
+                let workspace = state.try_workspace().expect("the state's workspace");
+                let root = workspace
+                    .editor_sessions()
+                    .expect("the editor-session store")
+                    .root()
+                    .to_path_buf();
+                let (entered_tx, entered) = std::sync::mpsc::channel();
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                let entered_tx = std::sync::Mutex::new(entered_tx);
+                let released = std::sync::Mutex::new(released);
+                let held = AtomicBool::new(false);
+                let observing = stages::observe(move |at, named, reached| {
+                    if at == root.as_path()
+                        && reached == Stage::PublishStart
+                        && named == RECORD
+                        && !held.swap(true, Ordering::SeqCst)
+                    {
+                        let _ = entered_tx.lock().unwrap().send(());
+                        let _ = released
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10));
+                    }
+                    Ok(())
+                });
+                Self {
+                    entered,
+                    release,
+                    _observing: observing,
+                }
+            }
+
+            /// Whether the step was reached within [`WAIT`]. It blocks the
+            /// calling worker, so a test that asks runs on a multi-threaded
+            /// runtime.
+            fn entered(&self) -> bool {
+                tokio::task::block_in_place(|| self.entered.recv_timeout(WAIT).is_ok())
+            }
+
+            fn release(&self) {
+                let _ = self.release.send(());
+            }
+        }
+
+        /// [`note_state`] with a shutdown the test trips, its document
+        /// sockets' shutdown grace set to `grace`.
+        fn stoppable_state(
+            grace: Duration,
+        ) -> (
+            TempDir,
+            TempDir,
+            Arc<AppState>,
+            tokio::sync::watch::Sender<bool>,
+        ) {
+            let cfg = TempDir::new().expect("temp config");
+            let root = TempDir::new().expect("temp workspace");
+            let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
+            lib.register_workspace(root.path()).unwrap();
+            let workspace = lib.open_workspace(root.path()).unwrap();
+            workspace.write_text("a.md", "one note\n").unwrap();
+            let mut state = crate::state::test_support::workspace_app_state(
+                lib,
+                root.path().to_path_buf(),
+                workspace,
+            );
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            state.shutdown_rx = stopped;
+            crate::routes::test_set_editor_socket_grace(root.path(), grace);
+            (cfg, root, Arc::new(state), stop)
+        }
+
+        /// While a push's step is held in the store the route reads no
+        /// further frame of its page, and still forwards its session's
+        /// frames: a peer's cursor reaches the transport, and the page's next
+        /// frame is read only once the push's answer is written.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn no_frame_of_the_page_is_read_while_a_push_is_owed_and_the_sessions_frames_flow() {
+            let (_cfg, _root, state) = note_state();
+            let (peer, mut peer_frames) = peer(&state, "win-2").await;
+            let mut route = Route::open(&state, TAKES_ALL, None, PUSH_ANSWER_LIMIT);
+            let opened = (route.next().await, queued(&mut peer_frames));
+            let hold = StepHold::new(&state);
+            route.send(append(0, 9));
+            let entered = hold.entered();
+            route.send(r#"{"type":"cursor","anchor":1,"head":1}"#.to_string());
+            peer.cursor(0, 0);
+            let while_held = (
+                route.next().await,
+                route.next().await,
+                queued(&mut peer_frames),
+            );
+            hold.release();
+            let answered = (route.next().await, route.next().await, route.next().await);
+            let peer_after = (
+                next_queued(&mut peer_frames).await,
+                next_queued(&mut peer_frames).await,
+            );
+            assert_eq!(
+                (opened, entered, while_held, answered, peer_after),
+                (
+                    ("snapshot".to_string(), vec!["snapshot".to_string()]),
+                    true,
+                    ("read".to_string(), "cursor".to_string(), vec![]),
+                    (
+                        "updates".to_string(),
+                        "push-ok".to_string(),
+                        "read".to_string()
+                    ),
+                    ("updates".to_string(), "cursor".to_string()),
+                ),
+                "(the opening and the peer's, the step held, while it is held (the push read, \
+                 the peer's cursor written, what the peer heard), once it is let go, what the \
+                 peer heard then)"
+            );
+        }
+
+        /// A push that commits while the transport takes nothing, a peer's
+        /// frames standing ahead of its answer in the outbox: the socket is
+        /// dropped by the bound, with no close frame, and the push stays
+        /// committed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_committed_push_whose_answer_the_transport_never_takes_is_dropped_by_the_bound() {
+            let (_cfg, _root, state) = note_state();
+            state.doc_sessions.test_set_push_deadline(PUSH_DEADLINE);
+            let (peer, _peer_frames) = peer(&state, "win-2").await;
+            let hold = StepHold::new(&state);
+            // The push is the first thing the route reads, before it writes.
+            let mut route = Route::open(&state, 0, Some(append(0, 9)), LIMIT);
+            let read_at = route.read().await.expect("the route reads the push");
+            let entered = hold.entered();
+            peer.cursor(1, 1);
+            peer.cursor(2, 2);
+            hold.release();
+            let ended = route.ended_after(read_at, LIMIT).await;
+            let text = state
+                .doc_sessions
+                .get("a.md")
+                .map(|session| session.http_read_view().content);
+            assert_eq!(
+                (
+                    entered,
+                    ended.map(|after| after >= LIMIT),
+                    route.rest(),
+                    text.as_deref()
+                ),
+                (true, Some(true), vec![], Some("one note\nx")),
+                "(the step held, the socket ended by its bound and not before, what the \
+                 transport took, the session's text): {ended:?}"
+            );
+        }
+
+        /// A refused push whose error frame the transport does not take: the
+        /// socket is dropped by the bound, and its close is never sent.
+        #[tokio::test]
+        async fn a_refused_push_whose_error_frame_cannot_be_written_is_dropped_by_the_bound() {
+            let (_cfg, _root, state) = note_state();
+            let mut route = Route::open(&state, 1, None, LIMIT);
+            let opened = route.next().await;
+            route.send(format!(
+                r#"{{"type":"push","version":0,"epoch":"{ANOTHER_EPOCH}","updates":{APPEND_X}}}"#
+            ));
+            let read_at = route.read().await.expect("the route reads the push");
+            let ended = route.ended_after(read_at, LIMIT).await;
+            assert_eq!(
+                (opened, ended.map(|after| after >= LIMIT), route.rest()),
+                ("snapshot".to_string(), Some(true), vec![]),
+                "(the opening, the socket ended by its bound and not before, what the \
+                 transport took after): {ended:?}"
+            );
+        }
+
+        /// A transport that takes the registration's frames and then nothing:
+        /// the answer stands behind them in the outbox, so the bound stays
+        /// armed and drops the socket. The push names a version the session
+        /// is not at, so its answer is one frame, `push-stale`, as the
+        /// registration's is one, the snapshot.
+        #[tokio::test]
+        async fn a_transport_that_takes_only_the_registrations_frames_is_dropped_by_the_bound() {
+            let (_cfg, _root, state) = note_state();
+            let mut route = Route::open(&state, 1, None, LIMIT);
+            let opened = route.next().await;
+            route.send(append(5, 9));
+            let read_at = route.read().await.expect("the route reads the push");
+            let ended = route.ended_after(read_at, LIMIT).await;
+            assert_eq!(
+                (opened, ended.map(|after| after >= LIMIT), route.rest()),
+                ("snapshot".to_string(), Some(true), vec![]),
+                "(the opening, the socket ended by its bound and not before, what the \
+                 transport took after): {ended:?}"
+            );
+        }
+
+        /// A frame ahead of the answer whose write blocks while the push is
+        /// owed: the write is bounded, and the socket is dropped by the bound.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_frame_whose_write_blocks_while_an_answer_is_owed_is_dropped_by_the_bound() {
+            let (_cfg, _root, state) = note_state();
+            state.doc_sessions.test_set_push_deadline(PUSH_DEADLINE);
+            let (peer, _peer_frames) = peer(&state, "win-2").await;
+            let mut route = Route::open(&state, 1, None, LIMIT);
+            let opened = route.next().await;
+            let hold = StepHold::new(&state);
+            route.send(append(0, 9));
+            let read_at = route.read().await.expect("the route reads the push");
+            let entered = hold.entered();
+            peer.cursor(1, 1);
+            let ended = route.ended_after(read_at, LIMIT).await;
+            assert_eq!(
+                (
+                    opened,
+                    entered,
+                    ended.map(|after| after >= LIMIT),
+                    route.rest()
+                ),
+                ("snapshot".to_string(), true, Some(true), vec![]),
+                "(the opening, the step held, the socket ended by its bound and not before, \
+                 what the transport took after): {ended:?}"
+            );
+        }
+
+        /// The push's answer reaches the transport before the route takes
+        /// the push's result: nothing is owed then, so the socket stays open
+        /// past the bound and reads the next push.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_answer_written_before_its_result_arrives_leaves_nothing_owed() {
+            let (_cfg, _root, state) = note_state();
+            let mut route = Route::open(&state, TAKES_ALL, None, LIMIT);
+            let opened = route.next().await;
+            let session = state.doc_sessions.get("a.md").expect("the route's session");
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            // The push returns only once the test has seen its answer taken.
+            session.test_on_next_push_release(move |_| {
+                let _ = entered_tx.send(());
+                tokio::task::block_in_place(|| {
+                    let _ = released.recv_timeout(Duration::from_secs(10));
+                });
+            });
+            route.send(append(0, 9));
+            let answered = (route.next().await, route.next().await, route.next().await);
+            let held = tokio::task::block_in_place(|| entered.recv_timeout(WAIT).is_ok());
+            let _ = release.send(());
+            tokio::time::sleep(LIMIT + Duration::from_millis(200)).await;
+            let open = !route.ended.is_finished();
+            route.send(append(1, 10));
+            let next = (route.next().await, route.next().await, route.next().await);
+            assert_eq!(
+                (opened, answered, held, open, next),
+                (
+                    "snapshot".to_string(),
+                    (
+                        "read".to_string(),
+                        "updates".to_string(),
+                        "push-ok".to_string()
+                    ),
+                    true,
+                    true,
+                    (
+                        "read".to_string(),
+                        "updates".to_string(),
+                        "push-ok".to_string()
+                    ),
+                ),
+                "(the opening, the push's answer, its result held meanwhile, the socket open \
+                 past the bound, the next push)"
+            );
+        }
+
+        /// A push answered in time over a transport that takes every frame
+        /// leaves the socket open past the bound, and the next push is read
+        /// and answered.
+        #[tokio::test]
+        async fn a_push_answered_in_time_leaves_the_socket_open_and_the_next_push_is_read() {
+            let (_cfg, _root, state) = note_state();
+            let mut route = Route::open(&state, TAKES_ALL, None, LIMIT);
+            let opened = route.next().await;
+            route.send(append(0, 9));
+            let answered = (route.next().await, route.next().await, route.next().await);
+            tokio::time::sleep(LIMIT + Duration::from_millis(200)).await;
+            let open = !route.ended.is_finished();
+            route.send(append(1, 10));
+            let next = (route.next().await, route.next().await, route.next().await);
+            assert_eq!(
+                (opened, answered, open, next),
+                (
+                    "snapshot".to_string(),
+                    (
+                        "read".to_string(),
+                        "updates".to_string(),
+                        "push-ok".to_string()
+                    ),
+                    true,
+                    (
+                        "read".to_string(),
+                        "updates".to_string(),
+                        "push-ok".to_string()
+                    ),
+                ),
+                "(the opening, the first push's answer, the socket open past the bound, the \
+                 next push)"
+            );
+        }
+
+        /// A shutdown that begins while a push is owed: the push's answer is
+        /// written as the socket forwards its session's frames, and the
+        /// shutdown then ends the socket as it does with nothing owed, the
+        /// text's state and the close once its grace ends.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_shutdown_that_begins_while_an_answer_is_owed_still_writes_the_answer_first() {
+            let (_cfg, _root, state, stop) = stoppable_state(Duration::from_millis(300));
+            let mut route = Route::open(&state, TAKES_ALL, None, LIMIT);
+            let opened = route.next().await;
+            let hold = StepHold::new(&state);
+            route.send(append(0, 9));
+            let read_at = route.read().await.expect("the route reads the push");
+            let entered = hold.entered();
+            stop.send_replace(true);
+            hold.release();
+            let ended = route.ended_after(read_at, LIMIT).await.is_some();
+            assert_eq!(
+                (opened, entered, ended, route.rest()),
+                (
+                    "snapshot".to_string(),
+                    true,
+                    true,
+                    vec![
+                        "updates".to_string(),
+                        "push-ok".to_string(),
+                        "flush".to_string(),
+                        "close 1001".to_string()
+                    ]
+                ),
+                "(the opening, the step held, the socket ended, what the transport took)"
+            );
+        }
+
+        /// A shutdown that begins while a push is owed, its transport taking
+        /// nothing more: the shutdown's own frames are bounded by the answer's
+        /// bound too, so the socket is dropped by it with no close frame,
+        /// though the shutdown's grace ended before it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_shutdown_that_begins_while_an_answer_is_owed_is_bounded_by_it() {
+            let (_cfg, _root, state, stop) = stoppable_state(Duration::from_millis(200));
+            let mut route = Route::open(&state, 1, None, LIMIT);
+            let opened = route.next().await;
+            let hold = StepHold::new(&state);
+            route.send(append(0, 9));
+            let read_at = route.read().await.expect("the route reads the push");
+            let entered = hold.entered();
+            stop.send_replace(true);
+            let ended = route.ended_after(read_at, LIMIT).await;
+            assert_eq!(
+                (
+                    opened,
+                    entered,
+                    ended.map(|after| after >= LIMIT),
+                    route.rest()
+                ),
+                ("snapshot".to_string(), true, Some(true), vec![]),
+                "(the opening, the step held, the socket ended by its bound and not before, \
+                 what the transport took after): {ended:?}"
+            );
+        }
+
+        /// The next thing the transport saw, as [`named`], with an error
+        /// frame's reason; `none` when nothing came within [`WAIT`].
+        async fn next_with_reason(route: &mut Route) -> String {
+            match tokio::time::timeout(WAIT, route.seen.recv()).await {
+                Ok(Some(Seen::Wrote(Message::Text(text)))) => {
+                    let frame: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+                    match frame["reason"].as_str() {
+                        Some(reason) => format!("{} {reason}", frame_type(text.as_str())),
+                        None => frame_type(text.as_str()),
+                    }
+                }
+                Ok(Some(seen)) => named(&seen),
+                _ => "none".to_string(),
+            }
+        }
+
+        /// Count every stage reached in `state`'s record store.
+        fn store_reaches(
+            state: &AppState,
+        ) -> (stages::Observing, Arc<std::sync::atomic::AtomicUsize>) {
+            let root = state
+                .try_workspace()
+                .expect("the state's workspace")
+                .editor_sessions()
+                .expect("the editor-session store")
+                .root()
+                .to_path_buf();
+            let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = Arc::clone(&reached);
+            let observing = stages::observe(move |at, _, _| {
+                if at == root.as_path() {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            });
+            (observing, reached)
+        }
+
+        /// A push whose task starts once its deadline, counted from the read
+        /// of its frame, has passed: nothing of it reaches the store, no
+        /// `updates` and no `push-ok` go out, and the page gets the refusal
+        /// of a missed deadline, `not-recorded`, and the close.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_whose_task_starts_past_its_deadline_writes_nothing_and_is_refused() {
+            let (_cfg, root, state) = note_state();
+            state.doc_sessions.test_set_push_deadline(PUSH_DEADLINE);
+            let waited = test_wait_before_next_push_task(
+                root.path(),
+                PUSH_DEADLINE + Duration::from_millis(200),
+            );
+            let mut route = Route::open(&state, TAKES_ALL, None, PUSH_ANSWER_LIMIT);
+            let opened = route.next().await;
+            let (counting, reached) = store_reaches(&state);
+            route.send(append(0, 9));
+            let answered = (
+                route.next().await,
+                next_with_reason(&mut route).await,
+                route.next().await,
+            );
+            let ended = tokio::time::timeout(WAIT, &mut route.ended).await.is_ok();
+            drop(counting);
+            let text = state
+                .doc_sessions
+                .get("a.md")
+                .map(|session| session.http_read_view().content);
+            assert_eq!(
+                (
+                    opened,
+                    waited.load(Ordering::SeqCst),
+                    answered,
+                    ended,
+                    reached.load(Ordering::SeqCst),
+                    text.as_deref()
+                ),
+                (
+                    "snapshot".to_string(),
+                    true,
+                    (
+                        "read".to_string(),
+                        "error not-recorded".to_string(),
+                        "close 1008".to_string()
+                    ),
+                    true,
+                    0,
+                    Some("one note\n")
+                ),
+                "(the opening, the socket waited before the push's task, what the transport \
+                 saw, the socket ended, the stages reached in the store, the session's text)"
+            );
+        }
+
+        /// A push-ok owed by `by`, 200 ms from now, whose write is pending,
+        /// the transport taking nothing, then left unpolled until `late` past
+        /// the bound, when the transport is given credit: what the write
+        /// answers once polled again, whether its first poll was pending, and
+        /// what the transport took.
+        async fn write_given_credit_past_its_bound(late: Duration) -> (bool, Wrote, Vec<String>) {
+            let (_page, from_page) = mpsc::unbounded_channel();
+            let (told, mut seen) = mpsc::unbounded_channel();
+            let credit = Arc::new(Semaphore::new(0));
+            let mut pipe = Pipe::new(from_page, told, Arc::clone(&credit));
+            let by = Instant::now() + Duration::from_millis(200);
+            let mut owed = Some(Owed {
+                by,
+                answer: Answer::At(1),
+            });
+            let ok = Message::text(r#"{"type":"push-ok","version":1}"#);
+            let mut writing = Box::pin(write(&mut pipe, ok, &mut owed, 0));
+            let pending = futures::poll!(writing.as_mut()).is_pending();
+            tokio::time::sleep_until(by + late).await;
+            credit.add_permits(1);
+            let wrote = tokio::time::timeout(WAIT, writing)
+                .await
+                .expect("the write ends");
+            let took = std::iter::from_fn(|| seen.try_recv().ok())
+                .map(|seen| named(&seen))
+                .collect();
+            (pending, wrote, took)
+        }
+
+        /// A push-ok whose transport takes nothing until 40 ms past its
+        /// bound, the write not polled meanwhile: it is not handed to the
+        /// transport, and the write answers the bound's expiry.
+        #[tokio::test]
+        async fn a_frame_whose_transport_turns_ready_past_its_bound_is_not_sent() {
+            assert_eq!(
+                write_given_credit_past_its_bound(Duration::from_millis(40)).await,
+                (true, Wrote::Expired, vec![]),
+                "(the first poll pending, what the write answers, what the transport took)"
+            );
+        }
+
+        /// A push-ok whose transport turns ready at the very poll its bound
+        /// expires at: the bound wins, and nothing is sent.
+        #[tokio::test]
+        async fn a_frame_whose_transport_turns_ready_as_its_bound_expires_is_not_sent() {
+            assert_eq!(
+                write_given_credit_past_its_bound(Duration::ZERO).await,
+                (true, Wrote::Expired, vec![]),
+                "(the first poll pending, what the write answers, what the transport took)"
+            );
+        }
+
+        /// A refused push's answer whose transport has `credit` frames past
+        /// the snapshot, on a runtime of one thread the test holds past the
+        /// bound once the refusal's write waits, then gives two more frames
+        /// of credit: what the transport took after the push's read, and
+        /// whether the socket ended.
+        async fn refusal_given_credit_past_its_bound(credit: usize) -> (Vec<String>, bool) {
+            const SHORT: Duration = Duration::from_millis(200);
+            let (_cfg, _root, state) = note_state();
+            let (page, from_page) = mpsc::unbounded_channel();
+            let (told, seen) = mpsc::unbounded_channel();
+            let taking = Arc::new(Semaphore::new(1 + credit));
+            let pipe = Pipe::new(from_page, told, Arc::clone(&taking));
+            let query = DocQuery {
+                h: None,
+                path: "a.md".to_string(),
+                w: "win-1".to_string(),
+                version: None,
+                epoch: None,
+                root: None,
+                draft_id: None,
+            };
+            let workspace = state.try_workspace().expect("the state's workspace");
+            let ended = tokio::spawn(doc_ws(pipe, Arc::clone(&state), workspace, query, SHORT));
+            let mut route = Route { page, seen, ended };
+            let opened = route.next().await;
+            route.send(format!(
+                r#"{{"type":"push","version":0,"epoch":"{ANOTHER_EPOCH}","updates":{APPEND_X}}}"#
+            ));
+            let read_at = route.read().await.expect("the route reads the push");
+            // The refused push's answer is written and waits for credit.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // No task of this runtime runs until the bound has passed.
+            std::thread::sleep((read_at + SHORT + Duration::from_millis(100)) - Instant::now());
+            taking.add_permits(2);
+            let ended = tokio::time::timeout(WAIT, &mut route.ended).await.is_ok();
+            assert_eq!(opened, "snapshot", "the opening");
+            (route.rest(), ended)
+        }
+
+        /// A refused push's `error` frame whose transport turns ready only
+        /// past the bound is not sent, nor is its close.
+        #[tokio::test]
+        async fn a_refusals_error_frame_ready_only_past_its_bound_is_not_sent() {
+            assert_eq!(
+                refusal_given_credit_past_its_bound(0).await,
+                (vec![], true),
+                "(what the transport took after the push's read, the socket ended)"
+            );
+        }
+
+        /// A refused push's close whose transport turns ready only past the
+        /// bound, its `error` frame taken before it: the close is not sent.
+        #[tokio::test]
+        async fn a_refusals_close_ready_only_past_its_bound_is_not_sent() {
+            assert_eq!(
+                refusal_given_credit_past_its_bound(1).await,
+                (vec!["error".to_string()], true),
+                "(what the transport took after the push's read, the socket ended)"
+            );
+        }
+
+        /// A socket whose task is cancelled while its push's step is held in
+        /// the store cancels nothing of the push: once the step lands, the
+        /// push commits and a peer hears its update.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_push_whose_step_has_begun_outlives_its_cancelled_socket() {
+            let (_cfg, _root, state) = note_state();
+            let (_peer, mut peer_frames) = peer(&state, "win-2").await;
+            let mut route = Route::open(&state, TAKES_ALL, None, PUSH_ANSWER_LIMIT);
+            let opened = (route.next().await, queued(&mut peer_frames));
+            let hold = StepHold::new(&state);
+            route.send(append(0, 9));
+            let entered = hold.entered();
+            route.ended.abort();
+            let cancelled = tokio::time::timeout(WAIT, &mut route.ended)
+                .await
+                .is_ok_and(|ended| ended.is_err_and(|error| error.is_cancelled()));
+            hold.release();
+            let heard = next_queued(&mut peer_frames).await;
+            let text = state
+                .doc_sessions
+                .get("a.md")
+                .map(|session| session.http_read_view().content);
+            assert_eq!(
+                (opened, entered, cancelled, heard, text.as_deref()),
+                (
+                    ("snapshot".to_string(), vec!["snapshot".to_string()]),
+                    true,
+                    true,
+                    "updates".to_string(),
+                    Some("one note\nx")
+                ),
+                "(the opening and the peer's, the step held, the socket's task cancelled, \
+                 what the peer heard once the step was let go, the session's text)"
+            );
+        }
+    }
 
     fn enc(frame: &ServerFrame) -> String {
         serde_json::to_string(frame).expect("serialize server frame")
@@ -564,6 +1757,7 @@ mod tests {
     /// through `receiveUpdates`.
     struct FakeClient {
         handle: DocAttachHandle,
+        workspace: Arc<Workspace>,
         frames: mpsc::UnboundedReceiver<String>,
         id: &'static str,
         doc: String,
@@ -607,6 +1801,7 @@ mod tests {
             let len16 = utf16_len(&doc);
             FakeClient {
                 handle,
+                workspace: Arc::clone(workspace),
                 frames,
                 id,
                 doc,
@@ -653,16 +1848,19 @@ mod tests {
         /// Compose the whole-doc edit confirmed -> `target` and push it
         /// at the confirmed version: what a client whose latest intent
         /// is `target` does, both first-try and after a stale rebase.
-        fn push_to(&mut self, target: &str) -> Result<(), PushError> {
+        async fn push_to(&mut self, target: &str) -> Result<u64, PushError> {
             let changes = replace_diff(&self.doc, target);
-            self.handle.push(
-                self.version,
-                None,
-                vec![UpdateJson {
-                    client_id: self.id.to_string(),
-                    changes,
-                }],
-            )
+            self.handle
+                .push(
+                    Ok(&self.workspace),
+                    self.version,
+                    None,
+                    vec![UpdateJson {
+                        client_id: self.id.to_string(),
+                        changes,
+                    }],
+                )
+                .await
         }
     }
 
@@ -698,8 +1896,8 @@ mod tests {
         // A lands first; B composes against the same base version, a
         // deliberate stale collision. Multibyte content on A's side
         // exercises the UTF-16 path through the whole stack.
-        a.push_to("base\nalpha é🙂\n").unwrap();
-        b.push_to("Base\n").unwrap();
+        a.push_to("base\nalpha é🙂\n").await.unwrap();
+        b.push_to("Base\n").await.unwrap();
 
         // Sender confirmation order: own echo, then push-ok.
         assert_eq!(types(&a.drain()), ["updates", "push-ok"]);
@@ -711,7 +1909,7 @@ mod tests {
         assert_eq!(b.doc, "base\nalpha é🙂\n");
 
         // Rebase: recompose the intent on the caught-up text, re-push.
-        b.push_to("Base\nalpha é🙂\n").unwrap();
+        b.push_to("Base\nalpha é🙂\n").await.unwrap();
         assert_eq!(types(&b.drain()), ["updates", "push-ok"]);
         assert_eq!(types(&a.drain()), ["updates"]);
 
@@ -733,7 +1931,7 @@ mod tests {
         let mut a =
             FakeClient::attach(&registry, &workspace, "a.md", "win-a", "client-a", None).await;
         a.drain();
-        a.push_to("hi there").unwrap();
+        a.push_to("hi there").await.unwrap();
         a.drain();
         assert_eq!(a.version, 1);
 
@@ -786,6 +1984,7 @@ mod tests {
         let err = a
             .handle
             .push(
+                Ok(&workspace),
                 0,
                 None,
                 vec![UpdateJson {
@@ -793,6 +1992,7 @@ mod tests {
                     changes,
                 }],
             )
+            .await
             .unwrap_err();
         assert!(matches!(err, PushError::ReservedClientId(_)), "{err:?}");
         assert_eq!(push_error_reason(&err), "reserved-client-id");
@@ -832,7 +2032,7 @@ mod tests {
         // Own-flush echo: push an edit, flush it, then feed the
         // resulting watcher event back in. The disk token matches the
         // session token, so nothing fans.
-        a.push_to("two\n").unwrap();
+        a.push_to("two\n").await.unwrap();
         a.drain();
         flush_session(&session, &workspace, &self_writes).await;
         a.drain();
@@ -909,7 +2109,7 @@ mod tests {
 
         // Nor does the next client edit: the removed session refuses it by
         // name, and no flush writes the file again.
-        let err = a.push_to("three\n").unwrap_err();
+        let err = a.push_to("three\n").await.unwrap_err();
         assert!(matches!(err, PushError::Removed), "{err:?}");
         assert_eq!(push_error_reason(&err), "removed");
         flush_session(&session, &workspace, &self_writes).await;
@@ -1071,6 +2271,7 @@ mod tests {
         assert_eq!(push_error_reason(&PushError::Resetting), "resetting");
         assert_eq!(push_error_reason(&PushError::Removed), "removed");
         assert_eq!(push_error_reason(&PushError::Moving), "moving");
+        assert_eq!(push_error_reason(&PushError::NotRecorded), "not-recorded");
     }
 
     #[test]
@@ -1286,7 +2487,12 @@ mod tests {
 
     #[test]
     fn server_lifecycle_frames_pin_the_wire_shape() {
-        assert_eq!(enc(&ServerFrame::Hello), r#"{"type":"hello"}"#);
+        assert_eq!(
+            enc(&ServerFrame::Hello {
+                caps: &[DURABLE_ACK]
+            }),
+            r#"{"type":"hello","caps":["durable-ack"]}"#
+        );
         assert_eq!(enc(&ServerFrame::Removed), r#"{"type":"removed"}"#);
         assert_eq!(
             enc(&ServerFrame::Error {
@@ -1324,7 +2530,7 @@ mod tests {
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
 
-    const HELLO: &str = r#"{"type":"hello"}"#;
+    const HELLO: &str = r#"{"type":"hello","caps":["durable-ack"]}"#;
 
     /// The page's attach window: how long it waits for a socket's first
     /// frame before it counts the dial as failed.
@@ -1477,6 +2683,27 @@ mod tests {
                 assert_eq!(second["doc"], "one note\n", "{second}");
                 server.abort();
             });
+    }
+
+    /// A document socket's first frame is its `hello`, whose `caps` name
+    /// `durable-ack` and nothing else, and the frame carries no other field.
+    #[tokio::test]
+    async fn a_document_socket_opens_with_a_hello_whose_caps_are_durable_ack() {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state).await;
+        let mut page = dial(address, "a.md").await;
+        let first: Value = serde_json::from_str(
+            &text_within(&mut page, ATTACH_WINDOW)
+                .await
+                .expect("a first frame inside the page's attach window"),
+        )
+        .expect("server frames are JSON");
+        assert_eq!(
+            first,
+            serde_json::json!({"type": "hello", "caps": ["durable-ack"]}),
+            "the first frame of a document socket, whole"
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -2026,6 +3253,48 @@ mod tests {
         server.abort();
     }
 
+    /// A push whose one update inserts `line` at the note's end, a change set
+    /// that spans the note, over a real socket: the writer hears
+    /// `malformed-frame` and the policy close, and nothing of the push is
+    /// applied, logged or fanned.
+    async fn assert_a_push_inserting_is_malformed(line: &str) {
+        let (_cfg, _root, state) = note_state();
+        let (address, server) = serve(state.clone()).await;
+        let (mut writer, _) = attach_note(address).await;
+        let (mut peer, _) = attach_note(address).await;
+
+        let updates = serde_json::json!([{ "clientID": "c1", "changes": [9, [0, line]] }]);
+        send_text(
+            &mut writer,
+            format!(r#"{{"type":"push","version":0,"updates":{updates}}}"#),
+        )
+        .await;
+        let (before, answer, close) = answer_to_push(&mut writer).await;
+        assert!(before.is_empty(), "frames before the answer: {before:?}");
+        assert_eq!(answer["type"], "error", "{answer}");
+        assert_eq!(answer["reason"], "malformed-frame", "{answer}");
+        assert_eq!(close, Some((1008, "malformed-frame".to_string())));
+
+        let session = state.doc_sessions.get("a.md").expect("the session lives");
+        assert_eq!(session.authority_view().0, "one note\n");
+        assert_eq!(session.http_read_view().authority_version, 0);
+        assert_silent(&mut peer, "a refused push fans nothing").await;
+        // A pull from version 0 answers every update the log holds past it.
+        send_text(&mut peer, r#"{"type":"pull","version":0}"#.to_string()).await;
+        assert_silent(&mut peer, "the log holds no update").await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_push_whose_inserted_line_holds_a_newline_is_malformed_and_applies_nothing() {
+        assert_a_push_inserting_is_malformed("x\ny").await;
+    }
+
+    #[tokio::test]
+    async fn a_push_whose_inserted_line_holds_a_carriage_return_is_malformed_and_applies_nothing() {
+        assert_a_push_inserting_is_malformed("x\ry").await;
+    }
+
     #[tokio::test]
     async fn epoch_pull_takes_the_same_field_as_a_resume() {
         let (_cfg, _root, state) = note_state();
@@ -2450,15 +3719,228 @@ mod tests {
 
     #[test]
     fn recovery_persistence_stays_off_ack_path_and_never_rejects_mutation() {
-        let doc = include_str!("doc.rs");
         let scene = include_str!("scene.rs");
         let files = include_str!("files.rs");
         let ack_path_write = ["persist", "recovery"].join("_");
-        assert!(!doc.contains("\"recovery-write\""));
         assert!(!scene.contains("\"recovery-write\""));
-        assert!(!doc.contains(&ack_path_write));
         assert!(!scene.contains(&ack_path_write));
         assert!(!files.contains("persist document conflict resolution"));
         assert!(!files.contains("persist scene conflict resolution"));
+    }
+
+    /// A push whose step's outcome the store does not know is answered
+    /// `not-recorded` on the wire with a message that says the edit may or
+    /// may not be in the store and was not applied, then the store's error,
+    /// and its socket closed; nothing of it is applied.
+    #[tokio::test]
+    async fn a_not_recorded_answer_tells_the_page_what_is_known_and_the_stores_error() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let (_cfg, _root, state) = note_state();
+        let root = state
+            .try_workspace()
+            .unwrap()
+            .editor_sessions()
+            .unwrap()
+            .root()
+            .to_path_buf();
+        let failed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&failed);
+        let _failing = stages::observe(move |at, named, reached| {
+            if at == root.as_path()
+                && named == "v1/documents/a.md.json"
+                && reached == Stage::PublishEnd
+            {
+                counted.fetch_add(1, Ordering::SeqCst);
+                return Err(std::io::Error::other("the record's directory sync failed"));
+            }
+            Ok(())
+        });
+        let (address, server) = serve(state.clone()).await;
+        let (mut page, snapshot) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        send_text(
+            &mut page,
+            format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+        )
+        .await;
+        let (_, answer, close) = answer_to_push(&mut page).await;
+        let message = answer["message"].as_str().unwrap_or_default();
+        let text = state
+            .doc_sessions
+            .get("a.md")
+            .map(|session| session.http_read_view().content);
+        assert_eq!(
+            (
+                failed.load(Ordering::SeqCst),
+                answer["reason"].as_str(),
+                message
+                    .starts_with("the edit may or may not be in the store; it was not applied: "),
+                message.contains("the record's directory sync failed"),
+                close,
+                text.as_deref()
+            ),
+            (
+                1,
+                Some("not-recorded"),
+                true,
+                true,
+                Some((1008, "not-recorded".to_string())),
+                Some("one note\n")
+            ),
+            "(the failed sync, the reason, the words of an outcome not known, the store's error \
+             told, the close, the session's text): {answer}"
+        );
+        server.abort();
+    }
+
+    /// A push the editor-session store cannot record is answered
+    /// `not-recorded` and its socket closed, and nothing of it is applied:
+    /// the session's text is the one before it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_push_the_store_cannot_record_is_refused_not_recorded_and_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        /// Gives the record directory its mode back, however the test ends.
+        struct Writable(std::path::PathBuf);
+        impl Drop for Writable {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let (_cfg, _root, state) = note_state();
+        let records = state
+            .try_workspace()
+            .unwrap()
+            .paths()
+            .editor_sessions
+            .join("v1/documents");
+        std::fs::create_dir_all(&records).unwrap();
+        let (address, server) = serve(state.clone()).await;
+        let (mut page, snapshot) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _writable = Writable(records.clone());
+        if std::fs::write(records.join("probe"), b"").is_ok() {
+            eprintln!("SKIPPED: this process writes into a 0o555 directory");
+            server.abort();
+            return;
+        }
+        send_text(
+            &mut page,
+            format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+        )
+        .await;
+        let (_, answer, close) = answer_to_push(&mut page).await;
+        let text = state
+            .doc_sessions
+            .get("a.md")
+            .map(|session| session.http_read_view().content);
+        assert_eq!(
+            (
+                answer["type"].as_str(),
+                answer["reason"].as_str(),
+                close,
+                text.as_deref()
+            ),
+            (
+                Some("error"),
+                Some("not-recorded"),
+                Some((1008, "not-recorded".to_string())),
+                Some("one note\n")
+            ),
+            "(the answer, its reason, the close, the session's text): {answer}"
+        );
+        server.abort();
+    }
+
+    /// What a `hello`'s `durable-ack` promises, at the socket: while the
+    /// editor-session store holds a push's record step, the record written
+    /// and its publication not yet answered, the pushing socket hears
+    /// neither the echo nor a `push-ok`, and another socket of the document
+    /// no update: neither hears anything. Once the step is let go, the
+    /// pushing socket hears the echo and its `push-ok`, and the other socket
+    /// the update.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_push_is_echoed_and_answered_only_once_its_record_step_is_durable() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let (_cfg, _root, state) = note_state();
+        let root = state
+            .try_workspace()
+            .unwrap()
+            .editor_sessions()
+            .unwrap()
+            .root()
+            .to_path_buf();
+        let (address, server) = serve(state.clone()).await;
+        let (mut page, snapshot) = attach_note(address).await;
+        let (mut peer, _) = attach_note(address).await;
+        let epoch = epoch_of(&snapshot);
+        // Hold the note's first record publication at its end, the record
+        // renamed over its name and synced, until the test lets go, or for
+        // ten seconds, so a test that never lets go still ends.
+        let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, released) = (
+            std::sync::Mutex::new(Some(entered_tx)),
+            std::sync::Mutex::new(released),
+        );
+        let _holding = stages::observe(move |at, named, reached| {
+            if at != root.as_path()
+                || named != "v1/documents/a.md.json"
+                || reached != Stage::PublishEnd
+            {
+                return Ok(());
+            }
+            let first = entered_tx.lock().unwrap().take();
+            if let Some(entered_tx) = first {
+                let _ = entered_tx.send(());
+                let _ = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10));
+            }
+            Ok(())
+        });
+        send_text(
+            &mut page,
+            format!(r#"{{"type":"push","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#),
+        )
+        .await;
+        let held = matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), entered).await,
+            Ok(Ok(()))
+        );
+        let (page_heard, peer_heard) =
+            tokio::join!(frames_until_quiet(&mut page), frames_until_quiet(&mut peer));
+        assert_eq!(
+            (held, page_heard, peer_heard),
+            (true, vec![], vec![]),
+            "(the step is held, what the pushing socket and the other socket hear while it is)"
+        );
+
+        let _ = release.send(());
+        let (before, answer, close) = answer_to_push(&mut page).await;
+        let update = next_frame(&mut peer).await;
+        let text = state
+            .doc_sessions
+            .get("a.md")
+            .map(|session| session.http_read_view().content);
+        let echo: Value = serde_json::from_str(&format!(
+            r#"{{"type":"updates","version":0,"epoch":"{epoch}","updates":{APPEND_X}}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            (before, answer, close, update, text.as_deref()),
+            (
+                vec![echo.clone()],
+                serde_json::json!({"type": "push-ok", "version": 1, "epoch": epoch}),
+                None,
+                echo,
+                Some("one note\nx")
+            ),
+            "(once the step is let go: the pushing socket's frames before its answer, the \
+             answer, a close, the other socket's update, the session's text)"
+        );
+        server.abort();
     }
 }

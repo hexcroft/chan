@@ -2235,16 +2235,23 @@ impl SceneRegistry {
             // document's is: the parse, a record's merge and the record's
             // size check grow with the drawing.
             let (built, set_aside) = tokio::task::spawn_blocking(move || {
-                let (recovery, mut set_aside) =
-                    recovery::load(&ws, RecoveryKind::Scene, &read_path)?;
+                let recovery::Load {
+                    record: recovery,
+                    aside: mut set_aside,
+                    ..
+                } = recovery::load(&ws, RecoveryKind::Scene, &read_path)?;
                 // A record whose drawing this reader cannot read is set
                 // aside as any record it cannot use.
                 let recovery = match recovery.map(|record| usable_scene_record(&read_path, record))
                 {
                     Some(Ok(record)) => Some(record),
                     Some(Err(reason)) => {
-                        set_aside =
-                            recovery::set_aside(&ws, RecoveryKind::Scene, &read_path, &reason)?;
+                        set_aside.extend(recovery::set_aside(
+                            &ws,
+                            RecoveryKind::Scene,
+                            &read_path,
+                            &reason,
+                        )?);
                         None
                     }
                     None => None,
@@ -2254,8 +2261,13 @@ impl SceneRegistry {
             })
             .await
             .map_err(|e| AttachError::Task(e.to_string()))??;
-            if let Some(aside) = set_aside {
-                self.keep_notices(vec![KeptNotice::of(aside.notice())]);
+            if !set_aside.is_empty() {
+                self.keep_notices(
+                    set_aside
+                        .iter()
+                        .map(|aside| KeptNotice::of(aside.notice()))
+                        .collect(),
+                );
             }
             let session = built?;
 
@@ -2332,7 +2344,7 @@ impl SceneRegistry {
             if let Some(session) = loaded.session {
                 self.lock_sessions().insert(path, Arc::new(session));
             }
-            notices.extend(loaded.notice);
+            notices.extend(loaded.notices);
         }
         let looked_at = Arc::clone(workspace);
         if let Ok(unusable) =
@@ -2759,18 +2771,20 @@ impl SceneRegistry {
 }
 
 /// What the load of one drawing record keeps: the session it became, if
-/// any, and what the person is told of it.
+/// any, and what the person is told of it: a draft its keep proved, whatever
+/// followed, and the conflict its session holds.
 #[derive(Default)]
 struct LoadedRecovery {
     session: Option<SceneSession>,
-    notice: Option<KeptNotice>,
+    notices: Vec<KeptNotice>,
 }
 
 impl LoadedRecovery {
-    fn told(notice: KeptNotice) -> Self {
+    /// No session, and the notice of a draft the keep proved, if it did.
+    fn told(draft: Option<KeptNotice>) -> Self {
         Self {
             session: None,
-            notice: Some(notice),
+            notices: draft.into_iter().collect(),
         }
     }
 }
@@ -2827,7 +2841,10 @@ fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> Loa
     };
     // As the document loader: a draft only for a file confirmed missing
     // or whose path runs through a file, and none for a load that leaves
-    // such a record where it is.
+    // such a record where it is. A draft the keep proved is told of
+    // whatever follows, also where the load goes on to hold the drawing in
+    // conflict with the gone file.
+    let mut proven = None;
     match recovery::classify_recorded_file(workspace, path) {
         Err(error) => {
             tracing::warn!(
@@ -2845,21 +2862,24 @@ fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> Loa
             );
             return LoadedRecovery::default();
         }
-        Ok(WorkspacePath::Missing) => match recovery::keep_as_draft(workspace, &record) {
-            Ok(draft) => return LoadedRecovery::told(KeptNotice::of(draft)),
-            Err(error) => tracing::warn!(
-                path,
-                %error,
-                "keeping a recovered drawing as a draft failed; loading it in conflict"
-            ),
-        },
+        Ok(WorkspacePath::Missing) => {
+            let told = |draft| proven = Some(KeptNotice::of(draft));
+            match recovery::keep_as_draft(workspace, &record, &record.authority.content, told) {
+                Ok(_) => return LoadedRecovery::told(proven),
+                Err(error) => tracing::warn!(
+                    path,
+                    %error,
+                    "keeping a recovered drawing as a draft failed; loading it in conflict"
+                ),
+            }
+        }
         Ok(_) => {}
     }
     let (disk, unreadable_disk, record) = match scene_seed_read(workspace, path, Some(record)) {
         Ok(seed) => seed,
         Err(error) => {
             tracing::warn!(path, %error, "reading a recovered drawing failed; record kept");
-            return LoadedRecovery::default();
+            return LoadedRecovery::told(proven);
         }
     };
     let record = record.expect("the record was read");
@@ -2867,7 +2887,7 @@ fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> Loa
         Ok(session) => session,
         Err(error) => {
             tracing::warn!(path, %error, "a scene recovery record does not load; kept");
-            return LoadedRecovery::default();
+            return LoadedRecovery::told(proven);
         }
     };
     let settled = match &session.lock_state().session_state {
@@ -2877,19 +2897,20 @@ fn load_recovery(workspace: &Arc<Workspace>, path: &str, gone: GoneFiles) -> Loa
     };
     let Some(conflict_baseline) = settled else {
         sweep_record(workspace, RecoveryKind::Scene, path);
-        return LoadedRecovery::default();
+        return LoadedRecovery::told(proven);
     };
     session
         .detached_at
         .store(now_unix_millis(), Ordering::Relaxed);
+    let conflict = conflict_baseline.map(|baseline| KeptNotice {
+        notice: RecoveryNotice::Conflict {
+            path: path.to_string(),
+        },
+        conflict_baseline: Some(baseline),
+    });
     LoadedRecovery {
         session: Some(session),
-        notice: conflict_baseline.map(|baseline| KeptNotice {
-            notice: RecoveryNotice::Conflict {
-                path: path.to_string(),
-            },
-            conflict_baseline: Some(baseline),
-        }),
+        notices: proven.into_iter().chain(conflict).collect(),
     }
 }
 
@@ -6812,6 +6833,82 @@ mod tests {
         );
     }
 
+    /// A drawing whose folder is replaced by a regular file is not known to
+    /// be gone: the look at its path fails, and a failed look is no answer.
+    /// A clean drawing's reconcile, past the corroboration wait, keeps its
+    /// session, and a conflicted drawing's reload fails rather than taking
+    /// the file as removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_drawing_whose_folder_becomes_a_file_is_not_taken_as_gone() {
+        let mut baseline = elem("x", 1, 1, "a1");
+        baseline["x"] = json!(10);
+        let seed = body(json!([baseline]));
+        let fx = fixture(&[("d/a.excalidraw", &seed), ("d/b.excalidraw", &seed)]);
+        let (clean, mut clean_frames) = attach(&fx, "d/a.excalidraw", "w1").await;
+        let (conflicted, mut conflicted_frames) = attach(&fx, "d/b.excalidraw", "w1").await;
+        let mut local = elem("x", 2, 2, "a1");
+        local["x"] = json!(20);
+        conflicted.push(vec![local], None, None).unwrap();
+        let mut disk = elem("x", 2, 3, "a1");
+        disk["x"] = json!(30);
+        let disk = body(json!([disk]));
+        fx.external_write("d/b.excalidraw", &disk);
+        let stat = fx.workspace.stat("d/b.excalidraw").unwrap();
+        conflicted.session().merge_disk(disk, &stat);
+        let state = |session: &Arc<SceneSession>| {
+            let st = session.lock_state();
+            match st.session_state {
+                SessionState::Clean => "clean",
+                SessionState::Dirty { .. } => "dirty",
+                SessionState::Observing { .. } => "observing",
+                SessionState::Conflicted(_) => "conflicted",
+                SessionState::Removed => "removed",
+            }
+        };
+        assert_eq!(
+            (state(clean.session()), state(conflicted.session())),
+            ("clean", "conflicted"),
+            "fixture: (the clean drawing, the conflicted drawing) before"
+        );
+        drain(&mut clean_frames);
+        drain(&mut conflicted_frames);
+
+        std::fs::remove_dir_all(fx.root.path().join("d")).unwrap();
+        std::fs::write(fx.root.path().join("d"), "a file where the folder was").unwrap();
+        reconcile_session(clean.session(), &fx.workspace).await;
+        if clean
+            .session()
+            .lock_state()
+            .session_state
+            .removal_observation()
+            .is_some()
+        {
+            backdate_pending_removal(clean.session());
+        }
+        reconcile_session(clean.session(), &fx.workspace).await;
+        let reload = conflicted
+            .session()
+            .reload_conflict(&fx.workspace, &Freezes::default(), &ChosenOver::UNNAMED)
+            .await;
+
+        let heard_removed = |frames: &mut mpsc::UnboundedReceiver<String>| {
+            drain(frames).iter().any(|frame| frame["type"] == "removed")
+        };
+        assert_eq!(
+            (
+                state(clean.session()),
+                heard_removed(&mut clean_frames),
+                reload,
+                state(conflicted.session()),
+                heard_removed(&mut conflicted_frames),
+            ),
+            ("clean", false, Resolution::Failed, "conflicted", false),
+            "(the clean drawing, its page heard `removed`, the reload, the conflicted drawing, \
+             its page heard `removed`) after the folder became a file"
+        );
+    }
+
     use crate::doc_sessions::held_cell;
 
     fn modified(path: &str) -> WatchEvent {
@@ -7798,6 +7895,148 @@ mod tests {
         };
         assert_eq!(draft, "recovered-d-b");
         assert!(!scene_record_exists(&fx, "d/b.excalidraw"));
+    }
+
+    /// A write to a recovered drawing's draft through the draft file facade
+    /// that meets the open's load between its keep of the draft and the
+    /// removal of the record (made at the record's unlink, as a page's save
+    /// then) is refused: the draft is held against writes until the record
+    /// is gone, and holds the recovered drawing when it goes.
+    #[tokio::test]
+    async fn a_drawing_draft_write_before_its_records_removal_is_refused() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        let seed = body(json!([elem("x", 1, 1, "a1")]));
+        let fx = fixture(&[("d/b.excalidraw", &seed)]);
+        leave_dirty_scene_record(&fx, "d/b.excalidraw", elem("x", 2, 2, "a1")).await;
+        std::fs::remove_file(fx.root.path().join("d/b.excalidraw")).unwrap();
+        let written = Arc::new(Mutex::new(None));
+        let writing = {
+            let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+            let (workspace, written) = (Arc::clone(&fx.workspace), Arc::clone(&written));
+            stages::observe(move |at, named, reached| {
+                if at == root.as_path()
+                    && named == "v1/scenes/d/b.excalidraw.json"
+                    && reached == Stage::Unlink
+                {
+                    let attempt = workspace.draft_id("recovered-d-b").and_then(|id| {
+                        let _pin = workspace.pin_draft("recovered-d-b", &id)?;
+                        workspace.draft_files()?.write_text(
+                            "recovered-d-b/recovered-d-b.excalidraw",
+                            &id,
+                            "edited",
+                        )
+                    });
+                    *written.lock().unwrap() = Some(attempt);
+                }
+                Ok(())
+            })
+        };
+        let restarted = Arc::new(SceneRegistry::new());
+        load_on_blocking(&restarted, &fx.workspace).await;
+        drop(writing);
+        let written = written.lock().unwrap().take();
+        assert!(
+            !scene_record_exists(&fx, "d/b.excalidraw"),
+            "the record goes"
+        );
+        let kept = std::fs::read_to_string(
+            fx.workspace
+                .drafts_dir()
+                .join("recovered-d-b/recovered-d-b.excalidraw"),
+        )
+        .unwrap();
+        assert!(
+            Scene::parse(&kept).is_ok(),
+            "the draft holds the recovered drawing: {kept}"
+        );
+        assert!(
+            matches!(written, Some(Err(ChanError::StaleDraft { .. }))),
+            "the write at the record's removal is refused: {written:?}"
+        );
+    }
+    /// A drawing's draft that the open's keep proved is told of whatever
+    /// the record's removal then answers: with the removal `Unknown` (its
+    /// unlink took, its directory's sync failed) or `NotDone`, the load
+    /// holds the drawing in conflict with the gone file, and the registry
+    /// tells of both the draft and that conflict. Once that session is
+    /// closed and the path loaded again in the same process, the same draft
+    /// is proven with no second copy, the record goes, and the draft is told
+    /// of once.
+    #[tokio::test]
+    async fn a_drawing_draft_is_told_of_whatever_its_records_removal_answers() {
+        use chan_workspace::sidecar_store::stages::{self, Stage};
+        for (label, stage, named) in [
+            ("unknown", Stage::UnlinkDirSync, "v1/scenes/d"),
+            ("not done", Stage::Unlink, "v1/scenes/d/b.excalidraw.json"),
+        ] {
+            let seed = body(json!([elem("x", 1, 1, "a1")]));
+            let fx = fixture(&[("d/b.excalidraw", &seed)]);
+            leave_dirty_scene_record(&fx, "d/b.excalidraw", elem("x", 2, 2, "a1")).await;
+            std::fs::remove_file(fx.root.path().join("d/b.excalidraw")).unwrap();
+            let fired = Arc::new(AtomicUsize::new(0));
+            let failing = {
+                let root = fx.workspace.editor_sessions().unwrap().root().to_path_buf();
+                let fired = Arc::clone(&fired);
+                stages::observe(move |at, rel, reached| {
+                    if at == root.as_path()
+                        && rel == named
+                        && reached == stage
+                        && fired.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        return Err(std::io::Error::other("injected failure"));
+                    }
+                    Ok(())
+                })
+            };
+            let restarted = Arc::new(SceneRegistry::new());
+            load_on_blocking(&restarted, &fx.workspace).await;
+            drop(failing);
+            assert_eq!(fired.load(Ordering::SeqCst), 1, "{label}: the hook fired");
+            let notices = restarted.recovery_notices();
+            let draft = RecoveryNotice::Draft {
+                path: "d/b.excalidraw".to_string(),
+                draft: "recovered-d-b".to_string(),
+                draft_id: fx.workspace.draft_id("recovered-d-b").unwrap(),
+            };
+            let conflict = RecoveryNotice::Conflict {
+                path: "d/b.excalidraw".to_string(),
+            };
+            assert_eq!(
+                notices,
+                vec![draft.clone(), conflict],
+                "{label}: the draft and the conflict are told of"
+            );
+            assert!(
+                restarted.get("d/b.excalidraw").is_some(),
+                "{label}: the drawing is held in conflict"
+            );
+
+            let closed = restarted
+                .close_all("test", Some(&fx.workspace), &fx.self_writes)
+                .await;
+            assert_eq!(
+                closed.kept,
+                Vec::<String>::new(),
+                "{label}: the close let go"
+            );
+            load_on_blocking(&restarted, &fx.workspace).await;
+            let drafts: Vec<String> = fx
+                .workspace
+                .list_drafts()
+                .unwrap()
+                .into_iter()
+                .map(|draft| draft.name)
+                .collect();
+            assert_eq!(
+                (restarted.recovery_notices(), drafts),
+                (vec![draft], vec!["recovered-d-b".to_string()]),
+                "{label}: (notices, drafts) after the second load"
+            );
+            assert!(
+                !scene_record_exists(&fx, "d/b.excalidraw"),
+                "{label}: the record goes"
+            );
+        }
     }
 
     /// The warning that a drawing's recovery became a conflict lasts while

@@ -47,6 +47,7 @@ use crate::workspace::WorkspaceGeneration;
 mod atomic_write_temp;
 #[cfg(unix)]
 pub(crate) use atomic_write_temp::claim_hidden;
+pub(crate) use atomic_write_temp::is_made_temp_name;
 pub(crate) use atomic_write_temp::AtomicWriteStage;
 pub(crate) use atomic_write_temp::{with_fresh_name, AtomicWriteDestination, AtomicWriteTemp};
 
@@ -1611,6 +1612,47 @@ impl PublishPoint<'static> {
     }
 }
 
+/// Whether a write that failed may have left anything of itself at its
+/// file's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Published {
+    /// Nothing of the write can be at the name: it failed before its
+    /// publication call was made, or that call refused the name as taken
+    /// and exposed nothing.
+    No,
+    /// The name may hold the write's bytes: the publication call failed in
+    /// a way that cannot tell, or it was made and a later step failed (a
+    /// sync, the root's check, the final stat).
+    Unknown,
+}
+
+/// The failure of a write that reports whether it published
+/// ([`crate::Workspace::write_text_if_unchanged_reported`]): its error, and
+/// whether the file's name may hold anything of it.
+#[derive(Debug)]
+pub struct WriteFailure {
+    pub error: ChanError,
+    pub published: Published,
+}
+
+impl WriteFailure {
+    /// A failure that left nothing of the write at the name.
+    pub(crate) fn none(error: ChanError) -> Self {
+        Self {
+            error,
+            published: Published::No,
+        }
+    }
+
+    /// A failure after which the name may hold the write's bytes.
+    pub(crate) fn unknown(error: ChanError) -> Self {
+        Self {
+            error,
+            published: Published::Unknown,
+        }
+    }
+}
+
 /// How a write's temporary takes its target's name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Publication {
@@ -1652,32 +1694,54 @@ impl Publication {
     /// at the name: it is [`ChanError::WriteConflict`] for either create,
     /// naming the time of the regular file at the name now, and never a
     /// taken name or a missing path.
+    ///
+    /// Beside its error it answers whether the name may hold anything of
+    /// this write: [`Published::No`] only for a create the name refused as
+    /// taken, which exposed nothing; [`Published::Unknown`] for every other
+    /// failure of the call, a replacing rename's included.
+    ///
+    /// A create under [`Durability::ToTop`] takes the name by an arm that
+    /// shows the whole file at once (the native call or a hard link) and
+    /// never copies into place: where the filesystem has neither, nothing
+    /// is made at the name and the write is
+    /// [`ChanError::NoReplaceUnsupported`], [`Published::No`].
     fn publish<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
         self,
         tmp: AtomicWriteTemp<P>,
         parent: &cap_std::fs::Dir,
         leaf: &std::ffi::OsStr,
         rel: &Path,
-    ) -> Result<()> {
-        let published = match self {
-            Self::Replace => tmp.replace(leaf),
-            Self::CreateOnly | Self::CreateNew => tmp.publish_new(leaf),
+        durability: Durability,
+    ) -> std::result::Result<(), WriteFailure> {
+        let published = match (self, durability) {
+            (Self::Replace, _) => tmp.replace(leaf),
+            (Self::CreateOnly | Self::CreateNew, Durability::Folder) => tmp.publish_new(leaf),
+            (Self::CreateOnly | Self::CreateNew, Durability::ToTop(_)) => {
+                tmp.publish_new_whole(leaf)
+            }
         };
         match published {
             Ok(()) => Ok(()),
+            Err(error) if crate::no_replace::has_no_whole_arm(&error) => {
+                Err(WriteFailure::none(ChanError::NoReplaceUnsupported {
+                    path: rel.to_path_buf(),
+                }))
+            }
             Err(error) if crate::no_replace::was_lost_after_create(&error) => {
-                Err(ChanError::WriteConflict {
+                Err(WriteFailure::unknown(ChanError::WriteConflict {
                     current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
-                })
+                }))
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => match self {
-                Self::CreateOnly => Err(ChanError::WriteConflict {
+                Self::CreateOnly => Err(WriteFailure::none(ChanError::WriteConflict {
                     current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
-                }),
-                Self::CreateNew => Err(ChanError::PathAlreadyExists(rel_path_text(rel))),
-                Self::Replace => Err(map_cap_err(error, rel)),
+                })),
+                Self::CreateNew => Err(WriteFailure::none(ChanError::PathAlreadyExists(
+                    rel_path_text(rel),
+                ))),
+                Self::Replace => Err(WriteFailure::unknown(map_cap_err(error, rel))),
             },
-            Err(error) => Err(map_cap_err(error, rel)),
+            Err(error) => Err(WriteFailure::unknown(map_cap_err(error, rel))),
         }
     }
 }
@@ -1698,29 +1762,32 @@ fn current_file_mtime_ns(dir: &cap_std::fs::Dir, name: &Path) -> Option<i64> {
 /// it replaces. Anything else at the name (another file, the same file
 /// written, a removed name, a symlink, a directory) keeps the name and the
 /// write is [`ChanError::WriteConflict`] naming the time of the regular file
-/// at the name, if one is; the temporary is removed.
+/// at the name, if one is; the temporary is removed. Those refusals publish
+/// nothing ([`Published::No`]); a failed rename may have
+/// ([`Published::Unknown`]).
 fn publish_judged<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     tmp: AtomicWriteTemp<P>,
     judgment: FileJudgment,
     parent: &cap_std::fs::Dir,
     leaf: &std::ffi::OsStr,
     rel: &Path,
-) -> Result<()> {
+) -> std::result::Result<(), WriteFailure> {
     let current = match crate::file_identity::file_at(parent, leaf) {
         Ok(current) => current,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(map_cap_err(error, rel)),
+        Err(error) => return Err(WriteFailure::none(map_cap_err(error, rel))),
     };
     if !current.is_some_and(|current| judgment.still_holds(&current)) {
         drop(tmp);
-        return Err(ChanError::WriteConflict {
+        return Err(WriteFailure::none(ChanError::WriteConflict {
             current_mtime_ns: current_file_mtime_ns(parent, Path::new(leaf)),
-        });
+        }));
     }
     drop(judgment);
     #[cfg(all(test, target_os = "linux"))]
     judged_rename_window::open();
-    tmp.replace(leaf).map_err(|error| map_cap_err(error, rel))
+    tmp.replace(leaf)
+        .map_err(|error| WriteFailure::unknown(map_cap_err(error, rel)))
 }
 
 /// Test-only step in a judged publication just before its rename, so a test
@@ -1800,6 +1867,126 @@ pub mod published_dir_sync_faults {
     }
 }
 
+/// A test's view of the syncs and publication calls a streamed write and a
+/// look's sync ([`crate::LookedFile::sync_as_read`]) make, in the order they
+/// make them, and its faults in them. An observer registered by [`observe`] is called on
+/// the thread that makes the operation, synchronously and just before it,
+/// for each directory sync, each file sync and each publication call (the
+/// call that gives the temporary the file's name), with the device and
+/// inode of the directory or file; an `Err` it answers is that operation's
+/// failure, and the operation is not made. Observers see the operations of
+/// every test in the process, so a test keeps the ones on the nodes of its
+/// own tree ([`node`]). Compiled for this crate's tests and for downstream
+/// test builds that enable `test-hooks`.
+#[cfg(all(unix, any(test, feature = "test-hooks")))]
+#[doc(hidden)]
+pub mod durability_hooks {
+    use std::ffi::OsString;
+    use std::io;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+    /// A directory or a file, by device and inode.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct Node {
+        pub dev: u64,
+        pub ino: u64,
+    }
+
+    /// One operation, met just before it is made.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Op {
+        /// A sync of this directory.
+        SyncDir(Node),
+        /// A sync of this file, through a handle already open.
+        SyncFile(Node),
+        /// The publication call that gives a temporary the name `leaf` in
+        /// the directory `dir`.
+        Publish { dir: Node, leaf: OsString },
+    }
+
+    type Observer = Arc<dyn Fn(&Op) -> io::Result<()> + Send + Sync>;
+
+    static OBSERVERS: LazyLock<Mutex<Vec<(u64, Observer)>>> = LazyLock::new(Default::default);
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    /// Unregisters its observer when it drops.
+    pub struct ObserverGuard(u64);
+
+    impl Drop for ObserverGuard {
+        fn drop(&mut self) {
+            OBSERVERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(id, _)| *id != self.0);
+        }
+    }
+
+    /// Call `observer` for every operation from now until the guard drops.
+    #[must_use = "the observer is unregistered when the guard drops"]
+    pub fn observe(
+        observer: impl Fn(&Op) -> io::Result<()> + Send + Sync + 'static,
+    ) -> ObserverGuard {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        OBSERVERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id, Arc::new(observer)));
+        ObserverGuard(id)
+    }
+
+    /// The device and inode of what `path` names, without following a final
+    /// symlink.
+    pub fn node(path: &Path) -> io::Result<Node> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok(Node {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+
+    pub(crate) fn node_of(meta: &cap_std::fs::Metadata) -> Node {
+        use cap_std::fs::MetadataExt as _;
+        Node {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    /// Meet `op`: every observer registered now, in the order they were
+    /// registered, until one answers an error. The registry's lock is not
+    /// held while an observer runs.
+    pub(crate) fn meet(op: Op) -> io::Result<()> {
+        let observers: Vec<Observer> = OBSERVERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(_, observer)| Arc::clone(observer))
+            .collect();
+        observers.iter().try_for_each(|observer| observer(&op))
+    }
+
+    /// Meet the sync of the directory `dir`.
+    pub(crate) fn sync_dir(dir: &cap_std::fs::Dir) -> io::Result<()> {
+        meet(Op::SyncDir(node_of(&dir.dir_metadata()?)))
+    }
+
+    /// Meet the sync of the open file `file`.
+    pub(crate) fn sync_file(file: &cap_std::fs::File) -> io::Result<()> {
+        meet(Op::SyncFile(node_of(&file.metadata()?)))
+    }
+
+    /// Meet the publication call that names `leaf` in `dir`.
+    pub(crate) fn publish(dir: &cap_std::fs::Dir, leaf: &std::ffi::OsStr) -> io::Result<()> {
+        meet(Op::Publish {
+            dir: node_of(&dir.dir_metadata()?),
+            leaf: leaf.to_os_string(),
+        })
+    }
+}
+
 /// How a staged write ends.
 enum Ending {
     Publish(Publication),
@@ -1829,9 +2016,10 @@ impl Ending {
         parent: &cap_std::fs::Dir,
         leaf: &std::ffi::OsStr,
         rel: &Path,
-    ) -> Result<()> {
+        durability: Durability,
+    ) -> std::result::Result<(), WriteFailure> {
         match self {
-            Self::Publish(publication) => publication.publish(tmp, parent, leaf, rel),
+            Self::Publish(publication) => publication.publish(tmp, parent, leaf, rel, durability),
             Self::Judged(judgment) => publish_judged(tmp, judgment, parent, leaf, rel),
         }
     }
@@ -1850,7 +2038,15 @@ impl Ending {
 /// `Ok(false)` (a root look that fails answers its error): the temporary
 /// is removed through the handle it was made under, and nothing else in
 /// either folder is touched. What stays open is the step between the
-/// looks and the rename.
+/// looks and the rename. After the folder's sync, `durability` says what
+/// else is synced ([`Durability::ToTop`] climbs from `parent`, the handle
+/// the temporary was made and renamed in).
+///
+/// A failure answers whether the name may hold anything of the write: a
+/// look's failure published nothing, the publication call answers for
+/// itself ([`Publication::publish`]), and every failure after that call
+/// may follow a published name ([`Published::Unknown`]).
+#[allow(clippy::too_many_arguments)]
 fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     tmp: AtomicWriteTemp<P>,
     dir: &cap_std::fs::Dir,
@@ -1858,23 +2054,281 @@ fn publish_in_named_folder<P: std::ops::Deref<Target = cap_std::fs::Dir>>(
     rel: &Path,
     leaf: &std::ffi::OsStr,
     ending: Ending,
+    durability: Durability,
     point: &PublishPoint<'_>,
-) -> Result<bool> {
+) -> std::result::Result<bool, WriteFailure> {
     (point.step)();
-    if !(point.root_named)(dir)? || named_folder(dir, rel, tmp.parent())?.is_none() {
+    let named = (point.root_named)(dir)
+        .and_then(|root| Ok(root && named_folder(dir, rel, tmp.parent())?.is_some()))
+        .map_err(WriteFailure::none)?;
+    if !named {
         drop(tmp);
         return Ok(false);
     }
-    ending.publish(tmp, parent, leaf, rel)?;
     #[cfg(all(unix, any(test, feature = "test-hooks")))]
-    if published_dir_sync_faults::take(parent) {
+    durability_hooks::publish(parent, leaf)
+        .map_err(|error| WriteFailure::unknown(map_cap_err(error, rel)))?;
+    ending.publish(tmp, parent, leaf, rel, durability)?;
+    sync_published_folder(parent).map_err(WriteFailure::unknown)?;
+    durability
+        .sync_above(parent, rel)
+        .map_err(WriteFailure::unknown)?;
+    Ok(true)
+}
+
+/// Sync `folder`, which a publication just gave a file's name in.
+fn sync_published_folder(folder: &cap_std::fs::Dir) -> Result<()> {
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    if published_dir_sync_faults::take(folder) {
         return Err(ChanError::io_with_context(
             std::io::Error::other("injected directory sync failure"),
             "fsync dir",
         ));
     }
-    sync_dir_handle(parent)?;
-    Ok(true)
+    sync_dir_observed(folder)
+}
+
+/// Sync the directory `dir`, meeting the durability seam first.
+pub(crate) fn sync_dir_observed(dir: &cap_std::fs::Dir) -> Result<()> {
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    durability_hooks::sync_dir(dir)
+        .map_err(|error| ChanError::io_with_context(error, "fsync dir"))?;
+    sync_dir_handle(dir)
+}
+
+/// How far a publication proves the place of the file it named.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Durability {
+    /// The file's folder is synced, as every writer syncs it.
+    Folder,
+    /// The file's folder, then every directory above it up to and with
+    /// `top`, met by a [`climb`] from the folder the file was named in; a
+    /// climb that does not meet `top` fails the write with nothing above
+    /// the folder synced. After the last sync the climb is made again
+    /// ([`climb_still_meets`]), and a directory above the folder replaced
+    /// while the climb was synced, by one that now holds the folder, fails
+    /// the write after its publication: the name was taken, and the chain
+    /// that makes it durable is not the chain synced. Off Unix nothing above
+    /// the folder is synced and no climb is made: a directory sync is no
+    /// call there. A create takes its name whole or not at all, never by a
+    /// copy into place ([`Publication::publish`]).
+    ToTop(ClimbTop),
+}
+
+impl Durability {
+    /// What this durability syncs above `folder`, the folder the file
+    /// `rel` was just named in and synced.
+    fn sync_above(self, folder: &cap_std::fs::Dir, rel: &Path) -> Result<()> {
+        match self {
+            Self::Folder => Ok(()),
+            #[cfg(unix)]
+            Self::ToTop(top) => {
+                let synced = sync_climb_to(folder, top, rel)?;
+                climb_still_meets(folder, top, &synced, rel)
+            }
+            #[cfg(not(unix))]
+            Self::ToTop(_) => {
+                let _ = (folder, rel);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The directory a [`climb`] stops at: a capability root's device and inode
+/// ([`crate::rooted_fs::RootedFs::climb_top`]). Off Unix it carries
+/// nothing, since no climb is made there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClimbTop {
+    #[cfg(unix)]
+    pub(crate) dev: u64,
+    #[cfg(unix)]
+    pub(crate) ino: u64,
+}
+
+/// The directories above a directory handle, opened one by one through
+/// `..` ([`climb`]).
+#[cfg(unix)]
+pub(crate) struct Climb {
+    /// Each directory opened, nearest first, the top last when it was met.
+    /// The handles are open, not yet synced.
+    pub(crate) dirs: Vec<cap_std::fs::Dir>,
+    /// How the climb ended.
+    pub(crate) end: ClimbEnd,
+}
+
+/// How a [`climb`] ended.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) enum ClimbEnd {
+    /// The top was met: it is the last directory opened, or the start
+    /// itself when nothing was opened.
+    Met,
+    /// The climb reached the top of the whole directory tree, a directory
+    /// whose parent is itself, without meeting the top.
+    TreeTop,
+    /// A parent could not be opened, or its identity read, before the top
+    /// was met.
+    Failed(std::io::Error),
+}
+
+/// Open the directories above `from`, nearest first, up to and with the
+/// directory `top` names, and answer them with how the climb ended. With no
+/// `top`, the climb goes on to the top of the whole directory tree or to a
+/// parent it cannot open, and never ends in [`ClimbEnd::Met`]. Each
+/// parent is opened from the handle below it through `..` (cap-std refuses
+/// `..`), as a directory, without following a link, close-on-exec, and is
+/// compared with `top` by the device and inode of its own handle, so the
+/// directories climbed are the ones `from` really lies in, also where `from`
+/// was reached through a symlink. Nothing is synced: that is the caller's
+/// step, and a caller that needs every directory up to `top` proven syncs
+/// only once the climb ended in [`ClimbEnd::Met`]. No root is adopted on the
+/// way: a directory that is not `top` by device and inode is climbed past.
+#[cfg(unix)]
+pub(crate) fn climb(from: &cap_std::fs::Dir, top: Option<ClimbTop>) -> Climb {
+    use cap_std::fs::MetadataExt as _;
+    use rustix::fs::{openat, Mode, OFlags};
+
+    let node = |dir: &cap_std::fs::Dir| dir.dir_metadata().map(|meta| (meta.dev(), meta.ino()));
+    let top = top.map(|top| (top.dev, top.ino));
+    let mut dirs: Vec<cap_std::fs::Dir> = Vec::new();
+    let mut below = match node(from) {
+        Ok(below) => below,
+        Err(error) => {
+            return Climb {
+                dirs,
+                end: ClimbEnd::Failed(error),
+            }
+        }
+    };
+    if Some(below) == top {
+        return Climb {
+            dirs,
+            end: ClimbEnd::Met,
+        };
+    }
+    loop {
+        let current = dirs.last().unwrap_or(from);
+        let opened = openat(
+            current,
+            "..",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        );
+        let parent = match opened {
+            Ok(fd) => cap_std::fs::Dir::from_std_file(std::fs::File::from(fd)),
+            Err(errno) => {
+                return Climb {
+                    dirs,
+                    end: ClimbEnd::Failed(errno.into()),
+                }
+            }
+        };
+        let above = match node(&parent) {
+            Ok(above) => above,
+            Err(error) => {
+                return Climb {
+                    dirs,
+                    end: ClimbEnd::Failed(error),
+                }
+            }
+        };
+        if above == below {
+            return Climb {
+                dirs,
+                end: ClimbEnd::TreeTop,
+            };
+        }
+        dirs.push(parent);
+        if Some(above) == top {
+            return Climb {
+                dirs,
+                end: ClimbEnd::Met,
+            };
+        }
+        below = above;
+    }
+}
+
+/// Sync every directory above `folder`, the folder the file `rel` was named
+/// in, up to and with `top`: all are opened first ([`climb`]), and only a
+/// climb that met `top` syncs anything, nearest first. A climb that did not
+/// meet it, and a sync that fails, is the error. The answer is the
+/// directories synced, nearest first, for [`climb_still_meets`].
+#[cfg(unix)]
+pub(crate) fn sync_climb_to(
+    folder: &cap_std::fs::Dir,
+    top: ClimbTop,
+    rel: &Path,
+) -> Result<Vec<cap_std::fs::Dir>> {
+    let climb = climb(folder, Some(top));
+    match climb.end {
+        ClimbEnd::Met => {}
+        ClimbEnd::TreeTop => {
+            return Err(ChanError::Io(format!(
+                "the folder of {} is no longer under the workspace root: its parents reach the \
+                 top of the directory tree without meeting the workspace root",
+                rel.display()
+            )))
+        }
+        ClimbEnd::Failed(error) => {
+            return Err(ChanError::io_with_context(
+                error,
+                format!(
+                    "open a parent of the folder of {} on its way to the workspace root",
+                    rel.display()
+                ),
+            ))
+        }
+    }
+    for dir in &climb.dirs {
+        sync_dir_observed(dir)?;
+    }
+    Ok(climb.dirs)
+}
+
+/// Climb from `folder` once more ([`climb`]) and require the directories it
+/// meets on its way to `top` to be `synced`, the directories a
+/// [`sync_climb_to`] from `folder` synced: each the one at the same depth by
+/// device and inode, as many, in the same order. A directory above `folder`
+/// moved and replaced while the climb was synced, by one that now holds
+/// `folder` or a directory above it, is met here in place of the one that
+/// was synced, whose entries no longer lead to `folder`. A difference, a
+/// climb that does not meet `top`, and an identity that cannot be read, is
+/// the error.
+#[cfg(unix)]
+pub(crate) fn climb_still_meets(
+    folder: &cap_std::fs::Dir,
+    top: ClimbTop,
+    synced: &[cap_std::fs::Dir],
+    rel: &Path,
+) -> Result<()> {
+    let climb = climb(folder, Some(top));
+    let met = match climb.end {
+        ClimbEnd::Met => climb.dirs.len() == synced.len(),
+        ClimbEnd::TreeTop => false,
+        ClimbEnd::Failed(error) => {
+            return Err(ChanError::io_with_context(
+                error,
+                format!(
+                    "open a parent of the folder of {} again on its way to the workspace root",
+                    rel.display()
+                ),
+            ))
+        }
+    };
+    let mut same = met;
+    for (now, then) in climb.dirs.iter().zip(synced) {
+        same = same && same_dir(now, then).map_err(|error| map_cap_err(error, rel))?;
+    }
+    if same {
+        return Ok(());
+    }
+    Err(ChanError::Io(format!(
+        "the folders above the folder of {} changed while they were synced: the climb to the \
+         workspace root no longer meets the directories it synced",
+        rel.display()
+    )))
 }
 
 /// The folder `rel`'s path names under `dir` now, when it is `made_in`, the
@@ -1988,10 +2442,47 @@ pub(crate) fn stream_and_publish_in<F>(
 where
     F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
 {
+    stream_and_publish_as(
+        dir,
+        rel,
+        destination,
+        kind,
+        limit,
+        validate_utf8,
+        publication,
+        Durability::Folder,
+        point,
+        feed,
+    )
+    .map_err(|failure| failure.error)
+}
+
+/// [`stream_and_publish_in`], answering beside a failure whether the name
+/// may hold anything of the write: every failure before the publication
+/// call (the folders, the temporary's creation, its body and its sync, the
+/// publish point and its looks) is [`Published::No`], and the publication
+/// call and what follows it answer as [`publish_in_named_folder`] says,
+/// `durability` saying what is synced after the file's folder.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_and_publish_as<F>(
+    dir: &cap_std::fs::Dir,
+    rel: &Path,
+    destination: AtomicWriteDestination,
+    kind: AtomicWriteKind,
+    limit: u64,
+    validate_utf8: bool,
+    publication: Publication,
+    durability: Durability,
+    point: &PublishPoint<'_>,
+    feed: F,
+) -> std::result::Result<(), WriteFailure>
+where
+    F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+{
     if let Some(parent) = rel.parent() {
         if !parent.as_os_str().is_empty() {
             dir.create_dir_all(parent)
-                .map_err(|e| map_cap_err(e, rel))?;
+                .map_err(|e| WriteFailure::none(map_cap_err(e, rel)))?;
         }
     }
     // Holding the parent keeps publication on the temporary's filesystem.
@@ -1999,37 +2490,84 @@ where
     let parent_dir;
     let target_dir: &cap_std::fs::Dir = match parent {
         Some(p) => {
-            parent_dir = dir.open_dir(p).map_err(|e| map_cap_err(e, rel))?;
+            parent_dir = dir
+                .open_dir(p)
+                .map_err(|e| WriteFailure::none(map_cap_err(e, rel)))?;
             &parent_dir
         }
         None => dir,
     };
-    let leaf = rel.file_name().ok_or(ChanError::PathEmpty)?;
+    stream_and_publish_into(
+        dir,
+        target_dir,
+        rel,
+        destination,
+        kind,
+        limit,
+        validate_utf8,
+        publication,
+        durability,
+        point,
+        feed,
+    )
+}
+
+/// [`stream_and_publish_as`] into `folder`, a handle of the folder `rel`
+/// names under `dir` that the caller opened and holds: no folder is made or
+/// opened by the path, the temporary is made in `folder` and takes its name
+/// there, and only while the path still names `folder` once the temporary
+/// is synced ([`publish_in_named_folder`]). A path that by then names
+/// another folder, or none, publishes nothing and is
+/// [`ChanError::WriteConflict`], [`Published::No`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_and_publish_into<F>(
+    dir: &cap_std::fs::Dir,
+    folder: &cap_std::fs::Dir,
+    rel: &Path,
+    destination: AtomicWriteDestination,
+    kind: AtomicWriteKind,
+    limit: u64,
+    validate_utf8: bool,
+    publication: Publication,
+    durability: Durability,
+    point: &PublishPoint<'_>,
+    feed: F,
+) -> std::result::Result<(), WriteFailure>
+where
+    F: FnOnce(&mut dyn AtomicWriteSink) -> Result<()>,
+{
+    let leaf = rel
+        .file_name()
+        .ok_or_else(|| WriteFailure::none(ChanError::PathEmpty))?;
     let preserved = if publication.replaces() {
-        capture_metadata_in(target_dir, Path::new(leaf), None)
+        capture_metadata_in(folder, Path::new(leaf), None)
     } else {
         None
     };
-    let tmp = AtomicWriteTemp::new(target_dir, destination).map_err(|e| map_cap_err(e, rel))?;
+    let tmp = AtomicWriteTemp::new(folder, destination)
+        .map_err(|e| WriteFailure::none(map_cap_err(e, rel)))?;
     let mut sink = AtomicStreamSink::new(tmp, kind, limit, validate_utf8);
-    feed(&mut sink)?;
-    sink.finish()?;
+    feed(&mut sink).map_err(WriteFailure::none)?;
+    sink.finish().map_err(WriteFailure::none)?;
     let tmp = sink
         .tmp
         .as_ref()
         .expect("atomic stream temp is present until commit");
     apply_metadata_in(tmp.as_file(), rel, preserved);
+    #[cfg(all(unix, any(test, feature = "test-hooks")))]
+    durability_hooks::sync_file(tmp.as_file())
+        .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
     tmp.as_file()
         .sync_all()
-        .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
+        .map_err(|e| WriteFailure::none(ChanError::io_with_context(e, "fsync tmp")))?;
     let tmp = sink.take_temp();
     let ending = Ending::Publish(publication);
-    if publish_in_named_folder(tmp, dir, target_dir, rel, leaf, ending, point)? {
+    if publish_in_named_folder(tmp, dir, folder, rel, leaf, ending, durability, point)? {
         return Ok(());
     }
-    Err(ChanError::WriteConflict {
+    Err(WriteFailure::none(ChanError::WriteConflict {
         current_mtime_ns: current_file_mtime_ns(dir, rel),
-    })
+    }))
 }
 
 /// A streamed write held in its temporary beside its target, not yet
@@ -2149,7 +2687,17 @@ impl StagedStream {
             .sync_all()
             .map_err(|e| ChanError::io_with_context(e, "fsync tmp"))?;
         let parent = tmp.parent().try_clone().map_err(|e| map_cap_err(e, &rel))?;
-        publish_in_named_folder(tmp, dir, &parent, &rel, &leaf, ending, point)
+        publish_in_named_folder(
+            tmp,
+            dir,
+            &parent,
+            &rel,
+            &leaf,
+            ending,
+            Durability::Folder,
+            point,
+        )
+        .map_err(|failure| failure.error)
     }
 }
 

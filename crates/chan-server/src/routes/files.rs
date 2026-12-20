@@ -16,7 +16,7 @@ use chan_workspace::{AtomicWriteKind, BoundedFileReader, DraftPin, FileStat};
 use crate::collab_sessions::{
     ChosenOver, HttpReadView, HttpReplaceOutcome, HttpWriteView, Resolution,
 };
-use crate::doc_sessions::{flush_session, DocSession};
+use crate::doc_sessions::{flush_session, DocSession, HttpWriteError};
 use crate::error::{err, err_code, err_from, err_state};
 use crate::extract::{Json, Multipart, Path as AxumPath, Query};
 use crate::routes::run_blocking;
@@ -1961,8 +1961,8 @@ pub async fn api_resolve_session_conflict(
     // `Retry-After`, and the page asks again once the workspace is open.
     if let Some(session) = state.doc_sessions.get(&path) {
         // The resolve runs as a task of its own: a request dropped meanwhile
-        // drops only its wait, so an overwrite whose write fails still puts
-        // its conflict back, and a reload still records the state it leaves.
+        // drops only its wait, so an overwrite still takes in its writer's
+        // answer, and a reload still records the state it leaves.
         let resolving = crate::routes::run_to_end("resolution", {
             let (state, workspace, session) = (
                 Arc::clone(&state),
@@ -1980,7 +1980,9 @@ pub async fn api_resolve_session_conflict(
                     // The reload records the state it leaves itself, before
                     // the reaper may close the session.
                     ConflictResolutionAction::Reload => {
-                        session.reload_from_disk(&workspace, editors, &chosen).await
+                        session
+                            .reload_from_disk(&workspace, &state.self_writes, editors, &chosen)
+                            .await
                     }
                     ConflictResolutionAction::Overwrite => {
                         session
@@ -3610,7 +3612,9 @@ pub async fn api_write_file(
     // write judged again on the disk path would land over the text it wrote
     // (503, retried once the workspace is open again). A closed session
     // leaves the registries, so a write comes back here once for each close
-    // that races it, and a few times at most.
+    // that races it, and a few times at most. A write a document session did
+    // not record is answered and never judged again: once its step began the
+    // store may hold it, and the file is not written behind it.
     let mut workspace = workspace;
     let mut body = Some(body);
     let mut text: Option<String> = None;
@@ -3643,6 +3647,12 @@ pub async fn api_write_file(
                     Ok(content) => content,
                     Err(response) => return response,
                 };
+                // The write's clock starts once the session that takes it has
+                // diffed it ([`write_via_session`]): neither a slow body nor a
+                // slow diff takes the time its step has. A write dispatched
+                // again is diffed again by the session it meets, and its clock
+                // starts again from the end of that diff.
+                //
                 // The session's change and the flush that answers it run as
                 // a task of their own: a request dropped meanwhile drops only
                 // its wait, never the flush's bookkeeping or its record.
@@ -4167,6 +4177,23 @@ fn session_write_flush_response(
 /// let go before the flush. A file that appears after the look is met by
 /// the flush, which writes only where it expects one: the 503 below, or the
 /// conflict.
+///
+/// The session records a changed text before it applies it, settled by a
+/// deadline a push's length after the end of its diff of the text. A write
+/// it did not record (its slot not had by then, the slot's repair not done,
+/// failed or late, or its step not committed) is
+/// answered 503 `write_unrecorded` ([`write_unrecorded_response`]), never
+/// `None`: once its step's I/O began the store may hold it, so it is not
+/// judged again and the disk path never writes the file behind it.
+///
+/// For a write that names no file token the path's lock is held across the
+/// session's step, through its last judgment, which reads the look made
+/// under that lock; it is let go before the flush. That lock covers the
+/// look, the session's diff of the text and the deadline's length after that
+/// diff, and a second diff where the head moved meanwhile, which the deadline
+/// does not cut short. A second such write of the same path waits behind
+/// it, and its own clock starts once it holds the lock and the session has
+/// diffed it.
 async fn write_via_session(
     state: &Arc<AppState>,
     workspace: &Arc<chan_workspace::Workspace>,
@@ -4195,20 +4222,23 @@ async fn write_via_session(
     };
     let outcome = match session
         .apply_http_replace(
+            workspace,
             "$http",
             content,
             preconditions,
             state.doc_sessions.freezes(),
+            state.doc_sessions.write_deadline_length(),
         )
         .await
     {
         Ok(HttpReplaceOutcome::Closed | HttpReplaceOutcome::Removed) => return None,
         Ok(outcome) => outcome,
-        Err(e) => {
+        Err(HttpWriteError::Apply(e)) => {
             // DocTooLarge is the only reachable variant here: the
             // session takes the text whole and applies no change set.
             return Some(err(StatusCode::PAYLOAD_TOO_LARGE, e.to_string()));
         }
+        Err(HttpWriteError::Unrecorded) => return Some(write_unrecorded_response()),
     };
     drop(path_lock);
     let HttpReplaceOutcome::Applied { version: applied } = outcome else {
@@ -4223,6 +4253,25 @@ async fn write_via_session(
         || session.http_write_view(),
         "doc",
     ))
+}
+
+/// The answer to a whole-text write a document session did not confirm as
+/// recorded ([`HttpWriteError::Unrecorded`]): 503 with the code
+/// `write_unrecorded`, its body `error` and `code` alone. Nothing of the
+/// write was applied, so it names no version and no object, where
+/// `write_unflushed` names the version the session applied the write at.
+/// The caller keeps its text and judges it against what the server serves
+/// next. Sending the write again is a new write, judged as one: it arrives
+/// after any attach that served a snapshot meanwhile, which may hold the
+/// same edit as a page's unsent text, so this answer carries no
+/// `Retry-After` and does not ask for the same request again.
+fn write_unrecorded_response() -> Response {
+    err_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the document session did not confirm the write as recorded, so it was not applied".into(),
+        "write_unrecorded",
+        serde_json::json!({}),
+    )
 }
 
 /// Write an attached path through its scene session: CAS against the
@@ -9302,6 +9351,8 @@ impl MoveHold {
 /// its rename and [`MoveHold::settle`]. A session that still holds text its
 /// file lacks after that (a conflict, a conflict over its file's removal, a
 /// write that failed) refuses the whole move ([`unwritten_edits_refusal`]),
+/// and so does one whose file is not yet proven to hold its text
+/// ([`unproven_text_refusal`]),
 /// so a moved file never leaves behind an edit its pages were told was
 /// taken.
 ///
@@ -9338,6 +9389,7 @@ async fn write_sessions_a_move_takes(
     // Every session first, so a refusal names each file that holds text it
     // lacks and marks no session.
     let mut unwritten = Vec::new();
+    let mut unproven = Vec::new();
     for path in &paths {
         let doc_unwritten = state
             .doc_sessions
@@ -9363,6 +9415,7 @@ async fn write_sessions_a_move_takes(
         {
             crate::doc_sessions::MoveWrite::Leaving(leaving) => hold.documents.push(leaving),
             crate::doc_sessions::MoveWrite::Unwritten => held_back = true,
+            crate::doc_sessions::MoveWrite::Unproven => unproven.push(path.clone()),
             crate::doc_sessions::MoveWrite::Nothing => {}
         }
         match state
@@ -9378,11 +9431,40 @@ async fn write_sessions_a_move_takes(
             unwritten.push(path.clone());
         }
     }
-    if unwritten.is_empty() {
-        Ok(hold)
-    } else {
+    if !unwritten.is_empty() {
         Err(unwritten_edits_refusal(&unwritten))
+    } else if !unproven.is_empty() {
+        Err(unproven_text_refusal(&unproven))
+    } else {
+        Ok(hold)
     }
+}
+
+/// The refusal of a move over `paths`, whose live sessions hold no edit their
+/// files lack but whose files are not yet proven to hold their text on stable
+/// storage (`MoveWrite::Unproven`): nothing was moved, and the move can be
+/// asked again shortly. It has the status and the code of
+/// [`unwritten_edits_refusal`], so a page meets no new code, and words of its
+/// own, since nothing is left to save.
+fn unproven_text_refusal(paths: &[String]) -> Response {
+    let error = match paths.split_last() {
+        Some((only, [])) => format!(
+            "nothing was moved: {only} is not yet proven to hold its text on disk; move again \
+             shortly"
+        ),
+        Some((last, first)) => format!(
+            "nothing was moved: {} and {last} are not yet proven to hold their text on disk; \
+             move again shortly",
+            first.join(", ")
+        ),
+        None => "nothing was moved: a file is not yet proven to hold its text on disk".into(),
+    };
+    err_code(
+        StatusCode::CONFLICT,
+        error,
+        "unwritten_edits",
+        serde_json::json!({ "paths": paths }),
+    )
 }
 
 /// The `409 unwritten_edits` refusal of a move over `paths`, whose live
@@ -11459,6 +11541,7 @@ mod doc_divert_tests {
         // Live edit, not yet flushed: authority and disk now differ.
         handle
             .push(
+                Ok(&workspace),
                 0,
                 None,
                 vec![UpdateJson {
@@ -11466,6 +11549,7 @@ mod doc_divert_tests {
                     changes: replace_diff("disk v1\n", "live v2\n"),
                 }],
             )
+            .await
             .unwrap();
         let token = handle.session().token().expect("seeded token");
         let authority_version = handle.session().http_write_view().authority_version;
@@ -11741,6 +11825,7 @@ mod doc_divert_tests {
             let _frames = handle.take_frames();
             handle
                 .push(
+                    Ok(&workspace),
                     0,
                     None,
                     vec![UpdateJson {
@@ -11748,6 +11833,7 @@ mod doc_divert_tests {
                         changes: replace_diff(disk, live),
                     }],
                 )
+                .await
                 .unwrap();
 
             let resp = api_read_file(
@@ -12286,6 +12372,7 @@ mod doc_divert_tests {
         // confirm a durable flush before returning 200.
         handle
             .push(
+                Ok(&workspace),
                 0,
                 None,
                 vec![UpdateJson {
@@ -12293,6 +12380,7 @@ mod doc_divert_tests {
                     changes: replace_diff("one\n", "live v2\n"),
                 }],
             )
+            .await
             .unwrap();
         let resp = api_write_file(
             State(state.clone()),
@@ -15118,13 +15206,13 @@ mod scene_divert_tests {
         );
     }
 
-    /// A document's Overwrite whose write fails tells its pages the conflict
-    /// it holds again by the disk side's name as well as its time. Another
+    /// A document's Overwrite whose write fails leaves its conflict as it
+    /// was, over the side a read names by its time and its name. Another
     /// program writes the file between the overwrite's look and its write
     /// and puts the file's time back: the write takes nothing, the overwrite
-    /// answers 409, and the page hears the conflict end and then start again
-    /// over the side it held, named as a read named it before the overwrite
-    /// and names it still.
+    /// answers 409, and the page, never told the conflict ended, hears no
+    /// `conflict` frame; a read names the side it held, as it named it before
+    /// the overwrite.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_documents_overwrite_that_fails_names_the_side_its_conflict_holds_again() {
         let (_cfg, root, state) = divert_app();
@@ -15178,15 +15266,7 @@ mod scene_divert_tests {
             ),
             (
                 StatusCode::CONFLICT,
-                vec![
-                    json!({"type": "conflict", "active": false, "disk_mtime_ns": time.to_string()}),
-                    json!({
-                        "type": "conflict",
-                        "active": true,
-                        "disk_mtime_ns": time.to_string(),
-                        "disk_side": shown.1.clone().unwrap_or(Value::Null),
-                    }),
-                ],
+                Vec::<Value>::new(),
                 shown.clone(),
                 true,
             ),
@@ -16207,8 +16287,14 @@ mod text_safety_tests {
                 .await
                 .unwrap();
             let _frames = page.take_frames();
-            page.push(0, None, vec![update("page", json!([5, [0, "Y"], 1]))])
-                .unwrap();
+            page.push(
+                Ok(&workspace),
+                0,
+                None,
+                vec![update("page", json!([5, [0, "Y"], 1]))],
+            )
+            .await
+            .unwrap();
             before.flush_pass(&workspace, &state.self_writes).await;
         }
         assert_eq!(workspace.read_text("n.md").unwrap(), "hello\n");
@@ -16287,8 +16373,14 @@ mod text_safety_tests {
         )
         .await;
         // The page judged its snapshot by text: Y is its unsent edit.
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         let heard: Vec<(String, Option<u64>, Vec<String>)> = drain(&mut frames)
             .iter()
             .filter(|frame| {
@@ -16358,11 +16450,23 @@ mod text_safety_tests {
         )
         .await;
         // The page judged its snapshot by text: Y is its unsent edit.
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         let answered: Vec<Value> = drain(&mut frames);
-        page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            1,
+            Some(&epoch),
+            vec![update("page", json!([6, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
 
         let text = state
             .doc_sessions
@@ -16405,12 +16509,24 @@ mod text_safety_tests {
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         assert_eq!(snapshot["doc"], "hello");
         let written = finish(put, body, "helloY").await;
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         let answered: Vec<Value> = drain(&mut frames);
         if answered.iter().any(|frame| frame["type"] == "push-stale") {
-            page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Y"]]))])
-                .unwrap();
+            page.push(
+                Ok(&workspace),
+                1,
+                Some(&epoch),
+                vec![update("page", json!([6, [0, "Y"]]))],
+            )
+            .await
+            .unwrap();
         }
 
         let text = state
@@ -16488,13 +16604,25 @@ mod text_safety_tests {
                 WatchEvent::file(WatchKind::Modified, "n.md", WorkspaceGeneration::default()),
             )
             .await;
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         let answered: Vec<Value> = drain(&mut frames);
         // collab re-sends a rebased edit only after a stale answer.
         if answered.iter().any(|frame| frame["type"] == "push-stale") {
-            page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Y"]]))])
-                .unwrap();
+            page.push(
+                Ok(&workspace),
+                1,
+                Some(&epoch),
+                vec![update("page", json!([6, [0, "Y"]]))],
+            )
+            .await
+            .unwrap();
         }
 
         let text = state
@@ -16614,8 +16742,14 @@ mod text_safety_tests {
         let workspace = state.try_workspace().unwrap();
         workspace.write_text("a.md", "hello").unwrap();
         let (page, mut frames, _) = attach_page(&state, "a.md", "w-page").await;
-        page.push(0, None, vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         let confirmed = drain(&mut frames)
             .iter()
             .any(|frame| frame["type"] == "push-ok");
@@ -16669,8 +16803,14 @@ mod text_safety_tests {
         workspace.write_text(path, "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(state, path, "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         assert_eq!(
             (
                 drain(&mut frames)
@@ -16976,10 +17116,18 @@ mod text_safety_tests {
             let (page, _frames) = confirmed_unwritten_edit(&state, "a.md").await;
             let epoch = page.session().epoch().to_string();
             let (_other, mut other_frames, _) = attach_page(&state, "a.md", "w-other").await;
-            let late = || page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Z"]]))]);
+            let late = async || {
+                page.push(
+                    Ok(&workspace),
+                    1,
+                    Some(&epoch),
+                    vec![update("page", json!([6, [0, "Z"]]))],
+                )
+                .await
+            };
             let (moved, pushed) = if window == "before the rename" {
                 let (moving, held) = held_move(&state, "a.md", "b.md").await;
-                let pushed = late();
+                let pushed = late().await;
                 let (moved, _) = release_move(moving, held).await;
                 state
                     .doc_sessions
@@ -16998,7 +17146,7 @@ mod text_safety_tests {
                     .doc_sessions
                     .reconcile_event(&workspace, renamed("a.md", "b.md"))
                     .await;
-                (moved, late())
+                (moved, late().await)
             };
             past_the_corroboration_window(&state).await;
             let old = page.session();
@@ -17034,6 +17182,35 @@ mod text_safety_tests {
             answers, expected,
             "(window, the move, the late push, b.md, the old path's session removed, its \
              conflict, the records, another page heard `removed`)"
+        );
+    }
+
+    /// A move whose old path's folder is replaced by a regular file while
+    /// the move is held at its rename does not tell the old path's session
+    /// its file is removed: the look at the old path fails, and a path the
+    /// workspace cannot look at is taken to hold its file.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_whose_folder_becomes_a_file_does_not_tell_its_session_removed() {
+        let (_cfg, root, state) = divert_app();
+        let (page, mut frames) = confirmed_unwritten_edit(&state, "d/a.md").await;
+        let (moving, held) = held_move(&state, "d/a.md", "b.md").await;
+        std::fs::remove_dir_all(root.path().join("d")).unwrap();
+        std::fs::write(root.path().join("d"), "a file where the folder was").unwrap();
+
+        let (moved, _) = release_move(moving, held).await;
+
+        let old = page.session();
+        assert_eq!(
+            (
+                moved.is_success(),
+                old.is_removed(),
+                drain(&mut frames)
+                    .iter()
+                    .any(|frame| frame["type"] == "removed"),
+            ),
+            (false, false, false),
+            "(the move succeeded, the old path's session removed, its page heard `removed`)"
         );
     }
 
@@ -17164,7 +17341,14 @@ mod text_safety_tests {
         )
         .await
         .is_ok();
-        let pushed = page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Z"]]))]);
+        let pushed = page
+            .push(
+                Ok(&workspace),
+                1,
+                Some(&epoch),
+                vec![update("page", json!([6, [0, "Z"]]))],
+            )
+            .await;
         let (moved, _) = release_move(moving, held).await;
         for event in [modified("a.md"), renamed("a.md", "b.md")] {
             state.doc_sessions.reconcile_event(&workspace, event).await;
@@ -17270,7 +17454,15 @@ mod text_safety_tests {
             r#"{"from":"d.excalidraw","to":"e.excalidraw"}"#,
         )
         .await;
-        let pushed = page.push(1, Some(&epoch), vec![update("page", json!([6, [0, "Z"]]))]);
+        let pushed = page
+            .push(
+                Ok(&workspace),
+                1,
+                Some(&epoch),
+                vec![update("page", json!([6, [0, "Z"]]))],
+            )
+            .await
+            .map(|_| ());
         let drawn = canvas.push(vec![element("late", 1)], None, None);
         let heard_removed = drain(&mut frames)
             .into_iter()
@@ -17617,25 +17809,30 @@ mod text_safety_tests {
     /// The page pushes Y, the edit it holds as unsent, and `@codemirror/collab`
     /// sends it again rebased only when the first push is stale. Returns what
     /// the page heard.
-    fn push_y_as_collab_does(
+    async fn push_y_as_collab_does(
+        workspace: &Arc<chan_workspace::Workspace>,
         page: &DocAttachHandle,
         frames: &mut UnboundedReceiver<String>,
         epoch: &str,
         version: u64,
     ) -> Vec<Value> {
         page.push(
+            Ok(workspace),
             version,
             Some(epoch),
             vec![update("page", json!([5, [0, "Y"]]))],
         )
+        .await
         .unwrap();
         let answered = drain(frames);
         if answered.iter().any(|frame| frame["type"] == "push-stale") {
             page.push(
+                Ok(workspace),
                 version + 1,
                 Some(epoch),
                 vec![update("page", json!([6, [0, "Y"]]))],
             )
+            .await
             .unwrap();
         }
         answered
@@ -17677,7 +17874,7 @@ mod text_safety_tests {
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
         let written = finish(put, body, "helloY").await;
-        let answered = push_y_as_collab_does(&page, &mut frames, &epoch, 0);
+        let answered = push_y_as_collab_does(&workspace, &page, &mut frames, &epoch, 0).await;
         assert_eq!(
             (written, session_text(&state, "n.md").as_str()),
             (StatusCode::CONFLICT, "helloY"),
@@ -17710,10 +17907,22 @@ mod text_safety_tests {
         .await;
         // A peer types X and takes it back: version 2, text hello.
         other
-            .push(0, Some(&epoch), vec![update("peer", json!([5, [0, "X"]]))])
+            .push(
+                Ok(&workspace),
+                0,
+                Some(&epoch),
+                vec![update("peer", json!([5, [0, "X"]]))],
+            )
+            .await
             .unwrap();
         other
-            .push(1, Some(&epoch), vec![update("peer", json!([5, [1]]))])
+            .push(
+                Ok(&workspace),
+                1,
+                Some(&epoch),
+                vec![update("peer", json!([5, [1]]))],
+            )
+            .await
             .unwrap();
         drain(&mut other_frames);
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
@@ -17722,7 +17931,7 @@ mod text_safety_tests {
             (Some("hello"), Some(2))
         );
         let written = finish(put, body, "helloY").await;
-        let answered = push_y_as_collab_does(&page, &mut frames, &epoch, 2);
+        let answered = push_y_as_collab_does(&workspace, &page, &mut frames, &epoch, 2).await;
         assert_eq!(
             (written, session_text(&state, "n.md").as_str()),
             (StatusCode::CONFLICT, "helloY"),
@@ -17765,8 +17974,14 @@ mod text_safety_tests {
         let token = workspace.stat("notes/n.md").unwrap().mtime_ns.unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "notes/n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut frames);
         for spelling in SPELLINGS {
             let (read, answer) = read_query(&state, spelling).await;
@@ -18065,8 +18280,14 @@ mod text_safety_tests {
             None,
             "fixture: a file timed before 1970 gives the session no file time"
         );
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         std::fs::remove_file(root.join("n.md")).unwrap();
         drain(&mut frames);
         assert_eq!(
@@ -18519,8 +18740,14 @@ mod text_safety_tests {
         workspace.write_text("n.md", "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        page.push(0, Some(&epoch), vec![update("page", json!([[5]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([[5]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut frames);
         assert_eq!(
             session_text(&state, "n.md"),
@@ -18557,16 +18784,21 @@ mod text_safety_tests {
         let (page, _frames, snapshot) = attach_page(&state, "e.md", "w-page").await;
         let (other, _other_frames, _) = attach_page(&state, "e.md", "w-other").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
+        let pushed_into = Arc::clone(&workspace);
+        // The hook runs on the blocking pool, where the push is driven to its
+        // end through the runtime's handle.
+        let runtime = tokio::runtime::Handle::current();
         let _push = at(
             &workspace.root().join("e.md"),
             Step::MovedAside,
             move || {
-                other
-                    .push(
+                runtime
+                    .block_on(other.push(
+                        Ok(&pushed_into),
                         0,
                         Some(&epoch),
                         vec![update("other", json!([[0, "typed"]]))],
-                    )
+                    ))
                     .unwrap();
             },
         );
@@ -19268,8 +19500,14 @@ mod text_safety_tests {
         workspace.write_text("o.md", "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "o.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        page.push(0, Some(&epoch), vec![update("page", json!([5, [0, "Y"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([5, [0, "Y"]]))],
+        )
+        .await
+        .unwrap();
         std::fs::remove_file(root.path().join("o.md")).unwrap();
         let removed = WatchEvent::file(WatchKind::Removed, "o.md", WorkspaceGeneration::default());
         state
@@ -19325,8 +19563,14 @@ mod text_safety_tests {
         workspace.write_text("n.md", "hello").unwrap();
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         let epoch = snapshot["epoch"].as_str().unwrap().to_string();
-        page.push(0, Some(&epoch), vec![update("page", json!([[5]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            Some(&epoch),
+            vec![update("page", json!([[5]]))],
+        )
+        .await
+        .unwrap();
         drain(&mut frames);
         assert_eq!(
             (
@@ -19359,8 +19603,14 @@ mod text_safety_tests {
             .unwrap();
         workspace.write_text("live.md", "").unwrap();
         let (page, _frames, _) = attach_page(&state, "live.md", "w1").await;
-        page.push(0, None, vec![update("c1", json!([[0, "typed"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("c1", json!([[0, "typed"]]))],
+        )
+        .await
+        .unwrap();
 
         let (empty, _) = http(&state, "DELETE", "/api/fs/empty.md?if_empty=1", "").await;
         let (filled, filled_body) =
@@ -19747,7 +19997,7 @@ mod text_safety_tests {
         let (page, mut frames, snapshot) = attach_page(&state, "n.md", "w-page").await;
         assert_eq!(snapshot["doc"], "hello");
         let written = finish(put, body, "helloY").await;
-        let answered = push_y_as_collab_does(&page, &mut frames, &epoch, version);
+        let answered = push_y_as_collab_does(&workspace, &page, &mut frames, &epoch, version).await;
         assert_eq!(
             (written, session_text(&state, "n.md").as_str()),
             (StatusCode::CONFLICT, "helloY"),
@@ -19775,8 +20025,14 @@ mod text_safety_tests {
                 .await
                 .unwrap();
             let _frames = page.take_frames();
-            page.push(0, None, vec![update("page", json!([5, [0, "Y"]]))])
-                .unwrap();
+            page.push(
+                Ok(&workspace),
+                0,
+                None,
+                vec![update("page", json!([5, [0, "Y"]]))],
+            )
+            .await
+            .unwrap();
             before
                 .flush_pass(&workspace, &crate::self_writes::SelfWrites::new())
                 .await;
@@ -20133,8 +20389,14 @@ mod text_safety_tests {
                     .await
                     .unwrap();
                 let frames = page.take_frames();
-                page.push(0, None, vec![update("c1", json!([4, [0, "peer typed\n"]]))])
-                    .unwrap();
+                page.push(
+                    Ok(&workspace),
+                    0,
+                    None,
+                    vec![update("c1", json!([4, [0, "peer typed", ""]]))],
+                )
+                .await
+                .unwrap();
                 std::fs::remove_file(root.path().join(path)).unwrap();
                 state
                     .doc_sessions
@@ -20165,6 +20427,65 @@ mod text_safety_tests {
             );
             drop(held);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_over_a_conflict_whose_path_holds_a_directory_answers_409() {
+        reload_non_regular(|at| std::fs::create_dir(at).unwrap()).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_over_a_conflict_whose_path_holds_a_symlink_answers_409() {
+        reload_non_regular(|at| {
+            let target = at.with_file_name("other.md");
+            std::fs::write(&target, "other").unwrap();
+            std::os::unix::fs::symlink(target, at).unwrap();
+        })
+        .await;
+    }
+
+    async fn reload_non_regular(replace: impl FnOnce(&std::path::Path)) {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        page.session().apply_replace("$test", "mine\n").unwrap();
+        workspace.write_text("a.md", "theirs\n").unwrap();
+        let stat = workspace.stat("a.md").unwrap();
+        page.session().test_force_conflict("theirs\n".into(), &stat);
+        let at = root.path().join("a.md");
+        std::fs::remove_file(&at).unwrap();
+        replace(&at);
+        let (status, body) = http(
+            &state,
+            "POST",
+            "/api/session-conflicts/resolve",
+            &json!({ "path": "a.md", "action": "reload" }).to_string(),
+        )
+        .await;
+        let held = state.doc_sessions.get("a.md").map(|session| {
+            (
+                session.is_removed(),
+                session.http_read_view().disk_conflicted,
+                session.authority_view().0,
+            )
+        });
+        assert_eq!(
+            (status, body, held),
+            (
+                StatusCode::CONFLICT,
+                json!({"error": "document session conflict could not be resolved"}),
+                Some((false, true, "mine\n".to_string()))
+            ),
+            "(the reload's answer, its body, the session (removed, conflicted, text))"
+        );
+        drop(page);
     }
 
     // ---- a write the editors' closes and stops race --------------------
@@ -20275,8 +20596,14 @@ mod text_safety_tests {
                     .await
                     .unwrap();
                 let frames = page.take_frames();
-                page.push(0, None, vec![update("c1", json!([4, [0, " live"]]))])
-                    .unwrap();
+                page.push(
+                    Ok(&workspace),
+                    0,
+                    None,
+                    vec![update("c1", json!([4, [0, " live"]]))],
+                )
+                .await
+                .unwrap();
                 flush_session(page.session(), &workspace, &state.self_writes).await;
                 Box::new((page, frames))
             };
@@ -20350,8 +20677,14 @@ mod text_safety_tests {
             .await
             .unwrap();
         let frames = page.take_frames();
-        page.push(0, None, vec![update("c1", json!([4, [0, " live"]]))])
-            .unwrap();
+        page.push(
+            Ok(&workspace),
+            0,
+            None,
+            vec![update("c1", json!([4, [0, " live"]]))],
+        )
+        .await
+        .unwrap();
         flush_session(page.session(), &workspace, &state.self_writes).await;
         let (tx, put) = put_arriving(&state, "/api/fs/a.md".to_string(), String::new());
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -20477,8 +20810,15 @@ mod text_safety_tests {
                 state.doc_sessions.reconcile_pending(&workspace).await;
                 assert!(page.session().is_removed(), "fixture: removed");
                 let pushed = Arc::clone(&pushed);
+                let workspace = Arc::clone(&workspace);
                 Box::new(move || {
-                    let result = page.push(0, None, vec![update("c1", json!([3, [0, " typed"]]))]);
+                    let result = futures::FutureExt::now_or_never(page.push(
+                        Ok(&workspace),
+                        0,
+                        None,
+                        vec![update("c1", json!([3, [0, " typed"]]))],
+                    ))
+                    .expect("a push answers in one poll");
                     *pushed.lock().unwrap() = Some(result.is_ok());
                     drop((page, frames));
                 })
@@ -21507,6 +21847,575 @@ mod text_safety_tests {
             (status, on_disk.as_str()),
             (StatusCode::SERVICE_UNAVAILABLE, "base"),
             "(the write's answer, the file) once a freeze began before it was judged again"
+        );
+    }
+
+    /// Fail every reach of `stage` named `rel` in the editor-session store of
+    /// the workspace `state` holds, counting them.
+    fn fail_in_store(
+        state: &Arc<AppState>,
+        stage: chan_workspace::sidecar_store::stages::Stage,
+        rel: &'static str,
+    ) -> (
+        chan_workspace::sidecar_store::stages::Observing,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let workspace = state.try_workspace().unwrap();
+        let root = workspace.editor_sessions().unwrap().root().to_path_buf();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&fired);
+        let observing =
+            chan_workspace::sidecar_store::stages::observe(move |at, named, reached| {
+                if at == root.as_path() && named == rel && reached == stage {
+                    counting.fetch_add(1, Ordering::SeqCst);
+                    return Err(std::io::Error::other("injected failure"));
+                }
+                Ok(())
+            });
+        (observing, fired)
+    }
+
+    /// The fields of a JSON object, sorted.
+    fn fields(body: &Value) -> Vec<String> {
+        let mut fields: Vec<String> = body
+            .as_object()
+            .map(|object| object.keys().cloned().collect())
+            .unwrap_or_default();
+        fields.sort();
+        fields
+    }
+
+    /// A whole-text write whose step is not `Done` applies nothing: it is
+    /// answered 503 `write_unrecorded`, its body `error` and `code` alone
+    /// (no version and no object, since nothing was applied) and no
+    /// `Retry-After`, since the same request sent again is a new write, and
+    /// the session, its page and the file keep the text before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_whole_text_write_whose_step_is_not_done_is_unrecorded_and_applies_nothing() {
+        use chan_workspace::sidecar_store::stages::Stage;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "hello").unwrap();
+        let (page, mut frames, snapshot) = attach_page(&state, "a.md", "w1").await;
+        let token = page.session().token().expect("a token");
+        let epoch = snapshot["epoch"].as_str().unwrap_or_default().to_string();
+        let (failing, failed) =
+            fail_in_store(&state, Stage::PublishStart, "v1/documents/a.md.json");
+        let (tx, put) = put_arriving(
+            &state,
+            format!("/api/fs/a.md?authority_version=0&authority_epoch={epoch}&expected_mtime_ns={token}"),
+            "helloY".to_string(),
+        );
+        drop(tx);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(10), put)
+            .await
+            .expect("the write answered")
+            .unwrap();
+        drop(failing);
+        let (status, retry_after) = (
+            response.status(),
+            response
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!(
+            (
+                status,
+                retry_after,
+                body["code"].as_str(),
+                fields(&body),
+                failed.load(std::sync::atomic::Ordering::SeqCst),
+                page.session().http_read_view().content,
+                drain(&mut frames).len(),
+                workspace.read_text("a.md").unwrap()
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                false,
+                Some("write_unrecorded"),
+                vec!["code".to_string(), "error".to_string()],
+                1,
+                "hello".to_string(),
+                0,
+                "hello".to_string()
+            ),
+            "(the answer, a Retry-After, its code, its fields, the step's failures, the \
+             session's text, the page's frames, the file): {body}"
+        );
+    }
+
+    /// A hold on the first reach of `stage` named `rel` in the editor-session
+    /// store of the workspace a test's state holds: the stage says it is
+    /// there and waits for its release, within ten seconds. Every later reach
+    /// passes.
+    #[cfg(unix)]
+    struct StoreHold {
+        entered: std::sync::mpsc::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+        _observing: chan_workspace::sidecar_store::stages::Observing,
+    }
+
+    #[cfg(unix)]
+    impl StoreHold {
+        fn new(
+            state: &Arc<AppState>,
+            stage: chan_workspace::sidecar_store::stages::Stage,
+            rel: &'static str,
+        ) -> Self {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let workspace = state.try_workspace().unwrap();
+            let root = workspace.editor_sessions().unwrap().root().to_path_buf();
+            let (entered_tx, entered) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let (entered_tx, released) = (
+                std::sync::Mutex::new(entered_tx),
+                std::sync::Mutex::new(released),
+            );
+            let held = AtomicBool::new(false);
+            let observing =
+                chan_workspace::sidecar_store::stages::observe(move |at, named, reached| {
+                    if at == root.as_path()
+                        && named == rel
+                        && reached == stage
+                        && !held.swap(true, Ordering::SeqCst)
+                    {
+                        let _ = entered_tx.lock().unwrap().send(());
+                        let _ = released
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(10));
+                    }
+                    Ok(())
+                });
+            Self {
+                entered,
+                release,
+                _observing: observing,
+            }
+        }
+
+        /// Whether the stage was reached within ten seconds.
+        fn entered(&self) -> bool {
+            tokio::task::block_in_place(|| {
+                self.entered
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .is_ok()
+            })
+        }
+
+        fn release(&self) {
+            let _ = self.release.send(());
+        }
+    }
+
+    /// Count the publications of `leaf` into the directory `dir`, read at
+    /// the workspace's seam, until the guard drops.
+    #[cfg(unix)]
+    fn publications_of(
+        dir: &std::path::Path,
+        leaf: &'static str,
+    ) -> (
+        chan_workspace::fs_ops::durability_hooks::ObserverGuard,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use chan_workspace::fs_ops::durability_hooks::{node, observe, Op};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let at = node(dir).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&count);
+        let guard = observe(move |op| {
+            if matches!(op, Op::Publish { dir, leaf: name } if *dir == at && name == leaf) {
+                counting.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        (guard, count)
+    }
+
+    /// At the route's hook for the next classic write of `rel` judged again,
+    /// note that it ran, then, where `close` says so, close every document
+    /// session of `state`, as a close that took the session after it
+    /// answered would.
+    fn on_judged_again(
+        state: &Arc<AppState>,
+        rel: &str,
+        close: bool,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ran = Arc::new(AtomicBool::new(false));
+        let workspace = state.try_workspace().unwrap();
+        let (state, noted) = (Arc::clone(state), Arc::clone(&ran));
+        super::judged_again_hold::set(
+            workspace.root(),
+            rel,
+            Box::new(move || {
+                noted.store(true, Ordering::SeqCst);
+                if close {
+                    let workspace = state.try_workspace().unwrap();
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(state.doc_sessions.close_all(
+                            "reset",
+                            Some(&workspace),
+                            &state.self_writes,
+                        ))
+                    });
+                }
+            }),
+        );
+        ran
+    }
+
+    /// A PUT of `body` to `uri` run as a task of its own, so the route runs
+    /// on a worker of the runtime.
+    fn put_task(
+        state: &Arc<AppState>,
+        uri: String,
+        body: &'static str,
+    ) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+        let state = Arc::clone(state);
+        tokio::spawn(async move { http(&state, "PUT", &uri, body).await })
+    }
+
+    /// The text of the record of `a.md` in `workspace`'s editor-session
+    /// store, where one is there.
+    #[cfg(unix)]
+    fn recorded_text(workspace: &chan_workspace::Workspace) -> Option<String> {
+        use crate::doc_sessions::recovery::{read, RecoveryKind, Stored};
+        match read(workspace, RecoveryKind::Document, "a.md") {
+            Ok(Stored::Record(record)) => Some(record.authority.content),
+            _ => None,
+        }
+    }
+
+    /// `wait`'s output within ten seconds: a wait that does not end fails the
+    /// test as `what`.
+    #[cfg(unix)]
+    async fn bounded<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+            .await
+            .unwrap_or_else(|_| panic!("{what} did not end within ten seconds"))
+    }
+
+    /// What a PUT task answered, within ten seconds.
+    async fn put_ended(put: tokio::task::JoinHandle<(StatusCode, Value)>) -> (StatusCode, Value) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), put)
+            .await
+            .expect("the write answered")
+            .unwrap()
+    }
+
+    /// A whole-text write's clock starts once the session has diffed its
+    /// text, after its whole body is read: a body that takes longer than the
+    /// step's deadline to arrive is applied, and the file holds it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_whole_text_write_whose_body_takes_longer_than_its_deadline_is_applied() {
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "hello").unwrap();
+        let (page, _frames, snapshot) = attach_page(&state, "a.md", "w1").await;
+        let token = page.session().token().expect("a token");
+        let epoch = snapshot["epoch"].as_str().unwrap_or_default().to_string();
+        state
+            .doc_sessions
+            .test_set_push_deadline(std::time::Duration::from_millis(500));
+        let (tx, put) = put_arriving(
+            &state,
+            format!("/api/fs/a.md?authority_version=0&authority_epoch={epoch}&expected_mtime_ns={token}"),
+            "hel".to_string(),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        tx.send(Ok(Bytes::from_static(b"loY"))).unwrap();
+        drop(tx);
+        let status = put_answered(put).await;
+        assert_eq!(
+            (
+                status,
+                page.session().http_read_view().content,
+                workspace.read_text("a.md").unwrap()
+            ),
+            (StatusCode::OK, "helloY".to_string(), "helloY".to_string()),
+            "(the answer, the session's text, the file) for a body slower than the deadline"
+        );
+    }
+
+    /// A whole-text write that names its base hash, held in its step while a
+    /// fresh attach is served `hello`, is refused by the fence at its
+    /// commit: the answer is 503 `write_unrecorded`, no version, not the
+    /// fence's 409. After it, and after the write's own step whose outcome
+    /// is not known (its record's rename done and its sync failed, so the
+    /// store's record holds its text), the route writes nothing of the file,
+    /// read at the workspace's seam,
+    /// and does not judge the write again, so a close at the route's hook
+    /// for a write judged again never runs. The control: once no session
+    /// holds the path, the same write goes to the disk path, whose write of
+    /// the file the seam sees.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_whole_text_write_not_committed_once_its_step_began_is_unrecorded_and_not_written() {
+        use chan_workspace::sidecar_store::stages::Stage;
+        use std::sync::atomic::Ordering;
+        const RECORD: &str = "v1/documents/a.md.json";
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "hello").unwrap();
+        let (page, _frames, snapshot) = attach_page(&state, "a.md", "w1").await;
+        let epoch = snapshot["epoch"].as_str().unwrap_or_default().to_string();
+        let base = hex(&chan_workspace::loaded_text_sha256("hello"));
+        let uri =
+            format!("/api/fs/a.md?authority_version=0&authority_epoch={epoch}&base_sha256={base}");
+        let (publishing, published) = publications_of(root.path(), "a.md");
+        let judged_again = on_judged_again(&state, "a.md", true);
+
+        let hold = StoreHold::new(&state, Stage::PublishStart, RECORD);
+        let put = put_task(&state, uri.clone(), "helloY");
+        let entered = hold.entered();
+        let (_later, _later_frames, later) =
+            bounded("an attach", attach_page(&state, "a.md", "w2")).await;
+        hold.release();
+        let (status, body) = put_ended(put).await;
+        let fenced = (
+            entered,
+            later["doc"].clone(),
+            status,
+            body["code"].clone(),
+            fields(&body),
+        );
+
+        let (failing, failed) = fail_in_store(&state, Stage::PublishEnd, RECORD);
+        let (status, body) = put_ended(put_task(&state, uri.clone(), "helloZ")).await;
+        drop(failing);
+        let unknown = (
+            status,
+            body["code"].clone(),
+            failed.load(Ordering::SeqCst) > 0,
+            recorded_text(&workspace),
+        );
+        let unwritten = (
+            published.load(Ordering::SeqCst),
+            judged_again.load(Ordering::SeqCst),
+            page.session().http_read_view().content,
+            workspace.read_text("a.md").unwrap(),
+        );
+
+        bounded(
+            "the close",
+            state
+                .doc_sessions
+                .close_all("reset", Some(&workspace), &state.self_writes),
+        )
+        .await;
+        let (status, _) = put_ended(put_task(&state, uri, "helloW")).await;
+        let control = (
+            status,
+            published.load(Ordering::SeqCst) > 0,
+            workspace.read_text("a.md").unwrap(),
+        );
+        drop(publishing);
+        assert_eq!(
+            (fenced, unknown, unwritten, control),
+            (
+                (
+                    true,
+                    json!("hello"),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!("write_unrecorded"),
+                    vec!["code".to_string(), "error".to_string()]
+                ),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!("write_unrecorded"),
+                    true,
+                    Some("helloZ".to_string())
+                ),
+                (0, false, "hello".to_string(), "hello".to_string()),
+                (StatusCode::OK, true, "helloW".to_string())
+            ),
+            "((the step held, the attach then, the answer, its code, its fields), (a step not \
+             known: the answer, its code, failed, the record its own step left), (the file's \
+             publications, judged again, the session's text, the file), (the control's answer, \
+             published, the file))"
+        );
+    }
+
+    /// A whole-text write whose record slot is not free by its deadline is
+    /// answered 503 `write_unrecorded`, writes nothing, and is not judged
+    /// again: the route's hook for a write judged again never runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_whole_text_write_whose_slot_is_not_free_by_its_deadline_is_not_judged_again() {
+        use std::sync::atomic::Ordering;
+        let (_cfg, _root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "hello").unwrap();
+        let (page, _frames, snapshot) = attach_page(&state, "a.md", "w1").await;
+        let token = page.session().token().expect("a token");
+        let epoch = snapshot["epoch"].as_str().unwrap_or_default().to_string();
+        state
+            .doc_sessions
+            .test_set_push_deadline(std::time::Duration::from_millis(500));
+        let session = Arc::clone(page.session());
+        let (entered, at_gate) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        session.test_hold_next_record(crate::doc_sessions::RecordGate {
+            entered,
+            release: released,
+        });
+        let holding = {
+            let (session, workspace) = (Arc::clone(&session), Arc::clone(&workspace));
+            tokio::spawn(async move { session.persist_recovery(&workspace).await })
+        };
+        let slot_held = tokio::time::timeout(std::time::Duration::from_secs(5), at_gate)
+            .await
+            .is_ok();
+        let judged_again = on_judged_again(&state, "a.md", false);
+        let (status, body) = put_ended(put_task(
+            &state,
+            format!("/api/fs/a.md?authority_version=0&authority_epoch={epoch}&expected_mtime_ns={token}"),
+            "helloY",
+        ))
+        .await;
+        let _ = release.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(10), holding)
+            .await
+            .expect("the held record step ends")
+            .unwrap();
+        assert_eq!(
+            (
+                slot_held,
+                status,
+                body["code"].clone(),
+                fields(&body),
+                judged_again.load(Ordering::SeqCst),
+                page.session().http_read_view().content,
+                workspace.read_text("a.md").unwrap()
+            ),
+            (
+                true,
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!("write_unrecorded"),
+                vec!["code".to_string(), "error".to_string()],
+                false,
+                "hello".to_string(),
+                "hello".to_string()
+            ),
+            "(the slot held, the answer, its code, its fields, judged again, the session's \
+             text, the file)"
+        );
+    }
+
+    /// While a flush publishes a capture shorter than its file, its intent
+    /// `Done`, the limit a classic write is held to is the capture's: a body
+    /// past it and within the file's budget is refused 413 as it is read,
+    /// naming that limit, and nothing is applied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_whole_text_write_past_a_publications_limit_is_refused_as_its_body_is_read() {
+        const BIG: usize = 2 * 1024 * 1024 + 64 * 1024;
+        const SMALL: usize = 2 * 1024 * 1024 + 16 * 1024;
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        state
+            .doc_sessions
+            .test_set_push_deadline(std::time::Duration::from_secs(60));
+        std::fs::write(root.path().join("big.md"), "a".repeat(BIG)).unwrap();
+        let (page, _frames, snapshot) = attach_page(&state, "big.md", "w1").await;
+        let cut = page
+            .push(
+                Ok(&workspace),
+                0,
+                None,
+                vec![update("c1", json!([SMALL, [BIG - SMALL]]))],
+            )
+            .await;
+        assert!(cut.is_ok(), "fixture: the cut: {cut:?}");
+        let session = Arc::clone(page.session());
+        let (held, gate) = HeldWrite::new();
+        session.test_hold_in_next_write(gate);
+        let flush = {
+            let (session, workspace, state) = (
+                Arc::clone(&session),
+                Arc::clone(&workspace),
+                Arc::clone(&state),
+            );
+            tokio::spawn(
+                async move { flush_session(&session, &workspace, &state.self_writes).await },
+            )
+        };
+        assert!(held.entered(), "fixture: the publication is held");
+        let token = session.token().expect("a token");
+        let epoch = snapshot["epoch"].as_str().unwrap_or_default().to_string();
+        let (status, body) = http(
+            &state,
+            "PUT",
+            &format!(
+                "/api/fs/big.md?authority_version=1&authority_epoch={epoch}&expected_mtime_ns={token}"
+            ),
+            &"c".repeat(BIG),
+        )
+        .await;
+        let text = session.http_read_view().content.len();
+        assert!(held.release_and_end(), "the publication ends");
+        let flushed = tokio::time::timeout(std::time::Duration::from_secs(10), flush)
+            .await
+            .expect("the flush ends")
+            .unwrap();
+        let error = body["error"].as_str().unwrap_or_default().to_string();
+        assert_eq!(
+            (
+                status,
+                error.contains(&format!("exceeds {SMALL} byte cap")),
+                text,
+                flushed
+            ),
+            (StatusCode::PAYLOAD_TOO_LARGE, true, SMALL, true),
+            "(the answer, refused as read under the capture's limit: {error}, the session's \
+             text's length, the flush wrote the file)"
+        );
+    }
+
+    /// The refusal of a move over files not yet proven to hold their text
+    /// keeps the status and the code of the refusal of unwritten edits, so a
+    /// page meets no new code, and says what is true: nothing is left to
+    /// save, the files are not yet proven on disk, and the move can be asked
+    /// again shortly.
+    #[tokio::test]
+    async fn a_move_over_files_not_yet_proven_is_refused_in_words_of_its_own() {
+        let mut answers = Vec::new();
+        for paths in [vec!["a.md"], vec!["a.md", "b/c.md", "d.md"]] {
+            let paths: Vec<String> = paths.into_iter().map(str::to_string).collect();
+            let response = super::unproven_text_refusal(&paths);
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            answers.push((status, serde_json::from_slice::<Value>(&body).unwrap()));
+        }
+        assert_eq!(
+            answers,
+            vec![
+                (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "nothing was moved: a.md is not yet proven to hold its text on \
+                                  disk; move again shortly",
+                        "code": "unwritten_edits",
+                        "paths": ["a.md"]
+                    })
+                ),
+                (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": "nothing was moved: a.md, b/c.md and d.md are not yet proven \
+                                  to hold their text on disk; move again shortly",
+                        "code": "unwritten_edits",
+                        "paths": ["a.md", "b/c.md", "d.md"]
+                    })
+                )
+            ],
+            "(status, body) for one file and for three"
         );
     }
 }

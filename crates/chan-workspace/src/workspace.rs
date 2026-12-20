@@ -27,13 +27,13 @@ use crate::paths::{ensure_workspace_metadata_dirs_in, WorkspacePaths};
 use crate::registry::KnownWorkspace;
 use crate::report::{ReportFanOut, ReportSlot, ReportState};
 use crate::rooted_fs::{
-    canonical_posix, describe_cap_file_kind, MoveRefused, PutBack, RootedFs, StagedWrite,
+    canonical_posix, describe_cap_file_kind, Look, MoveRefused, PutBack, RootedFs, StagedWrite,
 };
 use crate::trash::{self, TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
 use crate::watch::{WatchCallback, WatchEvent, WatchHandle, WatchKind};
 use crate::{Report, ReportScope};
 
-pub use crate::fs_ops::{AtomicWriteKind, AtomicWriteSink};
+pub use crate::fs_ops::{AtomicWriteKind, AtomicWriteSink, Published, WriteFailure};
 
 #[path = "workspace_listed_files.rs"]
 mod listed_files;
@@ -49,6 +49,16 @@ pub use listed_files::ListedFiles;
 /// within their existing semantic write budget and stay available through
 /// chunked reads, but are not buffered or incrementally indexed.
 pub const TEXT_WRITE_LIMIT: u64 = 2 * 1024 * 1024;
+
+/// The largest editor-session recovery record a reader accepts, the most the
+/// editor-session store ([`Workspace::editor_sessions`]) writes to one file
+/// whole, and the most a look ([`Workspace::look`]) reads. A record is read
+/// whole into memory, so this is an allocation bound, and it deliberately
+/// does not track the transfer ceiling, which a person sets for uploads and
+/// transfers. A document session holds a text only once the record of that
+/// text over itself fits under it, so every text a session can hold is
+/// within it, whatever the transfer ceiling is.
+pub const RECOVERY_RECORD_LIMIT: u64 = 50 * 1024 * 1024;
 
 /// Chunk size for streaming editable text reads. Large enough to amortize
 /// syscalls, small enough that the editor can paint early on large files.
@@ -2188,10 +2198,10 @@ impl Workspace {
         self.fs.revalidate()
     }
 
-    /// [`exists`](Self::exists) that reports an unreachable mount instead of
-    /// answering "absent". Callers that tear down state on absence must use
-    /// this: a transport error (a stalled or dead network mount) is
-    /// [`ChanError::RootUnavailable`], never `Ok(false)`.
+    /// Like [`exists`](Self::exists), with `Ok(false)` reserved for a missing
+    /// name or an entry that is not a regular file. Other lookup failures
+    /// are errors, including [`ChanError::RootUnavailable`] for recognized
+    /// Unix transport errors. Use this when absence would discard state.
     pub fn try_exists(&self, rel: &str) -> Result<bool> {
         self.fs.try_exists(rel)
     }
@@ -2227,14 +2237,28 @@ impl Workspace {
     /// The store of the editor's recovery records, under this workspace's
     /// sidecar directory in the chan home
     /// ([`WorkspacePaths::editor_sessions`]) and outside the workspace's own
-    /// tree. Opened, and its directory created, on first use.
+    /// tree. Opened, and its directory created, on first use, with every
+    /// directory above the store's own up to and with the chan home synced,
+    /// so the store's root survives a crash. A write of one of its files
+    /// whole is bounded by [`RECOVERY_RECORD_LIMIT`], never by the transfer
+    /// ceiling; each writer bounds its own record within that.
     pub fn editor_sessions(&self) -> Result<&crate::SidecarStore> {
         if let Some(store) = self.editor_sessions.get() {
             return Ok(store);
         }
+        // The sidecar directory is `<chan home>/workspaces/<key>`; a relative
+        // configuration may leave no chan home to name but the current one.
+        let home = self
+            .paths
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .filter(|home| !home.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         let store = crate::SidecarStore::open(
             self.paths.editor_sessions.clone(),
-            self.fs.transfer_max_bytes(),
+            home,
+            RECOVERY_RECORD_LIMIT,
         )?;
         Ok(self.editor_sessions.get_or_init(|| store))
     }
@@ -2580,6 +2604,37 @@ impl Workspace {
             .read_text_with_stat_chunked(rel, chunk_size, on_event)
     }
 
+    /// Look at the file `rel` names, for a caller that must decide what it
+    /// is while a write's outcome is not known, or prove it synced before
+    /// dropping its own copy. It never follows a final symlink and never
+    /// blocks on a FIFO, and answers one of four things ([`Look`]):
+    ///
+    /// - `Absent`: the open, or the look by name, answered not-found.
+    /// - `NoLook`: the file changed between the look's two stats, or a stat
+    ///   failed because the mount or the root does not answer; no read at
+    ///   all, so the caller changes nothing and looks again later.
+    /// - `CannotBeRead`: every other failure, with its error and the stat
+    ///   when one was had.
+    /// - `Present`: through one handle, its stat, every byte, its stat
+    ///   again, the two agreeing in length, modification and change time;
+    ///   the raw bytes (no UTF-8 check), their SHA-256, that stat, and the
+    ///   handle kept for [`crate::LookedFile::sync_as_read`].
+    ///
+    /// The two stats see a write only through what it moves. A write in
+    /// place that keeps the file's length and lands within the same tick of
+    /// the file system's clock as the file's last change moves neither the
+    /// modification time nor the change time, so a look that such a write
+    /// falls inside answers `Present`, with bytes from before the write,
+    /// after it, or a mix of the two.
+    ///
+    /// A look reads at most [`RECOVERY_RECORD_LIMIT`], whatever the transfer
+    /// ceiling is: a document session holds only a text whose record fits
+    /// that, so a look reads every text a session can hold. A larger file
+    /// cannot be read.
+    pub fn look(&self, rel: &str) -> Look {
+        self.fs.look(rel)
+    }
+
     /// Atomically write UTF-8 text. Editable-text gate applies.
     /// Refuses to write through a path whose final component is a
     /// non-regular file (symlink, device, FIFO, socket); the user
@@ -2656,6 +2711,36 @@ impl Workspace {
     ) -> Result<()> {
         self.fs
             .write_text_if_unchanged(rel, expected_mtime_ns, expected_disk, content)
+    }
+
+    /// [`write_text_if_unchanged`](Self::write_text_if_unchanged) for a
+    /// caller that must know, when the write fails, whether the file may
+    /// hold its text. Success answers the file's stat, taken after the
+    /// write. A failure carries its error and a [`Published`] status:
+    ///
+    /// - [`Published::No`]: nothing of this write can be at the name. The
+    ///   gates and the preflight, the compare-and-swap's refusal
+    ///   (`WriteConflict`), the temporary's creation, body and sync, and the
+    ///   looks at the root and the folder just before the publication
+    ///   (their `WriteConflict`) all fail before the publication call; and
+    ///   a create (no `expected_mtime_ns`) whose name another entry took by
+    ///   that call is refused by it with nothing exposed (`WriteConflict`).
+    /// - [`Published::Unknown`]: the name may hold this write's text. Every
+    ///   other failure of the publication call, a replacing rename's
+    ///   included, and every failure after it: a sync, the root's check,
+    ///   the final stat.
+    ///
+    /// A `WriteConflict` alone therefore says nothing about publication;
+    /// the status does.
+    pub fn write_text_if_unchanged_reported(
+        &self,
+        rel: &str,
+        expected_mtime_ns: Option<i64>,
+        expected_disk: Option<&str>,
+        content: &str,
+    ) -> std::result::Result<FileStat, WriteFailure> {
+        self.fs
+            .write_text_if_unchanged_reported(rel, expected_mtime_ns, expected_disk, content)
     }
 
     /// Atomically write raw bytes. Text-class targets still require
@@ -3270,6 +3355,36 @@ impl Workspace {
             .create_draft(name, primary_leaf, content)?;
         self.ensure_root_available()?;
         Ok(id.expect("a workspace draft store writes a lifetime marker"))
+    }
+
+    /// Keep `content`, the text of a document whose file is gone, as the
+    /// draft `name` with the primary file `primary_leaf`, for a caller about
+    /// to remove the only other copy of that text. The only draft this takes
+    /// as holding the text is one this workspace object published through
+    /// this method, which a later call under the name syncs again instead of
+    /// making a second; a draft found on disk is never proof, also when it
+    /// holds this very text, and its name is `PathAlreadyExists`.
+    ///
+    /// [`RecoveredDraft::Proven`](crate::RecoveredDraft::Proven) is the draft
+    /// holding `content` with every sync of this call returned success and,
+    /// after the last of them, the draft's directory, marker and primary
+    /// found at their names to be the very ones synced, each file unwritten
+    /// since it was read;
+    /// [`RecoveredDraft::Unproven`](crate::RecoveredDraft::Unproven) is a
+    /// sync that failed or a name that changed meanwhile, so the text is not
+    /// known to be durable. An error publishes nothing. A write to the draft
+    /// through the draft file facade ([`Self::draft_files`]) after the call's
+    /// last look is not ordered with it, nor with what the caller removes
+    /// next.
+    pub fn keep_recovered_draft(
+        &self,
+        name: &str,
+        primary_leaf: &str,
+        content: &str,
+    ) -> Result<crate::RecoveredDraft> {
+        self.ensure_root_available()?;
+        self.draft_store()?
+            .keep_recovered(name, primary_leaf, content)
     }
 
     /// Create an empty draft directory with its lifetime marker in the
@@ -6565,6 +6680,53 @@ pub(crate) fn rename_case_only(dir: &Path, from: &str, to: &str) {
     std::fs::rename(&hop, dir.join(to)).unwrap();
 }
 
+/// Wait until the file system holding `target` stamps a file written now
+/// later than every time it stamped on `target`, so that a write to `target`
+/// once this returns moves its modification and change times, however
+/// coarse the clock the file system stamps files from. It writes a probe
+/// beside `target` until the probe's modification time is later than both
+/// `target`'s and the probe's own first: that first probe follows every
+/// change to `target`, so a later one shows the clock has moved past them
+/// all, the change time included, which the standard library does not read
+/// on every platform. The probe is removed, and a clock that does not move
+/// within five seconds fails the test.
+#[cfg(test)]
+pub(crate) fn wait_until_writes_are_stamped_after(target: &Path) {
+    use std::time::{Duration, Instant};
+    let leaf = target
+        .file_name()
+        .expect("the target names a file")
+        .to_string_lossy();
+    let probe = target.with_file_name(format!(".{leaf}.clock-probe"));
+    let modified = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or_else(|error| panic!("the modification time of {}: {error}", path.display()))
+    };
+    let stamped = || {
+        std::fs::write(&probe, b"probe").expect("write the clock probe");
+        modified(&probe)
+    };
+    let since = modified(target).max(stamped());
+    let bound = Instant::now() + Duration::from_secs(5);
+    let moved = loop {
+        if stamped() > since {
+            break true;
+        }
+        if Instant::now() >= bound {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    std::fs::remove_file(&probe).expect("remove the clock probe");
+    assert!(
+        moved,
+        "the clock of the file system holding {} did not move past {since:?} within 5 s, so a \
+         write to it would not move its times",
+        target.display()
+    );
+}
+
 #[cfg(test)]
 #[path = "workspace_rebuild_skip_tests.rs"]
 mod rebuild_skip_tests;
@@ -6589,10 +6751,50 @@ mod tests {
         (cfg, workspace_dir, workspace)
     }
 
+    /// The editor's recovery store proves its root up to the chan home when
+    /// it opens: the workspace's sidecar directory, `workspaces` and the
+    /// chan home are synced, nearest first, and the store's own directory
+    /// is not.
+    #[cfg(unix)]
+    #[test]
+    fn editor_sessions_syncs_each_directory_up_to_the_chan_home() {
+        use crate::fs_ops::durability_hooks::{self, Op};
+        use std::sync::Mutex;
+        let (home, _workspace_dir, workspace) = fixture();
+        let sidecar = workspace.paths().root.clone();
+        assert_eq!(
+            sidecar.parent(),
+            Some(home.path().join("workspaces").as_path())
+        );
+        let named = vec![
+            ("store", workspace.paths().editor_sessions.clone()),
+            ("sidecar", sidecar),
+            ("workspaces", home.path().join("workspaces")),
+            ("home", home.path().to_path_buf()),
+        ];
+        let synced = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&synced);
+        let _observing = durability_hooks::observe(move |op| {
+            if let Op::SyncDir(node) = op {
+                for (name, path) in &named {
+                    if durability_hooks::node(path).is_ok_and(|at| at == *node) {
+                        log.lock().unwrap().push(*name);
+                    }
+                }
+            }
+            Ok(())
+        });
+        workspace.editor_sessions().unwrap();
+        assert_eq!(
+            *synced.lock().unwrap(),
+            vec!["sidecar", "workspaces", "home"]
+        );
+    }
+
     /// A workspace whose effective transfer ceiling is `cap`, so a boundary
     /// test can cross it without writing gigabytes. The ceiling is
     /// configuration now, which is exactly what makes this possible.
-    fn fixture_with_transfer_cap(cap: u64) -> (TempDir, TempDir, Arc<Workspace>) {
+    pub(super) fn fixture_with_transfer_cap(cap: u64) -> (TempDir, TempDir, Arc<Workspace>) {
         let cfg = TempDir::new().unwrap();
         let workspace_dir = TempDir::new().unwrap();
         let config_path = cfg.path().join("config.toml");
@@ -11009,6 +11211,52 @@ mod tests {
         );
     }
 
+    /// A kept recovered draft is proven again by the workspace object that
+    /// made it, and is not taken by the next workspace object over the same
+    /// sidecar, though it holds the very text.
+    #[test]
+    fn a_kept_recovered_draft_is_taken_by_the_workspace_object_that_made_it_alone() {
+        let cfg = TempDir::new().unwrap();
+        let workspace_dir = TempDir::new().unwrap();
+        let lib = Library::open_at(cfg.path().join("config.toml")).unwrap();
+        lib.register_workspace(workspace_dir.path()).unwrap();
+        let workspace = lib.open_workspace(workspace_dir.path()).unwrap();
+        let text = "# recovered\n";
+
+        let kept = workspace
+            .keep_recovered_draft("recovered-notes", "draft.md", text)
+            .unwrap();
+        let again = workspace
+            .keep_recovered_draft("recovered-notes", "draft.md", text)
+            .unwrap();
+
+        let crate::RecoveredDraft::Proven { id } = &kept else {
+            panic!("{kept:?}");
+        };
+        assert!(
+            matches!(&again, crate::RecoveredDraft::Proven { id: same } if same == id),
+            "{again:?}"
+        );
+        assert_eq!(workspace.draft_id("recovered-notes").unwrap(), *id);
+        drop(workspace);
+        let reopened = lib.open_workspace(workspace_dir.path()).unwrap();
+        let refused = reopened
+            .keep_recovered_draft("recovered-notes", "draft.md", text)
+            .unwrap_err();
+        assert!(
+            matches!(refused, ChanError::PathAlreadyExists(ref name) if name == "recovered-notes"),
+            "{refused:?}"
+        );
+        let drafts: Vec<String> = reopened
+            .list_drafts()
+            .unwrap()
+            .into_iter()
+            .map(|draft| draft.name)
+            .collect();
+        assert_eq!(drafts, ["recovered-notes"]);
+        assert_eq!(reopened.draft_id("recovered-notes").unwrap(), *id);
+    }
+
     #[test]
     fn text_write_refuses_missing_workspace_root_without_recreating_it() {
         let (_cfg, _root, workspace) = fixture();
@@ -14229,6 +14477,1162 @@ mod create_new_facade_tests {
         assert_eq!(
             std::fs::read_to_string(root.path().join("streamed.md")).unwrap(),
             "third"
+        );
+    }
+}
+
+/// The conditional text write's reported create, and the fixtures the
+/// write and look suites share, which need nothing of Unix.
+#[cfg(test)]
+mod reported_create_tests {
+    use super::*;
+
+    pub(super) fn workspace() -> (tempfile::TempDir, tempfile::TempDir, Arc<Workspace>) {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let root = tempfile::TempDir::new().unwrap();
+        let library = crate::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        library.register_workspace(root.path()).unwrap();
+        let workspace = library.open_workspace(root.path()).unwrap();
+        (cfg, root, workspace)
+    }
+
+    pub(super) fn entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A create-only write whose name another program takes after the
+    /// write's look and before its publication call is refused by that call
+    /// as a write conflict with nothing exposed, on the no-replace rename
+    /// and, where there is one, on the hard link, and the other program's
+    /// file is kept.
+    #[test]
+    fn a_reported_create_refused_as_taken_published_nothing() {
+        use crate::no_replace::hooks::{self, Arm, Point};
+        let arms: &[Arm] = if cfg!(unix) {
+            &[Arm::Native, Arm::Link]
+        } else {
+            &[Arm::Native]
+        };
+        for &arm in arms {
+            let (_cfg, root, workspace) = workspace();
+            let file = root.path().join("a.md");
+            let took = Arc::new(AtomicBool::new(false));
+            let _hook = cas_write_hooks::before_publish(&workspace.root().join("a.md"), {
+                let (file, took) = (file.clone(), Arc::clone(&took));
+                move || {
+                    std::fs::write(&file, "theirs").unwrap();
+                    took.store(true, Ordering::SeqCst);
+                }
+            });
+            let _forced = hooks::force(arm);
+            let linked = Arc::new(AtomicBool::new(false));
+            if arm == Arm::Link {
+                let linked = Arc::clone(&linked);
+                hooks::at(Point::Link, move || {
+                    linked.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+            }
+            let failed = workspace
+                .write_text_if_unchanged_reported("a.md", None, None, "mine")
+                .unwrap_err();
+            assert!(
+                took.load(Ordering::SeqCst),
+                "{arm:?}: the other file was not put"
+            );
+            assert_eq!(
+                linked.load(Ordering::SeqCst),
+                arm == Arm::Link,
+                "{arm:?}: the link arm ran or did not"
+            );
+            assert!(
+                matches!(failed.error, ChanError::WriteConflict { .. }),
+                "{arm:?}: {:?}",
+                failed.error
+            );
+            assert_eq!(
+                (
+                    failed.published,
+                    std::fs::read_to_string(&file).unwrap(),
+                    entries(root.path()),
+                ),
+                (
+                    Published::No,
+                    "theirs".to_string(),
+                    vec!["a.md".to_string()]
+                ),
+                "{arm:?}"
+            );
+        }
+    }
+}
+
+/// The conditional text write that reports whether it published, read at
+/// the durability seam.
+#[cfg(all(test, unix))]
+mod reported_write_tests {
+    use super::reported_create_tests::{entries, workspace};
+    use super::*;
+    use crate::fs_ops::durability_hooks::{self, Node, ObserverGuard, Op};
+    use std::sync::Mutex;
+
+    pub(super) fn node(path: &Path) -> Node {
+        durability_hooks::node(path).unwrap()
+    }
+
+    /// The operations the seam met on one thread while it lives, in order.
+    pub(super) struct Seen {
+        ops: Arc<Mutex<Vec<Op>>>,
+        _guard: ObserverGuard,
+    }
+
+    impl Seen {
+        pub(super) fn ops(&self) -> Vec<Op> {
+            self.ops.lock().unwrap().clone()
+        }
+
+        /// The operations from the first publication call on, that call
+        /// included.
+        fn after_publication(&self) -> Vec<Op> {
+            from_publication(self.ops())
+        }
+    }
+
+    fn from_publication(ops: Vec<Op>) -> Vec<Op> {
+        let at = ops
+            .iter()
+            .position(|op| matches!(op, Op::Publish { .. }))
+            .unwrap_or_else(|| panic!("no publication call among {ops:?}"));
+        ops[at..].to_vec()
+    }
+
+    fn published(dir: &Path, leaf: &str) -> Op {
+        Op::Publish {
+            dir: node(dir),
+            leaf: leaf.into(),
+        }
+    }
+
+    fn synced(dirs: &[&Path]) -> Vec<Op> {
+        dirs.iter().map(|dir| Op::SyncDir(node(dir))).collect()
+    }
+
+    /// Record what the seam meets on the thread `on`, and answer each of
+    /// those operations as `fail` says.
+    fn watch_thread(
+        on: std::thread::ThreadId,
+        fail: impl Fn(&Op) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Seen {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let guard = durability_hooks::observe({
+            let ops = Arc::clone(&ops);
+            move |op| {
+                if std::thread::current().id() != on {
+                    return Ok(());
+                }
+                ops.lock().unwrap().push(op.clone());
+                fail(op)
+            }
+        });
+        Seen { ops, _guard: guard }
+    }
+
+    pub(super) fn watch(fail: impl Fn(&Op) -> std::io::Result<()> + Send + Sync + 'static) -> Seen {
+        watch_thread(std::thread::current().id(), fail)
+    }
+
+    /// A write that fails at its temporary, by an injected failure of the
+    /// temporary's sync or by a body over the text budget, published
+    /// nothing: the file is as it was and no publication call was made.
+    #[test]
+    fn a_reported_write_failing_at_its_temporary_published_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        workspace.write_text("a.md", "before").unwrap();
+        let token = workspace.stat("a.md").unwrap().mtime_ns;
+        let seen = watch(|op| match op {
+            Op::SyncFile(_) => Err(std::io::Error::other("injected temporary sync failure")),
+            _ => Ok(()),
+        });
+        let failed = workspace
+            .write_text_if_unchanged_reported("a.md", token, None, "after")
+            .unwrap_err();
+        let ops = seen.ops();
+        drop(seen);
+        assert_eq!(failed.published, Published::No, "{:?}", failed.error);
+        assert!(
+            matches!(ops.first(), Some(Op::SyncFile(_))),
+            "the injected failure did not fire: {ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(op, Op::Publish { .. })),
+            "{ops:?}"
+        );
+
+        let too_long = "x".repeat(TEXT_WRITE_LIMIT as usize + 1);
+        let failed = workspace
+            .write_text_if_unchanged_reported("new.md", None, None, &too_long)
+            .unwrap_err();
+        assert_eq!(failed.published, Published::No, "{:?}", failed.error);
+        assert_eq!(
+            (
+                std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+                entries(root.path()),
+            ),
+            ("before".to_string(), vec!["a.md".to_string()])
+        );
+    }
+
+    /// A directory sync that fails after the rename is a write whose file
+    /// may hold its text, and does.
+    #[test]
+    fn a_reported_write_failing_at_the_sync_after_its_rename_may_have_published() {
+        let (_cfg, root, workspace) = workspace();
+        workspace.write_text("a.md", "before").unwrap();
+        let token = workspace.stat("a.md").unwrap().mtime_ns;
+        let _fault = crate::fs_ops::published_dir_sync_faults::fail_next(root.path()).unwrap();
+        let failed = workspace
+            .write_text_if_unchanged_reported("a.md", token, None, "after")
+            .unwrap_err();
+        assert!(
+            failed
+                .error
+                .to_string()
+                .contains("injected directory sync failure"),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(
+            (
+                failed.published,
+                std::fs::read_to_string(root.path().join("a.md")).unwrap()
+            ),
+            (Published::Unknown, "after".to_string())
+        );
+    }
+
+    /// A final stat that fails, after the file took its name, may follow a
+    /// published write: here another program removes the file once the
+    /// write's directory is synced, and the stat finds no file.
+    #[test]
+    fn a_reported_write_failing_at_its_final_stat_may_have_published() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        let folder = node(root.path());
+        let removed = Arc::new(AtomicBool::new(false));
+        let seen = watch({
+            let removed = Arc::clone(&removed);
+            move |op| {
+                if *op == Op::SyncDir(folder) && !removed.swap(true, Ordering::SeqCst) {
+                    std::fs::remove_file(&file)?;
+                }
+                Ok(())
+            }
+        });
+        let failed = workspace
+            .write_text_if_unchanged_reported("a.md", None, None, "mine")
+            .unwrap_err();
+        drop(seen);
+        assert!(removed.load(Ordering::SeqCst), "the removal did not run");
+        assert!(
+            matches!(failed.error, ChanError::NotFound(_)),
+            "{:?}",
+            failed.error
+        );
+        assert_eq!(failed.published, Published::Unknown);
+    }
+
+    /// The compare-and-swap's refusals, a stale time and bytes that
+    /// changed under a kept time, are write conflicts that published
+    /// nothing; a write it lets through answers the file's stat.
+    #[test]
+    fn a_reported_compare_and_swap_refusal_published_nothing() {
+        let (_cfg, root, workspace) = workspace();
+        workspace.write_text("a.md", "baseline").unwrap();
+        let stale = workspace
+            .write_text_if_unchanged_reported("a.md", Some(0), None, "mine")
+            .unwrap_err();
+        let token = workspace.stat("a.md").unwrap().mtime_ns;
+        let changed = workspace
+            .write_text_if_unchanged_reported("a.md", token, Some("not what is there"), "mine")
+            .unwrap_err();
+        for failed in [&stale, &changed] {
+            assert!(
+                matches!(failed.error, ChanError::WriteConflict { .. }),
+                "{:?}",
+                failed.error
+            );
+            assert_eq!(failed.published, Published::No);
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("a.md")).unwrap(),
+            "baseline"
+        );
+        let stat = workspace
+            .write_text_if_unchanged_reported("a.md", token, Some("baseline"), "mine")
+            .unwrap();
+        assert_eq!(
+            (
+                stat,
+                std::fs::read_to_string(root.path().join("a.md")).unwrap()
+            ),
+            (workspace.stat("a.md").unwrap(), "mine".to_string())
+        );
+    }
+
+    /// A create into folders it makes syncs, after its publication call,
+    /// the file's folder and then each folder above it up to and with the
+    /// root, nearest first.
+    #[test]
+    fn a_reported_create_syncs_the_folders_it_made_up_to_the_root() {
+        let (_cfg, root, workspace) = workspace();
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_if_unchanged_reported("a/b/c.md", None, None, "mine")
+            .unwrap();
+        let ops = seen.after_publication();
+        drop(seen);
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        let mut expected = vec![published(&b, "c.md")];
+        expected.extend(synced(&[&b, &a, root.path()]));
+        assert_eq!(ops, expected);
+    }
+
+    /// The folders a failed attempt made and never synced are synced by the
+    /// next write into them, though that write makes none.
+    #[test]
+    fn a_reported_create_syncs_the_folders_a_failed_attempt_left() {
+        let (_cfg, root, workspace) = workspace();
+        let failed = {
+            let _seen = watch(|op| match op {
+                Op::SyncFile(_) => Err(std::io::Error::other("injected temporary sync failure")),
+                _ => Ok(()),
+            });
+            workspace
+                .write_text_if_unchanged_reported("a/b/c.md", None, None, "mine")
+                .unwrap_err()
+        };
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        assert_eq!(
+            (failed.published, b.is_dir(), entries(&b)),
+            (Published::No, true, Vec::<String>::new()),
+            "{:?}",
+            failed.error
+        );
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_if_unchanged_reported("a/b/c.md", None, None, "mine")
+            .unwrap();
+        let ops = seen.after_publication();
+        drop(seen);
+        let mut expected = vec![published(&b, "c.md")];
+        expected.extend(synced(&[&b, &a, root.path()]));
+        assert_eq!(ops, expected);
+    }
+
+    /// A replacement of a file in folders another program made a moment
+    /// before syncs every folder up to the root.
+    #[test]
+    fn a_reported_replacement_syncs_every_folder_up_to_the_root() {
+        let (_cfg, root, workspace) = workspace();
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("c.md"), "theirs").unwrap();
+        let token = workspace.stat("a/b/c.md").unwrap().mtime_ns;
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_if_unchanged_reported("a/b/c.md", token, None, "mine")
+            .unwrap();
+        let ops = seen.after_publication();
+        drop(seen);
+        let mut expected = vec![published(&b, "c.md")];
+        expected.extend(synced(&[&b, &a, root.path()]));
+        assert_eq!(ops, expected);
+        assert_eq!(std::fs::read_to_string(b.join("c.md")).unwrap(), "mine");
+    }
+
+    /// A sync of a folder above the file's own that fails is a failure
+    /// after the publication: the file may hold the write, and does.
+    #[test]
+    fn a_reported_write_whose_sync_above_its_folder_fails_may_have_published() {
+        let (_cfg, root, workspace) = workspace();
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        std::fs::create_dir_all(&b).unwrap();
+        let failing = Op::SyncDir(node(&a));
+        let seen = watch(move |op| {
+            if *op == failing {
+                return Err(std::io::Error::other(
+                    "injected sync failure above the folder",
+                ));
+            }
+            Ok(())
+        });
+        let failed = workspace
+            .write_text_if_unchanged_reported("a/b/c.md", None, None, "mine")
+            .unwrap_err();
+        let ops = seen.after_publication();
+        drop(seen);
+        assert!(
+            failed
+                .error
+                .to_string()
+                .contains("injected sync failure above"),
+            "{:?}",
+            failed.error
+        );
+        let mut expected = vec![published(&b, "c.md")];
+        expected.extend(synced(&[&b, &a]));
+        assert_eq!(
+            (
+                failed.published,
+                ops,
+                std::fs::read_to_string(b.join("c.md")).unwrap()
+            ),
+            (Published::Unknown, expected, "mine".to_string())
+        );
+    }
+
+    /// A folder moved out of the root after the rename, before the climb
+    /// opens its parents: the climb reaches the top of the directory tree
+    /// without meeting the root, the write may have published, nothing
+    /// above the file's folder is synced, and the call returns.
+    #[test]
+    fn a_reported_write_whose_folder_left_the_root_syncs_nothing_above_it() {
+        let (_cfg, root, workspace) = workspace();
+        let outside = tempfile::TempDir::new().unwrap();
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        std::fs::create_dir_all(&b).unwrap();
+        let (a_node, b_node) = (node(&a), node(&b));
+        let above = [a_node, node(outside.path()), node(root.path())];
+        let moved = Arc::new(AtomicBool::new(false));
+        let (sent, received) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let (workspace, moved) = (Arc::clone(&workspace), Arc::clone(&moved));
+            let away = outside.path().join("a");
+            move || {
+                let seen = watch(move |op| {
+                    if *op == Op::SyncDir(b_node) && !moved.swap(true, Ordering::SeqCst) {
+                        std::fs::rename(&a, &away)?;
+                    }
+                    Ok(())
+                });
+                let written =
+                    workspace.write_text_if_unchanged_reported("a/b/c.md", None, None, "mine");
+                let _ = sent.send((written, seen.ops()));
+            }
+        });
+        let (written, ops) = received
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the write returned within its bound");
+        writer.join().unwrap();
+        assert!(moved.load(Ordering::SeqCst), "the folder was not moved");
+        let failed = written.unwrap_err();
+        assert_eq!(failed.published, Published::Unknown, "{:?}", failed.error);
+        assert!(
+            failed.error.to_string().contains("the workspace root"),
+            "the write failed for another reason than its climb: {:?}",
+            failed.error
+        );
+        let ops = from_publication(ops);
+        assert!(
+            matches!(ops.as_slice(), [Op::Publish { .. }, Op::SyncDir(own)] if *own == b_node),
+            "{ops:?}"
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op, Op::SyncDir(dir) if above.contains(dir))),
+            "{ops:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("a/b/c.md")).unwrap(),
+            "mine"
+        );
+    }
+
+    /// The plain conditional write syncs the file's folder alone.
+    #[test]
+    fn the_plain_conditional_write_syncs_its_folder_alone() {
+        let (_cfg, root, workspace) = workspace();
+        let b = root.path().join("a/b");
+        std::fs::create_dir_all(&b).unwrap();
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_if_unchanged("a/b/c.md", None, None, "mine")
+            .unwrap();
+        let ops = seen.after_publication();
+        drop(seen);
+        assert_eq!(ops, vec![published(&b, "c.md"), Op::SyncDir(node(&b))]);
+    }
+
+    /// A document reached through a symlinked folder under the root: the
+    /// folders synced are the ones the file really lies in.
+    #[test]
+    fn a_reported_write_through_a_symlinked_folder_syncs_the_real_folders() {
+        let (_cfg, root, workspace) = workspace();
+        let (real, sub) = (root.path().join("real"), root.path().join("real/sub"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink("real/sub", root.path().join("link")).unwrap();
+        let seen = watch(|_| Ok(()));
+        workspace
+            .write_text_if_unchanged_reported("link/c.md", None, None, "mine")
+            .unwrap();
+        let ops = seen.after_publication();
+        drop(seen);
+        let mut expected = vec![published(&sub, "c.md")];
+        expected.extend(synced(&[&sub, &real, root.path()]));
+        assert_eq!(ops, expected);
+        assert_eq!(std::fs::read_to_string(sub.join("c.md")).unwrap(), "mine");
+    }
+
+    /// The reported create stops at the hard link. With the arms forced past
+    /// the link it publishes nothing and never creates the file at its
+    /// name; forced to the link it publishes by the link. The plain write
+    /// forced past the link still copies into place.
+    #[test]
+    fn a_reported_create_never_copies_into_place() {
+        use crate::no_replace::hooks::{self, Arm, Point};
+        let (_cfg, root, workspace) = workspace();
+        let _ = hooks::file_arm();
+        {
+            let _forced = hooks::force(Arm::Copy);
+            let created = Arc::new(AtomicBool::new(false));
+            hooks::at(Point::Created, {
+                let created = Arc::clone(&created);
+                move || {
+                    created.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            });
+            let result = workspace.write_text_if_unchanged_reported("a.md", None, None, "mine");
+            assert!(
+                matches!(
+                    &result,
+                    Err(WriteFailure {
+                        error: ChanError::NoReplaceUnsupported { path },
+                        published: Published::No,
+                    }) if path == Path::new("a.md")
+                ),
+                "{result:?}"
+            );
+            assert_eq!(
+                (
+                    created.load(Ordering::SeqCst),
+                    hooks::file_arm(),
+                    entries(root.path())
+                ),
+                (false, None, Vec::<String>::new()),
+                "(an exclusive create, the arm that placed a file, the entries)"
+            );
+        }
+        {
+            let _forced = hooks::force(Arm::Link);
+            let stat = workspace
+                .write_text_if_unchanged_reported("b.md", None, None, "mine")
+                .unwrap();
+            assert_eq!(
+                (
+                    hooks::file_arm(),
+                    std::fs::read_to_string(root.path().join("b.md")).unwrap(),
+                    stat
+                ),
+                (
+                    Some(Arm::Link),
+                    "mine".to_string(),
+                    workspace.stat("b.md").unwrap()
+                )
+            );
+        }
+        {
+            let _forced = hooks::force(Arm::Copy);
+            workspace
+                .write_text_if_unchanged("c.md", None, None, "mine")
+                .unwrap();
+            assert_eq!(
+                (
+                    hooks::file_arm(),
+                    std::fs::read_to_string(root.path().join("c.md")).unwrap()
+                ),
+                (Some(Arm::Copy), "mine".to_string())
+            );
+        }
+    }
+}
+
+/// The look and its sync of what it read. The look's reads run on every
+/// platform; what needs Unix (file modes, links, FIFOs, an errno, and the
+/// sync, read at the durability seam) runs there alone.
+#[cfg(test)]
+mod look_tests {
+    use super::reported_create_tests::{entries, workspace};
+    #[cfg(unix)]
+    use super::reported_write_tests::{node, watch};
+    use super::*;
+    #[cfg(unix)]
+    use crate::fs_ops::durability_hooks::Op;
+    use crate::look_hooks;
+    use crate::LookedFile;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+
+    /// Puts a directory's mode back when it drops.
+    #[cfg(unix)]
+    struct ModeGuard(PathBuf, u32);
+
+    #[cfg(unix)]
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    fn present(look: Look) -> LookedFile {
+        match look {
+            Look::Present(looked) => looked,
+            other => panic!("not present: {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(path: &Path) -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path =
+            std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// A missing file, and a file whose folder is missing, are absent.
+    #[test]
+    fn a_look_at_a_missing_file_or_folder_is_absent() {
+        let (_cfg, _root, workspace) = workspace();
+        for rel in ["a.md", "nope/a.md"] {
+            let look = workspace.look(rel);
+            assert!(
+                matches!(look, Look::Absent(ChanError::NotFound(_))),
+                "{rel}: {look:?}"
+            );
+        }
+    }
+
+    /// A stat that answers a permission error, and a folder on the way
+    /// that cannot be opened, cannot be read: neither is absent nor no look.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_that_meets_a_permission_error_cannot_read() {
+        let (_cfg, root, workspace) = workspace();
+        let locked = root.path().join("locked");
+        std::fs::create_dir_all(locked.join("sub")).unwrap();
+        std::fs::write(locked.join("a.md"), "x").unwrap();
+        std::fs::write(locked.join("sub/a.md"), "x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = ModeGuard(locked.clone(), 0o755);
+        if std::fs::read_dir(&locked).is_ok() {
+            eprintln!("SKIPPED: this process reads a 0o000 directory");
+            return;
+        }
+        for rel in ["locked/a.md", "locked/sub/a.md"] {
+            let look = workspace.look(rel);
+            assert!(matches!(look, Look::CannotBeRead { .. }), "{rel}: {look:?}");
+        }
+    }
+
+    /// A symlink, to a file or dangling, a directory and a FIFO at the name
+    /// cannot be read, and the look at the FIFO returns at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_at_a_link_a_folder_or_a_fifo_cannot_read() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("target.md"), "x").unwrap();
+        std::os::unix::fs::symlink("target.md", root.path().join("link.md")).unwrap();
+        std::os::unix::fs::symlink("gone.md", root.path().join("dangling.md")).unwrap();
+        std::fs::create_dir(root.path().join("dir.md")).unwrap();
+        mkfifo(&root.path().join("fifo.md")).unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let looker = std::thread::spawn({
+            let workspace = Arc::clone(&workspace);
+            move || {
+                for rel in ["link.md", "dangling.md", "dir.md", "fifo.md"] {
+                    let _ = sent.send((rel, format!("{:?}", workspace.look(rel))));
+                }
+            }
+        });
+        for _ in 0..4 {
+            let (rel, look) = received
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the look returned within its bound");
+            assert!(look.starts_with("CannotBeRead"), "{rel}: {look}");
+        }
+        looker.join().unwrap();
+    }
+
+    /// A write to the file between the look's two stats, after every byte
+    /// was read, is no look. The write waits for the file system's clock to
+    /// pass the file's times, so it moves them however coarse that clock.
+    #[test]
+    fn a_look_whose_file_is_written_between_its_stats_is_no_look() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        std::fs::write(&file, "before").unwrap();
+        let wrote = Arc::new(AtomicBool::new(false));
+        let _hook = look_hooks::before_second_stat(&workspace.root().join("a.md"), {
+            let wrote = Arc::clone(&wrote);
+            move || {
+                use std::io::Write as _;
+                wait_until_writes_are_stamped_after(&file);
+                let mut same_length = std::fs::OpenOptions::new().write(true).open(&file)?;
+                same_length.write_all(b"BEFORE")?;
+                wrote.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+        let look = workspace.look("a.md");
+        assert!(wrote.load(Ordering::SeqCst), "the write did not run");
+        assert!(matches!(look, Look::NoLook(_)), "{look:?}");
+    }
+
+    /// A write of the same length between the look's two stats, after every
+    /// byte was read, with the file's modification time put back, is no
+    /// look: the change time the look compares is the one taken before its
+    /// first byte was read, on every platform. The write waits for the file
+    /// system's clock to pass the file's times, so it moves the change time
+    /// however coarse that clock.
+    #[test]
+    fn a_look_whose_file_is_rewritten_with_its_time_put_back_is_no_look() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        std::fs::write(&file, "before").unwrap();
+        let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let wrote = Arc::new(AtomicBool::new(false));
+        let _hook = look_hooks::before_second_stat(&workspace.root().join("a.md"), {
+            let (file, wrote) = (file.clone(), Arc::clone(&wrote));
+            move || {
+                use std::io::Write as _;
+                wait_until_writes_are_stamped_after(&file);
+                let mut same_length = std::fs::OpenOptions::new().write(true).open(&file)?;
+                same_length.write_all(b"BEFORE")?;
+                same_length.set_modified(modified)?;
+                wrote.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        });
+
+        let look = workspace.look("a.md");
+
+        assert!(wrote.load(Ordering::SeqCst), "the write did not run");
+        let now = std::fs::metadata(&file).unwrap();
+        assert_eq!(
+            (now.len(), now.modified().unwrap()),
+            (6, modified),
+            "the length and the modification time are put back"
+        );
+        assert!(matches!(look, Look::NoLook(_)), "{look:?}");
+    }
+
+    /// Once the wait for the file system's clock returns, a file written is
+    /// stamped later than the target, in its modification time and, where
+    /// the standard library reads one, its change time, and no probe is
+    /// left: for a target just written, one whose modification time is set
+    /// back, and one whose modification time is ahead of the clock, as a
+    /// clock that ticks coarser than the test leaves a file it just stamped.
+    #[test]
+    fn a_file_written_once_the_clock_wait_returns_is_stamped_later_than_its_target() {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let root = tempfile::tempdir().unwrap();
+        let (target, written) = (root.path().join("a.md"), root.path().join("b.md"));
+        for case in ["just written", "set back", "ahead of the clock"] {
+            std::fs::write(&target, "before").unwrap();
+            let set = match case {
+                "set back" => Some(UNIX_EPOCH + Duration::from_secs(946_684_800)),
+                "ahead of the clock" => Some(SystemTime::now() + Duration::from_millis(200)),
+                _ => None,
+            };
+            if let Some(set) = set {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&target)
+                    .unwrap()
+                    .set_modified(set)
+                    .unwrap();
+            }
+            let before = std::fs::metadata(&target).unwrap();
+
+            wait_until_writes_are_stamped_after(&target);
+            std::fs::write(&written, "after").unwrap();
+
+            let after = std::fs::metadata(&written).unwrap();
+            let (now, then) = (after.modified().unwrap(), before.modified().unwrap());
+            assert!(
+                now > then,
+                "{case}: modified at {now:?}, not after {then:?}"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let changed = |meta: &std::fs::Metadata| (meta.ctime(), meta.ctime_nsec());
+                let (now, then) = (changed(&after), changed(&before));
+                assert!(now > then, "{case}: changed at {now:?}, not after {then:?}");
+            }
+            assert_eq!(
+                entries(root.path()),
+                ["a.md", "b.md"],
+                "{case}: the probe is removed"
+            );
+            std::fs::remove_file(&written).unwrap();
+        }
+    }
+
+    /// A stat of the look's handle that fails with a transport errno is no
+    /// look.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_whose_stat_meets_a_transport_failure_is_no_look() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("a.md"), "x").unwrap();
+        let failed = Arc::new(AtomicBool::new(false));
+        let _hook = look_hooks::before_first_stat(&workspace.root().join("a.md"), {
+            let failed = Arc::clone(&failed);
+            move || {
+                failed.store(true, Ordering::SeqCst);
+                Err(std::io::Error::from_raw_os_error(libc::ESTALE))
+            }
+        });
+        let look = workspace.look("a.md");
+        assert!(
+            failed.load(Ordering::SeqCst),
+            "the failure was not injected"
+        );
+        assert!(matches!(look, Look::NoLook(_)), "{look:?}");
+    }
+
+    /// Under a transfer ceiling of 1024 bytes, a text of 3 MiB, over the
+    /// text write limit, that a write rewrote at its size is looked at whole
+    /// and its look is synced: the ceiling bounds transfers, not a look. An
+    /// upload over the ceiling is still refused.
+    #[test]
+    fn a_look_reads_a_text_over_the_transfer_ceiling() {
+        let (_cfg, root, workspace) = super::tests::fixture_with_transfer_cap(1024);
+        let size = 3 * 1024 * 1024;
+        assert!(size > TEXT_WRITE_LIMIT as usize);
+        std::fs::write(root.path().join("big.md"), "a".repeat(size)).unwrap();
+        let rewritten = "b".repeat(size);
+        workspace.write_text("big.md", &rewritten).unwrap();
+
+        let looked = present(workspace.look("big.md"));
+
+        assert_eq!(looked.bytes(), rewritten.as_bytes());
+        looked.sync_as_read().unwrap();
+        let refused = workspace
+            .write_bytes("upload.bin", &[0u8; 2048])
+            .unwrap_err();
+        assert!(
+            matches!(refused, ChanError::WriteTooLarge { limit: 1024, .. }),
+            "{refused:?}"
+        );
+    }
+
+    /// A present file answers its raw bytes, their SHA-256 and its stat,
+    /// bytes that are not UTF-8 included.
+    #[test]
+    fn a_look_at_a_file_reads_it_whole() {
+        use sha2::{Digest, Sha256};
+        let (_cfg, root, workspace) = workspace();
+        let cases: [(&str, &[u8]); 2] =
+            [("a.md", b"hello\r\nworld"), ("raw.md", &[0xff, 0xfe, b'a'])];
+        for (rel, bytes) in cases {
+            std::fs::write(root.path().join(rel), bytes).unwrap();
+            let looked = present(workspace.look(rel));
+            let sha256: [u8; 32] = Sha256::digest(bytes).into();
+            assert_eq!(
+                (looked.bytes(), looked.sha256(), looked.stat()),
+                (bytes, sha256, &workspace.stat(rel).unwrap()),
+                "{rel}"
+            );
+        }
+    }
+
+    /// Syncing what was read syncs the file through its handle, then its
+    /// folder, then each folder up to the root.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_syncs_the_file_then_each_folder_up_to_the_root() {
+        let (_cfg, root, workspace) = workspace();
+        let (a, b) = (root.path().join("a"), root.path().join("a/b"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(b.join("c.md"), "mine").unwrap();
+        let looked = present(workspace.look("a/b/c.md"));
+        let seen = watch(|_| Ok(()));
+        looked.sync_as_read().unwrap();
+        let ops = seen.ops();
+        drop(seen);
+        assert_eq!(
+            ops,
+            vec![
+                Op::SyncFile(node(&b.join("c.md"))),
+                Op::SyncDir(node(&b)),
+                Op::SyncDir(node(&a)),
+                Op::SyncDir(node(root.path())),
+            ]
+        );
+    }
+
+    /// Another file renamed over the name after the look: the sync fails,
+    /// and the file it synced is the one that was read.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_fails_once_another_file_has_its_name() {
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        std::fs::write(&file, "mine").unwrap();
+        let looked = present(workspace.look("a.md"));
+        let read = node(&file);
+        std::fs::write(root.path().join("theirs"), "theirs").unwrap();
+        std::fs::rename(root.path().join("theirs"), &file).unwrap();
+        let seen = watch(|_| Ok(()));
+        let synced = looked.sync_as_read();
+        let files: Vec<Op> = seen
+            .ops()
+            .into_iter()
+            .filter(|op| matches!(op, Op::SyncFile(_)))
+            .collect();
+        drop(seen);
+        assert!(synced.is_err(), "{synced:?}");
+        assert_eq!(files, vec![Op::SyncFile(read)]);
+    }
+
+    /// The file written in place after the look: the sync fails.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_fails_once_the_file_was_written() {
+        use std::io::Write as _;
+        let (_cfg, root, workspace) = workspace();
+        let file = root.path().join("a.md");
+        std::fs::write(&file, "mine").unwrap();
+        let looked = present(workspace.look("a.md"));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b" and more")
+            .unwrap();
+        let synced = looked.sync_as_read();
+        assert!(
+            matches!(&synced, Err(error) if error.to_string().contains("written since it was read")),
+            "{synced:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_no_longer_named(synced: &Result<()>, case: &str) {
+        assert!(
+            matches!(synced, Err(error) if error.to_string().contains("no longer names the file")),
+            "{case}: {synced:?}"
+        );
+    }
+
+    /// The look's folder moved to another name under the root after the
+    /// look, and a new folder holding a new file made at its path: the sync
+    /// fails, since the path no longer names the file that was read.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_fails_once_its_folder_is_replaced_at_its_path() {
+        let (_cfg, root, workspace) = workspace();
+        let a = root.path().join("a");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(a.join("doc.md"), "mine").unwrap();
+        let looked = present(workspace.look("a/doc.md"));
+        std::fs::rename(&a, root.path().join("old")).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(a.join("doc.md"), "theirs").unwrap();
+
+        let synced = looked.sync_as_read();
+
+        assert_no_longer_named(&synced, "the folder");
+    }
+
+    /// A folder two levels above the file replaced at its path after the
+    /// look, by a new folder holding a new folder and file, or by a new
+    /// folder into which the folder that was read is moved whole: the sync
+    /// fails either way.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_fails_once_a_folder_above_is_replaced_at_its_path() {
+        for moved_back in [false, true] {
+            let case = format!("the folder read moved into the new one: {moved_back}");
+            let (_cfg, root, workspace) = workspace();
+            let (a, old) = (root.path().join("a"), root.path().join("old"));
+            std::fs::create_dir_all(a.join("b")).unwrap();
+            std::fs::write(a.join("b/doc.md"), "mine").unwrap();
+            let looked = present(workspace.look("a/b/doc.md"));
+            std::fs::rename(&a, &old).unwrap();
+            std::fs::create_dir(&a).unwrap();
+            if moved_back {
+                std::fs::rename(old.join("b"), a.join("b")).unwrap();
+            } else {
+                std::fs::create_dir(a.join("b")).unwrap();
+                std::fs::write(a.join("b/doc.md"), "theirs").unwrap();
+            }
+
+            let synced = looked.sync_as_read();
+
+            assert_no_longer_named(&synced, &case);
+        }
+    }
+
+    /// The workspace's root moved away after the look and a new directory
+    /// holding a new file made at its path: the sync fails.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_fails_once_the_root_is_replaced_at_its_path() {
+        let (_cfg, root, workspace) = workspace();
+        std::fs::write(root.path().join("doc.md"), "mine").unwrap();
+        let looked = present(workspace.look("doc.md"));
+        let moved = tempfile::TempDir::new().unwrap();
+        let away = moved.path().join("root");
+        std::fs::rename(root.path(), &away).unwrap();
+        std::fs::create_dir(root.path()).unwrap();
+        std::fs::write(root.path().join("doc.md"), "theirs").unwrap();
+
+        let synced = looked.sync_as_read();
+
+        assert_no_longer_named(&synced, "the root");
+    }
+
+    /// A file looked at through a symlinked folder under the root, nothing
+    /// changed since: its sync succeeds, and the folders synced are the
+    /// ones the file really lies in, up to the root.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_through_a_linked_folder_syncs_the_real_folders() {
+        let (_cfg, root, workspace) = workspace();
+        let (real, sub) = (root.path().join("real"), root.path().join("real/sub"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("doc.md"), "mine").unwrap();
+        std::os::unix::fs::symlink("real/sub", root.path().join("link")).unwrap();
+        let looked = present(workspace.look("link/doc.md"));
+        let seen = watch(|_| Ok(()));
+
+        let synced = looked.sync_as_read();
+
+        let ops = seen.ops();
+        drop(seen);
+        assert!(synced.is_ok(), "{synced:?}");
+        assert_eq!(
+            ops,
+            vec![
+                Op::SyncFile(node(&sub.join("doc.md"))),
+                Op::SyncDir(node(&sub)),
+                Op::SyncDir(node(&real)),
+                Op::SyncDir(node(root.path())),
+            ]
+        );
+    }
+
+    /// The link the look went through pointed at another folder, holding a
+    /// file of the same name, after the look: the sync fails.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_fails_once_its_link_leads_to_another_folder() {
+        let (_cfg, root, workspace) = workspace();
+        let (sub, other) = (root.path().join("real/sub"), root.path().join("other"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(sub.join("doc.md"), "mine").unwrap();
+        std::fs::write(other.join("doc.md"), "theirs").unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink("real/sub", &link).unwrap();
+        let looked = present(workspace.look("link/doc.md"));
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("other", &link).unwrap();
+
+        let synced = looked.sync_as_read();
+
+        assert_no_longer_named(&synced, "the link repointed");
+    }
+
+    /// The folder a link leads to replaced at its own path after the look,
+    /// by a new folder holding a new file: the sync through the link fails.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_fails_once_its_linked_folders_target_is_replaced_at_its_path() {
+        let (_cfg, root, workspace) = workspace();
+        let sub = root.path().join("real/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("doc.md"), "mine").unwrap();
+        std::os::unix::fs::symlink("real/sub", root.path().join("link")).unwrap();
+        let looked = present(workspace.look("link/doc.md"));
+        std::fs::rename(&sub, root.path().join("real/old")).unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("doc.md"), "theirs").unwrap();
+
+        let synced = looked.sync_as_read();
+
+        assert_no_longer_named(&synced, "the link's target replaced");
+    }
+
+    /// A workspace whose registered root path runs through a link, its
+    /// parent moved away and linked back after the registration: a look
+    /// under it syncs.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_under_a_root_registered_through_a_link_succeeds() {
+        let cfg = tempfile::TempDir::new().unwrap();
+        let holder = tempfile::TempDir::new().unwrap();
+        let library = crate::Library::open_at(cfg.path().join("config.toml")).unwrap();
+        let parent = holder.path().join("parent");
+        std::fs::create_dir_all(parent.join("ws")).unwrap();
+        let row = library.register_workspace(&parent.join("ws")).unwrap();
+        let moved = holder.path().join("moved");
+        std::fs::rename(&parent, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &parent).unwrap();
+        let workspace = library.open_workspace(&parent.join("ws")).unwrap();
+        assert_eq!(workspace.root(), row.root_path.as_path());
+        assert_ne!(
+            std::fs::canonicalize(workspace.root()).unwrap(),
+            workspace.root(),
+            "the registered root runs through a link"
+        );
+        std::fs::write(moved.join("ws/doc.md"), "mine").unwrap();
+        let looked = present(workspace.look("doc.md"));
+
+        let synced = looked.sync_as_read();
+
+        assert!(synced.is_ok(), "{synced:?}");
+    }
+
+    /// A folder of the climb whose sync fails: the sync of what was read
+    /// fails.
+    #[cfg(unix)]
+    #[test]
+    fn syncing_what_was_read_fails_when_a_folder_above_fails_to_sync() {
+        let (_cfg, root, workspace) = workspace();
+        let a = root.path().join("a");
+        std::fs::create_dir_all(a.join("b")).unwrap();
+        std::fs::write(a.join("b/c.md"), "mine").unwrap();
+        let looked = present(workspace.look("a/b/c.md"));
+        let failing = Op::SyncDir(node(&a));
+        let seen = watch(move |op| {
+            if *op == failing {
+                return Err(std::io::Error::other(
+                    "injected sync failure above the folder",
+                ));
+            }
+            Ok(())
+        });
+        let synced = looked.sync_as_read();
+        drop(seen);
+        assert!(
+            matches!(&synced, Err(error) if error.to_string().contains("injected sync failure above")),
+            "{synced:?}"
         );
     }
 }

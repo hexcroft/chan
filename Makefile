@@ -89,8 +89,11 @@ CHAN_SERVER_WINDOWS_TESTS := \
 
 # The chan-workspace tests that drive native rename races, file identity
 # and the judged replace, a promotion's rollback, model cache publication
-# and recovery, the open-reader replacement and published attributes, and
-# model download TLS and proxy handling.
+# and recovery, the open-reader replacement and published attributes,
+# model download TLS and proxy handling, and the sidecar store's durable
+# operations (creation, append, removal, the verified copy and its names,
+# a record's publication and the wipe guard), and the change time a look
+# and a chunked read query.
 CHAN_WORKSPACE_WINDOWS_TESTS := \
 	no_replace::tests::the_native_arm_refuses_an_existing_file_or_empty_directory \
 	no_replace::tests::the_native_arm_keeps_a_file_that_lands_at_the_destination_first \
@@ -161,7 +164,46 @@ CHAN_WORKSPACE_WINDOWS_TESTS := \
 	index::embeddings::download::tls_tests::unusable_proxy_takes_precedence_over_certificate_error \
 	fs_ops::tests::atomic_write_replaces_a_file_open_by_another_handle \
 	fs_ops::tests::atomic_write_failure_leaves_no_temporaries \
-	workspace::tests::write_bytes_replaces_a_file_open_by_another_handle
+	workspace::tests::write_bytes_replaces_a_file_open_by_another_handle \
+	sidecar_store::tests::a_strict_read_answers_absent_bytes_or_over_the_bound \
+	sidecar_store::tests::a_first_creation_syncs_each_directory_it_made_then_the_file_then_its_directory \
+	sidecar_store::tests::a_creation_under_anchored_directories_syncs_only_its_files_directory \
+	sidecar_store::tests::a_creation_that_fails_before_its_create_is_not_done_and_leaves_nothing \
+	sidecar_store::tests::a_creation_that_fails_after_its_create_is_unknown \
+	sidecar_store::tests::an_append_is_not_done_before_its_write_and_unknown_after_it \
+	sidecar_store::tests::an_append_after_an_unknown_one_writes_nothing \
+	sidecar_store::tests::the_handle_counts_every_byte_it_wrote \
+	sidecar_store::tests::removing_an_absent_name_syncs_its_directory_and_is_done \
+	sidecar_store::tests::a_removal_under_an_absent_parent_syncs_the_deepest_directory_that_exists \
+	sidecar_store::tests::a_removal_is_not_done_when_its_unlink_fails_and_unknown_when_its_sync_does \
+	sidecar_store::tests::a_copy_aside_anchors_its_directories_then_creates_syncs_and_reads_back \
+	sidecar_store::tests::a_copy_of_a_record_written_during_it_is_not_done \
+	sidecar_store::tests::a_copy_skips_a_found_file_of_its_bytes_and_answers_its_own \
+	sidecar_store::tests::a_copy_that_fails_after_its_create_removes_the_file_it_made \
+	sidecar_store::tests::a_copy_aside_answers_only_a_copy_this_store_made_that_is_still_there \
+	sidecar_store::tests::a_first_record_publication_anchors_every_directory_before_its_temporary_exists \
+	sidecar_store::tests::a_record_publication_that_fails_before_its_rename_is_not_done_and_keeps_the_old_record \
+	sidecar_store::tests::the_guard_holds_back_a_damaged_journal_alone_and_names_it_once \
+	sidecar_store::tests::a_directory_left_at_a_journals_name_holds_nothing_back \
+	sidecar_store::tests::records_named_with_the_writers_prefix_are_listed_and_hold_a_wipe_back \
+	fs_ops::atomic_write_temp::tests::made_names_have_the_writers_shape_and_no_record_name_does \
+	workspace::reported_create_tests::a_reported_create_refused_as_taken_published_nothing \
+	workspace::look_tests::a_look_at_a_missing_file_or_folder_is_absent \
+	workspace::look_tests::a_look_at_a_file_reads_it_whole \
+	workspace::look_tests::a_look_whose_file_is_written_between_its_stats_is_no_look \
+	workspace::look_tests::a_look_whose_file_is_rewritten_with_its_time_put_back_is_no_look \
+	workspace::look_tests::a_file_written_once_the_clock_wait_returns_is_stamped_later_than_its_target \
+	workspace::look_tests::a_look_reads_a_text_over_the_transfer_ceiling \
+	sidecar_store::tests::a_name_too_long_for_the_file_system_holds_no_file \
+	sidecar_store::tests::a_copy_whose_numbered_leaf_is_too_long_takes_the_numbered_kind_directory \
+	sidecar_store::tests::a_copy_whose_numbered_leaf_fits_takes_it \
+	sidecar_store::tests::a_copys_numbered_kind_directory_already_taken_goes_on_to_the_next_number \
+	sidecar_store::tests::copies_in_a_numbered_kind_directory_hold_a_wipe_back_and_name_their_document_once \
+	sidecar_store::tests::a_numbered_kind_directory_is_read_only_as_a_copy_spells_it \
+	rooted_fs::change_time_query_tests::a_look_whose_change_time_query_fails_cannot_be_read \
+	rooted_fs::change_time_query_tests::a_look_whose_change_time_moved_between_queries_that_succeed_is_no_look \
+	rooted_fs::change_time_query_tests::a_chunked_read_whose_change_time_query_fails_fails \
+	rooted_fs::change_time_query_tests::a_chunked_read_whose_change_time_moved_between_queries_that_succeed_fails
 
 # Linux chan-desktop build (AppImage/.deb) runs inside an sdme container so a
 # macOS workstation can produce Linux bundles. DISTRO selects the rootfs +

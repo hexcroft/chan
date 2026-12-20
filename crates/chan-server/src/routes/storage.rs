@@ -1077,7 +1077,16 @@ mod tests {
             "dirty content"
         );
         assert!(matches!(
-            doc.push(1, None, Vec::new()),
+            doc.push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                1,
+                None,
+                Vec::new()
+            )
+            .await,
             Err(crate::doc_sessions::PushError::Closed)
         ));
         assert!(std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
@@ -2445,14 +2454,20 @@ mod tests {
             tokio::spawn(async move { reset(&state, ResetModeView::Everything).await })
         };
         at_close.await.unwrap();
-        let pushed = doc.push(
-            0,
-            None,
-            vec![crate::doc_sessions::changes::UpdateJson {
-                client_id: "c1".into(),
-                changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
-            }],
-        );
+        let pushed = doc
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                0,
+                None,
+                vec![crate::doc_sessions::changes::UpdateJson {
+                    client_id: "c1".into(),
+                    changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
+                }],
+            )
+            .await;
         let drawn = canvas.push(
             vec![serde_json::json!({
                 "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
@@ -2573,14 +2588,20 @@ mod tests {
             tokio::spawn(async move { reset(&state, ResetModeView::Workspace).await })
         };
         at_close.await.unwrap();
-        let pushed = doc.push(
-            0,
-            None,
-            vec![crate::doc_sessions::changes::UpdateJson {
-                client_id: "c1".into(),
-                changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
-            }],
-        );
+        let pushed = doc
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                0,
+                None,
+                vec![crate::doc_sessions::changes::UpdateJson {
+                    client_id: "c1".into(),
+                    changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
+                }],
+            )
+            .await;
         let drawn = canvas.push(
             vec![serde_json::json!({
                 "id": "x", "type": "rectangle", "version": 1, "versionNonce": 1,
@@ -2606,7 +2627,8 @@ mod tests {
     /// A workspace-mode reset closes every session, and keeps open one whose
     /// text reached neither its file nor its record (a read-only folder and a
     /// read-only record directory): that session stays in its registry with
-    /// its text, hears no `closed`, and takes the next edit.
+    /// its text, hears no `closed`, and stays open to the next edit, which
+    /// the read-only record directory refuses as not recorded.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_workspace_reset_keeps_a_session_whose_text_reached_neither_its_file_nor_its_record()
@@ -2626,7 +2648,7 @@ mod tests {
             client_id: "c1".into(),
             changes: serde_json::from_value(serde_json::json!([at, [0, text]])).unwrap(),
         };
-        doc.push(0, None, vec![update(3, "Y")]).unwrap();
+        doc.session().apply_replace("c1", "oneY").unwrap();
         let records = workspace.paths().editor_sessions.join("v1/documents");
         std::fs::create_dir_all(&records).unwrap();
         drop(workspace);
@@ -2646,7 +2668,17 @@ mod tests {
         let closed = std::iter::from_fn(|| frames.try_recv().ok()).any(|frame| {
             serde_json::from_str::<serde_json::Value>(&frame).unwrap()["type"] == "closed"
         });
-        let pushed = doc.push(1, None, vec![update(4, "Z")]);
+        let pushed = doc
+            .push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
+                1,
+                None,
+                vec![update(4, "Z")],
+            )
+            .await;
         mode(&root, 0o755);
         mode(&records, 0o755);
         if privileged {
@@ -2654,10 +2686,93 @@ mod tests {
             return;
         }
         assert_eq!(
-            (kept.as_deref(), closed, pushed.is_ok()),
+            (
+                kept.as_deref(),
+                closed,
+                matches!(pushed, Err(crate::doc_sessions::PushError::NotRecorded))
+            ),
             (Some("oneY"), false, true),
-            "(the kept text, closed, the next edit taken) after {status}: {body}"
+            "(the kept text, closed, the next edit refused not-recorded by the read-only \
+             store) after {status}: {body}"
         );
+    }
+
+    /// Reset ops that leave files in the recovery store after the reset's
+    /// scan and before its wipe, as another process's writes meanwhile
+    /// would: each a store-relative name and its bytes.
+    struct BesideLateFiles(Vec<(&'static str, Vec<u8>)>);
+
+    impl ResetWorkspaceOps for BesideLateFiles {
+        fn reset_workspace(
+            &self,
+            state: &AppState,
+            mode: ResetMode,
+        ) -> chan_workspace::Result<ResetReport> {
+            let store = state
+                .library
+                .workspace_paths_for(&state.workspace_root)
+                .unwrap()
+                .editor_sessions;
+            for (name, bytes) in &self.0 {
+                let at = store.join(name);
+                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+                std::fs::write(&at, bytes).unwrap();
+            }
+            state.library.reset_workspace(&state.workspace_root, mode)
+        }
+
+        fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
+            state.library.open_workspace(&state.workspace_root)
+        }
+    }
+
+    /// The bytes of a dirty record of the document at `path`, holding text
+    /// its file lacks.
+    fn late_record(path: &str) -> Vec<u8> {
+        use crate::doc_sessions::recovery::{
+            RecoveryAuthority, RecoveryBaseline, RecoveryKind, RecoveryRecord, RecoveryState,
+        };
+        let record = RecoveryRecord::new(
+            RecoveryKind::Document,
+            path.into(),
+            RecoveryAuthority {
+                content: "late text".into(),
+                version: 1,
+                write_budget: 1024,
+                flushed_mtime_ns: None,
+            },
+            RecoveryBaseline {
+                content: String::new(),
+                content_hash: crate::disk_echo::content_hash(""),
+                mtime_ns: None,
+                authority_version: 0,
+            },
+            RecoveryState::Dirty,
+        );
+        serde_json::to_vec(&record).unwrap()
+    }
+
+    /// An Everything reset of `state` whose guard at the wipe refuses over
+    /// `files`, left in the store after its scan: the refusal, its status
+    /// and its body.
+    async fn reset_refused_at_its_wipe_over(
+        state: &Arc<AppState>,
+        files: Vec<(&'static str, Vec<u8>)>,
+    ) -> (ResetError, StatusCode, serde_json::Value) {
+        let refused = perform_reset_with(
+            state,
+            ResetMode::Everything,
+            Arc::new(BesideLateFiles(files)),
+        )
+        .await;
+        let error = refused.expect_err("the guard at the wipe refuses over the late files");
+        let response = err_from_reset(&error);
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        (error, status, body)
     }
 
     /// A reset whose guard at the wipe refuses over a record that reached
@@ -2666,60 +2781,13 @@ mod tests {
     /// where the text is now.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reset_refused_at_its_wipe_names_the_draft_its_reopen_made() {
-        struct BesideALateRecord;
-        impl ResetWorkspaceOps for BesideALateRecord {
-            fn reset_workspace(
-                &self,
-                state: &AppState,
-                mode: ResetMode,
-            ) -> chan_workspace::Result<ResetReport> {
-                use crate::doc_sessions::recovery::{
-                    RecoveryAuthority, RecoveryBaseline, RecoveryKind, RecoveryRecord,
-                    RecoveryState,
-                };
-                let store = state
-                    .library
-                    .workspace_paths_for(&state.workspace_root)
-                    .unwrap()
-                    .editor_sessions;
-                let record = RecoveryRecord::new(
-                    RecoveryKind::Document,
-                    "gone.md".into(),
-                    RecoveryAuthority {
-                        content: "late text".into(),
-                        version: 1,
-                        write_budget: 1024,
-                        flushed_mtime_ns: None,
-                    },
-                    RecoveryBaseline {
-                        content: String::new(),
-                        content_hash: crate::disk_echo::content_hash(""),
-                        mtime_ns: None,
-                        authority_version: 0,
-                    },
-                    RecoveryState::Dirty,
-                );
-                let at = store.join("v1/documents/gone.md.json");
-                std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-                std::fs::write(&at, serde_json::to_vec(&record).unwrap()).unwrap();
-                state.library.reset_workspace(&state.workspace_root, mode)
-            }
-
-            fn open_workspace(&self, state: &AppState) -> chan_workspace::Result<Arc<Workspace>> {
-                state.library.open_workspace(&state.workspace_root)
-            }
-        }
         let test = reset_test_state();
         let state = test.state.clone();
-        let refused =
-            perform_reset_with(&state, ResetMode::Everything, Arc::new(BesideALateRecord)).await;
-        let error = refused.expect_err("the guard at the wipe refuses over the late record");
-        let response = err_from_reset(&error);
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        let (_, status, body) = reset_refused_at_its_wipe_over(
+            &state,
+            vec![("v1/documents/gone.md.json", late_record("gone.md"))],
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(
             body["drafts"],
@@ -2734,6 +2802,73 @@ mod tests {
         );
     }
 
+    /// A reset refused at its wipe over a document's files names the
+    /// document once, in its `paths` and in the guard's words, whether the
+    /// store holds its record and its journal or only a journal set aside,
+    /// and its words list the file set aside to remove, by its full path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reset_refused_at_its_wipe_names_a_document_once_whatever_files_of_it_are_held() {
+        let journal = chan_workspace::journal_frames::MAGIC.to_vec();
+        let cases = [
+            (
+                "a live pair",
+                vec![
+                    ("v1/documents/gone.md.json", late_record("gone.md")),
+                    ("v1/documents/gone.md.journal", journal.clone()),
+                ],
+            ),
+            (
+                "a journal set aside alone",
+                vec![("unusable/documents/gone.md.journal", journal)],
+            ),
+        ];
+        for (case, files) in cases {
+            let test = reset_test_state();
+            let state = test.state.clone();
+            let store = state
+                .library
+                .workspace_paths_for(&state.workspace_root)
+                .unwrap()
+                .editor_sessions;
+            let mut names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+            names.sort_unstable();
+            let aside: Vec<String> = names
+                .iter()
+                .filter(|name| name.starts_with("unusable/"))
+                .map(|name| store.join(name).display().to_string())
+                .collect();
+            let (error, status, body) = reset_refused_at_its_wipe_over(&state, files).await;
+            let ResetError::Held(guard, _) = &error else {
+                panic!("{case}: the reset was not refused by the guard: {body}");
+            };
+            let guard = guard.to_string();
+            let sentence = body["error"].as_str().unwrap_or_default();
+            assert_eq!(
+                (
+                    status,
+                    body["paths"].clone(),
+                    body["records"].clone(),
+                    guard.matches("gone.md").count(),
+                ),
+                (
+                    StatusCode::CONFLICT,
+                    serde_json::json!(["gone.md"]),
+                    serde_json::json!(names),
+                    1,
+                ),
+                "{case}: (the status, the paths, the records, how often the guard's words name \
+                 the document): {body}"
+            );
+            assert!(
+                sentence.contains(&guard)
+                    && aside
+                        .iter()
+                        .all(|file| sentence.matches(file.as_str()).count() == 1),
+                "{case}: the words do not carry the guard's or list {aside:?}: {sentence}"
+            );
+        }
+    }
+
     /// Leave `changes` to `path` confirmed and recorded but not written, as a
     /// process that ended before its flush leaves them: a record no session
     /// of `state` holds.
@@ -2746,6 +2881,7 @@ mod tests {
             .unwrap();
         let _frames = page.take_frames();
         page.push(
+            Ok(&workspace),
             0,
             None,
             vec![crate::doc_sessions::changes::UpdateJson {
@@ -2753,6 +2889,7 @@ mod tests {
                 changes: serde_json::from_value(changes).unwrap(),
             }],
         )
+        .await
         .unwrap();
         before
             .flush_pass(&workspace, &crate::self_writes::SelfWrites::new())
@@ -2788,6 +2925,41 @@ mod tests {
         let (status, body) = reset(&state, ResetModeView::Everything).await;
         assert_ne!(body["code"], "unsaved_documents", "{status}: {body}");
         assert_eq!(std::fs::read_to_string(file).unwrap(), "helloY");
+    }
+
+    /// A record whose path is marked in its store, as a push's step refused
+    /// once its I/O began marks it, is not loaded by an Everything reset:
+    /// none of its text is written to the file, and the reset refuses,
+    /// naming the path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_everything_reset_refuses_over_a_marked_path_and_writes_none_of_it() {
+        let test = reset_test_state();
+        let state = test.state.clone();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "hello").unwrap();
+        leave_dirty_record(&state, "a.md", serde_json::json!([5, [0, "Y"]])).await;
+        drop(crate::doc_sessions::recovery::ArmedMark::arm(
+            &workspace, "a.md",
+        ));
+        drop(workspace);
+        let file = state.workspace_root.join("a.md");
+
+        let (status, body) = reset(&state, ResetModeView::Everything).await;
+        assert_eq!(
+            (
+                status,
+                body["code"].clone(),
+                body["paths"].clone(),
+                std::fs::read_to_string(file).unwrap()
+            ),
+            (
+                StatusCode::CONFLICT,
+                serde_json::json!("unsaved_documents"),
+                serde_json::json!(["a.md"]),
+                "hello".to_string()
+            ),
+            "{body}"
+        );
     }
 
     /// A record whose file the reset cannot look at (behind a directory it
@@ -3439,10 +3611,14 @@ mod tests {
             .unwrap();
         let _frames = doc.take_frames();
         drop(workspace);
-        let push = |doc: &crate::doc_sessions::DocAttachHandle| {
+        let push = async |doc: &crate::doc_sessions::DocAttachHandle| {
             let view = doc.session().http_read_view();
             let end = view.content.encode_utf16().count();
             doc.push(
+                match state.try_workspace() {
+                    Ok(ref workspace) => Ok(workspace),
+                    Err(e) => Err(e),
+                },
                 view.authority_version,
                 None,
                 vec![crate::doc_sessions::changes::UpdateJson {
@@ -3450,8 +3626,9 @@ mod tests {
                     changes: serde_json::from_value(serde_json::json!([end, [0, "!"]])).unwrap(),
                 }],
             )
+            .await
         };
-        let refused = |pushed: Result<(), crate::doc_sessions::PushError>, when: &str| {
+        let refused = |pushed: Result<u64, crate::doc_sessions::PushError>, when: &str| {
             assert!(
                 matches!(pushed, Err(crate::doc_sessions::PushError::Resetting)),
                 "a push {when} answered {pushed:?}"
@@ -3461,23 +3638,38 @@ mod tests {
         let first = removal_hold(&state).await;
         let second = removal_hold(&state).await;
         drop(first);
-        refused(push(&doc), "after one of two removals' holds ended");
+        refused(push(&doc).await, "after one of two removals' holds ended");
         drop(second);
-        assert!(push(&doc).is_ok(), "a push with no holder left was refused");
+        assert!(
+            push(&doc).await.is_ok(),
+            "a push with no holder left was refused"
+        );
 
         let hold = removal_hold(&state).await;
         let reset = EditorFreeze::new(&state);
         drop(hold);
-        refused(push(&doc), "after a removal's hold ended inside a reset");
+        refused(
+            push(&doc).await,
+            "after a removal's hold ended inside a reset",
+        );
         drop(reset);
-        assert!(push(&doc).is_ok(), "a push with no holder left was refused");
+        assert!(
+            push(&doc).await.is_ok(),
+            "a push with no holder left was refused"
+        );
 
         let reset = EditorFreeze::new(&state);
         let hold = removal_hold(&state).await;
         drop(reset);
-        refused(push(&doc), "after a reset ended inside a removal's hold");
+        refused(
+            push(&doc).await,
+            "after a reset ended inside a removal's hold",
+        );
         drop(hold);
-        assert!(push(&doc).is_ok(), "a push with no holder left was refused");
+        assert!(
+            push(&doc).await.is_ok(),
+            "a push with no holder left was refused"
+        );
     }
 
     /// An Everything reset wipes the drafts, which hold text that exists
@@ -3608,6 +3800,7 @@ mod tests {
             .unwrap();
         let _ = canvas.take_frames();
         doc.push(
+            Ok(&workspace),
             0,
             None,
             vec![crate::doc_sessions::changes::UpdateJson {
@@ -3615,6 +3808,7 @@ mod tests {
                 changes: serde_json::from_value(serde_json::json!([3, [0, "Y"]])).unwrap(),
             }],
         )
+        .await
         .unwrap();
         canvas
             .push(

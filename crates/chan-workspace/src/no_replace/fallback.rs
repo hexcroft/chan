@@ -131,6 +131,31 @@ pub(super) fn publish_file(
     unlink_stage: bool,
     verify: bool,
 ) -> io::Result<Option<FileId>> {
+    if link_stage(ends, made, unlink_stage)? {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    super::hooks::note_file_arm(super::hooks::Arm::Copy);
+    copy_exclusive(ends, made, unlink_stage, verify).map(Some)
+}
+
+/// [`publish_file`] without its copy arm, for a publication whose name must
+/// show nothing or the whole file: a link and an unlink of the stage name.
+/// Where the filesystem has no hard links nothing is made at the
+/// destination, the stage keeps its name, and the answer is
+/// [`super::no_whole_arm`].
+pub(super) fn publish_file_linked(ends: &Ends<'_>, made: NodeId) -> io::Result<()> {
+    if link_stage(ends, made, true)? {
+        return Ok(());
+    }
+    Err(super::no_whole_arm(ends.to_leaf))
+}
+
+/// The link arm of a file publication: `Ok(true)` once the stage is linked
+/// at the destination (and its stage name removed, when `unlink_stage` says
+/// so, while it still holds `made`), `Ok(false)` where the filesystem has no
+/// hard links, with nothing made at the destination.
+fn link_stage(ends: &Ends<'_>, made: NodeId, unlink_stage: bool) -> io::Result<bool> {
     match link(ends.from_dir, ends.from_leaf, ends.to_dir, ends.to_leaf) {
         Ok(()) => {
             #[cfg(test)]
@@ -141,16 +166,12 @@ pub(super) fn publish_file(
                 // file can have its identity at the stage name meanwhile.
                 remove_stage(ends.from_dir, ends.from_leaf, made);
             }
-            Ok(None)
+            Ok(true)
         }
         Err(error) if eperm_over_taken(&error, ends.to_dir, ends.to_leaf) => {
             Err(exists(ends.to_leaf))
         }
-        Err(error) if link_unsupported(&PLATFORM, error.raw_os_error(), true) => {
-            #[cfg(test)]
-            super::hooks::note_file_arm(super::hooks::Arm::Copy);
-            copy_exclusive(ends, made, unlink_stage, verify).map(Some)
-        }
+        Err(error) if link_unsupported(&PLATFORM, error.raw_os_error(), true) => Ok(false),
         Err(error) => Err(error),
     }
 }

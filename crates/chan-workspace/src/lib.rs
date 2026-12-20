@@ -42,6 +42,7 @@ pub mod fs_ops;
 pub mod graph;
 pub mod graph_normalize;
 pub mod index;
+pub mod journal_frames;
 pub mod library;
 pub mod lock;
 pub mod markdown;
@@ -81,7 +82,7 @@ pub use contacts::{
 };
 pub use dashboard::{DashboardConfig, ScreensaverTheme};
 pub use draft_files::{DraftFiles, DraftLifecycle, DraftPin};
-pub use draft_store::DraftStore;
+pub use draft_store::{DraftStore, RecoveredDraft};
 pub use drafts::{DraftInspection, DraftPromoteMode, DraftPromoteReport, DraftRef};
 pub use error::{ChanError, Result};
 pub use file_identity::FileJudgment;
@@ -124,7 +125,11 @@ pub use rooted_fs::judged_publish_hooks;
 #[doc(hidden)]
 pub use rooted_fs::list_entry_faults;
 pub use rooted_fs::loaded_text_sha256;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use rooted_fs::look_hooks;
 pub use rooted_fs::StagedWrite;
+pub use rooted_fs::{Look, LookedFile};
 pub use sidecar_store::{SidecarListing, SidecarStore};
 pub use teams::{Member, Position, TeamConfig};
 pub use trash::{TrashEmptyReport, TrashEntry, TRASH_RETENTION_SECS};
@@ -133,10 +138,10 @@ pub use watch::{WatchCallback, WatchEvent, WatchHandle, WatchHealth, WatchHealth
 pub use workspace::ReconcileReport;
 pub use workspace::{
     semantic_write_budget, AtomicWriteKind, AtomicWriteSink, BoundedFileReader, CopyOutcome,
-    DirEntry, EmptyRemoval, FileStat, ForgetSubtreeOutcome, ListedFiles, RecoveryAction,
+    DirEntry, EmptyRemoval, FileStat, ForgetSubtreeOutcome, ListedFiles, Published, RecoveryAction,
     RecoveryDriver, RecoveryOutcome, RecoveryPass, RecoveryStatus, RenameOutcome, ResolvedLink,
     SearchOpts, TextReadEvent, TreeEntry, Workspace, WorkspaceGeneration, WorkspacePath,
-    WorkspaceReadiness, WritableFile, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE,
+    WorkspaceReadiness, WritableFile, WriteFailure, BINARY_STREAM_CHUNK_SIZE, TEXT_READ_CHUNK_SIZE,
     TEXT_WRITE_LIMIT,
 };
 pub use workspace_search::{

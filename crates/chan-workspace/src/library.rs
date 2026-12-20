@@ -2569,8 +2569,13 @@ mod tests {
         let aside = store.join("unusable/scenes/x.excalidraw.json~2");
         std::fs::create_dir_all(aside.parent().unwrap()).unwrap();
         std::fs::write(&aside, b"set aside").unwrap();
-        // The atomic writer's temporary is no record.
-        std::fs::write(store.join("v1/documents/.chan-write-temp"), b"").unwrap();
+        // The atomic writer's temporary, by the exact shape it gives one, is
+        // no record.
+        std::fs::write(
+            store.join("v1/documents/.chan-write-1a2b-0000000000000007"),
+            b"",
+        )
+        .unwrap();
         // One at a time: a claim held across the next would refuse it.
         let mut refusals =
             vec![lib.unregister_workspace(workspace.path(), UnsavedText::Refuse, &settle_nothing)];
@@ -2849,6 +2854,62 @@ mod tests {
             other => panic!("the forget over an unreadable part answered {other:?}"),
         }
         assert_eq!(lib.list_workspaces().len(), 1);
+    }
+
+    /// The bytes of a journal of one frame, whole.
+    fn whole_journal() -> Vec<u8> {
+        let mut bytes = crate::journal_frames::MAGIC.to_vec();
+        bytes.extend(crate::journal_frames::frame(b"{\"batch\":1}").unwrap());
+        bytes
+    }
+
+    /// A record and its journal are one document: the forget refuses over
+    /// them, naming the document once and listing both files, and keeps
+    /// both.
+    #[test]
+    fn a_forget_refuses_over_a_record_and_its_journal_naming_the_document_once() {
+        let (lib, _cfg, workspace) = lib();
+        lib.register_workspace(workspace.path()).unwrap();
+        let paths = paths_of(&lib, workspace.path());
+        let record = seed_recovery_record(&paths);
+        let journal = record.with_file_name("a.md.journal");
+        std::fs::write(&journal, whole_journal()).unwrap();
+        match lib.unregister_workspace(workspace.path(), UnsavedText::Refuse, &settle_nothing) {
+            Err(error @ ChanError::UnsavedRecoveryText { .. }) => {
+                let text = error.to_string();
+                let ChanError::UnsavedRecoveryText { records, .. } = error else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    records,
+                    vec![
+                        "v1/documents/a.md.journal".to_string(),
+                        "v1/documents/a.md.json".to_string(),
+                    ]
+                );
+                assert_eq!(text.matches("v1/documents/a.md").count(), 1, "{text}");
+            }
+            other => panic!("the forget over a record and its journal answered {other:?}"),
+        }
+        assert!(record.is_file() && journal.is_file());
+        assert_eq!(lib.list_workspaces().len(), 1);
+    }
+
+    /// A journal with no record beside it, whole, holds nothing anyone will
+    /// read: the forget goes ahead over it.
+    #[test]
+    fn a_forget_goes_ahead_over_a_void_journal_alone() {
+        let (lib, _cfg, workspace) = lib();
+        lib.register_workspace(workspace.path()).unwrap();
+        let paths = paths_of(&lib, workspace.path());
+        let journal = paths.editor_sessions.join("v1/documents/a.md.journal");
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        std::fs::write(&journal, whole_journal()).unwrap();
+        assert!(lib
+            .unregister_workspace(workspace.path(), UnsavedText::Refuse, &settle_nothing)
+            .unwrap());
+        assert!(!journal.exists());
+        assert!(lib.list_workspaces().is_empty());
     }
 
     #[test]
