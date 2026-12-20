@@ -1,11 +1,18 @@
 //! Decisions for one native window, before any session or registry discard.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, WebviewWindow};
 
+use crate::close_preflight::{
+    self, ExpectedNativeTarget, FinalizeIntent, FinalizeStatus, HideClassification,
+    LocalFinalizeArgs, PrepareStepOutcome, PreparedTarget,
+};
+use crate::preflight_driver::{DesktopActionHost, PreflightPageHost, TauriReloadHost};
 use crate::{last_window, AppState};
 
 #[derive(Default)]
@@ -110,6 +117,20 @@ impl Pending {
             && self.document_edit_revision == document_edit_revision
             && doc_matches
     }
+
+    /// The registered page identity `finalize` may freeze: only when it asks
+    /// for proof of the very document and edit revision this decision was
+    /// read against.
+    fn proves(
+        &self,
+        document_edit_revision: Option<u64>,
+        finalize: &LocalFinalizeArgs,
+    ) -> Option<(u64, u64)> {
+        let identity = self.doc_identity?;
+        (self.registered_document_id.as_deref() == Some(finalize.document_id.as_str())
+            && document_edit_revision == Some(finalize.expected_document_edit_revision))
+        .then_some(identity)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -118,6 +139,11 @@ pub(crate) struct Decision {
     pub(crate) last_shown: bool,
     pub(crate) other_sessions: usize,
     terminal_exit: bool,
+    /// A control terminal's Close tears its devserver down through the host's
+    /// aggregate preflight, so the page asks nothing locally for it.
+    pub(crate) close_redirects_to_host: bool,
+    /// What the overlay's Hide does to this window, read with the decision.
+    pub(crate) hide_consequence: HideClassification,
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,6 +157,9 @@ pub(crate) enum Answer {
     Closed,
     Kept,
     Stale,
+    /// The owning remote close left and its answer was lost or failed after
+    /// the page's final proof: the window may or may not be gone on its owner.
+    Indeterminate,
 }
 
 impl NativeCloses {
@@ -197,6 +226,7 @@ impl NativeCloses {
         page: Option<crate::serve::PageReading>,
         document_edit_revision: Option<u64>,
         doc: DocSnapshot,
+        hide_consequence: HideClassification,
     ) -> Decision {
         let native_window = self.identity(label);
         let decision = Decision {
@@ -204,6 +234,8 @@ impl NativeCloses {
             last_shown: reading.others_shown == 0,
             other_sessions: reading.live.saturating_sub(reading.own),
             terminal_exit: exit.is_some(),
+            close_redirects_to_host: label.starts_with("control-terminal-"),
+            hide_consequence,
         };
         let pending = Pending {
             decision: decision.clone(),
@@ -326,14 +358,10 @@ fn verify_close_claim_available(state: &AppState, label: &str) -> Result<(), Str
 /// Every window a native close of `label` takes with it, `label` first: a
 /// control terminal's close tears down its devserver, so its live windows
 /// close too. Any other window closes alone.
-fn closing_set<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    state: &AppState,
-    label: &str,
-) -> Vec<String> {
+fn closing_set<V: PreflightPageHost>(host: &V, state: &AppState, label: &str) -> Vec<String> {
     let mut closing = vec![label.to_string()];
     if let Some(devserver_id) = label.strip_prefix("control-terminal-") {
-        let windows: Vec<String> = app.webview_windows().into_keys().collect();
+        let windows = host.list_window_labels();
         closing.extend(
             crate::live_labels_for_devservers_among(&windows, state, &[devserver_id.to_string()])
                 .into_iter()
@@ -363,17 +391,17 @@ fn closing_reading(
     gate.reading_for_set(shown, buried, closing, live, own)
 }
 
-fn read_close_with_gate<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+fn read_close_with_gate<V: NativeCloseView>(
+    host: &V,
     state: &AppState,
     label: &str,
 ) -> Option<last_window::Reading> {
     // Read native visibility before locking `last_window_gate` so macOS
     // `app_is_hidden` never hops to the main thread while the gate is held.
-    let base = last_window::read_close(app, state, label)?;
+    let shown = host.shown_windows(state);
+    let base = last_window::read_close(&shown, state, label)?;
     let buried = last_window::put_away(state);
-    let shown = last_window::shown_windows(app, state);
-    let closing = closing_set(app, state, label);
+    let closing = closing_set(host, state, label);
     let gate = state
         .last_window_gate
         .lock()
@@ -389,8 +417,8 @@ fn read_close_with_gate<R: tauri::Runtime>(
 /// Runs on the main thread in production so macOS `app_is_hidden` executes
 /// synchronously while `last_window_gate` is held. Returns `None` when stale,
 /// including when a sibling close already reserved the other shown window.
-fn reserve_close_if_current<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+fn reserve_close_if_current_on<V: NativeCloseView>(
+    host: &V,
     state: &AppState,
     label: &str,
     pending: &Pending,
@@ -398,17 +426,17 @@ fn reserve_close_if_current<R: tauri::Runtime>(
     close: bool,
     document_edit_revision: Option<u64>,
 ) -> Option<Option<last_window::CloseSetReservation>> {
-    let base = last_window::read_close(app, state, label);
+    let base = last_window::read_close(&host.shown_windows(state), state, label);
     let current_exit = pending_exit(state, label);
     let current_doc = doc_snapshot(state, label);
-    let closing = closing_set(app, state, label);
+    let closing = closing_set(host, state, label);
 
     let mut gate = state
         .last_window_gate
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let buried = last_window::put_away(state);
-    let shown = last_window::shown_windows(app, state);
+    let shown = host.shown_windows(state);
     let current_reading =
         base.and_then(|reading| closing_reading(&gate, state, &shown, &buried, &closing, reading));
     if !pending.current(
@@ -440,13 +468,25 @@ fn reserve_close_if_current<R: tauri::Runtime>(
     }
 }
 
-pub(crate) fn prepare(
-    app: &AppHandle,
+#[cfg(test)]
+fn reserve_close_if_current<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
     label: &str,
-    occupancy: String,
-    terminal_exit: bool,
-) -> Result<Option<Decision>, String> {
-    prepare_with_revision(app, label, occupancy, terminal_exit, None)
+    pending: &Pending,
+    occupancy: &str,
+    close: bool,
+    document_edit_revision: Option<u64>,
+) -> Option<Option<last_window::CloseSetReservation>> {
+    reserve_close_if_current_on(
+        &TauriReloadHost::new(app.clone()),
+        state,
+        label,
+        pending,
+        occupancy,
+        close,
+        document_edit_revision,
+    )
 }
 
 pub(crate) fn prepare_with_revision(
@@ -484,29 +524,53 @@ fn prepare_inner<R: tauri::Runtime>(
     page: Option<crate::serve::PageReading>,
     document_edit_revision: Option<u64>,
 ) -> Result<Option<Decision>, String> {
+    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    prepare_on(
+        &TauriReloadHost::new(app.clone()),
+        &state,
+        label,
+        occupancy,
+        terminal_exit,
+        page,
+        document_edit_revision,
+    )
+}
+
+/// Prepare a close decision for `label` against `host`'s windows. Main thread
+/// only: the reading takes native visibility.
+pub(crate) fn prepare_on<V: NativeCloseView>(
+    host: &V,
+    state: &AppState,
+    label: &str,
+    occupancy: String,
+    terminal_exit: bool,
+    page: Option<crate::serve::PageReading>,
+    document_edit_revision: Option<u64>,
+) -> Result<Option<Decision>, String> {
     // The separate terminal application keeps its process-owned lifecycle.
     if !crate::serve::is_workspace_webview_label(label) && !label.starts_with("control-terminal-") {
         return Ok(None);
     }
-    let state = app.state::<Arc<AppState>>();
     if state.close_preflight.is_draining_or_exiting() || state.is_shutdown_admission_sealed() {
         return Ok(None);
     }
-    verify_close_claim_available(&state, label)?;
-    let doc = doc_snapshot(&state, label);
+    verify_close_claim_available(state, label)?;
+    let doc = doc_snapshot(state, label);
     if doc.conflict_unverified {
         return Err("window close-preflight state is conflicted".to_string());
     }
-    let reading = read_close_with_gate(app, &state, label)
+    let reading = read_close_with_gate(host, state, label)
         .ok_or_else(|| "the native window is no longer shown".to_string())?;
     let exit = if terminal_exit {
-        let Some(exit) = pending_exit(&state, label) else {
+        let Some(exit) = pending_exit(state, label) else {
             return Ok(None);
         };
         Some(exit)
     } else {
         None
     };
+    let last_tmux = crate::last_shown_tmux_connection_for_window(host, state, label).is_some();
+    let hide_consequence = crate::hide_classification(state, label, last_tmux);
     Ok(Some(state.native_closes.prepare(
         label,
         occupancy,
@@ -515,7 +579,18 @@ fn prepare_inner<R: tauri::Runtime>(
         page,
         document_edit_revision,
         doc,
+        hide_consequence,
     )))
+}
+
+/// The page's answer to a close decision.
+pub(crate) struct CloseAnswer {
+    pub(crate) decision: String,
+    pub(crate) occupancy: String,
+    pub(crate) close: bool,
+    pub(crate) moved: Option<MovedTerminal>,
+    pub(crate) document_edit_revision: Option<u64>,
+    pub(crate) finalize: Option<LocalFinalizeArgs>,
 }
 
 pub(crate) async fn answer<R: NativeCloseRuntime>(
@@ -526,28 +601,94 @@ pub(crate) async fn answer<R: NativeCloseRuntime>(
     close: bool,
     moved: Option<MovedTerminal>,
 ) -> Result<Answer, String> {
-    answer_with_revision(app, window, id, occupancy, close, moved, None).await
+    answer_window(
+        app,
+        window,
+        CloseAnswer {
+            decision: id.to_owned(),
+            occupancy: occupancy.to_owned(),
+            close,
+            moved,
+            document_edit_revision: None,
+            finalize: None,
+        },
+    )
+    .await
 }
 
-pub(crate) async fn answer_with_revision<R: NativeCloseRuntime>(
+pub(crate) async fn answer_window<R: NativeCloseRuntime>(
     app: AppHandle<R>,
     window: WebviewWindow<R>,
-    id: &str,
-    occupancy: &str,
-    close: bool,
-    moved: Option<MovedTerminal>,
-    document_edit_revision: Option<u64>,
+    answer: CloseAnswer,
 ) -> Result<Answer, String> {
     let state = Arc::clone(app.state::<Arc<AppState>>().inner());
     let label = window.label().to_owned();
-    let Some(pending) = state.native_closes.take(&label, id) else {
+    answer_on(&TauriReloadHost::new(app), &state, &label, answer).await
+}
+
+/// What the admission turn of a close answer verified and reserved.
+struct CloseAdmission {
+    reservation: Option<last_window::CloseSetReservation>,
+    control_guard: Option<crate::ControlTerminalReapGuard>,
+    proved: Option<ProvedPage>,
+}
+
+/// The registered page a finalized answer may freeze, and its reply budget.
+struct ProvedPage {
+    native_incarnation: u64,
+    started_gen: u64,
+    finalize_timeout: Duration,
+}
+
+/// The irreversible step a close's commit turn took, or why it took none.
+enum CloseCommit {
+    /// The exact terminal exit closed its local window.
+    ExitClosed,
+    /// The window's own close ran.
+    WindowClosed,
+    /// The owning remote close is next; the turn passed every check.
+    Remote {
+        devserver_id: String,
+        record: Box<chan_server::WindowRecord>,
+        exit: Option<chan_server::NativeTerminalClaim>,
+    },
+    Refused(Result<Answer, String>),
+}
+
+/// Answer a close decision for `label` on `host`. A finalized Close runs the
+/// local gate first: claim, verify and reserve, then freeze the page (and
+/// discard its copies for a Discard), and only then the irreversible step, in
+/// a main-thread turn that checks the page's proof and identity once more.
+pub(crate) async fn answer_on<H: NativeCloseHost>(
+    host: &H,
+    state: &Arc<AppState>,
+    label: &str,
+    answer: CloseAnswer,
+) -> Result<Answer, String> {
+    let admission_deadline = Instant::now() + host_commit_lease();
+    let CloseAnswer {
+        decision,
+        occupancy,
+        close,
+        moved,
+        document_edit_revision,
+        finalize,
+    } = answer;
+    let Some(pending) = state.native_closes.take(label, &decision) else {
         return Ok(Answer::Stale);
     };
+    // Keep removes nothing, so it never freezes the page.
+    let finalize = finalize.filter(|_| close);
+    // A control terminal's Close belongs to the host's aggregate preflight; no
+    // local proof stands in for it.
+    if finalize.is_some() && pending.decision.close_redirects_to_host {
+        return Ok(Answer::Stale);
+    }
 
     // Share exclusive `WindowClaim` with Quit, Disconnect, and bridge window
     // ops when committing a close so two paths cannot race on one surface.
     let mut window_claim = if close {
-        let Ok(claim) = try_claim_single_close(&state, &label) else {
+        let Ok(claim) = try_claim_single_close(state, label) else {
             return Ok(Answer::Stale);
         };
         Some(claim)
@@ -562,138 +703,69 @@ pub(crate) async fn answer_with_revision<R: NativeCloseRuntime>(
     // asked. A new shell, replacement surface, hide, sibling close reservation,
     // edit revision change, or changed consequence needs a new decision, never
     // a reused Close and Quit answer.
-    let reservation_opt = {
-        let app_for_main = app.clone();
-        let state_for_main = Arc::clone(&state);
-        let label_for_main = label.clone();
-        let pending_for_main = pending.clone();
-        let occupancy_for_main = occupancy.to_owned();
-        crate::window_ops::on_main(&app, move || {
-            let reserved = reserve_close_if_current(
-                &app_for_main,
-                &state_for_main,
-                &label_for_main,
-                &pending_for_main,
-                &occupancy_for_main,
+    let admission = {
+        let host_main = host.clone();
+        let state_main = Arc::clone(state);
+        let label_main = label.to_owned();
+        let pending_main = pending.clone();
+        let finalize_main = finalize.clone();
+        host.on_main(move || {
+            if close && Instant::now() >= admission_deadline {
+                return None;
+            }
+            let reservation = reserve_close_if_current_on(
+                &host_main,
+                &state_main,
+                &label_main,
+                &pending_main,
+                &occupancy,
                 close,
                 document_edit_revision,
             )?;
+            let proved = match finalize_main.as_ref() {
+                Some(finalize) => {
+                    let (native_incarnation, started_gen) =
+                        pending_main.proves(document_edit_revision, finalize)?;
+                    Some(ProvedPage {
+                        native_incarnation,
+                        started_gen,
+                        finalize_timeout: finalize_timeout_on(&host_main, &label_main),
+                    })
+                }
+                None => None,
+            };
             // Bound in the turn that verified the window's identity, so the
             // teardown reaps the run that window belongs to.
-            let control_guard = label_for_main
+            let control_guard = label_main
                 .strip_prefix("control-terminal-")
-                .map(|id| crate::native_control_reap_guard(&state_for_main, id, &label_for_main));
-            Some((reserved, control_guard))
+                .map(|id| crate::native_control_reap_guard(&state_main, id, &label_main));
+            Some(CloseAdmission {
+                reservation,
+                control_guard,
+                proved,
+            })
         })
         .await?
     };
-    let Some((mut reservation, control_guard)) = reservation_opt else {
+    let Some(CloseAdmission {
+        mut reservation,
+        control_guard,
+        proved,
+    }) = admission
+    else {
         return Ok(Answer::Stale);
     };
+    let last_shown = pending.decision.last_shown;
+
+    if !close {
+        return answer_keep(state, label, pending.exit).await;
+    }
 
     // An owner can destroy the surface while its asynchronous teardown is
     // still running. Hold Tauri's implicit exit until cleanup finishes; an
     // explicit app quit still follows its existing confirmed shutdown path.
-    let mut closing =
-        (close && pending.decision.last_shown).then(|| state.native_closes.hold_exit());
-    if let Some(exit) = pending.exit {
-        let applied = if let Some(window_id) = label.strip_prefix("local::") {
-            state
-                .embedded()
-                .ok_or("local library unavailable")?
-                .answer_native_terminal_exit(window_id, &exit, !close)?
-        } else {
-            let (devserver_id, record) = state
-                .devserver_feed
-                .record_for_native_label(&label)
-                .ok_or("window owner changed")?;
-            let snapshot = state.devserver_feed.native_terminal_snapshot(&record)?;
-            if close {
-                close_remote_window(&state, &devserver_id, &record, Some(&exit)).await?
-            } else {
-                let conn = state
-                    .devservers
-                    .get(&devserver_id)
-                    .ok_or("window owner disconnected")?;
-                let applied =
-                    crate::devserver::answer_native_terminal_exit(&conn, &record, &exit, true)
-                        .await?;
-                if applied {
-                    let mut kept = exit.clone();
-                    kept.kept = true;
-                    // The server accepted Keep for this exact exit. A new feed
-                    // incarnation still wins if it arrived while HTTP answered.
-                    state
-                        .devserver_feed
-                        .set_native_terminal(&snapshot, &record, Some(kept))?;
-                }
-                applied
-            }
-        };
-        if !applied {
-            return Ok(Answer::Stale);
-        }
-        if close {
-            // The owner already removed the exact row. Its feed also closes
-            // this surface; destroy directly so a missed frame cannot delay it.
-            window.destroy().map_err(|error| error.to_string())?;
-            if let Some(res) = reservation.as_mut() {
-                res.commit_awaiting_destroy();
-            }
-            drop(window_claim.take());
-            if pending.decision.last_shown {
-                if let Some(hold) = closing.take() {
-                    hold.release_for_quit();
-                }
-                R::quit_after_close(&app);
-            }
-            return Ok(Answer::Closed);
-        }
-        return Ok(Answer::Kept);
-    }
-    if !close {
-        return Ok(Answer::Kept);
-    }
-    if let Some(moved) = moved {
-        if let Some(window_id) = label.strip_prefix("local::") {
-            state
-                .embedded()
-                .ok_or("local library unavailable")?
-                .prepare_window_move_close(window_id, moved.session.as_deref())?;
-        } else if let Some((devserver_id, record)) =
-            state.devserver_feed.record_for_native_label(&label)
-        {
-            let conn = state
-                .devservers
-                .get(&devserver_id)
-                .ok_or("window owner disconnected")?;
-            crate::devserver::prepare_window_move_close(&conn, &record, moved.session.as_deref())
-                .await?;
-        }
-    }
-    // The final shown remote surface cannot rely on a process-local retry
-    // surviving quit. Complete its owning DELETE before normal shutdown.
-    let page = pending.page.unwrap_or(crate::serve::PageReading::Other);
-    if pending.decision.last_shown
-        && label.starts_with("lib-")
-        && page == crate::serve::PageReading::Other
-    {
-        let (devserver_id, record) = state
-            .devserver_feed
-            .record_for_native_label(&label)
-            .ok_or("window owner changed")?;
-        close_remote_window(&state, &devserver_id, &record, None).await?;
-        window.destroy().map_err(|error| error.to_string())?;
-        if let Some(res) = reservation.as_mut() {
-            res.commit_awaiting_destroy();
-        }
-        drop(window_claim.take());
-        if let Some(hold) = closing.take() {
-            hold.release_for_quit();
-        }
-        R::quit_after_close(&app);
-        return Ok(Answer::Closed);
-    }
+    let mut closing = last_shown.then(|| state.native_closes.hold_exit());
+
     if let (Some(devserver_id), Some(guard)) =
         (label.strip_prefix("control-terminal-"), control_guard)
     {
@@ -706,46 +778,762 @@ pub(crate) async fn answer_with_revision<R: NativeCloseRuntime>(
         let reservation = reservation
             .take()
             .ok_or("the control window close holds no reservation")?;
-        let desktop = R::desktop(&app).ok_or("this runtime tears down no devserver")?;
-        crate::close_control_window_natively(
-            &desktop,
-            &state,
-            devserver_id.to_string(),
-            reservation,
-            guard,
-        )
-        .await?;
-    } else {
-        // Admission is complete. Registry/blob cleanup remains with its existing
-        // local owner or the remote pending-delete path.
-        crate::close_window_with_page(app.clone(), window, Some(page)).await?;
-        if let Some(res) = reservation.as_mut() {
-            res.commit_awaiting_destroy();
+        host.close_control_window(state, devserver_id.to_string(), reservation, guard)
+            .await?;
+        if last_shown {
+            host.quit_after_close();
+        }
+        return Ok(Answer::Closed);
+    }
+
+    let op_id = window_claim
+        .as_ref()
+        .map(|claim| claim.op_id())
+        .ok_or("the close holds no window claim")?;
+    let frozen = match (finalize.as_ref(), proved) {
+        (Some(finalize), Some(proved)) => {
+            let target = LocalGateTarget {
+                label,
+                op_id,
+                decision_id: &pending.decision.id,
+                native_incarnation: proved.native_incarnation,
+                started_gen: proved.started_gen,
+            };
+            let Some(frozen) = freeze_for_local_gate(
+                host,
+                state,
+                target,
+                finalize,
+                proved.finalize_timeout,
+                admission_deadline,
+            )
+            .await
+            else {
+                return Ok(Answer::Stale);
+            };
+            Some(frozen)
+        }
+        _ => None,
+    };
+
+    if pending.exit.is_none() {
+        if let Some(moved) = moved {
+            if let Err(error) = prepare_move_close(state, label, &moved).await {
+                if let Some(frozen) = frozen {
+                    frozen.restore().await;
+                }
+                return Err(error);
+            }
         }
     }
+    if frozen.is_none() && Instant::now() >= admission_deadline {
+        return Ok(Answer::Stale);
+    }
+
+    let commit = {
+        let check = frozen.as_ref().map(FrozenPage::commit_check);
+        let host_main = host.clone();
+        let state_main = Arc::clone(state);
+        let label_main = label.to_owned();
+        let exit = pending.exit.clone();
+        let page = pending.page.unwrap_or(crate::serve::PageReading::Other);
+        host.on_main(move || {
+            let holds = match check.as_ref() {
+                Some(check) => check.holds(&host_main, &state_main),
+                None => Instant::now() < admission_deadline,
+            };
+            if !holds {
+                return CloseCommit::Refused(Ok(Answer::Stale));
+            }
+            if let Some(check) = check.as_ref() {
+                check.announce(&host_main);
+            }
+            commit_close_on_main(&host_main, &state_main, &label_main, exit, page, last_shown)
+        })
+        .await
+        .unwrap_or_else(|error| CloseCommit::Refused(Err(error)))
+    };
+
+    let release_for_quit = match commit {
+        CloseCommit::Refused(answer) => {
+            if let Some(frozen) = frozen {
+                frozen.restore().await;
+            }
+            return answer;
+        }
+        CloseCommit::ExitClosed => {
+            committed(frozen);
+            true
+        }
+        CloseCommit::WindowClosed => {
+            committed(frozen);
+            false
+        }
+        CloseCommit::Remote {
+            devserver_id,
+            record,
+            exit,
+        } => match host
+            .remote_close(state, &devserver_id, &record, exit.as_ref())
+            .await
+        {
+            RemoteClose::Committed => {
+                committed(frozen);
+                destroy_committed(host, label);
+                true
+            }
+            RemoteClose::NotApplied => {
+                if let Some(frozen) = frozen {
+                    frozen.restore().await;
+                }
+                return Ok(Answer::Stale);
+            }
+            RemoteClose::Unsent(error) => {
+                if let Some(frozen) = frozen {
+                    frozen.restore().await;
+                }
+                return Err(error);
+            }
+            RemoteClose::Ambiguous(error) => {
+                // The owner may already have closed the window, so the page
+                // keeps its freeze and no destroy or quit follows: the inert
+                // page keeps its own copy and download recovery.
+                committed(frozen);
+                tracing::warn!(window = %label, %error, "the owning close left but its outcome is unknown");
+                return Ok(Answer::Indeterminate);
+            }
+        },
+    };
+
+    if let Some(reservation) = reservation.as_mut() {
+        reservation.commit_awaiting_destroy();
+    }
     drop(window_claim.take());
-    if pending.decision.last_shown {
-        R::quit_after_close(&app);
+    if last_shown {
+        if release_for_quit {
+            if let Some(hold) = closing.take() {
+                hold.release_for_quit();
+            }
+        }
+        host.quit_after_close();
     }
     Ok(Answer::Closed)
 }
 
-pub(super) async fn close_remote_window(
+/// Keep for a close decision: answer a pending terminal exit's keep, or
+/// nothing at all.
+async fn answer_keep(
+    state: &Arc<AppState>,
+    label: &str,
+    exit: Option<chan_server::NativeTerminalClaim>,
+) -> Result<Answer, String> {
+    let Some(exit) = exit else {
+        return Ok(Answer::Kept);
+    };
+    let applied = if let Some(window_id) = label.strip_prefix("local::") {
+        state
+            .embedded()
+            .ok_or("local library unavailable")?
+            .answer_native_terminal_exit(window_id, &exit, true)?
+    } else {
+        let (devserver_id, record) = state
+            .devserver_feed
+            .record_for_native_label(label)
+            .ok_or("window owner changed")?;
+        let snapshot = state.devserver_feed.native_terminal_snapshot(&record)?;
+        let conn = state
+            .devservers
+            .get(&devserver_id)
+            .ok_or("window owner disconnected")?;
+        let applied =
+            crate::devserver::answer_native_terminal_exit(&conn, &record, &exit, true).await?;
+        if applied {
+            let mut kept = exit.clone();
+            kept.kept = true;
+            // The server accepted Keep for this exact exit. A new feed
+            // incarnation still wins if it arrived while HTTP answered.
+            state
+                .devserver_feed
+                .set_native_terminal(&snapshot, &record, Some(kept))?;
+        }
+        applied
+    };
+    Ok(if applied { Answer::Kept } else { Answer::Stale })
+}
+
+/// Detach the terminal a cross-window move took out of `label` before the
+/// window closes.
+async fn prepare_move_close(
+    state: &AppState,
+    label: &str,
+    moved: &MovedTerminal,
+) -> Result<(), String> {
+    if let Some(window_id) = label.strip_prefix("local::") {
+        state
+            .embedded()
+            .ok_or("local library unavailable")?
+            .prepare_window_move_close(window_id, moved.session.as_deref())?;
+    } else if let Some((devserver_id, record)) = state.devserver_feed.record_for_native_label(label)
+    {
+        let conn = state
+            .devservers
+            .get(&devserver_id)
+            .ok_or("window owner disconnected")?;
+        crate::devserver::prepare_window_move_close(&conn, &record, moved.session.as_deref())
+            .await?;
+    }
+    Ok(())
+}
+
+/// Main thread only, in the turn that passed the commit checks: take the
+/// close's irreversible step, or hand back the remote close that is.
+fn commit_close_on_main<H: NativeCloseHost>(
+    host: &H,
+    state: &Arc<AppState>,
+    label: &str,
+    exit: Option<chan_server::NativeTerminalClaim>,
+    page: crate::serve::PageReading,
+    last_shown: bool,
+) -> CloseCommit {
+    if let Some(exit) = exit {
+        if let Some(window_id) = label.strip_prefix("local::") {
+            let applied = state
+                .embedded()
+                .ok_or_else(|| "local library unavailable".to_string())
+                .and_then(|embedded| embedded.answer_native_terminal_exit(window_id, &exit, false));
+            return match applied {
+                Ok(true) => {
+                    // The owner already removed the exact row. Its feed also
+                    // closes this surface; destroy directly so a missed frame
+                    // cannot delay it.
+                    destroy_committed(host, label);
+                    CloseCommit::ExitClosed
+                }
+                Ok(false) => CloseCommit::Refused(Ok(Answer::Stale)),
+                Err(error) => CloseCommit::Refused(Err(error)),
+            };
+        }
+        let Some((devserver_id, record)) = state.devserver_feed.record_for_native_label(label)
+        else {
+            return CloseCommit::Refused(Err("window owner changed".to_string()));
+        };
+        if let Err(error) = state.devserver_feed.native_terminal_snapshot(&record) {
+            return CloseCommit::Refused(Err(error));
+        }
+        return CloseCommit::Remote {
+            devserver_id,
+            record: Box::new(record),
+            exit: Some(exit),
+        };
+    }
+    // The final shown remote surface cannot rely on a process-local retry
+    // surviving quit. Complete its owning DELETE before normal shutdown.
+    if last_shown && label.starts_with("lib-") && page == crate::serve::PageReading::Other {
+        let Some((devserver_id, record)) = state.devserver_feed.record_for_native_label(label)
+        else {
+            return CloseCommit::Refused(Err("window owner changed".to_string()));
+        };
+        return CloseCommit::Remote {
+            devserver_id,
+            record: Box::new(record),
+            exit: None,
+        };
+    }
+    // Admission is complete. Registry/blob cleanup remains with its existing
+    // local owner or the remote pending-delete path.
+    match host.commit_window_close(state, label, page) {
+        Ok(()) => CloseCommit::WindowClosed,
+        Err(error) => CloseCommit::Refused(Err(error)),
+    }
+}
+
+/// Destroy `label` after its close already committed. A failure leaves a
+/// surface the owner's feed still closes, never a window that survived.
+fn destroy_committed<D: PreflightPageHost>(host: &D, label: &str) {
+    if let Err(error) = host.destroy_window(label) {
+        tracing::warn!(window = %label, %error, "a committed close could not destroy its window");
+    }
+}
+
+fn committed<D: PreflightPageHost>(frozen: Option<FrozenPage<D>>) {
+    if let Some(frozen) = frozen {
+        frozen.committed();
+    }
+}
+
+/// The finalize reply budget for `label`'s visibility. Main thread only.
+fn finalize_timeout_on<D: PreflightPageHost>(host: &D, label: &str) -> Duration {
+    host.probe_window(label)
+        .map(|probe| {
+            close_preflight::finalize_timeout_for_visibility(
+                probe.visible,
+                probe.focused,
+                probe.minimized,
+            )
+        })
+        .unwrap_or(close_preflight::FINALIZE_TIMEOUT_BACKGROUND)
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_HOST_COMMIT_LEASE: Duration;
+}
+
+/// Override the host commit lease for the scoped async test future.
+#[cfg(test)]
+pub(crate) async fn with_test_host_commit_lease<F: Future>(lease: Duration, fut: F) -> F::Output {
+    TEST_HOST_COMMIT_LEASE.scope(lease, fut).await
+}
+
+/// The native admission and commit lease of a local close gate, which ends a
+/// second before the page's own freeze lease.
+pub(crate) fn host_commit_lease() -> Duration {
+    #[cfg(test)]
+    if let Ok(lease) = TEST_HOST_COMMIT_LEASE.try_with(|lease| *lease) {
+        return lease;
+    }
+    Duration::from_millis(close_preflight::HOST_COMMIT_LEASE_MS)
+}
+
+/// The window, claim and decision a local gate freezes a page for.
+pub(crate) struct LocalGateTarget<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) op_id: uuid::Uuid,
+    pub(crate) decision_id: &'a str,
+    pub(crate) native_incarnation: u64,
+    pub(crate) started_gen: u64,
+}
+
+/// A page a local gate froze with its short lease disarmed: restored on drop
+/// unless its close committed.
+pub(crate) struct FrozenPage<D: PreflightPageHost> {
+    guard: crate::PreparedRestoreGuard<D>,
+    check: CommitCheck,
+}
+
+impl<D: PreflightPageHost> FrozenPage<D> {
+    pub(crate) fn commit_check(&self) -> CommitCheck {
+        self.check.clone()
+    }
+
+    /// Send the page its `resume_and_restore` and wait until it is dispatched.
+    pub(crate) async fn restore(mut self) {
+        self.guard.restore_now().await;
+    }
+
+    /// The close committed: the page stays frozen until its window goes.
+    pub(crate) fn committed(mut self) {
+        self.guard.disarm();
+    }
+}
+
+/// The checks a local gate's commit turn runs on the main thread right
+/// before its irreversible step.
+#[derive(Clone)]
+pub(crate) struct CommitCheck {
+    prepared: PreparedTarget,
+    op_id: uuid::Uuid,
+    backstop_commit_deadline: Option<Instant>,
+}
+
+impl CommitCheck {
+    /// Main thread only. Whether the page's proof still holds within its
+    /// commit window and the window is still the one claimed and proved.
+    pub(crate) fn holds<D: PreflightPageHost>(&self, host: &D, state: &AppState) -> bool {
+        if close_preflight::verify_commit_gate(
+            std::slice::from_ref(&self.prepared),
+            false,
+            None,
+            self.backstop_commit_deadline,
+            Instant::now(),
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let prepared = &self.prepared;
+        crate::verify_native_target_on_main(
+            host,
+            state,
+            &prepared.label,
+            Some(self.op_id),
+            ExpectedNativeTarget::Present {
+                native_incarnation: prepared.native_incarnation,
+                started_gen: prepared.started_gen,
+            },
+            &[(
+                prepared.label.clone(),
+                prepared.native_incarnation,
+                prepared.started_gen,
+            )],
+        )
+        .is_ok()
+    }
+
+    /// Main thread only, in the commit turn: the informational commit point.
+    pub(crate) fn announce<D: PreflightPageHost>(&self, host: &D) {
+        crate::emit_commit_point_on_main(host, std::slice::from_ref(&self.prepared));
+    }
+}
+
+/// Freeze the page a local gate admitted, then for a Discard with verified
+/// targets remove its copies, and return the frozen page once its reply
+/// proves the short lease disarmed. `None` when the gate refused: the page,
+/// if it was asked to freeze, has been sent its restore.
+pub(crate) async fn freeze_for_local_gate<D: PreflightPageHost>(
+    host: &D,
+    state: &Arc<AppState>,
+    target: LocalGateTarget<'_>,
+    finalize: &LocalFinalizeArgs,
+    finalize_timeout: Duration,
+    admission_deadline: Instant,
+) -> Option<FrozenPage<D>> {
+    let LocalGateTarget {
+        label,
+        op_id,
+        decision_id,
+        native_incarnation,
+        started_gen,
+    } = target;
+    if Instant::now() >= admission_deadline {
+        return None;
+    }
+    let intent = finalize.intent;
+    let disarm_in_freeze = intent == FinalizeIntent::KeepOnDevice;
+    let operation_id = op_id.to_string();
+    let freeze_detail = close_preflight::ClosePreflightFinalizeDetail::freeze_and_verify(
+        operation_id.clone(),
+        String::new(),
+        decision_id.to_string(),
+        finalize.document_id.clone(),
+        intent,
+        disarm_in_freeze,
+        finalize.expected_document_edit_revision,
+        finalize.expected_protected_tab_lifetime_ids.clone(),
+        finalize.targets.clone(),
+    );
+    let mut earliest_disarm_sent = None;
+    let freeze_sent = Instant::now();
+    close_preflight::record_backstop_send(&mut earliest_disarm_sent, &freeze_detail, freeze_sent);
+    let host_commit_deadline = freeze_sent + host_commit_lease();
+
+    // Recorded before the freeze goes out, so any failure from here on sends
+    // the page its restore.
+    let mut guard = crate::PreparedRestoreGuard::new(host.clone());
+    let mut prepared = PreparedTarget {
+        label: label.to_string(),
+        native_incarnation,
+        started_gen,
+        operation_id: operation_id.clone(),
+        document_id: finalize.document_id.clone(),
+        intent,
+        short_lease_disarmed: false,
+        status: FinalizeStatus::Error,
+        verified_targets: Vec::new(),
+        needs_abort_restore: true,
+    };
+    guard.record(prepared.clone());
+
+    let reply = close_preflight::run_window_finalize(
+        &state.close_preflight.registry,
+        label,
+        native_incarnation,
+        started_gen,
+        freeze_detail,
+        finalize_timeout,
+        |detail| host.dispatch_finalize_event(label, detail),
+    )
+    .await;
+    let Ok(reply) = reply else {
+        guard.restore_now().await;
+        return None;
+    };
+    let PrepareStepOutcome::Frozen {
+        short_lease_disarmed,
+        verified_targets,
+        ..
+    } = close_preflight::classify_prepare_reply(intent, disarm_in_freeze, reply)
+    else {
+        guard.restore_now().await;
+        return None;
+    };
+    prepared.status = FinalizeStatus::FrozenOk;
+    prepared.short_lease_disarmed = short_lease_disarmed;
+    prepared.verified_targets = verified_targets;
+
+    // Only a Discard with verified targets has copies to remove. An empty
+    // Discard must already have disarmed its short lease, or the proof check
+    // below refuses it.
+    if intent == FinalizeIntent::Discard && !prepared.verified_targets.is_empty() {
+        let mut caller_retired = None;
+        let Ok(lease_deadline) = crate::renew_single_lease_if_needed(
+            host,
+            state,
+            &prepared,
+            finalize_timeout,
+            host_commit_deadline,
+            earliest_disarm_sent,
+            None,
+            &mut caller_retired,
+        )
+        .await
+        else {
+            // The renewal already sent the page its restore.
+            guard.disarm();
+            return None;
+        };
+        let dispatched = {
+            let host_main = host.clone();
+            let state_main = Arc::clone(state);
+            let target = prepared.clone();
+            let expected_rev = finalize.expected_document_edit_revision;
+            host.on_main(move || {
+                dispatch_local_discard_on_main(
+                    &host_main,
+                    &state_main,
+                    &target,
+                    op_id,
+                    expected_rev,
+                    lease_deadline,
+                    finalize_timeout,
+                    earliest_disarm_sent,
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+        let Some((mut waiter, discard_detail, discard_sent, discard_timeout)) = dispatched else {
+            guard.restore_now().await;
+            return None;
+        };
+        close_preflight::record_backstop_send(
+            &mut earliest_disarm_sent,
+            &discard_detail,
+            discard_sent,
+        );
+        let reply = close_preflight::await_finalize_reply(&mut waiter, discard_timeout).await;
+        let Ok(reply) = reply else {
+            guard.restore_now().await;
+            return None;
+        };
+        let PrepareStepOutcome::Discarded {
+            short_lease_disarmed,
+            verified_targets,
+        } = close_preflight::classify_discard_reply(reply)
+        else {
+            guard.restore_now().await;
+            return None;
+        };
+        prepared.status = FinalizeStatus::DiscardedOk;
+        prepared.short_lease_disarmed = short_lease_disarmed;
+        prepared.verified_targets = verified_targets;
+    }
+
+    let check = CommitCheck {
+        prepared,
+        op_id,
+        backstop_commit_deadline: earliest_disarm_sent
+            .map(close_preflight::backstop_commit_deadline_from),
+    };
+    if close_preflight::verify_commit_gate(
+        std::slice::from_ref(&check.prepared),
+        false,
+        None,
+        check.backstop_commit_deadline,
+        Instant::now(),
+    )
+    .is_err()
+    {
+        guard.restore_now().await;
+        return None;
+    }
+    Some(FrozenPage { guard, check })
+}
+
+type DispatchedDiscard = (
+    close_preflight::FinalizeWaiterHandle,
+    close_preflight::ClosePreflightFinalizeDetail,
+    Instant,
+    Duration,
+);
+
+/// Main thread only: with the claimed window unchanged and enough of the
+/// page's short lease left for the round trip, send `commit_discard` in this
+/// same turn.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_local_discard_on_main<D: PreflightPageHost>(
+    host: &D,
+    state: &AppState,
+    target: &PreparedTarget,
+    op_id: uuid::Uuid,
+    expected_rev: u64,
+    lease_deadline: Instant,
+    finalize_timeout: Duration,
+    earliest_disarm_sent: Option<Instant>,
+) -> Option<DispatchedDiscard> {
+    crate::verify_native_target_on_main(
+        host,
+        state,
+        &target.label,
+        Some(op_id),
+        ExpectedNativeTarget::Present {
+            native_incarnation: target.native_incarnation,
+            started_gen: target.started_gen,
+        },
+        &[(
+            target.label.clone(),
+            target.native_incarnation,
+            target.started_gen,
+        )],
+    )
+    .ok()?;
+    let discard_sent = Instant::now();
+    if close_preflight::needs_lease_renewal(lease_deadline, finalize_timeout, discard_sent) {
+        return None;
+    }
+    let discard_timeout = close_preflight::clamp_timeout_to_deadline(
+        finalize_timeout,
+        earliest_disarm_sent.map(close_preflight::backstop_commit_deadline_from),
+        discard_sent,
+    );
+    if discard_timeout.is_zero() {
+        return None;
+    }
+    let waiter = state.close_preflight.registry.begin_finalize_waiter(
+        &target.label,
+        target.native_incarnation,
+        target.started_gen,
+        target.operation_id.clone(),
+        target.document_id.clone(),
+    );
+    let detail = close_preflight::ClosePreflightFinalizeDetail::commit_discard(
+        target.operation_id.clone(),
+        waiter.request_id.clone(),
+        target.document_id.clone(),
+        expected_rev,
+        target.verified_targets.clone(),
+    );
+    host.dispatch_finalize_event(&target.label, &detail).ok()?;
+    Some((waiter, detail, discard_sent, discard_timeout))
+}
+
+/// A close decision the close-confirm overlay's Hide consumed, so it admits
+/// at most one hide.
+pub(crate) struct HideTicket {
+    pending: Pending,
+}
+
+impl HideTicket {
+    pub(crate) fn decision_id(&self) -> &str {
+        &self.pending.decision.id
+    }
+
+    pub(crate) fn hide_consequence(&self) -> HideClassification {
+        self.pending.decision.hide_consequence
+    }
+}
+
+/// Consume the close decision `id` prepared for `label`, as a Close answer
+/// does.
+pub(crate) fn take_hide_ticket(state: &AppState, label: &str, id: &str) -> Option<HideTicket> {
+    state
+        .native_closes
+        .take(label, id)
+        .map(|pending| HideTicket { pending })
+}
+
+/// What a burial Hide's gate verified and reserved on the main thread.
+pub(crate) struct HideAdmission {
+    pub(crate) reservation: last_window::CloseReservation,
+    pub(crate) finalize_timeout: Duration,
+    pub(crate) native_incarnation: u64,
+    pub(crate) started_gen: u64,
+}
+
+/// Why a burial Hide's gate admitted nothing.
+pub(crate) enum HideRefusal {
+    /// The decision no longer matches the window or the proof asked for.
+    Stale,
+    /// The last shown window guard's sentence.
+    Refused(String),
+}
+
+/// Main thread only. Verify `ticket` against the window as it is now and
+/// that `finalize` asks for proof of the document and revision it was read
+/// against, then reserve the hide.
+pub(crate) fn admit_gated_hide<V: NativeCloseView + DesktopActionHost>(
+    host: &V,
+    state: &AppState,
+    label: &str,
+    ticket: &HideTicket,
+    occupancy: &str,
+    document_edit_revision: Option<u64>,
+    finalize: &LocalFinalizeArgs,
+) -> Result<HideAdmission, HideRefusal> {
+    // The decision's reading counts a close, so it is checked as one; the
+    // hide reserves under its own gesture after.
+    reserve_close_if_current_on(
+        host,
+        state,
+        label,
+        &ticket.pending,
+        occupancy,
+        false,
+        document_edit_revision,
+    )
+    .ok_or(HideRefusal::Stale)?;
+    let (native_incarnation, started_gen) = ticket
+        .pending
+        .proves(document_edit_revision, finalize)
+        .ok_or(HideRefusal::Stale)?;
+    let (_, reservation) = host
+        .last_window_reserve(state, label, last_window::Gesture::Hide)
+        .map_err(HideRefusal::Refused)?;
+    Ok(HideAdmission {
+        reservation,
+        finalize_timeout: finalize_timeout_on(host, label),
+        native_incarnation,
+        started_gen,
+    })
+}
+
+/// How an owning remote close request ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoteClose {
+    /// The owner applied the close.
+    Committed,
+    /// The owner answered that this exact terminal exit is no longer pending.
+    NotApplied,
+    /// The request never left; nothing reached the owner.
+    Unsent(String),
+    /// The request left and its answer failed or never came: the owner may
+    /// have closed the window. Devserver errors arrive as plain strings, so a
+    /// refusal after dispatch reads the same as a lost reply.
+    Ambiguous(String),
+}
+
+pub(crate) async fn close_remote_window_outcome(
     state: &AppState,
     devserver_id: &str,
     record: &chan_server::WindowRecord,
     exit: Option<&chan_server::NativeTerminalClaim>,
-) -> Result<bool, String> {
-    let conn = state
-        .devservers
-        .get(devserver_id)
-        .ok_or("window owner disconnected")?;
-    if let Some(exit) = exit {
-        if !crate::devserver::answer_native_terminal_exit(&conn, record, exit, false).await? {
-            return Ok(false);
+) -> RemoteClose {
+    let Some(conn) = state.devservers.get(devserver_id) else {
+        return RemoteClose::Unsent("window owner disconnected".to_string());
+    };
+    let sent = match exit {
+        Some(exit) => {
+            crate::devserver::answer_native_terminal_exit(&conn, record, exit, false).await
         }
-    } else {
-        crate::devserver::discard_library_window(&conn, &record.window_id).await?;
+        None => crate::devserver::discard_library_window(&conn, &record.window_id)
+            .await
+            .map(|()| true),
+    };
+    match sent {
+        Err(error) => return RemoteClose::Ambiguous(error),
+        Ok(false) => return RemoteClose::NotApplied,
+        Ok(true) => {}
     }
     // Bury before recording the landed close: feed settlement removes pending
     // deletes before publishing its new snapshot. The current view must still
@@ -761,7 +1549,131 @@ pub(super) async fn close_remote_window(
     state
         .pending_window_deletes
         .record_landed(devserver_id, record);
-    Ok(true)
+    RemoteClose::Committed
+}
+
+#[cfg(test)]
+pub(super) async fn close_remote_window(
+    state: &AppState,
+    devserver_id: &str,
+    record: &chan_server::WindowRecord,
+    exit: Option<&chan_server::NativeTerminalClaim>,
+) -> Result<bool, String> {
+    match close_remote_window_outcome(state, devserver_id, record, exit).await {
+        RemoteClose::Committed => Ok(true),
+        RemoteClose::NotApplied => Ok(false),
+        RemoteClose::Unsent(error) | RemoteClose::Ambiguous(error) => Err(error),
+    }
+}
+
+/// The native window reads a close decision takes. Main thread only.
+pub(crate) trait NativeCloseView: PreflightPageHost {
+    /// The windows that count as shown: visible or minimized, or any while
+    /// macOS hides the application, minus the ones the desktop put away.
+    fn shown_windows(&self, state: &AppState) -> Vec<String>;
+}
+
+/// The steps that commit a close a native decision admitted.
+pub(crate) trait NativeCloseHost: NativeCloseView {
+    /// Main thread only. Close `label`, which is not a control terminal, with
+    /// `page` deciding what its record keeps. `Ok` once the close cannot be
+    /// taken back, also when its surface then failed to destroy; `Err` when
+    /// nothing changed.
+    fn commit_window_close(
+        &self,
+        state: &Arc<AppState>,
+        label: &str,
+        page: crate::serve::PageReading,
+    ) -> Result<(), String>;
+
+    /// Send `record`'s owning remote close: its DELETE, or the close answer
+    /// to its pending terminal `exit`.
+    fn remote_close(
+        &self,
+        state: &Arc<AppState>,
+        devserver_id: &str,
+        record: &chan_server::WindowRecord,
+        exit: Option<&chan_server::NativeTerminalClaim>,
+    ) -> impl Future<Output = RemoteClose> + Send;
+
+    /// Run the guarded devserver teardown a confirmed control window close
+    /// starts, over the closing set `reservation` holds.
+    fn close_control_window(
+        &self,
+        state: &Arc<AppState>,
+        devserver_id: String,
+        reservation: last_window::CloseSetReservation,
+        guard: crate::ControlTerminalReapGuard,
+    ) -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Quit once chan's last shown window has closed.
+    fn quit_after_close(&self);
+}
+
+impl NativeCloseView for tauri::AppHandle {
+    fn shown_windows(&self, state: &AppState) -> Vec<String> {
+        last_window::shown_windows(self, state)
+    }
+}
+
+impl<R: tauri::Runtime> NativeCloseView for TauriReloadHost<R> {
+    fn shown_windows(&self, state: &AppState) -> Vec<String> {
+        last_window::shown_windows(self.app(), state)
+    }
+}
+
+impl<R: NativeCloseRuntime> NativeCloseHost for TauriReloadHost<R> {
+    fn commit_window_close(
+        &self,
+        _state: &Arc<AppState>,
+        label: &str,
+        page: crate::serve::PageReading,
+    ) -> Result<(), String> {
+        let window = self
+            .app()
+            .get_webview_window(label)
+            .ok_or_else(|| format!("window {label} is not open"))?;
+        match crate::close_window_with_page_now(self.app().clone(), window, Some(page)) {
+            Ok(()) => Ok(()),
+            // A devserver window's close buries it and records its delete
+            // before it destroys the surface, so only that destroy failed.
+            Err(error) if label.starts_with("lib-") => {
+                tracing::warn!(window = %label, %error, "a closed devserver window could not be destroyed");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remote_close(
+        &self,
+        state: &Arc<AppState>,
+        devserver_id: &str,
+        record: &chan_server::WindowRecord,
+        exit: Option<&chan_server::NativeTerminalClaim>,
+    ) -> impl Future<Output = RemoteClose> + Send {
+        close_remote_window_outcome(state, devserver_id, record, exit)
+    }
+
+    fn close_control_window(
+        &self,
+        state: &Arc<AppState>,
+        devserver_id: String,
+        reservation: last_window::CloseSetReservation,
+        guard: crate::ControlTerminalReapGuard,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        let desktop = R::desktop(self.app());
+        let state = Arc::clone(state);
+        async move {
+            let desktop = desktop.ok_or("this runtime tears down no devserver")?;
+            crate::close_control_window_natively(&desktop, &state, devserver_id, reservation, guard)
+                .await
+        }
+    }
+
+    fn quit_after_close(&self) {
+        R::quit_after_close(self.app());
+    }
 }
 
 /// A connecting/control/unread page has no SPA modal. The same native decision
@@ -821,7 +1733,7 @@ pub(crate) fn request_without_page_preserving<R: NativeCloseRuntime>(
             return;
         };
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = answer(
+            match answer(
                 app_answer.clone(),
                 window,
                 &decision.id,
@@ -831,8 +1743,16 @@ pub(crate) fn request_without_page_preserving<R: NativeCloseRuntime>(
             )
             .await
             {
-                tracing::warn!(%error, "native close answer failed");
-                R::show_close_error(&app_answer, &error);
+                // No page waits on this answer, so the user hears that the
+                // window stayed open on an unconfirmed close.
+                Ok(Answer::Indeterminate) => {
+                    R::show_close_error(&app_answer, "its owner did not confirm the close");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "native close answer failed");
+                    R::show_close_error(&app_answer, &error);
+                }
             }
         });
     };
@@ -941,6 +1861,21 @@ mod tests {
     }
 
     #[test]
+    fn close_answers_cross_the_wire_as_bare_strings() {
+        for (answer, wire) in [
+            (Answer::Closed, "closed"),
+            (Answer::Kept, "kept"),
+            (Answer::Stale, "stale"),
+            (Answer::Indeterminate, "indeterminate"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(&answer).unwrap(),
+                serde_json::json!(wire)
+            );
+        }
+    }
+
+    #[test]
     fn native_close_questions_include_zero_and_only_count_other_process_owned_sessions() {
         let closes = NativeCloses::default();
         let zero = closes.prepare(
@@ -951,6 +1886,7 @@ mod tests {
             None,
             None,
             DocSnapshot::default(),
+            HideClassification::Departing,
         );
         assert!(zero.last_shown);
         assert_eq!(zero.other_sessions, 0);
@@ -962,6 +1898,7 @@ mod tests {
             None,
             None,
             DocSnapshot::default(),
+            HideClassification::Departing,
         );
         assert!(hidden.last_shown);
         assert_eq!(hidden.other_sessions, 3);
@@ -975,6 +1912,7 @@ mod tests {
                     None,
                     None,
                     DocSnapshot::default(),
+                    HideClassification::Departing,
                 )
                 .last_shown
         );
@@ -992,19 +1930,21 @@ mod tests {
                 Some(crate::serve::PageReading::Connecting),
                 None,
                 DocSnapshot::default(),
+                HideClassification::Departing,
             );
             let pending = closes.take("lib-owner::w", &decision.id).unwrap();
             assert_eq!(pending.page, Some(crate::serve::PageReading::Connecting));
         }
         let source = include_str!("native_close.rs")
-            .split("#[cfg(test)]")
+            .split("#[cfg(test)]\nmod tests {")
             .next()
             .unwrap();
         assert!(source.contains(
             "match prepare_with_page(app, label, occupancy.clone(), false, Some(effective_page))"
         ));
         assert!(source.contains("request_without_page_preserving(app, label, page, page);"));
-        assert!(source.contains("crate::close_window_with_page(app.clone(), window, Some(page))"));
+        assert!(source
+            .contains("crate::close_window_with_page_now(self.app().clone(), window, Some(page))"));
         assert!(
             source.contains("&& page == crate::serve::PageReading::Other"),
             "only a live page may discard its remote row before quitting"
@@ -1022,6 +1962,7 @@ mod tests {
             None,
             None,
             DocSnapshot::default(),
+            HideClassification::Departing,
         );
         let second = closes.prepare(
             "local::w",
@@ -1031,6 +1972,7 @@ mod tests {
             None,
             None,
             DocSnapshot::default(),
+            HideClassification::Departing,
         );
         assert!(closes.take("local::w", &first.id).is_none());
         assert_eq!(
@@ -1046,6 +1988,7 @@ mod tests {
             None,
             None,
             DocSnapshot::default(),
+            HideClassification::Departing,
         );
         let identity = closes.identity("local::w");
         closes.forget("local::w");
@@ -1078,6 +2021,7 @@ mod tests {
             None,
             Some(7),
             doc.clone(),
+            HideClassification::Departing,
         );
         let pending = closes.take("local::w", &decision.id).unwrap();
         assert!(pending.current("pane", Some(reading(0, 3, 0)), Some(&claim), Some(7), &doc));

@@ -477,6 +477,11 @@ pub struct ClosePreflightFinalizeDetail {
     pub request_id: String,
     pub document_id: String,
     pub action: FinalizeAction,
+    /// The `requestId` of the preflight report a `freeze_and_verify` acts on,
+    /// or the decision id of a local close gate. The page matches a freeze
+    /// only through it, so every other action omits it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<FinalizeIntent>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -501,6 +506,7 @@ impl ClosePreflightFinalizeDetail {
     pub(crate) fn freeze_and_verify(
         operation_id: String,
         request_id: String,
+        report_request_id: String,
         document_id: String,
         intent: FinalizeIntent,
         disarm_short_lease: bool,
@@ -513,6 +519,7 @@ impl ClosePreflightFinalizeDetail {
             request_id,
             document_id,
             action: FinalizeAction::FreezeAndVerify,
+            report_request_id: Some(report_request_id),
             intent: Some(intent),
             disarm_short_lease: Some(disarm_short_lease),
             lease_ms: Some(PAGE_FREEZE_LEASE_MS),
@@ -537,6 +544,7 @@ impl ClosePreflightFinalizeDetail {
             request_id,
             document_id,
             action: FinalizeAction::CommitDiscard,
+            report_request_id: None,
             intent: None,
             disarm_short_lease: Some(true),
             lease_ms: None,
@@ -558,6 +566,7 @@ impl ClosePreflightFinalizeDetail {
             request_id,
             document_id,
             action: FinalizeAction::RenewLease,
+            report_request_id: None,
             intent: None,
             disarm_short_lease: None,
             lease_ms: Some(PAGE_FREEZE_LEASE_MS),
@@ -581,6 +590,7 @@ impl ClosePreflightFinalizeDetail {
             request_id,
             document_id,
             action: FinalizeAction::CommitPoint,
+            report_request_id: None,
             intent: None,
             disarm_short_lease: None,
             lease_ms: None,
@@ -598,6 +608,7 @@ impl ClosePreflightFinalizeDetail {
             request_id,
             document_id,
             action: FinalizeAction::Resume,
+            report_request_id: None,
             intent: None,
             disarm_short_lease: None,
             lease_ms: None,
@@ -621,6 +632,7 @@ impl ClosePreflightFinalizeDetail {
             request_id,
             document_id,
             action: FinalizeAction::ResumeAndRestore,
+            report_request_id: None,
             intent: None,
             disarm_short_lease: None,
             lease_ms: None,
@@ -2722,6 +2734,7 @@ pub(crate) async fn run_mobile_commit_prepare<R: tauri::Runtime>(
         let freeze_detail = ClosePreflightFinalizeDetail::freeze_and_verify(
             operation_id.clone(),
             String::new(),
+            approved.report.request_id.clone(),
             approved.document_id.clone(),
             intent,
             disarm_short_lease,
@@ -4979,6 +4992,71 @@ mod tests {
         assert_eq!(is_older_than_0_140(Some("1.0.0")), Some(false));
         assert_eq!(is_older_than_0_140(Some("")), None);
         assert_eq!(is_older_than_0_140(None), None);
+    }
+
+    #[test]
+    fn only_freeze_and_verify_names_its_report_and_leases_carry_six_seconds() {
+        let targets = vec![VerifiedTarget {
+            tab_id: "tab".to_string(),
+            tab_lifetime_id: "life".to_string(),
+            local_edit_revision: 3,
+            copy_id: None,
+            storage_key: None,
+            revision: 0,
+        }];
+        let freeze = ClosePreflightFinalizeDetail::freeze_and_verify(
+            "op".to_string(),
+            "req".to_string(),
+            "report-1".to_string(),
+            "doc".to_string(),
+            FinalizeIntent::Discard,
+            false,
+            4,
+            vec!["life".to_string()],
+            targets.clone(),
+        );
+        let wire = serde_json::to_value(&freeze).unwrap();
+        assert_eq!(wire["reportRequestId"], "report-1");
+        assert_eq!(wire["leaseMs"], 6000);
+        assert_eq!(wire["deadHostBackstopMs"], 180_000);
+        assert_eq!(
+            serde_json::from_value::<ClosePreflightFinalizeDetail>(wire).unwrap(),
+            freeze
+        );
+
+        let renew =
+            ClosePreflightFinalizeDetail::renew_lease("op".into(), "req".into(), "doc".into());
+        assert_eq!(serde_json::to_value(&renew).unwrap()["leaseMs"], 6000);
+        let others = [
+            ClosePreflightFinalizeDetail::commit_discard(
+                "op".into(),
+                "req".into(),
+                "doc".into(),
+                4,
+                targets,
+            ),
+            renew,
+            ClosePreflightFinalizeDetail::commit_point("op".into(), "req".into(), "doc".into()),
+            ClosePreflightFinalizeDetail::resume("op".into(), "req".into(), "doc".into()),
+            ClosePreflightFinalizeDetail::resume_and_restore(
+                "op".into(),
+                "req".into(),
+                "doc".into(),
+            ),
+        ];
+        for detail in others {
+            let wire = serde_json::to_value(&detail).unwrap();
+            assert!(
+                wire.get("reportRequestId").is_none(),
+                "{:?} names a report request",
+                detail.action
+            );
+            // A page reply without the field reads as no report request.
+            assert_eq!(
+                serde_json::from_value::<ClosePreflightFinalizeDetail>(wire).unwrap(),
+                detail
+            );
+        }
     }
 
     #[test]

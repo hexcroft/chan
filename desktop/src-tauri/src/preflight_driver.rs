@@ -717,6 +717,10 @@ impl<R: tauri::Runtime> TauriReloadHost<R> {
     pub(crate) fn new(app: tauri::AppHandle<R>) -> Self {
         Self { app }
     }
+
+    pub(crate) fn app(&self) -> &tauri::AppHandle<R> {
+        &self.app
+    }
 }
 
 impl<R: tauri::Runtime> PreflightPageHost for TauriReloadHost<R> {
@@ -987,6 +991,14 @@ pub(crate) mod test_driver {
             + Send
             + Sync,
     >;
+    type RemoteCloseHook = Arc<
+        dyn Fn(&str, &chan_server::WindowRecord, bool) -> crate::native_close::RemoteClose
+            + Send
+            + Sync,
+    >;
+    /// A native close's owning remote close: devserver, window id and whether
+    /// it answered a terminal exit.
+    pub(crate) type RecordedRemoteClose = (String, String, bool);
 
     struct ScriptedDriverInner {
         state: Arc<AppState>,
@@ -1006,6 +1018,11 @@ pub(crate) mod test_driver {
         reload_in_page_error: Mutex<Option<String>>,
         tmux_detach_hook: Mutex<Option<TmuxDetachHook>>,
         remote_discard_hook: Mutex<Option<RemoteDiscardHook>>,
+        remote_close_hook: Mutex<Option<RemoteCloseHook>>,
+        remote_closes: Mutex<Vec<RecordedRemoteClose>>,
+        committed_window_closes: Mutex<Vec<(String, serve::PageReading)>>,
+        destroy_errors: Mutex<HashMap<String, String>>,
+        quits_after_close: AtomicUsize,
         on_main_calls: AtomicUsize,
         on_main_probe_calls: AtomicUsize,
         off_main_probe_calls: AtomicUsize,
@@ -1082,6 +1099,11 @@ pub(crate) mod test_driver {
                     reload_in_page_error: Mutex::new(None),
                     tmux_detach_hook: Mutex::new(None),
                     remote_discard_hook: Mutex::new(None),
+                    remote_close_hook: Mutex::new(None),
+                    remote_closes: Mutex::new(Vec::new()),
+                    committed_window_closes: Mutex::new(Vec::new()),
+                    destroy_errors: Mutex::new(HashMap::new()),
+                    quits_after_close: AtomicUsize::new(0),
                     on_main_calls: AtomicUsize::new(0),
                     on_main_probe_calls: AtomicUsize::new(0),
                     off_main_probe_calls: AtomicUsize::new(0),
@@ -1461,6 +1483,40 @@ pub(crate) mod test_driver {
                 + 'static,
         {
             *self.inner.remote_discard_hook.lock().unwrap() = Some(Arc::new(hook));
+        }
+
+        /// Script how a native close's owning remote close ends; unscripted
+        /// ones commit.
+        pub(crate) fn set_remote_close_hook<F>(&self, hook: F)
+        where
+            F: Fn(&str, &chan_server::WindowRecord, bool) -> crate::native_close::RemoteClose
+                + Send
+                + Sync
+                + 'static,
+        {
+            *self.inner.remote_close_hook.lock().unwrap() = Some(Arc::new(hook));
+        }
+
+        /// Make `destroy_window(label)` fail with `error`, leaving the window
+        /// open, or succeed again with `None`.
+        pub(crate) fn set_destroy_error(&self, label: &str, error: Option<String>) {
+            let mut errors = self.inner.destroy_errors.lock().unwrap();
+            match error {
+                Some(error) => errors.insert(label.to_string(), error),
+                None => errors.remove(label),
+            };
+        }
+
+        pub(crate) fn remote_closes(&self) -> Vec<RecordedRemoteClose> {
+            self.inner.remote_closes.lock().unwrap().clone()
+        }
+
+        pub(crate) fn committed_window_closes(&self) -> Vec<(String, serve::PageReading)> {
+            self.inner.committed_window_closes.lock().unwrap().clone()
+        }
+
+        pub(crate) fn quits_after_close(&self) -> usize {
+            self.inner.quits_after_close.load(Ordering::SeqCst)
         }
 
         /// Simulate native window destruction and replacement with a new
@@ -1883,6 +1939,9 @@ pub(crate) mod test_driver {
             if !self.has_window(label) {
                 return Err(format!("window {label} is not open"));
             }
+            if let Some(error) = self.inner.destroy_errors.lock().unwrap().get(label) {
+                return Err(error.clone());
+            }
             self.inner
                 .destroyed_windows
                 .lock()
@@ -1910,6 +1969,78 @@ pub(crate) mod test_driver {
                 .registry
                 .on_navigation_dispatched(label, None);
             Ok(())
+        }
+    }
+
+    impl crate::native_close::NativeCloseView for ScriptedDesktopDriver {
+        fn shown_windows(&self, state: &AppState) -> Vec<String> {
+            self.assert_on_main("NativeCloseView::shown_windows");
+            self.shown_labels_excluding(&last_window::put_away(state))
+        }
+    }
+
+    impl crate::native_close::NativeCloseHost for ScriptedDesktopDriver {
+        fn commit_window_close(
+            &self,
+            _state: &Arc<AppState>,
+            label: &str,
+            page: serve::PageReading,
+        ) -> Result<(), String> {
+            self.assert_on_main("NativeCloseHost::commit_window_close");
+            self.inner
+                .committed_window_closes
+                .lock()
+                .unwrap()
+                .push((label.to_string(), page));
+            // The close committed with the record step; a failed destroy of
+            // its surface is the host's to log.
+            let _ = self.destroy_window(label);
+            Ok(())
+        }
+
+        fn remote_close(
+            &self,
+            _state: &Arc<AppState>,
+            devserver_id: &str,
+            record: &chan_server::WindowRecord,
+            exit: Option<&chan_server::NativeTerminalClaim>,
+        ) -> impl Future<Output = crate::native_close::RemoteClose> + Send {
+            self.inner.remote_closes.lock().unwrap().push((
+                devserver_id.to_string(),
+                record.window_id.clone(),
+                exit.is_some(),
+            ));
+            let hook = self.inner.remote_close_hook.lock().unwrap().clone();
+            let outcome = match hook {
+                Some(hook) => hook(devserver_id, record, exit.is_some()),
+                None => crate::native_close::RemoteClose::Committed,
+            };
+            async move { outcome }
+        }
+
+        fn close_control_window(
+            &self,
+            state: &Arc<AppState>,
+            devserver_id: String,
+            reservation: last_window::CloseSetReservation,
+            guard: crate::ControlTerminalReapGuard,
+        ) -> impl Future<Output = Result<(), String>> + Send {
+            let driver = self.clone();
+            let state = Arc::clone(state);
+            async move {
+                crate::close_control_window_natively(
+                    &driver,
+                    &state,
+                    devserver_id,
+                    reservation,
+                    guard,
+                )
+                .await
+            }
+        }
+
+        fn quit_after_close(&self) {
+            self.inner.quits_after_close.fetch_add(1, Ordering::SeqCst);
         }
     }
 

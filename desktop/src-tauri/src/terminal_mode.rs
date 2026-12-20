@@ -758,6 +758,7 @@ pub(crate) async fn run_terminal_exec_close_preflight_with<D: DesktopActionHost>
     let freeze_detail = ClosePreflightFinalizeDetail::freeze_and_verify(
         op_id_str.clone(),
         String::new(),
+        report.request_id.clone(),
         document_id.clone(),
         intent,
         disarm_in_freeze,

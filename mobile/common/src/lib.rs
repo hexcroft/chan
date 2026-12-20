@@ -11577,6 +11577,11 @@ mod tests {
                 .unwrap();
                 let fin = finalize_rx.recv().await.unwrap();
                 assert_eq!(fin.action, close_preflight::FinalizeAction::FreezeAndVerify);
+                assert_eq!(
+                    fin.report_request_id.as_deref(),
+                    Some(ev.request_id.as_str()),
+                    "the freeze names the report it acts on"
+                );
                 close_preflight::close_preflight_finalized_impl(
                     &state_responder,
                     close_preflight::ClosePreflightFinalized {
@@ -11622,6 +11627,10 @@ mod tests {
                 )
                 .unwrap();
                 let fin = finalize_rx.recv().await.unwrap();
+                assert_eq!(
+                    fin.report_request_id.as_deref(),
+                    Some(ev1.request_id.as_str())
+                );
                 close_preflight::close_preflight_finalized_impl(
                     &state_responder,
                     close_preflight::ClosePreflightFinalized {
@@ -11638,6 +11647,7 @@ mod tests {
                 .unwrap();
                 let resume = finalize_rx.recv().await.unwrap();
                 assert_eq!(resume.action, close_preflight::FinalizeAction::Resume);
+                assert_eq!(resume.report_request_id, None);
                 let ev2 = preflight_rx.recv().await.unwrap();
                 close_preflight::close_preflight_ack_impl(
                     &state_responder,
@@ -12288,6 +12298,7 @@ mod tests {
             let responder = tokio::spawn(async move {
                 let fin = finalize_rx.recv().await.unwrap();
                 assert_eq!(fin.action, close_preflight::FinalizeAction::FreezeAndVerify);
+                assert_eq!(fin.report_request_id.as_deref(), Some("req-0"));
                 let payload = if omit_field {
                     serde_json::json!({
                         "operationId": fin.operation_id,
@@ -12326,6 +12337,7 @@ mod tests {
                 restore.action,
                 close_preflight::FinalizeAction::ResumeAndRestore
             );
+            assert_eq!(restore.report_request_id, None);
         }
 
         // Direct commit gate refuses prepared commits with short_lease_disarmed == false

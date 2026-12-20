@@ -443,15 +443,10 @@ pub(crate) fn keeps_chan_running(label: &str) -> bool {
     crate::serve::is_workspace_webview_label(label) || label.starts_with("control-terminal-")
 }
 
-/// Current close consequence from actual native visibility. A minimized
-/// window or macOS-hidden application still counts as shown; an individually
-/// buried or natively hidden window does not.
-pub(crate) fn read_close<R: Runtime>(
-    app: &AppHandle<R>,
-    state: &AppState,
-    label: &str,
-) -> Option<Reading> {
-    let shown = shown_windows(app, state);
+/// Current close consequence from `shown`, the windows that count as shown
+/// ([`shown_windows`]): a minimized window or macOS-hidden application still
+/// counts as shown; an individually buried or natively hidden window does not.
+pub(crate) fn read_close(shown: &[String], state: &AppState, label: &str) -> Option<Reading> {
     if !shown.iter().any(|shown| shown == label) {
         return None;
     }

@@ -473,6 +473,11 @@ pub struct ClosePreflightFinalizeDetail {
     pub request_id: String,
     pub document_id: String,
     pub action: FinalizeAction,
+    /// The `requestId` of the preflight report a `freeze_and_verify` acts on,
+    /// or the decision id of a local close gate. The page matches a freeze
+    /// only through it, so every other action omits it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent: Option<FinalizeIntent>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -497,6 +502,7 @@ impl ClosePreflightFinalizeDetail {
     pub(crate) fn freeze_and_verify(
         operation_id: String,
         request_id: String,
+        report_request_id: String,
         document_id: String,
         intent: FinalizeIntent,
         disarm_short_lease: bool,
@@ -509,6 +515,7 @@ impl ClosePreflightFinalizeDetail {
             request_id,
             document_id,
             action: FinalizeAction::FreezeAndVerify,
+            report_request_id: Some(report_request_id),
             intent: Some(intent),
             disarm_short_lease: Some(disarm_short_lease),
             lease_ms: Some(PAGE_FREEZE_LEASE_MS),
@@ -533,6 +540,7 @@ impl ClosePreflightFinalizeDetail {
             request_id,
             document_id,
             action: FinalizeAction::CommitDiscard,
+            report_request_id: None,
             intent: None,
             disarm_short_lease: Some(true),
             lease_ms: None,
@@ -554,6 +562,7 @@ impl ClosePreflightFinalizeDetail {
             request_id,
             document_id,
             action: FinalizeAction::RenewLease,
+            report_request_id: None,
             intent: None,
             disarm_short_lease: None,
             lease_ms: Some(PAGE_FREEZE_LEASE_MS),
@@ -577,6 +586,7 @@ impl ClosePreflightFinalizeDetail {
             request_id,
             document_id,
             action: FinalizeAction::CommitPoint,
+            report_request_id: None,
             intent: None,
             disarm_short_lease: None,
             lease_ms: None,
@@ -600,6 +610,7 @@ impl ClosePreflightFinalizeDetail {
             request_id,
             document_id,
             action: FinalizeAction::ResumeAndRestore,
+            report_request_id: None,
             intent: None,
             disarm_short_lease: None,
             lease_ms: None,
@@ -662,6 +673,36 @@ pub enum TmuxDetachOutcome {
     Cancelled,
 }
 
+/// Answer of `hide_window_from_close_confirm`, serialized as a bare string so
+/// the page tells a window that stays live from one that departs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HideConfirmOutcome {
+    /// Nothing hid: the window has no live watcher view and stays open.
+    KeptOpen,
+    /// The window hid with its page alive.
+    HiddenLive,
+    /// The window was buried or its tmux connection detached; its page goes.
+    Departing,
+    /// The decision, the window or its consequence changed since the page
+    /// asked; nothing hid.
+    Stale,
+    /// The user cancelled the tmux detach the hide handed over to.
+    Cancelled,
+}
+
+/// The proof a page asks native to collect before a destructive local close
+/// or hide: what native's `freeze_and_verify` names on that page.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalFinalizeArgs {
+    pub(crate) document_id: String,
+    pub(crate) intent: FinalizeIntent,
+    pub(crate) expected_document_edit_revision: u64,
+    pub(crate) expected_protected_tab_lifetime_ids: Vec<String>,
+    pub(crate) targets: Vec<VerifiedTarget>,
+}
+
 /// Outcome returned by desktop `reload_window` (wire-identical to mobile leave
 /// outcomes).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -721,6 +762,38 @@ pub(crate) fn classify_hide_consequence(
         return HideConsequence::DestructiveTeardown;
     }
     HideConsequence::DestructiveTeardown
+}
+
+/// What the close-confirm overlay's Hide does to a window, as a native close
+/// decision tells the page before it offers Hide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HideClassification {
+    /// The window has no live watcher view, so the hide leaves it open.
+    KeptOpen,
+    /// The window hides with its page alive: a control terminal, or a remote
+    /// window with a transfer running.
+    HiddenLive,
+    /// The hide buries the window and its page goes.
+    Departing,
+    /// The window is its tmux connection's last shown one, so the hide hands
+    /// over to the connection's aggregate detach.
+    DetachTmux,
+}
+
+impl HideClassification {
+    /// The page-facing reading of `consequence`. A last tmux detach is its own
+    /// class because the host, not this page, owns that departure.
+    pub(crate) fn of(consequence: HideConsequence, triggers_last_tmux_detach: bool) -> Self {
+        if triggers_last_tmux_detach {
+            return Self::DetachTmux;
+        }
+        match consequence {
+            HideConsequence::NoOpKeptOpen => Self::KeptOpen,
+            HideConsequence::LiveInPlace => Self::HiddenLive,
+            HideConsequence::DestructiveTeardown => Self::Departing,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4730,6 +4803,142 @@ mod tests {
             verified_targets: Vec::new(),
             needs_abort_restore: true,
         }
+    }
+
+    #[test]
+    fn only_freeze_and_verify_names_its_report_and_leases_carry_six_seconds() {
+        let targets = vec![VerifiedTarget {
+            tab_id: "tab".to_string(),
+            tab_lifetime_id: "life".to_string(),
+            local_edit_revision: 3,
+            copy_id: None,
+            storage_key: None,
+            revision: 0,
+        }];
+        let freeze = ClosePreflightFinalizeDetail::freeze_and_verify(
+            "op".to_string(),
+            "req".to_string(),
+            "report-1".to_string(),
+            "doc".to_string(),
+            FinalizeIntent::Discard,
+            false,
+            4,
+            vec!["life".to_string()],
+            targets.clone(),
+        );
+        let wire = serde_json::to_value(&freeze).unwrap();
+        assert_eq!(wire["reportRequestId"], "report-1");
+        assert_eq!(wire["leaseMs"], 6000);
+        assert_eq!(wire["deadHostBackstopMs"], 180_000);
+        assert_eq!(
+            serde_json::from_value::<ClosePreflightFinalizeDetail>(wire).unwrap(),
+            freeze
+        );
+
+        let renew =
+            ClosePreflightFinalizeDetail::renew_lease("op".into(), "req".into(), "doc".into());
+        assert_eq!(serde_json::to_value(&renew).unwrap()["leaseMs"], 6000);
+        let others = [
+            ClosePreflightFinalizeDetail::commit_discard(
+                "op".into(),
+                "req".into(),
+                "doc".into(),
+                4,
+                targets,
+            ),
+            renew,
+            ClosePreflightFinalizeDetail::commit_point("op".into(), "req".into(), "doc".into()),
+            ClosePreflightFinalizeDetail::resume_and_restore(
+                "op".into(),
+                "req".into(),
+                "doc".into(),
+            ),
+        ];
+        for detail in others {
+            let wire = serde_json::to_value(&detail).unwrap();
+            assert!(
+                wire.get("reportRequestId").is_none(),
+                "{:?} names a report request",
+                detail.action
+            );
+            // A page reply without the field reads as no report request.
+            assert_eq!(
+                serde_json::from_value::<ClosePreflightFinalizeDetail>(wire).unwrap(),
+                detail
+            );
+        }
+    }
+
+    #[test]
+    fn hide_answers_and_consequences_cross_the_wire_as_bare_strings() {
+        for (outcome, wire) in [
+            (HideConfirmOutcome::KeptOpen, "kept_open"),
+            (HideConfirmOutcome::HiddenLive, "hidden_live"),
+            (HideConfirmOutcome::Departing, "departing"),
+            (HideConfirmOutcome::Stale, "stale"),
+            (HideConfirmOutcome::Cancelled, "cancelled"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(outcome).unwrap(),
+                serde_json::json!(wire)
+            );
+        }
+        for (consequence, wire) in [
+            (HideClassification::KeptOpen, "kept_open"),
+            (HideClassification::HiddenLive, "hidden_live"),
+            (HideClassification::Departing, "departing"),
+            (HideClassification::DetachTmux, "detach_tmux"),
+        ] {
+            assert_eq!(
+                serde_json::to_value(consequence).unwrap(),
+                serde_json::json!(wire)
+            );
+            assert_eq!(
+                serde_json::from_value::<HideClassification>(serde_json::json!(wire)).unwrap(),
+                consequence
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_proof_request_reads_the_pages_camel_case_shape_and_needs_every_field() {
+        let wire = serde_json::json!({
+            "documentId": "doc",
+            "intent": "keep_on_device",
+            "expectedDocumentEditRevision": 5,
+            "expectedProtectedTabLifetimeIds": ["life"],
+            "targets": [{
+                "tabId": "tab",
+                "tabLifetimeId": "life",
+                "localEditRevision": 3,
+                "copyId": null,
+                "storageKey": null,
+                "revision": 0
+            }]
+        });
+        assert_eq!(
+            serde_json::from_value::<LocalFinalizeArgs>(wire.clone()).unwrap(),
+            LocalFinalizeArgs {
+                document_id: "doc".to_string(),
+                intent: FinalizeIntent::KeepOnDevice,
+                expected_document_edit_revision: 5,
+                expected_protected_tab_lifetime_ids: vec!["life".to_string()],
+                targets: vec![VerifiedTarget {
+                    tab_id: "tab".to_string(),
+                    tab_lifetime_id: "life".to_string(),
+                    local_edit_revision: 3,
+                    copy_id: None,
+                    storage_key: None,
+                    revision: 0,
+                }],
+            }
+        );
+        let mut without_targets = wire;
+        without_targets.as_object_mut().unwrap().remove("targets");
+        assert!(
+            serde_json::from_value::<LocalFinalizeArgs>(without_targets).is_err(),
+            "a proof request without its targets read as an empty proof"
+        );
     }
 
     #[test]
