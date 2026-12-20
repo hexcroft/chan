@@ -6553,12 +6553,14 @@ impl DocSession {
         }
         // Under the io lock, which every reconcile takes, so the conflict
         // takes no other disk side between the look and the write.
-        let looked = {
+        let looked = if landed.is_none() {
             let (ws, path) = (Arc::clone(workspace), self.path.clone());
             tokio::task::spawn_blocking(move || overwrite_look(&ws, &path))
                 .await
                 .ok()
                 .flatten()
+        } else {
+            None
         };
         let side = {
             let st = self.lock_state();
@@ -35433,6 +35435,26 @@ mod tests {
                 failing,
                 failed,
             }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_landed_overwrite_needs_no_further_look_at_the_file() {
+            let name = "already-published.md";
+            let fx = Arc::new(fixture(&[(name, BASE)]));
+            let Landed {
+                _handle,
+                session,
+                as_shown,
+                failing,
+                ..
+            } = landed(&fx, name).await;
+            drop(failing);
+            let (looks, _hook) = super::pair_load::at_every_look(&fx, name, |_| Ok(()));
+            let answer = bounded(choosing(&session, &fx, as_shown)).await.unwrap();
+            assert_eq!(answer, Resolution::Resolved);
+            assert_eq!(looks.load(Ordering::SeqCst), 0);
+            assert!(matches!(fx.workspace.look(name), Look::Present(_)));
+            assert_eq!(looks.load(Ordering::SeqCst), 1, "the hook sees a real look");
         }
 
         /// A request over an overwrite whose file was published and whose
