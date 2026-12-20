@@ -6065,11 +6065,11 @@ impl DocSession {
     /// retained conflict resolves in favor of the live disk (never the
     /// capture, which may lag further external writes), unflushed
     /// authority edits are discarded, and the baseline re-roots at the
-    /// adopted read. A vanished file routes into the removed flow when
-    /// a conflict retained a removal; any other unreadable disk leaves
-    /// the session untouched and answers that the reload failed, for an
-    /// honest error. While `editors` is frozen the session takes nothing, as
-    /// it takes no push or classic write then.
+    /// adopted read. Only a look that found the name absent with the root
+    /// available removes the session. An unreadable file, a directory or
+    /// symlink at the name, or an inconclusive look fails the reload and
+    /// keeps the recovery record. While `editors` is frozen the session
+    /// takes nothing, as it takes no push or classic write then.
     ///
     /// The reload takes the disk only while the session holds what the
     /// person chose over (`chosen`), judged under the state lock where the
@@ -6097,8 +6097,9 @@ impl DocSession {
     /// its own bytes the intent is published again (its self-write
     /// reservation taken from `self_writes`) and the reload goes on; over
     /// what it was captured over nothing of chan's reached the name, so no
-    /// writer call is made, the reload takes the file as it finds it, and
-    /// the slot forgets the intent under the guard that commits the reload;
+    /// writer call is made, the reload takes the file as the settle's look
+    /// found it, with no second read, and the slot forgets the intent under
+    /// the guard that commits the reload;
     /// over anything else the reconcile decides. While an intent is still
     /// outstanding, or with no look, the reload is refused as a failed flush
     /// is, its pair and intent kept.
@@ -6164,13 +6165,12 @@ impl DocSession {
         // intent: a reload with none takes the slot after its read and its
         // decision, so it waits behind a push's step only to commit.
         let intent = self.lock_state().intent_outstanding;
-        let mut superseding = None;
-        if intent {
+        let carried = if intent {
             let settled;
             (settled, io) = settle_for_reload(self, workspace, self_writes, io).await;
             match settled {
-                ReloadSettle::Gone => {}
-                ReloadSettle::DiskSide(intent) => superseding = Some(intent),
+                ReloadSettle::Gone => None,
+                ReloadSettle::DiskSide { intent, look } => Some((intent, look)),
                 ReloadSettle::Outstanding => {
                     tracing::warn!(
                         path = %self.path,
@@ -6179,34 +6179,33 @@ impl DocSession {
                     return (Resolution::Failed, io);
                 }
             }
-        }
+        } else {
+            None
+        };
         let ws = Arc::clone(workspace);
         let path = self.path.clone();
-        let read = tokio::task::spawn_blocking(move || read_disk(&ws, &path)).await;
-        let Ok(read) = read else {
+        // A second read could adopt a different writer's file under a
+        // decision made about the intent's disk side.
+        let read = tokio::task::spawn_blocking(move || match carried {
+            Some((intent, look)) => (
+                disk_read_of(*look).unwrap_or(DiskRead::NoLook),
+                Some(intent),
+            ),
+            None => (read_disk(&ws, &path), None),
+        })
+        .await;
+        let Ok((read, superseding)) = read else {
             return (Resolution::Failed, io);
         };
         let (disk_text, disk_stat, looked) = match read {
             DiskRead::Text { text, stat, looked } => (text, stat, looked),
-            DiskRead::NoLook | DiskRead::Failed(_) => {
-                let ws = Arc::clone(workspace);
-                let probe_path = self.path.clone();
-                // `try_exists`, not `exists`: an unreachable mount must not
-                // read as "absent" on a path that tears session state down.
-                let exists =
-                    tokio::task::spawn_blocking(move || ws.try_exists(&probe_path).unwrap_or(true))
-                        .await
-                        .unwrap_or(true);
-                if exists {
-                    // Present but unreadable (non-UTF-8, oversized):
-                    // nothing safe to adopt.
-                    return (Resolution::Failed, io);
-                }
+            DiskRead::Absent => {
                 let gone = self
                     .reload_gone(workspace, editors, chosen, superseding.as_ref())
                     .await;
                 return (gone, io);
             }
+            DiskRead::NoLook | DiskRead::Failed(_) => return (Resolution::Failed, io),
         };
         let disk_verbatim = !disk_text.contains('\r');
         let disk_text = normalize_lf(disk_text);
@@ -7446,11 +7445,8 @@ fn look_beside_record(
     }
 }
 
-/// A test's step between a load's classification of a pair's file as a
-/// regular file and its first look at it ([`look_until_stable`]): another
-/// program acting there. Keyed by the file's path under the workspace's
-/// root, run once, in the next load of that path; the guard removes a hook
-/// no load ran.
+/// One test action after a load classifies the file or a reconcile stats
+/// it and before the first look. Each guard owns one workspace path.
 #[cfg(test)]
 mod classed_hooks {
     use std::collections::HashMap;
@@ -7460,7 +7456,7 @@ mod classed_hooks {
     type Hook = Box<dyn FnOnce() + Send>;
     static HOOKS: LazyLock<Mutex<HashMap<PathBuf, Hook>>> = LazyLock::new(Default::default);
 
-    /// Removes its hook if no load ran it.
+    /// Removes its hook if no reader ran it.
     pub(super) struct HookGuard(PathBuf);
 
     impl Drop for HookGuard {
@@ -7472,8 +7468,7 @@ mod classed_hooks {
         }
     }
 
-    /// Run `hook` once, between the next load's classification of `path`
-    /// and its first look at it.
+    /// Run `hook` once, before the next look at `path` by either reader.
     pub(super) fn set(path: &Path, hook: impl FnOnce() + Send + 'static) -> HookGuard {
         HOOKS
             .lock()
@@ -10228,27 +10223,24 @@ async fn republish(
 
 /// What a reload's first step left of the intent its session's slot held
 /// ([`settle_for_reload`]).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum ReloadSettle {
     /// None stands: the reload goes on.
     Gone,
     /// One still stands: the reload is refused.
     Outstanding,
-    /// A maybe-published intent over a file that holds what it was captured
-    /// over: nothing of chan's reached the name, nothing was written, and the
-    /// reload goes on and supersedes it with its commit.
-    DiskSide(journal::Intent),
+    /// The disk side is unchanged. The reload can adopt this look and
+    /// supersede the intent when it commits, without publishing the edit.
+    DiskSide {
+        intent: journal::Intent,
+        look: Box<Look>,
+    },
 }
 
-/// A reload's first step, under `io`: settle the intent `session`'s slot
-/// holds as a flush's first step does ([`settle_first`]), except over the
-/// disk side. A maybe-published intent is looked at and classed
-/// ([`looked_and_classed`]): over its own bytes they are published again
-/// ([`republish`]); over what it was captured over no writer call is made and
-/// the intent is answered for the reload's commit to supersede, since the
-/// reload holds the io lock, so no attempt is in flight, and the look read
-/// the name's raw bytes; over anything else the reconcile decides
-/// ([`reconcile_under_intent`]); with no look it stands.
+/// Settle a pending intent under `io`. Republish its own bytes as
+/// [`settle_first`] does, but leave the original disk side for the reload
+/// to adopt. Any other side goes to [`reconcile_under_intent`]. Without
+/// a stable look the intent stands.
 async fn settle_for_reload(
     session: &Arc<DocSession>,
     workspace: &Arc<Workspace>,
@@ -10277,7 +10269,11 @@ async fn settle_for_reload(
     } = classed;
     let (settled, io) = match (class, over) {
         (None, _) => return (ReloadSettle::Outstanding, io),
-        (Some(FileClass::DiskSide), _) => return (ReloadSettle::DiskSide(standing.intent), io),
+        (Some(FileClass::DiskSide), _) => {
+            let intent = standing.intent;
+            let look = Box::new(look);
+            return (ReloadSettle::DiskSide { intent, look }, io);
+        }
         (Some(FileClass::Target), Some(over)) => {
             drop(look);
             republish(session, workspace, self_writes, standing, over, io).await
@@ -10328,12 +10324,11 @@ enum DiskRead {
         stat: FileStat,
         looked: Option<Box<chan_workspace::LookedFile>>,
     },
-    /// The look found no file at the name, or had no look: the file changed
-    /// under it, or the mount did not answer.
+    /// The name was absent with the root available.
+    Absent,
+    /// The file changed during the read or the root or mount did not answer.
     NoLook,
-    /// The file cannot be read as text, with the plain read's error: the
-    /// one a conflict's marker of the file names, as an overwrite's look at
-    /// the file names it.
+    /// The plain read's error identifies the unreadable side of a conflict.
     Failed(ChanError),
 }
 
@@ -10371,19 +10366,8 @@ fn read_past_the_look(ws: &Workspace, path: &str) -> Result<(String, FileStat), 
 /// the file's side in a conflict, or the text of a file past the look's
 /// bound. Blocking.
 fn read_disk(ws: &Workspace, path: &str) -> DiskRead {
-    match ws.look(path) {
-        Look::Present(looked) => {
-            if let Ok(text) = String::from_utf8(looked.bytes().to_vec()) {
-                let stat = looked.stat().clone();
-                return DiskRead::Text {
-                    text,
-                    stat,
-                    looked: Some(Box::new(looked)),
-                };
-            }
-        }
-        Look::Absent(_) | Look::NoLook(_) => return DiskRead::NoLook,
-        Look::CannotBeRead { .. } => {}
+    if let Some(read) = disk_read_of(ws.look(path)) {
+        return read;
     }
     match read_past_the_look(ws, path) {
         Ok((text, stat)) => DiskRead::Text {
@@ -10392,6 +10376,21 @@ fn read_disk(ws: &Workspace, path: &str) -> DiskRead {
             looked: None,
         },
         Err(error) => DiskRead::Failed(error),
+    }
+}
+
+/// Convert a look without reopening the file. Only a fresh read may
+/// fall back to the plain text reader where this returns `None`.
+fn disk_read_of(look: Look) -> Option<DiskRead> {
+    match look {
+        Look::Present(looked) => Some(DiskRead::Text {
+            text: String::from_utf8(looked.bytes().to_vec()).ok()?,
+            stat: looked.stat().clone(),
+            looked: Some(Box::new(looked)),
+        }),
+        Look::Absent(_) => Some(DiskRead::Absent),
+        Look::NoLook(_) => Some(DiskRead::NoLook),
+        Look::CannotBeRead { .. } => None,
     }
 }
 
@@ -10622,12 +10621,13 @@ async fn reconcile_session_locked(
     }
     let ws = Arc::clone(workspace);
     let read_path = session.path.clone();
+    #[cfg(test)]
+    classed_hooks::run(&ws.root().join(&read_path));
     let (disk_text, disk_stat, looked) =
         match tokio::task::spawn_blocking(move || read_disk(&ws, &read_path)).await {
             Ok(DiskRead::Text { text, stat, looked }) => (text, stat, looked),
-            // The file went, or changed under the look, since the stat: the
-            // next event or tick reads it again.
-            Ok(DiskRead::NoLook) => return io,
+            // The stat found a file. Let the next pass start any absence wait.
+            Ok(DiskRead::Absent | DiskRead::NoLook) => return io,
             Ok(DiskRead::Failed(e)) => {
                 let hash = unreadable_disk_hash(&stat, &e);
                 let state = {
@@ -24712,7 +24712,7 @@ mod tests {
         }
 
         /// A reload of `session` that names nothing it was shown.
-        async fn reload(session: &Arc<DocSession>, fx: &Fixture) -> Resolution {
+        pub(super) async fn reload(session: &Arc<DocSession>, fx: &Fixture) -> Resolution {
             bounded(session.reload_from_disk(
                 &fx.workspace,
                 &fx.self_writes,
@@ -25036,6 +25036,225 @@ mod tests {
                     the_loaded_pair()
                 ),
                 "(the reload, the hook, the session, the slot, the pair)"
+            );
+        }
+
+        /// Move `folder` under `fx`'s root aside and put a regular file at
+        /// its name, so a path under it can be neither read nor found absent.
+        #[cfg(unix)]
+        pub(super) fn folder_replaced_by_a_file(fx: &Fixture, folder: &str) {
+            let at = fx.root.path().join(folder);
+            std::fs::rename(&at, fx.root.path().join(format!("{folder}.aside"))).unwrap();
+            std::fs::write(&at, "not a folder").unwrap();
+        }
+
+        #[cfg(unix)]
+        struct Unsearchable(std::path::PathBuf, std::fs::Permissions);
+
+        #[cfg(unix)]
+        impl Unsearchable {
+            fn new(fx: &Fixture, folder: &str) -> Option<Self> {
+                use std::os::unix::fs::PermissionsExt;
+                let at = fx.root.path().join(folder);
+                let saved = at.metadata().unwrap().permissions();
+                std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let guard = Self(at, saved);
+                if std::fs::read_dir(&guard.0).is_ok() {
+                    eprintln!("SKIPPED: this process reads a 0o000 directory");
+                    return None;
+                }
+                Some(guard)
+            }
+        }
+
+        #[cfg(unix)]
+        impl Drop for Unsearchable {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+
+        #[cfg(unix)]
+        async fn a_reload_under_an_unreadable_folder_changes_nothing<G>(
+            unreadable: impl FnOnce(&Fixture) -> Option<G>,
+        ) {
+            let fx = fixture(&[("sub/a.md", "hello")]);
+            let (mut handle, session) = over_a_pair(&fx, "sub/a.md").await;
+            let mut frames = handle.take_frames();
+            drain(&mut frames);
+            let before = (seen(&session), pair_on_disk(&fx, "sub/a.md"));
+            assert_eq!(
+                before.1,
+                the_loaded_pair(),
+                "fixture: the pair in the store"
+            );
+            let Some(_unreadable) = unreadable(&fx) else {
+                return;
+            };
+            let resolution = reload(&session, &fx).await;
+            assert_eq!(
+                (
+                    resolution,
+                    state_of(&session),
+                    (seen(&session), pair_on_disk(&fx, "sub/a.md")),
+                    drain(&mut frames)
+                ),
+                (
+                    Resolution::Failed,
+                    ("hello!".to_string(), "dirty"),
+                    before,
+                    Vec::<Value>::new()
+                ),
+                "(the reload, the session, (its slot, its pair), what its pages heard)"
+            );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_reload_under_a_folder_that_is_now_a_file_fails_and_keeps_the_record() {
+            a_reload_under_an_unreadable_folder_changes_nothing(|fx| {
+                folder_replaced_by_a_file(fx, "sub");
+                Some(())
+            })
+            .await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_reload_under_a_folder_it_cannot_search_fails_and_keeps_the_record() {
+            a_reload_under_an_unreadable_folder_changes_nothing(|fx| Unsearchable::new(fx, "sub"))
+                .await;
+        }
+
+        /// A conflicted session built from a conflicted pair of `a.md`, whose
+        /// file holds `one disk`: the record's `one local` over the baseline
+        /// `one` at version 1 and a journal of one batch that makes
+        /// `one local!`, version 2.
+        async fn over_a_conflicted_pair(fx: &Fixture) -> (DocAttachHandle, Arc<DocSession>) {
+            let record = record_of(
+                "a.md",
+                "one local\n",
+                "one\n",
+                TEXT_WRITE_LIMIT,
+                super::pair_load::conflicted("one\n", "one disk\n", 1),
+            );
+            let (journal, _) = journal_of(&record, &["one local!\n"]);
+            put_pair(fx, &record, Some(&journal));
+            let handle = bounded(fx.registry.attach(&fx.workspace, "a.md", "w1", None))
+                .await
+                .expect("the pair attaches");
+            let session = Arc::clone(handle.session());
+            (handle, session)
+        }
+
+        /// The side `session`'s conflict holds, by its hash; none where it
+        /// holds no conflict.
+        fn conflict_side(session: &DocSession) -> Option<u64> {
+            match &session.lock_state().session_state {
+                SessionState::Conflicted(conflict) => Some(conflict.disk_version),
+                _ => None,
+            }
+        }
+
+        async fn a_reload_over_a_conflict_whose_path_holds(replace: impl FnOnce(&std::path::Path)) {
+            let fx = fixture(&[("a.md", "one disk\n")]);
+            let (_handle, session) = over_a_conflicted_pair(&fx).await;
+            let before = (
+                state_of(&session),
+                conflict_side(&session),
+                pair_on_disk(&fx, "a.md"),
+            );
+            assert_eq!(
+                (&before.0, before.1),
+                (
+                    &("one local!\n".to_string(), "conflicted"),
+                    Some(content_hash("one disk\n"))
+                ),
+                "fixture: the session in conflict"
+            );
+            let at = fx.root.path().join("a.md");
+            std::fs::remove_file(&at).unwrap();
+            replace(&at);
+            let resolution = reload(&session, &fx).await;
+            assert_eq!(
+                (
+                    resolution,
+                    (
+                        state_of(&session),
+                        conflict_side(&session),
+                        pair_on_disk(&fx, "a.md")
+                    )
+                ),
+                (Resolution::Failed, before),
+                "(the reload, (the session, its conflict's side, its pair))"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_reload_over_a_conflict_whose_path_holds_a_directory_fails() {
+            a_reload_over_a_conflict_whose_path_holds(|at| std::fs::create_dir(at).unwrap()).await;
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_reload_over_a_conflict_whose_path_holds_a_symlink_fails() {
+            a_reload_over_a_conflict_whose_path_holds(|at| {
+                let target = at.with_file_name("other.md");
+                std::fs::write(&target, "other\n").unwrap();
+                std::os::unix::fs::symlink(&target, at).unwrap();
+            })
+            .await;
+        }
+
+        #[tokio::test]
+        async fn a_reconcile_defers_a_file_that_vanishes_after_the_stat() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (handle, mut frames) = attached(&fx, "a.md").await;
+            drain(&mut frames);
+            fx.external_write("a.md", "changed");
+            let path = fx.workspace.root().join("a.md");
+            let removed = path.clone();
+            let _hook = classed_hooks::set(&path, move || {
+                std::fs::remove_file(removed).unwrap();
+            });
+            reconcile(handle.session(), &fx).await;
+            assert!(!path.try_exists().unwrap(), "the hook ran");
+            assert_eq!(state_of(handle.session()), ("hello".to_string(), "clean"));
+            assert!(drain(&mut frames).is_empty());
+        }
+
+        /// A timestamp change between the look's stats invalidates its read.
+        #[tokio::test]
+        async fn a_reload_with_no_look_at_its_file_fails_and_changes_nothing() {
+            let fx = fixture(&[("a.md", "hello")]);
+            let (_handle, session) = over_a_pair(&fx, "a.md").await;
+            let before = (seen(&session), pair_on_disk(&fx, "a.md"));
+            let at = fx.workspace.root().join("a.md");
+            let ran = Arc::new(AtomicBool::new(false));
+            let _hook = {
+                let (ran, file) = (Arc::clone(&ran), at.clone());
+                chan_workspace::look_hooks::before_second_stat(&at, move || {
+                    ran.store(true, Ordering::SeqCst);
+                    let open = std::fs::OpenOptions::new().write(true).open(&file)?;
+                    let later = open.metadata()?.modified()? + Duration::from_secs(5);
+                    open.set_times(std::fs::FileTimes::new().set_modified(later))
+                })
+            };
+            let resolution = reload(&session, &fx).await;
+            assert_eq!(
+                (
+                    resolution,
+                    ran.load(Ordering::SeqCst),
+                    state_of(&session),
+                    (seen(&session), pair_on_disk(&fx, "a.md"))
+                ),
+                (
+                    Resolution::Failed,
+                    true,
+                    ("hello!".to_string(), "dirty"),
+                    before
+                ),
+                "(the reload, the hook ran, the session, (its slot, its pair))"
             );
         }
 
@@ -28262,6 +28481,19 @@ mod tests {
                 ),
                 "(the syncs and removals, the pair, the look owed)"
             );
+        }
+
+        /// A failed reload cannot discard the only proven copy of the text.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_reload_under_a_folder_that_is_a_file_keeps_the_pair_owed_a_look() {
+            let fx = fixture(&[(PATH, "hello!")]);
+            let (_handle, session) = owed(&fx).await;
+            super::census::folder_replaced_by_a_file(&fx, "sub");
+            assert_eq!(reload(&session, &fx).await, Resolution::Failed);
+            assert_eq!(state_of(&session), ("hello!".to_string(), "clean"));
+            assert_eq!(owes_a_look(&session), (true, true));
+            assert_eq!(pair_on_disk(&fx, PATH), left_pair());
         }
 
         /// A close, a close for good and a stop at the process's exit each
@@ -32160,6 +32392,105 @@ mod tests {
             }
         }
 
+        /// A later write at the next open must never become the disk side.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_over_the_disk_side_takes_the_file_through_the_settles_one_look() {
+            let name = "reload-one-look.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, session, _seam) = unknown_before_the_name(&fx, name).await;
+            let at = fx.workspace.root().join(name);
+            let landed = Arc::new(AtomicBool::new(false));
+            let armed: Arc<Mutex<Option<chan_workspace::look_hooks::HookGuard>>> =
+                Arc::new(Mutex::new(None));
+            let (looks, _looking) = super::pair_load::at_every_look(&fx, name, {
+                let (at, landed, armed) = (at.clone(), Arc::clone(&landed), Arc::clone(&armed));
+                move |look| {
+                    if look == 1 {
+                        // Once the first look has read the file, the next look
+                        // that opens it finds another text.
+                        let (file, landed) = (at.clone(), Arc::clone(&landed));
+                        let next = chan_workspace::look_hooks::before_first_stat(&at, move || {
+                            landed.store(true, Ordering::SeqCst);
+                            std::fs::write(&file, "hello, later")
+                        });
+                        *armed.lock().unwrap() = Some(next);
+                    }
+                    Ok(())
+                }
+            });
+            let reloaded = bounded(session.reload_from_disk(
+                &fx.workspace,
+                &fx.self_writes,
+                &Freezes::default(),
+                &ChosenOver::UNNAMED,
+            ))
+            .await;
+            assert_eq!(
+                (
+                    reloaded,
+                    state_of(&session),
+                    note(&session),
+                    looks.load(Ordering::SeqCst),
+                    landed.load(Ordering::SeqCst),
+                    armed.lock().unwrap().is_some()
+                ),
+                (
+                    Resolution::Resolved,
+                    ("hello".to_string(), false),
+                    None,
+                    1,
+                    false,
+                    true
+                ),
+                "(the reload, (text, unwritten), note, the looks that read the file, the later \
+                 text landed, the hook for it armed)"
+            );
+        }
+
+        /// A failed flush whose path cannot be read settles into a conflict.
+        /// Its record keeps the edit even though the reload fails.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_over_an_intent_whose_path_cannot_be_read_fails_and_keeps_the_text() {
+            let name = "sub/a.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, _frames, session) = pushed(&fx, name, false).await;
+            let seam = AfterRename::in_folder(&fx, "sub", "a.md");
+            assert!(!bounded(flush_alone(&session, &fx)).await);
+            assert_eq!(seam.seen(), (1, true));
+            assert_eq!(note(&session), Some(IntentNote::MaybePublished));
+            super::census::folder_replaced_by_a_file(&fx, "sub");
+            assert_eq!(
+                super::census::reload(&session, &fx).await,
+                Resolution::Failed
+            );
+            assert_eq!(state_of(&session), ("helloX".to_string(), true));
+            assert!(conflict_of(&session).is_some());
+            assert_eq!(note(&session), None);
+            assert_eq!(record_in_store(&fx, name), Some(("conflicted", false)));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_without_a_stable_look_keeps_the_intent() {
+            let name = "unstable.md";
+            let fx = fixture(&[(name, "hello")]);
+            let (_handle, session, _seam) = unknown_before_the_name(&fx, name).await;
+            let at = fx.root.path().join(name);
+            let (looks, _hook) = super::pair_load::at_every_look(&fx, name, move |_| {
+                std::fs::write(&at, "another writer")
+            });
+            assert_eq!(
+                super::census::reload(&session, &fx).await,
+                Resolution::Failed
+            );
+            assert_eq!(looks.load(Ordering::SeqCst), 1);
+            assert_eq!(note(&session), Some(IntentNote::MaybePublished));
+            assert_eq!(state_of(&session), ("helloX".to_string(), true));
+            assert_eq!(
+                intent_in_store(&fx, name),
+                Some(journal::Intent::of(1, "helloX"))
+            );
+        }
+
         /// A reload over a flush's intent that may have been published, with
         /// the head moved on past it: once the reload that settled the intent
         /// commits, the slot holds none and flusher passes after it publish
@@ -35562,6 +35893,34 @@ mod tests {
                 "(the first answer, after the touch (the conflict at the file's time, the \
                  token kept, frames, note), publications after the pass, the session, note, \
                  file, frames)"
+            );
+        }
+
+        /// An unreadable entry with a new time needs corroboration before
+        /// it can supersede the intent of an unresolved overwrite.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_reload_over_a_directory_keeps_a_pending_overwrite() {
+            let name = "pending.md";
+            let fx = Arc::new(fixture(&[(name, BASE)]));
+            let (_handle, _frames, session) = conflicted(&fx, name).await;
+            let seam = AfterRename::new(&fx, name);
+            assert_eq!(
+                bounded(overwriting(&session, &fx)).await.unwrap(),
+                Resolution::Failed
+            );
+            assert_eq!(seam.seen(), (1, true));
+            let at = fx.root.path().join(name);
+            std::fs::remove_file(&at).unwrap();
+            std::fs::create_dir(&at).unwrap();
+            assert_eq!(
+                super::census::reload(&session, &fx).await,
+                Resolution::Failed
+            );
+            assert_eq!(note(&session), Some(IntentNote::MaybePublished));
+            assert_eq!(state_word(&session), "conflicted");
+            assert_eq!(
+                intent_in_store(&fx, name),
+                Some(journal::Intent::of(2, HEAD))
             );
         }
 

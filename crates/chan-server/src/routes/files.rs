@@ -20429,6 +20429,65 @@ mod text_safety_tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_over_a_conflict_whose_path_holds_a_directory_answers_409() {
+        reload_non_regular(|at| std::fs::create_dir(at).unwrap()).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_over_a_conflict_whose_path_holds_a_symlink_answers_409() {
+        reload_non_regular(|at| {
+            let target = at.with_file_name("other.md");
+            std::fs::write(&target, "other").unwrap();
+            std::os::unix::fs::symlink(target, at).unwrap();
+        })
+        .await;
+    }
+
+    async fn reload_non_regular(replace: impl FnOnce(&std::path::Path)) {
+        let (_cfg, root, state) = divert_app();
+        let workspace = state.try_workspace().unwrap();
+        workspace.write_text("a.md", "one\n").unwrap();
+        let mut page = state
+            .doc_sessions
+            .attach(&workspace, "a.md", "w1", None)
+            .await
+            .unwrap();
+        let _frames = page.take_frames();
+        page.session().apply_replace("$test", "mine\n").unwrap();
+        workspace.write_text("a.md", "theirs\n").unwrap();
+        let stat = workspace.stat("a.md").unwrap();
+        page.session().test_force_conflict("theirs\n".into(), &stat);
+        let at = root.path().join("a.md");
+        std::fs::remove_file(&at).unwrap();
+        replace(&at);
+        let (status, body) = http(
+            &state,
+            "POST",
+            "/api/session-conflicts/resolve",
+            &json!({ "path": "a.md", "action": "reload" }).to_string(),
+        )
+        .await;
+        let held = state.doc_sessions.get("a.md").map(|session| {
+            (
+                session.is_removed(),
+                session.http_read_view().disk_conflicted,
+                session.authority_view().0,
+            )
+        });
+        assert_eq!(
+            (status, body, held),
+            (
+                StatusCode::CONFLICT,
+                json!({"error": "document session conflict could not be resolved"}),
+                Some((false, true, "mine\n".to_string()))
+            ),
+            "(the reload's answer, its body, the session (removed, conflicted, text))"
+        );
+        drop(page);
+    }
+
     // ---- a write the editors' closes and stops race --------------------
 
     const BOARD: &str =
