@@ -40,6 +40,10 @@ const IPAD_MOBILE_UA =
 const ANDROID_UA =
   "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36";
 
+// A desktop older than the close preflight and its native decision, which
+// reads its vocabulary: the page keeps its own close and hide there.
+const OLDER_DESKTOP = ["native_vocabulary", "hide_window_from_close_confirm", "close_window_refusal", "request_close_window"];
+
 function dispatchKey(target: EventTarget, init: KeyboardEventInit): KeyboardEvent {
   const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
   target.dispatchEvent(event);
@@ -233,7 +237,7 @@ describe("mobile workspace chords over real desktop IPC wrappers", () => {
     });
 
     test("desktop control: app.tab.close on an empty single pane still checks refusal and closes the window", async () => {
-      setupHost({ userAgent: MAC_DESKTOP_UA, label: "local::test", mobileBridge: false });
+      setupHost({ userAgent: MAC_DESKTOP_UA, label: "local::test", mobileBridge: false, vocabularyCommands: OLDER_DESKTOP });
       await mountApp();
       resetLayout([]);
       await settle();
@@ -279,7 +283,7 @@ describe("mobile workspace chords over real desktop IPC wrappers", () => {
     });
 
     test("desktop control: custom Mod+J override on Hide window invokes hide_window_from_close_confirm", async () => {
-      setupHost({ userAgent: MAC_DESKTOP_UA, label: "local::test", mobileBridge: false });
+      setupHost({ userAgent: MAC_DESKTOP_UA, label: "local::test", mobileBridge: false, vocabularyCommands: OLDER_DESKTOP });
       await mountApp();
       resetLayout([fileTab({ id: "tab-a", path: "README.md", content: "hello", saved: "hello" })]);
       await settle();

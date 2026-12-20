@@ -16,9 +16,12 @@
     flushAndCloseWindow,
     flushAndHideWindow,
     nativeCloseOccupancy,
+    startWindowClose,
     uiCloseConfirm,
     requestNativeWindowClose,
   } from "./state/closeConfirm.svelte";
+  import { startClosePreflight } from "./state/closePreflight.svelte";
+  import { mayMutateServerBeforeHost } from "./state/closePreflightRegistration";
   import DraftCloseModal from "./components/DraftCloseModal.svelte";
   import WorkspaceWarningsModal from "./components/WorkspaceWarningsModal.svelte";
   import TeamDialog from "./components/TeamDialog.svelte";
@@ -114,6 +117,7 @@
     activeTerminalTab,
     allPaneTabs,
     cancelPaneMode,
+    classicWriteSuspended,
     closeFind,
     closePane,
     confirmPaneClose,
@@ -326,7 +330,9 @@
         // buffer against the saved text alone: a session that ended
         // before the server confirmed its text was written leaves the
         // tab marked unsaved with the two equal, and this save takes it.
-        if (bootstrapped && isDirty(t) && !isDocSavePaused(t)) {
+        // A close that holds the tab's classic writes arms nothing for it;
+        // the read is reactive, so its end re-arms a pending change here.
+        if (bootstrapped && isDirty(t) && !isDocSavePaused(t) && !classicWriteSuspended(t.tabLifetimeId)) {
           scheduleAutosave(node.id, t.id);
         }
       }
@@ -530,6 +536,11 @@
         applyLocalTheme(theme);
       });
     }
+    // The close controller registers this page with the desktop's close
+    // preflight. It starts once the root watches are open: a transport
+    // replacement the desktop replays with the registration's answer is
+    // delivered to the consumers subscribed by then.
+    stopTrackers.push(startClosePreflight());
     // Match the focus-colour menu's checkmark to the library colour this
     // window opened with: if `?pane=` is one of the named preset hexes, select
     // that preset so `focusColorForWindow()` agrees with the colour shown. A
@@ -1482,6 +1493,14 @@
     if (wasOnlyPane) lastPaneCloseInFlight += 1;
     try {
       if (wasOnlyPane && isTauriDesktop()) {
+        // With the close preflight the last pane's close is the window's
+        // close alone, asked as the title bar's close asks (the window's
+        // choices, and the edits at risk): no pane question comes before or
+        // after it. Only an older desktop asks about the pane first.
+        if (isManagedNativeCloseSurface() && startWindowClose("red-dot") !== "legacy") {
+          refused = true;
+          return;
+        }
         if (isManagedNativeCloseSurface() && await supportsNativeWindowClose()) {
           const occupancy = nativeCloseOccupancy();
           if (!(await confirmPaneClose(paneId, opts))) {
@@ -1850,8 +1869,15 @@
         if (!requestTmuxWindow()) setTransientStatus("not a tmux window");
         return;
       // Native admission includes empty and covered windows. Older hosts
-      // retain their immediate empty/disconnected close.
+      // retain their immediate empty/disconnected close. A managed window on
+      // a desktop with the close preflight (or one that cannot say yet) sends
+      // no edit and changes nothing on the server here: the close controller
+      // drains and asks, or refuses.
       case "app.window.confirmClose":
+        if (isManagedNativeCloseSurface() && !mayMutateServerBeforeHost()) {
+          void uiCloseConfirm();
+          return;
+        }
         flushEditsBeforeLeave();
         void (async () => {
           if (!(await supportsNativeWindowClose()) &&

@@ -64,7 +64,7 @@ afterEach(() => {
 });
 
 /// Raise the prompt and let it draw; answers the pending choice.
-async function ask(): Promise<{ answer: Promise<string> }> {
+async function ask(): Promise<{ answer: Promise<string | null> }> {
   const answer = uiCloseConfirm();
   await tick();
   await Promise.resolve();

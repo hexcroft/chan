@@ -16,6 +16,7 @@ export const NO_DECISION_SENTENCE = "close unavailable: the app did not prepare 
 export const POLICY_SENTENCE = "Keeping edits on this device is not available on this platform yet.";
 export const UNJOINED_SENTENCE = "Its recovery copy stays on this device until you discard it.";
 export const TRANSFER_SENTENCE = "A transfer is still running in this window.";
+export const SAVE_RUNNING_SENTENCE = "A save is still running and may still complete.";
 
 export type CloseButtonId =
   | "keep-editing"
@@ -45,6 +46,9 @@ export interface CloseQuestion {
   readonly transfer: ClosePreflightTransfer;
   /// The last shown window: its close quits.
   readonly lastShown: boolean;
+  /// The other live terminal sessions the desktop counted that a quit ends;
+  /// 0 for the host's question, which carries no decision.
+  readonly otherSessions: number;
   /// An exit or an empty window's close, which offers only Close or Cancel.
   readonly twoChoice: boolean;
   /// The tabs whose edits are at risk, in layout order.
@@ -54,6 +58,9 @@ export interface CloseQuestion {
   readonly sentence: string | null;
   /// Said above the edit buttons while a transfer runs.
   readonly transferSentence: string | null;
+  /// Said while a classic save of a tab at risk still runs past the drain:
+  /// the tab is named, and its save may still land.
+  readonly saveSentence: string | null;
   readonly buttons: readonly CloseButton[];
 }
 

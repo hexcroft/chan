@@ -7,9 +7,11 @@
 // does nothing once that operation is no longer the current one.
 //
 // The order of a close:
-// - drain: the editors' input is read and stored as recovery copies, each
-//   tab's pending edits are sent, the sync sessions are waited on within a
-//   budget, and the page is read again (`readClose`);
+// - drain: the tabs in scope take no classic write until the close ends
+//   (a close of tabs or panes holds them in `tabs.svelte.ts`), the editors'
+//   input is read and stored as recovery copies, each tab's pending edits
+//   are sent, the sync sessions and any classic save already running are
+//   waited on within a budget, and the page is read again (`readClose`);
 // - consent: what a question showed, or a decision taken without one, is
 //   recorded once and never replaced, so a new reading starts a new question;
 // - capture check: in one JavaScript turn, just before the first step that
@@ -80,14 +82,20 @@ import {
   type VerifiedTarget,
 } from "./recoveryCopies.svelte";
 import { sceneSessionForClose } from "./sceneSync.svelte";
+import { discardWindowSessionLocal, retainNativeTerminalExit } from "./store.svelte";
 import {
   allPaneTabs,
+  consumeLastMovedOutSession,
   editFlushTabIds,
   flushEditsBeforeLeave,
   flushEditsToRecovery,
+  holdClassicWrites,
   holdTabEdits,
+  isClassicSaveRunning,
   layout,
   openFileTabs,
+  releaseClassicWrites,
+  runningClassicSave,
   sendTabEdits,
   type FileTab,
 } from "./tabs.svelte";
@@ -99,6 +107,7 @@ import {
   keepSentence,
   NO_DECISION_SENTENCE,
   RESTORED_SENTENCE,
+  SAVE_RUNNING_SENTENCE,
   STALE_WINDOW_SENTENCE,
   TRANSFER_SENTENCE,
   UNCONFIRMED_SENTENCE,
@@ -214,8 +223,8 @@ interface HostOp extends OpBase {
 
 /// The window's close or hide as the person started it.
 export interface WindowCloseRequest {
-  /// The title bar's close, an explicit close (the last tab or pane, the
-  /// close command), or the owning host's terminal exit.
+  /// The title bar's close (the last pane's too), an explicit close (the
+  /// last tab, the close command), or the owning host's terminal exit.
   source: "red-dot" | "explicit" | "terminal-exit";
   /// Offer only Close or Cancel.
   twoChoice?: boolean;
@@ -288,6 +297,8 @@ let handoff: Handoff | null = null;
 let discardingFor: string | null = null;
 /// A capture check runs in one turn; nothing re-enters it.
 let checking = false;
+/// The owning terminal's exit is being asked of the desktop.
+let probing = false;
 let questionSerial = 0;
 
 /// This page's document id for the host, once the controller started.
@@ -411,11 +422,55 @@ function pendingSessions(tabs: readonly FileTab[]): Settles[] {
   return out;
 }
 
-/// The drain: capture, each tab's pending edits sent (one failure per tab),
-/// then a wait on every session in scope until it settles, its transport is
-/// down or `deadline` passes, and the capture again. With nothing to wait
-/// on it takes no timer and no microtask. False once `op` is not current.
+/// The classic saves of `tabs` running now. A close of the page holds every
+/// tab's writes before it reads them, so none starts later in its drain.
+function runningSaves(tabs: readonly FileTab[]): Promise<void>[] {
+  return tabs.flatMap((tab) => runningClassicSave(tab.id) ?? []);
+}
+
+/// Wait until every save of `saves` ended, `deadline` passed or `signal`
+/// aborted, with the timer and the listener released on every exit. With no
+/// save it resolves at once and takes no timer.
+function savesSettled(saves: readonly Promise<void>[], deadline: number, signal: AbortSignal): Promise<void> {
+  if (saves.length === 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const end = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", end);
+      resolve();
+    };
+    timer = setTimeout(end, Math.max(0, deadline - Date.now()));
+    signal.addEventListener("abort", end);
+    void Promise.all(saves).then(end);
+  });
+}
+
+/// Hold the classic writes of every open file tab for `op`, a close of the
+/// whole page, until it ends: an autosave that comes due, a pass queued
+/// behind a running save and every other write of a tab's text write
+/// nothing meanwhile. Called again as the page is read for a question, so
+/// a tab opened since is held too. A close of tabs or panes holds its own.
+function holdPageWrites(op: Op): void {
+  if (op.scope.kind === "page") holdClassicWrites(op.id, openFileTabs().map((t) => t.tabLifetimeId));
+}
+
+/// End `op`'s hold where the page goes on: a tab it held that is still open
+/// with a change to save is autosaved again. A close that departed never
+/// calls this, so a page that is going arms nothing.
+function releasePageWrites(op: Op): void {
+  if (op.scope.kind === "page") releaseClassicWrites(op.id);
+}
+
+/// The drain: a close of the page holds its tabs' classic writes, then the
+/// capture, each tab's pending edits sent (one failure per tab), then a wait
+/// on every session in scope until it settles, its transport is down or
+/// `deadline` passes, and, for a close of the page, on every classic save
+/// already running until it ends or `deadline` passes; then the capture
+/// again. With nothing to wait on it takes no timer and no microtask. False
+/// once `op` is not current.
 async function drain(op: Op, deadline: number): Promise<boolean> {
+  holdPageWrites(op);
   const tabs = scopeTabs(op.scope);
   captureAndStore(tabs);
   const mounted = new Set(editFlushTabIds());
@@ -428,10 +483,12 @@ async function drain(op: Op, deadline: number): Promise<boolean> {
     }
   }
   const waits = pendingSessions(tabs);
-  if (waits.length > 0) {
+  // A close of tabs or panes waits on its own tabs' saves (`tabs.svelte.ts`).
+  const saves = op.scope.kind === "page" ? runningSaves(tabs) : [];
+  if (waits.length > 0 || saves.length > 0) {
     const ctl = new AbortController();
     op.drain = ctl;
-    await Promise.all(waits.map((s) => s.whenSettled(deadline, ctl.signal)));
+    await Promise.all([...waits.map((s) => s.whenSettled(deadline, ctl.signal)), savesSettled(saves, deadline, ctl.signal)]);
     ctl.abort();
     if (op.drain === ctl) op.drain = null;
     if (!isCurrent(op)) return false;
@@ -514,7 +571,9 @@ function retireReceipts(): void {
 
 /// The `done` report: its receipt (none for `cancel`) installed and the slot
 /// released before the invoke, since the host can wake its waiter before
-/// the invoke resolves. A refused report clears only its own receipt.
+/// the invoke resolves. A refused report clears only its own receipt. A
+/// report freezes nothing, so the page goes on writing as before until a
+/// freeze matches the receipt.
 function reportDone(op: HostOp, consent: Consent, decision: ClosePreflightDecision | null): void {
   const receipt: Receipt | null =
     decision === "cancel"
@@ -522,6 +581,7 @@ function reportDone(op: HostOp, consent: Consent, decision: ClosePreflightDecisi
       : { requestId: op.request.requestId, action: op.request.action, mode: op.request.mode, consent, decision };
   if (receipt !== null) receipts.set(receipt.requestId, receipt);
   if (slot === op) slot = null;
+  releasePageWrites(op);
   op.phase = "reported";
   clearQuestion(op);
   reportClosePreflight(reportFor(op.request, consent.reading, "done", decision)).catch((err) => {
@@ -596,6 +656,7 @@ function supersede(op: HostOp): void {
   op.superseded = true;
   op.drain?.abort();
   if (slot === op) slot = null;
+  releasePageWrites(op);
   if (op.phase === "asking") reportCancel(op);
 }
 
@@ -614,6 +675,7 @@ async function hostDrainAndReport(op: HostOp, deadline: number): Promise<void> {
   if (!(await drain(op, deadline))) return;
   if (!(await op.ack)) {
     if (slot === op) slot = null;
+    releasePageWrites(op);
     return;
   }
   if (!isCurrent(op)) return;
@@ -657,6 +719,7 @@ async function askHost(op: HostOp, consent: Consent, sentence: string | null): P
   }
   if (!accepted) {
     if (slot === op) slot = null;
+    releasePageWrites(op);
     return;
   }
   if (op.superseded || !isCurrent(op)) {
@@ -667,6 +730,7 @@ async function askHost(op: HostOp, consent: Consent, sentence: string | null): P
 }
 
 function showHostQuestion(op: HostOp, consent: Consent, sentence: string | null): void {
+  holdPageWrites(op);
   op.consent = consent;
   op.phase = "asking";
   const reading = consent.reading;
@@ -677,12 +741,21 @@ function showHostQuestion(op: HostOp, consent: Consent, sentence: string | null)
     action: op.request.action,
     transfer: op.request.activeTransfer,
     lastShown: false,
+    otherSessions: 0,
     twoChoice: false,
     atRisk: atRiskTabs(reading),
     sentence: sentence ?? keepSentence(reading),
     transferSentence: transfer ? TRANSFER_SENTENCE : null,
+    saveSentence: saveSentence(reading),
     buttons: hostQuestionButtons(transfer, reading),
   });
+}
+
+/// The sentence a question adds while a classic save of a tab it names at
+/// risk is still running as it is shown: that save was not waited out, and
+/// it may still write the tab's text.
+function saveSentence(reading: CloseReading): string | null {
+  return reading.tabs.some((t) => t.needsCopy && isClassicSaveRunning(t.tabId)) ? SAVE_RUNNING_SENTENCE : null;
 }
 
 /// The person's answer to the host's question. Cancel resolves at once. Any
@@ -886,6 +959,9 @@ function freezeStep(step: Extract<ClosePreflightFinalize, { action: "freeze_and_
     };
     if (slot !== null && slot.owner === "host") supersede(slot);
     slot = op;
+    // From the freeze the host commits or restores; until then no classic
+    // write lands under it.
+    holdPageWrites(op);
   } else {
     op = matched.op;
     consent = op.consent!;
@@ -974,9 +1050,12 @@ function failFreeze(op: Op, step: Extract<ClosePreflightFinalize, { action: "fre
   lowerCloseBarrier(op.id);
   if (op.owner === "local") {
     endLocal(op, verdict.kind === "copy_unavailable" ? COPY_FAILURE_SENTENCES[verdict.failure] : STALE_WINDOW_SENTENCE);
-  } else if (slot === op) {
-    slot = null;
-    op.phase = "restored";
+  } else {
+    if (slot === op) {
+      slot = null;
+      op.phase = "restored";
+    }
+    releasePageWrites(op);
   }
   if (verdict.kind === "stale") {
     reply(step, { status: "stale" });
@@ -1047,6 +1126,7 @@ function restore(f: Frozen, notice: string | null): void {
   } else {
     if (slot === f.op) slot = null;
     f.op.phase = "restored";
+    releasePageWrites(f.op);
     if (notice !== null) closeView.status = notice;
   }
   if (handoff?.waiting === true && f.op.owner === "host") resumeHandoff(handoff);
@@ -1073,7 +1153,8 @@ export type WindowCloseStart = "started" | "busy" | "unmanaged" | "legacy" | "re
 
 /// Start the window's close or hide: drain within `LOCAL_DRAIN_MS` of the
 /// gesture, prepare the desktop's decision, then ask (or, for a clean close
-/// of a window that is not the last shown, decide without asking).
+/// of a window that is not the last shown, decide without asking). The
+/// owning terminal's exit asks the desktop first (`probeTerminalExit`).
 export function beginWindowClose(request: WindowCloseRequest): WindowCloseStart {
   if (!isManagedNativeCloseSurface()) return "unmanaged";
   const mode = closeHostMode();
@@ -1083,15 +1164,24 @@ export function beginWindowClose(request: WindowCloseRequest): WindowCloseStart 
     return "refused";
   }
   if (slot !== null || frozen !== null || handoff !== null) return "busy";
-  const op = newLocalOp(PAGE, request);
-  slot = op;
-  retireReceipts();
-  closeView.phase = "busy";
-  void runWindowClose(op);
+  if (request.source === "terminal-exit") {
+    if (probing) return "busy";
+    void probeTerminalExit(request, Date.now());
+    return "started";
+  }
+  void runWindowClose(takeWindowSlot(request, Date.now()), null);
   return "started";
 }
 
-function newLocalOp(scope: CloseOpScope, request: WindowCloseRequest | null): LocalOp {
+function takeWindowSlot(request: WindowCloseRequest, gestureAt: number): LocalOp {
+  const op = newLocalOp(PAGE, request, gestureAt);
+  slot = op;
+  retireReceipts();
+  closeView.phase = "busy";
+  return op;
+}
+
+function newLocalOp(scope: CloseOpScope, request: WindowCloseRequest | null, gestureAt = Date.now()): LocalOp {
   return {
     owner: "local",
     id: newUuid(),
@@ -1100,7 +1190,7 @@ function newLocalOp(scope: CloseOpScope, request: WindowCloseRequest | null): Lo
     drain: null,
     consent: null,
     question: null,
-    gestureAt: Date.now(),
+    gestureAt,
     window: request,
     gate: null,
     bound: null,
@@ -1109,9 +1199,44 @@ function newLocalOp(scope: CloseOpScope, request: WindowCloseRequest | null): Lo
   };
 }
 
-async function runWindowClose(op: LocalOp): Promise<void> {
+async function runWindowClose(op: LocalOp, prepared: Prepared | null): Promise<void> {
   if (!(await drain(op, op.gestureAt + LOCAL_DRAIN_MS))) return;
-  await prepareAndAsk(op, null);
+  await prepareAndAsk(op, null, prepared);
+}
+
+/// A decision the desktop prepared, with what the page told it then.
+interface Prepared {
+  readonly decision: NativeCloseDecision;
+  readonly occupancy: string;
+  readonly documentEditRevision: number;
+}
+
+/// The owning terminal's exit, at the app's boot or when the terminal
+/// ended: the desktop is asked first whether an exit is pending, with
+/// nothing taken. With none pending it has no decision, and the close ends
+/// there with nothing drained, held or said and the slot never taken, so
+/// any other close goes ahead meanwhile. With a decision the close takes
+/// the slot, drains within the budget of the exit and goes on with that
+/// decision while the page still reads as the desktop was told; a page that
+/// moved meanwhile is prepared again. One ask is in flight at a time, so
+/// two exits never prepare two decisions for one close.
+async function probeTerminalExit(request: WindowCloseRequest, gestureAt: number): Promise<void> {
+  const occupancy = nativeCloseOccupancy();
+  const revision = documentEditRevision();
+  let decision: NativeCloseDecision | null;
+  probing = true;
+  try {
+    decision = await prepareNativeWindowClose({ occupancy, terminalExit: true, documentEditRevision: revision });
+  } catch (err) {
+    closeView.status = `close unavailable: ${errorText(err)}`;
+    return;
+  } finally {
+    probing = false;
+  }
+  // Another close took the page while the desktop answered: the exit is left
+  // to the desktop, as one that comes while another close holds the page is.
+  if (decision === null || slot !== null || frozen !== null || handoff !== null) return;
+  await runWindowClose(takeWindowSlot(request, gestureAt), { decision, occupancy, documentEditRevision: revision });
 }
 
 function hasOtherContent(): boolean {
@@ -1119,30 +1244,42 @@ function hasOtherContent(): boolean {
 }
 
 /// Prepare the desktop's decision for the page as it reads now and record
-/// the consent: shown as a question, or taken without one.
-async function prepareAndAsk(op: LocalOp, sentence: string | null): Promise<void> {
+/// the consent: shown as a question, or taken without one. A decision
+/// `prepared` for the same occupancy and edit revision is the desktop's
+/// answer for the page as it reads now, and is taken as it is.
+async function prepareAndAsk(op: LocalOp, sentence: string | null, prepared: Prepared | null = null): Promise<void> {
+  holdPageWrites(op);
   const request = op.window!;
   const reading = readClose({ kind: "page" });
   const occupancy = nativeCloseOccupancy();
   let decision: NativeCloseDecision | null;
-  try {
-    decision = await prepareNativeWindowClose({
-      occupancy,
-      terminalExit: request.source === "terminal-exit",
-      documentEditRevision: reading.documentEditRevision,
-    });
-  } catch (err) {
-    if (isCurrent(op)) endLocal(op, `close unavailable: ${errorText(err)}`);
-    return;
+  if (prepared !== null && prepared.occupancy === occupancy && prepared.documentEditRevision === reading.documentEditRevision) {
+    decision = prepared.decision;
+  } else {
+    try {
+      decision = await prepareNativeWindowClose({
+        occupancy,
+        terminalExit: request.source === "terminal-exit",
+        documentEditRevision: reading.documentEditRevision,
+      });
+    } catch (err) {
+      if (isCurrent(op)) endLocal(op, `close unavailable: ${errorText(err)}`);
+      return;
+    }
   }
   if (!isCurrent(op)) return;
-  // A desktop with no decision never gets an unguarded close.
+  // A desktop with no decision never gets an unguarded close. For a
+  // terminal exit no decision means no exit is pending (the app's boot asks
+  // the same way), so there is nothing to close and nothing to say.
   if (decision === null) {
-    endLocal(op, NO_DECISION_SENTENCE);
+    endLocal(op, request.source === "terminal-exit" ? null : NO_DECISION_SENTENCE);
     return;
   }
   const consent = snapshot(reading, occupancy, decision);
   op.consent = consent;
+  // While the desktop holds the exit, the window's session record stays and
+  // no fresh terminal is seeded in the exited one's place.
+  if (request.source === "terminal-exit") retainNativeTerminalExit();
   if (request.source === "terminal-exit" && hasOtherContent()) {
     answerNativeWindowClose({ decision: decision.id, occupancy, close: false }).catch(() => {});
     endLocal(op, null);
@@ -1166,10 +1303,12 @@ function showWindowQuestion(op: LocalOp, consent: Consent, sentence: string | nu
     action: "close",
     transfer: "none",
     lastShown: decision.last_shown,
+    otherSessions: decision.other_sessions,
     twoChoice: request.twoChoice === true,
     atRisk: atRiskTabs(consent.reading),
     sentence: sentence ?? windowQuestionSentence(decision, consent.reading),
     transferSentence: null,
+    saveSentence: saveSentence(consent.reading),
     buttons: windowQuestionButtons({
       decision,
       reading: consent.reading,
@@ -1311,6 +1450,7 @@ function targetOf(token: VerifiedTargetInput): VerifiedTargetInput {
 function settleAdmission(op: LocalOp, outcome: Outcome): void {
   if (!isCurrent(op)) return;
   if (outcome === "closed" || outcome === "departing") {
+    if (outcome === "closed") forgetClosedWindow();
     depart(op);
     return;
   }
@@ -1335,6 +1475,14 @@ function restoreLocal(op: LocalOp, notice: string | null): void {
   else endLocal(op, notice);
 }
 
+/// The window closed (a burial keeps it, hidden): its moved-out terminal is
+/// spent, and its session is discarded on this side too, so the page's exit
+/// flush cannot write the closed window's session again.
+function forgetClosedWindow(): void {
+  consumeLastMovedOutSession();
+  discardWindowSessionLocal();
+}
+
 /// The page is going: it stays inert for good.
 function depart(op: LocalOp): void {
   op.phase = "departed";
@@ -1357,14 +1505,16 @@ function clearTimers(op: LocalOp): void {
   for (const t of op.timers.splice(0)) clearTimeout(t);
 }
 
-/// End a local operation: its timers, its barrier and the slot released,
-/// the question closed, and `notice` on the status line.
+/// End a local operation where the page goes on: its timers, its barrier,
+/// its hold on classic writes and the slot released, the question closed,
+/// and `notice` on the status line.
 function endLocal(op: LocalOp, notice: string | null): void {
   clearTimers(op);
   op.drain?.abort();
   op.gate = null;
   op.phase = "restored";
   lowerCloseBarrier(op.id);
+  releasePageWrites(op);
   if (slot === op) slot = null;
   clearQuestion(op);
   if (slot === null && handoff === null) closeView.phase = "idle";
@@ -1422,8 +1572,12 @@ async function unjoinedAnswer(op: LocalOp, kind: "close" | "hide"): Promise<void
       ...(op.window?.moved === undefined ? {} : { moved: op.window.moved }),
     });
     if (!isCurrent(op)) return;
-    if (answer === "closed") depart(op);
-    else endLocal(op, answer === "stale" ? STALE_WINDOW_SENTENCE : null);
+    if (answer === "closed") {
+      forgetClosedWindow();
+      depart(op);
+    } else {
+      endLocal(op, answer === "stale" ? STALE_WINDOW_SENTENCE : null);
+    }
   } catch (err) {
     if (isCurrent(op)) endLocal(op, errorText(err));
   }
@@ -1446,6 +1600,9 @@ async function handOff(op: LocalOp, kind: HandoffKind): Promise<void> {
   clearTimers(op);
   op.phase = "restored";
   if (slot === op) slot = null;
+  // The host's operation holds the page's writes itself while it drains,
+  // asks and freezes.
+  releasePageWrites(op);
   handoff = h;
   clearQuestion(op);
   closeView.phase = "handoff";
@@ -1470,6 +1627,7 @@ async function handOff(op: LocalOp, kind: HandoffKind): Promise<void> {
         documentEditRevision: consent.documentEditRevision,
       });
       departed = answer === "closed" || answer === "indeterminate";
+      if (answer === "closed") forgetClosedWindow();
     }
   } catch (err) {
     console.warn("[chan] close: the host's own close failed", err);
@@ -1478,6 +1636,7 @@ async function handOff(op: LocalOp, kind: HandoffKind): Promise<void> {
   if (departed) {
     handoff = null;
     if (closeBarrierOp() === null) raiseCloseBarrier(op.id, { kind: "page" });
+    holdPageWrites(op);
     closeView.phase = "departed";
     closeView.recovery = atRiskTabs(consent.reading);
     return;
@@ -1709,6 +1868,7 @@ export function resetClosePreflightForTests(): void {
   handoff = null;
   discardingFor = null;
   checking = false;
+  probing = false;
   resetRegistrationForTests();
   closeView.phase = "idle";
   closeView.question = null;

@@ -1,6 +1,13 @@
 // Managed desktop closes prepare a native decision before any discard. The
 // page supplies occupancy; native code supplies actual visibility, identity
-// and process-owned sessions. Older hosts keep the Hide / Close / Cancel flow.
+// and process-owned sessions. On a desktop with the close preflight every
+// close and hide of the window goes through the close controller
+// (`closePreflight.svelte.ts`), which drains, asks and hands the finish to the
+// desktop, and nothing here sends an edit or touches the server first. Older
+// desktops keep the Hide / Close / Cancel flow below, and so do windows the
+// desktop does not manage.
+
+import { untrack } from "svelte";
 
 import {
   closeWindowRefusal,
@@ -12,37 +19,73 @@ import {
   hideWindowFromCloseConfirm,
   isTauriDesktop,
   requestCloseWindow,
+  saveBytesToDownloads,
 } from "../api/desktop";
-import { discardWindowSessionLocal, retainNativeTerminalExit, recoverFailedWindowClose, setTransientStatus, ui } from "./store.svelte";
+import { downloadBytes } from "../api/download";
+import { errorText } from "../api/errors";
+import { hostRunsTransfer, hostSavesPageBytes } from "../api/nativeVocabulary";
+import {
+  answerWindowQuestion,
+  beginWindowClose,
+  closeView,
+  type WindowCloseRequest,
+  type WindowCloseStart,
+} from "./closePreflight.svelte";
+import type { CloseQuestion } from "./closePreflightQuestion";
+import { basename } from "./format";
+import {
+  copyTextToClipboard,
+  discardWindowSessionLocal,
+  retainNativeTerminalExit,
+  recoverFailedWindowClose,
+  setTransientStatus,
+  ui,
+} from "./store.svelte";
 import { connectionHealth } from "./connectionHealth.svelte";
-import { allPaneTabs, consumeLastMovedOutSession, flushEditsBeforeLeave, hasAnyTab, layout, peekLastMovedOutSession, terminalCloseIdentity } from "./tabs.svelte";
+import {
+  allPaneTabs,
+  consumeLastMovedOutSession,
+  flushEditsBeforeLeave,
+  hasAnyTab,
+  layout,
+  openFileTabs,
+  peekLastMovedOutSession,
+  terminalCloseIdentity,
+  tmuxPaneTabs,
+} from "./tabs.svelte";
 
 export type CloseConfirmChoice = "hide" | "close" | "cancel";
 
-export const closeConfirmState = $state<{
-  open: boolean;
-  native: NativeCloseDecision | null;
+class CloseConfirmState {
+  /// The older desktop's prompt (or the page's own, off a managed window) is
+  /// on screen.
+  prompt = $state(false);
+  native = $state<NativeCloseDecision | null>(null);
   /// Exit and empty-close requests only offer Keep/Cancel or Close. Title-bar
   /// requests keep Hide and tmux Detach even when the window is empty.
-  twoChoice: boolean;
-  moved: MovedNativeTerminal | null;
-  resolve: ((choice: CloseConfirmChoice) => void) | null;
+  twoChoice = $state(false);
+  moved = $state<MovedNativeTerminal | null>(null);
+  resolve = $state<((choice: CloseConfirmChoice) => void) | null>(null);
   /// Why the desktop refused the choice just made, shown on the prompt
   /// until it closes; `null` while nothing was refused.
-  refusal: string | null;
+  refusal = $state<string | null>(null);
   /// The connection and cover seen when this decision was requested.
-  outageEpochAtOpen: number;
-  coveredAtOpen: boolean;
-}>({
-  open: false,
-  native: null,
-  twoChoice: false,
-  moved: null,
-  resolve: null,
-  refusal: null,
-  outageEpochAtOpen: 0,
-  coveredAtOpen: false,
-});
+  outageEpochAtOpen = $state(0);
+  coveredAtOpen = $state(false);
+
+  /// A close prompt is on screen: the older prompt, or a question of the
+  /// close controller. The page's modal dialogs read this, so either holds
+  /// the keyboard and the window's commands as a dialog does.
+  get open(): boolean {
+    return this.prompt || shownCloseQuestion() !== null;
+  }
+
+  set open(value: boolean) {
+    this.prompt = value;
+  }
+}
+
+export const closeConfirmState = new CloseConfirmState();
 
 /// Open the close-confirm overlay and resolve when the user picks Hide / Close /
 /// Cancel. A pending prompt from an earlier red-dot resolves as "cancel" first
@@ -58,7 +101,7 @@ function openConfirm(native: NativeCloseDecision | null, moved: MovedNativeTermi
     closeConfirmState.refusal = null;
     closeConfirmState.outageEpochAtOpen = connectionHealth.outageEpoch;
     closeConfirmState.coveredAtOpen = ui.disconnectBlocking;
-    closeConfirmState.open = true;
+    closeConfirmState.prompt = true;
   });
 }
 
@@ -82,8 +125,78 @@ function movedTerminalForClose(moved: MovedNativeTerminal | null): MovedNativeTe
   return moved && (moved.session !== null || !hasAnyTab()) ? moved : null;
 }
 
-export async function uiCloseConfirm(): Promise<CloseConfirmChoice> {
+// ---------------------------------------------------------------------------
+// The close controller's side.
+
+/// Hand the window's close to the close controller. A `red-dot` close (the
+/// title bar, the last pane) always asks; an `explicit` one (an emptied
+/// window, the close command) or a `terminal-exit` asks only on the last
+/// shown window or with edits at risk, and offers only Close or Cancel once
+/// the window is empty. `legacy` and `unmanaged` leave the close to the
+/// caller's own flow.
+export function startWindowClose(
+  source: WindowCloseRequest["source"],
+  options: { moved?: MovedNativeTerminal | null } = {},
+): WindowCloseStart {
+  return beginWindowClose({
+    source,
+    twoChoice: source === "terminal-exit" || (source === "explicit" && !hasAnyTab()),
+    moved: movedTerminalForClose(options.moved ?? peekLastMovedOutSession()),
+    tmuxSessionId: tmuxPaneTabs()[0]?.terminalSessionId ?? null,
+  });
+}
+
+/// A hide asked for without the prompt (the hide chord, the Hide command):
+/// the question the window's close shows for it is answered Hide when
+/// nothing is at risk and Hide is offered. With edits at risk the question
+/// stays up, so the person sees which tabs and what a Hide keeps.
+let hideGesture = $state(false);
+/// The watch that answers it, started at the first such hide and kept for
+/// the page's life.
+let hideGestureWatch: (() => void) | null = null;
+
+/// The window's own question with nothing at risk, which a title-bar
+/// close always asks with Hide among its buttons.
+function takesHideGesture(question: CloseQuestion): boolean {
+  return question.owner === "local" && question.atRisk.length === 0;
+}
+
+/// The controller's question as the page shows it: none while the hide a
+/// gesture asked for is about to answer it.
+export function shownCloseQuestion(): CloseQuestion | null {
+  const question = closeView.question;
+  if (question !== null && hideGesture && takesHideGesture(question)) return null;
+  return question;
+}
+
+function armHideGesture(): void {
+  hideGesture = true;
+  // Answered as the question appears, before it paints, so the prompt never
+  // flashes or takes the keyboard for a hide the person already asked for.
+  hideGestureWatch ??= $effect.root(() => {
+    $effect(() => {
+      if (!hideGesture) return;
+      const question = closeView.question;
+      if (question === null) {
+        if (closeView.phase === "idle") hideGesture = false;
+        return;
+      }
+      hideGesture = false;
+      if (takesHideGesture(question)) untrack(() => answerWindowQuestion("hide"));
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// The window's close and hide.
+
+/// The title bar's close. On a desktop with the close preflight it is the
+/// controller's: its question, or its refusal while the desktop has not
+/// confirmed the page, and the answer is `null`. Otherwise it opens the
+/// prompt and resolves with the choice.
+export async function uiCloseConfirm(): Promise<CloseConfirmChoice | null> {
   if (!isManagedNativeCloseSurface()) return openConfirm(null, null);
+  if (startWindowClose("red-dot") !== "legacy") return null;
   try {
     const native = await prepareNativeWindowClose(nativeCloseOccupancy());
     const moved = movedTerminalForClose(peekLastMovedOutSession());
@@ -95,14 +208,25 @@ export async function uiCloseConfirm(): Promise<CloseConfirmChoice> {
 }
 
 /// Handle an explicit/empty close or the owning host's terminal exit. True
-/// means the native protocol handled the request, including a safe refusal.
+/// means the native protocol handled the request, including a safe refusal,
+/// and on a desktop with the close preflight that the controller took it.
 /// An older host returns false and keeps its existing close flow.
 export async function requestNativeWindowClose(options: {
   terminalExit?: boolean;
   moved?: MovedNativeTerminal | null;
 } = {}): Promise<boolean> {
   if (!isManagedNativeCloseSurface()) return false;
-  if (closeConfirmState.open && closeConfirmState.native) return true;
+  const start = startWindowClose(options.terminalExit ? "terminal-exit" : "explicit", { moved: options.moved });
+  if (start !== "legacy") return true;
+  return olderDesktopClose(options);
+}
+
+/// The close of a window on a desktop older than the close preflight.
+async function olderDesktopClose(options: {
+  terminalExit?: boolean;
+  moved?: MovedNativeTerminal | null;
+}): Promise<boolean> {
+  if (closeConfirmState.prompt && closeConfirmState.native) return true;
   try {
     const native = await prepareNativeWindowClose(nativeCloseOccupancy(), options.terminalExit);
     if (!native) return false;
@@ -132,7 +256,15 @@ export async function requestNativeWindowClose(options: {
 
 /// The modal consumes its prepared decision once. A stale answer closes the
 /// question without discarding; another gesture or exit feed asks afresh.
+/// The controller's question takes Close or Cancel as its own answers, and
+/// a Close it does not offer (edits at risk) is no answer.
 export async function answerCloseConfirm(close: boolean): Promise<boolean> {
+  const question = closeView.question;
+  if (question?.owner === "local") {
+    if (!close) answerWindowQuestion(question.buttons[0]!.id);
+    else if (question.buttons.some((b) => b.id === "close")) answerWindowQuestion("close");
+    return true;
+  }
   const native = closeConfirmState.native;
   if (!native) return false;
   const prompt = closeConfirmState.resolve;
@@ -158,7 +290,7 @@ export async function answerCloseConfirm(close: boolean): Promise<boolean> {
 export function resolveCloseConfirm(choice: CloseConfirmChoice): void {
   const r = closeConfirmState.resolve;
   closeConfirmState.resolve = null;
-  closeConfirmState.open = false;
+  closeConfirmState.prompt = false;
   closeConfirmState.native = null;
   closeConfirmState.twoChoice = false;
   closeConfirmState.moved = null;
@@ -172,23 +304,35 @@ export function cancelCloseConfirmForConnectionChange(): void {
   resolveCloseConfirm("cancel");
 }
 
-/// Write every tab's unsaved input to its recovery buffer, then ask the
+/// Hide this window. On a desktop with the close preflight the controller
+/// prepares the hide and the hide goes ahead unasked when nothing is at
+/// risk; with edits at risk the window's question asks first. Elsewhere,
+/// write every tab's unsaved input to its recovery buffer, then ask the
 /// desktop to bury this window. The prompt's Hide, the hide chord, the host's
 /// hide command and the command deck's row all hide through here. The bury
 /// closes a workspace window's webview, and the page cannot count on an
 /// unload event then; a control terminal's window is hidden in place, where
 /// the write costs nothing. Off the desktop only the write happens. Resolves
 /// with why the desktop kept the window shown, which also goes to the status
-/// bar so a hide from the chord or the command deck reads it, or with `null`.
+/// bar so a hide from the chord or the command deck reads it, or with `null`
+/// (always `null` from the controller, whose status line says why).
 export async function flushAndHideWindow(): Promise<string | null> {
+  if (isManagedNativeCloseSurface()) {
+    const start = startWindowClose("red-dot");
+    if (start === "started") armHideGesture();
+    if (start !== "legacy") return null;
+  }
   flushEditsBeforeLeave();
   const refusal = await hideWindowFromCloseConfirm();
   if (refusal) setTransientStatus(refusal);
   return refusal;
 }
 
-/// Save unsaved input and ask native admission before discarding. Older hosts
-/// keep the existing refusal check and caller-owned discard. A cancelled or
+/// Close this window. On a desktop with the close preflight the controller
+/// drains, asks and has the desktop close it, and the caller's discard never
+/// runs: the desktop removes the window's record itself. Older hosts save
+/// unsaved input and ask native admission before discarding, or keep the
+/// existing refusal check and caller-owned discard. A cancelled or
 /// superseded legacy prompt leaves the window alone; native answers recheck
 /// the page's occupancy and the host's current consequence themselves.
 export async function flushAndCloseWindow(options?: {
@@ -197,8 +341,9 @@ export async function flushAndCloseWindow(options?: {
   discard: () => void;
   stillWanted?: () => boolean;
 }): Promise<string | null> {
+  if (isManagedNativeCloseSurface() && startWindowClose("explicit") !== "legacy") return null;
   flushEditsBeforeLeave();
-  if (isManagedNativeCloseSurface() && await requestNativeWindowClose()) return null;
+  if (isManagedNativeCloseSurface() && await olderDesktopClose({})) return null;
   if (options) {
     const refusal = await closeWindowRefusal();
     if (options.stillWanted && !options.stillWanted()) return null;
@@ -211,6 +356,42 @@ export async function flushAndCloseWindow(options?: {
   if (isTauriDesktop()) {
     const result = await requestCloseWindow();
     if (!result.ok) recoverFailedWindowClose(result.reason);
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// An inert page's recovery.
+
+/// The text the tab `tabId` holds now and the file name a download takes;
+/// null once the tab is gone.
+function recoveryText(tabId: string): { text: string; filename: string } | null {
+  const tab = openFileTabs().find((t) => t.id === tabId);
+  return tab ? { text: tab.content, filename: basename(tab.path) } : null;
+}
+
+/// Copy the text the tab `tabId` holds now to the clipboard, which resumes
+/// no write in this window. Resolves with why it failed, or `null`.
+export async function copyRecoveryText(tabId: string): Promise<string | null> {
+  const found = recoveryText(tabId);
+  if (found === null) return "the tab is gone";
+  let failure: string | null = null;
+  await copyTextToClipboard(found.text, { onError: (message) => (failure = message) });
+  return failure;
+}
+
+/// Save the text the tab `tabId` holds now as a file: the desktop's
+/// Downloads, or a browser download. Resolves with why it failed, or `null`.
+export async function downloadRecoveryText(tabId: string): Promise<string | null> {
+  const found = recoveryText(tabId);
+  if (found === null) return "the tab is gone";
+  const bytes = new TextEncoder().encode(found.text);
+  try {
+    if (hostRunsTransfer("begin_generated_download")) await saveBytesToDownloads(bytes, found.filename);
+    else if (hostSavesPageBytes()) downloadBytes(bytes, found.filename, "text/plain");
+    else return "not available in the Android app yet";
+  } catch (err) {
+    return errorText(err);
   }
   return null;
 }

@@ -272,6 +272,117 @@ describe("starting a window close", () => {
       question: null,
     });
   });
+
+  test("the terminal exit asked at boot, while the desktop has not said one is pending, drains nothing and leaves a tab's close free to ask", async () => {
+    const b = await boot();
+    const { api } = (await import("../api/client")) as typeof import("../api/client");
+    vi.spyOn(api, "write").mockRejectedValue(new Error("disk full"));
+    const notify = (await import("./notify.svelte")) as typeof import("./notify.svelte");
+    const notices: string[] = [];
+    notify.setNotifyHandler((msg) => notices.push(msg));
+    const flushes: string[] = [];
+    const stop = b.p.tabs.registerPendingEditFlush("t1", { send: () => void flushes.push("send"), hold: () => (flushes.push("hold"), false) });
+    const exit = deferred<unknown>();
+    host.answer("prepare_window_close", (args) => ((args as { terminalExit?: boolean }).terminalExit ? exit.promise : decision()));
+    expect(b.cp.beginWindowClose({ source: "terminal-exit", twoChoice: true })).toBe("started");
+    await settled(b);
+    const probe = { flushes: [...flushes], phase: b.cp.closeView.phase };
+    const closing = b.p.tabs.closeTab("pane-test", "t1");
+    await settled(b);
+    const tabAsks = b.p.confirm.confirmState.open;
+    if (tabAsks) b.p.confirm.resolveConfirm(false);
+    await closing;
+    exit.resolve(null);
+    await settled(b);
+    stop();
+
+    expect({ probe, tabAsks, notices, open: b.p.harness.readTab("t1") !== undefined, phase: b.cp.closeView.phase }).toEqual({
+      probe: { flushes: [], phase: "idle" },
+      tabAsks: true,
+      notices: [],
+      open: true,
+      phase: "idle",
+    });
+  });
+
+  test("a second terminal exit while the desktop is still asked about the first is busy and asks nothing", async () => {
+    const b = await boot();
+    const exit = deferred<unknown>();
+    host.answer("prepare_window_close", () => exit.promise);
+    const first = b.cp.beginWindowClose({ source: "terminal-exit", twoChoice: true });
+    await settled(b);
+    const second = b.cp.beginWindowClose({ source: "terminal-exit", twoChoice: true });
+    await settled(b);
+    const prepares = host.sent("prepare_window_close").length;
+    exit.resolve(null);
+    await settled(b);
+
+    expect({ first, second, prepares, phase: b.cp.closeView.phase }).toEqual({ first: "started", second: "busy", prepares: 1, phase: "idle" });
+  });
+
+  test("a terminal exit the desktop says is pending while a tab's close holds the page is left to the desktop", async () => {
+    const b = await boot();
+    const { api } = (await import("../api/client")) as typeof import("../api/client");
+    vi.spyOn(api, "write").mockRejectedValue(new Error("disk full"));
+    const exit = deferred<unknown>();
+    host.answer("prepare_window_close", () => exit.promise);
+    expect(b.cp.beginWindowClose({ source: "terminal-exit", twoChoice: true })).toBe("started");
+    await settled(b);
+    const closing = b.p.tabs.closeTab("pane-test", "t1");
+    await settled(b);
+    const tabAsks = b.p.confirm.confirmState.open;
+    exit.resolve(decision({ terminal_exit: true }));
+    await settled(b);
+    const windowQuestion = b.cp.closeView.question;
+    if (tabAsks) b.p.confirm.resolveConfirm(true);
+    await closing;
+    const closed = b.p.harness.readTab("t1") === undefined;
+
+    expect({ tabAsks, windowQuestion, closed, answers: host.sent("answer_window_close"), prepares: host.sent("prepare_window_close").length }).toEqual({
+      tabAsks: true,
+      windowQuestion: null,
+      closed: true,
+      answers: [],
+      prepares: 1,
+    });
+  });
+
+  test.each([
+    ["reads as the desktop was told, goes on with that decision", false, ["prepare", "hold", "send", "hold"]],
+    ["moved while it drained, asks the desktop again", true, ["prepare", "hold", "send", "hold", "prepare"]],
+  ])("a terminal exit the desktop says is pending drains after the decision, and a page that %s", async (_name, lands, order) => {
+    const b = await boot();
+    const events: string[] = [];
+    let landed = !lands;
+    const stop = b.p.tabs.registerPendingEditFlush("t1", {
+      send: () => void events.push("send"),
+      hold: () => {
+        events.push("hold");
+        // A key the editor held lands as the drain reads it.
+        if (!landed) {
+          landed = true;
+          b.p.tabs.setTabContentByPerson(b.p.harness.readTab("t1")!, "landed while draining");
+        }
+        return false;
+      },
+    });
+    host.answer("prepare_window_close", () => {
+      events.push("prepare");
+      return decision({ terminal_exit: true });
+    });
+    expect(b.cp.beginWindowClose({ source: "terminal-exit", twoChoice: true })).toBe("started");
+    await settled(b);
+    stop();
+    const prepares = host.sent("prepare_window_close") as Array<{ documentEditRevision: number }>;
+    const answers = host.sent("answer_window_close") as Answer[];
+
+    expect({
+      events,
+      revisionMoved: prepares.length === 2 && prepares[1]!.documentEditRevision > prepares[0]!.documentEditRevision,
+      answers: answers.map((a) => [a.close, a.decision === `dec-${nextDecision - 1}`]),
+      phase: b.cp.closeView.phase,
+    }).toEqual({ events: order, revisionMoved: lands, answers: [[false, true]], phase: "idle" });
+  });
 });
 
 describe("a continuation of a close no longer current", () => {
