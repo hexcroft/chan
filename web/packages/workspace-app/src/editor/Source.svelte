@@ -22,6 +22,7 @@
     createValueSync,
     createViewInputWatch,
     findField,
+    frozenEditFilter,
     isLocalEdit,
     makeFindAdapter,
     makeThemeCompartment,
@@ -65,6 +66,7 @@
     onLocalEdit,
     onSubmit,
     surface = "editor",
+    frozen = () => false,
   }: {
     value: string;
     /// Workspace-relative file path. Drives the language pack picked for
@@ -114,6 +116,11 @@
     /// follows, as on `Wysiwyg.svelte`: file tabs are the "editor" surface,
     /// the Rich Prompt the "terminal" one beneath it.
     surface?: "editor" | "terminal";
+    /// Whether a close holds this editor's tab frozen, asked at each
+    /// transaction: while it answers true the person's own edits are dropped
+    /// (`frozenEditFilter`). The host asks for its own tab only, so a close
+    /// of another pane's tab never freezes this editor.
+    frozen?: () => boolean;
   } = $props();
 
   /// True once we've placed the caret at `initialCaret` after the
@@ -356,6 +363,7 @@
         breathingRoom(),
         findField,
         rightClickNoSelect(),
+        frozenEditFilter(() => frozen()),
         EditorView.updateListener.of((u) => {
           inputWatch.note(u.view);
           if (onLocalEdit) for (const tr of u.transactions) if (isLocalEdit(tr)) onLocalEdit();

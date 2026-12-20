@@ -1,0 +1,318 @@
+// @vitest-environment jsdom
+//
+// A tab body under the close barrier. While a close holds a tab frozen its
+// body reads as read only, its editors drop the person's keys, and Restore
+// puts nothing in it; once the close lets the tab go the body is as it was,
+// a read-mode tab still read only. A close of one pane's tab leaves another
+// pane's tab writable. A drawing whose held change could not be counted
+// reports its hold as uncaptured, so a close's capture check stops before it
+// freezes anything, whether or not the drawing's copy was already kept.
+
+import { EditorView } from "@codemirror/view";
+import { mount, tick, unmount } from "svelte";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+
+const { render, unmountRoot, countFails } = vi.hoisted(() => ({
+  render: vi.fn(),
+  unmountRoot: vi.fn(),
+  // Whether the count of the person's edit throws.
+  countFails: { on: false },
+}));
+vi.mock("react-dom/client", () => ({ createRoot: () => ({ render, unmount: unmountRoot }) }));
+vi.mock("react", () => ({
+  Component: class {
+    props: unknown;
+    state: Record<string, unknown> = {};
+    constructor(props: unknown) { this.props = props; }
+  },
+  createElement: (type: unknown, props: Record<string, unknown>, child?: unknown) =>
+    ({ type, props: child === undefined ? props : { ...props, children: child } }),
+}));
+vi.mock("@excalidraw/excalidraw", async () => (await import("../__tests__/excalidrawLibrary")).excalidrawModule);
+vi.mock("../editor/excalidrawAssets", () => ({ configureExcalidrawAssets: () => {} }));
+vi.mock("../state/sceneSync.svelte", async (original) => ({
+  ...await original<typeof import("../state/sceneSync.svelte")>(),
+  isSceneSyncEligible: () => false,
+}));
+vi.mock("../state/recoveryCopies.svelte", async (original) => {
+  const actual = await original<typeof import("../state/recoveryCopies.svelte")>();
+  return {
+    ...actual,
+    bumpLocalEdit: (lifetime: string) => {
+      if (countFails.on) throw new Error("count failed");
+      actual.bumpLocalEdit(lifetime);
+    },
+  };
+});
+
+import FileEditorTab from "./FileEditorTab.svelte";
+import { fileTab } from "../__tests__/tabs";
+import { boardPropsFromRender, excalidrawBoard } from "../__tests__/excalidrawLibrary";
+import { installRecovery } from "../__tests__/recoveryStorage";
+import { installDemoWorkspace, uninstallDemoWorkspace } from "../demo/install";
+import { trackTimers, type TimerTrack } from "../demo/timers";
+import { closeBarrierOp, lowerCloseBarrier, raiseCloseBarrier } from "../state/closeBarrier.svelte";
+import { bufferKey } from "../state/editorBuffer";
+import { copyStatus, storeCopyNow } from "../state/recoveryCopies.svelte";
+import { refreshWorkspace } from "../state/store.svelte";
+import { clearRecentlyClosedTabsForTest, holdTabEdits, layout, type FileTab, type LeafNode } from "../state/tabs.svelte";
+import { installEditorDom } from "../__tests__/wysiwyg";
+
+installEditorDom();
+
+const PATH = "notes/plan.md";
+const DRAWING_PATH = "boards/plan.excalidraw";
+const DRAWING = JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements: [], appState: {}, files: {} });
+const mounted: Array<Record<string, unknown>> = [];
+let timers: TimerTrack;
+let stopRecovery: () => void = () => {};
+
+beforeEach(async () => {
+  timers = trackTimers();
+  countFails.on = false;
+  render.mockReset();
+  installDemoWorkspace({
+    metadata: { workspaceRoot: "demo", label: "demo", generatedAt: 1_700_000_000_000, fileCount: 2, textCount: 2 },
+    files: [
+      { path: PATH, kind: "document", size: 5, mtime: 100, content: "hello" },
+      { path: DRAWING_PATH, kind: "text", size: DRAWING.length, mtime: 100, content: DRAWING },
+    ],
+  });
+  await refreshWorkspace();
+  localStorage.clear();
+  localStorage.setItem("chan.docsync", "0");
+});
+
+afterEach(async () => {
+  const op = closeBarrierOp();
+  if (op !== null) lowerCloseBarrier(op);
+  for (const component of mounted.splice(0)) unmount(component);
+  document.body.innerHTML = "";
+  await settle(2);
+  stopRecovery();
+  stopRecovery = () => {};
+  clearRecentlyClosedTabsForTest();
+  uninstallDemoWorkspace();
+  timers.release();
+  localStorage.clear();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+async function settle(turns = 6): Promise<void> {
+  for (let i = 0; i < turns; i += 1) {
+    await tick();
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+/// Lays `seeds` out one to a pane, side by side, mounts each tab's body, and
+/// answers the tabs as the layout holds them with the body each is in.
+async function host(...seeds: FileTab[]): Promise<{ tab: FileTab; target: HTMLElement; pane: string }[]> {
+  const panes = seeds.map((seed, i) => ({ kind: "leaf" as const, id: `barrier-pane-${i}`, tabs: [seed], activeTabId: seed.id }));
+  const nodes: Record<string, (typeof layout.nodes)[string]> = {};
+  for (const p of panes) nodes[p.id] = p;
+  let root = panes[0]!.id;
+  for (let i = 1; i < panes.length; i += 1) {
+    const id = `barrier-split-${i}`;
+    nodes[id] = { kind: "split", id, direction: "row", a: root, b: panes[i]!.id, ratio: 0.5 };
+    root = id;
+  }
+  layout.nodes = nodes;
+  layout.rootId = root;
+  layout.activePaneId = panes[0]!.id;
+  const hosted = panes.map((p) => {
+    const tab = (layout.nodes[p.id] as LeafNode).tabs[0] as FileTab;
+    const target = document.body.appendChild(document.createElement("div"));
+    mounted.push(mount(FileEditorTab, { target, props: { tab, active: true, focused: false } }));
+    return { tab, target, pane: p.id };
+  });
+  await settle();
+  return hosted;
+}
+
+function editorView(target: HTMLElement): EditorView {
+  const content = target.querySelector<HTMLElement>(".cm-content");
+  if (!content) throw new Error("no .cm-content mounted");
+  return EditorView.findFromDOM(content)!;
+}
+
+/// Whether the person can type into the body's editor.
+const writable = (target: HTMLElement) => target.querySelector(".cm-content")?.getAttribute("contenteditable") === "true";
+
+/// A key the person types at the end of the editor's text.
+function typeAtEnd(view: EditorView, text: string): void {
+  view.dispatch({ changes: { from: view.state.doc.length, insert: text }, userEvent: "input.type" });
+}
+
+const freeze = (opId: string, lifetimes: string[], panes: string[] = []) =>
+  raiseCloseBarrier(opId, { kind: "targets", lifetimes: new Set(lifetimes), panes: new Set(panes) });
+
+describe.each(["source", "wysiwyg"] as const)("a %s tab", (mode) => {
+  test("reads as read only while a close holds it frozen, and as writable once the close lets it go", async () => {
+    const [{ tab, target }] = await host(fileTab({ id: "frozen-tab", path: PATH, mode, content: "hello", saved: "hello" }));
+    const before = writable(target);
+    freeze("op-1", [tab.tabLifetimeId]);
+    await settle(1);
+    const frozen = writable(target);
+    lowerCloseBarrier("op-1");
+    await settle(1);
+
+    expect({ before, frozen, after: writable(target) }).toEqual({ before: true, frozen: false, after: true });
+  });
+
+  test("in read mode stays read only after a close that held it frozen lets it go", async () => {
+    const [{ tab, target }] = await host(fileTab({ id: "read-tab", path: PATH, mode, content: "hello", saved: "hello", readMode: true }));
+    freeze("op-1", [tab.tabLifetimeId]);
+    await settle(1);
+    lowerCloseBarrier("op-1");
+    await settle(1);
+
+    expect(writable(target)).toBe(false);
+  });
+
+  test("in another pane takes a key while a close holds the first pane's tab frozen and drops the key typed there", async () => {
+    const [a, b] = await host(
+      fileTab({ id: "closing-tab", path: PATH, mode, content: "hello", saved: "hello" }),
+      fileTab({ id: "staying-tab", path: "notes/other.md", mode, content: "other", saved: "other" }),
+    );
+    freeze("op-1", [a!.tab.tabLifetimeId], [a!.pane]);
+    await settle(1);
+    typeAtEnd(editorView(a!.target), "!");
+    typeAtEnd(editorView(b!.target), "?");
+    await settle(1);
+
+    expect({ closing: a!.tab.content, staying: b!.tab.content, stayingWritable: writable(b!.target) }).toEqual({
+      closing: "hello",
+      staying: "other?",
+      stayingWritable: true,
+    });
+  });
+});
+
+/// Leave the text an earlier page load kept for `path`, as that load left it.
+function strand(path: string, content: string): void {
+  localStorage.setItem(bufferKey(path), JSON.stringify({ content, updatedAt: Date.now(), path, sessionId: "an-earlier-load" }));
+}
+
+/// Hosts a drawing tab over `content` and starts its board.
+async function drawing(content: string) {
+  let ready!: (props: ReturnType<typeof boardPropsFromRender>) => void;
+  const rendered = new Promise<ReturnType<typeof boardPropsFromRender>>((resolve) => (ready = resolve));
+  render.mockImplementation((element: unknown) => ready(boardPropsFromRender(element)));
+  const [{ tab }] = await host(fileTab({ id: "drawing-tab", path: DRAWING_PATH, fileKind: "text", mode: "canvas", content, saved: DRAWING }));
+  await rendered;
+  const board = excalidrawBoard(() => render.mock.calls.at(-1)![0] as unknown);
+  await board.start();
+  return { tab, board };
+}
+
+describe("Restore of an earlier page load's text", () => {
+  async function pressRestore(): Promise<void> {
+    await vi.waitFor(() => expect(document.querySelector(".recovery-banner-restore")).not.toBeNull());
+    document.querySelector<HTMLButtonElement>(".recovery-banner-restore")!.click();
+    await settle(2);
+  }
+
+  beforeEach(() => {
+    stopRecovery = installRecovery();
+  });
+
+  test("puts nothing in a tab a close holds frozen, and keeps the offer", async () => {
+    strand(PATH, "recovered");
+    const [{ tab }] = await host(fileTab({ id: "restore-tab", path: PATH, mode: "source", content: "hello", saved: "hello" }));
+    freeze("op-1", [tab.tabLifetimeId]);
+    await pressRestore();
+
+    expect({ text: tab.content, offered: document.querySelector(".recovery-banner-restore") !== null }).toEqual({
+      text: "hello",
+      offered: true,
+    });
+  });
+
+  test("puts the text in a tab a close of another tab holds no freeze over", async () => {
+    strand(PATH, "recovered");
+    const [{ tab }] = await host(fileTab({ id: "restore-tab", path: PATH, mode: "source", content: "hello", saved: "hello" }));
+    freeze("op-1", ["another-lifetime"]);
+    await pressRestore();
+
+    expect(tab.content).toBe("recovered");
+  });
+
+  test("puts nothing on a drawing a close holds frozen, and keeps the offer", async () => {
+    const recovered = JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements: [{ id: "recovered", type: "rectangle", version: 1, versionNonce: 1, isDeleted: false }], appState: {}, files: {} });
+    strand(DRAWING_PATH, recovered);
+    const { tab } = await drawing(DRAWING);
+    freeze("op-1", [tab.tabLifetimeId]);
+    await pressRestore();
+
+    expect({ text: tab.content, offered: document.querySelector(".recovery-banner-restore") !== null }).toEqual({
+      text: DRAWING,
+      offered: true,
+    });
+  });
+
+  test("puts the text on a drawing a close of another tab holds no freeze over", async () => {
+    const recovered = JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements: [{ id: "recovered", type: "rectangle", version: 1, versionNonce: 1, isDeleted: false }], appState: {}, files: {} });
+    strand(DRAWING_PATH, recovered);
+    const { tab } = await drawing(DRAWING);
+    freeze("op-1", ["another-lifetime"]);
+    await pressRestore();
+
+    expect(tab.content).toBe(recovered);
+  });
+});
+
+describe("a drawing a close holds frozen", () => {
+  test("is in view mode and puts nothing its board reports in the tab until the close lets it go", async () => {
+    const { tab, board } = await drawing(DRAWING);
+    freeze("op-1", [tab.tabLifetimeId]);
+    await settle(1);
+    const viewMode = boardPropsFromRender(render.mock.calls.at(-1)![0]).viewModeEnabled;
+    board.stroke({ id: "stroke", type: "rectangle", version: 1, versionNonce: 1, isDeleted: false });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    const frozenText = tab.content;
+    lowerCloseBarrier("op-1");
+    await new Promise((resolve) => setTimeout(resolve, 400));
+
+    expect({ viewMode, frozenText, after: tab.content.includes('"stroke"') }).toEqual({
+      viewMode: true,
+      frozenText: DRAWING,
+      after: true,
+    });
+  });
+});
+
+describe("a drawing's hold", () => {
+  test("reports a change whose count threw as uncaptured", async () => {
+    const { tab, board } = await drawing(DRAWING);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    board.stroke({ id: "stroke", type: "rectangle", version: 1, versionNonce: 1, isDeleted: false });
+    countFails.on = true;
+    const failed = holdTabEdits(tab.id);
+    countFails.on = false;
+
+    expect({ failed, inBuffer: tab.content.includes('"stroke"') }).toEqual({ failed: true, inBuffer: true });
+  });
+
+  test("reports a change whose count threw as uncaptured on a drawing whose copy was already kept", async () => {
+    stopRecovery = installRecovery();
+    const kept = JSON.stringify({ type: "excalidraw", version: 2, source: "chan", elements: [{ id: "kept", type: "rectangle", version: 1, versionNonce: 1, isDeleted: false }], appState: {}, files: {} });
+    const { tab, board } = await drawing(kept);
+    const protectedBefore = storeCopyNow(tab.tabLifetimeId).stored && copyStatus(tab.tabLifetimeId).stored;
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    board.stroke({ id: "stroke", type: "rectangle", version: 1, versionNonce: 1, isDeleted: false });
+    countFails.on = true;
+    const failed = holdTabEdits(tab.id);
+    countFails.on = false;
+
+    expect({ protectedBefore, failed }).toEqual({ protectedBefore: true, failed: true });
+  });
+
+  test("reports a change it counted as captured", async () => {
+    const { tab, board } = await drawing(DRAWING);
+    board.stroke({ id: "stroke", type: "rectangle", version: 1, versionNonce: 1, isDeleted: false });
+
+    expect({ held: holdTabEdits(tab.id), inBuffer: tab.content.includes('"stroke"') }).toEqual({ held: false, inBuffer: true });
+  });
+});

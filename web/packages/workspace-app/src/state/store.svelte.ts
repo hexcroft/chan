@@ -210,6 +210,7 @@ import { cancelGraphRefresh, graphData, noteGraphChanged, reloadGraph } from "./
 import { forgetLinkKinds, forgetLinkKindsAtFrame } from "../editor/widgets/wikilink";
 import { chanFetch, withTokenQuery } from "../api/transport";
 import { closeConfirmState } from "./closeConfirm.svelte";
+import { closeBarrierRefuses } from "./closeBarrier.svelte";
 import { confirmState, uiConfirm } from "./confirm.svelte";
 import { applyEditorToolPreferences } from "./editorTools.svelte";
 import {
@@ -1856,9 +1857,30 @@ function paneByIdOrActive(paneId: string | null | undefined): LeafNode | null {
   return node && node.kind === "leaf" ? node : null;
 }
 
+/// What a `cs pane` op touches, for the close barrier: the panes it names,
+/// and the lifetimes of the file tabs it would close. `close_all` touches
+/// every pane.
+function paneExecTouch(op: PaneExecOp): { panes: string[]; lifetimes: string[]; pageWide: boolean } {
+  if (op.kind === "close_all") return { panes: [], lifetimes: [], pageWide: true };
+  const p = paneByIdOrActive(op.pane_id);
+  const panes = p ? [p.id] : [];
+  let closing: readonly Tab[] = [];
+  if (op.kind === "swap") {
+    const other = paneByIdOrActive(op.other_pane_id);
+    if (other) panes.push(other.id);
+  } else if (op.kind === "close_tab" && p) {
+    const tabId = op.tab_id ?? paneActiveTabId(p);
+    closing = allPaneTabs(p).filter((t) => t.id === tabId);
+  } else if (op.kind === "close_pane" && p) {
+    closing = allPaneTabs(p);
+  }
+  const lifetimes = closing.flatMap((t) => (t.kind === "file" ? [t.tabLifetimeId] : []));
+  return { panes, lifetimes, pageWide: false };
+}
+
 /// The `op` payload of a `pane_exec` window_command (internally tagged on
 /// `kind`, mirroring the wire `PaneOp`).
-type PaneExecOp =
+export type PaneExecOp =
   | { kind: "focus"; pane_id: string; side?: PaneSide | null }
   | { kind: "split"; pane_id?: string | null; dir: "right" | "bottom"; focus?: boolean }
   | { kind: "resize"; pane_id?: string | null; delta: number }
@@ -1868,7 +1890,7 @@ type PaneExecOp =
   | { kind: "close_pane"; pane_id?: string | null; force?: boolean }
   | { kind: "close_all"; force?: boolean };
 
-type PaneExecResult = {
+export type PaneExecResult = {
   ok: boolean;
   summary: string;
   blocked: { tab: string; reason: string }[];
@@ -1887,8 +1909,16 @@ type PaneExecResult = {
 /// A pane's close releases its tabs' live sessions at once only when the
 /// command itself carries `force`: without it the sessions linger, so what
 /// a live board takes after the check still reaches its authority.
-async function applyPaneExec(op: PaneExecOp): Promise<PaneExecResult> {
+///
+/// While a close holds the close barrier over what the op names (its panes,
+/// the lifetimes of the file tabs it closes, every pane for `close_all`), the
+/// op does nothing and answers not ok, unless it is a step of that close
+/// (`byOp`).
+export async function applyPaneExec(op: PaneExecOp, byOp?: string): Promise<PaneExecResult> {
   const blocked: { tab: string; reason: string }[] = [];
+  if (closeBarrierRefuses(paneExecTouch(op), byOp)) {
+    return { ok: false, summary: "a close is in progress", blocked };
+  }
   switch (op.kind) {
     case "focus": {
       const p = paneByIdOrActive(op.pane_id);
@@ -1911,12 +1941,13 @@ async function applyPaneExec(op: PaneExecOp): Promise<PaneExecResult> {
         op.dir === "right" ? "row" : "column",
         "after",
         op.focus === true,
+        byOp,
       );
       if (!paneId) return { ok: false, summary: "split limit reached", blocked };
       // Same rule as the Hybrid Nav split: a window with no workspace has no
       // welcome surface, so the new pane gets a terminal rather than sitting
       // blank.
-      if (!windowCaps.workspace) openTerminalInPane(paneId, { focus: op.focus === true });
+      if (!windowCaps.workspace) openTerminalInPane(paneId, { focus: op.focus === true, byOp });
       return {
         ok: true,
         summary: `split pane ${p.id} ${op.dir}`,
@@ -1980,7 +2011,7 @@ async function applyPaneExec(op: PaneExecOp): Promise<PaneExecResult> {
         blocked.push({ tab: paneTabTitle(tab), reason });
         return { ok: false, summary: "blocked 1 tab", blocked };
       }
-      await closeTab(p.id, tab.id, { force: true });
+      await closeTab(p.id, tab.id, { force: true, byOp });
       return { ok: true, summary: "closed 1 tab", blocked };
     }
     case "close_pane": {
@@ -1991,7 +2022,7 @@ async function applyPaneExec(op: PaneExecOp): Promise<PaneExecResult> {
       collectBlocks(allPaneTabs(p), op.force, blocked);
       if (blocked.length)
         return { ok: false, summary: `blocked ${blocked.length} tab(s)`, blocked };
-      await closePane(p.id, { force: true, linger: !op.force });
+      await closePane(p.id, { force: true, linger: !op.force, byOp });
       return { ok: true, summary: `closed pane ${p.id}`, blocked };
     }
     case "close_all": {
@@ -2005,7 +2036,7 @@ async function applyPaneExec(op: PaneExecOp): Promise<PaneExecResult> {
         const node = layout.nodes[id];
         if (node && node.kind === "leaf") {
           closed += allPaneTabs(node).length;
-          await closePane(id, { force: true, linger: !op.force });
+          await closePane(id, { force: true, linger: !op.force, byOp });
         }
       }
       return { ok: true, summary: `closed ${closed} tab(s)`, blocked };

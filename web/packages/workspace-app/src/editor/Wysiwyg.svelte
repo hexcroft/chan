@@ -14,6 +14,7 @@
     createValueSync,
     createViewInputWatch,
     findField,
+    frozenEditFilter,
     isLocalEdit,
     makeFindAdapter,
     makeThemeCompartment,
@@ -110,6 +111,7 @@
     onWikiClick = () => {},
     onImageClick = () => {},
     onMentionClick = () => {},
+    frozen = () => false,
   }: {
     value: string;
     readonly?: boolean;
@@ -158,6 +160,12 @@
     onWikiClick?: (args: WikiLinkClickArgs) => void;
     onImageClick?: (args: ImageClickArgs) => void;
     onMentionClick?: (args: MentionClickArgs) => void;
+    /// Whether a close holds this editor's tab frozen. While it answers true
+    /// the person's own edits are dropped (`frozenEditFilter`) and the state
+    /// is read only, so a widget's write asks `isWidgetWritable` and is
+    /// refused. The host asks for its own tab only, so a close of another
+    /// pane's tab never freezes this editor.
+    frozen?: () => boolean;
   } = $props();
 
   /// One-shot snapshot of the persisted caret captured at mount time.
@@ -214,6 +222,15 @@
   // svelte-ignore state_referenced_locally
   const theme = makeThemeCompartment(effectiveHybridSurfaceTheme(surface));
   const editableCompartment = new Compartment();
+  /// The read-only state the close barrier sets while it holds this editor's
+  /// tab, and whether it is set now. The facet takes its first value, so it
+  /// is set first, and only while frozen: a host's own lock (a locked Rich
+  /// Prompt) is left to decide the rest of the time.
+  const frozenCompartment = new Compartment();
+  let frozenApplied = false;
+  function frozenReadOnly(on: boolean): Extension {
+    return on ? Prec.highest(EditorState.readOnly.of(true)) : [];
+  }
   const extraExtensionsCompartment = new Compartment();
   const trailingWhitespace = new Compartment();
   /// Compartment for the write-side bundle (bubble listener / bubble
@@ -600,6 +617,7 @@
 
   onMount(() => {
     if (!host) return;
+    frozenApplied = frozen();
     const state = EditorState.create({
       doc: value,
       selection: valueSync ? undefined : seedSelection(value),
@@ -679,6 +697,8 @@
         // tears them down without rebuilding the editor.
         writeSideCompartment.of(writeSideExtensions(readonly)),
         editableCompartment.of(EditorView.editable.of(!readonly)),
+        frozenCompartment.of(frozenReadOnly(frozenApplied)),
+        frozenEditFilter(() => frozen()),
         EditorView.updateListener.of((u) => {
           inputWatch.note(u.view);
           if (onLocalEdit) for (const tr of u.transactions) if (isLocalEdit(tr)) onLocalEdit();
@@ -945,6 +965,15 @@
   $effect(() => {
     if (!view) return;
     reconfigure(editableCompartment.reconfigure(EditorView.editable.of(!readonly)));
+  });
+
+  // Follow the close barrier over this editor's tab, as the readonly prop is
+  // followed above.
+  $effect(() => {
+    const isFrozen = frozen();
+    if (!view || isFrozen === frozenApplied) return;
+    frozenApplied = isFrozen;
+    reconfigure(frozenCompartment.reconfigure(frozenReadOnly(isFrozen)));
   });
 
   $effect(() => {

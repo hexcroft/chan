@@ -8,6 +8,7 @@
 import {
   Annotation,
   Compartment,
+  EditorState,
   RangeSetBuilder,
   StateEffect,
   StateField,
@@ -267,6 +268,16 @@ export function isLocalEdit(tr: Transaction): boolean {
     tr.annotation(sessionChange) !== true &&
     tr.annotation(mirrored) !== true
   );
+}
+
+/// Drops each of the person's own edits (`isLocalEdit`) while `frozen`
+/// answers true: a close has captured the editor's text and is about to keep
+/// or discard it, so a key that lands after that capture must not change the
+/// text it captured. Read-only mode alone does not stop a key CodeMirror reads
+/// late, nor a widget's dispatch. What a peer, the bound value, a live session
+/// or a hub brings still applies, and so does a change of the selection.
+export function frozenEditFilter(frozen: () => boolean): Extension {
+  return EditorState.transactionFilter.of((tr) => (isLocalEdit(tr) && frozen() ? [] : tr));
 }
 
 /// One editor's watch on the input its view has not read, as the hub keeps

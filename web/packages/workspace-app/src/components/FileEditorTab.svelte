@@ -193,6 +193,7 @@
   import { mayFocus } from "../state/keyboardOwner.svelte";
   import { registerFocusProbe, replicaFlagOn, tabDocFor, takeFocusHandoff } from "../state/tabDocs.svelte";
   import { bumpLocalEdit } from "../state/recoveryCopies.svelte";
+  import { closeBarrierRefuses, isLifetimeFrozen } from "../state/closeBarrier.svelte";
   // The Editor right-click menu carries no Open Inspector entry (the
   // pane chrome context menu has it) and no window-reload entry
   // (Cmd+R). Its reload row is different: it force-adopts the on-disk
@@ -342,7 +343,7 @@
     | {
         focusCanvas: () => void;
         flushPendingEdits: () => void;
-        holdPendingEdits: () => void;
+        holdPendingEdits: () => boolean;
         restoreOverScene: (json: string) => "not-live" | "applied" | "nothing-newer" | "unreadable";
       }
     | undefined = $state();
@@ -359,15 +360,18 @@
         sourceRef?.drainInput();
       },
       hold: () => {
-        canvasRef?.holdPendingEdits();
+        const canvasUncaptured = canvasRef?.holdPendingEdits() === true;
         const wysiwygUnread = wysiwygRef?.drainInput() === true;
         const sourceUnread = sourceRef?.drainInput() === true;
-        return wysiwygUnread || sourceUnread;
+        return canvasUncaptured || wysiwygUnread || sourceUnread;
       },
     }),
   );
   // The person's own edit in an editor or a board of this tab.
   const countLocalEdit = () => bumpLocalEdit(tab.tabLifetimeId);
+  // Whether a close holds this tab's editors frozen. Each editor asks for
+  // this tab alone, so a close of another pane's tab leaves them writable.
+  const editorsFrozen = () => isLifetimeFrozen(tab.tabLifetimeId);
 
   let ExcalidrawCanvas =
     $state<typeof import("../editor/ExcalidrawCanvas.svelte").default | null>(null);
@@ -616,6 +620,8 @@
   /// does, so an appState pick made before Restore claims nothing over the
   /// scene the authority sends after it.
   function applyOfferText(text: string): boolean {
+    // A close that has captured this tab's text keeps or discards that text.
+    if (closeBarrierRefuses({ lifetimes: [tab.tabLifetimeId] })) return false;
     const taken = canvasRef?.restoreOverScene(text) ?? "not-live";
     if (taken === "unreadable" || taken === "nothing-newer") {
       restoreNote =
@@ -685,9 +691,10 @@
   /// (no user-write bit) is reflected through `tab.fsWritable`
   /// and overrides the lamp so the user can't try to write.
   /// Per-tab so multi-pane layouts can mix read/write without
-  /// a global signal fighting between panes.
+  /// a global signal fighting between panes. A close that holds the tab
+  /// frozen makes it read only until the close lets it go.
   const readOnly = $derived(
-    tab.loading || tab.readMode || !tab.fsWritable || slidePreviewOpen,
+    tab.loading || tab.readMode || !tab.fsWritable || slidePreviewOpen || editorsFrozen(),
   );
   const loadingText = $derived(
     tab.loadProgress?.totalBytes
@@ -2188,6 +2195,7 @@
                 mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 shown={active}
                 readonly={readOnly}
+                frozen={editorsFrozen}
                 extraExtensions={hubExtensions}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}
@@ -2206,6 +2214,7 @@
                 mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 shown={active}
                 readonly={readOnly}
+                frozen={editorsFrozen}
                 extraExtensions={docExtensions}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
                 initialCaret={seed.caret}
@@ -2288,6 +2297,7 @@
             onLocalEdit={countLocalEdit}
             session={sceneSession}
             readonly={readOnly}
+            frozen={editorsFrozen}
             loaded={!tab.loading}
           />
         {/if}
@@ -2316,6 +2326,7 @@
                 mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 path={tab.path}
                 readonly={readOnly}
+                frozen={editorsFrozen}
                 extraExtensions={hubExtensions}
                 syntaxHighlight={tab.syntaxHighlight}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}
@@ -2330,6 +2341,7 @@
                 mayTakeFocus={() => mountMayFocus(seed.focus.handoff)}
                 path={tab.path}
                 readonly={readOnly}
+                frozen={editorsFrozen}
                 extraExtensions={docExtensions}
                 syntaxHighlight={tab.syntaxHighlight}
                 highlightTrailingWhitespace={tab.highlightTrailingWhitespace}

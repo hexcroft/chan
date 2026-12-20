@@ -88,6 +88,7 @@ import {
   rekeyCaret,
 } from "./caretIndex";
 import { newUuid } from "./ids";
+import { closeBarrierRefuses } from "./closeBarrier.svelte";
 import {
   bumpLocalEdit,
   flushEditsBeforeLeave as leaveWithEditsKept,
@@ -140,6 +141,9 @@ export type OpenFileOptions = {
   mode?: Mode;
   inspectorOpen?: boolean;
   outlineOpen?: boolean;
+  /// The close op this open is a step of, which the close barrier lets
+  /// through (`closeBarrierRefuses`).
+  byOp?: string;
 };
 
 /// Default mode for a freshly opened file. Excalidraw scenes land in
@@ -1720,13 +1724,15 @@ function forgetClosedTab(tabId: string): void {
 /// would drop it again with no close, or, where the layout has lost the
 /// closed tab's pane, it would go into the draft's own pane and vanish with
 /// the draft at Escape, its record already spent.
-export function reopenClosedTab(): boolean {
+export function reopenClosedTab(byOp?: string): boolean {
   if (paneMode.active) return false;
-  const entry = recentlyClosedTabs.pop();
-  if (!entry) return false;
-  const targetNode = layout.nodes[entry.paneId];
+  const last = recentlyClosedTabs.at(-1);
+  if (!last) return false;
+  const targetNode = layout.nodes[last.paneId];
   const target =
     targetNode && targetNode.kind === "leaf" ? targetNode : activePane();
+  if (closeBarrierRefuses({ panes: [target.id] }, byOp)) return false;
+  const entry = recentlyClosedTabs.pop()!;
   // A draft whose close discarded or promoted it, found its file missing or
   // followed the delete of its path has no file left there, so re-adding that
   // path would open a missing-file tab pointing at the just-deleted draft.
@@ -2108,6 +2114,9 @@ export type OpenTerminalOptions = {
   side?: PaneSide;
   /// Shell profile id for the new tab. Absent uses the server's default.
   profile?: string;
+  /// The close op this open is a step of, which the close barrier lets
+  /// through (`closeBarrierRefuses`).
+  byOp?: string;
 };
 
 export function openTerminalInActivePane(opts: OpenTerminalOptions = {}): TerminalTab | null {
@@ -2118,6 +2127,7 @@ export function openTerminalInPane(
   paneId: string,
   opts: OpenTerminalOptions = {},
 ): TerminalTab | null {
+  if (closeBarrierRefuses({ panes: [paneId] }, opts.byOp)) return null;
   const p = layout.nodes[paneId];
   if (!p || p.kind !== "leaf") return null;
   const side = opts.side ?? paneSide(p);
@@ -2197,14 +2207,20 @@ export type TerminalMovePayload = {
 /// mapping rather than two that drift. A payload without a snapshot, or with
 /// one this build does not read as a terminal, comes from a window on another
 /// version: the shell still arrives on the wire's common fields.
+///
+/// Null, with nothing attached, while a close holds the close barrier over
+/// the pane: the drop that brought the terminal is then not claimed, so the
+/// window it came from keeps it. `byOp` is the close op the open is a step of.
 export function reattachTerminalInPane(
   paneId: string,
   payload: TerminalMovePayload,
+  byOp?: string,
 ): TerminalTab | null {
   const p = layout.nodes[paneId];
   if (!p || p.kind !== "leaf") return null;
   const sessionId = payload.terminalSessionId?.trim();
   if (!sessionId) return null;
+  if (closeBarrierRefuses({ panes: [p.id] }, byOp)) return null;
   const snapshot = payload.ser?.k === "t" ? payload.ser : undefined;
   const group = payload.group?.trim();
   const tab: TerminalTab = snapshot
@@ -2252,12 +2268,18 @@ export type MovedTerminalPayload = {
 /// with a live session, as the start command and environment it describes do
 /// not travel. This build's snapshot of a tab with no session holds none of
 /// them; another build's might.
+///
+/// Null, with nothing opened, while a close holds the close barrier over the
+/// pane: the drop that brought the terminal is then not claimed, so the
+/// window it came from keeps it. `byOp` is the close op the open is a step of.
 export function openMovedTerminalInPane(
   paneId: string,
   payload: MovedTerminalPayload,
+  byOp?: string,
 ): TerminalTab | null {
   const p = layout.nodes[paneId];
   if (!p || p.kind !== "leaf") return null;
+  if (closeBarrierRefuses({ panes: [p.id] }, byOp)) return null;
   const snapshot = payload.ser?.k === "t" ? payload.ser : undefined;
   const group = payload.group?.trim();
   const tab: TerminalTab = snapshot
@@ -3443,6 +3465,9 @@ export function broadcastTerminalInput(
 
 type CloseTabsOptions = {
   force?: boolean;
+  /// The close op this close is a step of, which the close barrier lets
+  /// through (`closeBarrierRefuses`).
+  byOp?: string;
 };
 
 type ClosePaneOptions = CloseTabsOptions & {
@@ -4302,6 +4327,7 @@ export async function openInPane(
   path: string,
   opts: OpenFileOptions = {},
 ): Promise<void> {
+  if (closeBarrierRefuses({ panes: [paneId] }, opts.byOp)) return;
   const requestedDestination: TabDestination = { paneId, side: opts.side };
   if (!resolveTabDestination(requestedDestination)) return;
   // The extension may not be editable, but the file can still be plaintext (an
@@ -4818,6 +4844,7 @@ async function closeTabAsync(
   opts?: CloseTabOptions,
 ): Promise<void> {
   if (closingTabIds.has(tabId)) return;
+  if (closeBarrierRefuses(paneTouch([paneId], [tabNamedByClose(paneId, tabId)]), opts?.byOp)) return;
   closingTabIds.add(tabId);
   try {
     await closeTabOnce(paneId, tabId, opts);
@@ -5534,6 +5561,7 @@ export async function closeTabsInPane(
   const p = pane(paneId);
   const side = paneSide(p);
   const closing = [...mutablePaneTabs(p, side)];
+  if (closeBarrierRefuses(paneTouch([p.id], closing), opts?.byOp)) return false;
   if (!(await confirmCloseTabs(closing, opts))) return false;
   if (!(await runTerminalCloseSinks(closing))) return false;
   dropTabsById(new Set(closing.map((t) => t.id)));
@@ -5564,6 +5592,7 @@ export async function closePane(
 ): Promise<boolean> {
   const p = pane(paneId);
   const closing = [...paneTabs(p, "a"), ...paneTabs(p, "b")];
+  if (closeBarrierRefuses(paneTouch([p.id], closing), opts?.byOp)) return false;
   if (!(await confirmCloseTabs(closing, opts))) return false;
   if (!(await runTerminalCloseSinks(closing))) return false;
   dropTabsById(new Set(closing.map((tab) => tab.id)), opts?.force === true && !opts.linger);
@@ -5590,6 +5619,7 @@ export function reorderTab(
   tabId: string,
   toIndex: number,
   onSide?: PaneSide,
+  byOp?: string,
 ): void {
   const p = paneUnlessDraftOnly(paneId);
   if (!p) return;
@@ -5597,6 +5627,7 @@ export function reorderTab(
   const tabs = mutablePaneTabs(p, side);
   const from = tabs.findIndex((t) => t.id === tabId);
   if (from < 0) return;
+  if (closeBarrierRefuses(paneTouch([p.id], [tabs[from]!]), byOp)) return;
   const clamped = Math.max(0, Math.min(toIndex, tabs.length - 1));
   if (from === clamped) return;
   // Snapshot the tab before splicing so the proxied entry doesn't get
@@ -5995,6 +6026,45 @@ function layoutTabsMoved(): boolean {
   return false;
 }
 
+/// What sealing `draft` changes, for the close barrier: each pane the live
+/// layout or the draft holds alone, or whose tabs, shown side or place under
+/// its parent split differ between the two, the pane a staged spawn lands in,
+/// and the lifetimes of the file tabs those panes hold in either. A ratio is
+/// sizing and changes no pane.
+function paneModeTouch(draft: LayoutState): { panes: string[]; lifetimes: string[] } {
+  const shapes = (state: LayoutState): Map<string, string> => {
+    const parents = new Map<string, string>();
+    for (const node of Object.values(state.nodes)) {
+      if (node.kind !== "split") continue;
+      parents.set(node.a, `${node.id}/a/${node.direction}`);
+      parents.set(node.b, `${node.id}/b/${node.direction}`);
+    }
+    const out = new Map<string, string>();
+    for (const node of Object.values(state.nodes)) {
+      if (node.kind !== "leaf") continue;
+      const ids = (tabs: readonly Tab[] | undefined) => (tabs ?? []).map((t) => t.id);
+      out.set(node.id, JSON.stringify([parents.get(node.id) ?? "", paneSide(node), ids(node.tabs), ids(node.bTabs)]));
+    }
+    return out;
+  };
+  const live = shapes(layout);
+  const staged = shapes(draft);
+  const panes = new Set<string>();
+  for (const id of new Set([...live.keys(), ...staged.keys()])) {
+    if (live.get(id) !== staged.get(id)) panes.add(id);
+  }
+  if (paneMode.spawnIntent) panes.add(draft.activePaneId);
+  const lifetimes: string[] = [];
+  for (const state of [layout, draft]) {
+    for (const id of panes) {
+      const node = state.nodes[id];
+      if (node?.kind !== "leaf") continue;
+      for (const t of allPaneTabs(node)) if (t.kind === "file") lifetimes.push(t.tabLifetimeId);
+    }
+  }
+  return { panes: [...panes], lifetimes };
+}
+
 /// Seal the draft. In a tmux window the live tree stays tmux's: the caller
 /// sends what the draft staged (`paneMode.tmux`, read before this call) and
 /// tmux's next layout shows it, so only the focus moves, to the draft's pane
@@ -6005,8 +6075,13 @@ function layoutTabsMoved(): boolean {
 /// still being up after this call says the commit was refused. What a caller
 /// does after a commit (create the files of staged editors, save the
 /// session, toggle a dock) it does only where the mode has ended.
+///
+/// While a close holds the close barrier over the whole page, or over a pane
+/// or a tab the commit would change (`paneModeTouch`), the commit is refused
+/// too: the draft stays up as it was, not stale, and Escape still ends it.
 export function commitPaneMode(): void {
   if (!paneMode.active || !paneMode.draft || paneMode.stale) return;
+  if (closeBarrierRefuses(paneModeTouch(paneMode.draft))) return;
   if (paneMode.tmux) {
     if (layout.nodes[paneMode.draft.activePaneId]?.kind === "leaf") {
       layout.activePaneId = paneMode.draft.activePaneId;
@@ -6674,6 +6749,9 @@ export function paneModeStagedTabIds(): Set<string> {
 export type MoveTabOptions = {
   fromSide?: PaneSide;
   toSide?: PaneSide;
+  /// The close op this move is a step of, which the close barrier lets
+  /// through (`closeBarrierRefuses`).
+  byOp?: string;
 };
 export function moveTab(
   fromPaneId: string,
@@ -6687,9 +6765,10 @@ export function moveTab(
   if (!from || !to) return;
   const found = findTabInPane(from, tabId, opts.fromSide);
   if (!found) return;
+  if (closeBarrierRefuses(paneTouch([from.id, to.id], [found.tab]), opts.byOp)) return;
   const targetSide = opts.toSide ?? paneSide(to);
   if (fromPaneId === toPaneId && found.side === targetSide) {
-    if (toIndex !== undefined) reorderTab(fromPaneId, tabId, toIndex, found.side);
+    if (toIndex !== undefined) reorderTab(fromPaneId, tabId, toIndex, found.side, opts.byOp);
     return;
   }
   const targetTabs = mutablePaneTabs(to, targetSide);
@@ -6734,7 +6813,9 @@ export function selectTabInPane(paneId: string, tabId: string): void {
   bumpTabFocusPulse();
 }
 
-export function moveActiveTabToSide(targetSide: PaneSide): boolean {
+/// False, with nothing moved, while a close holds the close barrier over the
+/// pane or the tab, unless the move is a step of that close (`byOp`).
+export function moveActiveTabToSide(targetSide: PaneSide, byOp?: string): boolean {
   if (!panesHaveSides()) return false;
   const current = activeLayout();
   const p = activePane();
@@ -6745,6 +6826,7 @@ export function moveActiveTabToSide(targetSide: PaneSide): boolean {
   const sourceTabs = mutablePaneTabs(p, sourceSide);
   const sourceIndex = sourceTabs.findIndex((tab) => tab.id === activeId);
   if (sourceIndex < 0) return false;
+  if (closeBarrierRefuses(paneTouch([p.id], [sourceTabs[sourceIndex]!]), byOp)) return false;
   // The copy takes the board's input first, as in `reorderTab`.
   flushTabEdits([sourceTabs[sourceIndex]!]);
   // Hybrid Nav's draft holds the layout's own file tabs, so a move inside
@@ -6771,12 +6853,15 @@ export type PaneDropEdge = "left" | "right" | "top" | "bottom";
 /// Detach a tab into a new sibling pane at the requested edge of the
 /// target leaf. This is the body-drop counterpart to `moveTab`:
 /// tab-bar drops merge tab lists, body-edge drops split the target
-/// pane and make the moved tab the new sibling content.
+/// pane and make the moved tab the new sibling content. Nothing moves while
+/// a close holds the close barrier over either pane or the tab, unless the
+/// move is a step of that close (`byOp`).
 export function detachTabToPaneEdge(
   fromPaneId: string,
   tabId: string,
   targetPaneId: string,
   edge: PaneDropEdge,
+  byOp?: string,
 ): void {
   const fromNode = layout.nodes[fromPaneId];
   const targetNode = layout.nodes[targetPaneId];
@@ -6786,6 +6871,7 @@ export function detachTabToPaneEdge(
   const found = findTabInPane(fromNode, tabId);
   if (!found) return;
   if (fromPaneId === targetPaneId && allPaneTabs(fromNode).length <= 1) return;
+  if (closeBarrierRefuses(paneTouch([fromNode.id, targetNode.id], [found.tab]), byOp)) return;
 
   // The editor in the old place is torn down with the original, and what it
   // commits then lands on the original, so the copy takes its input first.
@@ -6918,7 +7004,9 @@ export function splitPane(
   direction: "row" | "column",
   placement: "before" | "after" = "after",
   focus = true,
+  byOp?: string,
 ): string | null {
+  if (closeBarrierRefuses({ panes: [paneId] }, byOp)) return null;
   if (!canSplit()) return null;
   const original = layout.nodes[paneId];
   if (!original || original.kind !== "leaf") return null;
@@ -7160,7 +7248,8 @@ export function setTabContentByPerson(tab: FileTab, content: string): "applied" 
 /// character of a live preedit, and nothing changed; a strip that deletes
 /// nothing is "applied" and counts no edit. A legacy tab takes the stripped
 /// text as the person's whole-text write.
-export function stripTabTrailingWhitespace(tab: FileTab): "applied" | "refused" {
+export function stripTabTrailingWhitespace(tab: FileTab, byOp?: string): "applied" | "refused" {
+  if (closeBarrierRefuses({ lifetimes: [tab.tabLifetimeId] }, byOp)) return "refused";
   const hub = hubFor(tab.id);
   if (hub !== undefined) {
     const change = trailingWhitespaceChange(hub.text());
@@ -7394,7 +7483,8 @@ export function clearFirstAttachConflict(tabId: string): void {
 
 /// The per-tab banner uses the same answer as the modal, even when another
 /// tab currently owns that window-level dialog.
-export function chooseFirstAttachForTab(tabId: string, action: "reload" | "overwrite"): void {
+export function chooseFirstAttachForTab(tabId: string, action: "reload" | "overwrite", byOp?: string): void {
+  if (barrierRefusesTab(tabId, byOp)) return;
   for (const choose of docFirstAttachChoices) if (choose(tabId, action)) return;
 }
 
@@ -7419,6 +7509,20 @@ function findFileTabById(tabId: string): { paneId: string; tab: FileTab } | null
     if (found?.tab.kind === "file") return { paneId, tab: found.tab };
   }
   return null;
+}
+
+/// Whether the close barrier refuses a change of the text of the file tab
+/// `tabId` names (`closeBarrierRefuses`): a close that captured that text
+/// keeps or discards it, so nothing replaces, writes or resolves it first.
+function barrierRefusesTab(tabId: string | null, byOp?: string): boolean {
+  const found = tabId === null ? null : findFileTabById(tabId);
+  return closeBarrierRefuses({ lifetimes: found ? [found.tab.tabLifetimeId] : [] }, byOp);
+}
+
+/// What a change of the layout touches, for the close barrier: the panes it
+/// changes and the lifetimes of the file tabs it closes or moves.
+function paneTouch(paneIds: readonly string[], tabs: readonly (Tab | null)[]): { panes: readonly string[]; lifetimes: string[] } {
+  return { panes: paneIds, lifetimes: tabs.flatMap((t) => (t?.kind === "file" ? [t.tabLifetimeId] : [])) };
 }
 
 /// The file tab `layout` holds for `tabId` right now, or null when no pane
@@ -7716,7 +7820,8 @@ function keepTextOverGoneFile(live: FileTab, verb: string): void {
 /// Discard the in-memory buffer for the conflicted tab and re-fetch
 /// from disk. The user picked Reload: their unsaved edits go away,
 /// the disk version takes over.
-export async function reloadConflictedTab(): Promise<void> {
+export async function reloadConflictedTab(byOp?: string): Promise<void> {
+  if (barrierRefusesTab(conflictDialog.tabId, byOp)) return;
   const asked: ConflictEntry = { ...conflictDialog };
   const tabId = conflictDialog.tabId;
   const kind = conflictDialog.kind;
@@ -7724,7 +7829,7 @@ export async function reloadConflictedTab(): Promise<void> {
   dismissConflict();
   if (!tabId) return;
   if (kind === "first_attach") {
-    chooseFirstAttachForTab(tabId, "reload");
+    chooseFirstAttachForTab(tabId, "reload", byOp);
     return;
   }
   const found = findFileTabById(tabId);
@@ -7917,7 +8022,8 @@ function isStaleResolution(e: unknown): boolean {
 /// Resolve a live-session conflict explicitly, or adopt the
 /// server-reported on-disk mtime as the classic path's next CAS
 /// token. Another external edit still re-prompts.
-export async function overwriteConflictedTab(): Promise<void> {
+export async function overwriteConflictedTab(byOp?: string): Promise<void> {
+  if (barrierRefusesTab(conflictDialog.tabId, byOp)) return;
   const asked: ConflictEntry = { ...conflictDialog };
   const tabId = conflictDialog.tabId;
   const kind = conflictDialog.kind;
@@ -7929,7 +8035,7 @@ export async function overwriteConflictedTab(): Promise<void> {
   dismissConflict();
   if (!tabId) return;
   if (kind === "first_attach") {
-    chooseFirstAttachForTab(tabId, "overwrite");
+    chooseFirstAttachForTab(tabId, "overwrite", byOp);
     return;
   }
   const found = findFileTabById(tabId);
@@ -11080,8 +11186,9 @@ function firstLeafId(nodeId: string): string {
   return firstLeafId(n.a);
 }
 
-export async function saveTab(t: Tab): Promise<void> {
+export async function saveTab(t: Tab, byOp?: string): Promise<void> {
   if (t.kind !== "file") return;
+  if (closeBarrierRefuses({ lifetimes: [t.tabLifetimeId] }, byOp)) return;
   await performSave(t);
 }
 
@@ -11708,7 +11815,8 @@ export function applyFsWritable(tabId: string, writable: boolean): void {
   if (found) found.tab.fsWritable = writable;
 }
 
-export async function reloadTabFromDisk(tabId: string): Promise<void> {
+export async function reloadTabFromDisk(tabId: string, byOp?: string): Promise<void> {
+  if (barrierRefusesTab(tabId, byOp)) return;
   const found = findFileTabById(tabId);
   if (!found) return;
   await loadTabContent(found.tab.id, found.tab.path);
@@ -11718,14 +11826,15 @@ export async function reloadTabFromDisk(tabId: string): Promise<void> {
 /// text over unsaved text where the file is there, so the person is asked
 /// first, as Reload from disk asks (`forceReloadFromDisk`). A missing file's
 /// text is kept by the load itself (`fileBackUnderText`).
-export async function reloadChangedOnDisk(tabId: string): Promise<void> {
+export async function reloadChangedOnDisk(tabId: string, byOp?: string): Promise<void> {
+  if (barrierRefusesTab(tabId, byOp)) return;
   const before = findFileTabById(tabId);
   if (!before) return;
   flushTabEdits([before.tab]);
   const found = findFileTabById(tabId);
   if (!found) return;
   if (found.tab.fileMissing === null && holdsUnsavedText(found.tab)) {
-    await forceReloadFromDisk(tabId);
+    await forceReloadFromDisk(tabId, byOp);
     return;
   }
   await loadTabContent(found.tab.id, found.tab.path);
@@ -11739,7 +11848,8 @@ export async function reloadChangedOnDisk(tabId: string): Promise<void> {
 /// stale authority right back -- while classic tabs simply re-fetch.
 /// Prompts before discarding unsaved edits or a conflict's authority
 /// side.
-export async function forceReloadFromDisk(tabId: string): Promise<void> {
+export async function forceReloadFromDisk(tabId: string, byOp?: string): Promise<void> {
+  if (barrierRefusesTab(tabId, byOp)) return;
   const before = findFileTabById(tabId);
   if (!before) return;
   flushTabEdits([before.tab]);
@@ -11904,7 +12014,8 @@ async function loadWhereNoSessionResolved(tabId: string, path: string, over: str
 /// Resolve a retained session conflict in favor of the live authority:
 /// the server's live text overwrites the external edit on disk. Destructive
 /// for the OTHER writer's content, so it confirms like the reload half.
-export async function overwriteDiskConflict(tabId: string): Promise<void> {
+export async function overwriteDiskConflict(tabId: string, byOp?: string): Promise<void> {
+  if (barrierRefusesTab(tabId, byOp)) return;
   const found = findFileTabById(tabId);
   if (!found || !found.tab.diskConflicted || found.tab.doc?.firstAttachChoice) return;
   await askOverwriteDisk(tabId, DOC_DISK_CONFLICT_BODY);
