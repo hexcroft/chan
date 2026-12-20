@@ -2046,17 +2046,7 @@ pub(crate) fn store(workspace: &Workspace, record: &RecoveryRecord) -> Result<()
     let written = workspace.editor_sessions()?.write_atomic_stream(
         &recovery_path,
         AtomicWriteKind::Bytes,
-        |sink| {
-            let mut writer = SinkWriter {
-                sink,
-                written: 0,
-                budget,
-                overflow: &mut overflow,
-            };
-            serde_json::to_writer(&mut writer, record).map_err(|error| {
-                ChanError::io_with_context(error.into(), "serialize editor-session recovery")
-            })
-        },
+        |sink| write_record(sink, record, budget, &mut overflow),
     );
     if overflow {
         tracing::warn!(
@@ -2098,15 +2088,7 @@ fn store_reported_in(store: &SidecarStore, record: &RecoveryRecord) -> Outcome<(
     let budget = record_budget(record.authority.write_budget);
     let mut overflow = false;
     let published = store.publish_record(&recovery_path, AtomicWriteKind::Bytes, |sink| {
-        let mut writer = SinkWriter {
-            sink,
-            written: 0,
-            budget,
-            overflow: &mut overflow,
-        };
-        serde_json::to_writer(&mut writer, record).map_err(|error| {
-            ChanError::io_with_context(error.into(), "serialize editor-session recovery")
-        })
+        write_record(sink, record, budget, &mut overflow)
     });
     match published {
         Outcome::Done(_) => Outcome::Done(()),
@@ -2256,6 +2238,35 @@ impl Write for SizeCounter {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+// JSON writes each escape separately. Coalesce those writes before the
+// sink makes a system call for each of them.
+const RECORD_BUFFER: usize = 64 * 1024;
+
+/// Serialize one record under its byte budget. A budget overrun sets
+/// `overflow` even if it is first detected by the final flush.
+fn write_record(
+    sink: &mut dyn AtomicWriteSink,
+    record: &RecoveryRecord,
+    budget: u64,
+    overflow: &mut bool,
+) -> Result<(), ChanError> {
+    let mut buffered = io::BufWriter::with_capacity(
+        RECORD_BUFFER,
+        SinkWriter {
+            sink,
+            written: 0,
+            budget,
+            overflow,
+        },
+    );
+    let written = serde_json::to_writer(&mut buffered, record)
+        .map_err(io::Error::from)
+        .and_then(|()| buffered.flush());
+    // Drop would retry a failed write with the bytes still in the buffer.
+    let (_writer, _unwritten) = buffered.into_parts();
+    written.map_err(|error| ChanError::io_with_context(error, "serialize editor-session recovery"))
 }
 
 /// Feeds serialized bytes to the atomic writer and fails past `budget`; the
@@ -2868,6 +2879,302 @@ mod tests {
             !place.exists(),
             "no older record and no skipped marker stays behind"
         );
+    }
+
+    /// A sink that keeps every chunk it is handed, counts every call, and
+    /// fails the `fail_at`th call, counted from one, and every call after
+    /// it, with `NotFound` where `not_found` is set and an I/O error
+    /// otherwise.
+    #[derive(Default)]
+    struct ChunkSink {
+        chunks: Vec<Vec<u8>>,
+        calls: usize,
+        fail_at: Option<usize>,
+        not_found: bool,
+    }
+
+    impl AtomicWriteSink for ChunkSink {
+        fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), ChanError> {
+            self.calls += 1;
+            if self.fail_at.is_some_and(|at| self.calls >= at) {
+                return Err(if self.not_found {
+                    ChanError::NotFound("the sink's file is gone".into())
+                } else {
+                    ChanError::Io("the sink cannot write".into())
+                });
+            }
+            self.chunks.push(chunk.to_vec());
+            Ok(())
+        }
+
+        fn bytes_written(&self) -> u64 {
+            self.chunks.iter().map(|chunk| chunk.len() as u64).sum()
+        }
+
+        fn limit(&self) -> u64 {
+            u64::MAX
+        }
+    }
+
+    impl ChunkSink {
+        fn bytes(&self) -> Vec<u8> {
+            self.chunks.concat()
+        }
+    }
+
+    /// Feed `record` to `sink` under its own budget, answering what the
+    /// feed answered and whether it overflowed.
+    fn feed(sink: &mut ChunkSink, record: &RecoveryRecord) -> (Result<(), ChanError>, bool) {
+        let mut overflow = false;
+        let fed = write_record(
+            sink,
+            record,
+            record_budget(record.authority.write_budget),
+            &mut overflow,
+        );
+        (fed, overflow)
+    }
+
+    /// `n` short lines, each of which JSON writes with an escape.
+    fn lines(n: usize) -> String {
+        (0..n).map(|i| format!("line {i}\n")).collect()
+    }
+
+    /// A document's record holding `text` as both of its copies.
+    fn twice(text: String) -> RecoveryRecord {
+        record(
+            text.clone(),
+            text,
+            chan_workspace::TEXT_WRITE_LIMIT,
+            RecoveryState::Dirty,
+        )
+    }
+
+    /// A record whose texts hold many short lines reaches its sink a
+    /// buffer at a time, not in a call for each run of a string and each
+    /// escape.
+    #[test]
+    fn a_record_reaches_its_sink_in_chunks_of_the_buffer() {
+        let n = 20_000;
+        let written = twice(lines(n));
+        let bytes = serde_json::to_vec(&written).unwrap().len();
+        let mut sink = ChunkSink::default();
+
+        let (fed, overflow) = feed(&mut sink, &written);
+
+        assert!(fed.is_ok() && !overflow, "{fed:?}");
+        let bound = bytes.div_ceil(65_536) + 2;
+        assert!(
+            sink.chunks.len() <= bound,
+            "{} chunks for {bytes} bytes of a record of {n} lines, at most {bound}",
+            sink.chunks.len()
+        );
+        assert_eq!(sink.bytes().len(), bytes);
+    }
+
+    /// The serialized text includes escapes and a four-byte character
+    /// straddling the first 64 KiB. Even a split there is valid for the
+    /// sidecar's streaming UTF-8 check.
+    #[test]
+    fn a_record_reaches_its_sink_as_its_serialization_byte_for_byte() {
+        let (_config, _root, workspace) = fixture();
+        let unit = "a\n\"q\"\\\u{1}\u{1f}\t\r\u{e9}\u{20ac}\u{1f600}z ";
+        for repeats in [40, 1_000, 20_000] {
+            let mut written = record(
+                format!("\u{1f600}{}", unit.repeat(repeats)),
+                "disk".into(),
+                chan_workspace::TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            if repeats > 40 {
+                let json = serde_json::to_string(&written).unwrap();
+                let pad = 65_534 - json.find('\u{1f600}').unwrap();
+                written.authority.content.insert_str(0, &"p".repeat(pad));
+            }
+            let expected = serde_json::to_vec(&written).unwrap();
+            let mut sink = ChunkSink::default();
+
+            let (fed, overflow) = feed(&mut sink, &written);
+
+            assert!(fed.is_ok() && !overflow, "{repeats}: {fed:?}");
+            assert!(
+                sink.bytes() == expected,
+                "{repeats}: serialized bytes differ"
+            );
+            if repeats == 40 {
+                assert!(expected.len() < 65_536);
+                continue;
+            }
+            assert_eq!(&expected[65_534..65_538], "\u{1f600}".as_bytes());
+            let path = recovery_path(written.kind, &written.path).unwrap();
+            workspace
+                .editor_sessions()
+                .unwrap()
+                .write_atomic_stream(&path, AtomicWriteKind::Bytes, |sink| {
+                    sink.write_chunk(&expected[..65_536])?;
+                    sink.write_chunk(&expected[65_536..])
+                })
+                .unwrap();
+            let loaded = load(&workspace, written.kind, &written.path)
+                .unwrap()
+                .record
+                .unwrap();
+            assert!(serde_json::to_vec(&loaded).unwrap() == expected);
+        }
+    }
+
+    /// Pad the baseline close to `target`, then pad the authority to the
+    /// exact length since changing it leaves the baseline hash untouched.
+    fn sized(kind: RecoveryKind, target: usize) -> RecoveryRecord {
+        let make = |baseline: usize, authority: usize| {
+            let mut made = record(
+                format!(
+                    "\u{e9}\u{20ac}\u{1f600} \"q\" \\ \u{1}\n{}",
+                    "a".repeat(authority)
+                ),
+                "b".repeat(baseline),
+                1024,
+                RecoveryState::Dirty,
+            );
+            if kind == RecoveryKind::Scene {
+                made.kind = RecoveryKind::Scene;
+                made.path = "a.excalidraw".into();
+            }
+            made
+        };
+        let len = |made: &RecoveryRecord| serde_json::to_vec(made).unwrap().len();
+        let baseline = target - len(&make(0, 0)) - 300;
+        let short = len(&make(baseline, 0));
+        let made = make(baseline, target - short);
+        assert_eq!(len(&made), target, "the record is exactly its size");
+        made
+    }
+
+    /// A document's older record may have a journal beside it and must
+    /// survive overflow. A drawing's older record must be removed.
+    #[test]
+    fn a_record_at_its_budget_is_published_and_one_past_it_publishes_nothing() {
+        let (_config, _root, workspace) = fixture();
+        let budget = record_budget(1024);
+        let documents = workspace.paths().editor_sessions.join("v1/documents");
+        let place = documents.join("a.md.json");
+        for size in [budget - 1, budget] {
+            let fits = sized(RecoveryKind::Document, size as usize);
+            assert!(matches!(
+                store_reported(&workspace, &fits),
+                Outcome::Done(())
+            ));
+            let expected = serde_json::to_vec(&fits).unwrap();
+            assert!(std::fs::read(&place).unwrap() == expected);
+            let loaded = load(&workspace, fits.kind, &fits.path)
+                .unwrap()
+                .record
+                .unwrap();
+            assert!(serde_json::to_vec(&loaded).unwrap() == expected);
+        }
+        let before = std::fs::read(&place).unwrap();
+        // One byte overflows at the flush, a larger excess during serialization.
+        for over in [budget + 1, budget + 70_000] {
+            let large = sized(RecoveryKind::Document, over as usize);
+            let answered = store_reported(&workspace, &large);
+            assert!(
+                matches!(
+                    answered,
+                    Outcome::NotDone(ChanError::WriteTooLarge { size, limit, .. })
+                        if size == budget + 1 && limit == budget
+                ),
+                "{over}: {answered:?}"
+            );
+            assert!(matches!(
+                store(&workspace, &large),
+                Err(ChanError::WriteTooLarge { .. })
+            ));
+            assert_eq!(std::fs::read(&place).unwrap(), before, "{over}");
+            assert_eq!(std::fs::read_dir(&documents).unwrap().count(), 1, "{over}");
+        }
+
+        let scenes = workspace.paths().editor_sessions.join("v1/scenes");
+        let place = scenes.join("a.excalidraw.json");
+        for (size, over) in [(budget - 1, budget + 1), (budget, budget + 70_000)] {
+            let fits = sized(RecoveryKind::Scene, size as usize);
+            store(&workspace, &fits).unwrap();
+            let expected = serde_json::to_vec(&fits).unwrap();
+            assert!(std::fs::read(&place).unwrap() == expected);
+            let loaded = load(&workspace, fits.kind, &fits.path)
+                .unwrap()
+                .record
+                .unwrap();
+            assert!(serde_json::to_vec(&loaded).unwrap() == expected);
+            let large = sized(RecoveryKind::Scene, over as usize);
+            let answered = store(&workspace, &large);
+            assert!(
+                matches!(
+                    answered,
+                    Err(ChanError::WriteTooLarge { size, limit, .. })
+                        if size == budget + 1 && limit == budget
+                ),
+                "{over}: {answered:?}"
+            );
+            assert!(!place.exists(), "{over}: the earlier record is removed");
+            let left = match std::fs::read_dir(&scenes) {
+                Ok(entries) => entries.count(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+                Err(error) => panic!("list scenes: {error}"),
+            };
+            assert_eq!(left, 0, "{over}: nothing is left");
+        }
+    }
+
+    /// A sink that fails on its first call, on a call in the middle, or on
+    /// the last, which the final flush makes, fails the feed with the
+    /// sink's error kind, and is called no more after the failing call.
+    #[test]
+    fn a_failing_sink_fails_the_record_and_is_called_no_more() {
+        let written = twice(lines(20_000));
+        let mut whole = ChunkSink::default();
+        assert!(feed(&mut whole, &written).0.is_ok());
+        let calls = whole.chunks.len();
+        assert!(calls >= 3, "{calls}");
+        for at in [1, calls / 2, calls] {
+            for not_found in [false, true] {
+                let mut sink = ChunkSink {
+                    fail_at: Some(at),
+                    not_found,
+                    ..ChunkSink::default()
+                };
+                let (fed, overflow) = feed(&mut sink, &written);
+                assert!(
+                    matches!(
+                        (&fed, not_found),
+                        (Err(ChanError::NotFound(_)), true) | (Err(ChanError::Io(_)), false)
+                    ),
+                    "{at}/{not_found}: {fed:?}"
+                );
+                assert!(!overflow, "{at}/{not_found}");
+                assert_eq!(
+                    sink.calls, at,
+                    "{at}/{not_found}: no call after the failing one"
+                );
+            }
+        }
+    }
+
+    /// A record smaller than the buffer reaches its sink whole, in one or
+    /// two chunks.
+    #[test]
+    fn a_record_smaller_than_the_buffer_reaches_its_sink_whole() {
+        let written = record("local".into(), "disk".into(), 1024, RecoveryState::Dirty);
+        let mut sink = ChunkSink::default();
+
+        let (fed, overflow) = feed(&mut sink, &written);
+
+        assert!(fed.is_ok() && !overflow, "{fed:?}");
+        assert!(
+            (1..=2).contains(&sink.chunks.len()),
+            "{} chunks",
+            sink.chunks.len()
+        );
+        assert_eq!(sink.bytes(), serde_json::to_vec(&written).unwrap());
     }
 
     #[test]
