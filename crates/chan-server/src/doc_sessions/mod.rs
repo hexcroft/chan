@@ -24855,6 +24855,10 @@ mod tests {
         /// unread answer. The session keeps its head, unrecorded, its slot
         /// with a step in flight and its record due; the tick takes that step
         /// as unsettled and rebases the head.
+        ///
+        /// The job is let go only once the reload's task has ended at its
+        /// abort: a poll of the task still running at the abort finds the job
+        /// held and returns, so no poll takes the job's answer.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_reload_dropped_during_its_invalidation_leaves_its_head_for_the_tick() {
             let fx = fixture(&[("a.md", "hello")]);
@@ -24863,6 +24867,10 @@ mod tests {
             let reloading = reload_in_task(&session, &fx);
             assert!(hold.entered(), "fixture: the invalidation is held");
             reloading.abort();
+            assert!(
+                bounded(reloading).await.unwrap_err().is_cancelled(),
+                "fixture: the reload ended at its abort"
+            );
             hold.release();
             drop(bounded(session.record_slot.lock()).await);
             let (unrecorded, due) = {
@@ -27906,7 +27914,7 @@ mod tests {
 
         /// Wait, within the test's bound, for `rx` to say its seam is reached,
         /// without blocking a thread of the runtime.
-        async fn reached(rx: &std::sync::mpsc::Receiver<()>) -> bool {
+        pub(super) async fn reached(rx: &std::sync::mpsc::Receiver<()>) -> bool {
             tokio::time::timeout(GATE_BOUND, async {
                 loop {
                     match rx.try_recv() {
@@ -28436,6 +28444,11 @@ mod tests {
         /// writer's answer leaves the intent open with no flush running: the
         /// next pass notes it maybe published, issues no writer call and
         /// takes no new capture.
+        ///
+        /// The flush runs on a current-thread runtime that only the test's
+        /// thread drives: once the write is at its seam no poll of the flush
+        /// is running, and the runtime's shutdown drops its tasks on that
+        /// thread before the writer answers.
         #[cfg(unix)]
         #[test]
         fn an_open_intent_found_with_no_flush_running_is_noted_maybe_published() {
@@ -28445,8 +28458,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let stopping = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+            let stopping = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
@@ -28460,7 +28472,7 @@ mod tests {
                 });
             }
             assert!(
-                seam.entered.recv_timeout(GATE_BOUND).is_ok(),
+                stopping.block_on(reached(&seam.entered)),
                 "fixture: the write reached its seam"
             );
             stopping.shutdown_background();
@@ -29035,7 +29047,7 @@ mod tests {
         use super::flush_intent::bounded;
         #[cfg(unix)]
         use super::flush_intent::{
-            flush_alone, intent_in_store, journal_kinds, note, store_name, At, WriterSeam,
+            flush_alone, intent_in_store, journal_kinds, note, reached, store_name, At, WriterSeam,
         };
         #[cfg(unix)]
         use super::pair_load::fail_stage;
@@ -29773,6 +29785,11 @@ mod tests {
         /// published and latches the cap as the sticky cap, which stands
         /// until a change of the session's state writes the budget: a reload
         /// over the file clears it.
+        ///
+        /// The flush runs on a current-thread runtime that only the test's
+        /// thread drives: once the write is at its seam no poll of the flush
+        /// is running, and the runtime's shutdown drops its tasks on that
+        /// thread before the writer answers.
         #[cfg(unix)]
         #[test]
         fn a_flush_found_lost_latches_its_cap_until_the_budget_is_written() {
@@ -29782,8 +29799,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let stopping = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
+            let stopping = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
@@ -29801,7 +29817,7 @@ mod tests {
                 });
             }
             assert!(
-                seam.entered.recv_timeout(GATE_BOUND).is_ok(),
+                stopping.block_on(reached(&seam.entered)),
                 "fixture: the write reached its seam"
             );
             let open = (limits(&session), caps(&session));
