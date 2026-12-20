@@ -1961,8 +1961,8 @@ pub async fn api_resolve_session_conflict(
     // `Retry-After`, and the page asks again once the workspace is open.
     if let Some(session) = state.doc_sessions.get(&path) {
         // The resolve runs as a task of its own: a request dropped meanwhile
-        // drops only its wait, so an overwrite whose write fails still puts
-        // its conflict back, and a reload still records the state it leaves.
+        // drops only its wait, so an overwrite still takes in its writer's
+        // answer, and a reload still records the state it leaves.
         let resolving = crate::routes::run_to_end("resolution", {
             let (state, workspace, session) = (
                 Arc::clone(&state),
@@ -15206,13 +15206,13 @@ mod scene_divert_tests {
         );
     }
 
-    /// A document's Overwrite whose write fails tells its pages the conflict
-    /// it holds again by the disk side's name as well as its time. Another
+    /// A document's Overwrite whose write fails leaves its conflict as it
+    /// was, over the side a read names by its time and its name. Another
     /// program writes the file between the overwrite's look and its write
     /// and puts the file's time back: the write takes nothing, the overwrite
-    /// answers 409, and the page hears the conflict end and then start again
-    /// over the side it held, named as a read named it before the overwrite
-    /// and names it still.
+    /// answers 409, and the page, never told the conflict ended, hears no
+    /// `conflict` frame; a read names the side it held, as it named it before
+    /// the overwrite.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_documents_overwrite_that_fails_names_the_side_its_conflict_holds_again() {
         let (_cfg, root, state) = divert_app();
@@ -15266,15 +15266,7 @@ mod scene_divert_tests {
             ),
             (
                 StatusCode::CONFLICT,
-                vec![
-                    json!({"type": "conflict", "active": false, "disk_mtime_ns": time.to_string()}),
-                    json!({
-                        "type": "conflict",
-                        "active": true,
-                        "disk_mtime_ns": time.to_string(),
-                        "disk_side": shown.1.clone().unwrap_or(Value::Null),
-                    }),
-                ],
+                Vec::<Value>::new(),
                 shown.clone(),
                 true,
             ),
