@@ -3342,14 +3342,19 @@ impl DocSession {
             _ => None,
         };
         if let Some(merged) = merged {
-            // The merged text is new to every page, so it is numbered past
-            // the record and the log starts there: a resume at the record's
-            // version, naming no object, gets the snapshot. The disk the
-            // merge read is the new baseline, so the session never holds the
-            // disk's time with a baseline the disk no longer has, and the
-            // flusher's compare-and-swap checks the bytes it merged.
+            // A merged text other than the replayed head is new to every
+            // page, so it is numbered past the record and the log starts
+            // there: a resume at the record's version, naming no object, gets
+            // the snapshot. One that is the head is new to no page and keeps
+            // the record's version, which the pair replays to, so the session
+            // is not unrecorded. Either way the disk the merge read is the
+            // new baseline, so the session never holds the disk's time with a
+            // baseline the disk no longer has, and the flusher's
+            // compare-and-swap checks the bytes it merged.
             let stat = disk_stat.as_ref().expect("a merge needs the disk");
-            version += 1;
+            if merged != authority {
+                version += 1;
+            }
             baseline = DurableBaseline {
                 content: disk_text.clone(),
                 content_hash: disk_hash,
@@ -21802,6 +21807,54 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// A load whose merge with an outside edit comes out as the replayed
+        /// head keeps the pair's version: the text is new to no page, the
+        /// session is not unrecorded, it is dirty over the file the merge
+        /// read, and its first flush writes the head to the file.
+        #[tokio::test]
+        async fn a_load_merge_equal_to_the_replayed_head_keeps_the_pairs_version() {
+            const PATH: &str = "merge-is-head.md";
+            const BASE: &str = "1\n2\n3\n";
+            const HEAD: &str = "1x\n2\n3y\n";
+            const DISK: &str = "1x\n2\n3\n";
+            assert_eq!(
+                merge_text_snapshots(BASE, HEAD, DISK, DiffBudget::OffLock).map(normalize_lf),
+                Some(HEAD.to_string()),
+                "fixture: the merge of the three is the head"
+            );
+            let fx = fixture(&[(PATH, DISK)]);
+            let record = record_of(
+                PATH,
+                "1\n2\n3y\n",
+                BASE,
+                TEXT_WRITE_LIMIT,
+                RecoveryState::Dirty,
+            );
+            let (journal, _) = journal_of(&record, &[HEAD]);
+            put_pair(&fx, &record, Some(&journal));
+            let merges = load_merges::watch(PATH);
+            let registry = Arc::new(DocRegistry::new());
+            let session = loaded(&fx, &registry, PATH, false).await;
+            assert_eq!(merges.try_iter().count(), 1, "fixture: the load merged");
+            let (text, version, dirty, unrecorded) = {
+                let slot = session.record_slot.try_lock().expect("the slot is free");
+                let st = session.lock_state();
+                (
+                    st.text.clone(),
+                    st.version,
+                    st.session_state.is_dirty(),
+                    slot.unrecorded(&st),
+                )
+            };
+            assert_eq!(
+                (text.as_str(), version, dirty, unrecorded),
+                (HEAD, 2, true, false),
+                "(text, version, dirty, unrecorded)"
+            );
+            assert!(flush_session(&session, &fx.workspace, &fx.self_writes).await);
+            assert_eq!(fx.workspace.read_text(PATH).unwrap(), HEAD);
         }
     }
 
