@@ -76,6 +76,8 @@
 
 pub mod changes;
 #[cfg(test)]
+mod crash_model;
+#[cfg(test)]
 pub(crate) mod held_cell;
 mod journal;
 pub(crate) mod recovery;
@@ -11956,15 +11958,15 @@ mod tests {
     use serde_json::{json, Value};
     use tempfile::TempDir;
 
-    struct Fixture {
+    pub(super) struct Fixture {
         _cfg: TempDir,
-        root: TempDir,
-        workspace: Arc<Workspace>,
-        registry: Arc<DocRegistry>,
-        self_writes: SelfWrites,
+        pub(super) root: TempDir,
+        pub(super) workspace: Arc<Workspace>,
+        pub(super) registry: Arc<DocRegistry>,
+        pub(super) self_writes: SelfWrites,
     }
 
-    fn fixture(files: &[(&str, &str)]) -> Fixture {
+    pub(super) fn fixture(files: &[(&str, &str)]) -> Fixture {
         let cfg = TempDir::new().unwrap();
         let root = TempDir::new().unwrap();
         let lib = chan_workspace::Library::open_at(cfg.path().join("config.toml")).unwrap();
@@ -12214,7 +12216,7 @@ mod tests {
 
     /// Drain everything currently enqueued. All enqueues under test
     /// happen synchronously before this runs, so nothing is racy.
-    fn drain(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<Value> {
+    pub(super) fn drain(rx: &mut mpsc::UnboundedReceiver<String>) -> Vec<Value> {
         let mut out = Vec::new();
         while let Ok(s) = rx.try_recv() {
             out.push(serde_json::from_str(&s).unwrap());
@@ -17811,7 +17813,7 @@ mod tests {
     /// What a crash leaves at this instant: a fixture over a plain recursive
     /// copy of `fx`'s workspace tree and its editor-session store, with a
     /// registry of its own.
-    fn crashed_copy(fx: &Fixture) -> Fixture {
+    pub(super) fn crashed_copy(fx: &Fixture) -> Fixture {
         let copy = fixture(&[]);
         pair_load::copy_tree(fx.root.path(), copy.root.path());
         pair_load::copy_tree(
