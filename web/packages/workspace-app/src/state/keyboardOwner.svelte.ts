@@ -8,6 +8,10 @@
 // value or effect that asked while one showed asks again when it lets go;
 // its root is looked up in the page when `ownerRoot` or `mayFocus` asks,
 // never kept, so no reader holds a root from before its surface mounted.
+//
+// The close's recovery notice is tagged too, as an owner of its own that
+// takes the keyboard from nothing: it shares it with what holds it under
+// the notice, the cover it paints over included (`CLOSE_RECOVERY_TAG`).
 
 import { canTakeFocus } from "@chan/web-shared/modal-focus";
 import { setConfirmRestoreGate } from "./confirm.svelte";
@@ -34,6 +38,23 @@ export function ownerTag(kind: "overlay", id: OverlayId): string;
 export function ownerTag(kind: "terminal-survey", id: string): string;
 export function ownerTag(kind: Exclude<KeyboardOwnerKind, "launcher">, id?: string): string {
   return id === undefined ? kind : `${kind}:${id}`;
+}
+
+/// The tag on the root of the close's recovery notice: the notice of a
+/// close that went or may have gone, whose buttons copy or download each
+/// tab's text. The page writes nothing more by then, and after a lost
+/// answer those buttons are the only way the text leaves it, so they stay
+/// reachable while the connection is down too: the notice paints over the
+/// reconnect and session-ended covers and may hold the keyboard over them.
+/// It is no entry of `owner()`'s stack. It asks nothing and takes the
+/// keyboard from nothing; it shares the keyboard with the cover under it,
+/// whose Tab ring runs on through the notice's buttons (`coverTabRing`).
+export const CLOSE_RECOVERY_TAG = "close-recovery";
+
+/// The recovery notice `element` sits in, or null.
+function recoveryNoticeOf(element: Element): Element | null {
+  const root = element.closest(`[${KEYBOARD_OWNER_ATTR}]`);
+  return root?.getAttribute(KEYBOARD_OWNER_ATTR) === CLOSE_RECOVERY_TAG ? root : null;
 }
 
 /// The attribute chan-desktop sets on the page's root while the window's
@@ -150,12 +171,16 @@ function paintsOverCovers(root: Element): boolean {
 /// (`FULL_WINDOW_COVERS`: the reconnect, session-ended, missing-token and
 /// preflight covers and the screen lock) holds it while it shows, but from
 /// an owner whose root paints over every raised cover: the covers rank by
-/// paint, as the dialogs do.
+/// paint, as the dialogs do. The close's recovery notice ranks by paint
+/// alone while a cover is up, whatever owns the keyboard under the cover,
+/// and with no cover up it is one more surface of the page.
 export function mayFocus(element: Element | null): boolean {
   const current = owner();
   const covered = appInputBlocked();
+  const notice = element === null || current?.kind === "launcher" ? null : recoveryNoticeOf(element);
+  if (notice !== null && covered) return paintsOverCovers(notice);
   if (current === null) {
-    return !covered && (element === null || element.closest(`[${KEYBOARD_OWNER_ATTR}]`) === null);
+    return !covered && (element === null || notice !== null || element.closest(`[${KEYBOARD_OWNER_ATTR}]`) === null);
   }
   const root = ownerRoot(current);
   return element !== null && root !== null && root.contains(element) && (!covered || paintsOverCovers(root));
@@ -163,6 +188,32 @@ export function mayFocus(element: Element | null): boolean {
 
 // The confirm dialog's restore asks too; its module imports nothing.
 setConfirmRestoreGate(mayFocus);
+
+function enabledButtons(root: Element | null): HTMLButtonElement[] {
+  return [...(root?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? [])];
+}
+
+/// The buttons Tab walks while the cover rooted at `cover` holds the
+/// keyboard: the cover's own enabled buttons, then those of a recovery
+/// notice painted over every raised cover. The window's key guard cancels
+/// Tab's own move behind a cover, so a notice the ring left out could be
+/// clicked and never reached by keyboard.
+export function coverTabRing(cover: Element | null): HTMLButtonElement[] {
+  const ring = enabledButtons(cover);
+  for (const notice of document.querySelectorAll(`[${KEYBOARD_OWNER_ATTR}="${CLOSE_RECOVERY_TAG}"]`)) {
+    if (paintsOverCovers(notice)) ring.push(...enabledButtons(notice));
+  }
+  return ring;
+}
+
+/// Move the keyboard one Tab step around `ring`: from outside it, onto its
+/// first button, or its last going backwards. An empty ring moves nothing.
+export function stepTabRing(ring: readonly HTMLElement[], backwards: boolean): void {
+  if (ring.length === 0) return;
+  const at = ring.indexOf(document.activeElement as HTMLElement);
+  const next = at < 0 ? (backwards ? ring.length - 1 : 0) : (at + (backwards ? ring.length - 1 : 1)) % ring.length;
+  ring[next]?.focus();
+}
 
 /// Whether an owner above the overlays holds the keyboard: a modal dialog, a
 /// window-wide survey, or a cover over the window (the reconnect,

@@ -16,6 +16,7 @@
     flushAndCloseWindow,
     flushAndHideWindow,
     nativeCloseOccupancy,
+    phoneAppOwnsClose,
     startWindowClose,
     uiCloseConfirm,
     requestNativeWindowClose,
@@ -192,11 +193,11 @@
     isManagedNativeCloseSurface,
     isTauriDesktop,
     isTauriMobileShell,
-    reloadWindow,
     supportsNativeWindowClose,
     toggleLauncherPanel,
   } from "./api/desktop";
   import { isMenubarWindowChord } from "./state/menubarChords";
+  import { reloadWindowFromMenu } from "./state/menuReload";
   import { activeTransferCount } from "./state/transfers.svelte";
   import {
     currentOS,
@@ -917,8 +918,9 @@
     // Cancel app keys behind a cover. Preserve text insertion and native
     // Enter/Space activation on the raised cover's own controls, and native
     // activation on the buttons of an owner that paints over every raised
-    // cover and so holds the keyboard over it (the close prompt); cancelling
-    // a button's keydown also cancels the browser's synthesized click.
+    // cover and so holds the keyboard over it (the close prompt, and the
+    // recovery notice of a close that went or may have gone); cancelling a
+    // button's keydown also cancels the browser's synthesized click.
     if (appInputBlocked()) {
       // Let cmd+` through to the native window cycler: the overlay must not trap
       // the macOS window-switch chord, so the user can leave a disconnected
@@ -1356,14 +1358,15 @@
     // from the shell. Branch per-OS (the desktop bridge and
     // shouldEscapeTerminal apply the same Cmd-vs-Ctrl+Shift rule).
     // preventDefault suppresses the browser default (soft reload via
-    // reloadWindow / the desktop IPC).
+    // reloadWindow / the desktop IPC). A reload the app refuses says why on
+    // the status bar.
     const reloadChord =
       currentOS() === "mac"
         ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && shortcutLetter(e) === "R"
         : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && shortcutLetter(e) === "R";
     if (reloadChord) {
       e.preventDefault();
-      void reloadWindow();
+      void reloadWindowFromMenu();
       return;
     }
     // Hide window (registry app.window.hide = native Mod+Shift+H): the
@@ -1739,7 +1742,7 @@
         openSettings();
         return;
       case "app.window.reload":
-        void reloadWindow();
+        void reloadWindowFromMenu();
         return;
       case "app.pane.mode":
         enterPaneMode();
@@ -1872,10 +1875,18 @@
       // retain their immediate empty/disconnected close. A managed window on
       // a desktop with the close preflight (or one that cannot say yet) sends
       // no edit and changes nothing on the server here: the close controller
-      // drains and asks, or refuses.
+      // drains and asks, or refuses. Nor does a phone app that asks the page
+      // before it closes (or one that cannot say yet): its empty or covered
+      // window closes through the app alone, which removes the window's
+      // record itself, and any other window asks first.
       case "app.window.confirmClose":
         if (isManagedNativeCloseSurface() && !mayMutateServerBeforeHost()) {
           void uiCloseConfirm();
+          return;
+        }
+        if (phoneAppOwnsClose()) {
+          if (!hasAnyTab() || (ui.disconnectBlocking && !connectionHealth.watcherOpen)) void flushAndCloseWindow();
+          else void uiCloseConfirm();
           return;
         }
         flushEditsBeforeLeave();

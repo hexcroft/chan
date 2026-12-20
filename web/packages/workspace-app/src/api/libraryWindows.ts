@@ -25,6 +25,7 @@ import {
   blockedWindowMessage,
   createNativeLibraryWindow,
   focusNativeLibraryWindow,
+  isManagedNativeCloseSurface,
   isTauriDesktop,
   isTauriMobileShell,
   returnMobileToComputersIfSupported,
@@ -38,7 +39,8 @@ import {
   type ScopedLibrarySnapshot,
   type ScopedLibraryWindow,
 } from "./libraryCommand";
-import { beginWindowClose, refuseUnconfirmed, requestPhoneWindowClose } from "../state/closePreflight.svelte";
+import { flushAndHideWindow, startWindowClose } from "../state/closeConfirm.svelte";
+import { refuseUnconfirmed, requestPhoneWindowClose } from "../state/closePreflight.svelte";
 import { closeHostMode, mayMutateServerBeforeHost } from "../state/closePreflightRegistration";
 
 /// The two actions that bring a new library window into being.
@@ -390,11 +392,13 @@ export async function openLibraryWindow(
 /// preflight, with no change to the server first: on a phone the app's own
 /// Close (`request_close_window`, which removes the record once the page
 /// left) or its Back to Computers, both of which ask the page; on the
-/// desktop the window's own close, or for Hide its red dot's question. A
-/// stay, a veto or an error keeps the page and tries nothing else. While the
-/// app has not confirmed the page nothing happens but a status line. False
-/// only for a desktop window the preflight does not manage, which keeps the
-/// older path.
+/// desktop the window's own explicit close or its own hide, the ones the
+/// close and hide commands start, so the window's tmux session, a terminal
+/// moved out of it and its emptiness reach the question, and a hide with
+/// nothing at risk goes ahead unasked. A stay, a veto or an error keeps the
+/// page and tries nothing else. While the app has not confirmed the page
+/// nothing happens but a status line. False only for a desktop window the
+/// preflight does not manage, which keeps the older path.
 async function closeShownWindow(close: boolean): Promise<boolean> {
   if (closeHostMode() !== "preflight") {
     refuseUnconfirmed();
@@ -405,7 +409,10 @@ async function closeShownWindow(close: boolean): Promise<boolean> {
     else await returnMobileToComputersIfSupported();
     return true;
   }
-  return beginWindowClose({ source: close ? "explicit" : "red-dot" }) !== "unmanaged";
+  if (close) return startWindowClose("explicit") !== "unmanaged";
+  if (!isManagedNativeCloseSurface()) return false;
+  await flushAndHideWindow();
+  return true;
 }
 
 /// Hide a library window, or close it outright.

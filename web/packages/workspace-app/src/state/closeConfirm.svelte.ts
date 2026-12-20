@@ -18,6 +18,7 @@ import {
   type MovedNativeTerminal,
   hideWindowFromCloseConfirm,
   isTauriDesktop,
+  isTauriMobileShell,
   requestCloseWindow,
   saveBytesToDownloads,
 } from "../api/desktop";
@@ -28,10 +29,13 @@ import {
   answerWindowQuestion,
   beginWindowClose,
   closeView,
+  refuseUnconfirmed,
+  requestPhoneWindowClose,
   type WindowCloseRequest,
   type WindowCloseStart,
 } from "./closePreflight.svelte";
 import type { CloseQuestion } from "./closePreflightQuestion";
+import { closeHostMode, mayMutateServerBeforeHost } from "./closePreflightRegistration";
 import { basename } from "./format";
 import {
   copyTextToClipboard,
@@ -328,13 +332,28 @@ export async function flushAndHideWindow(): Promise<string | null> {
   return refusal;
 }
 
+/// Whether the phone app, not the page, owns the close of this window: a
+/// phone app that asks the page before it closes, or one the page could not
+/// read. Only a phone app whose vocabulary was read and lacks the close
+/// preflight leaves the close to the page, as a browser does.
+export function phoneAppOwnsClose(): boolean {
+  return isTauriMobileShell() && !mayMutateServerBeforeHost();
+}
+
 /// Close this window. On a desktop with the close preflight the controller
 /// drains, asks and has the desktop close it, and the caller's discard never
-/// runs: the desktop removes the window's record itself. Older hosts save
-/// unsaved input and ask native admission before discarding, or keep the
-/// existing refusal check and caller-owned discard. A cancelled or
-/// superseded legacy prompt leaves the window alone; native answers recheck
-/// the page's occupancy and the host's current consequence themselves.
+/// runs: the desktop removes the window's record itself. A phone app with
+/// the close preflight is asked to close and nothing else: it asks the page
+/// about its edits and removes the record once the page left, so no edit is
+/// sent, no refusal asked for and nothing discarded ahead of it, and a
+/// window it keeps is left as it was. A discard before the app asked would
+/// end the window's terminals even when the person then keeps the window.
+/// While a phone app has not confirmed the page the close is refused with
+/// the controller's status line. Older hosts save unsaved input and ask
+/// native admission before discarding, or keep the existing refusal check
+/// and caller-owned discard. A cancelled or superseded legacy prompt leaves
+/// the window alone; native answers recheck the page's occupancy and the
+/// host's current consequence themselves.
 export async function flushAndCloseWindow(options?: {
   /// The caller's discard of the window's session (`discardWindowSession`
   /// with its options), run only once the desktop has not refused.
@@ -342,6 +361,11 @@ export async function flushAndCloseWindow(options?: {
   stillWanted?: () => boolean;
 }): Promise<string | null> {
   if (isManagedNativeCloseSurface() && startWindowClose("explicit") !== "legacy") return null;
+  if (phoneAppOwnsClose()) {
+    if (closeHostMode() === "preflight") await requestPhoneWindowClose();
+    else refuseUnconfirmed();
+    return null;
+  }
   flushEditsBeforeLeave();
   if (isManagedNativeCloseSurface() && await olderDesktopClose({})) return null;
   if (options) {

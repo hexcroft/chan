@@ -3,15 +3,21 @@
 // The command deck's Hide and Close of the window showing this page, on an
 // app with the close preflight: nothing changes on the server before the app
 // has asked the page. A phone goes through its own Close or Back to
-// Computers, which ask the page; the desktop through the window's own close,
-// or its red dot's question for Hide; while the app has not confirmed the
-// page nothing happens but a status line. Another window's Hide and Close
-// are as before.
+// Computers, which ask the page; the desktop through the window's own
+// explicit close, or for Hide the window's own hide, as the close and hide
+// commands start them: a hide with nothing at risk goes ahead with the
+// desktop's decision and no prompt, one with edits at risk asks, and either
+// question knows the window's tmux session and whether the window is empty;
+// while the app has not confirmed the page nothing happens but a status
+// line. Another window's Hide and Close are as before.
 
+import { flushSync } from "svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { fakeHost, microtasks, PREFLIGHT_COMMANDS, type FakeHost } from "../__tests__/closePreflightHost";
-import { closeView, resetClosePreflightForTests, startClosePreflight } from "../state/closePreflight.svelte";
+import { fileTab, resetLayout, terminalTab } from "../__tests__/tabs";
+import { closeConfirmState, shownCloseQuestion } from "../state/closeConfirm.svelte";
+import { answerWindowQuestion, closeView, resetClosePreflightForTests, startClosePreflight } from "../state/closePreflight.svelte";
 import { UNCONFIRMED_SENTENCE } from "../state/closePreflightQuestion";
 import type { ScopedLibraryWindow } from "./libraryCommand";
 import { buryLibraryWindow, type LibraryWindowBridge } from "./libraryWindows";
@@ -30,6 +36,7 @@ beforeEach(() => {
 
 afterEach(() => {
   resetClosePreflightForTests();
+  resetLayout([]);
   host?.remove();
   host = null;
   delete (window as W).__CHAN_KEY_BRIDGE_MODE__;
@@ -105,6 +112,117 @@ describe("the window showing this page", () => {
       closes: 0,
       status: UNCONFIRMED_SENTENCE,
     });
+  });
+});
+
+let nextDecision = 1;
+
+/// A close decision of a desktop with the close preflight.
+function decision(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: `dec-${nextDecision++}`,
+    last_shown: false,
+    other_sessions: 0,
+    terminal_exit: false,
+    close_redirects_to_host: false,
+    hide_consequence: "hidden_live",
+    ...over,
+  };
+}
+
+/// Let the window's close drain, prepare and reach its question or its end.
+async function closeSettled(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    await microtasks(40);
+    flushSync();
+  }
+}
+
+const tmuxTab = () => terminalTab({ id: "tmux", terminalSessionId: "tmux-shell", tmuxPane: { connection: 3, pane: "%1" } });
+
+function buttons(): string[] | undefined {
+  return closeView.question?.buttons.map((b) => b.label);
+}
+
+describe("a desktop window's Hide and Close of the window showing this page", () => {
+  test("Hide of a clean tmux window hides it with the desktop's decision and shows no prompt", async () => {
+    const h = await page("desktop", PREFLIGHT_COMMANDS);
+    resetLayout([tmuxTab()]);
+    h.answer("prepare_window_close", () => decision());
+    const deck = bridge();
+    await buryLibraryWindow(deck, record("w-self"), false);
+    await closeSettled();
+    const hides = h.sent("hide_window_from_close_confirm") as Array<Record<string, unknown>>;
+
+    expect({
+      actions: deck.runAction.mock.calls.length,
+      hides: hides.map((hide) => [typeof hide.decision, hide.expectedConsequence]),
+      prompt: closeConfirmState.open,
+      shown: shownCloseQuestion(),
+    }).toEqual({ actions: 0, hides: [["string", "hidden_live"]], prompt: false, shown: null });
+  });
+
+  test("Hide of a tmux window with edits at risk asks, and its Detach hands the window's tmux session to the desktop", async () => {
+    const h = await page("desktop", PREFLIGHT_COMMANDS);
+    resetLayout([tmuxTab(), fileTab({ id: "t1", path: "notes/a.md", content: "unsaved", saved: "saved" })]);
+    h.answer("prepare_window_close", () => decision());
+    h.answer("request_tmux_detach", () => new Promise(() => {}));
+    const deck = bridge();
+    await buryLibraryWindow(deck, record("w-self"), false);
+    await closeSettled();
+    const offered = buttons();
+    answerWindowQuestion("detach");
+    await closeSettled();
+
+    expect({
+      actions: deck.runAction.mock.calls.length,
+      hides: h.sent("hide_window_from_close_confirm").length,
+      detachOffered: offered?.includes("Detach"),
+      detached: h.sent("request_tmux_detach"),
+    }).toEqual({ actions: 0, hides: 0, detachOffered: true, detached: [{ terminalSessionId: "tmux-shell" }] });
+  });
+
+  test("Close of a tmux window is the window's explicit close: its question offers Detach", async () => {
+    const h = await page("desktop", PREFLIGHT_COMMANDS);
+    resetLayout([tmuxTab()]);
+    h.answer("prepare_window_close", () => decision({ last_shown: true }));
+    const deck = bridge();
+    await buryLibraryWindow(deck, record("w-self"), true);
+    await closeSettled();
+
+    expect({ actions: deck.runAction.mock.calls.length, buttons: buttons() }).toEqual({
+      actions: 0,
+      buttons: ["Cancel", "Hide", "Close and Quit", "Detach"],
+    });
+  });
+
+  test("Close of an emptied window is the window's explicit close: only Close or Cancel", async () => {
+    const h = await page("desktop", PREFLIGHT_COMMANDS);
+    resetLayout([]);
+    h.answer("prepare_window_close", () => decision({ last_shown: true }));
+    const deck = bridge();
+    await buryLibraryWindow(deck, record("w-self"), true);
+    await closeSettled();
+
+    expect({ actions: deck.runAction.mock.calls.length, buttons: buttons() }).toEqual({
+      actions: 0,
+      buttons: ["Cancel", "Close and Quit"],
+    });
+  });
+});
+
+describe("a desktop window the close preflight does not manage", () => {
+  test.each([
+    ["Hide", false, { action: "set_window_visibility", window_id: "w-self", hidden: true }],
+    ["Close", true, { action: "close_window", window_id: "w-self" }],
+  ] as const)("%s keeps the server's action", async (_what, close, action) => {
+    host = fakeHost({ label: "terminal-mode", commands: PREFLIGHT_COMMANDS });
+    startClosePreflight();
+    await microtasks(40);
+    const deck = bridge();
+    await buryLibraryWindow(deck, record("w-self"), close);
+
+    expect({ actions: deck.runAction.mock.calls, phase: closeView.phase }).toEqual({ actions: [[action]], phase: "idle" });
   });
 });
 

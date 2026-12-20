@@ -4,6 +4,9 @@
 // chord (Cmd+R on macOS, Ctrl+Shift+R elsewhere, so a plain Ctrl+R stays with
 // the shell's reverse search), the host's `app.window.reload` command, and the
 // pane menu's Reload row, which shows the chord the user's OS resolves. A
+// reload the app refuses is not lost: from the chord and from the host's
+// command, as from the menus, the status bar says why and keeps saying it,
+// and nothing reloads the page another way. A
 // reload restores the layout the app last saved, so the save must also follow
 // a pane's visible side and theme, which live on the pane rather than a tab,
 // and a document's slide preview: whether it is open, on which slide, and
@@ -26,7 +29,7 @@ import { reloadWindow } from "./api/desktop";
 import { hostCommand, mountApp, press, settle, stubAppEnvironment, unmountApp } from "./__tests__/app";
 import { fileTab, resetLayout } from "./__tests__/tabs";
 import { renderTable } from "./state/shortcuts";
-import { schedulePersistStateToHash, scheduleSessionSave } from "./state/store.svelte";
+import { schedulePersistStateToHash, scheduleSessionSave, ui } from "./state/store.svelte";
 import { flipHybrid, type FileTab, type LeafNode, type SlidePreviewTabState } from "./state/tabs.svelte";
 
 stubAppEnvironment();
@@ -42,6 +45,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await unmountApp();
+  ui.status = null;
+  ui.statusKind = null;
   vi.restoreAllMocks();
 });
 
@@ -93,6 +98,23 @@ describe("the other ways to reload", () => {
     row!.click();
     await settle();
     expect(reloadWindow).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a reload the app refuses", () => {
+  test.each([
+    ["the reload chord", () => void press({ key: "R", code: "KeyR", ctrlKey: true, shiftKey: true })],
+    ["the host's reload command", () => hostCommand("app.window.reload")],
+  ])("from %s says why on the status bar until dismissed, and is not tried another way", async (_from, reload) => {
+    vi.mocked(reloadWindow).mockRejectedValueOnce(new Error("the app kept this window open"));
+    reload();
+    await settle();
+
+    expect({ status: ui.status, kind: ui.statusKind, reloads: vi.mocked(reloadWindow).mock.calls.length }).toEqual({
+      status: "reload failed: the app kept this window open",
+      kind: "persistent",
+      reloads: 1,
+    });
   });
 });
 

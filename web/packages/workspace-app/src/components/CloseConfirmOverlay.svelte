@@ -28,13 +28,21 @@
   } from "../state/closeConfirm.svelte";
   import { answerHostQuestion, answerWindowQuestion, closeView, dismissCloseStatus } from "../state/closePreflight.svelte";
   import type { CloseButtonId, CloseQuestion } from "../state/closePreflightQuestion";
-  import { appInputBlocked, discardWindowSession, setTransientStatus, ui } from "../state/store.svelte";
-  import { flushEditsBeforeLeave, tmuxPaneTabs } from "../state/tabs.svelte";
+  import { appInputBlocked, discardWindowSession, setTransientStatus, topCoverRoot, ui } from "../state/store.svelte";
+  import { tmuxPaneTabs } from "../state/tabs.svelte";
   import { api } from "../api/client";
   import { errorText } from "../api/errors";
   import type { ClosePreflightAction } from "../api/desktop";
   import { connectionHealth } from "../state/connectionHealth.svelte";
-  import { handKeyboardToTopCover, mayFocus, ownerTag, registerKeyboardTaker } from "../state/keyboardOwner.svelte";
+  import {
+    CLOSE_RECOVERY_TAG,
+    coverTabRing,
+    handKeyboardToTopCover,
+    mayFocus,
+    ownerTag,
+    registerKeyboardTaker,
+    stepTabRing,
+  } from "../state/keyboardOwner.svelte";
   import { canTakeFocus } from "@chan/web-shared/modal-focus";
   import { untrack } from "svelte";
 
@@ -149,9 +157,10 @@
   // and ask the host to destroy the window, so it leaves no hidden/empty row.
   // The desktop is asked first whether it refuses (flushAndCloseWindow), and
   // a refusal keeps the prompt up with its reason; a prompt cancelled while
-  // the desktop answered closes nothing.
+  // the desktop answered closes nothing. Each path writes the tabs' unsaved
+  // input where its host needs it written, so nothing is sent from here: a
+  // phone app that asks the page before it closes drains the page itself.
   async function close(): Promise<void> {
-    flushEditsBeforeLeave();
     if (await answerCloseConfirm(true)) return;
     const prompt = closeConfirmState.resolve;
     const wanted = (): boolean => closeConfirmState.resolve === prompt;
@@ -290,6 +299,34 @@
     const failure = await downloadRecoveryText(tab.tabId);
     recoveryNote = failure === null ? `Saved the text of ${tab.name}.` : `Could not save ${tab.name}: ${failure}`;
   }
+
+  // Over a cover the window's key guard cancels Tab's own move, so a
+  // recovery button walks the ring the notice shares with the cover: the
+  // cover's buttons, then the notice's. Under a cover that paints over the
+  // notice the ring is that cover's alone. With no cover up Tab is left to
+  // the page's own order.
+  function onRecoveryKeydown(e: KeyboardEvent): void {
+    if (e.key !== "Tab" || !appInputBlocked()) return;
+    e.preventDefault();
+    stepTabRing(coverTabRing(topCoverRoot()), e.shiftKey);
+  }
+
+  // The notice going while a cover is up leaves the keyboard at large when
+  // one of its buttons held it: the cover on top takes it, as it does when
+  // the prompt closes over it.
+  let noticeShown = false;
+  $effect(() => {
+    if (notice) {
+      noticeShown = true;
+      return;
+    }
+    if (!noticeShown) return;
+    noticeShown = false;
+    if (!untrack(() => appInputBlocked())) return;
+    queueMicrotask(() => {
+      if (!canTakeFocus(document.activeElement)) handKeyboardToTopCover();
+    });
+  });
 </script>
 
 {#if open}
@@ -366,9 +403,9 @@
 {/if}
 
 {#if notice || closeView.status}
-  <div class="close-notices">
+  <div class="close-notices" class:recovery={notice}>
     {#if notice}
-      <section class="inert-notice" aria-label="Editing is off in this window">
+      <section class="inert-notice" aria-label="Editing is off in this window" data-keyboard-owner={CLOSE_RECOVERY_TAG}>
         <div class="title">
           {closeView.phase === "inert" ? "The app did not say whether this window closed" : "This window is closing"}
         </div>
@@ -379,8 +416,8 @@
             {#each closeView.recovery as tab (tab.tabId)}
               <li>
                 <span class="name">{tab.name}</span>
-                <button class="recover" onclick={() => void copyText(tab)}>Copy text</button>
-                <button class="recover" onclick={() => void download(tab)}>Download</button>
+                <button class="recover" onclick={() => void copyText(tab)} onkeydown={onRecoveryKeydown}>Copy text</button>
+                <button class="recover" onclick={() => void download(tab)} onkeydown={onRecoveryKeydown}>Download</button>
               </li>
             {/each}
           </ul>
@@ -496,9 +533,9 @@
     border-color: var(--danger);
     color: var(--danger);
   }
-  /* The notice and the status line sit with the status bar's band: over the
-     overlays and the dialogs, under the covers over the window. Neither is
-     modal, so terminals and selection stay usable beside them. */
+  /* The status line sits with the status bar's band: over the overlays and
+     the dialogs, under the covers over the window. Neither it nor the
+     notice is modal, so terminals and selection stay usable beside them. */
   .close-notices {
     position: fixed;
     left: 50%;
@@ -510,6 +547,13 @@
     flex-direction: column;
     gap: 8px;
     width: min(480px, calc(100vw - 24px));
+  }
+  /* With the recovery notice the band rises to the prompt's layer, over
+     the reconnect (30000) and session-ended (30001) covers and under the
+     screen lock: its Copy text and Download must take a click and the
+     keyboard while the connection is down. */
+  .close-notices.recovery {
+    z-index: 30002;
   }
   .inert-notice {
     background: var(--bg-elev);

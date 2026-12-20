@@ -31,11 +31,11 @@
     isTauriDesktop,
     readClipboardText,
     readDroppedPaths,
-    reloadWindow,
     writeClipboardText,
     writePrimarySelection,
   } from "../api/desktop";
   import { isOsFileDrag, shellEscapePaths } from "../state/fileDropGuard";
+  import { reloadWindowFromMenu } from "../state/menuReload";
   import { resolveTerminalColors } from "../state/paneColor";
   import {
     chordFor,
@@ -3815,7 +3815,7 @@
           onRetry={loadFailure.final ? undefined : retryLoad}
           retryLabel="Retry"
           reloadLabel={commandTitle("app.window.reload")}
-          onReload={() => void reloadWindow()}
+          onReload={() => void reloadWindowFromMenu()}
           closeLabel={tabLabel(tab)}
           onClose={() => void closeTab(paneId, tab.id)}
         />

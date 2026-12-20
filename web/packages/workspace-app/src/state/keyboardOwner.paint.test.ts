@@ -3,7 +3,8 @@
 // The keyboard's owners paint in the order they hold it, so what shows on
 // top is what takes the keys: the covers over the window over the
 // window-wide survey and the dialogs, the close prompt over the two covers
-// it holds the keyboard over; the survey over the dialogs and over the
+// it holds the keyboard over, and the close's recovery notice over those
+// two and under the rest; the survey over the dialogs and over the
 // command deck; the dialogs over the overlays' stack; an overlay over the
 // one under it in the stack; the overlays over a survey over one terminal.
 
@@ -46,6 +47,13 @@ function layer(file: string, selector: string): number {
   return Number(z);
 }
 
+/// The layer the band of the close's notices rises to with the recovery
+/// notice in it, or 0 while its stylesheet names none.
+function recoveryNoticeLayer(): number {
+  const source = sources["../components/CloseConfirmOverlay.svelte"] ?? "";
+  return source.includes(".close-notices.recovery {") ? layer("CloseConfirmOverlay.svelte", ".close-notices.recovery") : 0;
+}
+
 const covers = {
   "the reconnect cover": layer("DisconnectOverlay.svelte", ".overlay"),
   "the session-ended cover": layer("SessionEndedOverlay.svelte", ".overlay"),
@@ -54,6 +62,7 @@ const covers = {
   "the preflight cover": layer("PreflightOverlay.svelte", ".preflight"),
 };
 const closePrompt = layer("CloseConfirmOverlay.svelte", ".overlay");
+const closeStatus = layer("CloseConfirmOverlay.svelte", ".close-notices");
 const survey = layer("BubbleOverlay.svelte", ".survey-overlay");
 const terminalSurvey = layer("BubbleOverlay.svelte", ".survey-overlay.per-terminal");
 const dialogs = {
@@ -88,6 +97,19 @@ describe("the keyboard's owners paint in the order they hold it", () => {
     expect(closePrompt, "under the missing-token cover").toBeLessThan(covers["the missing-token cover"]);
     expect(closePrompt, "under the preflight cover").toBeLessThan(covers["the preflight cover"]);
     expect(closePrompt, "over the window-wide survey").toBeGreaterThan(survey);
+  });
+
+  test("the close's recovery notice paints over the reconnect and session-ended covers and under the rest, and the status line alone under every cover", () => {
+    const recoveryNotice = recoveryNoticeLayer();
+    expect(recoveryNotice, "over the reconnect cover").toBeGreaterThan(covers["the reconnect cover"]);
+    expect(recoveryNotice, "over the session-ended cover").toBeGreaterThan(covers["the session-ended cover"]);
+    expect(recoveryNotice, "under the screen lock").toBeLessThan(covers["the screen lock"]);
+    expect(recoveryNotice, "under the missing-token cover").toBeLessThan(covers["the missing-token cover"]);
+    expect(recoveryNotice, "under the preflight cover").toBeLessThan(covers["the preflight cover"]);
+    expect(recoveryNotice, "under the full-window viewers").toBeLessThan(VIEWER_LAYER);
+    for (const [cover, level] of Object.entries(covers)) {
+      expect(closeStatus, `the status line under ${cover}`).toBeLessThan(level);
+    }
   });
 
   test("the full-window viewers paint over the close prompt and under the lock and the auth and preflight pages", () => {
