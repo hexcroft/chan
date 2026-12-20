@@ -209,12 +209,15 @@ pub(crate) trait DesktopActionHost: PreflightPageHost {
         version: &str,
     ) -> impl Future<Output = ()> + Send;
 
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-    fn deliver_pending_update_ui(
+    /// Show the launcher where the user is looking for a latched update
+    /// notice and report what the show established.
+    fn present_launcher_for_attention(
         &self,
-        state: &Arc<AppState>,
-        wait_for_host: bool,
-    ) -> impl Future<Output = bool> + Send;
+    ) -> impl Future<Output = crate::LauncherPresentation> + Send;
+
+    /// Hand a latched update notice to the launcher a presentation found
+    /// listening.
+    fn emit_update_ui_replay(&self, state: &AppState, replay: crate::PendingUpdateUiReplay);
 
     fn notify_host_event(&self, state: &AppState, event: HostNotice);
 
@@ -558,14 +561,25 @@ impl DesktopActionHost for tauri::AppHandle {
         }
     }
 
-    fn deliver_pending_update_ui(
+    fn present_launcher_for_attention(
         &self,
-        state: &Arc<AppState>,
-        wait_for_host: bool,
-    ) -> impl Future<Output = bool> + Send {
+    ) -> impl Future<Output = crate::LauncherPresentation> + Send {
         let app = self.clone();
-        let state = Arc::clone(state);
-        async move { crate::deliver_pending_update_ui_on_app(&app, &state, wait_for_host).await }
+        async move {
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            {
+                crate::launcher_panel::show_for_attention(&app).await
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+            {
+                let _ = app;
+                crate::LauncherPresentation::NoHost
+            }
+        }
+    }
+
+    fn emit_update_ui_replay(&self, _state: &AppState, replay: crate::PendingUpdateUiReplay) {
+        crate::emit_update_ui_replay(self, replay);
     }
 
     fn notify_host_event(&self, _state: &AppState, event: HostNotice) {
@@ -1010,13 +1024,22 @@ pub(crate) mod test_driver {
         cascaded_gateways: Mutex<Vec<(String, gateway::CascadeReason)>>,
         launcher_refreshes: AtomicUsize,
         launchers_closed: AtomicUsize,
-        launcher_ready: AtomicBool,
+        presentations: Mutex<VecDeque<ScriptedPresentation>>,
+        presentation_calls: AtomicUsize,
         webview2_subscriptions: Mutex<HashMap<(close_preflight::WebView2Udf, u64), u32>>,
         embedded_stopped: AtomicUsize,
         terminal_shutdown_actions: Mutex<Vec<ShutdownTargetAction>>,
     }
 
     pub(crate) type RecordedTmuxDetach = (String, String, Option<(String, u64)>);
+
+    /// The outcome a scripted launcher presentation reports.
+    pub(crate) enum ScriptedPresentation {
+        /// Reported at once.
+        Now(crate::LauncherPresentation),
+        /// Reported when the test sends it, as a show still running.
+        Held(tokio::sync::oneshot::Receiver<crate::LauncherPresentation>),
+    }
 
     /// Test double implementing both [`PreflightPageHost`] and
     /// [`DesktopActionHost`] over a real `Arc<AppState>`.
@@ -1075,7 +1098,8 @@ pub(crate) mod test_driver {
                     cascaded_gateways: Mutex::new(Vec::new()),
                     launcher_refreshes: AtomicUsize::new(0),
                     launchers_closed: AtomicUsize::new(0),
-                    launcher_ready: AtomicBool::new(true),
+                    presentations: Mutex::new(VecDeque::new()),
+                    presentation_calls: AtomicUsize::new(0),
                     webview2_subscriptions: Mutex::new(HashMap::new()),
                     embedded_stopped: AtomicUsize::new(0),
                     terminal_shutdown_actions: Mutex::new(Vec::new()),
@@ -1288,8 +1312,18 @@ pub(crate) mod test_driver {
             *self.inner.reload_in_page_error.lock().unwrap() = error;
         }
 
-        pub(crate) fn set_launcher_ready(&self, ready: bool) {
-            self.inner.launcher_ready.store(ready, Ordering::SeqCst);
+        /// Script the next launcher presentation's outcome; unscripted
+        /// presentations on a visible host find a listening launcher.
+        pub(crate) fn push_presentation(&self, presentation: ScriptedPresentation) {
+            self.inner
+                .presentations
+                .lock()
+                .unwrap()
+                .push_back(presentation);
+        }
+
+        pub(crate) fn presentation_calls(&self) -> usize {
+            self.inner.presentation_calls.load(Ordering::SeqCst)
         }
 
         pub(crate) fn subscribe_webview2_process(
@@ -2061,17 +2095,15 @@ pub(crate) mod test_driver {
             }
         }
 
-        fn deliver_pending_update_ui(
+        fn present_launcher_for_attention(
             &self,
-            state: &Arc<AppState>,
-            _wait_for_host: bool,
-        ) -> impl Future<Output = bool> + Send {
+        ) -> impl Future<Output = crate::LauncherPresentation> + Send {
             let driver = self.clone();
-            let state = Arc::clone(state);
             async move {
-                if !driver.inner.launcher_ready.load(Ordering::SeqCst) {
-                    return false;
-                }
+                driver
+                    .inner
+                    .presentation_calls
+                    .fetch_add(1, Ordering::SeqCst);
                 let has_visible_host = driver
                     .on_main({
                         let drv = driver.clone();
@@ -2085,31 +2117,38 @@ pub(crate) mod test_driver {
                     .await
                     .unwrap_or(false);
                 if !has_visible_host {
-                    return false;
+                    return crate::LauncherPresentation::NoHost;
                 }
-                let Some(replay) = state.take_pending_update_ui_replay() else {
-                    return false;
-                };
-                driver.notify_host_event(
-                    &state,
-                    HostNotice::UpdateReady {
-                        version: replay.version,
-                        installed: replay.installed,
-                    },
-                );
-                driver.notify_host_event(
-                    &state,
-                    HostNotice::Gateway {
-                        level: "warning".to_string(),
-                        scope: "desktop".to_string(),
-                        source_id: "desktop".to_string(),
-                        source_label: "chan-desktop".to_string(),
-                        title: replay.notice_title,
-                        body: replay.notice_body,
-                    },
-                );
-                true
+                let scripted = driver.inner.presentations.lock().unwrap().pop_front();
+                match scripted {
+                    None => crate::LauncherPresentation::Listening,
+                    Some(ScriptedPresentation::Now(presentation)) => presentation,
+                    Some(ScriptedPresentation::Held(outcome)) => outcome
+                        .await
+                        .unwrap_or(crate::LauncherPresentation::ShowFailed),
+                }
             }
+        }
+
+        fn emit_update_ui_replay(&self, state: &AppState, replay: crate::PendingUpdateUiReplay) {
+            self.notify_host_event(
+                state,
+                HostNotice::UpdateReady {
+                    version: replay.version,
+                    installed: replay.installed,
+                },
+            );
+            self.notify_host_event(
+                state,
+                HostNotice::Gateway {
+                    level: "warning".to_string(),
+                    scope: "desktop".to_string(),
+                    source_id: "desktop".to_string(),
+                    source_label: "chan-desktop".to_string(),
+                    title: replay.notice_title,
+                    body: replay.notice_body,
+                },
+            );
         }
 
         fn notify_host_event(&self, _state: &AppState, event: HostNotice) {

@@ -279,35 +279,92 @@ pub(crate) async fn toggle_launcher_panel(
 }
 
 /// Show the launcher where the user is looking, on the focused host, else on
-/// the first visible one, and return once it is shown, so an event sent next
-/// reaches a page that has loaded and subscribed. `false` when no window can
-/// host it. A toggle already running on that host is left to finish. Only the
-/// update-ready notice calls it, so it is absent where no updater runs.
+/// the first visible one, and return once it is shown, reporting whether an
+/// event sent next reaches a page that has loaded and subscribed
+/// ([`crate::LauncherPresentation::Listening`]). A toggle already running on
+/// that host is left to finish and reported as contention. Only the update
+/// notices call it, so it is absent where no updater runs.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub(crate) async fn show_for_attention(app: &AppHandle) -> bool {
+pub(crate) async fn show_for_attention(app: &AppHandle) -> crate::LauncherPresentation {
     let hosts: Vec<WebviewWindow> = app
         .webview_windows()
         .into_values()
         .filter(|w| can_host_panel(w.label()) && w.is_visible().unwrap_or(false))
         .collect();
-    let Some(host) = hosts
+    let host = hosts
         .iter()
         .find(|w| w.is_focused().unwrap_or(false))
         .or_else(|| hosts.first())
-        .map(|w| w.label().to_string())
-    else {
-        return false;
+        .map(|w| w.label().to_string());
+    match claim_attention_host(host) {
+        AttentionStart::Settled(presentation) => presentation,
+        AttentionStart::Show(host, _guard) => {
+            let shown = show_async(app, &host).await;
+            if let Err(e) = &shown {
+                tracing::warn!(host = %host, error = %e, "showing the launcher for attention failed");
+            }
+            presentation_after_show(shown)
+        }
+    }
+}
+
+/// Where a show for attention stands before it shows anything.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+enum AttentionStart {
+    /// The host is claimed for the show under its transition guard.
+    Show(String, TransitionGuard),
+    /// Decided without a show.
+    Settled(crate::LauncherPresentation),
+}
+
+/// Claim `host` for a show for attention. Another transition on it is
+/// contention, whatever the launcher's visibility mid-move; a launcher shown
+/// with no transition running has settled and listens.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+fn claim_attention_host(host: Option<String>) -> AttentionStart {
+    let Some(host) = host else {
+        return AttentionStart::Settled(crate::LauncherPresentation::NoHost);
+    };
+    let Some(guard) = TransitionGuard::take(&host) else {
+        return AttentionStart::Settled(crate::LauncherPresentation::Contended);
     };
     if panel_is_visible(&host) {
-        return true;
+        return AttentionStart::Settled(crate::LauncherPresentation::Listening);
     }
-    let Some(_guard) = TransitionGuard::take(&host) else {
-        return true;
-    };
-    if let Err(e) = show_async(app, &host).await {
-        tracing::warn!(host = %host, error = %e, "showing the launcher for attention failed");
+    AttentionStart::Show(host, guard)
+}
+
+/// How a show ended on a host that could take the launcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShowEnd {
+    /// The launcher took the keyboard, and its loaded page answered the shown
+    /// stage.
+    Answered,
+    /// The launcher took the keyboard, but its page had not finished loading
+    /// or did not answer.
+    Unanswered,
+    /// No launcher took the keyboard.
+    NotTaken,
+}
+
+/// What a show for attention established, from how the show ended.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", windows)),
+    allow(dead_code)
+)]
+fn presentation_after_show(shown: Result<ShowEnd, String>) -> crate::LauncherPresentation {
+    match shown {
+        Ok(ShowEnd::Answered) => crate::LauncherPresentation::Listening,
+        Ok(ShowEnd::Unanswered) => crate::LauncherPresentation::NotShown,
+        Ok(ShowEnd::NotTaken) => crate::LauncherPresentation::NotShown,
+        Err(_) => crate::LauncherPresentation::ShowFailed,
     }
-    true
 }
 
 /// Show `host`'s launcher, or keep it shown, and bring the card of the
@@ -493,7 +550,7 @@ fn spawn_transition(app: &AppHandle, host: &str, show: bool) {
     tauri::async_runtime::spawn(async move {
         let _guard = guard;
         let result = if show {
-            show_async(&app, &host).await
+            show_async(&app, &host).await.map(|_| ())
         } else {
             hide_async(&app, &host).await
         };
@@ -639,11 +696,11 @@ async fn slide_together(app: &AppHandle, host: &WebviewWindow, show: bool) {
     tokio::time::sleep_until(deadline).await;
 }
 
-async fn show_async(app: &AppHandle, host: &str) -> Result<(), String> {
+async fn show_async(app: &AppHandle, host: &str) -> Result<ShowEnd, String> {
     let host_window = app
         .get_webview_window(host)
         .ok_or_else(|| format!("{host} isn't open"))?;
-    ensure_panel(app, &host_window).await?;
+    let loaded = ensure_panel(app, &host_window).await?;
     sync_focus_color(app, &host_window).await;
     eval_launcher(app, host, "launcherSuspended", 0).await;
     let motion = eval_launcher(app, host, "motionEnabled", 0)
@@ -665,19 +722,22 @@ async fn show_async(app: &AppHandle, host: &str) -> Result<(), String> {
     if !matches!(shown, Ok(true)) {
         // No launcher took the keyboard, so nothing covers the host.
         eval_host(&host_window, "hostUncovered", 0).await;
+        return shown.map(|_| ShowEnd::NotTaken);
     }
-    shown?;
     if motion {
         slide_together(app, &host_window, true).await;
         // Make the launcher opaque before restoring the covered host.
         eval_launcher(app, host, "launcherReset", 0).await;
         eval_host(&host_window, "hostReset", 0).await;
     }
-    eval_launcher(app, host, "launcherShown", 0).await;
+    let answered = eval_launcher(app, host, "launcherShown", 0).await.is_some();
+    if !(loaded && answered) {
+        return Ok(ShowEnd::Unanswered);
+    }
     if let Some(state) = app.try_state::<Arc<AppState>>() {
         crate::replay_pending_update_ui_on_launcher_shown(app, state.inner());
     }
-    Ok(())
+    Ok(ShowEnd::Answered)
 }
 
 async fn hide_async(app: &AppHandle, host: &str) -> Result<(), String> {
@@ -1048,8 +1108,9 @@ fn launcher_target(app: &AppHandle) -> Result<(String, String), String> {
 
 /// Build the host's launcher if it has none, waiting on the first build for
 /// the page to finish loading (bounded by `FIRST_LOAD_TIMEOUT`) so the show
-/// never paints an empty webview.
-async fn ensure_panel(app: &AppHandle, host: &WebviewWindow) -> Result<(), String> {
+/// never paints an empty webview. Answers whether the page had loaded: `false`
+/// only for a first build that timed out and shows anyway.
+async fn ensure_panel(app: &AppHandle, host: &WebviewWindow) -> Result<bool, String> {
     let (url, origin) = launcher_target(app)?;
     let (loaded_tx, loaded_rx) = tokio::sync::oneshot::channel::<()>();
     let loaded_tx = Arc::new(Mutex::new(Some(loaded_tx)));
@@ -1068,8 +1129,9 @@ async fn ensure_panel(app: &AppHandle, host: &WebviewWindow) -> Result<(), Strin
             host = host.label(),
             "launcher page load timed out; showing it anyway"
         );
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 #[derive(serde::Serialize)]
@@ -1177,7 +1239,20 @@ fn build_panel(
                         if let Some(window) = app.get_webview_window(&host) {
                             sync_focus_color(&app, &window).await;
                         }
-                        eval_launcher(&app, &host, "launcherShown", 0).await;
+                        // A page that finished loading under a shown launcher
+                        // listens once it answers, so an update notice that a
+                        // slow first load kept latched goes to it now.
+                        if eval_launcher(&app, &host, "launcherShown", 0)
+                            .await
+                            .is_some()
+                        {
+                            if let Some(state) = app.try_state::<Arc<AppState>>() {
+                                crate::replay_pending_update_ui_on_launcher_shown(
+                                    &app,
+                                    state.inner(),
+                                );
+                            }
+                        }
                     });
                 }
                 // A load clears the page's globals, the chord flag with them.
@@ -2599,5 +2674,82 @@ mod tests {
             ))
         );
         assert!(sink_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_show_for_attention_counts_only_a_launcher_that_answered_after_taking_the_keyboard() {
+        use super::{presentation_after_show, ShowEnd};
+        use crate::LauncherPresentation;
+
+        assert_eq!(
+            presentation_after_show(Ok(ShowEnd::Answered)),
+            LauncherPresentation::Listening
+        );
+        assert_eq!(
+            presentation_after_show(Ok(ShowEnd::NotTaken)),
+            LauncherPresentation::NotShown,
+            "a show no launcher took found nobody listening"
+        );
+        assert_eq!(
+            presentation_after_show(Ok(ShowEnd::Unanswered)),
+            LauncherPresentation::NotShown,
+            "a launcher whose page never answered may not have subscribed"
+        );
+        assert_eq!(
+            presentation_after_show(Err("building the launcher failed".into())),
+            LauncherPresentation::ShowFailed
+        );
+    }
+
+    #[test]
+    fn a_show_for_attention_leaves_a_moving_launcher_alone_and_takes_a_settled_one_as_listening() {
+        use super::{claim_attention_host, set, AttentionStart, TransitionGuard, VISIBLE};
+        use crate::LauncherPresentation;
+
+        assert!(matches!(
+            claim_attention_host(None),
+            AttentionStart::Settled(LauncherPresentation::NoHost)
+        ));
+
+        // Another transition moves the host, shown or not: the show for
+        // attention is contention, never a listening launcher.
+        let host = "local::attention-moving";
+        let moving = TransitionGuard::take(host).expect("the host is idle");
+        assert!(matches!(
+            claim_attention_host(Some(host.to_string())),
+            AttentionStart::Settled(LauncherPresentation::Contended)
+        ));
+        let visible = set(&VISIBLE);
+        visible.lock().unwrap().insert(host.to_string());
+        assert!(matches!(
+            claim_attention_host(Some(host.to_string())),
+            AttentionStart::Settled(LauncherPresentation::Contended)
+        ));
+        drop(moving);
+
+        // Settled and shown: it listens, and no show runs.
+        assert!(matches!(
+            claim_attention_host(Some(host.to_string())),
+            AttentionStart::Settled(LauncherPresentation::Listening)
+        ));
+        visible.lock().unwrap().remove(host);
+
+        // Idle and hidden: the show runs under the host's guard.
+        match claim_attention_host(Some(host.to_string())) {
+            AttentionStart::Show(claimed, _guard) => {
+                assert_eq!(claimed, host);
+                assert!(
+                    TransitionGuard::take(host).is_none(),
+                    "the show holds the host's transition guard"
+                );
+            }
+            AttentionStart::Settled(presentation) => {
+                panic!("an idle hidden host settled as {presentation:?}")
+            }
+        }
+        assert!(
+            TransitionGuard::take(host).is_some(),
+            "the guard ends with the show"
+        );
     }
 }

@@ -2556,6 +2556,17 @@ pub(crate) struct ConnectFence {
     pub token: u64,
 }
 
+/// How a devserver connect request fared at admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectAdmission {
+    /// Admitted: the attempt owns the devserver's connecting slot under this fence.
+    Admitted(ConnectFence),
+    /// Another connect for the devserver is in flight; this request joins it.
+    InFlight,
+    /// The devserver is already connected, so there is nothing to do.
+    Connected,
+}
+
 /// Classification of a devserver connect attempt's fence under `ConnectionAdmission`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectFenceStatus {
@@ -2772,24 +2783,50 @@ impl ConnectionAdmission {
         })
     }
 
-    /// Atomically admit a devserver connect attempt and mark `devserver_id` in
-    /// `connecting_set` under strict `connection_admission -> devserver_connecting`
-    /// lock order. Returns `Ok(None)` when another connect is already in flight.
+    /// [`Self::admit_devserver_connect`] with no connection state to recheck.
+    #[cfg(test)]
     pub(crate) fn begin_devserver_connect_atomic(
         &self,
         devserver_id: &str,
         gateway_id: Option<&str>,
         connecting_set: &Mutex<HashSet<String>>,
     ) -> Result<Option<ConnectFence>, String> {
+        match self
+            .admit_devserver_connect(devserver_id, gateway_id, connecting_set, || Ok(false))?
+        {
+            ConnectAdmission::Admitted(fence) => Ok(Some(fence)),
+            ConnectAdmission::InFlight | ConnectAdmission::Connected => Ok(None),
+        }
+    }
+
+    /// Atomically admit a devserver connect attempt and mark `devserver_id` in
+    /// `connecting_set` under strict `connection_admission -> devserver_connecting`
+    /// lock order.
+    ///
+    /// `connected` runs under the admission lock before any slot is taken and
+    /// answers whether the devserver is connected already (`Ok(true)`) or why a
+    /// connect is refused (`Err`). Connection publication and teardown change
+    /// that state under the same lock, so a request that read it earlier cannot
+    /// be admitted over a connection published since.
+    pub(crate) fn admit_devserver_connect(
+        &self,
+        devserver_id: &str,
+        gateway_id: Option<&str>,
+        connecting_set: &Mutex<HashSet<String>>,
+        connected: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<ConnectAdmission, String> {
         let mut inner = lock_or_recover(&self.inner);
         if inner.is_sealed(Some(devserver_id), gateway_id) {
             return Err(format!(
                 "devserver {devserver_id} is closing or disconnecting"
             ));
         }
+        if connected()? {
+            return Ok(ConnectAdmission::Connected);
+        }
         let mut connecting = lock_or_recover(connecting_set);
         if !connecting.insert(devserver_id.to_string()) {
-            return Ok(None);
+            return Ok(ConnectAdmission::InFlight);
         }
         let epoch = inner.devserver_epoch(devserver_id);
         let gateway_epoch = gateway_id.map(|gw| inner.gateway_epoch(gw));
@@ -2798,7 +2835,7 @@ impl ConnectionAdmission {
         inner
             .connecting_tokens
             .insert(devserver_id.to_string(), token);
-        Ok(Some(ConnectFence {
+        Ok(ConnectAdmission::Admitted(ConnectFence {
             epoch,
             gateway_epoch,
             token,
@@ -2942,6 +2979,37 @@ impl ConnectionAdmission {
         let next = *entry;
         inner.connecting_tokens.remove(devserver_id);
         f(next)
+    }
+
+    /// [`Self::invalidate_devserver_with`] only while `owns` still holds under
+    /// the admission lock, so a retirement that started for one connection
+    /// generation cannot invalidate a replacement published since. Returns
+    /// `None` without bumping the epoch when it does not.
+    pub(crate) fn invalidate_devserver_if<R>(
+        &self,
+        devserver_id: &str,
+        owns: impl FnOnce() -> bool,
+        f: impl FnOnce(u64) -> R,
+    ) -> Option<R> {
+        let mut inner = lock_or_recover(&self.inner);
+        if !owns() {
+            return None;
+        }
+        let entry = inner
+            .devserver_epochs
+            .entry(devserver_id.to_string())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+        let next = *entry;
+        inner.connecting_tokens.remove(devserver_id);
+        Some(f(next))
+    }
+
+    /// Run `f` under the admission lock, ordered against every connection
+    /// publication and invalidation.
+    pub(crate) fn with_admission_locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _inner = lock_or_recover(&self.inner);
+        f()
     }
 
     /// Invalidate `gateway_id` and every synthesized devserver row belonging

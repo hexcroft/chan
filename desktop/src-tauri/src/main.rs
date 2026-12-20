@@ -309,6 +309,9 @@ pub struct AppState {
     /// Latched update-abort notification waiting for a visible launcher host to
     /// attach and mount before being consumed and delivered once.
     pub(crate) pending_update_ui_replay: Mutex<Option<PendingUpdateUiReplay>>,
+    /// Who presents a launcher for the latched update notice: one presenter
+    /// at a time, asked to present again by a trigger that arrives meanwhile.
+    update_ui_presenter: Mutex<UpdateUiPresenter>,
     /// Serializes the updater's download/install across its two drivers, the
     /// on-launch check and a handoff `chan upgrade`. Both can run against the
     /// same image at once (a `chan upgrade` that launched the desktop arrives
@@ -386,6 +389,7 @@ impl AppState {
             #[cfg(any(windows, test))]
             pending_update: Mutex::new(None),
             pending_update_ui_replay: Mutex::new(None),
+            update_ui_presenter: Mutex::new(UpdateUiPresenter::default()),
             update_gate: tokio::sync::Mutex::new(()),
             update_installed_version: Mutex::new(None),
             terminal_background_opacity: Mutex::new(None),
@@ -466,6 +470,100 @@ pub(crate) struct PendingUpdateUiReplay {
     pub installed: bool,
     pub notice_title: String,
     pub notice_body: String,
+}
+
+/// What showing a launcher for a latched update notice established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LauncherPresentation {
+    /// A launcher shows on a visible host and its loaded page answered after
+    /// the show, so an event sent now reaches a subscribed page.
+    Listening,
+    /// Another launcher transition was moving the host.
+    Contended,
+    /// No visible window can host a launcher.
+    NoHost,
+    /// Building or showing the launcher failed.
+    ShowFailed,
+    /// The show ran, but no launcher took the keyboard or its page did not
+    /// answer.
+    NotShown,
+}
+
+/// The latched update notice, taken only for a presentation that left a
+/// visible launcher listening. Every other outcome keeps it latched for the
+/// next trigger: a contended host, a failed show, or a launcher that never
+/// listened could not have received it.
+pub(crate) fn take_pending_update_ui_for(
+    state: &AppState,
+    presentation: LauncherPresentation,
+) -> Option<PendingUpdateUiReplay> {
+    match presentation {
+        LauncherPresentation::Listening => state.take_pending_update_ui_replay(),
+        LauncherPresentation::Contended => None,
+        LauncherPresentation::NoHost => None,
+        LauncherPresentation::ShowFailed => None,
+        LauncherPresentation::NotShown => None,
+    }
+}
+
+#[derive(Debug, Default)]
+struct UpdateUiPresenter {
+    running: bool,
+    rerun: bool,
+}
+
+/// The presenter role of the latched update notice, released on drop.
+struct UpdateUiPresenting<'a> {
+    state: &'a AppState,
+    held: bool,
+}
+
+impl<'a> UpdateUiPresenting<'a> {
+    /// Take the role, or ask its holder to present once more and stand aside.
+    fn begin(state: &'a AppState) -> Option<Self> {
+        let mut presenter = state
+            .update_ui_presenter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if presenter.running {
+            presenter.rerun = true;
+            return None;
+        }
+        *presenter = UpdateUiPresenter {
+            running: true,
+            rerun: false,
+        };
+        Some(Self { state, held: true })
+    }
+
+    /// Whether a trigger arrived during the last presentation, consuming its
+    /// request; otherwise give up the role. Both under the lock a new trigger
+    /// takes, so a trigger either reaches this presenter or becomes the next.
+    fn present_again(&mut self) -> bool {
+        let mut presenter = self
+            .state
+            .update_ui_presenter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if std::mem::take(&mut presenter.rerun) {
+            return true;
+        }
+        presenter.running = false;
+        self.held = false;
+        false
+    }
+}
+
+impl Drop for UpdateUiPresenting<'_> {
+    fn drop(&mut self) {
+        if self.held {
+            *self
+                .state
+                .update_ui_presenter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = UpdateUiPresenter::default();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1330,7 +1428,7 @@ fn publish_fenced_devserver_connection_and_watcher(
     fence: close_preflight::ConnectFence,
     conn: &devserver::DevserverConn,
     seed: ConnectFeedSeed,
-    activate_watcher: impl FnOnce(),
+    activate_watcher: impl FnOnce(u64),
 ) -> Result<u64, String> {
     let gateway_id = gateway::parse_synthesized_id(id).map(|(gw, _, _)| gw);
     let outcome = state
@@ -1377,7 +1475,7 @@ fn publish_fenced_devserver_connection_and_watcher(
                 let conn_gen = state
                     .devservers
                     .set_returning_gen(id.to_string(), conn.clone());
-                activate_watcher();
+                activate_watcher(conn_gen);
                 Ok(conn_gen)
             },
         );
@@ -1407,8 +1505,13 @@ fn wire_devserver_watcher(
     rows: Option<Vec<devserver::DevserverWorkspaceRow>>,
     seed: ConnectFeedSeed,
 ) -> Result<u64, String> {
-    let conn_gen =
-        publish_fenced_devserver_connection_and_watcher(state, id, fence, &conn, seed, || {
+    let conn_gen = publish_fenced_devserver_connection_and_watcher(
+        state,
+        id,
+        fence,
+        &conn,
+        seed,
+        |conn_gen| {
             let activated = window_watcher_wiring::activate_devserver_window_watcher(prepared);
             let cancel = activated.cancel_tx;
             let snapshot = activated.snapshot;
@@ -1431,6 +1534,7 @@ fn wire_devserver_watcher(
                 Arc::clone(state),
                 id.to_string(),
                 conn.clone(),
+                conn_gen,
                 cancel.subscribe(),
             );
             window_watcher_wiring::spawn_devserver_color_watch(
@@ -1454,7 +1558,8 @@ fn wire_devserver_watcher(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id.to_string(), loop_task);
-        })?;
+        },
+    )?;
     if let Some(embedded) = state.embedded() {
         embedded.signal_library_change();
     }
@@ -1468,17 +1573,22 @@ fn wire_devserver_watcher(
 /// delta, not every tick. Stops when `cancel` leaves the running state, the same
 /// signal that stops the window watcher.
 ///
+/// The poll belongs to the connection registered as `conn_gen`: a fetch that
+/// outlives it writes nothing, so a retired connection's rows or down flag
+/// never land in a replacement's feed.
+///
 /// The devserver's pane-highlight COLOUR is not polled here: it rides the
 /// push-based `/api/library/local-color/watch` feed via
 /// [`window_watcher_wiring::spawn_devserver_color_watch`]. There is no
 /// `workspaces/watch` endpoint, so the workspace list is polled.
 fn spawn_devserver_workspace_poll(
-    app: tauri::AppHandle,
+    app: tauri::AppHandle<impl tauri::Runtime>,
     state: Arc<AppState>,
     id: String,
     conn: devserver::DevserverConn,
+    conn_gen: u64,
     mut cancel: tokio::sync::watch::Receiver<DevserverWatcherStop>,
-) {
+) -> tauri::async_runtime::JoinHandle<()> {
     const POLL: std::time::Duration = std::time::Duration::from_secs(5);
     tauri::async_runtime::spawn(async move {
         let mut last_ws: Option<Vec<devserver::DevserverWorkspaceRow>> = None;
@@ -1487,50 +1597,61 @@ fn spawn_devserver_workspace_poll(
             if (*cancel.borrow_and_update()).is_stopped() {
                 return;
             }
-            let mut changed = false;
-            match devserver::fetch_workspaces(&conn).await {
-                Ok(rows) => {
-                    if unreachable && state.devservers.is_connected(&id) {
-                        let _ =
-                            launcher_panel::emit_event(&app, DEVSERVER_CONTROL_RESTORED_EVENT, &id);
-                    }
-                    unreachable = false;
-                    // Recovery: the transport answers again, so the rows the
-                    // down flag hid come back in the same push.
-                    if state.devserver_feed.set_down(&id, false) {
-                        changed = true;
-                    }
-                    if last_ws.as_ref() != Some(&rows) {
-                        let library_id = state.devserver_feed.library_id_of(&id);
-                        let mapped = rows
-                            .iter()
-                            .cloned()
-                            .map(|r| to_launcher_workspace(&id, library_id.clone(), r))
-                            .collect();
-                        state.devserver_feed.set_workspaces(id.clone(), mapped);
-                        last_ws = Some(rows);
-                        changed = true;
-                    }
-                }
-                Err(e) => {
-                    tracing::debug!(devserver = %id, error = %e, "polling devserver workspaces failed");
-                    if !unreachable && state.devservers.is_connected(&id) {
-                        let _ = launcher_panel::emit_event(
-                            &app,
-                            DEVSERVER_CONTROL_ATTENTION_EVENT,
-                            &id,
-                        );
-                    }
-                    // The transport stopped answering: hide this devserver's
-                    // workspace + window rows from the launcher immediately so
-                    // the user cannot open / hide / manage windows against a
-                    // connection that is gone. The caches stay; the Ok arm
-                    // above restores the rows the moment the poll recovers.
-                    if state.devserver_feed.set_down(&id, true) {
-                        changed = true;
-                    }
-                    unreachable = true;
-                }
+            let fetched = devserver::fetch_workspaces(&conn).await;
+            if let Err(e) = &fetched {
+                tracing::debug!(devserver = %id, error = %e, "polling devserver workspaces failed");
+            }
+            // The fetch may have outlived this connection. Retirement stops
+            // the watcher and drops the connection under the admission lock,
+            // so the check and the writes share it.
+            let applied = state
+                .close_preflight
+                .connection_admission
+                .with_admission_locked(|| {
+                    let current = !(*cancel.borrow()).is_stopped()
+                        && state.devservers.is_generation(&id, conn_gen);
+                    current.then(|| match fetched {
+                        Ok(rows) => {
+                            let restored = unreachable;
+                            unreachable = false;
+                            // Recovery: the transport answers again, so the
+                            // rows the down flag hid come back in the same push.
+                            let mut changed = state.devserver_feed.set_down(&id, false);
+                            if last_ws.as_ref() != Some(&rows) {
+                                let library_id = state.devserver_feed.library_id_of(&id);
+                                let mapped = rows
+                                    .iter()
+                                    .cloned()
+                                    .map(|r| to_launcher_workspace(&id, library_id.clone(), r))
+                                    .collect();
+                                state.devserver_feed.set_workspaces(id.clone(), mapped);
+                                last_ws = Some(rows);
+                                changed = true;
+                            }
+                            (
+                                changed,
+                                restored.then_some(DEVSERVER_CONTROL_RESTORED_EVENT),
+                            )
+                        }
+                        Err(_) => {
+                            let lost = !unreachable;
+                            unreachable = true;
+                            // The transport stopped answering: hide this
+                            // devserver's workspace + window rows from the
+                            // launcher immediately so the user cannot open /
+                            // hide / manage windows against a connection that
+                            // is gone. The caches stay; the Ok arm above
+                            // restores the rows the moment the poll recovers.
+                            let changed = state.devserver_feed.set_down(&id, true);
+                            (changed, lost.then_some(DEVSERVER_CONTROL_ATTENTION_EVENT))
+                        }
+                    })
+                });
+            let Some((changed, event)) = applied else {
+                return;
+            };
+            if let Some(event) = event {
+                let _ = launcher_panel::emit_event(&app, event, &id);
             }
             if changed {
                 if let Some(embedded) = state.embedded() {
@@ -1542,7 +1663,7 @@ fn spawn_devserver_workspace_poll(
                 _ = tokio::time::sleep(POLL) => {}
             }
         }
-    });
+    })
 }
 
 /// Register `path` with the shared embedded Library, creating the
@@ -1722,6 +1843,55 @@ async fn reap_devserver_control_terminal(app: &tauri::AppHandle, state: &AppStat
     }
 }
 
+/// Reap the control terminal of the script run `(generation, prefix)` while
+/// that run is still the devserver's own, keeping the connection: close only
+/// the run's window incarnation and reap only its tenant. Answers whether a
+/// buried control entry left the Window menu, or `None` when a close or
+/// reconnect took the run first and nothing was touched.
+async fn reap_devserver_control_terminal_of_run<D: preflight_driver::PreflightPageHost>(
+    host: &D,
+    state: &AppState,
+    id: &str,
+    generation: u64,
+    prefix: &str,
+) -> Option<bool> {
+    let label = serve::control_terminal_label(id);
+    let incarnation = {
+        let mut runs = state
+            .control_terminal_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let own = runs.get(id).is_some_and(|run| {
+            run.generation == generation && run.prefix == prefix && run.script_based
+        });
+        if !own {
+            return None;
+        }
+        runs.remove(id).and_then(|run| run.incarnation)
+    }
+    .or_else(|| {
+        state
+            .close_preflight
+            .registry
+            .snapshot_window(&label)
+            .map(|snap| snap.native_incarnation)
+    });
+    let removed_buried = state.remove_buried(&label);
+    if let Some(incarnation) = incarnation {
+        destroy_window_if_incarnation_host(host, state, &label, incarnation).await;
+    }
+    if let Some(embedded) = state.embedded() {
+        let _ = embedded
+            .reap_control_window_with_policy(
+                &label,
+                chan_server::ExpectedControlTenant::Exact(prefix.to_string()),
+                chan_server::DiscardPolicy::AllowLiveTerminals,
+            )
+            .await;
+    }
+    Some(removed_buried)
+}
+
 /// Atomically take ONLY the retiring control-terminal resources for `id` while
 /// `fence` is still admitted under `connection_admission`, then close ONLY the
 /// captured retiring window incarnation and reap ONLY the captured tenant
@@ -1844,20 +2014,41 @@ fn stop_devserver_watcher(
         .remove(id)
 }
 
-/// Drop a devserver's live connection windows: stop its window watcher and
-/// remove its workspace tenants/standalone terminals, then drop it from the
-/// launcher feed. Leaves the control terminal to the caller: a live but
+/// Drop the live connection windows of the script run `(generation, prefix)`:
+/// stop its window watcher and remove its workspace tenants/standalone
+/// terminals, then drop it from the launcher feed, while that run is still the
+/// devserver's own. Leaves the control terminal to the caller: a live but
 /// unreachable connection may keep it for attention, a clean past-grace
 /// script exit reaps it through full teardown, and a failing script exit
-/// keeps it at "process exited" for the death reason. Idempotent.
-fn remove_devserver_windows(app: &tauri::AppHandle, state: &AppState, id: &str) {
-    // Cancel the window watcher (it detaches its windows, not reap -- the
-    // devserver keeps its set server-side).
-    let _ = stop_devserver_watcher(state, id, DevserverWatcherStop::CloseWindows);
-    // Drop it from the launcher feed and re-push so its windows + workspaces
-    // leave the launcher (the watcher/poll already stopped on cancel).
-    state.devserver_feed.forget(id);
-    refresh_launcher(app, state);
+/// keeps it at "process exited" for the death reason. `false`, touching
+/// nothing, once a close or reconnect replaced the run. Idempotent.
+fn remove_devserver_windows(
+    app: &tauri::AppHandle<impl tauri::Runtime>,
+    state: &AppState,
+    id: &str,
+    generation: u64,
+    prefix: &str,
+) -> bool {
+    // A replacement publishes under the admission lock, so the ownership
+    // check and the handles it covers share it.
+    let removed = state
+        .close_preflight
+        .connection_admission
+        .with_admission_locked(|| {
+            if !control_run_is_current(state, id, generation, prefix) {
+                return false;
+            }
+            // Cancel the window watcher (it detaches its windows, not reap --
+            // the devserver keeps its set server-side), and drop it from the
+            // launcher feed so its windows + workspaces leave the launcher.
+            let _ = stop_devserver_watcher(state, id, DevserverWatcherStop::CloseWindows);
+            state.devserver_feed.forget(id);
+            true
+        });
+    if removed {
+        refresh_launcher(app, state);
+    }
+    removed
 }
 
 /// Error marker for native access that requires an explicit trust grant.
@@ -1907,7 +2098,7 @@ fn require_rostered_native_policy_generation(
 
 /// Re-push the launcher feed and tell the native windows the serve set
 /// changed, the pair every devserver state change ends with.
-fn refresh_launcher(app: &tauri::AppHandle, state: &AppState) {
+fn refresh_launcher(app: &tauri::AppHandle<impl tauri::Runtime>, state: &AppState) {
     if let Some(embedded) = state.embedded() {
         embedded.signal_library_change();
     }
@@ -1996,39 +2187,162 @@ fn clear_devserver_active_transfers(state: &AppState, id: &str) {
 /// connect-script PTY), then refresh the launcher. Idempotent; safe to call
 /// when the devserver is already disconnected.
 async fn teardown_devserver_connection(app: &tauri::AppHandle, state: &AppState, id: &str) {
+    if teardown_devserver_generation(app, state, id, None).await == Some(true) {
+        rebuild_window_menu(app);
+    }
+}
+
+/// [`teardown_devserver_connection`] for the script run `(generation,
+/// prefix)` alone: a close or reconnect that replaced the run while its exit
+/// was judged keeps everything it published.
+async fn teardown_devserver_connection_of_run(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    id: &str,
+    generation: u64,
+    prefix: &str,
+) {
+    if teardown_devserver_generation(app, state, id, Some((generation, prefix))).await == Some(true)
+    {
+        rebuild_window_menu(app);
+    }
+}
+
+/// Retire the connection generation current under the admission lock (see
+/// [`retire_devserver_generation`]), then close and reap only what it took.
+/// Answers whether a buried control entry left the Window menu, or `None`
+/// when `run` was no longer the devserver's own and nothing was touched.
+async fn teardown_devserver_generation<D: preflight_driver::DesktopActionHost>(
+    host: &D,
+    state: &AppState,
+    id: &str,
+    run: Option<(u64, &str)>,
+) -> Option<bool> {
+    if let Some((generation, prefix)) = run {
+        // A replaced run must not cancel its replacement's retargets either.
+        if !control_run_is_current(state, id, generation, prefix) {
+            return None;
+        }
+    }
     // Cancel retarget tickets strictly outside `connection_admission` to avoid
     // inverting `retarget_tickets -> connection_admission`.
     cancel_devserver_retargets(state, id);
+    let retired = retire_devserver_generation(state, id, run)?;
+    clear_devserver_active_transfers(state, id);
+    let removed_buried = retired.removed_buried;
+    finish_devserver_retirement(host, state, id, retired).await;
+    Some(removed_buried)
+}
+
+/// What retiring one connection generation took from the shared maps; every
+/// handle belongs to that generation alone.
+struct RetiredDevserver {
+    control_incarnation: Option<u64>,
+    control_tenant: chan_server::ExpectedControlTenant,
+    removed_buried: bool,
+    watcher_task: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+/// Retire `id`'s current connection generation in one admission critical
+/// section: bump its epoch, drop its connection and connecting marker, clear
+/// the reconnect block, and take its control run, buried control entry,
+/// window watcher and launcher feed. With `run`, only while that script run is
+/// still the devserver's own. A connect admitted after this section publishes
+/// a generation of its own that nothing taken here can reach.
+fn retire_devserver_generation(
+    state: &AppState,
+    id: &str,
+    run: Option<(u64, &str)>,
+) -> Option<RetiredDevserver> {
+    let label = serve::control_terminal_label(id);
     state
         .close_preflight
         .connection_admission
-        .invalidate_devserver_with(id, |_| {
-            state.devservers.remove(id);
-            state
-                .devserver_connecting
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(id);
-        });
-    clear_devserver_active_transfers(state, id);
-    // A full teardown reaps the control terminal, so the reconnect block must
-    // not outlive it: the block's invariant is that a kept "process exited"
-    // terminal exists for the user to close. A stale entry here permanently
-    // walls off connect with "close the control terminal ..." pointing at a
-    // terminal that no longer exists.
-    state
-        .control_terminal_dead
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(id);
-    // Reap the control terminal BEFORE stopping the watcher and refreshing the
-    // launcher, so the refresh already reflects the reaped control row.
-    reap_devserver_control_terminal(app, state, id).await;
-    if let Some(task) = stop_devserver_watcher(state, id, DevserverWatcherStop::CloseWindows) {
+        .invalidate_devserver_if(
+            id,
+            || {
+                run.is_none_or(|(generation, prefix)| {
+                    control_run_is_current(state, id, generation, prefix)
+                })
+            },
+            |_| {
+                state.devservers.remove(id);
+                state
+                    .devserver_connecting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
+                // A full teardown reaps the control terminal, so the reconnect
+                // block must not outlive it: the block's invariant is that a
+                // kept "process exited" terminal exists for the user to close.
+                // A stale entry here permanently walls off connect with "close
+                // the control terminal ..." pointing at a terminal that no
+                // longer exists.
+                state
+                    .control_terminal_dead
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
+                let control_run = state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
+                let control_incarnation = control_run
+                    .as_ref()
+                    .and_then(|run| run.incarnation)
+                    .or_else(|| {
+                        state
+                            .close_preflight
+                            .registry
+                            .snapshot_window(&label)
+                            .map(|snap| snap.native_incarnation)
+                    });
+                let control_tenant = match control_run {
+                    Some(run) => chan_server::ExpectedControlTenant::Exact(run.prefix),
+                    None => chan_server::ExpectedControlTenant::Absent,
+                };
+                let removed_buried = state.remove_buried(&label);
+                let watcher_task =
+                    stop_devserver_watcher(state, id, DevserverWatcherStop::CloseWindows);
+                state.devserver_feed.forget(id);
+                RetiredDevserver {
+                    control_incarnation,
+                    control_tenant,
+                    removed_buried,
+                    watcher_task,
+                }
+            },
+        )
+}
+
+/// Close and reap what [`retire_devserver_generation`] took, outside every
+/// lock: the captured control window incarnation and tenant, then the retired
+/// watcher's own loop, before the launcher refresh so it already reflects the
+/// reaped control row.
+async fn finish_devserver_retirement<D: preflight_driver::DesktopActionHost>(
+    host: &D,
+    state: &AppState,
+    id: &str,
+    retired: RetiredDevserver,
+) {
+    let label = serve::control_terminal_label(id);
+    if let Some(incarnation) = retired.control_incarnation {
+        destroy_window_if_incarnation_host(host, state, &label, incarnation).await;
+    }
+    if let Some(embedded) = state.embedded() {
+        let _ = embedded
+            .reap_control_window_with_policy(
+                &label,
+                retired.control_tenant,
+                chan_server::DiscardPolicy::AllowLiveTerminals,
+            )
+            .await;
+    }
+    if let Some(task) = retired.watcher_task {
         let _ = task.await;
     }
-    state.devserver_feed.forget(id);
-    refresh_launcher(app, state);
+    host.refresh_launcher(state);
 }
 
 /// A script-backed devserver's control script exited (the script IS the
@@ -2043,58 +2357,75 @@ async fn teardown_devserver_connection(app: &tauri::AppHandle, state: &AppState,
 /// teardown reaps it). This is the counterpart to
 /// `teardown_devserver_connection`, which reaps everything, and to the exit
 /// watcher's within-grace clean-exit auto-reap, which reaps only the control
-/// terminal. Idempotent.
-fn mark_devserver_control_exited(app: &tauri::AppHandle, state: &AppState, id: &str) {
-    // Keeping requires something to keep: with no current control run (a
-    // concurrent close or reconnect reaped it between the caller's currency
-    // check and this call) there is no terminal to hold at "process exited",
-    // and marking anyway would strand the reconnect block on nothing.
-    if !state
-        .control_terminal_runs
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(id)
-    {
-        return;
+/// terminal. Acts only while the script run `(generation, prefix)` is still
+/// the devserver's own and answers whether it marked. Idempotent.
+fn mark_devserver_control_exited(
+    app: &tauri::AppHandle<impl tauri::Runtime>,
+    state: &AppState,
+    id: &str,
+    generation: u64,
+    prefix: &str,
+) -> bool {
+    // Keeping requires something to keep: with this run gone from
+    // `control_terminal_runs` (a concurrent close or reconnect reaped or
+    // replaced it between the caller's currency check and this call) there is
+    // no terminal to hold at "process exited", and marking anyway would strand
+    // the reconnect block on nothing, or take a replacement's connection.
+    if !control_run_is_current(state, id, generation, prefix) {
+        return false;
     }
     // Cancel retarget tickets strictly outside `connection_admission` and
     // before stopping the watcher.
     cancel_devserver_retargets(state, id);
-    state
+    // The run check, the invalidation and every handle it retires share the
+    // admission lock, so a replacement published since keeps its own.
+    let marked = state
         .close_preflight
         .connection_admission
-        .invalidate_devserver_with(id, |_| {
-            state.devservers.remove(id);
-            state
-                .devserver_connecting
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(id);
-        });
+        .invalidate_devserver_if(
+            id,
+            || control_run_is_current(state, id, generation, prefix),
+            |_| {
+                state.devservers.remove(id);
+                state
+                    .devserver_connecting
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
+                state
+                    .control_terminal_dead
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.to_string());
+                // Retire the window watcher + workspace poll, closing tmux
+                // windows and keeping ordinary windows here; the caller
+                // decides their fate (kept windows drop their own `/ws` to the
+                // now-dead transport and show the DisconnectOverlay reconnect
+                // spinner). Do NOT forget the feed or reap the control
+                // terminal, so the launcher keeps rendering the flashing
+                // control row (a `control:true` record under the devserver's
+                // `lib-` library) at "process exited".
+                let _ = stop_devserver_watcher(state, id, DevserverWatcherStop::RetireKeepWindows);
+                // Hide the devserver's workspace + window rows from the
+                // launcher NOW: the script was the connection, so every
+                // affordance on those rows (open / hide / on / off) is a
+                // doomed click while it is down. The kept control row is an
+                // embedded registry row, not a feed row, so it still renders
+                // the death reason; the signal below pushes the trimmed feed.
+                state.devserver_feed.set_down(id, true);
+            },
+        )
+        .is_some();
+    if !marked {
+        return false;
+    }
     clear_devserver_active_transfers(state, id);
-    state
-        .control_terminal_dead
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id.to_string());
-    // Retire the window watcher + workspace poll, closing tmux windows and
-    // keeping ordinary windows here; the caller decides their fate (kept
-    // windows drop their own `/ws` to the now-dead transport and show the DisconnectOverlay reconnect
-    // spinner). Do NOT forget the feed or reap the control terminal, so the
-    // launcher keeps rendering the flashing control row (a `control:true`
-    // record under the devserver's `lib-` library) at "process exited".
-    let _ = stop_devserver_watcher(state, id, DevserverWatcherStop::RetireKeepWindows);
-    // Hide the devserver's workspace + window rows from the launcher NOW: the
-    // script was the connection, so every affordance on those rows (open /
-    // hide / on / off) is a doomed click while it is down. The kept control
-    // row is an embedded registry row, not a feed row, so it still renders
-    // the death reason; the signal below pushes the trimmed feed.
-    state.devserver_feed.set_down(id, true);
     // Flash the launcher's control row. The label ("connection closed" vs "not
     // responding") is the launcher's call, keyed on the devserver's now-`false`
     // connected status; this event only drives the flash.
     let _ = launcher_panel::emit_event(app, DEVSERVER_CONTROL_ATTENTION_EVENT, id);
     refresh_launcher(app, state);
+    true
 }
 
 /// Bounded backoff between failed devserver hide posts while the devserver
@@ -2529,15 +2860,23 @@ fn spawn_control_terminal_exit_watcher(
                         devserver = %id,
                         "control script exited cleanly within the connect grace; reaping the control terminal"
                     );
-                    reap_devserver_control_terminal(&app, &state, &id).await;
-                    refresh_launcher(&app, &state);
+                    if let Some(removed_buried) = reap_devserver_control_terminal_of_run(
+                        &app, &state, &id, generation, &prefix,
+                    )
+                    .await
+                    {
+                        if removed_buried {
+                            rebuild_window_menu(&app);
+                        }
+                        refresh_launcher(&app, &state);
+                    }
                     return;
                 }
                 tracing::info!(
                     devserver = %id,
                     "control script exited cleanly past the connect grace; disconnecting the devserver"
                 );
-                teardown_devserver_connection(&app, &state, &id).await;
+                teardown_devserver_connection_of_run(&app, &state, &id, generation, &prefix).await;
                 return;
             }
             tracing::info!(
@@ -2551,8 +2890,8 @@ fn spawn_control_terminal_exit_watcher(
             // retires the same watcher KEEPING its windows. Composed the other
             // way round the retire wins and the windows stay open against a
             // dead transport.
-            remove_devserver_windows(&app, &state, &id);
-            mark_devserver_control_exited(&app, &state, &id);
+            remove_devserver_windows(&app, &state, &id, generation, &prefix);
+            mark_devserver_control_exited(&app, &state, &id, generation, &prefix);
             return;
         }
     });
@@ -2579,38 +2918,11 @@ async fn connect_devserver_impl(
     state: Arc<AppState>,
     id: String,
 ) -> Result<(), String> {
-    // Idempotency: a re-Connect on an already-connected devserver is a
-    // no-op, not an error. Without this the second connect re-ran the control
-    // terminal + scrape, which raced the live one ("control terminal was closed
-    // before the devserver connected").
-    if state.devservers.is_connected(&id) {
-        return Ok(());
-    }
-    // A dead control terminal blocks reconnect: the user must close it (read the
-    // death reason) first, or use Reconnect (whose teardown reaps it, clearing
-    // this before it dials). The block is only honored while its terminal actually
-    // exists: a stale entry whose window is gone (any residual race that strands
-    // the flag) self-heals here instead of walling off connect with an
-    // instruction the user cannot follow.
-    if state.control_terminal_dead.lock().unwrap().contains(&id) {
-        if app
-            .get_webview_window(&serve::control_terminal_label(&id))
-            .is_some()
-        {
-            return Err(
-                "close the control terminal to see why the connection ended, then reconnect"
-                    .to_string(),
-            );
-        }
-        state.control_terminal_dead.lock().unwrap().remove(&id);
-    }
     let gateway_id = gateway::parse_synthesized_id(&id).map(|(gw, _, _)| gw);
-    let Some(fence) = state
-        .close_preflight
-        .connection_admission
-        .begin_devserver_connect_atomic(&id, gateway_id.as_deref(), &state.devserver_connecting)?
-    else {
-        return Ok(());
+    let fence = match admit_devserver_connect(&app, &state, &id, gateway_id.as_deref())? {
+        close_preflight::ConnectAdmission::Admitted(fence) => fence,
+        close_preflight::ConnectAdmission::InFlight
+        | close_preflight::ConnectAdmission::Connected => return Ok(()),
     };
     refresh_launcher(&app, &state);
     let mut spawned_control: Option<SpawnedControlIdentity> = None;
@@ -2658,6 +2970,52 @@ async fn connect_devserver_impl(
         .clear_connecting_atomic(&id, fence.token, &state.devserver_connecting);
     refresh_launcher(&app, &state);
     result
+}
+
+/// Admit a connect for `id`, rechecking under `connection_admission` the two
+/// states that make it a no-op or a refusal. Publication and retirement change
+/// both under the same lock, so a connect that read them earlier cannot then
+/// reap a connection published since, or a failed script's terminal kept for
+/// the user to read.
+fn admit_devserver_connect<D: preflight_driver::PreflightPageHost>(
+    host: &D,
+    state: &AppState,
+    id: &str,
+    gateway_id: Option<&str>,
+) -> Result<close_preflight::ConnectAdmission, String> {
+    // Read before the admission lock, which never waits on the window
+    // manager. The terminal a dead entry points at is the one that was live
+    // while its script ran, so it exists here whenever the entry is current.
+    let control_window_live = host.window_exists(&serve::control_terminal_label(id));
+    state
+        .close_preflight
+        .connection_admission
+        .admit_devserver_connect(id, gateway_id, &state.devserver_connecting, || {
+            // Idempotency: a re-Connect on an already-connected devserver is
+            // a no-op, not an error. Without this the second connect re-ran
+            // the control terminal + scrape, which raced the live one
+            // ("control terminal was closed before the devserver connected").
+            if state.devservers.is_connected(id) {
+                return Ok(true);
+            }
+            // A dead control terminal blocks reconnect: the user must close it
+            // (read the death reason) first, or use Reconnect (whose teardown
+            // reaps it, clearing this before it dials). The block is only
+            // honored while its terminal actually exists: a stale entry whose
+            // window is gone (any residual race that strands the flag)
+            // self-heals here instead of walling off connect with an
+            // instruction the user cannot follow.
+            if state.control_terminal_dead.lock().unwrap().contains(id) {
+                if control_window_live {
+                    return Err(
+                        "close the control terminal to see why the connection ended, then reconnect"
+                            .to_string(),
+                    );
+                }
+                state.control_terminal_dead.lock().unwrap().remove(id);
+            }
+            Ok(false)
+        })
 }
 
 /// Exact control-terminal incarnation and tenant spawned by one connect
@@ -2733,6 +3091,11 @@ async fn cleanup_failed_devserver_connect<D: preflight_driver::PreflightPageHost
                 let Some(own) = spawned_control else {
                     return CleanupPlan::Nothing;
                 };
+                let marked_dead = state
+                    .control_terminal_dead
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(id);
                 let mut runs = state
                     .control_terminal_runs
                     .lock()
@@ -2740,6 +3103,13 @@ async fn cleanup_failed_devserver_connect<D: preflight_driver::PreflightPageHost
                 let removed_own = runs.get(id).is_some_and(|run| {
                     run.generation == own.generation && run.prefix == own.prefix
                 });
+                // The exit watcher's own invalidation can be what moved the
+                // fence: it marked this run's failed script dead and keeps its
+                // terminal at "process exited" for the user to read. That
+                // transcript is not stranded, so it stays.
+                if removed_own && marked_dead {
+                    return CleanupPlan::Nothing;
+                }
                 if removed_own {
                     runs.remove(id);
                 }
@@ -4927,17 +5297,23 @@ fn spawn_launch_update_check(_app: tauri::AppHandle) {
     // No signed desktop updater feed for this platform; nothing to check.
 }
 
-/// After an on-launch update lands, show the launcher where the user is
-/// looking and let its in-window update dialog ask whether to relaunch now.
 /// Emit any latched update-abort replay into a launcher that has just become
-/// visible and settled, consuming the latch atomically so it fires at most once.
+/// visible and answered on its host, consuming the latch atomically so it
+/// fires at most once.
 pub(crate) fn replay_pending_update_ui_on_launcher_shown(
     app: &tauri::AppHandle,
     state: &Arc<AppState>,
 ) -> bool {
-    let Some(replay) = state.take_pending_update_ui_replay() else {
+    let Some(replay) = take_pending_update_ui_for(state, LauncherPresentation::Listening) else {
         return false;
     };
+    emit_update_ui_replay(app, replay);
+    true
+}
+
+/// Hand a latched update-abort notice to the launchers: the update-ready
+/// event, then the postponed warning.
+pub(crate) fn emit_update_ui_replay(app: &tauri::AppHandle, replay: PendingUpdateUiReplay) {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let payload = DesktopUpdateReadyPayload {
@@ -4955,7 +5331,6 @@ pub(crate) fn replay_pending_update_ui_on_launcher_shown(
         &replay.notice_title,
         &replay.notice_body,
     );
-    true
 }
 
 /// Trigger launcher presentation and replay when a newly visible host window
@@ -4967,52 +5342,59 @@ pub(crate) fn trigger_pending_update_ui_on_visible_host(
     let app = app.clone();
     let state = Arc::clone(state);
     tauri::async_runtime::spawn(async move {
-        let _ = deliver_pending_update_ui_on_app(&app, &state, false).await;
+        let _ = deliver_pending_update_ui(&app, &state, false).await;
     });
 }
 
-/// Deliver a latched update-abort replay to an actual visible launcher host,
-/// optionally waiting briefly for an asynchronously restored host window to
-/// become visible before leaving the latch armed for late mount replay.
-pub(crate) async fn deliver_pending_update_ui_on_app(
-    app: &tauri::AppHandle,
+/// How many visible windows can host a launcher. Main thread.
+async fn visible_launcher_hosts<D: preflight_driver::PreflightPageHost>(host: &D) -> usize {
+    let host_check = host.clone();
+    host.on_main(move || {
+        host_check
+            .list_window_labels()
+            .into_iter()
+            .filter(|label| {
+                launcher_panel::can_host_panel(label)
+                    && host_check.probe_window(label).is_some_and(|p| p.visible)
+            })
+            .count()
+    })
+    .await
+    .unwrap_or(0)
+}
+
+/// Deliver a latched update-abort replay to a visible, listening launcher,
+/// keeping the latch for a later trigger on any other presentation outcome.
+/// With `wait_for_host`, first wait briefly for an asynchronously restored host
+/// window to become visible. One presenter runs at a time: a trigger arriving
+/// while one presents has it present once more rather than presenting beside
+/// it. Answers whether this call delivered the replay.
+pub(crate) async fn deliver_pending_update_ui<D: preflight_driver::DesktopActionHost>(
+    host: &D,
     state: &Arc<AppState>,
     wait_for_host: bool,
 ) -> bool {
     if !state.has_pending_update_ui_replay() {
         return false;
     }
+    let Some(mut presenting) = UpdateUiPresenting::begin(state) else {
+        return false;
+    };
     if wait_for_host {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
-        loop {
-            let app_check = app.clone();
-            let has_visible = window_ops::on_main(app, move || {
-                app_check.webview_windows().into_values().any(|w| {
-                    launcher_panel::can_host_panel(w.label()) && w.is_visible().unwrap_or(false)
-                })
-            })
-            .await
-            .unwrap_or(false);
-            if has_visible || tokio::time::Instant::now() >= deadline {
-                break;
-            }
+        while visible_launcher_hosts(host).await == 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
-    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-    {
-        if !launcher_panel::show_for_attention(app).await {
+    loop {
+        let presentation = host.present_launcher_for_attention().await;
+        if let Some(replay) = take_pending_update_ui_for(state, presentation) {
+            host.emit_update_ui_replay(state, replay);
+            return true;
+        }
+        if !state.has_pending_update_ui_replay() || !presenting.present_again() {
             return false;
         }
-        // `show_async` may have already consumed the latch on first show; if the
-        // launcher was already visible, consume and emit it here.
-        let _ = replay_pending_update_ui_on_launcher_shown(app, state);
-        true
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-    {
-        let _ = (app, state);
-        false
     }
 }
 
@@ -5070,22 +5452,9 @@ pub(crate) async fn restore_update_ready_ui_with<D: preflight_driver::DesktopAct
         ),
     });
 
-    let host_check = host.clone();
-    let visible_launcher_hosts = host
-        .on_main(move || {
-            host_check
-                .list_window_labels()
-                .into_iter()
-                .filter(|label| {
-                    launcher_panel::can_host_panel(label)
-                        && host_check.probe_window(label).is_some_and(|p| p.visible)
-                })
-                .count()
-        })
-        .await
-        .unwrap_or(0);
+    let visible_hosts = visible_launcher_hosts(host).await;
 
-    if visible_launcher_hosts == 0 {
+    if visible_hosts == 0 {
         if let Err(err) = ensure_visible_boot_window_for_update_abort(Arc::clone(state)).await {
             tracing::warn!(
                 error = %err,
@@ -5094,11 +5463,11 @@ pub(crate) async fn restore_update_ready_ui_with<D: preflight_driver::DesktopAct
         }
     }
 
-    let _ = host
-        .deliver_pending_update_ui(state, visible_launcher_hosts == 0)
-        .await;
+    let _ = deliver_pending_update_ui(host, state, visible_hosts == 0).await;
 }
 
+/// After an on-launch update lands, show the launcher where the user is
+/// looking and let its in-window update dialog ask whether to relaunch now.
 /// `installed` says whether the new bundle is already on disk (macOS, the
 /// Linux AppImage: dismissing the dialog simply applies it on the next launch)
 /// or staged for the installer that runs on restart (Windows). The event is
@@ -5113,7 +5482,7 @@ fn notify_desktop_update_ready(app: &tauri::AppHandle, version: &str, installed:
         installed,
     };
     tauri::async_runtime::spawn(async move {
-        launcher_panel::show_for_attention(&app).await;
+        let _ = launcher_panel::show_for_attention(&app).await;
         let _ = launcher_panel::emit_event(&app, DESKTOP_UPDATE_READY_EVENT, &payload);
     });
 }
@@ -12681,6 +13050,55 @@ pub(crate) async fn close_devserver_control_terminal_guarded<
     host.refresh_launcher(state);
 }
 
+/// The reap guard a native control-window close binds to: the devserver's
+/// control run as it stands, read in the main-thread turn that also verified
+/// the window's identity, so a reconnect cannot hand the close its run.
+pub(crate) fn native_control_reap_guard(
+    state: &AppState,
+    devserver_id: &str,
+    label: &str,
+) -> ControlTerminalReapGuard {
+    let run = state
+        .control_terminal_runs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(devserver_id)
+        .cloned();
+    let (expected_generation, expected_tenant) = match run {
+        Some(run) => (
+            Some(run.generation),
+            chan_server::ExpectedControlTenant::Exact(run.prefix),
+        ),
+        None => (None, chan_server::ExpectedControlTenant::Absent),
+    };
+    ControlTerminalReapGuard {
+        label: label.to_string(),
+        expected_generation,
+        expected_tenant,
+        // The user confirmed this close natively; the control's own sessions
+        // end with it, as a launcher-confirmed close allows.
+        policy: chan_server::DiscardPolicy::AllowLiveTerminals,
+    }
+}
+
+/// Close a control window the user confirmed natively: the guarded devserver
+/// teardown the bridge runs for a control close, over the closing set that
+/// `reservation` already holds from the confirmation on.
+pub(crate) async fn close_control_window_natively<D: preflight_driver::DesktopActionHost>(
+    host: &D,
+    state: &Arc<AppState>,
+    devserver_id: String,
+    reservation: last_window::CloseSetReservation,
+    guard: ControlTerminalReapGuard,
+) -> Result<(), String> {
+    let mut options = SealedTeardownOptions::interactive_devserver(devserver_id, false);
+    options.control_reap = Some(guard);
+    options.held_reservation = Some(reservation);
+    run_sealed_connection_teardown(host, state, options)
+        .await
+        .map(|_| ())
+}
+
 /// Entity scope for the shared sealed single-owner teardown.
 #[derive(Clone, Debug)]
 pub(crate) enum TeardownScope {
@@ -12699,6 +13117,10 @@ pub(crate) struct SealedTeardownOptions {
     pub caller_retired: Option<chan_server::handoff::CallerRetired>,
     pub allow_interactive_prompt: bool,
     pub control_reap: Option<ControlTerminalReapGuard>,
+    /// A last-window reservation the caller already holds over the closing
+    /// set. The teardown keeps it across inventory reruns, commits it for the
+    /// windows it closes and releases it on every other exit.
+    pub held_reservation: Option<last_window::CloseSetReservation>,
 }
 
 impl SealedTeardownOptions {
@@ -12712,6 +13134,7 @@ impl SealedTeardownOptions {
             caller_retired: None,
             allow_interactive_prompt: true,
             control_reap: None,
+            held_reservation: None,
         }
     }
 
@@ -12725,6 +13148,7 @@ impl SealedTeardownOptions {
             caller_retired: None,
             allow_interactive_prompt: false,
             control_reap: None,
+            held_reservation: None,
         }
     }
 
@@ -12738,6 +13162,7 @@ impl SealedTeardownOptions {
             caller_retired: None,
             allow_interactive_prompt: true,
             control_reap: None,
+            held_reservation: None,
         }
     }
 
@@ -12761,6 +13186,7 @@ impl SealedTeardownOptions {
             caller_retired: Some(retired),
             allow_interactive_prompt: false,
             control_reap: None,
+            held_reservation: None,
         }
     }
 }
@@ -12779,8 +13205,17 @@ pub(crate) fn collect_live_labels_for_devservers<D: preflight_driver::PreflightP
     state: &AppState,
     devserver_ids: &[String],
 ) -> Vec<String> {
+    live_labels_for_devservers_among(&host.list_window_labels(), state, devserver_ids)
+}
+
+/// The labels in `all_windows` that belong to `devserver_ids`: their control
+/// terminals and the windows of their libraries, sorted.
+pub(crate) fn live_labels_for_devservers_among(
+    all_windows: &[String],
+    state: &AppState,
+    devserver_ids: &[String],
+) -> Vec<String> {
     let mut labels = std::collections::BTreeSet::new();
-    let all_windows = host.list_window_labels();
     let mut target_libraries = std::collections::HashSet::new();
     for ds_id in devserver_ids {
         let ct_label = serve::control_terminal_label(ds_id);
@@ -12791,7 +13226,7 @@ pub(crate) fn collect_live_labels_for_devservers<D: preflight_driver::PreflightP
             target_libraries.insert(lib_id);
         }
     }
-    for win_label in &all_windows {
+    for win_label in all_windows {
         if let Some((lib_id, _)) = win_label.split_once("::") {
             if lib_id.starts_with("lib-")
                 && (target_libraries.contains(lib_id)
@@ -13415,6 +13850,10 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
     if options.mode == ClosePreflightMode::DrainOnly {
         state.close_preflight.webview2.note_keep_promised();
     }
+    // Owned across every rerun below: a rerun rebuilds its own barrier
+    // reservation, and this one keeps the caller's closing set counted as
+    // closing in between. Released by drop on every exit that closes nothing.
+    let mut held_reservation = options.held_reservation.take();
 
     let control_scope_ds_id = match &options.scope {
         TeardownScope::Devserver { id, .. } => Some(id.clone()),
@@ -14019,6 +14458,9 @@ pub(crate) async fn run_sealed_connection_teardown<D: preflight_driver::DesktopA
                 } => {
                     restore_guard.disarm();
                     if let Some(res) = closing_set_reservation.as_mut() {
+                        res.commit_awaiting_destroy_for(&closed_labels);
+                    }
+                    if let Some(res) = held_reservation.as_mut() {
                         res.commit_awaiting_destroy_for(&closed_labels);
                     }
                     (
@@ -17570,7 +18012,7 @@ mod tests {
         // The block is only honored while its terminal exists; a stranded flag
         // (window gone) self-heals at the connect chokepoint instead of walling
         // off connect with an instruction the user cannot follow.
-        assert!(connect.contains("control_terminal_dead.lock().unwrap().remove(&id)"));
+        assert!(connect.contains("control_terminal_dead.lock().unwrap().remove(id)"));
         // The connect error arm keeps a still-open control terminal (the exit
         // watcher's choice, which its ControlTerminated error races) and only
         // tears down when the user closed the window mid-connect.
@@ -17661,7 +18103,7 @@ mod tests {
         );
         assert!(poll.contains("DEVSERVER_CONTROL_ATTENTION_EVENT"));
         assert!(poll.contains("DEVSERVER_CONTROL_RESTORED_EVENT"));
-        assert!(poll.contains("state.devservers.is_connected(&id)"));
+        assert!(poll.contains("state.devservers.is_generation(&id, conn_gen)"));
         // A failed poll marks the devserver DOWN (the launcher hides its
         // workspace + window rows immediately); a successful poll clears it.
         assert!(poll.contains("set_down(&id, true)"));
@@ -28974,7 +29416,7 @@ mod tests {
                         library_id: "lib-b".into(),
                     }),
                 },
-                move || {
+                move |_| {
                     state_pub
                         .devserver_feed
                         .register_windows(id.into(), snapshot_b);
@@ -29147,7 +29589,7 @@ mod tests {
                         library_id: "lib-seal-a".into(),
                     }),
                 },
-                || {
+                |_| {
                     watcher_activated = true;
                 },
             );
@@ -29236,7 +29678,7 @@ mod tests {
                     color: None,
                     control_mint: None,
                 },
-                || {
+                |_| {
                     watcher_b_activated = true;
                 },
             )
@@ -33075,7 +33517,6 @@ mod tests {
             let mut hidden_win = ScriptedWindow::new("control-terminal-hidden", "Hidden Control");
             hidden_win.visible = false;
             driver.add_window(hidden_win);
-            driver.set_launcher_ready(false);
 
             let before_count = embedded.local_window_records().len();
             restore_update_ready_ui_with(&driver, &state, "0.144.0").await;
@@ -33099,12 +33540,8 @@ mod tests {
             // Late visible host + launcher attach receives one-shot replay of
             // both UpdateReady and the postponed warning notice.
             driver.add_registered_window("local::w-restored", "Restored Host", "doc-restored");
-            driver.set_launcher_ready(true);
             assert!(
-                crate::preflight_driver::DesktopActionHost::deliver_pending_update_ui(
-                    &driver, &state, false,
-                )
-                .await,
+                deliver_pending_update_ui(&driver, &state, false).await,
                 "late launcher mount must consume and deliver latched replay"
             );
             assert!(
@@ -33137,12 +33574,7 @@ mod tests {
                 "replayed notices must include Update postponed warning: {notices:?}"
             );
             // Second delivery attempt is a no-op (no duplicate replay).
-            assert!(
-                !crate::preflight_driver::DesktopActionHost::deliver_pending_update_ui(
-                    &driver, &state, false,
-                )
-                .await
-            );
+            assert!(!deliver_pending_update_ui(&driver, &state, false).await);
 
             embedded.shutdown_all().await.expect("shutdown embedded");
         }
@@ -33772,6 +34204,771 @@ mod tests {
                 assert!(driver.destroyed_windows().is_empty());
                 assert!(!driver.has_window(label));
                 assert!(driver.has_window("local::other"));
+            }
+        }
+
+        fn script_run(
+            generation: u64,
+            prefix: &str,
+            incarnation: Option<u64>,
+        ) -> ControlTerminalRun {
+            ControlTerminalRun {
+                generation,
+                prefix: prefix.to_string(),
+                script_based: true,
+                incarnation,
+            }
+        }
+
+        /// Publish one connection generation of `id` the way connect does:
+        /// admission, the control run its script registered, the fenced
+        /// publication of its connection, feed and watcher, then the release of
+        /// its connecting slot. Returns its connection generation, watcher view
+        /// and the receiving end of its watcher stop.
+        fn publish_generation(
+            state: &Arc<AppState>,
+            id: &str,
+            library_id: &str,
+            run: ControlTerminalRun,
+        ) -> (
+            u64,
+            Arc<window_watcher::WatcherViewState>,
+            tokio::sync::watch::Receiver<DevserverWatcherStop>,
+        ) {
+            let fence = state
+                .close_preflight
+                .connection_admission
+                .begin_devserver_connect_atomic(id, None, &state.devserver_connecting)
+                .expect("connect admitted")
+                .expect("connect fence");
+            state
+                .control_terminal_runs
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), run);
+            let view = Arc::new(window_watcher::WatcherViewState::default());
+            let (cancel, watcher) = tokio::sync::watch::channel(DevserverWatcherStop::Running);
+            let snapshot = Arc::new(Mutex::new(
+                window_watcher_wiring::DevserverWindowSnapshot::from(vec![sample_remote_record(
+                    library_id, "w-1", None,
+                )]),
+            ));
+            let state_pub = Arc::clone(state);
+            let view_pub = Arc::clone(&view);
+            let id_pub = id.to_string();
+            let conn_gen = publish_fenced_devserver_connection_and_watcher(
+                state,
+                id,
+                fence,
+                &mock_devserver_conn(9990, id),
+                ConnectFeedSeed {
+                    library_id: Some(library_id.to_string()),
+                    ..ConnectFeedSeed::default()
+                },
+                move |_| {
+                    state_pub
+                        .devserver_feed
+                        .register_windows(id_pub.clone(), snapshot);
+                    state_pub
+                        .devserver_watcher_views
+                        .lock()
+                        .unwrap()
+                        .insert(id_pub.clone(), view_pub);
+                    state_pub
+                        .devserver_watchers
+                        .lock()
+                        .unwrap()
+                        .insert(id_pub, cancel);
+                },
+            )
+            .expect("generation published");
+            assert!(state
+                .close_preflight
+                .connection_admission
+                .clear_connecting_atomic(id, fence.token, &state.devserver_connecting));
+            (conn_gen, view, watcher)
+        }
+
+        #[tokio::test]
+        async fn connect_admission_rechecks_a_published_connection_and_a_kept_failed_terminal() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+
+            // A reconnect published and released its connecting slot after an
+            // older request last read the devserver as disconnected.
+            let id = "ds-admit-published";
+            let (conn_gen, _view, watcher) =
+                publish_generation(&state, id, "lib-admit", script_run(2, "/control-2", None));
+            assert_eq!(
+                admit_devserver_connect(&driver, &state, id, None),
+                Ok(close_preflight::ConnectAdmission::Connected),
+                "a connect admitted over a published connection would reap it"
+            );
+            assert!(
+                !state.devserver_connecting.lock().unwrap().contains(id),
+                "the late request takes no connecting slot"
+            );
+            assert!(state.devservers.is_generation(id, conn_gen));
+            assert_eq!(*watcher.borrow(), DevserverWatcherStop::Running);
+            assert_eq!(
+                state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .map(|run| run.generation),
+                Some(2),
+                "the published connection keeps its control run"
+            );
+
+            // The exit watcher kept a failed script's terminal after an older
+            // request last read no reconnect block.
+            let id = "ds-admit-kept";
+            let label = serve::control_terminal_label(id);
+            driver.add_registered_window(&label, "Control", "doc-kept");
+            state
+                .control_terminal_runs
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), script_run(1, "/control-1", None));
+            let app = tauri::test::mock_app();
+            assert!(mark_devserver_control_exited(
+                app.handle(),
+                &state,
+                id,
+                1,
+                "/control-1"
+            ));
+            let refused = admit_devserver_connect(&driver, &state, id, None);
+            assert!(
+                matches!(&refused, Err(reason) if reason.contains("close the control terminal")),
+                "a connect admitted over a kept failure would reap its transcript: {refused:?}"
+            );
+            assert!(!state.devserver_connecting.lock().unwrap().contains(id));
+            assert!(driver.has_window(&label));
+            assert_eq!(
+                state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .map(|run| run.generation),
+                Some(1),
+                "the kept failure keeps its control run"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_script_exit_teardown_leaves_a_replacement_published_during_it_untouched() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            const ID: &str = "ds-exit-race";
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            let label = serve::control_terminal_label(ID);
+            let inc_a = driver.add_registered_window(&label, "Control A", "doc-a");
+            let (_, _view_a, watcher_a) = publish_generation(
+                &state,
+                ID,
+                "lib-exit-a",
+                script_run(1, "/control-a", Some(inc_a)),
+            );
+
+            // A reconnect admitted once the retirement left the admission lock
+            // publishes while the teardown is still closing A's terminal.
+            type Published = (
+                u64,
+                (
+                    u64,
+                    Arc<window_watcher::WatcherViewState>,
+                    tokio::sync::watch::Receiver<DevserverWatcherStop>,
+                ),
+            );
+            let replacement: Arc<Mutex<Option<Published>>> = Arc::new(Mutex::new(None));
+            let state_hook = Arc::clone(&state);
+            let replacement_hook = Arc::clone(&replacement);
+            driver.set_on_main_hook(move |drv, turn| {
+                if turn != 1 {
+                    return;
+                }
+                let inc_b = drv.replace_window(
+                    &serve::control_terminal_label(ID),
+                    "Control B",
+                    Some("doc-b"),
+                );
+                let published = publish_generation(
+                    &state_hook,
+                    ID,
+                    "lib-exit-b",
+                    script_run(2, "/control-b", Some(inc_b)),
+                );
+                *replacement_hook.lock().unwrap() = Some((inc_b, published));
+            });
+
+            assert_eq!(
+                teardown_devserver_generation(&driver, &state, ID, Some((1, "/control-a"))).await,
+                Some(false)
+            );
+            let (inc_b, (gen_b, view_b, watcher_b)) = replacement
+                .lock()
+                .unwrap()
+                .take()
+                .expect("the replacement published during the teardown");
+
+            assert_eq!(
+                *watcher_a.borrow(),
+                DevserverWatcherStop::CloseWindows,
+                "the teardown retires its own watcher"
+            );
+            assert!(state.devservers.is_generation(ID, gen_b));
+            assert_eq!(
+                *watcher_b.borrow(),
+                DevserverWatcherStop::Running,
+                "the replacement's watcher keeps running"
+            );
+            assert!(state
+                .devserver_watcher_views
+                .lock()
+                .unwrap()
+                .get(ID)
+                .is_some_and(|view| Arc::ptr_eq(view, &view_b)));
+            assert!(state.devserver_watchers.lock().unwrap().contains_key(ID));
+            assert!(
+                !state
+                    .devserver_feed
+                    .records_for_library("lib-exit-b")
+                    .is_empty(),
+                "the replacement's launcher feed stays"
+            );
+            assert_eq!(
+                state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .get(ID)
+                    .map(|run| run.generation),
+                Some(2)
+            );
+            assert!(driver.has_window(&label));
+            assert_eq!(
+                state
+                    .close_preflight
+                    .registry
+                    .snapshot_window(&label)
+                    .map(|snap| snap.native_incarnation),
+                Some(inc_b),
+                "the replacement's control window stays"
+            );
+
+            // Every later step of A's exit, judged for A's script run, takes
+            // nothing of B: not its retargets, connection, watcher, feed or run.
+            let ticket = state.retarget_tickets.begin("lib-exit-b::w-1");
+            assert!(retire_devserver_generation(&state, ID, Some((1, "/control-a"))).is_none());
+            assert_eq!(
+                teardown_devserver_generation(&driver, &state, ID, Some((1, "/control-a"))).await,
+                None
+            );
+            let app = tauri::test::mock_app();
+            assert!(!remove_devserver_windows(
+                app.handle(),
+                &state,
+                ID,
+                1,
+                "/control-a"
+            ));
+            assert!(!mark_devserver_control_exited(
+                app.handle(),
+                &state,
+                ID,
+                1,
+                "/control-a"
+            ));
+            assert!(
+                state
+                    .retarget_tickets
+                    .with_current(&ticket, || ())
+                    .is_some(),
+                "a step judged for the replaced run cancelled the replacement's retargets"
+            );
+            assert!(state.devservers.is_generation(ID, gen_b));
+            assert_eq!(*watcher_b.borrow(), DevserverWatcherStop::Running);
+            assert!(
+                !state
+                    .devserver_feed
+                    .records_for_library("lib-exit-b")
+                    .is_empty(),
+                "a step judged for the replaced run forgot the replacement's feed"
+            );
+            assert!(
+                !state.devserver_feed.is_down(ID),
+                "a step judged for the replaced run marked the replacement down"
+            );
+            assert!(!state.control_terminal_dead.lock().unwrap().contains(ID));
+            assert_eq!(
+                state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .get(ID)
+                    .map(|run| run.generation),
+                Some(2)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_workspace_poll_that_outlives_its_connection_writes_nothing_into_the_replacement()
+        {
+            use axum::response::IntoResponse;
+
+            for answer in [
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::http::StatusCode::OK,
+            ] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+                let release = Arc::new(tokio::sync::Notify::new());
+                let release_srv = Arc::clone(&release);
+                let router = axum::Router::new().route(
+                    "/api/devserver/workspaces",
+                    axum::routing::get(move || {
+                        let arrived_tx = arrived_tx.clone();
+                        let release = Arc::clone(&release_srv);
+                        async move {
+                            let _ = arrived_tx.send(());
+                            release.notified().await;
+                            if answer == axum::http::StatusCode::OK {
+                                axum::Json(serde_json::json!([{
+                                    "prefix": "/ws-stale",
+                                    "path": "/stale",
+                                    "label": "stale",
+                                    "on": true,
+                                    "token": "tok",
+                                }]))
+                                .into_response()
+                            } else {
+                                answer.into_response()
+                            }
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind mock devserver");
+                let port = listener.local_addr().expect("local addr").port();
+                let server = tokio::spawn(async move {
+                    let _ = axum::serve(listener, router).await;
+                });
+
+                let id = "ds-poll-outlived";
+                let conn_a = mock_devserver_conn(port, "box-a");
+                let gen_a = state
+                    .devservers
+                    .set_returning_gen(id.to_string(), conn_a.clone());
+                let (cancel_a, watcher_a) =
+                    tokio::sync::watch::channel(DevserverWatcherStop::Running);
+                state
+                    .devserver_watchers
+                    .lock()
+                    .unwrap()
+                    .insert(id.to_string(), cancel_a);
+                let app = tauri::test::mock_app();
+                let poll = spawn_devserver_workspace_poll(
+                    app.handle().clone(),
+                    Arc::clone(&state),
+                    id.to_string(),
+                    conn_a,
+                    gen_a,
+                    watcher_a,
+                );
+                arrived.recv().await.expect("A's poll is fetching");
+
+                // A retires with its fetch in flight, and a reconnect publishes
+                // B, up and with no workspaces yet.
+                assert!(retire_devserver_generation(&state, id, None).is_some());
+                let gen_b = state
+                    .devservers
+                    .set_returning_gen(id.to_string(), mock_devserver_conn(port, "box-b"));
+                state.devserver_feed.set_down(id, false);
+                state
+                    .devserver_feed
+                    .set_workspaces(id.to_string(), Vec::new());
+
+                release.notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(10), poll)
+                    .await
+                    .expect("A's poll ends")
+                    .expect("A's poll task joins");
+
+                assert!(state.devservers.is_generation(id, gen_b));
+                assert!(
+                    !state.devserver_feed.is_down(id),
+                    "{answer}: A's late fetch marked B down"
+                );
+                assert_eq!(
+                    state
+                        .devserver_feed
+                        .workspaces
+                        .lock()
+                        .unwrap()
+                        .get(id)
+                        .map(Vec::len),
+                    Some(0),
+                    "{answer}: A's late rows landed in B's feed"
+                );
+                server.abort();
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_connect_keeps_the_terminal_its_exit_watcher_kept_for_the_user() {
+            use crate::preflight_driver::test_driver::ScriptedDesktopDriver;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            let id = "ds-kept-failure";
+            let label = serve::control_terminal_label(id);
+            let fence = state
+                .close_preflight
+                .connection_admission
+                .begin_devserver_connect_atomic(id, None, &state.devserver_connecting)
+                .expect("connect admitted")
+                .expect("connect fence");
+            let incarnation = driver.add_registered_window(&label, "Control", "doc-kept");
+            state.control_terminal_runs.lock().unwrap().insert(
+                id.to_string(),
+                script_run(1, "/control-kept", Some(incarnation)),
+            );
+            let own = SpawnedControlIdentity {
+                generation: 1,
+                prefix: "/control-kept".to_string(),
+                incarnation,
+            };
+
+            // The script fails with the connect in flight: its exit watcher
+            // closes the windows and keeps the terminal at "process exited".
+            let app = tauri::test::mock_app();
+            assert!(remove_devserver_windows(
+                app.handle(),
+                &state,
+                id,
+                1,
+                "/control-kept"
+            ));
+            assert!(mark_devserver_control_exited(
+                app.handle(),
+                &state,
+                id,
+                1,
+                "/control-kept"
+            ));
+
+            // The connect then fails on the same death, behind the fence the
+            // exit watcher's invalidation moved.
+            let outcome = cleanup_failed_devserver_connect(
+                &driver,
+                &state,
+                id,
+                None,
+                fence,
+                Some(&own),
+                true,
+            )
+            .await;
+
+            assert_eq!(outcome, FailedConnectCleanupOutcome::default());
+            assert!(
+                driver.has_window(&label),
+                "the kept failure's terminal stays open for its death reason"
+            );
+            assert!(driver.destroyed_windows().is_empty());
+            assert_eq!(
+                state
+                    .control_terminal_runs
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .map(|run| run.generation),
+                Some(1),
+                "the kept failure keeps its control run"
+            );
+            assert!(
+                state.control_terminal_dead.lock().unwrap().contains(id),
+                "reconnect stays blocked on the kept terminal"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_native_control_close_holds_its_closing_set_through_reruns_until_it_closes_or_gives_up(
+        ) {
+            if !embedded::in_own_chan_home(
+                "tests::close_preflight_integration::a_native_control_close_holds_its_closing_set_through_reruns_until_it_closes_or_gives_up",
+            ) {
+                return;
+            }
+            use crate::preflight_driver::DesktopActionHost;
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = state_with_embedded(dir.path()).await;
+            let embedded = state.embedded().expect("embedded");
+            embedded.install_local_window_registry_for_tests();
+            // A live session outside the closing set, which a hide of the last
+            // shown window would end.
+            let (url, _) = embedded
+                .open_terminal_with_command(embedded::LONG_RUNNING_TEST_COMMAND.into())
+                .await
+                .expect("mount a live tenant");
+            embedded.spawn_terminal_for_tests(&url, None).await;
+
+            for gives_up in [false, true] {
+                let ds = format!("ds-native-set-{gives_up}");
+                let lib = format!("lib-{ds}");
+                let (driver, ct_label, _, _) = control_close_fixture(&state, &ds, true).await;
+                state
+                    .devserver_feed
+                    .seed_library_id(ds.clone(), lib.clone());
+                let sibling = format!("{lib}::w-remote");
+                driver.add_registered_window(&sibling, "Remote", format!("doc-remote-{gives_up}"));
+                let closing = vec![ct_label.clone(), sibling.clone()];
+                let (_, reservation) = driver
+                    .run_as_main(|| {
+                        driver.last_window_reserve_set(
+                            &state,
+                            &closing,
+                            last_window::Gesture::Close,
+                        )
+                    })
+                    .expect("the confirmation reserves the closing set");
+                let guard = native_control_reap_guard(&state, &ds, &ct_label);
+
+                // Every main-thread turn of the close records whether the
+                // confirmed set is still reserved. The first turn also tries a
+                // competing hide of the window that stays, then either opens
+                // a devserver window that sends the close back to inventory,
+                // or replaces the control run so the close gives up.
+                let held_by_turn = Arc::new(Mutex::new(Vec::new()));
+                let first_hide = Arc::new(Mutex::new(None));
+                let held_hook = Arc::clone(&held_by_turn);
+                let hide_hook = Arc::clone(&first_hide);
+                let state_hook = Arc::clone(&state);
+                let (ds_hook, late) = (ds.clone(), format!("{lib}::w-late"));
+                let watched = closing.clone();
+                driver.set_on_main_hook(move |drv, turn| {
+                    let pending = state_hook.last_window_gate.lock().unwrap().pending_labels();
+                    let held = watched
+                        .iter()
+                        .all(|label| pending.contains(label) || !drv.has_window(label));
+                    held_hook.lock().unwrap().push((turn, held));
+                    if turn != 1 {
+                        return;
+                    }
+                    let hide = drv.run_as_main(|| {
+                        drv.last_window_check(
+                            &state_hook,
+                            "local::other",
+                            last_window::Gesture::Hide,
+                        )
+                    });
+                    *hide_hook.lock().unwrap() = Some(hide);
+                    if gives_up {
+                        state_hook
+                            .control_terminal_runs
+                            .lock()
+                            .unwrap()
+                            .insert(ds_hook.clone(), script_run(9, "/control-other", None));
+                    } else {
+                        drv.add_registered_window(&late, "Late", "doc-late");
+                    }
+                });
+
+                let result =
+                    close_control_window_natively(&driver, &state, ds.clone(), reservation, guard)
+                        .await;
+
+                let held_by_turn = held_by_turn.lock().unwrap().clone();
+                assert!(
+                    !held_by_turn.is_empty() && held_by_turn.iter().all(|(_, held)| *held),
+                    "gives_up={gives_up}: the confirmed set lost its reservation mid-close: {held_by_turn:?}"
+                );
+                assert!(
+                    matches!(&*first_hide.lock().unwrap(), Some(Err(_))),
+                    "gives_up={gives_up}: a competing hide counted a closing window as staying shown"
+                );
+                let pending = state.last_window_gate.lock().unwrap().pending_labels();
+                if gives_up {
+                    assert_eq!(
+                        result,
+                        Err("control terminal changed during close".to_string())
+                    );
+                    assert!(
+                        closing.iter().all(|label| !pending.contains(label)),
+                        "a close that gave up still holds its windows: {pending:?}"
+                    );
+                    assert!(driver.has_window(&ct_label) && driver.has_window(&sibling));
+                } else {
+                    assert_eq!(result, Ok(()));
+                    assert!(
+                        driver.graceful_closes().contains(&format!("{lib}::w-late")),
+                        "the rerun closed the devserver window that opened mid-close"
+                    );
+                    assert!(
+                        !driver.has_window(&ct_label) && !driver.has_window(&sibling),
+                        "the close destroyed its set"
+                    );
+                    assert!(
+                        pending.is_empty(),
+                        "a finished close leaves no reservation behind: {pending:?}"
+                    );
+                }
+            }
+
+            embedded.shutdown_all().await.expect("shutdown embedded");
+        }
+
+        fn latch_update_notice(state: &AppState, version: &str) {
+            state.latch_pending_update_ui_replay(PendingUpdateUiReplay {
+                version: version.to_string(),
+                installed: false,
+                notice_title: "Update postponed".to_string(),
+                notice_body: format!("Chan {version} update was postponed."),
+            });
+        }
+
+        fn update_ready_notices(
+            driver: &crate::preflight_driver::test_driver::ScriptedDesktopDriver,
+        ) -> usize {
+            driver
+                .notices()
+                .iter()
+                .filter(|notice| matches!(notice, preflight_driver::HostNotice::UpdateReady { .. }))
+                .count()
+        }
+
+        #[tokio::test]
+        async fn a_latched_update_notice_survives_every_presentation_but_a_listening_launcher() {
+            use crate::preflight_driver::test_driver::{
+                ScriptedDesktopDriver, ScriptedPresentation,
+            };
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = test_state(dir.path());
+            let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+            latch_update_notice(&state, "0.150.0");
+
+            // No visible window can host a launcher yet.
+            assert!(!deliver_pending_update_ui(&driver, &state, false).await);
+            assert!(state.has_pending_update_ui_replay());
+
+            driver.add_registered_window("local::w-host", "Host", "doc-host");
+            for presentation in [
+                LauncherPresentation::Contended,
+                LauncherPresentation::ShowFailed,
+                LauncherPresentation::NotShown,
+            ] {
+                driver.push_presentation(ScriptedPresentation::Now(presentation));
+                assert!(
+                    !deliver_pending_update_ui(&driver, &state, false).await,
+                    "{presentation:?} delivered the notice"
+                );
+                assert!(
+                    state.has_pending_update_ui_replay(),
+                    "{presentation:?} consumed the only update notice"
+                );
+                assert!(
+                    driver.notices().is_empty(),
+                    "{presentation:?} emitted the notice"
+                );
+            }
+
+            driver.push_presentation(ScriptedPresentation::Now(LauncherPresentation::Listening));
+            assert!(deliver_pending_update_ui(&driver, &state, false).await);
+            assert!(!state.has_pending_update_ui_replay());
+            assert_eq!(update_ready_notices(&driver), 1);
+            assert!(driver.notices().iter().any(|notice| matches!(
+                notice,
+                preflight_driver::HostNotice::Gateway { title, .. } if title == "Update postponed"
+            )));
+            assert!(!deliver_pending_update_ui(&driver, &state, false).await);
+            assert_eq!(update_ready_notices(&driver), 1, "the notice goes once");
+        }
+
+        #[tokio::test]
+        async fn a_page_load_trigger_during_the_restore_wait_joins_its_presentation_instead_of_consuming(
+        ) {
+            use crate::preflight_driver::test_driver::{
+                ScriptedDesktopDriver, ScriptedPresentation,
+            };
+
+            // The presentation the restore wait starts is still showing when a
+            // host page finishes loading. It ends listening, or loses the host
+            // to another transition and has to present again.
+            for first in [
+                LauncherPresentation::Listening,
+                LauncherPresentation::Contended,
+            ] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let state = test_state(dir.path());
+                let driver = ScriptedDesktopDriver::new(Arc::clone(&state));
+                driver.add_registered_window("local::w-host", "Host", "doc-host");
+                latch_update_notice(&state, "0.151.0");
+                let (finish_show, showing) = tokio::sync::oneshot::channel();
+                driver.push_presentation(ScriptedPresentation::Held(showing));
+
+                let waiter = tokio::spawn({
+                    let driver = driver.clone();
+                    let state = Arc::clone(&state);
+                    async move { deliver_pending_update_ui(&driver, &state, true).await }
+                });
+                let entered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while driver.presentation_calls() == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+                assert!(entered.is_ok(), "the restore wait started its presentation");
+
+                // The page-load trigger arrives while that launcher has not
+                // listened yet.
+                assert!(
+                    !deliver_pending_update_ui(&driver, &state, false).await,
+                    "{first:?}: the page-load trigger delivered beside the running show"
+                );
+                assert!(state.has_pending_update_ui_replay());
+                assert!(driver.notices().is_empty());
+                assert_eq!(
+                    driver.presentation_calls(),
+                    1,
+                    "{first:?}: the page-load trigger presented beside the running show"
+                );
+
+                finish_show.send(first).expect("the show is still running");
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+                        .await
+                        .expect("the restore wait ends")
+                        .expect("the restore wait joins"),
+                    "{first:?}: the notice was not delivered"
+                );
+                assert!(!state.has_pending_update_ui_replay());
+                assert_eq!(
+                    update_ready_notices(&driver),
+                    1,
+                    "{first:?}: the notice goes once"
+                );
+                let expected_presentations = match first {
+                    LauncherPresentation::Listening => 1,
+                    _ => 2,
+                };
+                assert_eq!(
+                    driver.presentation_calls(),
+                    expected_presentations,
+                    "{first:?}: the joined trigger presents again only when the first show did not listen"
+                );
             }
         }
     }

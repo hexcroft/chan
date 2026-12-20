@@ -256,6 +256,12 @@ impl CloseSetReservation {
         }
     }
 
+    /// Disarm automatic rollback for every reserved label: each one's native
+    /// destruction is committed and `on_destroyed` clears it.
+    pub(crate) fn commit_awaiting_destroy(&mut self) {
+        self.committed_awaiting_destroy = true;
+    }
+
     /// Disarm automatic rollback for labels in `committed_labels` and
     /// immediately release any reserved label that is not being destroyed.
     pub(crate) fn commit_awaiting_destroy_for(&mut self, committed_labels: &[String]) {
@@ -601,6 +607,20 @@ fn own_sessions_for_set(
         }
     }
     total
+}
+
+/// The library's live terminal sessions and those that end with closing every
+/// label in `labels` together, as a close's [`Reading`] counts them.
+pub(crate) fn close_set_sessions(state: &AppState, labels: &[String]) -> (usize, usize) {
+    state
+        .embedded()
+        .map(|embedded| {
+            (
+                embedded.live_terminal_sessions(),
+                own_sessions_for_set(state, embedded, labels),
+            )
+        })
+        .unwrap_or((0, 0))
 }
 
 /// Ask the rule about closing or hiding every label in `labels` simultaneously

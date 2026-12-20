@@ -223,6 +223,16 @@ impl DevserverConns {
             .map(|(conn, _, generation)| (conn.clone(), *generation))
     }
 
+    /// Whether the live connection under `id` is the one registered as
+    /// `generation`.
+    pub fn is_generation(&self, id: &str, generation: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|(_, _, current)| *current == generation)
+    }
+
     /// Snapshot all devserver ids currently holding a live connection.
     pub fn ids(&self) -> Vec<String> {
         self.inner.lock().unwrap().keys().cloned().collect()

@@ -323,6 +323,46 @@ fn verify_close_claim_available(state: &AppState, label: &str) -> Result<(), Str
     Ok(())
 }
 
+/// Every window a native close of `label` takes with it, `label` first: a
+/// control terminal's close tears down its devserver, so its live windows
+/// close too. Any other window closes alone.
+fn closing_set<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    label: &str,
+) -> Vec<String> {
+    let mut closing = vec![label.to_string()];
+    if let Some(devserver_id) = label.strip_prefix("control-terminal-") {
+        let windows: Vec<String> = app.webview_windows().into_keys().collect();
+        closing.extend(
+            crate::live_labels_for_devservers_among(&windows, state, &[devserver_id.to_string()])
+                .into_iter()
+                .filter(|sibling| sibling != label),
+        );
+    }
+    closing
+}
+
+/// The reading for closing `label` together with the rest of `closing`, or
+/// `None` once `label` itself no longer counts as shown. Windows that close
+/// with `label` do not count as staying open.
+fn closing_reading(
+    gate: &last_window::LastWindowState,
+    state: &AppState,
+    shown: &[String],
+    buried: &std::collections::HashSet<String>,
+    closing: &[String],
+    base: last_window::Reading,
+) -> Option<last_window::Reading> {
+    let label = closing.first()?;
+    let single = gate.reading_for(shown, buried, label, base.live, base.own)?;
+    if closing.len() == 1 {
+        return Some(single);
+    }
+    let (live, own) = last_window::close_set_sessions(state, closing);
+    gate.reading_for_set(shown, buried, closing, live, own)
+}
+
 fn read_close_with_gate<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
@@ -333,16 +373,18 @@ fn read_close_with_gate<R: tauri::Runtime>(
     let base = last_window::read_close(app, state, label)?;
     let buried = last_window::put_away(state);
     let shown = last_window::shown_windows(app, state);
+    let closing = closing_set(app, state, label);
     let gate = state
         .last_window_gate
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    gate.reading_for(&shown, &buried, label, base.live, base.own)
+    closing_reading(&gate, state, &shown, &buried, &closing, base)
 }
 
 /// Atomically verify `pending` against live visibility, `last_window_gate`,
 /// terminal exit claims, document identity, and edit revision, and reserve
-/// `label` under `state.last_window_gate` when `close` is true.
+/// `label` with every window its close takes along under
+/// `state.last_window_gate` when `close` is true.
 ///
 /// Runs on the main thread in production so macOS `app_is_hidden` executes
 /// synchronously while `last_window_gate` is held. Returns `None` when stale,
@@ -355,10 +397,11 @@ fn reserve_close_if_current<R: tauri::Runtime>(
     occupancy: &str,
     close: bool,
     document_edit_revision: Option<u64>,
-) -> Option<Option<last_window::CloseReservation>> {
+) -> Option<Option<last_window::CloseSetReservation>> {
     let base = last_window::read_close(app, state, label);
     let current_exit = pending_exit(state, label);
     let current_doc = doc_snapshot(state, label);
+    let closing = closing_set(app, state, label);
 
     let mut gate = state
         .last_window_gate
@@ -366,8 +409,8 @@ fn reserve_close_if_current<R: tauri::Runtime>(
         .unwrap_or_else(|err| err.into_inner());
     let buried = last_window::put_away(state);
     let shown = last_window::shown_windows(app, state);
-    let current_reading = base
-        .and_then(|reading| gate.reading_for(&shown, &buried, label, reading.live, reading.own));
+    let current_reading =
+        base.and_then(|reading| closing_reading(&gate, state, &shown, &buried, &closing, reading));
     if !pending.current(
         occupancy,
         current_reading,
@@ -378,12 +421,19 @@ fn reserve_close_if_current<R: tauri::Runtime>(
         return None;
     }
     if close {
-        let token = gate.reserve_closing(label);
+        // The whole set, so from this answer on no other gesture counts a
+        // window this close takes along as one that stays shown.
+        let entries = closing
+            .into_iter()
+            .map(|closing_label| {
+                let token = gate.reserve_closing(&closing_label);
+                (closing_label, token)
+            })
+            .collect();
         drop(gate);
-        Some(Some(last_window::CloseReservation::new(
+        Some(Some(last_window::CloseSetReservation::new(
             Arc::clone(&state.last_window_gate),
-            label,
-            token,
+            entries,
         )))
     } else {
         Some(None)
@@ -519,7 +569,7 @@ pub(crate) async fn answer_with_revision(
         let pending_for_main = pending.clone();
         let occupancy_for_main = occupancy.to_owned();
         crate::window_ops::on_main(&app, move || {
-            reserve_close_if_current(
+            let reserved = reserve_close_if_current(
                 &app_for_main,
                 &state_for_main,
                 &label_for_main,
@@ -527,11 +577,17 @@ pub(crate) async fn answer_with_revision(
                 &occupancy_for_main,
                 close,
                 document_edit_revision,
-            )
+            )?;
+            // Bound in the turn that verified the window's identity, so the
+            // teardown reaps the run that window belongs to.
+            let control_guard = label_for_main
+                .strip_prefix("control-terminal-")
+                .map(|id| crate::native_control_reap_guard(&state_for_main, id, &label_for_main));
+            Some((reserved, control_guard))
         })
         .await?
     };
-    let Some(mut reservation) = reservation_opt else {
+    let Some((mut reservation, control_guard)) = reservation_opt else {
         return Ok(Answer::Stale);
     };
 
@@ -638,18 +694,33 @@ pub(crate) async fn answer_with_revision(
         quit_after_close(&app);
         return Ok(Answer::Closed);
     }
-    // A connected control terminal close runs multi-window preflight across
-    // itself and its devserver siblings inside `close_window_with_page`;
-    // release the single-window claim first so the batch claim does not
-    // self-conflict while `CloseReservation` keeps last-window exclusion held.
-    if label.starts_with("control-terminal-") {
+    if let (Some(devserver_id), Some(guard)) =
+        (label.strip_prefix("control-terminal-"), control_guard)
+    {
+        // A control terminal close runs the guarded devserver teardown across
+        // itself and its devserver siblings. Release the single-window claim
+        // first so the batch claim does not self-conflict; the closing set's
+        // reservation passes to the teardown, which keeps it until the
+        // windows are destroyed or the close is abandoned.
         drop(window_claim.take());
-    }
-    // Admission is complete. Registry/blob cleanup remains with its existing
-    // local owner or the remote pending-delete path.
-    crate::close_window_with_page(app.clone(), window, Some(page)).await?;
-    if let Some(res) = reservation.as_mut() {
-        res.commit_awaiting_destroy();
+        let reservation = reservation
+            .take()
+            .ok_or("the control window close holds no reservation")?;
+        crate::close_control_window_natively(
+            &app,
+            &state,
+            devserver_id.to_string(),
+            reservation,
+            guard,
+        )
+        .await?;
+    } else {
+        // Admission is complete. Registry/blob cleanup remains with its existing
+        // local owner or the remote pending-delete path.
+        crate::close_window_with_page(app.clone(), window, Some(page)).await?;
+        if let Some(res) = reservation.as_mut() {
+            res.commit_awaiting_destroy();
+        }
     }
     drop(window_claim.take());
     if pending.decision.last_shown {
@@ -1105,6 +1176,80 @@ mod tests {
             .is_none(),
             "bridge reservation must stale concurrent native close on the sibling window"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confirmed_control_close_counts_its_devserver_windows_as_closing_for_a_competing_hide(
+    ) {
+        let desk = last_window::tests::Desk::new().await;
+        let control = "control-terminal-ds-set";
+        let sibling = "lib-set::w-remote";
+        let local = "local::w-stays";
+        for label in [control, sibling, local] {
+            desk.window(label);
+        }
+        // The control run keeps a live session, so a hide of the last shown
+        // window would end it.
+        let url = desk.control_terminal("ds-set").await;
+        desk.embedded().spawn_terminal_for_tests(&url, None).await;
+        desk.state
+            .devserver_feed
+            .seed_library_id("ds-set".into(), "lib-set".into());
+        let handle = desk.app.handle();
+
+        let decision = prepare_inner(handle, control, "occ".into(), false, None, None)
+            .unwrap()
+            .expect("decision for the control window");
+        assert!(
+            !decision.last_shown,
+            "the local window stays shown beside the closing set"
+        );
+        let pending = desk
+            .state
+            .native_closes
+            .take(control, &decision.id)
+            .expect("pending control close");
+        let reservation =
+            reserve_close_if_current(handle, &desk.state, control, &pending, "occ", true, None)
+                .expect("the confirmed close is current")
+                .expect("the close reserves");
+
+        // The devserver window closes with the control window, so the local
+        // window is the last one staying shown and its hide is refused.
+        let hide = last_window::reserve_window(
+            handle,
+            &desk.state,
+            &desk.state.last_window_gate,
+            local,
+            last_window::Gesture::Hide,
+        );
+        assert!(
+            hide.is_err(),
+            "a hide counted the closing devserver window as staying shown"
+        );
+
+        // An abandoned close gives the windows back.
+        drop(reservation);
+        assert!(desk
+            .state
+            .last_window_gate
+            .lock()
+            .unwrap()
+            .pending_labels()
+            .is_empty());
+        let (_, hidden) = last_window::reserve_window(
+            handle,
+            &desk.state,
+            &desk.state.last_window_gate,
+            local,
+            last_window::Gesture::Hide,
+        )
+        .expect("with the close abandoned the hide goes ahead");
+        drop(hidden);
+        desk.embedded()
+            .shutdown_all()
+            .await
+            .expect("shutdown embedded");
     }
 
     #[tokio::test(flavor = "multi_thread")]
